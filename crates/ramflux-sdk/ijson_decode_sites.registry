@@ -46,7 +46,7 @@ crates/ramflux-sdk/src/bus/backup_jobs/service.rs | fail_install | 1 | E | exclu
 crates/ramflux-sdk/src/bus/backup_jobs/service.rs | fail_install | 2 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/bus/backup_jobs/workers.rs | archive_counts | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/bus/client_prompt.rs | replyable | 1 | C | admission=crates/ramflux-sdk/src/bus/io.rs#read_local_bus_frame#1,crates/ramflux-sdk/src/bus/io.rs#read_json_after_discriminator#1
-crates/ramflux-sdk/src/bus/connection.rs | configure_subscription | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
+crates/ramflux-sdk/src/bus/connection.rs | open_subscription | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/bus/control_state.rs | commit | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/bus/couriers/surface.rs | prepare | 1 | D | admitted-before-persist; stored row is not an ingress decoder
 crates/ramflux-sdk/src/bus/creation_client.rs | exchange_for | 1 | D | admitted-before-persist; stored row is not an ingress decoder
@@ -57,6 +57,7 @@ crates/ramflux-sdk/src/bus/custody_setup.rs | begin_native | 1 | E | excluded=ta
 crates/ramflux-sdk/src/bus/dispatch/account.rs | account_request | 1 | D | admitted-before-persist; stored row is not an ingress decoder
 crates/ramflux-sdk/src/bus/dispatch/call.rs | dispatch | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/bus/dispatch/call.rs | dispatch | 2 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
+crates/ramflux-sdk/src/bus/dispatch/call.rs | dispatch | 3 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/bus/dispatch/call.rs | invite | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/bus/dispatch/call_bot.rs | dispatch_bot_bus_request | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/bus/dispatch/call_bot.rs | dispatch_bot_bus_request | 2 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
@@ -328,6 +329,7 @@ crates/ramflux-sdk/src/gateway/session_push.rs | direct_frame | 1 | A | strict=p
 crates/ramflux-sdk/src/gateway/session_push.rs | from_bytes | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/gateway/session_push.rs | from_bytes | 2 | E | excluded=establishment echo; the key set document inside is verified by push_keyset offer before use
 crates/ramflux-sdk/src/gateway/session_push.rs | route | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
+crates/ramflux-sdk/src/mls/group/store.rs | read | 1 | D | admitted-before-persist: device-local group rows are serialized from typed state into mls_kv by this module; not an ingress decoder
 crates/ramflux-sdk/src/mls/order.rs | decode_establish_row | 1 | D | admitted-before-persist: the establish row is written by this module before submit from a typed EstablishRow; not an ingress decoder
 crates/ramflux-sdk/src/mls/order.rs | get | 1 | D | admitted-before-persist: the conversation row is written by this module through put from a typed ConvState; not an ingress decoder
 crates/ramflux-sdk/src/node/discovery.rs | fetch_client_record | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure

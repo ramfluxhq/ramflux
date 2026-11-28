@@ -84,6 +84,7 @@ impl RamfluxClient {
         Ok(identity)
     }
 
+    #[allow(dead_code, reason = "MLS: allowance removed in D16")]
     pub(crate) fn receive_generated_own_sent(
         &self,
         entry: &GatewayInboxEntry,

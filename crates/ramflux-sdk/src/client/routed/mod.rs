@@ -22,6 +22,7 @@ mod generated_applications;
 pub(crate) mod generated_receive;
 #[cfg(test)]
 mod native_contact_tests;
+#[allow(dead_code, reason = "MLS: allowance removed in D16")]
 mod object_slot;
 #[cfg(test)]
 mod session_fresh_tests;
@@ -124,6 +125,7 @@ pub(crate) fn associated_data(
     )
 }
 
+#[allow(dead_code, reason = "MLS: allowance removed in D14")]
 pub(crate) fn associated_data_from_outer(
     envelope: &ramflux_protocol::Envelope,
     sender: &str,
@@ -529,7 +531,10 @@ impl RamfluxClient {
             .ok_or_else(|| invalid("recipient incarnation missing"))?;
         let route = Self::prepare_seal_routing(message, body, route);
         let inner = generated_transport::seal_plaintext(body, &route)?;
-        let channel = self.send_channel(&recipient)?;
+        let dm_content = generated_transport::identified_inner(&inner)
+            .is_some_and(|value| matches!(value.kind, 1 | 3 | 4 | 5));
+        let channel =
+            self.send_conversation_channel(&recipient, &message.conversation_id, dm_content)?;
         let shared = self.seal_shared(&channel, body, &inner, !report::omit_direct_report())?;
         complete_routed_seal(
             self,

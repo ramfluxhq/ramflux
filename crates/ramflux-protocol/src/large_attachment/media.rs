@@ -18,6 +18,7 @@ pub struct QualifiedDevice {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MediaKeySlot {
     pub recipient: QualifiedDevice,
+    /// Empty: this entry carries relay authorization, never a recipient key wrap.
     pub encrypted_key: Vec<u8>,
     pub format: u32,
     /// Tag 4. Exactly 32 bytes: the grant this entry reads under.
@@ -38,6 +39,8 @@ pub struct MediaManifest {
     pub segment_digests: Vec<[u8; 32]>,
     pub key_slots: Vec<MediaKeySlot>,
     pub relay_origin: String,
+    /// Shared file key inside MLS-protected content (32 bytes). The wire field name
+    /// remains the schema byte carrier; relay authorization lives in the grant entries.
     pub read_capability: Vec<u8>,
     pub expires_at: u64,
     pub retention_class: String,
@@ -57,14 +60,19 @@ impl MediaManifest {
         if self.retention_class != "relay_retained.v1" {
             return Err(FormatError("unsupported retention"));
         }
-        if !self.read_capability.is_empty() {
+        if self.read_capability.len() != 32 {
             return Err(FormatError("manifest capability"));
         }
         if self.key_slots.is_empty() || self.key_slots.len() > MAX_KEY_SLOTS {
             return Err(FormatError("key slot count"));
         }
         for (index, slot) in self.key_slots.iter().enumerate() {
-            if self.key_slots[index + 1..].iter().any(|other| other.recipient == slot.recipient) {
+            if self
+                .key_slots
+                .iter()
+                .skip(index.saturating_add(1))
+                .any(|other| other.recipient == slot.recipient)
+            {
                 return Err(FormatError("duplicate key slot"));
             }
         }
@@ -75,8 +83,8 @@ impl MediaManifest {
                 || slot.recipient.device_id.is_empty()
                 || slot.recipient.device_id.len() > 256
                 || slot.recipient.device_epoch == 0
-                || slot.format == 0
-                || slot.encrypted_key.is_empty()
+                || slot.format != 2
+                || !slot.encrypted_key.is_empty()
             {
                 return Err(FormatError("key slot"));
             }
@@ -107,6 +115,7 @@ impl MediaManifest {
             bytes(&mut out, 8, &slot.encode()?);
         }
         bytes(&mut out, 9, self.relay_origin.as_bytes());
+        bytes(&mut out, 10, &self.read_capability);
         scalar(&mut out, 11, self.expires_at);
         bytes(&mut out, 12, self.retention_class.as_bytes());
         if out.len() > MAX_MANIFEST_BYTES {
@@ -161,7 +170,9 @@ impl MediaManifest {
 
 impl MediaKeySlot {
     fn encode(&self) -> Result<Vec<u8>, FormatError> {
-        if self.grant_id.len() != 32
+        if self.format != 2
+            || !self.encrypted_key.is_empty()
+            || self.grant_id.len() != 32
             || self.read_capability.is_empty()
             || self.read_capability.len() > 8192
         {

@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Span Brain
 
-//! Per-incarnation Sent attestations; a prepared plan is rechecked inside the writer.
+//! Per-incarnation distribution of the original DM ciphertext to sibling leaves.
 use super::super::authored::{CAPTURE, Captured};
-use crate::client::generated_control::control_from_payload;
 use crate::client::identity_authority::NativeOperation;
 use crate::client::routed::{Route, SendMaterial, SendMaterialRequest};
 use crate::{GatewayDirectMessage, GatewaySessionConfig, RamfluxClient, SdkError};
@@ -350,28 +349,14 @@ impl RamfluxClient {
                 .load_actor_state::<Captured>(&format!("{CAPTURE}{}", work.owner))?
                 .ok_or_else(|| SdkError::InboundPending("own history capture erased".into()))?;
             let mut message = self.authored_history_message(config.config(), &work)?;
-            let identity = self.allocate_generated_identity(
-                &message.conversation_id,
-                crate::client::generated_identity::now_ms(),
-                true,
-            )?;
-            let control =
-                control_from_payload(g::control::Payload::OwnMessageCopy(g::OwnMessageCopy {
-                    source: Some(work.source.clone()),
-                    target: Some(work.target.clone()),
-                    created_at: message.created_at,
-                    expires_at: message.created_at.saturating_add(i64::from(message.ttl)),
-                    payload: Some(g::own_message_copy::Payload::Sent(capture.sent)),
-                }))?;
-            let exact = zeroize::Zeroizing::new(Self::encode_generated_inner(
-                identity,
-                &g::Content { value: Some(g::content::Value::Control(control)) },
-            )?);
+            let exact = zeroize::Zeroizing::new(capture.sent.exact_inner);
+            let (identity, _) = Self::decode_generated_inner(&exact)?;
+            message.message_id = ramflux_protocol::encode_base64url(&identity.id);
             let sealed = self.seal_generated_routed_prepared(
                 config,
                 &message,
                 &exact,
-                Route::control(),
+                Route::from_inner(&exact)?,
                 material,
             )?;
             let envelope =

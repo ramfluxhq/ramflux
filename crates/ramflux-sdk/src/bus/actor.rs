@@ -46,7 +46,7 @@ pub(super) enum AgentPrivate {
 pub(super) enum PrivateCommand {
     Media {
         command: super::media::MediaCommand,
-        reply: oneshot::Sender<Result<crate::client::call::InProcessMediaStatus, SdkError>>,
+        reply: oneshot::Sender<Result<super::media::MediaResult, SdkError>>,
     },
     SearchRebuild {
         owner: u64,
@@ -508,6 +508,11 @@ impl AccountActor {
     }
     pub(super) fn reader_pool(&self) -> Result<AccountReaders, SdkError> {
         self.readers.lock().map_err(|_| stopped())?.clone().ok_or_else(stopped)
+    }
+
+    /// Whether both handles drive the same running actor.
+    pub(super) fn same(&self, other: &Self) -> bool {
+        self.sender.same_channel(&other.sender)
     }
 
     pub(super) fn is_open(&self) -> bool {

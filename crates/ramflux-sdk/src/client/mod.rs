@@ -97,6 +97,8 @@ use crate::prelude::*;
 type HeldManifests = std::cell::RefCell<BTreeMap<String, crate::SdkDeviceManifestResponse>>;
 
 pub struct RamfluxClient {
+    pub(crate) ephemeral_seals: std::cell::RefCell<typing::EphemeralSeals>,
+    pub(crate) inbox_drain: std::cell::Cell<crate::ephemeral::receiver::InboxDrainGate>,
     pub(crate) typing_receiver: std::cell::RefCell<typing::TypingReceiver>,
     /// Sealed DM messages kept for retries (seal once, spec §3.3 S-6).
     pub(crate) seal_cache: std::cell::RefCell<crate::mls::channel::SealCache>,
@@ -160,6 +162,8 @@ impl Default for RamfluxClient {
         Self {
             #[cfg(test)]
             native_bus_fixture: None,
+            ephemeral_seals: std::cell::RefCell::default(),
+            inbox_drain: std::cell::Cell::default(),
             typing_receiver: std::cell::RefCell::default(),
             seal_cache: std::cell::RefCell::default(),
             typing_sender: std::cell::RefCell::default(),

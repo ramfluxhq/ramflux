@@ -4,7 +4,7 @@
 //! Dormant SDK ephemeral send and receiver: D1/D5 submit, lifetime, channel, dedup, lock.
 
 mod lifetime;
-mod receiver;
+pub(crate) mod receiver;
 mod send;
 pub(crate) mod session;
 pub use session::{EphemeralConsumer, EphemeralSource};
