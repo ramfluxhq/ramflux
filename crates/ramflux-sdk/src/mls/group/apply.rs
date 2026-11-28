@@ -8,16 +8,20 @@ use ramflux_crypto::large_group::{
 };
 use serde_json::json;
 
+use super::Parts;
 use super::commit::{self, require_member};
 use super::events::{self, GroupEvent};
 use super::host::{b64, fail, read_var};
 use super::post::{self, draw_u};
 use super::session::{member_op, reply_bytes};
 use super::store::GroupRow;
-use super::Parts;
 use crate::SdkError;
 
-pub(crate) async fn apply(parts: &Parts<'_>, group_id: &[u8; 32], now_ms: u64) -> Result<Vec<GroupEvent>, SdkError> {
+pub(crate) async fn apply(
+    parts: &Parts<'_>,
+    group_id: &[u8; 32],
+    now_ms: u64,
+) -> Result<Vec<GroupEvent>, SdkError> {
     let mut group = commit::load_group(parts.store, group_id)?;
     require_member(&group)?;
     let mut events = Vec::new();
@@ -45,7 +49,8 @@ pub(crate) async fn apply(parts: &Parts<'_>, group_id: &[u8; 32], now_ms: u64) -
     if let Ok(status) = parts.mls.status(group_id) {
         group.epoch = status.epoch;
         group.own_leaf = status.own_leaf;
-        group.leaf_count = u32::try_from(status.leaves).map_err(|_| fail("internal", "leaf count"))?;
+        group.leaf_count =
+            u32::try_from(status.leaves).map_err(|_| fail("internal", "leaf count"))?;
     }
     let _ = post::flush_delayed(parts, &group, now_ms).await;
     if let Err(error) = resubmit(parts, &mut group, now_ms).await
@@ -92,41 +97,44 @@ fn apply_one(
             record_plain(parts, group, entry, now_ms, events)?;
             Ok(())
         }
-        EnvKind::Commit | EnvKind::Proposal | EnvKind::Post | EnvKind::State | EnvKind::Tombstone => {
-            match parts.mls.receive(&entry.envelope.payload) {
-                Ok(staged) => {
-                    let output = staged.commit_plain().map_err(super::host::kv_err)?;
-                    match output {
-                        ramflux_mls::ReceivedMessage::Application { plaintext, .. } => {
-                            record_application(parts, group, entry, &plaintext, events)?;
-                        }
-                        ramflux_mls::ReceivedMessage::Commit { epoch, removed } => {
-                            group.epoch = epoch;
-                            if removed {
-                                group.removed = true;
-                                group.member = false;
-                            }
-                            let changes = header
-                                .added_p
-                                .iter()
-                                .map(|p| json!({ "op": "add", "p": b64(p) }))
-                                .collect::<Vec<_>>();
-                            let changes = serde_json::Value::Array(changes);
-                            events.push(events::membership_event(&group.group_id, &changes, None));
-                        }
-                        ramflux_mls::ReceivedMessage::Proposal { .. } | ramflux_mls::ReceivedMessage::Own { .. } => {
-                            note_sent(parts, group, header.post_id, entry.seq, entry.appended_at_ms)?;
-                        }
+        EnvKind::Commit
+        | EnvKind::Proposal
+        | EnvKind::Post
+        | EnvKind::State
+        | EnvKind::Tombstone => match parts.mls.receive(&entry.envelope.payload) {
+            Ok(staged) => {
+                let output = staged.commit_plain().map_err(super::host::kv_err)?;
+                match output {
+                    ramflux_mls::ReceivedMessage::Application { plaintext, .. } => {
+                        record_application(parts, group, entry, &plaintext, events)?;
                     }
-                    Ok(())
+                    ramflux_mls::ReceivedMessage::Commit { epoch, removed } => {
+                        group.epoch = epoch;
+                        if removed {
+                            group.removed = true;
+                            group.member = false;
+                        }
+                        let changes = header
+                            .added_p
+                            .iter()
+                            .map(|p| json!({ "op": "add", "p": b64(p) }))
+                            .collect::<Vec<_>>();
+                        let changes = serde_json::Value::Array(changes);
+                        events.push(events::membership_event(&group.group_id, &changes, None));
+                    }
+                    ramflux_mls::ReceivedMessage::Proposal { .. }
+                    | ramflux_mls::ReceivedMessage::Own { .. } => {
+                        note_sent(parts, group, header.post_id, entry.seq, entry.appended_at_ms)?;
+                    }
                 }
-                Err(error) if header.kind == EnvKind::Commit => Err(error.into()),
-                Err(_) => {
-                    commit::push_warning(group, "host_unusual");
-                    Ok(())
-                }
+                Ok(())
             }
-        }
+            Err(error) if header.kind == EnvKind::Commit => Err(error.into()),
+            Err(_) => {
+                commit::push_warning(group, "host_unusual");
+                Ok(())
+            }
+        },
     }
 }
 
@@ -140,7 +148,12 @@ fn record_plain(
     match entry.envelope.header.kind {
         EnvKind::Void => {
             let voided = parse_void_payload(&entry.envelope.payload).unwrap_or(entry.seq);
-            events.push(events::void_event(&group.group_id, voided, entry.envelope.header.epoch, None));
+            events.push(events::void_event(
+                &group.group_id,
+                voided,
+                entry.envelope.header.epoch,
+                None,
+            ));
         }
         EnvKind::Roll => {
             if late_roll(entry.appended_at_ms, now_ms) {
@@ -183,7 +196,8 @@ fn record_application(
     if header.kind != EnvKind::Post {
         return Ok(());
     }
-    let (kind, text) = parse_plain(plaintext).map_or(("text", String::new()), |(kind, text)| (kind, text));
+    let (kind, text) =
+        parse_plain(plaintext).map_or(("text", String::new()), |(kind, text)| (kind, text));
     events.push(events::post_event(
         &group.group_id,
         json!({
@@ -214,7 +228,11 @@ fn note_sent(
     parts.store.put_history(&group.group_id, &rows)
 }
 
-async fn read_page(parts: &Parts<'_>, group: &GroupRow, now_ms: u64) -> Result<ReadReply, SdkError> {
+async fn read_page(
+    parts: &Parts<'_>,
+    group: &GroupRow,
+    now_ms: u64,
+) -> Result<ReadReply, SdkError> {
     let body = ReadRequest { from_seq: group.applied_seq.saturating_add(1), limit: 64 }.encode();
     let reply = member_op(&group.host_node_id, &parts.root, group.group_id, "read", &body, || {
         commit::open_frame(parts.store, group, &parts.root, now_ms, &group.owner_seed)

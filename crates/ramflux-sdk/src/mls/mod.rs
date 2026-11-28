@@ -6,12 +6,12 @@
 mod authority;
 pub(crate) mod channel;
 mod device_identity;
+#[allow(dead_code)]
+pub(crate) mod group;
 pub(crate) mod key_packages;
 mod kv_adapter;
 pub(crate) mod lifecycle;
 pub(crate) mod order;
-#[allow(dead_code)]
-pub(crate) mod group;
 
 use std::sync::{Arc, OnceLock};
 

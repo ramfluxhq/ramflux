@@ -85,9 +85,15 @@ impl<'a> GroupEngine<'a> {
         Ok(Store::open(self.client.account_db()?.mls_kv()))
     }
 
-    pub(crate) async fn create(&self, name: &str, approval: bool, now_ms: u64) -> Result<CreateResult, SdkError> {
+    pub(crate) async fn create(
+        &self,
+        name: &str,
+        approval: bool,
+        now_ms: u64,
+    ) -> Result<CreateResult, SdkError> {
         let store = self.store_handle()?;
-        let parts = Parts { mls: self.runtime.mls(), store: &store, root: join::data_root(self.client)? };
+        let parts =
+            Parts { mls: self.runtime.mls(), store: &store, root: join::data_root(self.client)? };
         commit::create(self.client, &parts, name, approval, now_ms).await
     }
 
@@ -99,7 +105,8 @@ impl<'a> GroupEngine<'a> {
         now_ms: u64,
     ) -> Result<InviteRecord, SdkError> {
         let store = self.store_handle()?;
-        let parts = Parts { mls: self.runtime.mls(), store: &store, root: join::data_root(self.client)? };
+        let parts =
+            Parts { mls: self.runtime.mls(), store: &store, root: join::data_root(self.client)? };
         commit::invite_put(&parts, group_id, max_uses, ttl_ms, now_ms).await
     }
 
@@ -110,7 +117,8 @@ impl<'a> GroupEngine<'a> {
         now_ms: u64,
     ) -> Result<(), SdkError> {
         let store = self.store_handle()?;
-        let parts = Parts { mls: self.runtime.mls(), store: &store, root: join::data_root(self.client)? };
+        let parts =
+            Parts { mls: self.runtime.mls(), store: &store, root: join::data_root(self.client)? };
         let _ = now_ms;
         commit::invite_revoke(&parts, group_id, invite_id).await
     }
@@ -119,12 +127,20 @@ impl<'a> GroupEngine<'a> {
         commit::invite_list(&self.store_handle()?, group_id)
     }
 
-    pub(crate) async fn join_invite(&self, link: &str, now_ms: u64) -> Result<JoinOutcome, SdkError> {
+    pub(crate) async fn join_invite(
+        &self,
+        link: &str,
+        now_ms: u64,
+    ) -> Result<JoinOutcome, SdkError> {
         let store = self.store_handle()?;
         join::join_invite(self.client, self.runtime.mls(), &store, link, now_ms).await
     }
 
-    pub(crate) async fn join_own_device(&self, group_id: &[u8; 32], now_ms: u64) -> Result<JoinOutcome, SdkError> {
+    pub(crate) async fn join_own_device(
+        &self,
+        group_id: &[u8; 32],
+        now_ms: u64,
+    ) -> Result<JoinOutcome, SdkError> {
         let store = self.store_handle()?;
         join::join_member_kind(
             self.client,
@@ -137,7 +153,11 @@ impl<'a> GroupEngine<'a> {
         .await
     }
 
-    pub(crate) async fn rejoin(&self, group_id: &[u8; 32], now_ms: u64) -> Result<JoinOutcome, SdkError> {
+    pub(crate) async fn rejoin(
+        &self,
+        group_id: &[u8; 32],
+        now_ms: u64,
+    ) -> Result<JoinOutcome, SdkError> {
         let store = self.store_handle()?;
         join::join_member_kind(
             self.client,
@@ -150,20 +170,36 @@ impl<'a> GroupEngine<'a> {
         .await
     }
 
-    pub(crate) async fn welcome_poll(&self, group_id: &[u8; 32], now_ms: u64) -> Result<JoinOutcome, SdkError> {
+    pub(crate) async fn welcome_poll(
+        &self,
+        group_id: &[u8; 32],
+        now_ms: u64,
+    ) -> Result<JoinOutcome, SdkError> {
         let store = self.store_handle()?;
         join::welcome_poll(self.client, self.runtime.mls(), &store, group_id, now_ms).await
     }
 
-    pub(crate) async fn post_text(&self, group_id: &[u8; 32], text: &str, now_ms: u64) -> Result<SendState, SdkError> {
+    pub(crate) async fn post_text(
+        &self,
+        group_id: &[u8; 32],
+        text: &str,
+        now_ms: u64,
+    ) -> Result<SendState, SdkError> {
         let store = self.store_handle()?;
-        let parts = Parts { mls: self.runtime.mls(), store: &store, root: join::data_root(self.client)? };
+        let parts =
+            Parts { mls: self.runtime.mls(), store: &store, root: join::data_root(self.client)? };
         post::post_text(&parts, group_id, text, now_ms).await
     }
 
-    pub(crate) async fn post_card(&self, group_id: &[u8; 32], card_json: &str, now_ms: u64) -> Result<SendState, SdkError> {
+    pub(crate) async fn post_card(
+        &self,
+        group_id: &[u8; 32],
+        card_json: &str,
+        now_ms: u64,
+    ) -> Result<SendState, SdkError> {
         let store = self.store_handle()?;
-        let parts = Parts { mls: self.runtime.mls(), store: &store, root: join::data_root(self.client)? };
+        let parts =
+            Parts { mls: self.runtime.mls(), store: &store, root: join::data_root(self.client)? };
         post::post_card(&parts, group_id, card_json, now_ms).await
     }
 
@@ -174,7 +210,8 @@ impl<'a> GroupEngine<'a> {
         now_ms: u64,
     ) -> Result<SendState, SdkError> {
         let store = self.store_handle()?;
-        let parts = Parts { mls: self.runtime.mls(), store: &store, root: join::data_root(self.client)? };
+        let parts =
+            Parts { mls: self.runtime.mls(), store: &store, root: join::data_root(self.client)? };
         post::post_attachments(&parts, group_id, files, now_ms).await
     }
 
@@ -185,13 +222,20 @@ impl<'a> GroupEngine<'a> {
         now_ms: u64,
     ) -> Result<SendState, SdkError> {
         let store = self.store_handle()?;
-        let parts = Parts { mls: self.runtime.mls(), store: &store, root: join::data_root(self.client)? };
+        let parts =
+            Parts { mls: self.runtime.mls(), store: &store, root: join::data_root(self.client)? };
         post::submit_application(&parts, group_id, bytes, now_ms).await
     }
 
-    pub(crate) async fn delete_own(&self, group_id: &[u8; 32], post_id: &str, now_ms: u64) -> Result<SendState, SdkError> {
+    pub(crate) async fn delete_own(
+        &self,
+        group_id: &[u8; 32],
+        post_id: &str,
+        now_ms: u64,
+    ) -> Result<SendState, SdkError> {
         let store = self.store_handle()?;
-        let parts = Parts { mls: self.runtime.mls(), store: &store, root: join::data_root(self.client)? };
+        let parts =
+            Parts { mls: self.runtime.mls(), store: &store, root: join::data_root(self.client)? };
         post::delete_own(&parts, group_id, post_id, now_ms).await
     }
 
@@ -202,13 +246,19 @@ impl<'a> GroupEngine<'a> {
         now_ms: u64,
     ) -> Result<Vec<u8>, SdkError> {
         let store = self.store_handle()?;
-        let parts = Parts { mls: self.runtime.mls(), store: &store, root: join::data_root(self.client)? };
+        let parts =
+            Parts { mls: self.runtime.mls(), store: &store, root: join::data_root(self.client)? };
         post::load_attachment(&parts, group_id, blob_ref, now_ms).await
     }
 
-    pub(crate) async fn apply(&self, group_id: &[u8; 32], now_ms: u64) -> Result<Vec<GroupEvent>, SdkError> {
+    pub(crate) async fn apply(
+        &self,
+        group_id: &[u8; 32],
+        now_ms: u64,
+    ) -> Result<Vec<GroupEvent>, SdkError> {
         let store = self.store_handle()?;
-        let parts = Parts { mls: self.runtime.mls(), store: &store, root: join::data_root(self.client)? };
+        let parts =
+            Parts { mls: self.runtime.mls(), store: &store, root: join::data_root(self.client)? };
         apply::apply(&parts, group_id, now_ms).await
     }
 
@@ -242,7 +292,11 @@ impl<'a> GroupEngine<'a> {
         })
     }
 
-    pub(crate) fn mark_read(&self, group_id: &[u8; 32], log_seq: u64) -> Result<GroupEvent, SdkError> {
+    pub(crate) fn mark_read(
+        &self,
+        group_id: &[u8; 32],
+        log_seq: u64,
+    ) -> Result<GroupEvent, SdkError> {
         let store = self.store_handle()?;
         let mut group = commit::load_group(&store, group_id)?;
         commit::require_member(&group)?;
@@ -276,7 +330,9 @@ pub(crate) fn send_state_of(result: Result<u64, SdkError>) -> SendState {
         Ok(log_seq) => SendState::Sent { log_seq },
         Err(error) => match &error {
             SdkError::Mls { code, detail } if *code == "rate_limited" => rate_limited_state(detail),
-            SdkError::Mls { code, .. } if *code == "not_member" || *code == "bad_request" || *code == "unauthorized" => {
+            SdkError::Mls { code, .. }
+                if *code == "not_member" || *code == "bad_request" || *code == "unauthorized" =>
+            {
                 SendState::Failed { reason: error.to_string() }
             }
             _ => SendState::Queued { reason: error.to_string() },

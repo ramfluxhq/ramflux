@@ -122,7 +122,10 @@ mod bytes64 {
     use serde::{Deserializer, Serializer};
     use std::fmt;
 
-    pub(super) fn serialize<S: Serializer>(value: &[u8; 64], serializer: S) -> Result<S::Ok, S::Error> {
+    pub(super) fn serialize<S: Serializer>(
+        value: &[u8; 64],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeTuple;
         let mut tuple = serializer.serialize_tuple(64)?;
         for byte in value {
@@ -131,7 +134,9 @@ mod bytes64 {
         tuple.end()
     }
 
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[u8; 64], D::Error> {
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<[u8; 64], D::Error> {
         struct Bytes;
         impl<'de> Visitor<'de> for Bytes {
             type Value = [u8; 64];
@@ -253,7 +258,11 @@ impl Store {
         Ok(self.read(HISTORY, group)?.unwrap_or_default())
     }
 
-    pub(crate) fn put_history(&self, group: &[u8; 32], rows: &[HistoryRow]) -> Result<(), SdkError> {
+    pub(crate) fn put_history(
+        &self,
+        group: &[u8; 32],
+        rows: &[HistoryRow],
+    ) -> Result<(), SdkError> {
         self.write(HISTORY, group, &rows)
     }
 
@@ -269,7 +278,11 @@ impl Store {
         Ok(self.read(JOIN_SK, group)?.unwrap_or_default())
     }
 
-    pub(crate) fn put_retired(&self, group: &[u8; 32], rows: &[RetiredJoinSk]) -> Result<(), SdkError> {
+    pub(crate) fn put_retired(
+        &self,
+        group: &[u8; 32],
+        rows: &[RetiredJoinSk],
+    ) -> Result<(), SdkError> {
         self.write(JOIN_SK, group, &rows)
     }
 
@@ -281,13 +294,21 @@ impl Store {
         self.write(TOKENS, group, wallet)
     }
 
-    pub(crate) fn attach(&self, group: &[u8; 32], blob_ref: &[u8; 32]) -> Result<Option<AttachSecret>, SdkError> {
+    pub(crate) fn attach(
+        &self,
+        group: &[u8; 32],
+        blob_ref: &[u8; 32],
+    ) -> Result<Option<AttachSecret>, SdkError> {
         let mut key = group.to_vec();
         key.extend_from_slice(blob_ref);
         self.read(ATTACH, &key)
     }
 
-    pub(crate) fn put_attach(&self, group: &[u8; 32], secret: &AttachSecret) -> Result<(), SdkError> {
+    pub(crate) fn put_attach(
+        &self,
+        group: &[u8; 32],
+        secret: &AttachSecret,
+    ) -> Result<(), SdkError> {
         let mut key = group.to_vec();
         key.extend_from_slice(&secret.blob_ref);
         self.write(ATTACH, &key, secret)
@@ -311,7 +332,8 @@ impl Store {
         key: &[u8],
         value: &impl Serialize,
     ) -> Result<Vec<MlsKvParam>, SdkError> {
-        let bytes = serde_json::to_vec(value).map_err(|error| fail("internal", error.to_string()))?;
+        let bytes =
+            serde_json::to_vec(value).map_err(|error| fail("internal", error.to_string()))?;
         Ok(vec![
             MlsKvParam::Text(label.to_owned()),
             MlsKvParam::Blob(key.to_vec()),
@@ -323,8 +345,12 @@ impl Store {
         Self::json_params(GROUP, &row.group_id, row)
     }
 
-    pub(crate) fn history_params(group: &[u8; 32], rows: &[HistoryRow]) -> Result<Vec<MlsKvParam>, SdkError> {
-        let bytes = serde_json::to_vec(rows).map_err(|error| fail("internal", error.to_string()))?;
+    pub(crate) fn history_params(
+        group: &[u8; 32],
+        rows: &[HistoryRow],
+    ) -> Result<Vec<MlsKvParam>, SdkError> {
+        let bytes =
+            serde_json::to_vec(rows).map_err(|error| fail("internal", error.to_string()))?;
         Ok(vec![
             MlsKvParam::Text(HISTORY.to_owned()),
             MlsKvParam::Blob(group.to_vec()),
@@ -332,19 +358,30 @@ impl Store {
         ])
     }
 
-    fn read<T: for<'de> Deserialize<'de>>(&self, label: &str, key: &[u8]) -> Result<Option<T>, crate::SdkError> {
+    fn read<T: for<'de> Deserialize<'de>>(
+        &self,
+        label: &str,
+        key: &[u8],
+    ) -> Result<Option<T>, crate::SdkError> {
         let raw = self.kv.get(label, key).map_err(storage_err)?;
         match raw {
             None => Ok(None),
             Some(bytes) => {
-                let value = serde_json::from_slice(&bytes).map_err(|error| fail("internal", error.to_string()))?;
+                let value = serde_json::from_slice(&bytes)
+                    .map_err(|error| fail("internal", error.to_string()))?;
                 Ok(Some(value))
             }
         }
     }
 
-    fn write<T: Serialize>(&self, label: &str, key: &[u8], value: &T) -> Result<(), crate::SdkError> {
-        let bytes = serde_json::to_vec(value).map_err(|error| fail("internal", error.to_string()))?;
+    fn write<T: Serialize>(
+        &self,
+        label: &str,
+        key: &[u8],
+        value: &T,
+    ) -> Result<(), crate::SdkError> {
+        let bytes =
+            serde_json::to_vec(value).map_err(|error| fail("internal", error.to_string()))?;
         self.kv
             .commit_batch(
                 vec![MlsKvWrite::Put {
