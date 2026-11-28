@@ -393,7 +393,7 @@ async fn contact02_r2_budget_backpressure_keeps_gateway_ciphertext_and_redrives_
             )?);
         }
     }
-    let (mut dm, conversation) = known_peer_traffic(&mut state, &directory).await?;
+    let (mut dm, conversation) = Box::pin(known_peer_traffic(&mut state, &directory)).await?;
     dm.inbox_seq = 2;
     *directory.incoming.lock().map_err(|_| invalid("inbox"))? = vec![entry.clone(), dm];
     crate::bus::sync_driver::run(state.accounts.get_mut("bob").ok_or_else(|| invalid("bob"))?)

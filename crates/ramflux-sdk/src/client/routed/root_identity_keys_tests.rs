@@ -156,7 +156,7 @@ async fn retired_replay_rows_cannot_replace_current_root_qualified_receipts() ->
     let messages = alice.client.direct_messages(
         receipt["routing"]["conversation_id"].as_str().ok_or_else(|| invalid("route"))?,
     )?;
-    assert!(messages.len() >= 1, "the original delivery remains");
+    assert!(!messages.is_empty(), "the original delivery remains");
     Ok(())
 }
 

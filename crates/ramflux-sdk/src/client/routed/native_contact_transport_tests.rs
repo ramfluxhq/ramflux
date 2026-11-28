@@ -41,6 +41,13 @@ fn native_state(
     target: &mut NativeFixture,
     directory: &Directory,
 ) -> Result<LocalBusDaemonState, SdkError> {
+    if let (Some(left), Some(right)) =
+        (sender.manifest.custody.clone(), target.manifest.custody.clone())
+    {
+        sender.client.stage_candidate_pins(&right, &target.client.own_account_anchor()?)?;
+        target.client.stage_candidate_pins(&left, &sender.client.own_account_anchor()?)?;
+    }
+    crate::client::native_test_support::mls::ensure_dm(&sender.client, &target.client, 0)?;
     let mut accounts = BTreeMap::new();
     for fixture in [&mut *sender, &mut *target] {
         let mut config = fixture.config.clone();
@@ -209,6 +216,10 @@ async fn native_contact_request_crosses_body() -> TestResult {
         }),
     );
     sender.client.persist_observed_identity_directory_now(&target.manifest)?;
+    if let Some(custody) = sender.manifest.custody.clone() {
+        target.client.stage_candidate_pins(&custody, &sender.client.own_account_anchor()?)?;
+    }
+    crate::client::native_test_support::mls::ensure_dm(&sender.client, &target.client, 0)?;
     sender.client.stage_contact_request(&target.manifest, "native-transport-contact", None)?;
     let mut intent = sender
         .client

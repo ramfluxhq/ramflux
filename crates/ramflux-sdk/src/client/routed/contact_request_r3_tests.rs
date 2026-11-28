@@ -73,6 +73,20 @@ async fn contact02_r3_sender_exhaustion_is_acked_without_manifest_fetch_and_next
         .push(super::super::super::r9::manifest(&c)?);
     let mut other = super::super::state(&mut c, &mut d, &directory)?;
     let carol = other.accounts.remove("carol").ok_or_else(|| invalid("carol"))?;
+    {
+        // `state` grouped Carol with a second Bob. The frame Bob opens is sealed to the
+        // Bob already in `state`, so the DM group has to be that pair.
+        let bob = state.accounts.get("bob").ok_or_else(|| invalid("bob"))?;
+        let bob_custody = b.native.as_ref().and_then(|native| native.manifest.custody.clone());
+        let carol_custody = c.native.as_ref().and_then(|native| native.manifest.custody.clone());
+        if let Some(custody) = bob_custody.as_ref() {
+            carol.client.stage_candidate_pins(custody, &bob.client.own_account_anchor()?)?;
+        }
+        if let Some(custody) = carol_custody.as_ref() {
+            bob.client.stage_candidate_pins(custody, &carol.client.own_account_anchor()?)?;
+        }
+        crate::client::native_test_support::mls::ensure_dm(&carol.client, &bob.client, 0)?;
+    }
     state.accounts.insert("carol".into(), carol);
     contact(&mut state, "carol", "contact.add", json!({"principal_id":"bob"})).await?;
     let mut genuine =

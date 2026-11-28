@@ -231,9 +231,7 @@ impl ramflux_transport::GatewaySessionFrameSource for Inbox {
                 let last = self.writes.lock().ok().and_then(|frames| {
                     frames.last().and_then(|frame| frame.get("frame_type").cloned())
                 });
-                ramflux_transport::TransportError::Quic(
-                    format!("no test frame after {last:?}").into(),
-                )
+                ramflux_transport::TransportError::Quic(format!("no test frame after {last:?}"))
             })
         })
     }
