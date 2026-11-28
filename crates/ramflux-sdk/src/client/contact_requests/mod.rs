@@ -135,6 +135,13 @@ impl RamfluxClient {
         if self.friend_link_peer_is_accepted(&root)? {
             return Ok(());
         }
+        // Own-device controls must be able to deliver the snapshot that clears this gate.
+        if root == self.own_account_anchor()? {
+            return Ok(());
+        }
+        if db.block_sync_pending(now_unix_timestamp())? {
+            return Err(SdkError::InboundPending("block_sync".into()));
+        }
         if db.contact_request_fence(&root, now_unix_timestamp())?.is_some() {
             return Err(invalid("contact request is declined or blocked"));
         }
@@ -354,6 +361,9 @@ impl RamfluxClient {
                         now_unix_timestamp().saturating_add(DECLINE_COOLDOWN_SECONDS)
                     },
                 )?;
+                if state == "blocked" {
+                    self.stage_block_decisions(now_unix_timestamp())?;
+                }
             }
             let own = self.owned_device_identity()?;
             if state == "accepted" {

@@ -26,6 +26,7 @@ pub enum ControlOperation {
     ControlOwnMessageCopy = 15,
     ControlFriend = 16,
     ControlAgentSync = 17,
+    ControlBlockSync = 19,
     ControlOwnLayerRenewal = 18,
 }
 impl ControlOperation {
@@ -53,6 +54,7 @@ impl ControlOperation {
             Self::ControlOwnMessageCopy => "CONTROL_OWN_MESSAGE_COPY",
             Self::ControlFriend => "CONTROL_FRIEND",
             Self::ControlAgentSync => "CONTROL_AGENT_SYNC",
+            Self::ControlBlockSync => "CONTROL_BLOCK_SYNC",
             Self::ControlOwnLayerRenewal => "CONTROL_OWN_LAYER_RENEWAL",
         }
     }
@@ -77,6 +79,7 @@ impl ControlOperation {
             "CONTROL_OWN_MESSAGE_COPY" => Some(Self::ControlOwnMessageCopy),
             "CONTROL_FRIEND" => Some(Self::ControlFriend),
             "CONTROL_AGENT_SYNC" => Some(Self::ControlAgentSync),
+            "CONTROL_BLOCK_SYNC" => Some(Self::ControlBlockSync),
             "CONTROL_OWN_LAYER_RENEWAL" => Some(Self::ControlOwnLayerRenewal),
             _ => None,
         }
@@ -107,6 +110,7 @@ impl serde::Serialize for ControlOperation {
             Self::ControlOwnMessageCopy => "CONTROL_OWN_MESSAGE_COPY",
             Self::ControlFriend => "CONTROL_FRIEND",
             Self::ControlAgentSync => "CONTROL_AGENT_SYNC",
+            Self::ControlBlockSync => "CONTROL_BLOCK_SYNC",
             Self::ControlOwnLayerRenewal => "CONTROL_OWN_LAYER_RENEWAL",
         };
         serializer.serialize_str(variant)
@@ -137,6 +141,7 @@ impl<'de> serde::Deserialize<'de> for ControlOperation {
             "CONTROL_OWN_MESSAGE_COPY",
             "CONTROL_FRIEND",
             "CONTROL_AGENT_SYNC",
+            "CONTROL_BLOCK_SYNC",
             "CONTROL_OWN_LAYER_RENEWAL",
         ];
         struct GeneratedVisitor;
@@ -186,6 +191,7 @@ impl<'de> serde::Deserialize<'de> for ControlOperation {
                     "CONTROL_OWN_MESSAGE_COPY" => Ok(ControlOperation::ControlOwnMessageCopy),
                     "CONTROL_FRIEND" => Ok(ControlOperation::ControlFriend),
                     "CONTROL_AGENT_SYNC" => Ok(ControlOperation::ControlAgentSync),
+                    "CONTROL_BLOCK_SYNC" => Ok(ControlOperation::ControlBlockSync),
                     "CONTROL_OWN_LAYER_RENEWAL" => Ok(ControlOperation::ControlOwnLayerRenewal),
                     _ => Err(serde::de::Error::unknown_variant(value, FIELDS)),
                 }
