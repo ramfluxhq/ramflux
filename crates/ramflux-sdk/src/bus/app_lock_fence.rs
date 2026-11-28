@@ -22,6 +22,8 @@ pub(crate) struct Epoch {
     pub locked: bool,
     pub reason: &'static str,
     pub deadline: Option<Deadline>,
+    /// Authenticated at least once in this daemon run. A later close keeps the bit.
+    opened: bool,
 }
 impl Epoch {
     pub(crate) fn blocks_access(&self) -> bool {
@@ -30,17 +32,29 @@ impl Epoch {
     pub(crate) fn expired(&self) -> bool {
         self.deadline.as_ref().is_some_and(|deadline| deadline.remaining().is_zero())
     }
-    /// Returns (`state`, `reason`, `remaining_ms`). `reason` is `None` while armed:
+    /// True when this run authenticated the account and the app lock has since closed it.
+    /// Unlocked, armed, disabled, and a cold start that was never opened are false.
+    #[must_use]
+    pub(crate) fn engaged(&self) -> bool {
+        self.opened && self.blocks_access()
+    }
+    /// Returns (`state`, `reason`, `remaining_ms`, `engaged`). `reason` is `None` while armed:
     /// the configure reason only describes the last state transition.
-    pub(crate) fn snapshot(&self) -> (&'static str, Option<&'static str>, u64) {
+    /// `engaged` is taken from the same read as `state`, so a deadline that expires
+    /// between two samples cannot report `locked` with `engaged` false.
+    pub(crate) fn snapshot(&self) -> (&'static str, Option<&'static str>, u64, bool) {
         if self.locked {
-            return ("locked", Some(self.reason), 0);
+            return ("locked", Some(self.reason), 0, self.opened);
         }
         let Some(deadline) = &self.deadline else {
-            return ("unlocked", Some(self.reason), 0);
+            return ("unlocked", Some(self.reason), 0, false);
         };
         let remaining = deadline.remaining_ms();
-        if remaining == 0 { ("locked", Some("timeout"), 0) } else { ("armed", None, remaining) }
+        if remaining == 0 {
+            ("locked", Some("timeout"), 0, self.opened)
+        } else {
+            ("armed", None, remaining, false)
+        }
     }
 }
 #[derive(Default)]
@@ -188,6 +202,7 @@ impl Fences {
                 locked: policy.enabled,
                 reason: if policy.enabled { "cold_start" } else { "authenticated" },
                 deadline: None,
+                opened: false,
             },
         );
         if policy.enabled {
@@ -210,6 +225,10 @@ impl Fences {
         epoch.locked = is_locked && enabled;
         epoch.reason = reason;
         epoch.deadline = None;
+        // Opening the fence is this run's authentication. A close keeps the bit.
+        if !epoch.locked {
+            epoch.opened = true;
+        }
         let result = epoch.clone();
         if is_locked {
             state.observers.retain(|observer| {
@@ -222,6 +241,15 @@ impl Fences {
             });
         }
         Ok(result)
+    }
+    /// Records that this daemon run authenticated `account`. Absent epochs stay absent:
+    /// creating an unlocked epoch here would open a fence that startup never installed.
+    pub(crate) fn note_opened(&self, account: &str) -> Result<(), SdkError> {
+        let mut state = self.state.lock().map_err(|_| locked())?;
+        if let Some(epoch) = state.accounts.get_mut(account) {
+            epoch.opened = true;
+        }
+        Ok(())
     }
     pub(crate) fn deadline(
         &self,
