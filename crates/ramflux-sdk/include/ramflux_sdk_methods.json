@@ -293,6 +293,15 @@
       "bridge_allowed": true,
       "capability": "account",
       "key_export": false,
+      "name": "account.presence.note",
+      "secret_input": false,
+      "secret_output": false,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "account",
+      "key_export": false,
       "name": "account.recover.begin",
       "secret_input": true,
       "secret_output": true,
@@ -2000,6 +2009,15 @@
       "capability": "node",
       "key_export": false,
       "name": "node.set_enabled",
+      "secret_input": false,
+      "secret_output": false,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "notification",
+      "key_export": false,
+      "name": "notification.items",
       "secret_input": false,
       "secret_output": false,
       "show_once": false
