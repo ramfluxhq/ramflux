@@ -125,6 +125,34 @@ whole seconds, integer; 0 when no wait applies), `code_attempts_exhausted`
 next wait starts; 0 while a wait is active) and `code_attempts_before_exhausted`
 (attempts left before exhaustion; 0 once attempts are exhausted).
 
+The same ready body, and every `account.app_lock.changed` body, also carries
+`engaged` (boolean). It is `true` only when this daemon run authenticated the
+account and the app lock has since closed it (`manual` or `timeout`, including
+`account.lock` and `account.sign_out` while the policy is on). It is `false`
+when the account was never opened since daemon start (`cold_start`), and while
+the fence is `unlocked`, `armed`, or the policy is off. Fence admission is
+unchanged: `cold_start` still requires an unlock before the account opens.
+
+`reason` is informational. The lock epoch uses this closed set:
+
+| `reason` | Transition |
+|---|---|
+| `cold_start` | Daemon start while the policy is on. The account has not been authenticated in this run. |
+| `authenticated` | Daemon start while the policy is off, or a successful unlock (`account.unlock`, prompted unlock, recovery) while the policy is on. The fence is open. |
+| `manual` | `account.app_lock.lock`, or `account.lock` / `account.sign_out` while the policy is on. |
+| `timeout` | The lifecycle deadline reached 0 (background, `device_locked`, suspend, or a zero timeout). |
+
+`account.app_lock.configure` records `configured` and leaves the fence open.
+While a deadline is running and has not expired, `reason` is null and `state`
+is `armed`. An unreadable policy row reports `reason` `custody_unavailable`,
+`state` `unavailable`, and `engaged` false. That value is not an epoch reason.
+
+An app-locked `account.list` row carries `engaged` in both arrays. `accounts`
+is `{id, locked, engaged}` plus `display_name` when the request header names
+that account and the picker name is non-empty. `account_details` is
+`{id, state:"locked", locked, engaged}`. Rows that are not app-locked stay as
+they are.
+
 The `wrong_passphrase` refusal body carries those same two counters, read after
 the failed attempt has been counted. `reason_code` stays `wrong_passphrase`.
 After `n` counted failures the counters are `max(0, 5 - n)` and `max(0, 10 - n)`.

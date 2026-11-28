@@ -698,6 +698,9 @@ impl Supervisor {
         };
         let locking = matches!(request.method.as_str(), "account.lock" | "account.sign_out");
         if locking && self.index.app_lock_policy(&id)?.enabled {
+            if actor.is_open() {
+                self.app_fences.note_opened(&id)?;
+            }
             self.app_fences.transition(&id, true, true, "manual")?;
             self.close_app_subscriptions(&id);
             self.backup_jobs.app_lock_account(&id).await?;
