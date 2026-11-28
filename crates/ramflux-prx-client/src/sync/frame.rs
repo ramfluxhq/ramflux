@@ -181,7 +181,6 @@ fn kind_ok(kind: &str) -> bool {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireWelcome {
     #[serde(rename = "type")]
     frame_type: String,
@@ -190,7 +189,6 @@ struct WireWelcome {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireResync {
     #[serde(rename = "type")]
     frame_type: String,
@@ -198,7 +196,6 @@ struct WireResync {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireEvent {
     seq: i64,
     event_id: String,

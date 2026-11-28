@@ -184,7 +184,6 @@ fn key_ok(key: &str) -> bool {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WirePage {
     epoch: String,
     cursor: String,
@@ -196,7 +195,6 @@ struct WirePage {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireRow {
     kind: String,
     key: String,
