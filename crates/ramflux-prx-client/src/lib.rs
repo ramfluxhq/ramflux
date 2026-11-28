@@ -6,7 +6,7 @@
 //! The client talks to a PRX daemon on loopback with a bearer token. It knows
 //! nothing about ramflux accounts, custody or the bus. Every route is
 //! documented in PRX's token document (`docs/rf-contract/capability-tokens.md`
-//! at the pinned commit); unknown 2xx fields and malformed bodies fail closed.
+//! at the pinned commit). Unknown response fields are ignored; malformed known fields fail closed.
 
 #![allow(clippy::module_name_repetitions)]
 

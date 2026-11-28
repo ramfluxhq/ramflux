@@ -214,14 +214,14 @@ pub(crate) fn local_refusal(code: ApiCode) -> PrxError {
 }
 
 /// Decodes a 2xx body through the strict I-JSON decoder (duplicate names, unsafe integers,
-/// invalid UTF-8 and trailing input are refused). A wrong type or an unknown field also fails closed.
+/// invalid UTF-8 and trailing input are refused). A wrong type fails closed; unknown response
+/// fields are ignored.
 pub(crate) fn decode_ok<T: DeserializeOwned>(body: &[u8]) -> Result<T, PrxError> {
     ramflux_protocol::parse_i_json::<T>(body)
         .map_err(|_| protocol("body does not match the documented shape"))
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct CodedTop {
     error: CodedBody,
 }
@@ -484,8 +484,9 @@ mod tests {
     }
 
     #[test]
-    fn extra_fields_inside_error_are_tolerated() {
-        let body = br#"{"error":{"code":"field_invalid","message":"m","field":"prompt"}}"#;
+    fn extra_fields_in_error_and_its_envelope_are_tolerated() {
+        let body =
+            br#"{"error":{"code":"field_invalid","message":"m","field":"prompt"},"extra":1}"#;
         assert!(matches!(
             decode_api_error(400, body),
             PrxError::Api { code: ApiCode::FieldInvalid, .. }
@@ -494,11 +495,10 @@ mod tests {
 
     #[test]
     fn non_coded_bodies_fail_closed() {
-        let cases: [&[u8]; 6] = [
+        let cases: [&[u8]; 5] = [
             b"Too many requests",
             br#"{"error":"Too many pairing requests","retry_after":60}"#,
             br#"{"error":{"code":"auth_failed"}}"#,
-            br#"{"error":{"code":"auth_failed","message":"m"},"extra":1}"#,
             br#"{"error":{"code":"revision_conflict","message":"m","current_revision":"NOT-HEX"}}"#,
             &[0xff, 0xfe, 0x00],
         ];
@@ -526,21 +526,21 @@ mod tests {
     }
 
     #[derive(serde::Deserialize, Debug)]
-    #[serde(deny_unknown_fields)]
-    struct Strict {
-        #[allow(dead_code)]
+    struct KnownFields {
         ok: bool,
     }
 
     #[test]
-    fn decode_ok_refuses_unknown_top_level_field() {
+    fn decode_ok_ignores_unknown_fields_and_refuses_wrong_types() {
         let parsed: Result<serde_json::Value, _> = decode_ok(br#"{"ok":true}"#);
         assert!(parsed.is_ok(), "control: a plain object decodes");
-        assert!(matches!(
-            decode_ok::<Strict>(br#"{"ok":true,"x":1}"#),
-            Err(PrxError::Protocol { .. })
-        ));
-        assert!(matches!(decode_ok::<Strict>(br#"{"ok":"true"}"#), Err(PrxError::Protocol { .. })));
+        let extended = decode_ok::<KnownFields>(br#"{"ok":true,"x":1}"#)
+            .expect("test: unknown response fields ignored");
+        assert!(extended.ok, "unknown fields preserve known values");
+        assert!(
+            matches!(decode_ok::<KnownFields>(br#"{"ok":"true"}"#), Err(PrxError::Protocol { .. })),
+            "known fields with wrong types are still refused"
+        );
     }
 
     #[test]
