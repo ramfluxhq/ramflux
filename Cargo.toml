@@ -33,6 +33,7 @@ members = [
     "crates/ramflux-crypto",
     "crates/ramflux-mls",
     "crates/ramflux-media",
+    "crates/ramflux-webrtc",
     "crates/ramflux-storage",
     "crates/ramflux-transport",
     "crates/ramflux-sync",
@@ -65,6 +66,7 @@ ramflux-prx-client = { version = "0.2.9", path = "crates/ramflux-prx-client" }
 ramflux-crypto = { version = "0.2.9", path = "crates/ramflux-crypto" }
 ramflux-mls = { version = "0.2.9", path = "crates/ramflux-mls" }
 ramflux-media = { version = "0.2.9", path = "crates/ramflux-media" }
+ramflux-webrtc = { version = "0.2.9", path = "crates/ramflux-webrtc" }
 ramflux-storage = { version = "0.2.9", path = "crates/ramflux-storage" }
 ramflux-transport = { version = "0.2.9", path = "crates/ramflux-transport" }
 ramflux-sync = { version = "0.2.9", path = "crates/ramflux-sync" }

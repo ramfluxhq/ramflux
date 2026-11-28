@@ -1,0 +1,339 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) 2026 Span Brain
+
+//! One voice peer connection: offer/answer, sealed Opus, and a bounded shutdown.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rtc::peer_connection::sdp::{RTCSdpType, RTCSessionDescription};
+use tokio::sync::{mpsc, watch};
+use webrtc::peer_connection::PeerConnection;
+
+use crate::audio::{Decoder, Encoder, PcmFrame};
+use crate::crypto::{CallMaterial, FrameCrypto, MAX_FRAME};
+use crate::error::Error;
+use crate::factory::{TransportConfig, build, load_bps};
+use crate::stats::{Counters, Stats};
+use crate::tracks::{self, RemoteReader};
+
+const GATHER_WAIT: Duration = Duration::from_secs(5);
+const CLOSE_WAIT: Duration = Duration::from_secs(2);
+const PCM_QUEUE: usize = 32;
+/// Largest SDP this entry will accept.
+pub const MAX_SDP: usize = 64 * 1024;
+
+/// Which description a caller is applying.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DescriptionKind {
+    /// The caller's offer.
+    Offer,
+    /// The answerer's answer.
+    Answer,
+}
+
+/// An SDP description. It may contain host addresses. Callers must not log it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SessionDescription {
+    /// `"offer"` or `"answer"`.
+    pub sdp_type: String,
+    /// The SDP text.
+    pub sdp: String,
+}
+
+/// Connection and gathering names, plus the frame counters.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TransportStatus {
+    /// Peer connection state.
+    pub connection: String,
+    /// ICE gathering state.
+    pub gathering: String,
+    /// Frame counters.
+    pub counters: Counters,
+}
+
+enum Role {
+    Offerer,
+    Answerer,
+}
+
+struct Inner {
+    peer: Arc<dyn PeerConnection>,
+    local: Arc<webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample>,
+    sender: Arc<dyn webrtc::rtp_transceiver::RtpSender>,
+    ssrc: u32,
+    crypto: Arc<Mutex<FrameCrypto>>,
+    encoder: Mutex<Encoder>,
+    connection: Arc<Mutex<String>>,
+    gathering: Arc<Mutex<String>>,
+    gather: Mutex<Option<mpsc::Receiver<()>>>,
+    target_bits: Arc<std::sync::atomic::AtomicU64>,
+    stats: Arc<Stats>,
+    pcm: Mutex<mpsc::Receiver<PcmFrame>>,
+    last_frame: Mutex<Vec<u8>>,
+    cancel: watch::Sender<bool>,
+    reader: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    role: Role,
+    send_kid: u64,
+    epoch: u64,
+}
+
+/// One encrypted Opus peer connection.
+#[derive(Clone)]
+pub struct VoiceTransport {
+    inner: Arc<Inner>,
+}
+
+impl VoiceTransport {
+    /// Creates the offerer and returns its gathered SDP.
+    ///
+    /// # Errors
+    /// See [`Self::answer`].
+    pub async fn offer(
+        material: &CallMaterial,
+        config: &TransportConfig,
+    ) -> Result<(Self, SessionDescription), Error> {
+        let transport = Box::pin(Self::start(material, config, Role::Offerer)).await?;
+        let description = transport.local_description(DescriptionKind::Offer).await?;
+        Ok((transport, description))
+    }
+
+    /// Accepts an offer and returns the gathered answer.
+    ///
+    /// # Errors
+    /// The keys, the peer connection, or the SDP failed.
+    pub async fn answer(
+        material: &CallMaterial,
+        config: &TransportConfig,
+        offer: &str,
+    ) -> Result<(Self, SessionDescription), Error> {
+        let transport = Box::pin(Self::start(material, config, Role::Answerer)).await?;
+        transport.set_remote(DescriptionKind::Offer, offer).await?;
+        let description = transport.local_description(DescriptionKind::Answer).await?;
+        Ok((transport, description))
+    }
+
+    /// Applies the remote answer. Only the offerer does this.
+    ///
+    /// # Errors
+    /// This transport did not create the offer, or the SDP was rejected.
+    pub async fn complete(&self, answer: &str) -> Result<(), Error> {
+        if !matches!(self.inner.role, Role::Offerer) {
+            return Err(Error::rejected("only the offerer applies an answer"));
+        }
+        self.set_remote(DescriptionKind::Answer, answer).await
+    }
+
+    /// Encodes, seals and sends one 20 ms frame.
+    ///
+    /// # Errors
+    /// The frame, the codec, or the track failed.
+    pub async fn push_pcm(&self, frame: &PcmFrame) -> Result<Counters, Error> {
+        let target = load_bps(&self.inner.target_bits);
+        let opus = {
+            let mut encoder = lock(&self.inner.encoder)?;
+            encoder.set_target_bps(target)?;
+            encoder.encode(frame)?
+        };
+        let sealed = {
+            let mut crypto = lock(&self.inner.crypto)?;
+            crypto.seal(&opus)?
+        };
+        self.send_frame(&sealed).await?;
+        Ok(self.counters())
+    }
+
+    /// Sends an already sealed frame. Used to replay or tamper a captured frame.
+    ///
+    /// # Errors
+    /// The frame is empty or too large, or the track rejected it.
+    pub async fn push_frame(&self, frame: &[u8]) -> Result<Counters, Error> {
+        if frame.is_empty() || frame.len() > MAX_FRAME {
+            return Err(Error::rejected("sealed frame length"));
+        }
+        self.send_frame(frame).await?;
+        Ok(self.counters())
+    }
+
+    /// The next decoded frame, if one is queued.
+    ///
+    /// # Errors
+    /// The receive queue lock is poisoned.
+    pub fn take_pcm(&self) -> Result<Option<PcmFrame>, Error> {
+        let mut queue = lock(&self.inner.pcm)?;
+        match queue.try_recv() {
+            Ok(frame) => Ok(Some(frame)),
+            Err(mpsc::error::TryRecvError::Empty | mpsc::error::TryRecvError::Disconnected) => {
+                Ok(None)
+            }
+        }
+    }
+
+    /// Counters and connection names.
+    ///
+    /// # Errors
+    /// A state lock is poisoned.
+    pub fn status(&self) -> Result<TransportStatus, Error> {
+        Ok(TransportStatus {
+            connection: lock(&self.inner.connection)?.clone(),
+            gathering: lock(&self.inner.gathering)?.clone(),
+            counters: self.counters(),
+        })
+    }
+
+    /// The last sealed frame that was written, if it fits the cap.
+    ///
+    /// # Errors
+    /// The frame lock is poisoned.
+    pub fn last_frame(&self) -> Result<Option<Vec<u8>>, Error> {
+        let frame = lock(&self.inner.last_frame)?;
+        if frame.is_empty() { Ok(None) } else { Ok(Some(frame.clone())) }
+    }
+
+    /// Closes the peer connection and stops the reader within [`CLOSE_WAIT`].
+    ///
+    /// # Errors
+    /// The peer connection failed to close. The reader is still aborted.
+    pub async fn close(&self) -> Result<(), Error> {
+        let _ = self.inner.cancel.send(true);
+        let close = self.inner.peer.close().await;
+        let handle = self.inner.reader.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(handle) = handle {
+            handle.abort();
+            let _ = tokio::time::timeout(CLOSE_WAIT, handle).await;
+        }
+        close.map_err(Error::from)
+    }
+
+    async fn start(
+        material: &CallMaterial,
+        config: &TransportConfig,
+        role: Role,
+    ) -> Result<Self, Error> {
+        let crypto = FrameCrypto::install(material)?;
+        let send_kid = crypto.send_kid();
+        let epoch = crypto.epoch();
+        let built = Box::pin(build(config)).await?;
+        let (pcm_tx, pcm_rx) = mpsc::channel(PCM_QUEUE);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let stats = Arc::new(Stats::new());
+        let decoder = Arc::new(Mutex::new(Decoder::new()?));
+        let crypto = Arc::new(Mutex::new(crypto));
+        let reader = tokio::spawn(tracks::read_remote(RemoteReader {
+            tracks: built.remote_rx,
+            crypto: Arc::clone(&crypto),
+            decoder,
+            pcm: pcm_tx,
+            stats: Arc::clone(&stats),
+            cancel: cancel_rx,
+        }));
+        let encoder = Encoder::new()?;
+        Ok(Self {
+            inner: Arc::new(Inner {
+                peer: built.peer,
+                local: built.local,
+                sender: built.sender,
+                ssrc: built.ssrc,
+                crypto,
+                encoder: Mutex::new(encoder),
+                connection: built.connection,
+                gathering: built.gathering,
+                gather: Mutex::new(Some(built.gather_rx)),
+                target_bits: built.target_bits,
+                stats,
+                pcm: Mutex::new(pcm_rx),
+                last_frame: Mutex::new(Vec::new()),
+                cancel: cancel_tx,
+                reader: Mutex::new(Some(reader)),
+                role,
+                send_kid,
+                epoch,
+            }),
+        })
+    }
+
+    fn counters(&self) -> Counters {
+        self.inner.stats.snapshot(
+            load_bps(&self.inner.target_bits),
+            self.inner.send_kid,
+            self.inner.epoch,
+        )
+    }
+
+    async fn local_description(&self, kind: DescriptionKind) -> Result<SessionDescription, Error> {
+        let created = match kind {
+            DescriptionKind::Offer => self.inner.peer.create_offer(None).await?,
+            DescriptionKind::Answer => self.inner.peer.create_answer(None).await?,
+        };
+        self.inner.peer.set_local_description(created).await?;
+        self.wait_gather().await;
+        let Some(description) = self.inner.peer.local_description().await else {
+            return Err(Error::rejected("local description is missing"));
+        };
+        Ok(SessionDescription { sdp_type: description.sdp_type.to_string(), sdp: description.sdp })
+    }
+
+    async fn wait_gather(&self) {
+        let receiver = lock(&self.inner.gather).ok().and_then(|mut slot| slot.take());
+        let Some(mut receiver) = receiver else {
+            return;
+        };
+        let _ = tokio::time::timeout(GATHER_WAIT, receiver.recv()).await;
+    }
+
+    async fn set_remote(&self, kind: DescriptionKind, sdp: &str) -> Result<(), Error> {
+        if sdp.is_empty() || sdp.len() > MAX_SDP {
+            return Err(Error::rejected("sdp length"));
+        }
+        let description = match kind {
+            DescriptionKind::Offer => RTCSessionDescription::offer(sdp.to_owned())?,
+            DescriptionKind::Answer => RTCSessionDescription::answer(sdp.to_owned())?,
+        };
+        if description.sdp_type != expected_type(kind) {
+            return Err(Error::rejected("sdp type"));
+        }
+        self.inner.peer.set_remote_description(description).await?;
+        Ok(())
+    }
+
+    async fn send_frame(&self, frame: &[u8]) -> Result<(), Error> {
+        tracks::write_sealed(&self.inner.local, &self.inner.sender, self.inner.ssrc, frame).await?;
+        if let Ok(mut slot) = self.inner.last_frame.lock() {
+            slot.clear();
+            slot.extend_from_slice(frame);
+        }
+        Stats::add(&self.inner.stats.sent);
+        Ok(())
+    }
+}
+
+impl Drop for VoiceTransport {
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.inner) > 1 {
+            return;
+        }
+        let _ = self.inner.cancel.send(true);
+        if let Ok(mut slot) = self.inner.reader.lock()
+            && let Some(handle) = slot.take()
+        {
+            handle.abort();
+        }
+        let peer = Arc::clone(&self.inner.peer);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = peer.close().await;
+            });
+        }
+    }
+}
+
+fn expected_type(kind: DescriptionKind) -> RTCSdpType {
+    match kind {
+        DescriptionKind::Offer => RTCSdpType::Offer,
+        DescriptionKind::Answer => RTCSdpType::Answer,
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, Error> {
+    mutex.lock().map_err(|_| Error::Poisoned)
+}

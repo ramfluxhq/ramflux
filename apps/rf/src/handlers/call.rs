@@ -48,6 +48,9 @@ pub(crate) async fn handle_call(socket: PathBuf, command: CallCommand) -> Result
             &bus.request(Some(selector.account), "call", "call.list", serde_json::json!({}))
                 .await?,
         ),
+        CallAction::Transport(transport) => {
+            super::call_transport::handle(&mut bus, transport).await
+        }
         CallAction::Hangup(hangup) => {
             let request = LocalBusCallHangupRequest { call_id: hangup.call };
             print_json(

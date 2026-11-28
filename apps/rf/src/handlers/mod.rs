@@ -12,6 +12,7 @@ pub(crate) mod agent;
 pub(crate) mod attachment;
 pub(crate) mod bot;
 pub(crate) mod call;
+mod call_transport;
 #[cfg(unix)]
 pub(crate) mod centre;
 pub(crate) mod contact;

@@ -26,6 +26,9 @@ pub(crate) async fn dispatch(
     let account_id = request_account_id(request)?;
     let account = local_bus_account_mut(state, account_id)?;
     recover(account)?;
+    if request.method.starts_with("call.transport.") {
+        return call_transport::dispatch(account, request).await;
+    }
     if request.method.starts_with("call.media.") {
         return call_media::dispatch(account, request);
     }
@@ -229,6 +232,8 @@ fn media(account: &mut LocalBusAccountState, id: &str) -> Result<LocalBusDispatc
 }
 #[path = "call_media.rs"]
 mod call_media;
+#[path = "call_transport.rs"]
+mod call_transport;
 #[path = "call_driver.rs"]
 mod driver;
 pub(crate) use driver::background::pass as signaling_pass;
