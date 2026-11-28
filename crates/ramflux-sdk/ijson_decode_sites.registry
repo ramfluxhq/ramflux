@@ -422,6 +422,8 @@ crates/ramflux-sdk/src/client/layer_renewal.rs | receive_own_layer_renewal | 1 |
 crates/ramflux-sdk/src/attachment_send/handles.rs | export | 1 | E | excluded=local bus request body; SDK authorizes the account before any attachment admission
 crates/ramflux-sdk/src/attachment_send/import_journal.rs | decode | 1 | E | excluded=account-local import record in the encrypted account DB; not signed Envelope/Ack/Nack ingress
 crates/ramflux-sdk/src/attachment_send/import_journal.rs | load_binding | 1 | E | excluded=account-local operation binding in the encrypted account DB; not signed Envelope/Ack/Nack ingress
+crates/ramflux-sdk/src/bus/dispatch/call_media.rs | parse | 1 | E | excluded=typed closed call.media body from the in-process host; no signed envelope is admitted here
+crates/ramflux-sdk/src/c_abi/v2/media.rs | bind_open | 1 | E | excluded=completion JSON written by this SDK execute path for its own open; no signed envelope is admitted here
 crates/ramflux-sdk/src/c_abi/v2/diag.rs | ramflux_v2_diag_init | 1 | E | excluded=local host diagnostics config, size-capped, no message Envelope/Ack/Nack ingress; only registered keys survive
 crates/ramflux-sdk/src/c_abi/v2/diag.rs | ramflux_v2_diag_init | 2 | E | excluded=typed projection of the already-sanitized local diagnostics config; no message Envelope/Ack/Nack ingress
 crates/ramflux-sdk/src/c_abi/v2/diag.rs | ramflux_v2_diag_write | 1 | E | excluded=local host diagnostics record, size-capped and validated against the field registry; no message Envelope/Ack/Nack ingress
