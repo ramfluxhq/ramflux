@@ -232,6 +232,7 @@ pub(super) async fn apply(
                 now,
             )?;
             directory::settle_local_intent(db, &prepared.root, &status, now)?;
+            let submit = matches!(purpose, Purpose::Submit);
             if let Purpose::Draft { change } = purpose {
                 let draft = directory::prepare_username_draft(
                     prepared.pin,
@@ -243,10 +244,35 @@ pub(super) async fn apply(
                 )?;
                 Ok(local_bus_ok(serde_json::json!({"draft":draft, "status":status})))
             } else {
+                if submit {
+                    fan_submitted_name(state, id).await;
+                }
                 Ok(local_bus_ok(serde_json::to_value(status)?))
             }
         }
     }
+}
+
+async fn fan_submitted_name(state: &mut LocalBusDaemonState, id: &str) {
+    let now_ms = crate::push_keyset::unix_millis_now().unwrap_or(0);
+    if now_ms == 0 {
+        return;
+    }
+    let Ok(account) = super::dispatch::local_bus_account_mut(state, id) else {
+        return;
+    };
+    let name = account
+        .client
+        .born_v3_account
+        .as_ref()
+        .map(|native| native.record().body.profile.display_name.clone())
+        .unwrap_or_default();
+    let mut runtime_slot = None;
+    let Ok(runtime) = account.client.mls_runtime(&mut runtime_slot) else {
+        return;
+    };
+    let engine = crate::mls::group::GroupEngine::new(&account.client, runtime);
+    let _ = engine.fan_self_name(&name, now_ms).await;
 }
 
 pub(crate) async fn dispatch(
@@ -257,5 +283,5 @@ pub(crate) async fn dispatch(
     let deadline = tokio::time::Instant::now() + super::runtime_limits::COMMAND_DEADLINE
         - std::time::Duration::from_secs(1);
     let result = prepared.exchange(deadline).await?;
-    apply(state, request_account_id(request)?, prepared, result).await
+    Box::pin(apply(state, request_account_id(request)?, prepared, result)).await
 }

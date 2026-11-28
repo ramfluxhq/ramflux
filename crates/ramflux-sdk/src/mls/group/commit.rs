@@ -31,11 +31,11 @@ pub(crate) struct Receipt {
     pub appended_at_ms: u64,
 }
 
-struct QueuedJoin {
-    p: [u8; 32],
-    join_pk_id: [u8; 32],
-    key_package: Vec<u8>,
-    sealed: Vec<u8>,
+pub(crate) struct QueuedJoin {
+    pub p: [u8; 32],
+    pub join_pk_id: [u8; 32],
+    pub key_package: Vec<u8>,
+    pub sealed: Vec<u8>,
 }
 
 pub(crate) struct SealedCommit {
@@ -349,6 +349,7 @@ pub(crate) fn seal_application(
     plaintext: &[u8],
     secret: &TokenSecret,
     del_hash: Option<[u8; 32]>,
+    tags: [[u8; 16]; TAG_SLOTS],
 ) -> Result<Vec<u8>, SdkError> {
     let mut header = header_of(
         group,
@@ -358,6 +359,7 @@ pub(crate) fn seal_application(
         Vec::new(),
         None,
         del_hash,
+        tags,
     );
     let aad = header.aad_bytes();
     let output = parts
@@ -390,6 +392,7 @@ pub(crate) fn seal_commit(
         vec![added_p],
         None,
         None,
+        [[0u8; 16]; TAG_SLOTS],
     );
     let aad = header.aad_bytes();
     let output = parts
@@ -449,16 +452,27 @@ pub(crate) async fn admit(
     parts: &Parts<'_>,
     group: &mut GroupRow,
     key_package: &[u8],
-    added_p: [u8; 32],
+    opened: &super::join::OpenedRoster,
     now_ms: u64,
 ) -> Result<u64, SdkError> {
-    let plain = padded(roster_bytes(&added_p))?;
+    let added_p = opened.p;
+    let before = roster_leaves(parts, &group.group_id)?;
+    let plain = padded(roster_state(opened))?;
     let mut one =
         take(parts.store, group, &parts.root, TokenBucket::Commit, 1, now_ms, &group.owner_seed)
             .await?;
     let secret = one.pop().ok_or_else(|| fail("rate_limited", "commit"))?;
     let state_id = random_bytes::<16>()?;
-    let state = seal_application(parts, group, EnvKind::State, state_id, &plain, &secret, None)?;
+    let state = seal_application(
+        parts,
+        group,
+        EnvKind::State,
+        state_id,
+        &plain,
+        &secret,
+        None,
+        [[0u8; 16]; TAG_SLOTS],
+    )?;
     remember_outbox(parts.store, group, state.clone(), "state")?;
     let _state_receipt = submit(parts, group, &state, "commit", now_ms).await?;
     parts.store.clear_outbox(&group.group_id)?;
@@ -482,6 +496,8 @@ pub(crate) async fn admit(
         group.own_leaf = status.own_leaf;
         group.epoch = status.epoch;
     }
+    let _ = super::join::remember_roster(parts.store, &group.group_id, opened);
+    let _ = assign_added_leaves(parts, &group.group_id, &[added_p], &before);
     parts.store.put_group_merged(group)?;
     Ok(receipt.log_seq)
 }
@@ -546,7 +562,14 @@ pub(crate) async fn elect(
             push_warning(group, "host_unusual");
             continue;
         }
-        admit(parts, group, &row.key_package, added, now_ms).await?;
+        if parts.store.bans(&group.group_id)?.contains(&opened.p) {
+            continue;
+        }
+        let declined = parts.store.declined(&group.group_id)?;
+        if declined.iter().any(|item| item == &b64(&opened.p)) {
+            continue;
+        }
+        admit(parts, group, &row.key_package, &opened, now_ms).await?;
         return Ok(());
     }
     parts.store.put_group_merged(group)?;
@@ -619,6 +642,7 @@ fn header_of(
     added_p: Vec<[u8; 32]>,
     welcome_ref: Option<[u8; 32]>,
     del_hash: Option<[u8; 32]>,
+    tags: [[u8; 16]; TAG_SLOTS],
 ) -> EnvHeader {
     EnvHeader {
         group_id: group.group_id,
@@ -626,7 +650,7 @@ fn header_of(
         epoch: group.epoch,
         post_id,
         bucket: kind.token_bucket(),
-        tags: [[0u8; 16]; TAG_SLOTS],
+        tags,
         del_hash,
         blob_ref: None,
         welcome_ref,
@@ -637,10 +661,62 @@ fn header_of(
     }
 }
 
-fn roster_bytes(p: &[u8; 32]) -> Vec<u8> {
-    let mut enc = LgWriter::default();
-    enc.u8(1).fixed(p);
-    enc.finish()
+fn roster_state(opened: &super::join::OpenedRoster) -> Vec<u8> {
+    let anchor = super::join::credential_anchor(&opened.credential).unwrap_or_default();
+    serde_json::json!({
+        "kind": "roster",
+        "p": b64(&opened.p),
+        "anchor": anchor,
+        "self_name": opened.self_name,
+        "role": opened.role,
+        "ai": opened.ai_flag == 1,
+        "mention": b64(&opened.mention_key),
+    })
+    .to_string()
+    .into_bytes()
+}
+
+pub(crate) fn roster_leaves(parts: &Parts<'_>, group_id: &[u8; 32]) -> Result<Vec<u32>, SdkError> {
+    Ok(parts.store.roster(group_id)?.into_iter().filter_map(|row| row.leaf).collect())
+}
+
+pub(crate) fn assign_added_leaves(
+    parts: &Parts<'_>,
+    group_id: &[u8; 32],
+    added: &[[u8; 32]],
+    before: &[u32],
+) -> Result<(), SdkError> {
+    if added.is_empty() {
+        return Ok(());
+    }
+    let status = parts.mls.status(group_id).map_err(SdkError::from)?;
+    let fresh: Vec<u32> = status
+        .members
+        .iter()
+        .map(|member| member.leaf)
+        .filter(|leaf| !before.contains(leaf))
+        .collect();
+    if fresh.len() != added.len() {
+        return Ok(());
+    }
+    let mut rows = parts.store.roster(group_id)?;
+    for (p, leaf) in added.iter().zip(fresh) {
+        if let Some(row) = rows.iter_mut().find(|row| row.p == *p) {
+            row.leaf = Some(leaf);
+        } else {
+            rows.push(super::store::RosterEntry {
+                p: *p,
+                anchor: String::new(),
+                self_name: None,
+                role: 0,
+                ai_flag: 0,
+                mention_key: [0; 32],
+                devices: Vec::new(),
+                leaf: Some(leaf),
+            });
+        }
+    }
+    parts.store.put_roster(group_id, &rows)
 }
 
 pub(crate) fn padded(raw: Vec<u8>) -> Result<Vec<u8>, SdkError> {
@@ -667,7 +743,7 @@ fn join_key_known(
     })
 }
 
-fn open_with_keys(
+pub(crate) fn open_with_keys(
     group: &GroupRow,
     retired: &[RetiredJoinSk],
     sealed: &[u8],
@@ -688,7 +764,7 @@ fn open_with_keys(
     Err(fail("host_unusual", "join key"))
 }
 
-fn parse_pending(bytes: &[u8]) -> Result<Vec<QueuedJoin>, SdkError> {
+pub(crate) fn parse_pending(bytes: &[u8]) -> Result<Vec<QueuedJoin>, SdkError> {
     let mut dec = LgReader::new(bytes);
     let count = dec.u32().map_err(|error| fail("bad_request", error.to_string()))?;
     if count > 100 {
@@ -706,4 +782,23 @@ fn parse_pending(bytes: &[u8]) -> Result<Vec<QueuedJoin>, SdkError> {
     }
     finish_dec(&dec)?;
     Ok(rows)
+}
+
+pub(crate) async fn fetch_pending(
+    parts: &Parts<'_>,
+    group: &GroupRow,
+) -> Result<Vec<QueuedJoin>, SdkError> {
+    let signed = SignedReq::sign("join.pending", &group.group_id, &group.owner_seed, Vec::new());
+    let reply = ident_call(
+        &group.host_node_id,
+        &parts.root,
+        group.group_id,
+        "join.pending",
+        &signed.encode(),
+    )
+    .await?;
+    if reply.status != "ok" {
+        return Err(fail(status_code(&reply.status), reply.status));
+    }
+    parse_pending(&reply_bytes(&reply)?)
 }

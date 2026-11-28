@@ -195,6 +195,10 @@ impl AccountRuntime {
             super::super::actor::PrivateCommand::CardSweep => {
                 crate::client::surface::card_session::sweep_closed(&self.id);
             }
+            super::super::actor::PrivateCommand::DropGroupRoutes { reply } => {
+                let result = self.drop_group_routes_now().await;
+                let _ = reply.send(result);
+            }
             super::super::actor::PrivateCommand::AuthorizeBackup { generation, reply } => {
                 let result = self.authorize_backup(generation);
                 let _ = reply.send(result);
@@ -222,6 +226,19 @@ impl AccountRuntime {
         }
         Ok(())
     }
+
+    async fn drop_group_routes_now(&mut self) -> Result<(), SdkError> {
+        let account = self
+            .state
+            .accounts
+            .get_mut(&self.id)
+            .ok_or_else(|| SdkError::AccountNotOpen(self.id.clone()))?;
+        let mut runtime_slot = None;
+        let runtime = account.client.mls_runtime(&mut runtime_slot)?;
+        let engine = crate::mls::group::GroupEngine::new(&account.client, runtime);
+        engine.delete_routes_before_remove().await
+    }
+
     pub(super) async fn apply(&mut self, command: AccountCommand) -> Result<bool, SdkError> {
         #[cfg(test)]
         let direct_component = command.admission.is_none() && command.private.is_none();

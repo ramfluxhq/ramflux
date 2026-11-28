@@ -275,6 +275,9 @@ fn reject_private(private: PrivateCommand) {
             let _ = reply.send(Err(error));
         }
         PrivateCommand::CardSweep => {}
+        PrivateCommand::DropGroupRoutes { reply } => {
+            let _ = reply.send(Err(error));
+        }
         PrivateCommand::AuthorizeBackup { reply, .. } => {
             let _ = reply.send(Err(error));
         }

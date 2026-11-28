@@ -141,7 +141,7 @@ pub(crate) async fn dispatch_local_bus_request(
     connection: &mut LocalBusConnectionState,
 ) -> Result<LocalBusDispatchResult, SdkError> {
     if request.method != "message.submit" {
-        return dispatch_routed_request(request, state, connection).await;
+        return Box::pin(dispatch_routed_request(request, state, connection)).await;
     }
     // Diagnostics: one correlation id per send (the caller's trace id, or a fresh one).
     let cid = request
@@ -150,7 +150,7 @@ pub(crate) async fn dispatch_local_bus_request(
         .filter(|id| crate::diag::events::valid_cid(id))
         .unwrap_or_else(crate::diag::events::new_cid);
     crate::diag::events::send_submit(&cid);
-    let result = dispatch_routed_request(request, state, connection).await;
+    let result = Box::pin(dispatch_routed_request(request, state, connection)).await;
     crate::diag::events::send_finish(&cid, &request.method, result.as_ref().err());
     result
 }
@@ -190,7 +190,7 @@ async fn dispatch_routed_request(
         | "username.status"
         | "username.resolve"
         | "username.contact.add"
-        | "profile.update" => super::username_directory::dispatch(request, state).await,
+        | "profile.update" => Box::pin(super::username_directory::dispatch(request, state)).await,
         method if method.starts_with("node.") => {
             crate::bus::dispatch::node::dispatch_node_bus_request(request, state).await
         }
@@ -262,6 +262,9 @@ async fn dispatch_local_bus_remainder(
             crate::bus::dispatch::residue::dispatch_residue(request, state)
         }
         method if method.starts_with("agent.") => dispatch_agent_methods(request, state).await,
+        method if method.starts_with("group.") => {
+            Box::pin(super::dispatch::group::dispatch(request, state, connection)).await
+        }
         other => Err(SdkError::LocalBus(format!("unsupported local bus method: {other}"))),
     }
 }

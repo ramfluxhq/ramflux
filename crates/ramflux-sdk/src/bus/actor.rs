@@ -83,6 +83,10 @@ pub(super) enum PrivateCommand {
     },
     /// Drop the card sessions of bus connections that closed. Fire and forget.
     CardSweep,
+    /// Best-effort `route.delete` for every joined group before the account is erased.
+    DropGroupRoutes {
+        reply: oneshot::Sender<Result<(), SdkError>>,
+    },
     AuthorizeBackup {
         generation: i64,
         reply: oneshot::Sender<Result<(), SdkError>>,
@@ -340,6 +344,12 @@ impl AccountActor {
     ) -> Result<ramflux_storage::WrappedAccountDbKey, SdkError> {
         let (reply, response) = oneshot::channel();
         self.send_private(PrivateCommand::SilentDeviceWrap { reply })?;
+        response.await.map_err(|_| stopped())?
+    }
+
+    pub(super) async fn drop_group_routes(&self) -> Result<(), SdkError> {
+        let (reply, response) = oneshot::channel();
+        self.send_private(PrivateCommand::DropGroupRoutes { reply })?;
         response.await.map_err(|_| stopped())?
     }
 

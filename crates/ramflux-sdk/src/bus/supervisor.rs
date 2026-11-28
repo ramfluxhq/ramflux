@@ -881,6 +881,7 @@ impl Supervisor {
             // Only an account that is open already holds its keys; a locked one is never opened
             // here, and then no network call is made.
             if actor.is_open() {
+                let _ = actor.drop_group_routes().await;
                 self.clear_push_route_for_remove(&id, &actor).await;
             }
             self.lock_account_session(&id).await?;
