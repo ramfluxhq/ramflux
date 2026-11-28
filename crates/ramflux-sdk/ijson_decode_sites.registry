@@ -361,6 +361,7 @@ crates/ramflux-sdk/src/gateway/session_push.rs | direct_frame | 1 | A | strict=p
 crates/ramflux-sdk/src/gateway/session_push.rs | from_bytes | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/gateway/session_push.rs | from_bytes | 2 | E | excluded=establishment echo; the key set document inside is verified by push_keyset offer before use
 crates/ramflux-sdk/src/gateway/session_push.rs | route | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
+crates/ramflux-sdk/src/node/discovery.rs | fetch_builtin_key_rotation | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure; strict=parse_i_json
 crates/ramflux-sdk/src/node/discovery.rs | fetch_client_record | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/node/probe.rs | app_challenge | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/node/store.rs | load | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
