@@ -20,6 +20,16 @@ pub(crate) fn client_suspended() -> SdkError {
     }
 }
 
+/// Refusal for suspend while a call is live or pending. Maps to C ABI `AccountBusy` (18).
+#[cfg(feature = "c-abi")]
+pub(crate) fn live_call_refused() -> SdkError {
+    SdkError::LocalBusRefused {
+        code: "LiveCallActive".into(),
+        message: "a call is live or pending".into(),
+        body: Box::new(serde_json::Value::Null),
+    }
+}
+
 impl super::LocalBusConfig {
     /// Resume-only wait for the data root lock: retries the kernel lock for up to `wait`
     /// (capped at five seconds) and never asks the holder to yield, unlike `session_lease`.
@@ -33,6 +43,17 @@ impl super::LocalBusConfig {
 
 #[cfg(feature = "c-abi")]
 impl Supervisor {
+    /// Probe every account for a live or pending call, in the account writers' command order.
+    pub(super) async fn live_call_busy(&self) -> Result<bool, SdkError> {
+        let accounts = self.accounts.borrow().values().cloned().collect::<Vec<_>>();
+        for actor in &accounts {
+            if actor.live_call_probe().await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub(super) async fn suspend_for_background(&self) -> Result<(), SdkError> {
         let control = self.app_control.lock().await;
         if self.config.background.load(Ordering::Acquire) && self.root_lease.borrow().is_none() {
@@ -52,6 +73,12 @@ impl Supervisor {
             // Keep admission fenced until every owner has been reopened.
             drop(control);
             let rollback = self.resume_for_background().await;
+            // A call admitted after the probe refused the release: that is busy, not a failure.
+            if rollback.is_ok()
+                && matches!(&error, SdkError::LocalBusRefused { code, .. } if code == "LiveCallActive")
+            {
+                return Err(error);
+            }
             return Err(SdkError::LocalBusRefused {
                 code: "SuspendFailed".into(),
                 message: "suspend failed; call resume to recover".into(),
@@ -124,5 +151,21 @@ impl Supervisor {
         };
         *self.root_lease.borrow_mut() = Some(lease);
         Ok(())
+    }
+}
+
+#[cfg(feature = "c-abi")]
+impl Supervisor {
+    /// Reconcile every account's media session; the in-process loop calls this on a short tick.
+    pub(super) async fn media_tick(&self) -> Result<(), SdkError> {
+        let accounts = self.accounts.borrow().values().cloned().collect::<Vec<_>>();
+        // One failing account must not skip the others: tick all, report the first error.
+        let mut first_error = None;
+        for actor in &accounts {
+            if let Err(error) = actor.media_tick().await {
+                first_error.get_or_insert(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
     }
 }
