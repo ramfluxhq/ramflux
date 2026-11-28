@@ -253,7 +253,7 @@ fn collapse_for_class(
         (WakeClass::CallWake | WakeClass::Test | WakeClass::Clear, None) => Ok(None),
         (WakeClass::CallWake | WakeClass::Test, Some(_)) => {
             Err(ProviderBuildError::UnexpectedCollapseKey)
-        },
+        }
     }
 }
 
