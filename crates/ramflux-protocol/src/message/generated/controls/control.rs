@@ -11,7 +11,7 @@ pub struct Control {
     pub operation: i32,
     #[prost(
         oneof = "control::Payload",
-        tags = "16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 34, 35"
+        tags = "16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35"
     )]
     pub payload: ::core::option::Option<control::Payload>,
 }
@@ -53,7 +53,8 @@ pub mod control {
         Friend(super::FriendControl),
         #[prost(message, tag = "32")]
         AgentSync(super::AgentHostPacket),
-        /// Tag 33 is reserved by a parked branch; own layer renewal takes the next free tag.
+        #[prost(message, tag = "33")]
+        BlockSync(super::BlockDecisionSync),
         #[prost(message, tag = "34")]
         OwnLayerRenewal(super::OwnLayerRenewal),
         /// Private own-device label. Never a field of the public device set.
@@ -133,6 +134,9 @@ impl serde::Serialize for Control {
                 control::Payload::AgentSync(v) => {
                     struct_ser.serialize_field("agentSync", v)?;
                 }
+                control::Payload::BlockSync(v) => {
+                    struct_ser.serialize_field("blockSync", v)?;
+                }
                 control::Payload::OwnLayerRenewal(v) => {
                     struct_ser.serialize_field("ownLayerRenewal", v)?;
                 }
@@ -183,6 +187,8 @@ impl<'de> serde::Deserialize<'de> for Control {
             "friend",
             "agent_sync",
             "agentSync",
+            "block_sync",
+            "blockSync",
             "own_layer_renewal",
             "ownLayerRenewal",
             "own_device_label",
@@ -208,6 +214,7 @@ impl<'de> serde::Deserialize<'de> for Control {
             OwnMessageCopy,
             Friend,
             AgentSync,
+            BlockSync,
             OwnLayerRenewal,
             OwnDeviceLabel,
         }
@@ -263,6 +270,7 @@ impl<'de> serde::Deserialize<'de> for Control {
                             }
                             "friend" => Ok(GeneratedField::Friend),
                             "agentSync" | "agent_sync" => Ok(GeneratedField::AgentSync),
+                            "blockSync" | "block_sync" => Ok(GeneratedField::BlockSync),
                             "ownLayerRenewal" | "own_layer_renewal" => {
                                 Ok(GeneratedField::OwnLayerRenewal)
                             }
@@ -443,6 +451,14 @@ impl<'de> serde::Deserialize<'de> for Control {
                             payload__ = map_
                                 .next_value::<::std::option::Option<_>>()?
                                 .map(control::Payload::AgentSync);
+                        }
+                        GeneratedField::BlockSync => {
+                            if payload__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("blockSync"));
+                            }
+                            payload__ = map_
+                                .next_value::<::std::option::Option<_>>()?
+                                .map(control::Payload::BlockSync);
                         }
                         GeneratedField::OwnLayerRenewal => {
                             if payload__.is_some() {

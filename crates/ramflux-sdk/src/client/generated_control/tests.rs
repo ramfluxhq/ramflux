@@ -153,6 +153,13 @@ fn samples() -> Result<Vec<Control>, SdkError> {
         agent_sync()?,
         own_layer_renewal()?,
         own_device_label()?,
+        control_from_payload(control::Payload::BlockSync(
+            ramflux_protocol::message::BlockDecisionSync {
+                owner_anchor: "owner".into(),
+                source: Some(author()),
+                decisions: Vec::new(),
+            },
+        ))?,
     ])
 }
 
@@ -293,11 +300,11 @@ fn friend() -> Result<Control, SdkError> {
 }
 
 fn round_trip_all_operations() -> TestResult {
-    assert_eq!(CONTROLS.len(), 19);
+    assert_eq!(CONTROLS.len(), 20);
     let operations: BTreeSet<u32> = CONTROLS.iter().map(|binding| binding.operation).collect();
     let tags: BTreeSet<u32> = CONTROLS.iter().map(|binding| binding.tag).collect();
-    assert_eq!(operations, (1..=19).collect());
-    assert_eq!(tags, (16..=32).chain([34, 35]).collect());
+    assert_eq!(operations, (1..=20).collect());
+    assert_eq!(tags, (16..=35).collect());
     let mut events = stream();
     let mut seen = BTreeSet::new();
     for (index, control) in samples()?.into_iter().enumerate() {

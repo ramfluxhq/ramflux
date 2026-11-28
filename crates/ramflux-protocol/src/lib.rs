@@ -6,11 +6,13 @@ pub mod account_reach;
 pub mod agent_profile;
 pub mod attachment_wire;
 
+pub mod builtin_key_rotation;
 mod canonical_json;
 pub mod client_discovery;
 pub mod custody;
 pub mod large_attachment;
 pub mod message;
+pub use builtin_key_rotation::*;
 pub use client_discovery::*;
 pub mod a2ui;
 mod core_types;

@@ -34,6 +34,7 @@ mod authored_delete;
 mod authored_send;
 #[cfg(test)]
 mod authored_send_owner_tests;
+pub(crate) mod block_sync;
 pub(crate) mod delivery_receipts;
 pub mod dm;
 pub mod dm_session;

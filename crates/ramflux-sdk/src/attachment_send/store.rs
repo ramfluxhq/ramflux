@@ -474,7 +474,7 @@ impl Store {
         let need = budget::prepare_bytes(len)?;
         budget::reserve_disk(&self.root, need)?;
         row.charged = need;
-        if let Err(error) = self.copy_body(row, &mut file) {
+        if let Err(error) = self.copy_body(row, &mut file, len) {
             Self::release_charge(row);
             let _ = fs::remove_dir_all(self.dir(&row.prepare_id));
             return Err(error);
@@ -482,18 +482,21 @@ impl Store {
         Ok(())
     }
 
-    fn copy_body(&self, row: &mut Row, file: &mut File) -> Result<(), Refusal> {
-        let mut offset = 0_u64;
-        let cap = usize::try_from(CHUNK).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
-        let mut buf = vec![0_u8; cap];
-        loop {
-            let n = file.read(&mut buf).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
-            if n == 0 {
-                return Ok(());
-            }
-            accept(&self.dir(&row.prepare_id), row, offset, &buf[..n])?;
-            offset += u64::try_from(n).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+    fn copy_body(&self, row: &mut Row, file: &mut File, length: u64) -> Result<(), Refusal> {
+        // No progress is admitted until begin saves the row. Copy the bounded
+        // source once and fsync once, rather than fsyncing every network-sized
+        // chunk while holding the account actor.
+        let plain = self.dir(&row.prepare_id).join("plain.bin");
+        let mut output = File::create(&plain).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+        let copied = std::io::copy(&mut file.take(length.saturating_add(1)), &mut output)
+            .map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+        if copied != length {
+            return Err(Refusal::new(CODE_STREAM_OFFSET));
         }
+        output.sync_all().map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+        sync_parent(&plain)?;
+        row.accepted_through = copied;
+        Ok(())
     }
 
     /// # Errors

@@ -67,7 +67,7 @@ pub enum BuildCommit {
 /// Spawn and live-child caps from `GET /api/capabilities`. `None` means the daemon sets no cap.
 /// This client records the caps and does not enforce them.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
-#[serde(deny_unknown_fields, default)]
+#[serde(default)]
 pub struct LimitsFacts {
     /// Maximum children one spawn batch may start.
     pub spawn_batch_max: Option<u64>,
@@ -131,7 +131,6 @@ pub fn require(caps: &Capabilities, token: &str) -> Result<(), PrxError> {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireCapabilities {
     prx_version: String,
     commit: String,
@@ -195,12 +194,13 @@ mod tests {
     }
 
     #[test]
-    fn malformed_commit_and_extra_fields_fail_closed() {
-        for bad in [
-            body("EAF91764C566267EB579436C82C5CD3B445DD7BF", ""),
-            body("eaf9176", ""),
-            body(SHA, r#","limits":{}"#),
-        ] {
+    fn malformed_commit_fails_closed_and_extra_fields_are_ignored() {
+        let extended =
+            body(SHA, r#","limits":{},"limits_facts":{"spawn_batch_max":2,"future_limit":3}"#);
+        let caps = Capabilities::from_body(extended.as_bytes())
+            .expect("test: unknown capability and limits facts fields ignored");
+        assert_eq!(caps.limits_facts.spawn_batch_max, Some(2), "known limit is preserved");
+        for bad in [body("EAF91764C566267EB579436C82C5CD3B445DD7BF", ""), body("eaf9176", "")] {
             assert!(
                 matches!(Capabilities::from_body(bad.as_bytes()), Err(PrxError::Protocol { .. })),
                 "malformed capabilities body must be refused: {bad}"

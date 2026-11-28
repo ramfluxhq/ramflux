@@ -480,6 +480,10 @@ impl RamfluxClient {
             self.apply_generated_object_revoke(opened, entry, identity, revoke, bytes)?;
         } else if let Some(g::control::Payload::AgentSync(packet)) = control.payload.as_ref() {
             self.apply_generated_agent_sync(opened, entry, packet)?;
+        } else if let Some(g::control::Payload::BlockSync(packet)) = control.payload.as_ref() {
+            self.apply_generated_metadata_control_once(entry, identity, bytes, || {
+                self.apply_generated_block_sync(entry, packet)
+            })?;
         } else if matches!(control.operation, 8 | 10) {
             return Err(SdkError::GeneratedRefused {
                 code: crate::error::GeneratedRefusalCode::Content,
@@ -913,9 +917,8 @@ impl RamfluxClient {
 
         let control = g::Control::decode(scanned.body)
             .map_err(|_| invalid("control authority fields missing"))?;
-        if (1..=17).contains(&control.operation)
-            || control.operation == 19
-                && crate::client::generated_control::validate_control_operation(&control).is_err()
+        if ((1..=17).contains(&control.operation) || control.operation == 20)
+            && crate::client::generated_control::validate_control_operation(&control).is_err()
         {
             return Err(SdkError::GeneratedRefused {
                 code: crate::error::GeneratedRefusalCode::Content,
@@ -923,7 +926,7 @@ impl RamfluxClient {
             });
         }
 
-        if matches!(control.operation, 6 | 7 | 13 | 14 | 15 | 17 | 19) {
+        if matches!(control.operation, 6 | 7 | 13 | 14 | 15 | 17 | 20) {
             if source.root_commitment() != self.own_account_anchor()? {
                 return Err(SdkError::InboundRejected("own control requires same root".into()));
             }
