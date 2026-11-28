@@ -78,18 +78,38 @@ fn utc_day(ms: u64) -> u64 {
     ms - ms % DAY_MS
 }
 
-fn row_key(device_id: &str) -> String {
+fn row_key(device: &ramflux_crypto::RootQualifiedDeviceRef) -> String {
     format!(
         "device-label/v1/{}",
-        ramflux_protocol::hash_hex("ramflux.device_label.row", device_id.as_bytes())
+        ramflux_protocol::hash_hex("ramflux.device_label.row", device.storage_key().as_bytes())
     )
 }
 
-fn seen_key(device_id: &str) -> String {
+fn seen_key(device: &ramflux_crypto::RootQualifiedDeviceRef) -> String {
     format!(
         "device-label/seen/v1/{}",
-        ramflux_protocol::hash_hex("ramflux.device_label.seen", device_id.as_bytes())
+        ramflux_protocol::hash_hex("ramflux.device_label.seen", device.storage_key().as_bytes())
     )
+}
+
+fn label_device(
+    client: &RamfluxClient,
+    device_id: &str,
+) -> Result<ramflux_crypto::RootQualifiedDeviceRef, SdkError> {
+    client.device_identity_for_root(&client.own_account_anchor()?, device_id)
+}
+
+fn named_device(
+    client: &RamfluxClient,
+    device_id: &str,
+) -> Result<Option<ramflux_crypto::RootQualifiedDeviceRef>, SdkError> {
+    match label_device(client, device_id) {
+        Ok(device) => Ok(Some(device)),
+        Err(SdkError::Crypto(ramflux_crypto::CryptoError::IdentityAuthority(
+            "device absent from custody set" | "device absent from signed set",
+        ))) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 fn pending_path(root: &Path, account_id: &str) -> PathBuf {
@@ -231,10 +251,13 @@ impl RamfluxClient {
     /// Record that an authenticated own-device sync was seen. Coarse to the UTC day.
     /// # Errors
     /// Storage failures. A locked database is ignored so receive can proceed.
-    pub(crate) fn note_device_seen(&self, device_id: &str) -> Result<(), SdkError> {
+    pub(crate) fn note_device_seen(
+        &self,
+        device: &ramflux_crypto::RootQualifiedDeviceRef,
+    ) -> Result<(), SdkError> {
         let Some(db) = account_rows(self)? else { return Ok(()) };
         let day = utc_day(wall_ms());
-        let key = seen_key(device_id);
+        let key = seen_key(device);
         let current = db.load_actor_state::<u64>(&key)?;
         if current.is_some_and(|stored| stored >= day) {
             return Ok(());
@@ -295,7 +318,7 @@ impl RamfluxClient {
             return Ok(());
         }
         self.store_signed(&signed)?;
-        self.note_device_seen(source.device_id())?;
+        self.note_device_seen(source)?;
         Ok(())
     }
 
@@ -422,9 +445,10 @@ impl RamfluxClient {
     }
 
     fn store_signed(&self, signed: &SignedLabel) -> Result<(), SdkError> {
+        let device = label_device(self, &signed.body.device_id)?;
         let db = self.account_db()?;
-        let device_id = signed.body.device_id.clone();
-        let key = row_key(&device_id);
+        let device_id = device.device_id().to_owned();
+        let key = row_key(&device);
         db.write_transaction(|| {
             db.persist_actor_state(&key, signed)?;
             let mut index = db.load_actor_state::<BTreeSet<String>>(INDEX_KEY)?.unwrap_or_default();
@@ -446,12 +470,14 @@ impl RamfluxClient {
 
     fn load_signed(&self, device_id: &str) -> Result<Option<SignedLabel>, SdkError> {
         let Some(db) = account_rows(self)? else { return Ok(None) };
-        Ok(db.load_actor_state(&row_key(device_id))?)
+        let Some(device) = named_device(self, device_id)? else { return Ok(None) };
+        Ok(db.load_actor_state(&row_key(&device))?)
     }
 
     fn load_seen(&self, device_id: &str) -> Result<Option<u64>, SdkError> {
         let Some(db) = account_rows(self)? else { return Ok(None) };
-        Ok(db.load_actor_state(&seen_key(device_id))?)
+        let Some(device) = named_device(self, device_id)? else { return Ok(None) };
+        Ok(db.load_actor_state(&seen_key(&device))?)
     }
 
     fn stored_platform(&self, device_id: &str) -> Result<Option<DevicePlatform>, SdkError> {

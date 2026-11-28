@@ -224,7 +224,7 @@ impl RamfluxClient {
             self.device_identity_for_root(source.account_anchor.as_str(), &source.device_id)?;
         self.require_native_operation(&local, NativeOperation::Sync)?;
         self.require_native_operation(&source_identity, NativeOperation::Sync)?;
-        self.note_device_seen(&source.device_id)?;
+        self.note_device_seen(&source_identity)?;
         let principal =
             self.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?.principal_id.clone();
         let context = super::PrivateContext {
