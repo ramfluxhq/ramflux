@@ -297,6 +297,13 @@ impl GatewaySessionAccess for SessionClient {
             self.generation,
         ))
     }
+    fn turn_credentials(&mut self) -> GatewayCallFuture<'_, ramflux_protocol::TurnCredentials> {
+        Box::pin(self.handle.call_generation(
+            move |engine| Box::pin(async move { engine.turn_credentials().await }),
+            self.deadline,
+            self.generation,
+        ))
+    }
     fn set_push_route(
         &mut self,
         route: Option<GatewayPushRouteRegistration>,

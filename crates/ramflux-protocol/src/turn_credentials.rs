@@ -57,3 +57,25 @@ impl Drop for TurnCredentials {
         self.credential.zeroize();
     }
 }
+
+/// Why the live session did not receive credentials. The reason names a class, never a secret.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnCredentialRefusal {
+    /// The signed request, the session, or the account attestation was refused.
+    AuthorityRefused,
+    /// The account or the node rate window is exhausted.
+    RateLimited,
+    /// The issuer or the signaling mesh is unavailable.
+    Unavailable,
+}
+
+/// Gateway reply on the authenticated session. `Issued` is the only success.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TurnCredentialResponse {
+    /// Fresh TURN REST credentials. Cache until the request-start deadline.
+    Issued { credentials: TurnCredentials },
+    /// No credentials. The client does not retry a refusal inside the same call.
+    Refused { reason: TurnCredentialRefusal },
+}

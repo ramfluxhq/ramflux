@@ -37,10 +37,12 @@ redacted counters/client results, never credentials, SDP or candidates in logs/p
 Method: `POST /calls/v1/relays` (`ramflux_protocol::TURN_CREDENTIAL_PATH`).
 The request DTO `TurnCredentialRequest {}` is intentionally empty: there is no call,
 selected device, call generation, authorize/close operation or live-call book.
-`TurnCredentialFrame {signed_request,body}` is the client contract. The gateway must verify
+`TurnCredentialFrame {signed_request,body}` is the client contract. The gateway verifies
 it against the current authenticated session, including signed method/path/body, replay
-and device revocation, using its existing signed-request validator. This gateway/client
-wiring belongs with the W-VOICE call controls; this service does not expose a public socket.
+and device revocation, using its existing signed-request validator, then forwards
+`TurnRelayRequest`. The SDK function `ice_servers` performs that call, caches until the
+TTL, and returns the ICE server list with `calls.always_relay`. This service does not
+expose a public socket.
 
 The gateway forwards `TurnRelayRequest {authenticated_account,request:{}}` over the
 signaling mesh endpoint using its existing local gateway service certificate. It derives
@@ -60,12 +62,13 @@ Username is `{expiry}:{random_nonce}` and the password is standard base64 HMAC-S
 There are no account/call/device identifiers in it. Credentials are bearer secrets;
 coturn does not restrict them to Ramflux calls or revoke them on hangup.
 
-W-VOICE's single ICE-list fill point should cache this DTO per authenticated account
-until request-start monotonic time + `ttl_seconds` (also reject an already-expired
-`expires_at`), then refetch via the same method. Clear the cache on logout/account change.
-Map `urls`, `username`, `credential` to `RTCIceServer`, cloning fields because the DTO
-zeroizes on Drop. Never send credentials to peers/events/pushes or log responses/errors.
-Read `AccountDb::calls_always_relay()` at setup; true means `RTCIceTransportPolicy::Relay`.
+W-VOICE's single ICE-list fill point calls `ice_servers`. That function caches the DTO
+per authenticated account until request-start monotonic time + `ttl_seconds` (and rejects
+an already-expired `expires_at`), then refetches through the same frame. Lock and sign-out
+clear the cache. Map `urls`, `username`, `credential` to `RTCIceServer`, cloning fields
+because the returned list zeroizes them on Drop. `relay_only` is `calls.always_relay`
+(absent means false) and selects `RTCIceTransportPolicy::Relay`. Never send credentials
+to peers/events/pushes or log responses/errors.
 The account setter is `set_calls_always_relay(bool)`, stored in the encrypted account DB
 under `calls.always_relay`; absent means false. Accepted-contact checks remain on call
 invite/answer authority; obtaining reusable relay credentials does not start a call.
