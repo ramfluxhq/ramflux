@@ -102,6 +102,7 @@ policies! {
     "attachment.import.finish" => ("account", true, true, false, false),
     "attachment.import.read" => ("account", true, true, false, false),
     "attachment.import.status" => ("account", false, true, false, false),
+    "attachment.limits" => ("account", false, false, false, false),
     "attachment.prepare.begin" => ("account", true, true, false, false),
     "attachment.prepare.cancel" => ("account", true, true, false, false),
     "attachment.prepare.chunk" => ("account", true, true, false, false),
@@ -315,7 +316,7 @@ pub(super) const CONTACT_VERIFY_CAS_RESPONSE_TYPE: &str =
     "ramflux.message.v1.ContactSafetyVerifyResult";
 /// blake3 of the generated message descriptor set.
 pub(super) const CONTACT_VERIFY_CAS_DESCRIPTOR: &str =
-    "e126cbe5a49070dcf04c0d753d3d16b21317c94f5db1da6dfb66778b9923a001";
+    "955405e8b563f8b43d71e1e26784fdc41b6ccd2b9a0529c47e6ee2681a8d1f58";
 /// Immutable product commit whose tree contains this CAS policy and descriptor.
 pub(super) const CONTACT_VERIFY_CAS_PRODUCT_PIN: &str = "3b2b8aa78c7d5f3524687c3c6fbca7314db2bf81";
 
