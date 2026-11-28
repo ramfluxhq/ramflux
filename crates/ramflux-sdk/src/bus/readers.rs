@@ -138,7 +138,6 @@ impl AccountReaders {
                                         &view,
                                         &suspended,
                                         &request,
-                                        &reply,
                                     );
                                     let _ = reply.send(result);
                                 }
@@ -242,14 +241,13 @@ fn reader_request(
     view: &Arc<RwLock<Arc<local::AccountView>>>,
     suspended: &std::sync::atomic::AtomicBool,
     request: &LocalBusFrame,
-    reply: &oneshot::Sender<Result<serde_json::Value, SdkError>>,
 ) -> Result<serde_json::Value, SdkError> {
     client.reader_device_identity = identity.read().map_err(|_| closed())?.clone();
     let view = Arc::clone(&*view.read().map_err(|_| closed())?);
     view.install_reader_authority(client);
     if import_read(&request.method) {
         return crate::attachment_send::read_import(client, request, &|| {
-            if suspended.load(std::sync::atomic::Ordering::Acquire) || reply.is_closed() {
+            if suspended.load(std::sync::atomic::Ordering::Acquire) {
                 return Err(closed());
             }
             Ok(())
