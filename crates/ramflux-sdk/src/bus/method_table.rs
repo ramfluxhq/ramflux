@@ -69,6 +69,7 @@ methods! {
     LocalMutation(Always) => Actor: [
         "account.config.set",
         "account.presence.note",
+        "device.rename",
         "a2i.acknowledge",
         "agent.approval.decide",
         "agent.approval.publish",

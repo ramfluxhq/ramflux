@@ -1176,9 +1176,9 @@
       "capability": "contact.verify.cas",
       "contract": "CONTACT-VERIFY-CAS-01",
       "key_export": false,
-      "message_descriptor_blake3": "a9950e756b0d6b039c56da2b6e0630d03cbf5d621765b429e42047ce1f3a1665",
+      "message_descriptor_blake3": "fabd913fb438e9731585b825c5ef39e4f042952d5731b8d77f8f030cc3a942d0",
       "name": "contact.verify",
-      "product_pin": "400f452571af0fc301cba8fb8a9bcc9c5f77cf0a",
+      "product_pin": "43bcbd863e836f07a08da22e0812e73f90bd9fea",
       "request_type": "ramflux.message.v1.ContactSafetyVerifyRequest",
       "response_type": "ramflux.message.v1.ContactSafetyVerifyResult",
       "secret_input": true,
@@ -1397,6 +1397,15 @@
       "capability": "device",
       "key_export": false,
       "name": "device.refresh",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "device",
+      "key_export": false,
+      "name": "device.rename",
       "secret_input": true,
       "secret_output": true,
       "show_once": false
