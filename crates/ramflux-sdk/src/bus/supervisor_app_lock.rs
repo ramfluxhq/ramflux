@@ -279,15 +279,17 @@ impl Supervisor {
         &self,
         rows: &mut [serde_json::Value],
         detailed: bool,
+        header_account: Option<&str>,
     ) -> Result<(), SdkError> {
         for row in rows {
             let id = super::super::account_local::row_id(row).to_owned();
             if self.app_fences.epoch(&id)?.blocks_access() {
-                *row = if detailed {
-                    serde_json::json!({"id":id,"state":"locked","locked":true})
-                } else {
-                    serde_json::json!({"id":id,"locked":true})
-                };
+                // The request header names one account. Only that locked row keeps the
+                // picker name. Every other locked row stays id and lock state.
+                let name = (header_account == Some(id.as_str()))
+                    .then(|| super::super::account_local::picker_display_name(row))
+                    .filter(|name| !name.is_empty());
+                *row = locked_account_row(&id, detailed, name.as_deref());
             }
         }
         Ok(())
@@ -346,6 +348,20 @@ impl Supervisor {
             .await
             .map_err(|error| SdkError::LocalBus(format!("index writer failed: {error}")))?
     }
+}
+
+fn locked_account_row(id: &str, detailed: bool, display_name: Option<&str>) -> serde_json::Value {
+    let mut row = if detailed {
+        serde_json::json!({"id": id, "state": "locked", "locked": true})
+    } else {
+        serde_json::json!({"id": id, "locked": true})
+    };
+    if let Some(name) = display_name
+        && let Some(map) = row.as_object_mut()
+    {
+        map.insert("display_name".to_owned(), serde_json::Value::String(name.to_owned()));
+    }
+    row
 }
 
 enum PolicyRead {
