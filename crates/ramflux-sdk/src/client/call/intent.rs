@@ -126,8 +126,9 @@ fn caller_action(control: &CallControl) -> Option<CallIntentAction> {
         | CallAction::Answer { .. }
         | CallAction::Ack { .. }
         | CallAction::Ready { .. }
-        | CallAction::Rekey { .. }
-        | CallAction::RekeyAck { .. }
+        | CallAction::Sdp { .. }
+        | CallAction::Ice { .. }
+        | CallAction::Restart { .. }
         | CallAction::VideoTrack { .. } => None,
     }
 }
@@ -224,8 +225,9 @@ fn cancel_slot(action: &CallAction) -> Option<&'static str> {
         | CallAction::Answer { .. }
         | CallAction::Ack { .. }
         | CallAction::Ready { .. }
-        | CallAction::Rekey { .. }
-        | CallAction::RekeyAck { .. }
+        | CallAction::Sdp { .. }
+        | CallAction::Ice { .. }
+        | CallAction::Restart { .. }
         | CallAction::VideoTrack { .. } => None,
     }
 }

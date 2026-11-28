@@ -6,7 +6,6 @@
 pub use driver::lease_outcome::VoiceAdmissionProbe;
 
 use crate::client::call::state::LiveCall;
-use crate::client::identity_authority::NativeOperation;
 use crate::prelude::*;
 use ramflux_protocol::CallEndpoint;
 use serde_json::{Value, json};
@@ -143,6 +142,16 @@ async fn invite(
         })
         .collect();
     let id = new_call_id()?;
+    let operation = request.operation_id.as_deref().unwrap_or(request.request_id.as_str());
+    if crate::client::trust_pins::terminal_stored(&account.client, operation)? {
+        return Err(crate::client::trust_pins::identity_pending(&root));
+    }
+    if crate::client::trust_pins::load_pin(&account.client, &root)?
+        .is_some_and(|pin| pin.pending_anchor.is_some())
+    {
+        crate::client::trust_pins::store_terminal(&account.client, operation, &root, now)?;
+        return Err(crate::client::trust_pins::identity_pending(&root));
+    }
     account.client.reserve_call_audio(&id)?;
     let mut call = LiveCall::outgoing(
         id.clone(),
@@ -200,35 +209,9 @@ pub(crate) fn recover(account: &mut LocalBusAccountState) -> Result<(), SdkError
     Ok(())
 }
 fn media(account: &mut LocalBusAccountState, id: &str) -> Result<LocalBusDispatchResult, SdkError> {
-    // In-process ownership refuses generic export before admission work, key
-    // reads, JSON, or the one-shot cache. Direct and compatibility dispatch
-    // both reach this function, including a socket that skipped the C ABI.
-    if account.client.media_ownership == crate::bus::protocol::MediaOwnership::InProcess {
-        return Err(SdkError::LocalBusPermissionDenied);
-    }
-    account.client.require_native_operation(
-        &account.client.owned_device_identity()?,
-        NativeOperation::Call,
-    )?;
-    let c =
-        account.client.voice_calls.get_mut(id).ok_or_else(|| invalid("media keys unavailable"))?;
-    if c.media_held {
-        return Err(invalid("call resolution missing"));
-    }
-    if c.row.state != "active" || c.media_taken {
-        return Err(invalid(
-            "media session unavailable; start a fresh call before restarting the media engine",
-        ));
-    }
-    let allocation = c.allocation.as_ref().ok_or_else(|| invalid("allocation unavailable"))?;
-    let receive = c.receive_key.as_ref().ok_or_else(|| invalid("receive key unavailable"))?;
-    let outgoing = c.local == c.caller;
-    let value = json!({"relay":{"endpoint":allocation.endpoint,"token":allocation.token,"rebind_key":allocation.rebind_key,"lease_id":allocation.lease_id,"side":allocation.side},
-        "sframe":{"cipher_suite":5,"send":{"kid":u64::from(!outgoing),"base_key":ramflux_protocol::encode_base64url(c.send_key.as_ref())},
-        "receive":{"kid":u64::from(outgoing),"base_key":ramflux_protocol::encode_base64url(receive.as_ref())}}});
-    // This contract's client always restarts at counter zero. Never return a used key twice.
-    c.media_taken = true;
-    Ok(local_bus_ok(value))
+    // Session and key JSON stay denied. The voice path owns the exporter in process.
+    let _ = (account, id);
+    Err(SdkError::LocalBusPermissionDenied)
 }
 #[path = "call_media.rs"]
 mod call_media;

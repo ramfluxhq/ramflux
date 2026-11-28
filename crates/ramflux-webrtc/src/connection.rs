@@ -3,18 +3,22 @@
 
 //! One voice peer connection: offer/answer, sealed Opus, and a bounded shutdown.
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rtc::peer_connection::sdp::{RTCSdpType, RTCSessionDescription};
+use rtc::peer_connection::transport::RTCIceCandidateInit;
+use rtc::statistics::report::RTCStatsReportEntry;
 use tokio::sync::{mpsc, watch};
-use webrtc::peer_connection::PeerConnection;
+use webrtc::peer_connection::{PeerConnection, StatsSelector};
 
 use crate::audio::{Decoder, Encoder, PcmFrame};
 use crate::crypto::{CallMaterial, FrameCrypto, MAX_FRAME};
 use crate::error::Error;
 use crate::factory::{TransportConfig, build, load_bps};
-use crate::stats::{Counters, Stats};
+use crate::ice::LocalCandidate;
+use crate::stats::{Counters, Meters, Stats};
 use crate::tracks::{self, RemoteReader};
 
 const GATHER_WAIT: Duration = Duration::from_secs(5);
@@ -48,7 +52,9 @@ pub struct TransportStatus {
     pub connection: String,
     /// ICE gathering state.
     pub gathering: String,
-    /// Frame counters.
+    /// ICE connection state. Not a candidate address.
+    pub ice: String,
+    /// Frame counters, including the last ICE RTT and loss sample.
     pub counters: Counters,
 }
 
@@ -66,7 +72,13 @@ struct Inner {
     encoder: Mutex<Encoder>,
     connection: Arc<Mutex<String>>,
     gathering: Arc<Mutex<String>>,
+    ice: Arc<Mutex<String>>,
     gather: Mutex<Option<mpsc::Receiver<()>>>,
+    candidates: Mutex<mpsc::Receiver<LocalCandidate>>,
+    rtt_ms: AtomicU64,
+    lost: AtomicU64,
+    muted: AtomicBool,
+    mute_reset: AtomicBool,
     target_bits: Arc<std::sync::atomic::AtomicU64>,
     stats: Arc<Stats>,
     pcm: Mutex<mpsc::Receiver<PcmFrame>>,
@@ -74,8 +86,8 @@ struct Inner {
     cancel: watch::Sender<bool>,
     reader: Mutex<Option<tokio::task::JoinHandle<()>>>,
     role: Role,
-    send_kid: u64,
-    epoch: u64,
+    send_kid: AtomicU64,
+    epoch: AtomicU64,
 }
 
 /// One encrypted Opus peer connection.
@@ -133,7 +145,14 @@ impl VoiceTransport {
         let opus = {
             let mut encoder = lock(&self.inner.encoder)?;
             encoder.set_target_bps(target)?;
-            encoder.encode(frame)?
+            if self.inner.muted.load(Ordering::SeqCst)
+                && !self.inner.mute_reset.swap(true, Ordering::SeqCst)
+            {
+                encoder.reset()?;
+            }
+            let silence = [0_i16; crate::audio::FRAME_SAMPLES];
+            let source = if self.inner.muted.load(Ordering::SeqCst) { &silence } else { frame };
+            encoder.encode(source)?
         };
         let sealed = {
             let mut crypto = lock(&self.inner.crypto)?;
@@ -177,8 +196,105 @@ impl VoiceTransport {
         Ok(TransportStatus {
             connection: lock(&self.inner.connection)?.clone(),
             gathering: lock(&self.inner.gathering)?.clone(),
+            ice: lock(&self.inner.ice)?.clone(),
             counters: self.counters(),
         })
+    }
+
+    /// The next local trickle candidate, if one is queued.
+    ///
+    /// # Errors
+    /// The candidate queue lock is poisoned.
+    pub fn take_local_candidate(&self) -> Result<Option<LocalCandidate>, Error> {
+        let mut queue = lock(&self.inner.candidates)?;
+        match queue.try_recv() {
+            Ok(candidate) => Ok(Some(candidate)),
+            Err(mpsc::error::TryRecvError::Empty | mpsc::error::TryRecvError::Disconnected) => {
+                Ok(None)
+            }
+        }
+    }
+
+    /// Adds one remote trickle candidate. An empty line is end-of-candidates.
+    ///
+    /// # Errors
+    /// The peer connection rejected the candidate.
+    pub async fn add_remote_candidate(
+        &self,
+        mid: &str,
+        mline_index: u32,
+        candidate: &str,
+    ) -> Result<(), Error> {
+        if candidate.is_empty() {
+            return Ok(());
+        }
+        let Some(index) = u16::try_from(mline_index).ok() else {
+            return Err(Error::rejected("mline"));
+        };
+        self.inner
+            .peer
+            .add_ice_candidate(RTCIceCandidateInit {
+                candidate: candidate.to_owned(),
+                sdp_mid: Some(mid.to_owned()),
+                sdp_mline_index: Some(index),
+                username_fragment: None,
+                url: None,
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Applies a restarted remote offer and returns the gathered answer.
+    ///
+    /// # Errors
+    /// The offer or the local answer was rejected.
+    pub async fn accept_offer(&self, offer: &str) -> Result<SessionDescription, Error> {
+        self.set_remote(DescriptionKind::Offer, offer).await?;
+        self.local_description(DescriptionKind::Answer).await
+    }
+
+    /// Restarts ICE and returns the new gathered offer.
+    ///
+    /// # Errors
+    /// The peer connection or the new description failed.
+    pub async fn restart(&self) -> Result<SessionDescription, Error> {
+        self.inner.peer.restart_ice().await?;
+        self.local_description(DescriptionKind::Offer).await
+    }
+
+    /// Silence after an encoder reset while `muted` is set. Unmute sends captured audio again.
+    pub fn set_muted(&self, muted: bool) {
+        self.inner.muted.store(muted, Ordering::SeqCst);
+        if muted {
+            self.inner.mute_reset.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// Replaces the epoch keys. The send counter restarts at zero.
+    ///
+    /// # Errors
+    /// The new material was refused, or the crypto lock is poisoned.
+    pub fn install_material(&self, material: &CallMaterial) -> Result<(), Error> {
+        let next = FrameCrypto::install(material)?;
+        let kid = next.send_kid();
+        let epoch = next.epoch();
+        let mut crypto = lock(&self.inner.crypto)?;
+        self.inner.send_kid.store(kid, Ordering::Relaxed);
+        self.inner.epoch.store(epoch, Ordering::Relaxed);
+        *crypto = next;
+        Ok(())
+    }
+
+    /// Samples ICE RTT and inbound loss into the counters.
+    ///
+    /// # Errors
+    /// The peer connection could not be reached. A missing report leaves the last sample.
+    pub async fn refresh_meters(&self) -> Result<(), Error> {
+        let report = self.inner.peer.get_stats(std::time::Instant::now(), StatsSelector::None).await;
+        let meters = meters_of(&report);
+        self.inner.rtt_ms.store(meters.ice_rtt_ms, Ordering::Relaxed);
+        self.inner.lost.store(meters.packets_lost, Ordering::Relaxed);
+        Ok(())
     }
 
     /// The last sealed frame that was written, if it fits the cap.
@@ -238,7 +354,9 @@ impl VoiceTransport {
                 encoder: Mutex::new(encoder),
                 connection: built.connection,
                 gathering: built.gathering,
+                ice: built.ice,
                 gather: Mutex::new(Some(built.gather_rx)),
+                candidates: Mutex::new(built.candidate_rx),
                 target_bits: built.target_bits,
                 stats,
                 pcm: Mutex::new(pcm_rx),
@@ -246,8 +364,12 @@ impl VoiceTransport {
                 cancel: cancel_tx,
                 reader: Mutex::new(Some(reader)),
                 role,
-                send_kid,
-                epoch,
+                send_kid: AtomicU64::new(send_kid),
+                epoch: AtomicU64::new(epoch),
+                rtt_ms: AtomicU64::new(0),
+                lost: AtomicU64::new(0),
+                muted: AtomicBool::new(false),
+                mute_reset: AtomicBool::new(true),
             }),
         })
     }
@@ -255,8 +377,12 @@ impl VoiceTransport {
     fn counters(&self) -> Counters {
         self.inner.stats.snapshot(
             load_bps(&self.inner.target_bits),
-            self.inner.send_kid,
-            self.inner.epoch,
+            self.inner.send_kid.load(Ordering::Relaxed),
+            self.inner.epoch.load(Ordering::Relaxed),
+            Meters {
+                ice_rtt_ms: self.inner.rtt_ms.load(Ordering::Relaxed),
+                packets_lost: self.inner.lost.load(Ordering::Relaxed),
+            },
         )
     }
 
@@ -325,6 +451,36 @@ impl Drop for VoiceTransport {
             });
         }
     }
+}
+
+fn meters_of(report: &rtc::statistics::report::RTCStatsReport) -> Meters {
+    let mut rtt_ms = 0_u64;
+    let mut lost = 0_u64;
+    for entry in report.iter() {
+        match entry {
+            RTCStatsReportEntry::IceCandidatePair(pair) if pair.nominated => {
+                let seconds = pair.current_round_trip_time;
+                if seconds.is_finite() && seconds > 0.0 {
+                    let millis = seconds * 1_000.0;
+                    if millis < 60_000.0 {
+                        // `millis` is finite and below 60_000, which fits `u64`.
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        {
+                            rtt_ms = millis.round() as u64;
+                        }
+                    }
+                }
+            }
+            RTCStatsReportEntry::InboundRtp(inbound) => {
+                let packets = inbound.received_rtp_stream_stats.packets_lost;
+                if packets > 0 {
+                    lost = lost.saturating_add(u64::try_from(packets).unwrap_or(0));
+                }
+            }
+            _ => {}
+        }
+    }
+    Meters { ice_rtt_ms: rtt_ms, packets_lost: lost }
 }
 
 fn expected_type(kind: DescriptionKind) -> RTCSdpType {

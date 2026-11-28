@@ -47,18 +47,27 @@ pub struct VideoSelection {
     pub packet_format: u32,
     pub receive_enabled: bool,
 }
+/// Largest SDP a call control may carry. Audio-only descriptions fit; larger text is refused.
+pub const MAX_SDP_BYTES: usize = 16 * 1024;
+/// Largest trickle candidate line, including the `candidate:` prefix.
+pub const MAX_ICE_CANDIDATE_BYTES: usize = 512;
+/// Largest SDP media-identification tag.
+pub const MAX_ICE_MID_BYTES: usize = 32;
+/// Largest DTLS fingerprint value (`sha-256` plus the colon-separated digest).
+pub const MAX_FINGERPRINT_BYTES: usize = 128;
+
 /// Authenticated signaling action carried inside a pair-session control envelope.
+/// Media keys are not on this wire. SDP, trickle ICE and ICE restart are bound to
+/// the enclosing control's call, sender device and `generation`.
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CallAction {
     Invite {
-        base_key: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         video_offer: Option<VideoOffer>,
     },
     Ringing,
     Answer {
-        base_key: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         video_selection: Option<VideoSelection>,
     },
@@ -74,21 +83,29 @@ pub enum CallAction {
     Timeout,
     Failed,
     AnsweredElsewhere,
-    Rekey {
-        generation: u64,
-        base_key: String,
-    },
-    RekeyAck {
-        generation: u64,
-        base_key: String,
-    },
-    /// Sender's video state; `base_key` is present only on the first start (CALLS-VIDEO-V1).
+    /// Sender's video state. Keys stay off the wire.
     VideoTrack {
         revision: u64,
         enabled: bool,
         max_rung: u32,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        base_key: Option<String>,
+    },
+    /// Local description for this call, device and media generation.
+    Sdp {
+        generation: u64,
+        sdp_type: String,
+        sdp: String,
+        fingerprint: String,
+    },
+    /// One trickle ICE candidate. An empty `candidate` is end-of-candidates.
+    Ice {
+        generation: u64,
+        mid: String,
+        mline_index: u32,
+        candidate: String,
+    },
+    /// Ask the peer to accept a new media generation and the offer that follows.
+    Restart {
+        generation: u64,
     },
 }
 /// No `Debug`: actions contain media secrets and allocation bearer credentials.
@@ -246,14 +263,68 @@ impl Drop for CallAction {
     fn drop(&mut self) {
         use zeroize::Zeroize;
         match self {
-            Self::Invite { base_key, .. }
-            | Self::Answer { base_key, .. }
-            | Self::Rekey { base_key, .. }
-            | Self::RekeyAck { base_key, .. } => base_key.zeroize(),
-            Self::VideoTrack { base_key, .. } => base_key.zeroize(),
+            Self::Sdp { sdp, fingerprint, .. } => {
+                sdp.zeroize();
+                fingerprint.zeroize();
+            }
+            Self::Ice { candidate, .. } => candidate.zeroize(),
             _ => {}
         }
     }
+}
+
+/// Shape check for SDP, trickle ICE and restart. Call, device and generation binding
+/// stay with the signed [`CallControl`] that carries this action.
+///
+/// # Errors
+/// The description, candidate or fingerprint is outside the published bounds, or the
+/// fingerprint does not match the single `a=fingerprint` line in the SDP.
+pub fn check_media_control(action: &CallAction) -> Result<(), &'static str> {
+    match action {
+        CallAction::Sdp { sdp_type, sdp, fingerprint, .. } => check_sdp(sdp_type, sdp, fingerprint),
+        CallAction::Ice { mid, mline_index, candidate, .. } => {
+            check_ice(mid, *mline_index, candidate)
+        }
+        CallAction::Restart { .. } => Ok(()),
+        _ => Ok(()),
+    }
+}
+
+fn check_sdp(sdp_type: &str, sdp: &str, fingerprint: &str) -> Result<(), &'static str> {
+    if sdp_type != "offer" && sdp_type != "answer" {
+        return Err("sdp type");
+    }
+    if sdp.is_empty() || sdp.len() > MAX_SDP_BYTES || fingerprint.len() > MAX_FINGERPRINT_BYTES {
+        return Err("sdp length");
+    }
+    if !sdp.lines().any(|line| line.trim().starts_with("m=audio")) {
+        return Err("sdp audio");
+    }
+    let mut found: Option<&str> = None;
+    for line in sdp.lines() {
+        let Some(value) = line.trim().strip_prefix("a=fingerprint:") else { continue };
+        if found.is_some() {
+            return Err("sdp fingerprint");
+        }
+        found = Some(value.trim());
+    }
+    match found {
+        Some(value) if value == fingerprint && !value.is_empty() => Ok(()),
+        _ => Err("sdp fingerprint"),
+    }
+}
+
+fn check_ice(mid: &str, mline_index: u32, candidate: &str) -> Result<(), &'static str> {
+    if mid.len() > MAX_ICE_MID_BYTES || mline_index > 16 {
+        return Err("ice mid");
+    }
+    if candidate.is_empty() {
+        return Ok(());
+    }
+    if candidate.len() > MAX_ICE_CANDIDATE_BYTES || !candidate.starts_with("candidate:") {
+        return Err("ice candidate");
+    }
+    Ok(())
 }
 
 #[cfg(test)]

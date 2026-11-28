@@ -240,14 +240,18 @@ NativeHomeAuthorization	canonical	1	1
 CallEndpoint	principal_id	1	1
 CallEndpoint	root_public_key	2	1
 CallEndpoint	device_id	3	1
-CallActionInvite	base_key	1	1
-CallActionAnswer	base_key	1	1
+
 CallActionAck	allocation	1	1
 CallActionReady	consent	1	1
-CallActionRekey	generation	1	1
-CallActionRekey	base_key	2	1
-CallActionRekeyAck	generation	1	1
-CallActionRekeyAck	base_key	2	1
+CallActionSdp	generation	1	1
+CallActionSdp	sdp_type	2	1
+CallActionSdp	sdp	3	1
+CallActionSdp	fingerprint	4	1
+CallActionIce	generation	1	1
+CallActionIce	mid	2	1
+CallActionIce	mline_index	3	1
+CallActionIce	candidate	4	1
+CallActionRestart	generation	1	1
 CallAction	invite	1	1
 CallAction	ringing	2	1
 CallAction	answer	3	1
@@ -818,5 +822,4 @@ CallVideoSelection	receive_enabled	7	6
 CallActionVideoTrack	revision	1	6
 CallActionVideoTrack	enabled	2	6
 CallActionVideoTrack	max_rung	3	6
-CallActionVideoTrack	base_key	4	6
 CallAction	video_track	14	6

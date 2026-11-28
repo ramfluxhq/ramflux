@@ -30,8 +30,9 @@ impl CallOperationAction {
             CallAction::Answer { .. } => Self::Answer,
             CallAction::Ack { .. }
             | CallAction::Ready { .. }
-            | CallAction::Rekey { .. }
-            | CallAction::RekeyAck { .. }
+            | CallAction::Sdp { .. }
+            | CallAction::Ice { .. }
+            | CallAction::Restart { .. }
             | CallAction::VideoTrack { .. } => Self::Continue,
             CallAction::Reject | CallAction::Busy | CallAction::AnsweredElsewhere => Self::Reject,
             CallAction::Hangup | CallAction::Timeout | CallAction::Failed => Self::End,

@@ -12,7 +12,29 @@
 //!
 //! This is a custom format with no RFC 6184 interoperability claim.
 
+use super::access_unit;
 use crate::rtp::{self, RtpHeader};
+
+pub use access_unit::{AccessUnit, MAX_AU_BYTES, MAX_NALS, MAX_PARAMETER_SET_BYTES};
+
+/// Checks AVCC and maps the refusal onto this module's error.
+///
+/// # Errors
+///
+/// The access unit is empty, too large, or not well-formed AVCC.
+pub fn validate_avcc(au: &[u8]) -> Result<(), Error> {
+    access_unit::validate_avcc(au).map_err(Error::from)
+}
+
+impl From<access_unit::Error> for Error {
+    fn from(error: access_unit::Error) -> Self {
+        match error {
+            access_unit::Error::AccessUnitSize => Error::AccessUnitSize,
+            access_unit::Error::Avcc => Error::Avcc,
+            access_unit::Error::ParameterSet => Error::ParameterSet,
+        }
+    }
+}
 
 /// RTP payload type of video packets (audio is 111).
 pub const VIDEO_PAYLOAD_TYPE: u8 = 112;
@@ -22,12 +44,6 @@ pub const VIDEO_HEADER_LEN: usize = 40;
 pub const METADATA_LEN: usize = rtp::HEADER_LEN + VIDEO_HEADER_LEN;
 /// The only video header version defined.
 pub const VIDEO_VERSION: u8 = 1;
-/// Largest access unit, parameter sets included.
-pub const MAX_AU_BYTES: usize = 48_000;
-/// Most NAL units in one access unit.
-pub const MAX_NALS: usize = 64;
-/// Largest SPS or PPS.
-pub const MAX_PARAMETER_SET_BYTES: usize = 1_024;
 /// Most fragments of one access unit.
 pub const MAX_FRAGMENTS: usize = 48;
 /// Largest fragment payload.
@@ -42,9 +58,6 @@ pub const FLAG_CONFIG: u8 = 0x02;
 const KNOWN_FLAGS: u8 = FLAG_IDR | FLAG_CONFIG;
 /// Rotation is quarter turns clockwise: 0, 90, 180 or 270 degrees.
 const ROTATIONS: u8 = 4;
-const NAL_SPS: u8 = 7;
-const NAL_PPS: u8 = 8;
-
 /// Why a video packet or access unit is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
@@ -187,59 +200,6 @@ pub fn decode_fragment(meta: &[u8], payload: &[u8]) -> Result<FragmentHeader, Er
         return Err(Error::Fragment);
     }
     Ok(header)
-}
-
-/// One complete encoded access unit, as the host supplies or receives it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AccessUnit {
-    /// Access unit identifier.
-    pub frame_id: u64,
-    /// Presentation time, microseconds on the call clock.
-    pub pts_us: u64,
-    /// IDR (key) access unit.
-    pub idr: bool,
-    /// Carries parameter sets.
-    pub config: bool,
-    /// Quarter turns clockwise, `0..=3`.
-    pub rotation: u8,
-    /// Track revision.
-    pub track_revision: u32,
-    /// Parameter-set revision.
-    pub config_revision: u32,
-    /// AVCC bytes: 4-byte big-endian NAL lengths, then the NAL units.
-    pub data: Vec<u8>,
-}
-
-/// Checks that `au` is well-formed AVCC within the bounds.
-///
-/// # Errors
-///
-/// [`Error::AccessUnitSize`], [`Error::Avcc`] (truncated length or NAL, zero
-/// length, more than [`MAX_NALS`]) or [`Error::ParameterSet`].
-pub fn validate_avcc(au: &[u8]) -> Result<(), Error> {
-    if au.is_empty() || au.len() > MAX_AU_BYTES {
-        return Err(Error::AccessUnitSize);
-    }
-    let mut pos = 0_usize;
-    let mut nals = 0_usize;
-    while pos < au.len() {
-        let prefix = au.get(pos..pos + 4).ok_or(Error::Avcc)?;
-        let len = usize::try_from(u32::from_be_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]))
-            .map_err(|_| Error::Avcc)?;
-        pos += 4;
-        nals += 1;
-        if len == 0 || nals > MAX_NALS {
-            return Err(Error::Avcc);
-        }
-        let end = pos.checked_add(len).ok_or(Error::Avcc)?;
-        let nal = au.get(pos..end).ok_or(Error::Avcc)?;
-        let nal_type = nal.first().ok_or(Error::Avcc)? & 0x1f;
-        if (nal_type == NAL_SPS || nal_type == NAL_PPS) && len > MAX_PARAMETER_SET_BYTES {
-            return Err(Error::ParameterSet);
-        }
-        pos = end;
-    }
-    Ok(())
 }
 
 /// The 32-bit RTP timestamp of `pts_us` on the 90 kHz clock (wrapping).

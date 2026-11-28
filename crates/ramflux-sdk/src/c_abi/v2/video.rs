@@ -7,7 +7,7 @@
 use super::super::{CAbiError, RamfluxErrorCode};
 use super::exports;
 use crate::bus::media::InProcessMediaControl;
-use ramflux_media::video::packet::{self, AccessUnit, MAX_AU_BYTES};
+use ramflux_media::video::access_unit::{self, AccessUnit, MAX_AU_BYTES};
 
 /// IDR (key) access unit.
 pub const RAMFLUX_V2_VIDEO_FLAG_IDR: u16 = 1;
@@ -231,7 +231,7 @@ pub extern "C" fn ramflux_v2_video_submit(
         let frame = read_frame(frame)?;
         let data = copy_in(au, au_len)?;
         let unit = unit_from_frame(frame, data)?;
-        packet::validate_avcc(&unit.data).map_err(|_| invalid("access unit"))?;
+        access_unit::validate_avcc(&unit.data).map_err(|_| invalid("access unit"))?;
         let media = control(client)?;
         drive(media.submit_video(&account, &call_id, unit))?
             .map_err(|error| super::super::map_sdk_error(&error))?;

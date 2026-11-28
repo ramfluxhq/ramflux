@@ -116,6 +116,26 @@ pub(crate) async fn pass(context: SessionContext, writer: Writer) -> Result<bool
                 tracing::debug!(%error,"call relay lease deferred");
             }
         }
+        let voice_id = id.clone();
+        let work = writer
+            .apply(move |account| crate::client::call::voice_link::prepare(account, &voice_id))
+            .await?;
+        let account_id = writer
+            .apply(|account| Ok(account.gateway_config.principal_id.clone()))
+            .await?;
+        match crate::client::call::voice_link::run(&account_id, &id, work).await {
+            Ok(done) => {
+                let voice_id = id.clone();
+                let _ = writer
+                    .apply(move |account| {
+                        crate::client::call::voice_link::commit(account, &voice_id, done)
+                    })
+                    .await;
+            }
+            Err(error) => {
+                tracing::debug!(%error, "voice transport deferred");
+            }
+        }
         // Completion of the delivery attempt, including failure, always precedes release.
         let sent = Box::pin(send_controls(&context, &writer, &id)).await;
         release(&context, &writer, &id).await?;

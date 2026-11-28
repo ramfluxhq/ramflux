@@ -300,6 +300,12 @@ impl RamfluxClient {
                 return Err(invalid("call capacity or retired id"));
             }
             let mut incoming = LiveCall::incoming(c, self.call_local_endpoint()?, now)?;
+            let caller_anchor = crate::identity_root_public_key_commitment(&c.caller.root_public_key)?;
+            if crate::client::trust_pins::load_pin(self, &caller_anchor)?
+                .is_some_and(|pin| pin.pending_anchor.is_some())
+            {
+                incoming.finish("identity_change_pending", now)?;
+            }
             let key = self.trusted_device(
                 HeadUse::NewAuthorization,
                 &self.call_device_identity(&c.sender)?,

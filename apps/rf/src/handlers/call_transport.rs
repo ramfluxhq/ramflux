@@ -6,11 +6,10 @@
 use std::io::Read;
 
 use super::{
-    CallTransport, CallTransportAction, CallTransportCall, CallTransportFile, CallTransportSdp,
-    LocalBusClient, PathBuf, RfError, print_json,
+    CallTransport, CallTransportAction, CallTransportCall, CallTransportFile, LocalBusClient,
+    PathBuf, RfError, print_json,
 };
 
-const SDP_LIMIT: usize = 64 * 1024;
 const PCM_BYTES: usize = 960 * 2;
 const FRAME_LIMIT: usize = 2048;
 
@@ -19,16 +18,10 @@ pub(super) async fn handle(
     command: CallTransport,
 ) -> Result<(), RfError> {
     match command.action {
-        CallTransportAction::Offer(call) => {
-            print_json(&request(bus, &call, "call.transport.offer", serde_json::json!({})).await?)
-        }
-        CallTransportAction::Answer(sdp) => {
-            let body = serde_json::json!({"sdp": read_sdp(&sdp.sdp_file)?});
-            print_json(&request_sdp(bus, &sdp, "call.transport.answer", body).await?)
-        }
-        CallTransportAction::Complete(sdp) => {
-            let body = serde_json::json!({"sdp": read_sdp(&sdp.sdp_file)?});
-            print_json(&request_sdp(bus, &sdp, "call.transport.complete", body).await?)
+        CallTransportAction::Offer(_)
+        | CallTransportAction::Answer(_)
+        | CallTransportAction::Complete(_) => {
+            Err(RfError::Message("sdp is carried by the signed call control".into()))
         }
         CallTransportAction::PushPcm(file) => {
             let pcm = read_exact(&file.file, PCM_BYTES)?;
@@ -62,16 +55,6 @@ async fn request(
     Ok(bus.request(Some(call.account.clone()), "call", method, body).await?)
 }
 
-async fn request_sdp(
-    bus: &mut LocalBusClient,
-    sdp: &CallTransportSdp,
-    method: &str,
-    mut body: serde_json::Value,
-) -> Result<serde_json::Value, RfError> {
-    body["call_id"] = serde_json::Value::String(sdp.call.clone());
-    Ok(bus.request(Some(sdp.account.clone()), "call", method, body).await?)
-}
-
 async fn request_file(
     bus: &mut LocalBusClient,
     file: &CallTransportFile,
@@ -80,25 +63,6 @@ async fn request_file(
 ) -> Result<serde_json::Value, RfError> {
     body["call_id"] = serde_json::Value::String(file.call.clone());
     Ok(bus.request(Some(file.account.clone()), "call", method, body).await?)
-}
-
-fn read_sdp(path: &PathBuf) -> Result<String, RfError> {
-    let bytes = read_bounded(path, SDP_LIMIT)?;
-    let text = String::from_utf8(bytes)
-        .map_err(|_| RfError::Message("sdp file is not utf-8".to_owned()))?;
-    let trimmed = text.trim();
-    if let Some(sdp) = trimmed.strip_prefix('{').and_then(|_| json_sdp(trimmed)) {
-        return Ok(sdp);
-    }
-    if trimmed.is_empty() || trimmed.len() > SDP_LIMIT {
-        return Err(RfError::Message("sdp file length".to_owned()));
-    }
-    Ok(trimmed.to_owned())
-}
-
-fn json_sdp(text: &str) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_str(text).ok()?;
-    value.get("sdp").and_then(serde_json::Value::as_str).map(str::to_owned)
 }
 
 fn read_exact(path: &PathBuf, len: usize) -> Result<Vec<u8>, RfError> {

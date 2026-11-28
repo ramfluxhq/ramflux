@@ -137,6 +137,7 @@ fn deliver(payload: &[u8], reader: &RemoteReader) {
         Opened::Auth => Stats::add(&reader.stats.auth_failed),
         Opened::Audio(opus) => {
             Stats::add(&reader.stats.authenticated);
+            Stats::add(&reader.stats.decrypted);
             let Ok(mut decoder) = reader.decoder.lock() else {
                 return;
             };

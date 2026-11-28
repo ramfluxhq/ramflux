@@ -132,15 +132,8 @@ fn validate_call_action(
     action: Option<&g::call_action::Value>,
 ) -> Result<(), SdkError> {
     match action {
-        Some(g::call_action::Value::Invite(invite)) => require_key(&invite.base_key, "invite"),
-        Some(g::call_action::Value::Answer(answer)) => require_key(&answer.base_key, "answer"),
-        Some(g::call_action::Value::VideoTrack(track)) => {
-            if track.base_key.is_empty() {
-                Ok(())
-            } else {
-                require_key(&track.base_key, "video track")
-            }
-        }
+        Some(g::call_action::Value::Invite(_)) | Some(g::call_action::Value::Answer(_)) => Ok(()),
+        Some(g::call_action::Value::VideoTrack(_)) => Ok(()),
         Some(g::call_action::Value::Ready(ready)) => {
             let Some(consent) = ready.consent.as_ref() else {
                 return Err(refused("call ready requires voice lease consent"));
@@ -166,27 +159,26 @@ fn validate_call_action(
             | g::call_action::Value::Failed(_)
             | g::call_action::Value::AnsweredElsewhere(_),
         ) => Ok(()),
-        Some(g::call_action::Value::Rekey(rekey)) => {
-            require_rekey(rekey.generation, &rekey.base_key)
+        Some(g::call_action::Value::Sdp(sdp)) => {
+            ramflux_protocol::check_media_control(&ramflux_protocol::CallAction::Sdp {
+                generation: sdp.generation,
+                sdp_type: sdp.sdp_type.clone(),
+                sdp: sdp.sdp.clone(),
+                fingerprint: sdp.fingerprint.clone(),
+            })
+            .map_err(|reason| refused(reason))
         }
-        Some(g::call_action::Value::RekeyAck(ack)) => require_rekey(ack.generation, &ack.base_key),
-        None => Err(refused("call control requires one of 13 typed actions")),
-    }
-}
-
-fn require_key(base_key: &str, action: &str) -> Result<(), SdkError> {
-    if base_key.is_empty() {
-        Err(refused(&format!("call {action} requires a base key")))
-    } else {
-        Ok(())
-    }
-}
-
-fn require_rekey(generation: u64, base_key: &str) -> Result<(), SdkError> {
-    if generation == 0 || base_key.is_empty() {
-        Err(refused("call rekey requires generation and base key"))
-    } else {
-        Ok(())
+        Some(g::call_action::Value::Ice(ice)) => {
+            ramflux_protocol::check_media_control(&ramflux_protocol::CallAction::Ice {
+                generation: ice.generation,
+                mid: ice.mid.clone(),
+                mline_index: ice.mline_index,
+                candidate: ice.candidate.clone(),
+            })
+            .map_err(|reason| refused(reason))
+        }
+        Some(g::call_action::Value::Restart(_)) => Ok(()),
+        None => Err(refused("call control requires one typed action")),
     }
 }
 

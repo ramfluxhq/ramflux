@@ -6,13 +6,17 @@
 use super::super::*;
 
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct CallActionRekeyAck {
+pub struct CallActionIce {
     #[prost(uint64, tag = "1")]
     pub generation: u64,
     #[prost(string, tag = "2")]
-    pub base_key: ::prost::alloc::string::String,
+    pub mid: ::prost::alloc::string::String,
+    #[prost(uint32, tag = "3")]
+    pub mline_index: u32,
+    #[prost(string, tag = "4")]
+    pub candidate: ::prost::alloc::string::String,
 }
-impl serde::Serialize for CallActionRekeyAck {
+impl serde::Serialize for CallActionIce {
     #[allow(deprecated)]
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
     where
@@ -23,34 +27,48 @@ impl serde::Serialize for CallActionRekeyAck {
         if self.generation != 0 {
             len += 1;
         }
-        if !self.base_key.is_empty() {
+        if !self.mid.is_empty() {
+            len += 1;
+        }
+        if self.mline_index != 0 {
+            len += 1;
+        }
+        if !self.candidate.is_empty() {
             len += 1;
         }
         let mut struct_ser =
-            serializer.serialize_struct("ramflux.message.v1.CallActionRekeyAck", len)?;
+            serializer.serialize_struct("ramflux.message.v1.CallActionIce", len)?;
         if self.generation != 0 {
             #[allow(clippy::needless_borrow)]
             #[allow(clippy::needless_borrows_for_generic_args)]
             struct_ser
                 .serialize_field("generation", ToString::to_string(&self.generation).as_str())?;
         }
-        if !self.base_key.is_empty() {
-            struct_ser.serialize_field("baseKey", &self.base_key)?;
+        if !self.mid.is_empty() {
+            struct_ser.serialize_field("mid", &self.mid)?;
+        }
+        if self.mline_index != 0 {
+            struct_ser.serialize_field("mlineIndex", &self.mline_index)?;
+        }
+        if !self.candidate.is_empty() {
+            struct_ser.serialize_field("candidate", &self.candidate)?;
         }
         struct_ser.end()
     }
 }
-impl<'de> serde::Deserialize<'de> for CallActionRekeyAck {
+impl<'de> serde::Deserialize<'de> for CallActionIce {
     #[allow(deprecated)]
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        const FIELDS: &[&str] = &["generation", "base_key", "baseKey"];
+        const FIELDS: &[&str] = &["generation", "mid", "mline_index", "mlineIndex", "candidate"];
         #[allow(clippy::enum_variant_names)]
         enum GeneratedField {
             Generation,
-            BaseKey,
+            Mid,
+            MlineIndex,
+            Candidate,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -73,7 +91,9 @@ impl<'de> serde::Deserialize<'de> for CallActionRekeyAck {
                     {
                         match value {
                             "generation" => Ok(GeneratedField::Generation),
-                            "baseKey" | "base_key" => Ok(GeneratedField::BaseKey),
+                            "mid" => Ok(GeneratedField::Mid),
+                            "mlineIndex" | "mline_index" => Ok(GeneratedField::MlineIndex),
+                            "candidate" => Ok(GeneratedField::Candidate),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -83,16 +103,18 @@ impl<'de> serde::Deserialize<'de> for CallActionRekeyAck {
         }
         struct GeneratedVisitor;
         impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
-            type Value = CallActionRekeyAck;
+            type Value = CallActionIce;
             fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("struct ramflux.message.v1.CallActionRekeyAck")
+                formatter.write_str("struct ramflux.message.v1.CallActionIce")
             }
-            fn visit_map<V>(self, mut map_: V) -> std::result::Result<CallActionRekeyAck, V::Error>
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<CallActionIce, V::Error>
             where
                 V: serde::de::MapAccess<'de>,
             {
                 let mut generation__ = None;
-                let mut base_key__ = None;
+                let mut mid__ = None;
+                let mut mline_index__ = None;
+                let mut candidate__ = None;
                 let mut seen_fields__ = std::collections::HashSet::new();
                 while let Some(k) = map_.next_key()? {
                     if !seen_fields__.insert(std::mem::discriminant(&k)) {
@@ -107,22 +129,38 @@ impl<'de> serde::Deserialize<'de> for CallActionRekeyAck {
                                 map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0,
                             );
                         }
-                        GeneratedField::BaseKey => {
-                            if base_key__.is_some() {
-                                return Err(serde::de::Error::duplicate_field("baseKey"));
+                        GeneratedField::Mid => {
+                            if mid__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("mid"));
                             }
-                            base_key__ = Some(map_.next_value()?);
+                            mid__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::MlineIndex => {
+                            if mline_index__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("mlineIndex"));
+                            }
+                            mline_index__ = Some(
+                                map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0,
+                            );
+                        }
+                        GeneratedField::Candidate => {
+                            if candidate__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("candidate"));
+                            }
+                            candidate__ = Some(map_.next_value()?);
                         }
                     }
                 }
-                Ok(CallActionRekeyAck {
+                Ok(CallActionIce {
                     generation: generation__.unwrap_or_default(),
-                    base_key: base_key__.unwrap_or_default(),
+                    mid: mid__.unwrap_or_default(),
+                    mline_index: mline_index__.unwrap_or_default(),
+                    candidate: candidate__.unwrap_or_default(),
                 })
             }
         }
         deserializer.deserialize_struct(
-            "ramflux.message.v1.CallActionRekeyAck",
+            "ramflux.message.v1.CallActionIce",
             FIELDS,
             GeneratedVisitor,
         )

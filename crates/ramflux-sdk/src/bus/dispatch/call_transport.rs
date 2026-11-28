@@ -1,31 +1,18 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Span Brain
 
-//! Daemon entry for the WebRTC voice transport.
+//! Daemon entry for PCM and status on the signed WebRTC voice path.
 //!
-//! SDP is not a call-control field. The offer and the answer travel through this
-//! authenticated local bus, which is the smallest existing path that can carry
-//! them until W-VOICE owns the signaling wire. Host addresses inside an SDP are
-//! returned only to that caller and are not logged.
-
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+//! SDP, trickle ICE and restart travel as device-signed call controls. This
+//! module does not return a description for an operator to copy.
 
 use ramflux_protocol::{decode_base64url, encode_base64url};
-use ramflux_webrtc::{
-    CallMaterial, FRAME_BYTES, MAX_FRAME, MAX_SDP, TransportConfig, VoiceTransport, pcm_from_bytes,
-    pcm_to_bytes,
-};
+use ramflux_webrtc::{FRAME_BYTES, MAX_FRAME, VoiceTransport, pcm_from_bytes, pcm_to_bytes};
 use serde_json::{Value, json};
-use zeroize::Zeroizing;
 
 use crate::bus::protocol::LocalBusFrame;
 use crate::client::identity_authority::NativeOperation;
-use crate::mls::MlsRuntime;
-use crate::mls::order::{ConvStore, Scope};
 use crate::prelude::*;
-
-const MAX_SESSIONS: usize = 4;
 
 #[derive(Clone, Eq, Hash, PartialEq)]
 struct SessionKey {
@@ -35,15 +22,6 @@ struct SessionKey {
 
 fn invalid(message: &str) -> SdkError {
     SdkError::LocalBus(format!("voice transport: {message}"))
-}
-
-fn sessions()
--> Result<std::sync::MutexGuard<'static, HashMap<SessionKey, VoiceTransport>>, SdkError> {
-    static SESSIONS: OnceLock<Mutex<HashMap<SessionKey, VoiceTransport>>> = OnceLock::new();
-    SESSIONS
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .map_err(|_| invalid("session lock poisoned"))
 }
 
 pub(super) async fn dispatch(
@@ -58,9 +36,9 @@ pub(super) async fn dispatch(
     let call_id = required_id(&request.body, "call_id")?;
     let key = SessionKey { account: account_id, call_id: call_id.clone() };
     let value = match request.method.as_str() {
-        "call.transport.offer" => offer(account, &key).await?,
-        "call.transport.answer" => answer(account, &key, &request.body).await?,
-        "call.transport.complete" => complete(&key, &request.body).await?,
+        "call.transport.offer" | "call.transport.answer" | "call.transport.complete" => {
+            return Err(invalid("sdp is carried by the signed call control"));
+        }
         "call.transport.push_pcm" => push_pcm(account, &key, &request.body).await?,
         "call.transport.push_frame" => push_frame(account, &key, &request.body).await?,
         "call.transport.take_pcm" => take_pcm(account, &key)?,
@@ -69,37 +47,6 @@ pub(super) async fn dispatch(
         _ => return Err(invalid("unknown transport method")),
     };
     Ok(local_bus_ok(value))
-}
-
-async fn offer(account: &LocalBusAccountState, key: &SessionKey) -> Result<Value, SdkError> {
-    let material = load_material(account, &key.call_id)?;
-    let config = TransportConfig::default();
-    let (transport, description) =
-        VoiceTransport::offer(&material, &config).await.map_err(transport_error)?;
-    insert(key, transport)?;
-    Ok(description_json(&key.call_id, &description, material_fields(&material)?))
-}
-
-async fn answer(
-    account: &LocalBusAccountState,
-    key: &SessionKey,
-    body: &Value,
-) -> Result<Value, SdkError> {
-    let sdp = required_sdp(body)?;
-    let material = load_material(account, &key.call_id)?;
-    let (transport, description) =
-        VoiceTransport::answer(&material, &TransportConfig::default(), &sdp)
-            .await
-            .map_err(transport_error)?;
-    insert(key, transport)?;
-    Ok(description_json(&key.call_id, &description, material_fields(&material)?))
-}
-
-async fn complete(key: &SessionKey, body: &Value) -> Result<Value, SdkError> {
-    let sdp = required_sdp(body)?;
-    let transport = lookup(key)?;
-    transport.complete(&sdp).await.map_err(transport_error)?;
-    status_of(&transport, &key.call_id)
 }
 
 async fn push_pcm(
@@ -147,28 +94,13 @@ fn status(account: &LocalBusAccountState, key: &SessionKey) -> Result<Value, Sdk
 }
 
 async fn close(key: &SessionKey) -> Result<Value, SdkError> {
-    let transport = {
-        let mut map = sessions()?;
-        map.remove(key).ok_or_else(|| invalid("voice transport is not open"))?
-    };
+    let transport = crate::client::call::voice_link::take_transport(&key.account, &key.call_id)?;
     transport.close().await.map_err(transport_error)?;
     Ok(json!({"call_id": key.call_id, "closed": true}))
 }
 
-fn insert(key: &SessionKey, transport: VoiceTransport) -> Result<(), SdkError> {
-    let mut map = sessions()?;
-    if map.contains_key(key) {
-        return Err(invalid("voice transport is already open"));
-    }
-    if map.len() >= MAX_SESSIONS {
-        return Err(invalid("voice transport session cap"));
-    }
-    let _ = map.insert(key.clone(), transport);
-    Ok(())
-}
-
 fn lookup(key: &SessionKey) -> Result<VoiceTransport, SdkError> {
-    sessions()?.get(key).cloned().ok_or_else(|| invalid("voice transport is not open"))
+    crate::client::call::voice_link::transport(&key.account, &key.call_id)
 }
 
 fn require_live(account: &LocalBusAccountState, call_id: &str) -> Result<(), SdkError> {
@@ -177,57 +109,6 @@ fn require_live(account: &LocalBusAccountState, call_id: &str) -> Result<(), Sdk
         return Err(invalid("call is not active"));
     }
     Ok(())
-}
-
-fn load_material(account: &LocalBusAccountState, call_id: &str) -> Result<CallMaterial, SdkError> {
-    let peer = {
-        let live =
-            account.client.voice_calls.get(call_id).ok_or_else(|| invalid("call not live"))?;
-        if live.media_held || live.row.state != "active" {
-            return Err(invalid("call is not active"));
-        }
-        let host = live.local.clone();
-        if host == live.caller { live.callee.clone() } else { live.caller.clone() }
-    };
-    let own = account.client.own_account_anchor()?;
-    let peer_anchor = crate::identity_root_public_key_commitment(&peer.root_public_key)?;
-    let scope = Scope::dm(&own, &peer_anchor)?;
-    let runtime = MlsRuntime::open_for(&account.client, &[&peer_anchor])?;
-    let state = ConvStore::new(runtime.mls().kv())
-        .get(&scope.conversation_id)?
-        .ok_or_else(|| invalid("conversation has no MLS group"))?;
-    if state.removed {
-        return Err(invalid("local device was removed from the call group"));
-    }
-    let keying = runtime.mls().call_keying(&state.group_id, call_id)?;
-    let mut base_key = Zeroizing::new([0_u8; 32]);
-    base_key.copy_from_slice(keying.base_key.as_ref());
-    Ok(CallMaterial {
-        epoch: keying.epoch,
-        own_leaf: keying.own_leaf,
-        base_key,
-        member_leaves: keying.members.iter().map(|member| member.leaf).collect(),
-    })
-}
-
-fn material_fields(material: &CallMaterial) -> Result<(u64, u64), SdkError> {
-    let kid = ramflux_webrtc::audio_kid(material.own_leaf, material.epoch)
-        .map_err(|_| invalid("leaf does not fit the call key id"))?;
-    Ok((material.epoch, kid))
-}
-
-fn description_json(
-    call_id: &str,
-    description: &ramflux_webrtc::SessionDescription,
-    fields: (u64, u64),
-) -> Value {
-    json!({
-        "call_id": call_id,
-        "sdp_type": description.sdp_type,
-        "sdp": description.sdp,
-        "epoch": fields.0,
-        "send_kid": fields.1,
-    })
 }
 
 fn status_of(transport: &VoiceTransport, call_id: &str) -> Result<Value, SdkError> {
@@ -242,7 +123,11 @@ fn status_of(transport: &VoiceTransport, call_id: &str) -> Result<Value, SdkErro
         "target_bitrate_bps": status.counters.target_bitrate_bps,
         "sent": status.counters.sent,
         "authenticated": status.counters.authenticated,
+        "decrypted": status.counters.decrypted,
         "decoded": status.counters.decoded,
+        "ice": status.ice,
+        "ice_rtt_ms": status.counters.ice_rtt_ms,
+        "packets_lost": status.counters.packets_lost,
         "auth_failed": status.counters.auth_failed,
         "replay_rejected": status.counters.replay_rejected,
         "unknown_kid": status.counters.unknown_kid,
@@ -265,14 +150,6 @@ fn required_str<'a>(body: &'a Value, key: &str) -> Result<&'a str, SdkError> {
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| invalid("missing argument"))
-}
-
-fn required_sdp(body: &Value) -> Result<String, SdkError> {
-    let value = required_str(body, "sdp")?;
-    if value.len() > MAX_SDP {
-        return Err(invalid("sdp length"));
-    }
-    Ok(value.to_owned())
 }
 
 fn decode_exact(encoded: &str, max: usize, what: &str) -> Result<Vec<u8>, SdkError> {

@@ -59,6 +59,14 @@ impl Encoder {
         Ok(())
     }
 
+    /// Drops encoder state so a mute does not carry the previous tone.
+    ///
+    /// # Errors
+    /// libopus refused the reset.
+    pub fn reset(&mut self) -> Result<(), Error> {
+        self.inner.reset_state().map_err(Error::from)
+    }
+
     /// Encodes one frame.
     ///
     /// # Errors

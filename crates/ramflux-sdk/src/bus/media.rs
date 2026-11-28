@@ -7,7 +7,7 @@ use super::actor::{AccountActor, PrivateCommand};
 use crate::SdkError;
 use crate::client::call::InProcessMediaStatus;
 use crate::client::call::media_owner::TakeOutcome;
-use ramflux_media::video::packet::AccessUnit;
+use ramflux_media::video::access_unit::AccessUnit;
 use ramflux_media::{Capture, Playback};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};

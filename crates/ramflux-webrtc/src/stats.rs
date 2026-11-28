@@ -12,6 +12,9 @@ pub struct Counters {
     pub sent: u64,
     /// Received frames that authenticated.
     pub authenticated: u64,
+    /// Authenticated frames whose plaintext was recovered. SFrame authenticates
+    /// and decrypts in one step, so this matches `authenticated` on success.
+    pub decrypted: u64,
     /// Authenticated frames that decoded to one Opus frame.
     pub decoded: u64,
     /// Frames rejected by authentication or a malformed header.
@@ -30,11 +33,25 @@ pub struct Counters {
     pub send_kid: u64,
     /// MLS epoch the keys were derived from.
     pub epoch: u64,
+    /// Latest nominated-pair round trip, in milliseconds. Zero before a measurement.
+    pub ice_rtt_ms: u64,
+    /// Inbound RTP packets the peer reported lost. Transport loss, not an E2EE failure.
+    pub packets_lost: u64,
+}
+
+/// ICE and RTP meters copied next to the frame counters. Addresses are not included.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Meters {
+    /// Nominated-pair RTT in milliseconds.
+    pub ice_rtt_ms: u64,
+    /// Non-negative inbound packets lost.
+    pub packets_lost: u64,
 }
 
 pub(crate) struct Stats {
     pub sent: AtomicU64,
     pub authenticated: AtomicU64,
+    pub decrypted: AtomicU64,
     pub decoded: AtomicU64,
     pub auth_failed: AtomicU64,
     pub replay_rejected: AtomicU64,
@@ -48,6 +65,7 @@ impl Stats {
         Self {
             sent: AtomicU64::new(0),
             authenticated: AtomicU64::new(0),
+            decrypted: AtomicU64::new(0),
             decoded: AtomicU64::new(0),
             auth_failed: AtomicU64::new(0),
             replay_rejected: AtomicU64::new(0),
@@ -61,11 +79,18 @@ impl Stats {
         let _ = counter.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(crate) fn snapshot(&self, target_bitrate_bps: u64, send_kid: u64, epoch: u64) -> Counters {
+    pub(crate) fn snapshot(
+        &self,
+        target_bitrate_bps: u64,
+        send_kid: u64,
+        epoch: u64,
+        meters: Meters,
+    ) -> Counters {
         let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
         Counters {
             sent: load(&self.sent),
             authenticated: load(&self.authenticated),
+            decrypted: load(&self.decrypted),
             decoded: load(&self.decoded),
             auth_failed: load(&self.auth_failed),
             replay_rejected: load(&self.replay_rejected),
@@ -75,6 +100,8 @@ impl Stats {
             target_bitrate_bps,
             send_kid,
             epoch,
+            ice_rtt_ms: meters.ice_rtt_ms,
+            packets_lost: meters.packets_lost,
         }
     }
 }

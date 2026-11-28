@@ -5,9 +5,8 @@
 #[allow(unused_imports)]
 use super::super::*;
 
-/// Video track state. base_key is the sender's fresh 32-byte video base key, present only
-/// on the first start (revision 1 onward while enabled); later state controls carry none.
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+/// Video track state. Media keys are derived from the DM exporter, never carried here.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CallActionVideoTrack {
     #[prost(uint64, tag = "1")]
     pub revision: u64,
@@ -15,8 +14,6 @@ pub struct CallActionVideoTrack {
     pub enabled: bool,
     #[prost(uint32, tag = "3")]
     pub max_rung: u32,
-    #[prost(string, tag = "4")]
-    pub base_key: ::prost::alloc::string::String,
 }
 impl serde::Serialize for CallActionVideoTrack {
     #[allow(deprecated)]
@@ -35,9 +32,6 @@ impl serde::Serialize for CallActionVideoTrack {
         if self.max_rung != 0 {
             len += 1;
         }
-        if !self.base_key.is_empty() {
-            len += 1;
-        }
         let mut struct_ser =
             serializer.serialize_struct("ramflux.message.v1.CallActionVideoTrack", len)?;
         if self.revision != 0 {
@@ -51,9 +45,6 @@ impl serde::Serialize for CallActionVideoTrack {
         if self.max_rung != 0 {
             struct_ser.serialize_field("maxRung", &self.max_rung)?;
         }
-        if !self.base_key.is_empty() {
-            struct_ser.serialize_field("baseKey", &self.base_key)?;
-        }
         struct_ser.end()
     }
 }
@@ -63,14 +54,12 @@ impl<'de> serde::Deserialize<'de> for CallActionVideoTrack {
     where
         D: serde::Deserializer<'de>,
     {
-        const FIELDS: &[&str] =
-            &["revision", "enabled", "max_rung", "maxRung", "base_key", "baseKey"];
+        const FIELDS: &[&str] = &["revision", "enabled", "max_rung", "maxRung"];
         #[allow(clippy::enum_variant_names)]
         enum GeneratedField {
             Revision,
             Enabled,
             MaxRung,
-            BaseKey,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -95,7 +84,6 @@ impl<'de> serde::Deserialize<'de> for CallActionVideoTrack {
                             "revision" => Ok(GeneratedField::Revision),
                             "enabled" => Ok(GeneratedField::Enabled),
                             "maxRung" | "max_rung" => Ok(GeneratedField::MaxRung),
-                            "baseKey" | "base_key" => Ok(GeneratedField::BaseKey),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -119,7 +107,6 @@ impl<'de> serde::Deserialize<'de> for CallActionVideoTrack {
                 let mut revision__ = None;
                 let mut enabled__ = None;
                 let mut max_rung__ = None;
-                let mut base_key__ = None;
                 let mut seen_fields__ = std::collections::HashSet::new();
                 while let Some(k) = map_.next_key()? {
                     if !seen_fields__.insert(std::mem::discriminant(&k)) {
@@ -148,19 +135,12 @@ impl<'de> serde::Deserialize<'de> for CallActionVideoTrack {
                                 map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0,
                             );
                         }
-                        GeneratedField::BaseKey => {
-                            if base_key__.is_some() {
-                                return Err(serde::de::Error::duplicate_field("baseKey"));
-                            }
-                            base_key__ = Some(map_.next_value()?);
-                        }
                     }
                 }
                 Ok(CallActionVideoTrack {
                     revision: revision__.unwrap_or_default(),
                     enabled: enabled__.unwrap_or_default(),
                     max_rung: max_rung__.unwrap_or_default(),
-                    base_key: base_key__.unwrap_or_default(),
                 })
             }
         }

@@ -7,7 +7,10 @@ use super::super::*;
 
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CallAction {
-    #[prost(oneof = "call_action::Value", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14")]
+    #[prost(
+        oneof = "call_action::Value",
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 14, 15, 16, 17"
+    )]
     pub value: ::core::option::Option<call_action::Value>,
 }
 /// Nested message and enum types in `CallAction`.
@@ -36,13 +39,15 @@ pub mod call_action {
         Failed(super::CallActionFailed),
         #[prost(message, tag = "11")]
         AnsweredElsewhere(super::CallActionAnsweredElsewhere),
-        #[prost(message, tag = "12")]
-        Rekey(super::CallActionRekey),
-        #[prost(message, tag = "13")]
-        RekeyAck(super::CallActionRekeyAck),
         /// Layer 6 (CALLS-VIDEO-V1).
         #[prost(message, tag = "14")]
         VideoTrack(super::CallActionVideoTrack),
+        #[prost(message, tag = "15")]
+        Sdp(super::CallActionSdp),
+        #[prost(message, tag = "16")]
+        Ice(super::CallActionIce),
+        #[prost(message, tag = "17")]
+        Restart(super::CallActionRestart),
     }
 }
 impl serde::Serialize for CallAction {
@@ -92,14 +97,17 @@ impl serde::Serialize for CallAction {
                 call_action::Value::AnsweredElsewhere(v) => {
                     struct_ser.serialize_field("answeredElsewhere", v)?;
                 }
-                call_action::Value::Rekey(v) => {
-                    struct_ser.serialize_field("rekey", v)?;
-                }
-                call_action::Value::RekeyAck(v) => {
-                    struct_ser.serialize_field("rekeyAck", v)?;
-                }
                 call_action::Value::VideoTrack(v) => {
                     struct_ser.serialize_field("videoTrack", v)?;
+                }
+                call_action::Value::Sdp(v) => {
+                    struct_ser.serialize_field("sdp", v)?;
+                }
+                call_action::Value::Ice(v) => {
+                    struct_ser.serialize_field("ice", v)?;
+                }
+                call_action::Value::Restart(v) => {
+                    struct_ser.serialize_field("restart", v)?;
                 }
             }
         }
@@ -125,11 +133,11 @@ impl<'de> serde::Deserialize<'de> for CallAction {
             "failed",
             "answered_elsewhere",
             "answeredElsewhere",
-            "rekey",
-            "rekey_ack",
-            "rekeyAck",
             "video_track",
             "videoTrack",
+            "sdp",
+            "ice",
+            "restart",
         ];
         #[allow(clippy::enum_variant_names)]
         enum GeneratedField {
@@ -144,9 +152,10 @@ impl<'de> serde::Deserialize<'de> for CallAction {
             Timeout,
             Failed,
             AnsweredElsewhere,
-            Rekey,
-            RekeyAck,
             VideoTrack,
+            Sdp,
+            Ice,
+            Restart,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -181,9 +190,10 @@ impl<'de> serde::Deserialize<'de> for CallAction {
                             "answeredElsewhere" | "answered_elsewhere" => {
                                 Ok(GeneratedField::AnsweredElsewhere)
                             }
-                            "rekey" => Ok(GeneratedField::Rekey),
-                            "rekeyAck" | "rekey_ack" => Ok(GeneratedField::RekeyAck),
                             "videoTrack" | "video_track" => Ok(GeneratedField::VideoTrack),
+                            "sdp" => Ok(GeneratedField::Sdp),
+                            "ice" => Ok(GeneratedField::Ice),
+                            "restart" => Ok(GeneratedField::Restart),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -296,22 +306,6 @@ impl<'de> serde::Deserialize<'de> for CallAction {
                                 .next_value::<::std::option::Option<_>>()?
                                 .map(call_action::Value::AnsweredElsewhere);
                         }
-                        GeneratedField::Rekey => {
-                            if value__.is_some() {
-                                return Err(serde::de::Error::duplicate_field("rekey"));
-                            }
-                            value__ = map_
-                                .next_value::<::std::option::Option<_>>()?
-                                .map(call_action::Value::Rekey);
-                        }
-                        GeneratedField::RekeyAck => {
-                            if value__.is_some() {
-                                return Err(serde::de::Error::duplicate_field("rekeyAck"));
-                            }
-                            value__ = map_
-                                .next_value::<::std::option::Option<_>>()?
-                                .map(call_action::Value::RekeyAck);
-                        }
                         GeneratedField::VideoTrack => {
                             if value__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("videoTrack"));
@@ -319,6 +313,30 @@ impl<'de> serde::Deserialize<'de> for CallAction {
                             value__ = map_
                                 .next_value::<::std::option::Option<_>>()?
                                 .map(call_action::Value::VideoTrack);
+                        }
+                        GeneratedField::Sdp => {
+                            if value__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("sdp"));
+                            }
+                            value__ = map_
+                                .next_value::<::std::option::Option<_>>()?
+                                .map(call_action::Value::Sdp);
+                        }
+                        GeneratedField::Ice => {
+                            if value__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("ice"));
+                            }
+                            value__ = map_
+                                .next_value::<::std::option::Option<_>>()?
+                                .map(call_action::Value::Ice);
+                        }
+                        GeneratedField::Restart => {
+                            if value__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("restart"));
+                            }
+                            value__ = map_
+                                .next_value::<::std::option::Option<_>>()?
+                                .map(call_action::Value::Restart);
                         }
                     }
                 }

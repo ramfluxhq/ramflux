@@ -8,7 +8,7 @@ use super::media_contract::{HostAudio, issue_media_token, media_view};
 use super::pcm_bridge::{self, DRAIN_DEADLINE};
 use crate::{SdkError, client::RamfluxClient};
 use ramflux_media::authorization::{GateReason, GateSnapshot};
-use ramflux_media::video::packet::{self, AccessUnit, MAX_AU_BYTES};
+use ramflux_media::video::access_unit::{self, AccessUnit, MAX_AU_BYTES};
 use ramflux_media::{Capture, Engine, EngineStats, MediaSession, Playback};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -422,7 +422,7 @@ impl RamfluxClient {
         if au.rotation >= 4 || au.data.len() > MAX_AU_BYTES {
             return Err(SdkError::LocalBus("voice call: video frame refused".into()));
         }
-        packet::validate_avcc(&au.data)
+        access_unit::validate_avcc(&au.data)
             .map_err(|_| SdkError::LocalBus("voice call: video frame refused".into()))?;
         self.ensure_in_process_engine(call_id)?;
         let owned = self

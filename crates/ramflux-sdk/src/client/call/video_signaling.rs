@@ -77,24 +77,14 @@ pub(crate) fn check_selection(
     Ok(selected.accepted)
 }
 
-/// A fresh 32-byte video send key for one direction of the selected peer.
-pub(crate) fn fresh_key() -> Result<Zeroizing<[u8; 32]>, SdkError> {
-    Ok(Zeroizing::new(ramflux_crypto::random_32()?))
-}
-
 /// Public, non-reversible commitment to a video key for logs (never the key bytes).
 pub(crate) fn key_commit(key: &[u8; 32]) -> String {
     blake3::hash(key).to_hex().as_str()[..16].to_owned()
 }
 
-/// The first track control of a call: revision 1, the only control that carries the key.
-pub(crate) fn initial_track(max_rung: u32, key: &[u8; 32]) -> ramflux_protocol::CallAction {
-    ramflux_protocol::CallAction::VideoTrack {
-        revision: 1,
-        enabled: true,
-        max_rung,
-        base_key: Some(ramflux_protocol::encode_base64url(key)),
-    }
+/// The first track control of a call. Media keys stay off the wire.
+pub(crate) fn initial_track(max_rung: u32) -> ramflux_protocol::CallAction {
+    ramflux_protocol::CallAction::VideoTrack { revision: 1, enabled: true, max_rung }
 }
 
 /// Video state for one call's selected peer device.
@@ -136,12 +126,7 @@ impl VideoTrackPeer {
 
     /// Admits one peer track control. The first control carries the key; later
     /// controls must carry none. Every refusal happens before any state changes.
-    pub(crate) fn admit(
-        &mut self,
-        revision: u64,
-        max_rung: u32,
-        base_key: Option<&str>,
-    ) -> Result<(), SdkError> {
+    pub(crate) fn admit(&mut self, revision: u64, max_rung: u32) -> Result<(), SdkError> {
         if !self.negotiated {
             return Err(invalid("video not negotiated"));
         }
@@ -154,24 +139,8 @@ impl VideoTrackPeer {
         if self.changes >= MAX_VIDEO_STATE_CHANGES {
             return Err(invalid("video state change budget"));
         }
-        let fresh = match (self.key.is_some(), base_key) {
-            (false, Some(text)) => Some(decode_key(text)?),
-            (false, None) => return Err(invalid("video key missing on first start")),
-            (true, None) => None,
-            (true, Some(_)) => return Err(invalid("video key repeated after first start")),
-        };
-        if let Some(key) = fresh {
-            self.key = Some(key);
-        }
         self.revision = revision;
         self.changes += 1;
         Ok(())
     }
-}
-
-fn decode_key(text: &str) -> Result<Zeroizing<[u8; 32]>, SdkError> {
-    let bytes =
-        Zeroizing::new(ramflux_protocol::decode_base64url(text).map_err(|_| invalid("video key"))?);
-    let array: [u8; 32] = bytes.as_slice().try_into().map_err(|_| invalid("video key"))?;
-    Ok(Zeroizing::new(array))
 }

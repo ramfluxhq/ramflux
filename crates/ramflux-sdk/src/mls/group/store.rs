@@ -276,7 +276,9 @@ impl Store {
         {
             row.open_spent = fresh.open_spent;
         }
-        self.put_group(&row)
+        self.put_group(&row)?;
+        crate::client::call::voice_link::note_merged(&row.group_id);
+        Ok(())
     }
 
     pub(crate) fn kv_handle(&self) -> &MlsKvStore {
