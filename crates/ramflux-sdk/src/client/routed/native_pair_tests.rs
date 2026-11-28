@@ -46,7 +46,10 @@ fn persist_opened(
     _source: &Fixture,
     packet: &GatewayInboxEntry,
 ) -> TestResult<String> {
-    let opened = target.client.open_routed(packet, &target.config.device_id)?;
+    let opened = target.client.open_routed_in(packet, &target.config.device_id, true)?;
+    if let Ok(decoded) = super::super::decode(&packet.envelope) {
+        crate::client::native_test_support::mls::forget_opened(&decoded.ciphertext.ciphertext);
+    }
     Ok(ramflux_protocol::encode_base64url(&opened.group_id))
 }
 

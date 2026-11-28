@@ -261,7 +261,7 @@ pub(super) fn seed_pair(a: &RamfluxClient, b: &RamfluxClient) -> Result<(), SdkE
     .with_collapse_key_from_x3dh_sk(&[17; 32], &[4; 32])?;
     a.persist_pair(&ai, &bi, &[4; 32], &send)?;
     b.persist_pair(&bi, &ai, &[4; 32], &recv)?;
-    Ok(())
+    crate::client::native_test_support::mls::install_dm(a, b)
 }
 
 impl Fixture {

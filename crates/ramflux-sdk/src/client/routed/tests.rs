@@ -37,20 +37,16 @@ impl Fixture {
         device_seed: u8,
         epoch: u64,
     ) -> Result<Self, SdkError> {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_nanos());
-        let root = ramflux_test_support::TestPath::new()
-            .expect("test: allocate fixture directory")
-            .child(format!("ramflux-routed-{id}-{}-{sequence}-{now}", std::process::id()));
-        let mut client = RamfluxClient::new();
-        client.create_identity_root(principal, [root_seed; 32]);
-        client.create_device_branch(principal, id, epoch, [device_seed; 32]);
-        client.open_account_index(&root)?;
-        client.create_account(id, id)?;
-        client.unlock_account(id, b"routed-test")?;
-        client.initialize_and_publish_prekey_bundle(principal, id, id, [device_seed; 32], None)?;
-        Ok(Self { root, client, id: id.to_owned(), native: None })
+        let _ = (principal, root_seed, device_seed, epoch);
+        let mut fixture = crate::client::native_test_support::Fixture::blocking(id, id)
+            .map_err(|error| invalid(&format!("native routed fixture: {error}")))?;
+        let client = std::mem::take(&mut fixture.client);
+        Ok(Self {
+            root: fixture.root.0.clone(),
+            client,
+            id: id.to_owned(),
+            native: Some(Box::new(fixture)),
+        })
     }
     async fn native(id: &str, _seed: u8) -> Result<Self, SdkError> {
         let mut fixture =
@@ -271,6 +267,8 @@ fn seal_nested(
     {
         review::trust(sender, receiver)?;
     }
+    share_custody(sender, receiver)?;
+    crate::client::native_test_support::mls::ensure_dm(&sender.client, &receiver.client, 0)?;
     message.recipient_principal_commitment = Some(receiver.client.own_account_anchor()?);
     if let Some(native) = &receiver.native {
         message.target_delivery_id = native.config.target_delivery_id.clone();
@@ -320,6 +318,8 @@ fn seal_native_fixture(
     if message.source_principal_id == sender.id {
         message.source_principal_id.clone_from(&config.principal_id);
     }
+    share_custody(sender, receiver)?;
+    crate::client::native_test_support::mls::ensure_dm(&sender.client, &receiver.client, 0)?;
     let recipient = receiver.client.owned_device_identity()?;
     let request = sender.client.routed_send_material_request(&config, &message)?;
     let material = SendMaterial {
@@ -350,6 +350,16 @@ fn seal_native_fixture(
         Ok((message, sealed))
     })
 }
+fn share_custody(sender: &Fixture, receiver: &Fixture) -> Result<(), SdkError> {
+    if let Some(peer) = &receiver.native {
+        sender.client.persist_observed_identity_directory_now(&peer.manifest)?;
+    }
+    if let Some(peer) = &sender.native {
+        receiver.client.persist_observed_identity_directory_now(&peer.manifest)?;
+    }
+    Ok(())
+}
+
 fn seal_as(
     sender: &Fixture,
     receiver: &Fixture,

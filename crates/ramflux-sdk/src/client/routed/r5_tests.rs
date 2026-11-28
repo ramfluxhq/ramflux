@@ -27,6 +27,8 @@ pub(super) fn fresh(
 ) -> Result<GatewayInboxEntry, SdkError> {
     trust(sender, receiver)?;
     trust(receiver, sender)?;
+    super::share_custody(sender, receiver)?;
+    crate::client::native_test_support::mls::ensure_dm(&sender.client, &receiver.client, 0)?;
     let mut msg = native_outgoing(sender, receiver, id)?;
     let bundle = receiver
         .client

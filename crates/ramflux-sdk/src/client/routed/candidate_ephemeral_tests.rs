@@ -45,6 +45,9 @@ async fn establish(a: &Native, b: &mut Native, id: &str) -> TestResult {
             })),
         },
     )?;
+    a.client.persist_observed_identity_directory_now(&b.manifest)?;
+    b.client.persist_observed_identity_directory_now(&a.manifest)?;
+    crate::client::native_test_support::mls::ensure_dm(&a.client, &b.client, 0)?;
     let source = a.client.owned_device_identity()?;
     let remote = b.client.owned_device_identity()?;
     let (_session, _header, _bundle) =

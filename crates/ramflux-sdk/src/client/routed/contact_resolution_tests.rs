@@ -421,6 +421,19 @@ async fn assemble_born(
 }
 
 fn state(a: &mut Fixture, b: &mut Fixture, d: &Directory) -> Result<LocalBusDaemonState, SdkError> {
+    // The request is sealed before the cold-receiver assert. Share custody heads so the MLS
+    // group exists, and do not write the peer identity row (that row is the assert).
+    if a.native.is_some() && b.native.is_some() {
+        let left_custody = a.native.as_ref().and_then(|native| native.manifest.custody.clone());
+        let right_custody = b.native.as_ref().and_then(|native| native.manifest.custody.clone());
+        if let Some(custody) = right_custody.as_ref() {
+            a.client.stage_candidate_pins(custody, &b.client.own_account_anchor()?)?;
+        }
+        if let Some(custody) = left_custody.as_ref() {
+            b.client.stage_candidate_pins(custody, &a.client.own_account_anchor()?)?;
+        }
+        crate::client::native_test_support::mls::ensure_dm(&a.client, &b.client, 0)?;
+    }
     let mut accounts = BTreeMap::new();
     for f in [&mut *a, &mut *b] {
         let engine = GatewaySessionEngine::with_test_transport(

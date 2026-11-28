@@ -26,6 +26,7 @@ async fn roundtrip_body(text: &[u8], probe_wrapper: bool) -> TestResult {
     let mut target = Fixture::with_principal("json-target", "bob", "bob").await?;
     source.accept_peer(&target)?;
     target.accept_peer(&source)?;
+    crate::client::native_test_support::mls::ensure_dm(&source.client, &target.client, 0)?;
     let friends = serde_json::to_value(target.client.friend_links()?)?;
     let conversation = g::dm_scope::derive(
         &source.client.own_account_anchor()?,

@@ -15,7 +15,7 @@ impl RamfluxClient {
         entry: &GatewayInboxEntry,
     ) -> Result<super::Opened, SdkError> {
         self.require_pair_device_active(&self.local_device_identity(&engine.config().device_id)?)?;
-        match self.open_routed(entry, &engine.config().device_id) {
+        match self.open_routed_in(entry, &engine.config().device_id, true) {
             Ok(opened) => Ok(opened),
             Err(error) => {
                 if matches!(

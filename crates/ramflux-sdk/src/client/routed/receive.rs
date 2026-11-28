@@ -114,7 +114,7 @@ impl RamfluxClient {
             self.require_pair_device_active(
                 &self.local_device_identity(&engine.config().device_id)?,
             )?;
-            self.open_routed(entry, &engine.config().device_id)?
+            self.open_routed_in(entry, &engine.config().device_id, true)?
         } else {
             self.open_routed_with_recovery(engine, entry).await?
         };

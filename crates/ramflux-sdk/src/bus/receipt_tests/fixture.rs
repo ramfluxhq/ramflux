@@ -398,6 +398,7 @@ pub(super) fn seed_pair(a: &Spec, b: &Spec) -> TestResult {
     .with_collapse_key_from_x3dh_sk(&[17; 32], &[4; 32])?;
     one.persist_pair(&a.identity()?, &b.identity()?, &[4; 32], &sender)?;
     two.persist_pair(&b.identity()?, &a.identity()?, &[4; 32], &receiver)?;
+    crate::client::native_test_support::mls::install_dm(&one, &two)?;
     for client in [&one, &two] {
         client.account_db()?.persist_client_record(
             "conversation",

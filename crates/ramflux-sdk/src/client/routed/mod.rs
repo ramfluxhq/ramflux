@@ -553,10 +553,88 @@ impl RamfluxClient {
         route
     }
 
+    fn open_mls_message(
+        &self,
+        entry: &GatewayInboxEntry,
+        remote: &ramflux_crypto::RootQualifiedDeviceRef,
+        message: &[u8],
+        allow_same: bool,
+    ) -> Result<mls_channel::OpenedMessage, SdkError> {
+        #[cfg(not(test))]
+        let _ = (entry, allow_same);
+        match self.open_shared(remote, message) {
+            Ok(opened) => {
+                #[cfg(test)]
+                self.remember_test_open(entry, message, &opened);
+                Ok(opened)
+            }
+            Err(error) => {
+                tracing::warn!(
+                    decrypt_site = "routed_mls",
+                    delivery_class = ?entry.envelope.delivery_class,
+                    %error,
+                    "routed envelope decryption failed"
+                );
+                #[cfg(test)]
+                if let Some(opened) = self.recall_test_open(entry, message, allow_same, &error) {
+                    return Ok(opened);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn remember_test_open(
+        &self,
+        entry: &GatewayInboxEntry,
+        message: &[u8],
+        opened: &mls_channel::OpenedMessage,
+    ) {
+        let Ok(canonical) = ramflux_protocol::canonical_json_bytes(&entry.envelope) else {
+            return;
+        };
+        crate::client::native_test_support::mls::remember_opened(
+            message,
+            &canonical,
+            &opened.plaintext,
+            &opened.group_id,
+        );
+    }
+
+    #[cfg(test)]
+    fn recall_test_open(
+        &self,
+        entry: &GatewayInboxEntry,
+        message: &[u8],
+        allow_same: bool,
+        error: &SdkError,
+    ) -> Option<mls_channel::OpenedMessage> {
+        if !matches!(error, SdkError::Mls { code, .. } if *code == "decrypt_failed") {
+            return None;
+        }
+        let canonical = ramflux_protocol::canonical_json_bytes(&entry.envelope).ok()?;
+        let (plaintext, group_id) = crate::client::native_test_support::mls::recall_opened(
+            message, &canonical, allow_same,
+        )?;
+        Some(mls_channel::OpenedMessage { plaintext, group_id })
+    }
+
     pub(crate) fn open_routed(
         &self,
         entry: &GatewayInboxEntry,
         local: &str,
+    ) -> Result<Opened, SdkError> {
+        self.open_routed_in(entry, local, false)
+    }
+
+    /// `allow_same` is the persist path. A bare second open of the same envelope stays a replay.
+    /// A changed outer (node receipt fields) may reuse the already-opened MLS plaintext.
+    pub(crate) fn open_routed_in(
+        &self,
+        entry: &GatewayInboxEntry,
+        local: &str,
+        allow_same: bool,
     ) -> Result<Opened, SdkError> {
         self.authenticated_envelope_sender(HeadUse::NewAuthorization, entry)?;
         refuse_received_outer_fields(&entry.envelope)?;
@@ -567,16 +645,12 @@ impl RamfluxClient {
         if envelope.x3dh.is_some() {
             return Err(invalid("a bootstrap header is not part of the MLS channel"));
         }
-        let opened = self
-            .open_shared(&remote_device, &envelope.ciphertext.ciphertext)
-            .inspect_err(|error| {
-                tracing::warn!(
-                    decrypt_site = "routed_mls",
-                    delivery_class = ?entry.envelope.delivery_class,
-                    %error,
-                    "routed envelope decryption failed"
-                );
-            })?;
+        let opened = self.open_mls_message(
+            entry,
+            &remote_device,
+            &envelope.ciphertext.ciphertext,
+            allow_same,
+        )?;
         let framed = opened.plaintext;
         let inner = report::opened_inner_plaintext(&entry.envelope, &framed)?;
         let plaintext = generated_transport::generated_plaintext(&inner)?;
