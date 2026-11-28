@@ -242,7 +242,7 @@ fn reader_request(
     suspended: &std::sync::atomic::AtomicBool,
     request: &LocalBusFrame,
 ) -> Result<serde_json::Value, SdkError> {
-    client.reader_device_identity = identity.read().map_err(|_| closed())?.clone();
+    client.reader_device_identity.clone_from(&identity.read().map_err(|_| closed())?);
     let view = Arc::clone(&*view.read().map_err(|_| closed())?);
     view.install_reader_authority(client);
     if import_read(&request.method) {
