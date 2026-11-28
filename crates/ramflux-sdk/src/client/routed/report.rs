@@ -34,6 +34,8 @@ pub(crate) struct SealedRouted {
     pub metadata_commitment: Option<String>,
     /// Receipts, typing, presence, and call invites must not mint a message wake.
     pub suppress_wake: bool,
+    /// Same-root read-through. The gateway mints a clear wake, not a message wake.
+    pub clear_wake: bool,
 }
 
 impl SealedRouted {

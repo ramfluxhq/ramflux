@@ -27,6 +27,8 @@ pub const CLOCK_UNCERTAINTY_SECONDS: u64 = 5;
 pub const MESSAGE_MAX_LIFETIME_SECONDS: u64 = 86_400;
 /// Maximum signed lifetime of a call wake or call intent, in seconds.
 pub const CALL_MAX_LIFETIME_SECONDS: u64 = 30;
+/// Lifetime cap of a clear wake (central class `x`, 3600 s).
+pub const CLEAR_MAX_LIFETIME_SECONDS: u64 = 3_600;
 /// Lifetime cap of a push test wake (central class `t`, 300 s).
 pub const TEST_MAX_LIFETIME_SECONDS: u64 = 300;
 /// Maximum UTF-8 length of an identifier on this contract.
@@ -54,7 +56,7 @@ pub enum WakeAction {
     Cancel,
 }
 
-/// Provider class carried by a wake. The six internal delivery classes are not on this wire.
+/// Provider class carried by a wake. The internal delivery classes are not on this wire.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WakeClass {
@@ -62,6 +64,8 @@ pub enum WakeClass {
     Message,
     /// One-to-one call wake authorized by a [`CallIntentV1`] start.
     CallWake,
+    /// Content-free clear of another device's notification. Lifetime is 3600 s.
+    Clear,
     /// Push test wake for the calling device's own non-VoIP routes. Never an envelope grant.
     Test,
 }
@@ -106,7 +110,7 @@ pub struct WakeV2 {
     pub target_owner_epoch: u64,
     /// Source envelope id. It never reaches a provider payload.
     pub source_event_id: String,
-    /// `message` or `call_wake`.
+    /// `message`, `call_wake`, `clear`, or `test`.
     pub class: WakeClass,
     /// Original source creation time, Unix seconds.
     pub created_at: u64,
@@ -301,6 +305,7 @@ impl WakeV2 {
         let max_span = match self.class {
             WakeClass::Message => MESSAGE_MAX_LIFETIME_SECONDS,
             WakeClass::CallWake => CALL_MAX_LIFETIME_SECONDS,
+            WakeClass::Clear => CLEAR_MAX_LIFETIME_SECONDS,
             WakeClass::Test => TEST_MAX_LIFETIME_SECONDS,
         };
         validate_lifetime(self.created_at, self.expires_at, max_span)?;
@@ -309,10 +314,18 @@ impl WakeV2 {
 
     fn validate_class_rules(&self) -> Result<(), ProtocolError> {
         match (self.class, self.action, self.call_intent_digest.as_deref()) {
-            (WakeClass::Message | WakeClass::Test, WakeAction::Enqueue, None) => Ok(()),
+            (
+                WakeClass::Message | WakeClass::Test | WakeClass::Clear,
+                WakeAction::Enqueue,
+                None,
+            ) => Ok(()),
             (WakeClass::Message, WakeAction::Cancel, _)
             | (WakeClass::Message, WakeAction::Enqueue, Some(_)) => {
                 Err(contract("message_forbids_cancel_and_digest"))
+            }
+            (WakeClass::Clear, WakeAction::Cancel, _)
+            | (WakeClass::Clear, WakeAction::Enqueue, Some(_)) => {
+                Err(contract("clear_forbids_cancel_and_digest"))
             }
             (WakeClass::CallWake, WakeAction::Enqueue | WakeAction::Cancel, Some(digest)) => {
                 validate_fixed("call_intent_digest", digest, DIGEST_BYTES)
@@ -521,6 +534,7 @@ pub const fn effective_expiry(signed_expires_at: u64, admission_now: u64, class:
     let cap = match class {
         WakeClass::Message => MESSAGE_MAX_LIFETIME_SECONDS,
         WakeClass::CallWake => CALL_MAX_LIFETIME_SECONDS,
+        WakeClass::Clear => CLEAR_MAX_LIFETIME_SECONDS,
         WakeClass::Test => TEST_MAX_LIFETIME_SECONDS,
     };
     let capped = admission_now.saturating_add(cap);
