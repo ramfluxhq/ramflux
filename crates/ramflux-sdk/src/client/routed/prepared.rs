@@ -33,6 +33,12 @@ impl RamfluxClient {
         let remote = self.device_identity(&recipient)?;
         let authority =
             self.require_cached_root_authority(HeadUse::NewAuthorization, &remote).is_ok();
+        if remote.root_commitment() == self.own_account_anchor()? {
+            return Ok(SendMaterialRequest {
+                root: (!authority).then(|| remote.root_commitment().to_owned()),
+                prekey: None,
+            });
+        }
         let pair = self.active_pair(&local, &remote)?;
         let reusable = if let Some((session, _)) = pair {
             let inactive = self

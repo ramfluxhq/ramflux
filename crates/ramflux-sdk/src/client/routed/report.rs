@@ -12,6 +12,7 @@ use ramflux_protocol::message::outer::{
 };
 use zeroize::Zeroizing;
 
+#[allow(dead_code, reason = "MLS: allowance removed in D14")]
 pub(super) struct DirectReport {
     pub collapse_tag: [u8; 32],
     pub report_commitment: [u8; 32],
@@ -205,6 +206,7 @@ pub(super) fn opened_inner_plaintext(
     Ok(Zeroizing::new(parsed.inner().to_vec()))
 }
 
+#[allow(dead_code, reason = "MLS: allowance removed in D14")]
 pub(super) fn refuse_direct_candidate_opening(
     envelope: &ramflux_protocol::Envelope,
     session: &ramflux_crypto::DmSession,

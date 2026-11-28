@@ -8,6 +8,7 @@ use super::{
 };
 use crate::client::identity_authority::HeadUse;
 use crate::client::object::DeferredObjectKeySlot;
+#[cfg(test)]
 #[derive(Clone, Copy)]
 pub(crate) struct PairObjectSlotRequest<'a> {
     pub config: &'a crate::GatewaySessionConfig,
@@ -18,6 +19,7 @@ pub(crate) struct PairObjectSlotRequest<'a> {
 }
 
 impl RamfluxClient {
+    #[allow(clippy::unused_self, reason = "retired method shape retained until D16")]
     pub(crate) async fn make_pair_object_slot(
         &self,
         engine: &mut impl GatewaySessionAccess,
@@ -26,19 +28,11 @@ impl RamfluxClient {
         key: &[u8; 32],
         conversation: &str,
     ) -> Result<SdkObjectKeySlot, SdkError> {
-        let pair = self.send_pair_session(engine, message).await?;
-        self.seal_pair_object_slot(
-            PairObjectSlotRequest {
-                config: engine.config(),
-                message,
-                object_id,
-                key,
-                conversation,
-            },
-            pair,
-        )
+        let _ = (engine, message, object_id, key, conversation);
+        Err(invalid("per-recipient object key slots are retired; use MLS-protected Message.media"))
     }
 
+    #[cfg(test)]
     fn seal_pair_object_slot(
         &self,
         request: PairObjectSlotRequest<'_>,
@@ -135,57 +129,14 @@ impl RamfluxClient {
         }
         candidates.into_iter().next().ok_or_else(|| invalid("object sender absent"))
     }
+    #[allow(clippy::unused_self, reason = "retired method shape retained until D16")]
     pub(crate) fn decrypt_pair_object_slot(
         &self,
         slot: &SdkObjectKeySlot,
         current: Option<&mut ramflux_crypto::DmSession>,
     ) -> Result<DeferredObjectKeySlot, SdkError> {
-        if slot.version != 2 || slot.schema != "ramflux.sdk.object_key_slot.dm.v2" {
-            return Err(invalid("invalid pair object slot"));
-        }
-        let remote = self.slot_remote(slot)?;
-        let local = &slot.recipient_device_id;
-        if self.device_branch.as_ref().is_none_or(|branch| branch.device_id != *local) {
-            return Err(invalid("object slot recipient mismatch"));
-        }
-        let envelope = SdkDmEncryptedEnvelope {
-            source_principal_commitment: None,
-            schema: "ramflux.sdk.dm_x3dh_envelope.v2".to_owned(),
-            version: 2,
-            x3dh: slot.x3dh.clone(),
-            ciphertext: slot.ciphertext.clone(),
-            collapse_tag: None,
-            report_commitment: None,
-        };
-        let (mut session, bundle) = self.recv_pair_session(
-            &self.local_device_identity(local)?,
-            &remote,
-            "object-slot",
-            &envelope,
-        )?;
-        if let Some(current) = current.as_ref() {
-            if current.session_id != session.session_id {
-                return Err(invalid("attachment slot differs from message pair session"));
-            }
-            session = (**current).clone();
-        }
-        let active = &mut session;
-        let key = zeroize::Zeroizing::new(active.decrypt(
-            &slot.ciphertext,
-            &slot_aad(&slot.object_id, remote.device_id(), local, &bundle)?,
-        )?);
-        let object_key: [u8; 32] =
-            key.as_slice().try_into().map_err(|_| invalid("invalid pair object key length"))?;
-        if let Some(current) = current {
-            *current = active.clone();
-        }
-        Ok(DeferredObjectKeySlot {
-            object_key,
-            session: Some(ramflux_crypto::DmSession::from_snapshot(active.snapshot())?),
-            conversation_id: slot.conversation_id.clone(),
-            commit_label: format!("object-slot:{}", slot.object_id),
-            pair_slot: Some(slot.clone()),
-        })
+        let _ = (slot, current);
+        Err(invalid("per-recipient object key slots are retired; use MLS-protected Message.media"))
     }
     pub(crate) fn persist_pair_slot_receipt(
         &self,

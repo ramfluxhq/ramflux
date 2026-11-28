@@ -304,7 +304,7 @@ impl RamfluxClient {
         self.active_account_db = Some(db);
         *self.self_sync_restore_clock.borrow_mut() = None;
         self.self_sync_live_generation.set(None);
-        *self.typing_receiver.borrow_mut() = super::typing::TypingReceiver::default();
+        self.reset_transient_content();
         *self.typing_sender.borrow_mut() = super::typing::sender::TypingSender::default();
         self.bind_object_retirement()?;
         if self.born_v3_account.is_some() {

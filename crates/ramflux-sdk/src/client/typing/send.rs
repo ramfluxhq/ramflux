@@ -146,6 +146,8 @@ impl RamfluxClient {
         targets: Vec<ramflux_crypto::RootQualifiedDeviceRef>,
     ) -> Result<g::MessageUpdate, SdkError> {
         let mut response = None;
+        let shared_id = ramflux_protocol::encode_base64url(ramflux_crypto::random_32()?);
+        let shared_at = crate::time::now_unix_timestamp();
         // An admitted clear that the gateway drops must stay retryable. Releasing the
         // live target first makes the next stop look like there was never a target.
         let mut clear_not_delivered = false;
@@ -163,7 +165,10 @@ impl RamfluxClient {
                 continue;
             }
             admitted = true;
-            let message = self.typing_outbound_message(&send.conversation_id, &target, active)?;
+            let mut message =
+                self.typing_outbound_message(&send.conversation_id, &target, active)?;
+            message.message_id.clone_from(&shared_id);
+            message.created_at = shared_at;
             let (envelope, update) =
                 self.prepare_typing_update_delivery(engine, &message, active)?;
             let storage_key = target.storage_key();

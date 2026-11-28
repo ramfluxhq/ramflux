@@ -93,6 +93,7 @@ impl OwnSentAttestation {
 }
 
 impl RamfluxClient {
+    #[allow(dead_code, reason = "MLS: allowance removed in D16")]
     pub(crate) fn retain_received_own_sent_attestation(
         &self,
         opened: &Opened,

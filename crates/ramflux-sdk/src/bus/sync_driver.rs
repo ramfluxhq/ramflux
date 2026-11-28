@@ -252,6 +252,30 @@ pub(crate) async fn receive(
     engine: &mut impl GatewayPushAccess,
     now: i64,
 ) -> Result<(usize, Vec<crate::client::surface::ResyncReply>), SdkError> {
+    let generation = account
+        .connection
+        .as_ref()
+        .map_or(1, super::connection_manager::ConnectionHandle::generation);
+    account.client.begin_inbox_drain(generation);
+    let result = receive_durable_inner(account, engine, now).await;
+    let mut empty = false;
+    if result.is_ok() {
+        let cursor = account.client.gateway_receive_cursor(&account.target_delivery_id)?;
+        empty = engine.resume_after(cursor, 1).await?.is_empty();
+    }
+    let pending = super::contact_backpressure::Backpressure::load(&account.client, now)?;
+    let opened = result.is_ok()
+        && pending.is_drained()
+        && account.client.durable_inbox_opened(&account.target_delivery_id)?;
+    account.client.finish_inbox_drain(generation, empty, opened);
+    result
+}
+
+async fn receive_durable_inner(
+    account: &mut LocalBusAccountState,
+    engine: &mut impl GatewayPushAccess,
+    now: i64,
+) -> Result<(usize, Vec<crate::client::surface::ResyncReply>), SdkError> {
     let session_mode = account.bound_session_mode();
     account.client.first_activate_receive_ledger(
         &account.target_delivery_id,
