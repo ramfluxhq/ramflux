@@ -19,6 +19,11 @@ pub(crate) async fn handle_account(
             return super::account_ceremony::remove_local(&socket, &selector.account).await;
         }
         AccountAction::Create(create) => {
+            #[cfg(feature = "itest-memory-vault")]
+            if create.itest_noninteractive {
+                crate::cli::require_itest_noninteractive()?;
+                return super::account_itest::create(&socket, &create.display_name).await;
+            }
             return super::account_ceremony::create(&socket, &create.display_name).await;
         }
         AccountAction::AppLock(AccountAppLockCommand {
