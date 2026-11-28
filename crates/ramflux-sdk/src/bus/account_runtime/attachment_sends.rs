@@ -42,6 +42,21 @@ const DRAIN_DEADLINE: Duration = Duration::from_secs(30);
 
 type Reply = oneshot::Sender<Result<ActorResponse, SdkError>>;
 
+/// Reopens an import through its original admission after its worker stopped.
+#[cfg(feature = "c-abi")]
+pub(crate) struct ImportResume {
+    pub(crate) ready: Box<dyn Fn(&LocalBusAccountState) -> bool + Send + Sync>,
+    /// None releases a stopped handle during lock or shutdown, without starting I/O.
+    pub(crate) run:
+        Box<dyn FnOnce(Option<&mut LocalBusAccountState>) -> Result<(), SdkError> + Send + Sync>,
+}
+
+#[cfg(feature = "c-abi")]
+struct ResumedSend {
+    command: AccountCommand,
+    reply: oneshot::Receiver<Result<ActorResponse, SdkError>>,
+}
+
 /// The upload worker of the send being admitted, handed from the send path to the actor.
 pub(crate) struct ParkedUpload {
     pub(crate) calls: tokio::sync::mpsc::Receiver<JournalCall>,
@@ -67,6 +82,8 @@ pub(crate) struct ParkedImport {
     pub(crate) calls: tokio::sync::mpsc::Receiver<JournalCall>,
     pub(crate) done: oneshot::Receiver<()>,
     pub(crate) stop: Arc<AtomicBool>,
+    #[cfg(feature = "c-abi")]
+    pub(crate) resume: ImportResume,
 }
 
 struct Parked {
@@ -87,11 +104,25 @@ pub(super) struct AttachmentSends {
     parked: BTreeMap<String, Parked>,
     resumed: BTreeSet<String>,
     imports: BTreeMap<String, ParkedImport>,
+    #[cfg(feature = "c-abi")]
+    suspending: bool,
+    #[cfg(feature = "c-abi")]
+    suspended: BTreeMap<String, AccountCommand>,
+    #[cfg(feature = "c-abi")]
+    suspended_imports: BTreeMap<String, ImportResume>,
+    #[cfg(feature = "c-abi")]
+    user_pauses: BTreeMap<String, BTreeSet<String>>,
+    // Retain a waiter for resumed admitted work after the C ABI cancelled its caller.
+    #[cfg(feature = "c-abi")]
+    waiters: BTreeMap<String, ResumedSend>,
 }
 
 impl AttachmentSends {
     pub(super) fn contains(&self, operation: &str) -> bool {
-        self.parked.contains_key(operation)
+        let found = self.parked.contains_key(operation);
+        #[cfg(feature = "c-abi")]
+        let found = found || self.suspended.contains_key(operation);
+        found
     }
 
     pub(super) fn active(&self) -> bool {
@@ -105,6 +136,13 @@ impl AttachmentSends {
 
     /// Forgets a download worker that has stopped.
     pub(super) fn finish_import(&mut self, import_id: &str) {
+        #[cfg(feature = "c-abi")]
+        if let Some(import) =
+            self.imports.remove(import_id).filter(|import| import.stop.load(Ordering::Acquire))
+        {
+            let _ = (import.resume.run)(None);
+        }
+        #[cfg(not(feature = "c-abi"))]
         self.imports.remove(import_id);
     }
 
@@ -119,8 +157,28 @@ impl AttachmentSends {
         self.parked.insert(operation, Parked { command, reply, upload });
     }
 
-    pub(super) fn full(&self) -> bool {
-        self.parked.len() >= MAX_PARKED
+    pub(super) fn full(&self, operation: &str) -> bool {
+        #[cfg(feature = "c-abi")]
+        let count = if self.waiters.contains_key(operation) {
+            // This operation already owns admission; only its worker needs a free slot.
+            self.parked.len()
+        } else {
+            let detached = self
+                .waiters
+                .keys()
+                .filter(|operation| {
+                    !self.parked.contains_key(*operation)
+                        && !self.suspended.contains_key(*operation)
+                })
+                .count();
+            self.parked.len().saturating_add(self.suspended.len()).saturating_add(detached)
+        };
+        #[cfg(not(feature = "c-abi"))]
+        let count = {
+            let _ = operation;
+            self.parked.len()
+        };
+        count >= MAX_PARKED
     }
 
     /// Marks the operation so its next admission runs inline instead of parking again.
@@ -142,7 +200,7 @@ impl AttachmentSends {
 
     /// Resolves to the next journal call or finished worker. Pending while nothing is parked.
     pub(super) async fn next(&mut self) -> Event {
-        poll_fn(|cx| {
+        let event = poll_fn(|cx| {
             for (operation, parked) in &mut self.parked {
                 if let Poll::Ready(Some(call)) = parked.upload.calls.poll_recv(cx) {
                     return Poll::Ready(Event::Call(call));
@@ -153,7 +211,12 @@ impl AttachmentSends {
             }
             self.poll_imports(cx)
         })
-        .await
+        .await;
+        #[cfg(feature = "c-abi")]
+        if self.suspending {
+            self.retain_suspended(&event);
+        }
+        event
     }
 
     fn poll_imports(&mut self, cx: &mut std::task::Context<'_>) -> Poll<Event> {
@@ -199,6 +262,8 @@ impl AttachmentSends {
         only: Option<&str>,
         stopped: fn() -> SdkError,
     ) {
+        #[cfg(feature = "c-abi")]
+        self.discard_suspended(only);
         if only.is_none() {
             self.drain_imports(account).await;
         }
@@ -273,6 +338,282 @@ impl AttachmentSends {
                 let _ = parked.reply.send(Err(stopped()));
             }
         }
+    }
+}
+
+#[cfg(feature = "c-abi")]
+impl AttachmentSends {
+    /// Stops attachment I/O while retaining the original admitted requests for resume.
+    /// # Errors
+    /// Returns a journal error before stopping work, or SuspendFailed on the drain deadline.
+    /// A timed-out worker remains tracked and fenced until its completion is observed.
+    pub(super) async fn suspend(
+        &mut self,
+        account_id: &str,
+        account: Option<&LocalBusAccountState>,
+    ) -> Result<(), SdkError> {
+        let Some(account) = account else {
+            return if self.active() {
+                Err(SdkError::AccountNotOpen(account_id.to_owned()))
+            } else {
+                Ok(())
+            };
+        };
+        self.prepare_suspend(account_id, account)?;
+        let deadline = Instant::now().checked_add(DRAIN_DEADLINE).ok_or_else(drain_timed_out)?;
+        while self.active() {
+            match tokio::time::timeout_at(deadline, self.next()).await {
+                Ok(Event::Call(call)) => answer(account, call),
+                // next retained the request or restart callback before yielding completion.
+                Ok(Event::Finished(_) | Event::ImportDone(_)) => {}
+                Err(_) => return Err(drain_timed_out()),
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare_suspend(
+        &mut self,
+        account_id: &str,
+        account: &LocalBusAccountState,
+    ) -> Result<(), SdkError> {
+        {
+            let _service = ramflux_storage::writer_budget::ServiceGuard::enter();
+            account.client.account_db()?.write_transaction(|| {
+                for operation in self.parked.keys() {
+                    super::super::dispatch::conversation_send::record_paused(
+                        &account.client,
+                        operation,
+                        true,
+                    )?;
+                }
+                Ok::<(), SdkError>(())
+            })?;
+        }
+        self.suspending = true;
+        for (operation, parked) in &mut self.parked {
+            self.user_pauses.entry(operation.clone()).or_insert_with(|| {
+                prepares_of(&parked.command)
+                    .into_iter()
+                    .filter(|prepare| transfer::is_paused(account_id, prepare))
+                    .map(str::to_owned)
+                    .collect()
+            });
+            // Closing rejects future calls but retains a queued ACK for the drain to commit.
+            parked.upload.calls.close();
+            for prepare in prepares_of(&parked.command) {
+                // Wake a worker parked at its pause gate; it exits without losing its ACKs.
+                transfer::forget(account_id, prepare);
+            }
+        }
+        for import in self.imports.values() {
+            import.stop.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn retain_suspended(&mut self, event: &Event) {
+        match event {
+            Event::Finished(operation) => {
+                if let Some(Parked { command, reply, .. }) = self.parked.remove(operation) {
+                    let _ = reply.send(Err(super::super::background::client_suspended()));
+                    self.suspended.insert(operation.clone(), command);
+                }
+            }
+            Event::ImportDone(import_id) => {
+                if let Some(import) = self.imports.remove(import_id) {
+                    self.suspended_imports.insert(import_id.clone(), import.resume);
+                }
+            }
+            Event::Call(_) => {}
+        }
+    }
+
+    fn discard_suspended(&mut self, only: Option<&str>) {
+        let targets: Vec<String> = self
+            .suspended
+            .iter()
+            .filter(|(operation, command)| {
+                only.is_none_or(|prepare| {
+                    operation.as_str() == prepare || prepares_of(command).contains(&prepare)
+                })
+            })
+            .map(|(operation, _)| operation.clone())
+            .collect();
+        for operation in targets {
+            self.suspended.remove(&operation);
+            self.user_pauses.remove(&operation);
+        }
+        if only.is_none() {
+            for (_, resume) in std::mem::take(&mut self.suspended_imports) {
+                let _ = (resume.run)(None);
+            }
+            self.user_pauses.clear();
+            self.waiters.clear();
+            self.suspending = false;
+        }
+    }
+
+    fn reap_waiters(&mut self) {
+        let finished: Vec<(String, bool)> = self
+            .waiters
+            .iter_mut()
+            .filter_map(|(operation, waiter)| {
+                let retry = match waiter.reply.try_recv() {
+                    Ok(Ok(_)) => false,
+                    Ok(Err(error)) => resume_retryable(&error),
+                    Err(oneshot::error::TryRecvError::Closed) => true,
+                    Err(oneshot::error::TryRecvError::Empty) => return None,
+                };
+                Some((operation.clone(), retry))
+            })
+            .collect();
+        for (operation, retry) in finished {
+            if let Some(waiter) = self.waiters.remove(&operation)
+                && retry
+            {
+                // A concurrent suspend may already have retained this same operation.
+                self.suspended.entry(operation).or_insert(waiter.command);
+            }
+        }
+    }
+
+    fn resume_imports(&mut self, account: &mut LocalBusAccountState) {
+        for (import_id, resume) in std::mem::take(&mut self.suspended_imports) {
+            if !(resume.ready)(account) {
+                self.suspended_imports.insert(import_id, resume);
+                continue;
+            }
+            let _service = ramflux_storage::writer_budget::ServiceGuard::enter();
+            if let Err(error) = (resume.run)(Some(account)) {
+                tracing::warn!(
+                    reason_code = super::super::io::local_bus_error_code(&error),
+                    "attachment import resume refused"
+                );
+            }
+            if let Some(import) = account.attachment_send.import.take() {
+                self.park_import(import);
+            }
+        }
+    }
+
+    fn resume_send(
+        &mut self,
+        account_id: &str,
+        account: &LocalBusAccountState,
+    ) -> Result<Option<AccountCommand>, SdkError> {
+        use crate::attachment_send::send_journal;
+
+        // Detached readiness attempts share the existing per-account admission bound.
+        if self.waiters.len() >= MAX_PARKED {
+            return Ok(None);
+        }
+        let _service = ramflux_storage::writer_budget::ServiceGuard::enter();
+        while let Some((operation, _)) = self.suspended.first_key_value() {
+            let receipt = account
+                .client
+                .account_db()?
+                .load_actor_state::<send_journal::SendRecord>(&send_journal::key(operation))?;
+            if receipt.is_none_or(|row| {
+                row.completed || row.expires_at <= crate::time::now_unix_timestamp()
+            }) {
+                if let Some((operation, _)) = self.suspended.pop_first() {
+                    self.user_pauses.remove(&operation);
+                }
+                continue;
+            }
+            super::super::dispatch::conversation_send::record_paused(
+                &account.client,
+                operation,
+                false,
+            )?;
+            if let Some(pauses) = self.user_pauses.get(operation) {
+                for prepare in pauses {
+                    transfer::set_paused(account_id, prepare, true)?;
+                }
+            }
+            let Some((operation, command)) = self.suspended.pop_first() else {
+                return Ok(None);
+            };
+            self.user_pauses.remove(&operation);
+            let (reply, waiter) = oneshot::channel();
+            let attempt = resumed_attempt(&command, reply);
+            self.waiters.insert(operation, ResumedSend { command, reply: waiter });
+            return Ok(Some(attempt));
+        }
+        Ok(None)
+    }
+}
+
+#[cfg(feature = "c-abi")]
+fn resumed_attempt(command: &AccountCommand, reply: Reply) -> AccountCommand {
+    // Reconnection has a fresh bounded readiness attempt; durable IDs and leases do not change.
+    AccountCommand {
+        admission: None,
+        private: None,
+        request: command.request.clone(),
+        connection_id: command.connection_id,
+        topics: command.topics.clone(),
+        attended: command.attended,
+        nodes: command.nodes.clone(),
+        outbound: command.outbound.clone(),
+        reply: Some(reply),
+    }
+}
+
+#[cfg(feature = "c-abi")]
+fn resume_retryable(error: &SdkError) -> bool {
+    matches!(
+        error,
+        SdkError::NetworkingPending
+            | SdkError::NetworkingPendingContext { .. }
+            | SdkError::WriterPause
+    ) || matches!(error, SdkError::LocalBusRefused { code, .. } if code == "ClientSuspended")
+        || crate::error_policy::approval_retryable(error)
+}
+
+#[cfg(feature = "c-abi")]
+fn drain_timed_out() -> SdkError {
+    SdkError::LocalBusRefused {
+        code: "SuspendFailed".into(),
+        message: "attachment workers did not stop before the suspend deadline".into(),
+        body: Box::new(serde_json::json!({"reason": "attachment_drain_timed_out"})),
+    }
+}
+
+#[cfg(feature = "c-abi")]
+impl super::AccountRuntime {
+    /// Continue the same admitted work only after every account has reopened successfully.
+    pub(super) async fn resume_attachment_work(&mut self) -> Result<(), SdkError> {
+        self.attachment_sends.reap_waiters();
+        if super::background::files_released()
+            || self.state.config.background.load(Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        if self.attachment_sends.suspending && self.attachment_sends.active() {
+            return Ok(());
+        }
+        self.attachment_sends.suspending = false;
+        let Some(account) = self.state.accounts.get_mut(&self.id) else {
+            self.attachment_sends.discard_suspended(None);
+            return Ok(());
+        };
+        self.attachment_sends.resume_imports(account);
+        let command = match self.attachment_sends.resume_send(&self.id, account) {
+            Ok(command) => command,
+            Err(error) => {
+                tracing::warn!(
+                    reason_code = super::super::io::local_bus_error_code(&error),
+                    "attachment send resume deferred"
+                );
+                return Ok(());
+            }
+        };
+        if let Some(command) = command {
+            Box::pin(self.apply(command)).await?;
+        }
+        Ok(())
     }
 }
 

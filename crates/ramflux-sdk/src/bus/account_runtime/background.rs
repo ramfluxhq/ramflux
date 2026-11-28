@@ -53,6 +53,8 @@ impl AccountRuntime {
         if files_released() && self.wait_while_released().await? {
             return Ok(None);
         }
+        #[cfg(feature = "c-abi")]
+        self.resume_attachment_work().await?;
         // A pipelined `message.read` would otherwise skip connection work. Apply one resumed
         // receive item before the next read so the peer reply becomes visible inside the window.
         self.kick_resumed_receive();
@@ -84,17 +86,20 @@ impl AccountRuntime {
             return Err(super::super::background::live_call_refused());
         }
         self.resume_receive_until = None;
-        self.stop_connection().await;
-        self.stop_courier().await;
-        self.transfers.stop().await;
-        self.username.stop().await;
-        self.pairing.stop().await;
         if let Ok(readers) = self.readers.lock()
             && let Some(pool) = readers.as_ref()
         {
             pool.mark_suspend();
         }
+        let account = self.state.accounts.get(&self.id);
+        let drained = self.attachment_sends.suspend(&self.id, account).await;
         self.close_readers().await;
+        drained?;
+        self.stop_connection().await;
+        self.stop_courier().await;
+        self.transfers.stop().await;
+        self.username.stop().await;
+        self.pairing.stop().await;
         self.ledger = None;
         let released = self.drop_open_files();
         set_files_released(true);
@@ -104,6 +109,8 @@ impl AccountRuntime {
     #[cfg(feature = "c-abi")]
     pub(super) fn reopen_from_suspend(&mut self) -> Result<(), SdkError> {
         if !files_released() {
+            // A drain failure closed readers but left the database open for rollback.
+            self.initialize_readers()?;
             return Ok(());
         }
         self.reopen_account_db()?;
