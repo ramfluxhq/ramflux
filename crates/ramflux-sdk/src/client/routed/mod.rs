@@ -125,6 +125,7 @@ pub(crate) fn associated_data(
     )
 }
 
+#[allow(dead_code, reason = "MLS: allowance removed in D14")]
 pub(crate) fn associated_data_from_outer(
     envelope: &ramflux_protocol::Envelope,
     sender: &str,

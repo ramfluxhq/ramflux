@@ -51,6 +51,7 @@ pub(super) fn packet_fingerprint(db: &AccountDb, fingerprint: &str) -> Result<St
     )
 }
 
+#[allow(dead_code, reason = "MLS: allowance removed in D16")]
 pub(super) fn committed(
     db: &AccountDb,
     key: &str,
@@ -67,6 +68,7 @@ pub(super) fn committed(
     Ok(true)
 }
 
+#[allow(dead_code, reason = "MLS: allowance removed in D16")]
 pub(crate) fn remember(
     db: &AccountDb,
     key: &str,

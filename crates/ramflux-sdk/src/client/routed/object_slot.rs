@@ -20,16 +20,18 @@ pub(crate) struct PairObjectSlotRequest<'a> {
 
 impl RamfluxClient {
     #[allow(clippy::unused_self, reason = "retired method shape retained until D16")]
-    pub(crate) async fn make_pair_object_slot(
+    pub(crate) fn make_pair_object_slot(
         &self,
         engine: &mut impl GatewaySessionAccess,
         message: &GatewayDirectMessage,
         object_id: &str,
         key: &[u8; 32],
         conversation: &str,
-    ) -> Result<SdkObjectKeySlot, SdkError> {
+    ) -> std::future::Ready<Result<SdkObjectKeySlot, SdkError>> {
         let _ = (engine, message, object_id, key, conversation);
-        Err(invalid("per-recipient object key slots are retired; use MLS-protected Message.media"))
+        std::future::ready(Err(invalid(
+            "per-recipient object key slots are retired; use MLS-protected Message.media",
+        )))
     }
 
     #[cfg(test)]

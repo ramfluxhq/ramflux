@@ -482,7 +482,7 @@ impl RamfluxClient {
     /// Reconnecting never replays a prior source's indicators.
     pub fn reset_transient_content(&self) {
         *self.typing_receiver.borrow_mut() = TypingReceiver::default();
-        self.inbox_drain.set(Default::default());
+        self.inbox_drain.set(crate::ephemeral::receiver::InboxDrainGate::default());
         self.ephemeral_seals.borrow_mut().clear();
     }
 }

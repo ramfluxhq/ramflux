@@ -54,6 +54,7 @@ pub(super) struct PrivateContext {
     expires_at: i64,
 }
 impl PrivateContext {
+    #[allow(dead_code, reason = "MLS: allowance removed in D16")]
     pub(super) fn validate(
         &self,
         id: &str,
@@ -374,6 +375,7 @@ impl RamfluxClient {
             .collect()
     }
 
+    #[allow(dead_code, reason = "MLS: allowance removed in D16")]
     fn persist_own_device_receipt(
         &self,
         key: &str,
