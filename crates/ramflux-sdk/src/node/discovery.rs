@@ -50,6 +50,69 @@ pub(crate) async fn fetch_client_record(input: &str) -> Result<WellKnownClientRe
     Ok(verified.record().clone())
 }
 
+/// Fetch the built-in operator rotation statement, if the node presents one.
+///
+/// A missing document, a transport failure, or an I-JSON rejection is `None`.
+/// Callers then leave `key_changed` set. The statement is not a discovery record.
+pub(crate) async fn fetch_builtin_key_rotation(
+    input: &str,
+) -> Option<ramflux_protocol::BuiltinNodeKeyRotation> {
+    let Ok(origin) = record_origin(input) else {
+        return None;
+    };
+    let Ok(mut url) = reqwest::Url::parse(&origin) else {
+        return None;
+    };
+    url.set_path(ramflux_protocol::BUILTIN_NODE_KEY_ROTATION_PATH);
+    url.set_query(None);
+    url.set_fragment(None);
+    let Ok(client) =
+        discovery_builder(reqwest::Client::builder(), &url).build().map_err(discovery_error)
+    else {
+        return None;
+    };
+    #[cfg(test)]
+    let client = super::DISCOVERY_CLIENT.try_with(Clone::clone).unwrap_or(client);
+    let Ok(mut response) = client.get(url).send().await.map_err(discovery_error) else {
+        tracing::warn!("built-in key rotation document was not fetched");
+        return None;
+    };
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return None;
+    }
+    if !response.status().is_success() {
+        tracing::warn!(status = %response.status(), "built-in key rotation document was not served");
+        return None;
+    }
+    let mut bytes = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if bytes.len().saturating_add(chunk.len())
+                    > ramflux_protocol::BUILTIN_NODE_KEY_ROTATION_MAX_BYTES
+                {
+                    tracing::warn!("built-in key rotation document exceeds size limit");
+                    return None;
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(error) => {
+                let error = discovery_error(error);
+                tracing::warn!(%error, "built-in key rotation document was not read");
+                return None;
+            }
+        }
+    }
+    match ramflux_protocol::parse_i_json::<ramflux_protocol::BuiltinNodeKeyRotation>(&bytes) {
+        Ok(statement) => Some(statement),
+        Err(error) => {
+            tracing::warn!(%error, "built-in key rotation document rejected");
+            None
+        }
+    }
+}
+
 /// Harness `.test` names use the explicit loopback map. Any other name stays on HTTPS.
 fn record_origin(input: &str) -> Result<String, SdkError> {
     if !input.contains("://")

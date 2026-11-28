@@ -453,6 +453,12 @@ fn ordinary_public_response(
             "service": "ramflux-federation-public", "status": "ok"
         }))?,
         ("GET", "/.well-known/ramflux/client") => HttpResponse::json(&discovery.client_record()?)?,
+        ("GET", ramflux_protocol::BUILTIN_NODE_KEY_ROTATION_PATH) => {
+            match crate::discovery::builtin_key_rotation_document() {
+                Some(bytes) => HttpResponse::raw_json("200 OK", bytes),
+                None => HttpResponse::text("404 Not Found", "not found"),
+            }
+        }
         ("GET", "/.well-known/ramflux/server") => {
             HttpResponse::json(&discovery.well_known_record()?)?
         }
