@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 mod publication;
 pub(crate) mod reach;
+pub mod relationship;
+pub use relationship::{HomeRelationship, RelationshipCommit};
 mod recovery;
 pub use publication::*;
 pub use reach::ReachCommit;

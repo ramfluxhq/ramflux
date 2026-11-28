@@ -60,6 +60,8 @@ pub struct SdkDeviceManifestResponse {
     pub(crate) devices: Vec<SdkDeviceManifestEntry>,
     #[serde(skip)]
     pub(crate) fetched_after: FetchStamp,
+    #[serde(skip)]
+    pub(crate) send_cost: Option<ramflux_protocol::send_cost::SignedSendCostParameters>,
 }
 #[derive(Deserialize)]
 struct Wire {
@@ -114,6 +116,7 @@ impl SdkDeviceManifestResponse {
             custody: Some(Box::new(native)),
             devices,
             fetched_after: FetchStamp::default(),
+            send_cost: None,
         })
     }
 }
@@ -121,11 +124,15 @@ impl<'de> Deserialize<'de> for SdkDeviceManifestResponse {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use serde::de::Error;
         let raw = Value::deserialize(deserializer)?;
+        let send_cost =
+            raw.get("send_cost").and_then(|value| serde_json::from_value(value.clone()).ok());
         if raw.get("publication").is_some() {
             let bytes = ramflux_protocol::canonical_json_bytes(&raw).map_err(D::Error::custom)?;
             let native = decode(&bytes, ramflux_protocol::custody::MAX_CUSTODY_FRAME_BYTES)
                 .map_err(D::Error::custom)?;
-            return Self::from_native(native).map_err(D::Error::custom);
+            let mut projected = Self::from_native(native).map_err(D::Error::custom)?;
+            projected.send_cost = send_cost;
+            return Ok(projected);
         }
         let wire: Wire = serde_json::from_value(raw).map_err(D::Error::custom)?;
         if let Some(native) = wire.custody {
@@ -133,7 +140,7 @@ impl<'de> Deserialize<'de> for SdkDeviceManifestResponse {
                 ramflux_protocol::canonical_json_bytes(&native).map_err(D::Error::custom)?;
             let native = decode(&bytes, ramflux_protocol::custody::MAX_CUSTODY_FRAME_BYTES)
                 .map_err(D::Error::custom)?;
-            let projected = Self::from_native(native).map_err(D::Error::custom)?;
+            let mut projected = Self::from_native(native).map_err(D::Error::custom)?;
             if wire.signed_device_set.is_some()
                 || wire.principal_id != projected.principal_id
                 || wire.principal_commitment != projected.principal_commitment
@@ -142,6 +149,7 @@ impl<'de> Deserialize<'de> for SdkDeviceManifestResponse {
             {
                 return Err(D::Error::custom("mixed or inconsistent native directory evidence"));
             }
+            projected.send_cost = send_cost;
             return Ok(projected);
         }
         Ok(Self {
@@ -152,6 +160,7 @@ impl<'de> Deserialize<'de> for SdkDeviceManifestResponse {
             root_public_key: wire.root_public_key,
             devices: wire.devices,
             fetched_after: FetchStamp::default(),
+            send_cost,
         })
     }
 }

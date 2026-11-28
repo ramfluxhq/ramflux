@@ -16,6 +16,7 @@ pub struct CallSubmitCarrier {
     pub call_ref: Option<String>,
     pub call_terminal: Option<String>,
     pub call_context: Option<CallSubmitContext>,
+    pub send_cost: Option<crate::send_cost::SendCost>,
 }
 
 pub struct CallSubmitCarrierRef<'a> {
@@ -27,6 +28,7 @@ pub struct CallSubmitCarrierRef<'a> {
     pub call_ref: Option<&'a str>,
     pub call_terminal: Option<&'a str>,
     pub call_context: Option<&'a CallSubmitContext>,
+    pub send_cost: Option<&'a crate::send_cost::SendCost>,
 }
 impl Serialize for CallSubmitCarrierRef<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -39,11 +41,17 @@ impl Serialize for CallSubmitCarrierRef<'_> {
         if self.target_node.is_some() {
             len += 1;
         }
+        if self.send_cost.is_some() {
+            len += 1;
+        }
         let mut map = serializer.serialize_map(Some(len))?;
         map.serialize_entry("signed_request", self.signed_request)?;
         map.serialize_entry("envelope", self.envelope)?;
         if let Some(target_node) = self.target_node {
             map.serialize_entry("target_node", target_node)?;
+        }
+        if let Some(send_cost) = self.send_cost {
+            map.serialize_entry("send_cost", send_cost)?;
         }
         if call {
             map.serialize_entry("call_intent", &self.call_intent)?;
@@ -98,6 +106,8 @@ struct RawCarrier {
     call_terminal: Nullable<String>,
     #[serde(default)]
     call_context: Nullable<CallSubmitContext>,
+    #[serde(default)]
+    send_cost: Option<crate::send_cost::SendCost>,
 }
 impl<'de> Deserialize<'de> for CallSubmitCarrier {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -125,6 +135,7 @@ impl<'de> Deserialize<'de> for CallSubmitCarrier {
             call_ref: raw.call_ref.value(),
             call_terminal: raw.call_terminal.value(),
             call_context: raw.call_context.value(),
+            send_cost: raw.send_cost,
         };
         if call {
             let context = value

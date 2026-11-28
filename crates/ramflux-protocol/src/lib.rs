@@ -5,6 +5,7 @@
 pub mod account_reach;
 pub mod agent_profile;
 pub mod attachment_wire;
+pub mod send_cost;
 
 pub mod builtin_key_rotation;
 mod canonical_json;

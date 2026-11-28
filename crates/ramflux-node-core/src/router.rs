@@ -68,6 +68,7 @@ pub struct RouterCore {
     pub(crate) replay_guard_shards: Vec<Arc<Mutex<NodeReplayGuardState>>>,
     node_service_signer: Mutex<Option<NodeServiceSigningKey>>,
     local_home_node_id: Mutex<Option<String>>,
+    send_cost_params: Mutex<Option<ramflux_protocol::send_cost::SignedSendCostParameters>>,
     publication: std::sync::OnceLock<Arc<crate::router_store::publication::PublicationCore>>,
     pub(crate) ephemeral_capability: Mutex<crate::ephemeral::EphemeralCapabilityState>,
     pub(crate) ephemeral_replay: Mutex<crate::ephemeral::EphemeralReplaySet>,
@@ -406,6 +407,129 @@ impl RouterCore {
 
     pub(crate) fn local_home_node_id(&self) -> Option<String> {
         lock_unpoisoned(&self.local_home_node_id).clone()
+    }
+
+    /// Current signed sender-work parameters. Absent when this process has no node signer.
+    #[must_use]
+    pub fn current_send_cost_parameters(
+        &self,
+        now: u64,
+    ) -> Option<ramflux_protocol::send_cost::SignedSendCostParameters> {
+        let node_id = self.local_home_node_id()?;
+        let signer = self.node_service_signer()?;
+        let mut cached = lock_unpoisoned(&self.send_cost_params);
+        if let Some(current) = cached.as_ref()
+            && now < current.body.valid_until
+            && current.body.node_id == node_id
+        {
+            return Some(current.clone());
+        }
+        let epoch = now / ramflux_protocol::send_cost::SEND_COST_LIFETIME_SECS;
+        let salt = ramflux_crypto::blake3_256_base64url(
+            ramflux_protocol::send_cost::SEND_COST_PARAMS,
+            &[node_id.as_bytes(), &epoch.to_be_bytes()].concat(),
+        );
+        let body = ramflux_protocol::send_cost::SendCostParametersBody {
+            node_id,
+            cost_epoch: epoch,
+            salt,
+            difficulty_bits: ramflux_protocol::send_cost::SEND_COST_BASE_BITS,
+            valid_until: epoch
+                .saturating_add(1)
+                .saturating_mul(ramflux_protocol::send_cost::SEND_COST_LIFETIME_SECS),
+        };
+        let signature = signer.sign_send_cost_parameters(&body).ok()?;
+        let published = ramflux_protocol::send_cost::SignedSendCostParameters { body, signature };
+        *cached = Some(published.clone());
+        Some(published)
+    }
+
+    /// Refuse an unaccepted direct message before inbox allocation.
+    /// `None` means the existing delivery path continues.
+    ///
+    /// # Errors
+    /// Returns a storage error while reading the home projection.
+    pub fn open_account_refusal(
+        &self,
+        store: &crate::RouterRedbStore,
+        source: &ramflux_crypto::RootQualifiedDeviceRef,
+        envelope: &ramflux_protocol::Envelope,
+        send_cost: Option<&ramflux_protocol::send_cost::SendCost>,
+        now: u64,
+    ) -> Result<Option<&'static str>, NodeCoreError> {
+        let keys = {
+            let control = lock_unpoisoned(&self.control);
+            control
+                .mvp1_identities
+                .identity_keys_for_target_delivery_id(&envelope.target_delivery_id)
+        };
+        let mut matched = None;
+        for key in &keys {
+            if let Some(policy) = store.open_account_policy(key)? {
+                matched = Some((key.clone(), policy));
+                break;
+            }
+        }
+        let Some((recipient, policy)) = matched else {
+            return Ok(None);
+        };
+        let work_ok =
+            send_cost.map(|cost| self.send_cost_accepts(envelope, cost, source, &recipient, now));
+        let ids = [source.root_commitment(), envelope.source_principal_id.as_str()];
+        Ok(match crate::open_account::decide(&policy, &ids, &recipient, work_ok) {
+            crate::open_account::OpenAdmit::Pass => None,
+            crate::open_account::OpenAdmit::Refuse(code) => Some(code),
+        })
+    }
+
+    fn send_cost_accepts(
+        &self,
+        envelope: &ramflux_protocol::Envelope,
+        cost: &ramflux_protocol::send_cost::SendCost,
+        source: &ramflux_crypto::RootQualifiedDeviceRef,
+        recipient_root: &str,
+        now: u64,
+    ) -> bool {
+        let Some(node_id) = self.local_home_node_id() else {
+            return false;
+        };
+        let Some(params) = self.current_send_cost_parameters(now) else {
+            return false;
+        };
+        if cost.cost_epoch != params.body.cost_epoch
+            || params.body.node_id != node_id
+            || now >= params.body.valid_until
+        {
+            return false;
+        }
+        let Ok(preimage) = ramflux_crypto::send_cost::sealed_envelope_preimage(envelope) else {
+            return false;
+        };
+        let Ok(bits) = ramflux_protocol::send_cost::difficulty_bits(
+            params.body.difficulty_bits,
+            preimage.len(),
+        ) else {
+            return false;
+        };
+        let envelope_hash = ramflux_protocol::encode_base64url(ramflux_crypto::blake3_256(
+            ramflux_protocol::send_cost::SEND_COST_ENVELOPE,
+            &preimage,
+        ));
+        let commitment = ramflux_protocol::send_cost::SendCostCommitment {
+            destination_node: node_id,
+            sender_root: source.root_commitment().to_owned(),
+            recipient_root: recipient_root.to_owned(),
+            target_device: envelope.target_delivery_id.clone(),
+            envelope_hash,
+            cost_epoch: params.body.cost_epoch,
+            salt: params.body.salt,
+            difficulty_bits: bits,
+            valid_until: params.body.valid_until,
+        };
+        let Ok(text) = ramflux_crypto::send_cost::commitment_text(&commitment) else {
+            return false;
+        };
+        ramflux_crypto::send_cost::work_meets(&text, cost.work_nonce, bits)
     }
 
     #[must_use]
@@ -1502,6 +1626,7 @@ impl RouterCore {
             replay_guard_shards,
             node_service_signer: Mutex::new(None),
             local_home_node_id: Mutex::new(None),
+            send_cost_params: Mutex::new(None),
             ephemeral_capability: Mutex::new(crate::ephemeral::EphemeralCapabilityState::default()),
             ephemeral_replay: Mutex::new(crate::ephemeral::EphemeralReplaySet::default()),
             router_boot_id: crate::ephemeral::new_router_boot_id(),

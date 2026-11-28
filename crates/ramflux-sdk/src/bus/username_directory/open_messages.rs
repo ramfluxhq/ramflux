@@ -150,6 +150,66 @@ pub(super) fn reply(
     )
 }
 
+pub(super) async fn deliver(
+    account: &mut crate::prelude::LocalBusAccountState,
+    resolved: &crate::username_directory::ResolvedUsername,
+    message_id: &str,
+) -> Result<(), SdkError> {
+    let intent: Intent = account
+        .client
+        .account_db()?
+        .load_actor_state(&format!("reach/outbox/{message_id}"))?
+        .ok_or(w::DirectoryCode::DirectoryUnavailable)?;
+    let engine = account.session_client().await?;
+    let fetched = account
+        .client
+        .cache_verified_device_manifest(&engine.config, &resolved.root_commitment, "open_message")
+        .await;
+    let principal = engine.config.principal_id.clone();
+    let sender = engine.config.device_id.clone();
+    account.apply_session_metadata(engine);
+    let manifest = fetched?;
+    let params = manifest.send_cost.clone().ok_or(w::DirectoryCode::DirectoryUnavailable)?;
+    let job = crate::send_cost_job::OpenCostJob {
+        params,
+        sender_root: account.principal_commitment.clone(),
+        recipient_root: resolved.root_commitment.clone(),
+    };
+    let mut engine = account.session_client().await?;
+    let result = async {
+        for device in &manifest.devices {
+            let message = crate::gateway::engine::GatewayDirectMessage {
+                conversation_id: intent.conversation_id.clone(),
+                message_id: intent.message_id.clone(),
+                envelope_id: ramflux_crypto::blake3_256_base64url(
+                    "ramflux.conversation.envelope.v1",
+                    &ramflux_protocol::canonical_json_bytes(&(
+                        &intent.message_id,
+                        &resolved.root_commitment,
+                        &device.device_id,
+                    ))?,
+                ),
+                source_principal_id: principal.clone(),
+                sender_id: sender.clone(),
+                recipient_device_id: Some(device.device_id.clone()),
+                recipient_principal_commitment: Some(resolved.root_commitment.clone()),
+                target_delivery_id: device.target_delivery_id.clone(),
+                encrypted_body: Vec::new(),
+                created_at: crate::prelude::now_unix_timestamp(),
+                ttl: account.client.content_ttl()?,
+            };
+            account
+                .client
+                .send_open_text_via_gateway(&mut engine, message, &intent.text, job.clone())
+                .await?;
+        }
+        Ok::<(), SdkError>(())
+    }
+    .await;
+    account.apply_session_metadata(engine);
+    result
+}
+
 fn message_id(root: &str, operation: &str) -> Result<String, SdkError> {
     Ok(ramflux_protocol::hash_base64url(
         "ramflux.open_message.intent.v1",

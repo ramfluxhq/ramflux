@@ -58,12 +58,35 @@ impl super::ProfileKind {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum NativeUsernameAction {
     ReachGet,
-    ReplyAuthorize { peer_root: String, conversation_id: String, operation_id: String },
-    ReachSet { policy: Box<crate::account_reach::ReachPolicy> },
-    Mutate { operation: Box<UsernameOperation>, profile: Box<SignedIdentityProfileV2> },
-    Recover { operation: Box<UsernameOperation>, profile: Box<SignedIdentityProfileV2> },
-    Status { operation_id: Option<String> },
-    Resolve { name: String, nonce: String },
+    ReplyAuthorize {
+        peer_root: String,
+        conversation_id: String,
+        operation_id: String,
+    },
+    ReachSet {
+        policy: Box<crate::account_reach::ReachPolicy>,
+    },
+    /// Full accepted and blocked peer sets. The owner session is the authority.
+    RelationshipReport {
+        expected_revision: u64,
+        accepted: Vec<String>,
+        blocked: Vec<String>,
+    },
+    Mutate {
+        operation: Box<UsernameOperation>,
+        profile: Box<SignedIdentityProfileV2>,
+    },
+    Recover {
+        operation: Box<UsernameOperation>,
+        profile: Box<SignedIdentityProfileV2>,
+    },
+    Status {
+        operation_id: Option<String>,
+    },
+    Resolve {
+        name: String,
+        nonce: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,6 +194,10 @@ pub enum NativeUsernameReply {
     Reach {
         state: Box<crate::account_reach::ReachState>,
     },
+    Relationship {
+        revision: u64,
+        conflict: bool,
+    },
     Status {
         status: Box<NativeUsernameStatus>,
     },
@@ -194,7 +221,12 @@ impl NativeUsernameRequest {
     /// Refuses oversized/native malformed records, remote name normalization and avatar payloads.
     pub fn validate(&self) -> Result<(), super::CodecError> {
         use super::{Wire, codec::need};
-        need(crate::canonical_json_bytes(self)?.len() <= 16384, "native_request_size")?;
+        let limit = if matches!(self.action, NativeUsernameAction::RelationshipReport { .. }) {
+            512 * 1024
+        } else {
+            16384
+        };
+        need(crate::canonical_json_bytes(self)?.len() <= limit, "native_request_size")?;
         self.center.validate()?;
         if let Some(declaration) = &self.declaration {
             let declaration = crate::canonical_json_bytes(declaration)?;
@@ -215,6 +247,17 @@ impl NativeUsernameRequest {
             }
             NativeUsernameAction::ReachSet { policy } => {
                 need(crate::canonical_json_bytes(policy)?.len() <= 2048, "reach_policy_size")
+            }
+            NativeUsernameAction::RelationshipReport { accepted, blocked, .. } => {
+                need(accepted.len() <= 4096 && blocked.len() <= 4096, "relationship_count")?;
+                need(
+                    accepted.iter().chain(blocked).all(|root| {
+                        !root.is_empty()
+                            && root.len() <= 128
+                            && root.chars().all(|ch| ch.is_ascii_graphic() && ch != ' ')
+                    }),
+                    "relationship_root",
+                )
             }
             NativeUsernameAction::Mutate { operation, profile }
             | NativeUsernameAction::Recover { operation, profile } => {

@@ -27,11 +27,13 @@ fn submission_now() -> u64 {
 pub(crate) struct SubmitIngress<'a> {
     pub(crate) origin: ramflux_node_core::RouterEnvelopeOrigin,
     pub(crate) verified_source_node_id: Option<&'a str>,
+    pub(crate) send_cost: Option<&'a ramflux_protocol::send_cost::SendCost>,
 }
 
 pub(crate) struct OwnedSubmitIngress {
     pub(crate) origin: ramflux_node_core::RouterEnvelopeOrigin,
     pub(crate) verified_source_node_id: Option<String>,
+    pub(crate) send_cost: Option<ramflux_protocol::send_cost::SendCost>,
 }
 
 #[derive(Clone, Copy)]
@@ -59,7 +61,7 @@ pub(crate) fn submit_envelope(
         forward,
         envelope,
         total_started,
-        SubmitIngress { origin, verified_source_node_id: None },
+        SubmitIngress { origin, verified_source_node_id: None, send_cost: None },
     )
 }
 
@@ -84,16 +86,9 @@ pub(crate) fn submit_envelope_mesh(
     forward: AsyncForwardContext<'_>,
     envelope: ramflux_protocol::Envelope,
     total_started: Instant,
-    origin: ramflux_node_core::RouterEnvelopeOrigin,
+    ingress: SubmitIngress<'_>,
 ) -> anyhow::Result<ramflux_node_core::SessionPushSubmitResponse> {
-    submit_envelope_mesh_with_source(
-        state,
-        store,
-        forward,
-        envelope,
-        total_started,
-        SubmitIngress { origin, verified_source_node_id: None },
-    )
+    submit_envelope_mesh_with_source(state, store, forward, envelope, total_started, ingress)
 }
 
 pub(crate) fn submit_envelope_mesh_with_source(
@@ -135,7 +130,7 @@ pub(crate) fn submit_envelope_mesh_inner(
         forward,
         envelope,
         total_started,
-        SubmitIngress { origin, verified_source_node_id: None },
+        SubmitIngress { origin, verified_source_node_id: None, send_cost: None },
     )
 }
 
@@ -277,6 +272,20 @@ fn replay_window_or_duplicate(
     Ok(Ok(ReplayWindow { replay_key, sender_root_commitment, replay_expires_at }))
 }
 
+fn open_account_response(
+    target_delivery_id: &str,
+    code: &'static str,
+) -> ramflux_node_core::EnvelopeSubmitResponse {
+    ramflux_node_core::EnvelopeSubmitResponse {
+        migration_refusal: None,
+        outcome: code.to_owned(),
+        target_delivery_id: target_delivery_id.to_owned(),
+        inbox_seq: None,
+        cursor: None,
+        nack: None,
+    }
+}
+
 fn prepare_submission(
     state: &ramflux_node_core::RouterCore,
     store: &ramflux_node_core::RouterRedbStore,
@@ -335,6 +344,15 @@ fn prepare_submission(
         Ok(replay) => replay,
         Err(done) => return Ok(done),
     };
+    if let Some(code) = state.open_account_refusal(
+        store,
+        &source,
+        &envelope,
+        ingress.send_cost,
+        submission_now(),
+    )? {
+        return Ok(complete_response(open_account_response(&envelope.target_delivery_id, code)));
+    }
     let dispatch_started = Instant::now();
     let outcome = if forward.client.is_some() {
         let preparation = state.prepare_envelope_with_home_node_forward_at(
@@ -525,9 +543,16 @@ pub(crate) async fn submit_envelope_async(
     if ramflux_protocol::ephemeral::require_durable(&envelope).is_err() {
         return Ok(crate::durable_mode::rejected_security(&envelope));
     }
-    submit_envelope_mesh_async(state, store, forward, envelope, total_started, origin)
-        .await
-        .map(|response| response.delivery)
+    submit_envelope_mesh_async(
+        state,
+        store,
+        forward,
+        envelope,
+        total_started,
+        OwnedSubmitIngress { origin, verified_source_node_id: None, send_cost: None },
+    )
+    .await
+    .map(|response| response.delivery)
 }
 pub(crate) async fn submit_envelope_mesh_async(
     state: &std::sync::Arc<ramflux_node_core::RouterCore>,
@@ -535,17 +560,10 @@ pub(crate) async fn submit_envelope_mesh_async(
     forward: AsyncForwardContext<'_>,
     envelope: ramflux_protocol::Envelope,
     total_started: Instant,
-    origin: ramflux_node_core::RouterEnvelopeOrigin,
+    ingress: OwnedSubmitIngress,
 ) -> anyhow::Result<ramflux_node_core::SessionPushSubmitResponse> {
-    submit_envelope_mesh_async_with_source(
-        state,
-        store,
-        forward,
-        envelope,
-        total_started,
-        OwnedSubmitIngress { origin, verified_source_node_id: None },
-    )
-    .await
+    submit_envelope_mesh_async_with_source(state, store, forward, envelope, total_started, ingress)
+        .await
 }
 
 pub(crate) async fn submit_envelope_mesh_async_with_source(
@@ -563,7 +581,7 @@ pub(crate) async fn submit_envelope_mesh_async_with_source(
     let publication = store.publication_core()?;
     let state = std::sync::Arc::clone(state);
     let store = std::sync::Arc::clone(store);
-    let OwnedSubmitIngress { origin, verified_source_node_id } = ingress;
+    let OwnedSubmitIngress { origin, verified_source_node_id, send_cost } = ingress;
     let client = forward.client.cloned();
     let semaphore = std::sync::Arc::clone(forward.semaphore);
     let timeout = forward.timeout;
@@ -582,6 +600,7 @@ pub(crate) async fn submit_envelope_mesh_async_with_source(
                 SubmitIngress {
                     origin,
                     verified_source_node_id: verified_source_node_id.as_deref(),
+                    send_cost: send_cost.as_ref(),
                 },
             )
         })

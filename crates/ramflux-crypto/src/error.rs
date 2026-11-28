@@ -13,6 +13,8 @@ pub enum CryptoError {
     IdentityAuthority(&'static str),
     #[error("protocol error: {0}")]
     Protocol(#[from] ProtocolError),
+    #[error("send cost solver stopped: {0}")]
+    SendCost(&'static str),
     #[error("base64url decode failed: {0}")]
     Base64(#[from] base64::DecodeError),
     #[error("node enrolment message: {0}")]

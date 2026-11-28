@@ -93,6 +93,7 @@ fn device_public_key(principal: &str, device: &str, seed: [u8; 32]) -> Result<St
                 &branch, &identity, "signed", &signed, None, None,
             )?,
         }],
+        send_cost: None,
     };
     crate::client::identity_authority::test_support::sign_manifest(&root, &mut manifest, 1)?;
     manifests()

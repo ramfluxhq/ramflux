@@ -95,6 +95,18 @@ pub trait GatewaySessionAccess: Send + sealed::ClassifiedSubmit {
         &mut self,
         envelope: ramflux_protocol::Envelope,
     ) -> GatewayCallFuture<'_, GatewayInboxEntry>;
+    /// Submits an envelope with optional sender work beside it.
+    /// # Errors
+    /// Returns an error if the session exchange is refused, cancelled, or expires.
+    fn submit_envelope_with_cost(
+        &mut self,
+        envelope: ramflux_protocol::Envelope,
+        send_cost: Option<ramflux_protocol::send_cost::SendCost>,
+        target_node: Option<String>,
+    ) -> GatewayCallFuture<'_, GatewayInboxEntry> {
+        let _ = (send_cost, target_node);
+        self.submit_envelope(envelope)
+    }
     /// # Errors
     /// Returns an error if the session exchange is refused, cancelled, or expires.
     fn submit_ephemeral(

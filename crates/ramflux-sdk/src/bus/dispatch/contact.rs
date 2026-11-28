@@ -10,6 +10,22 @@ pub(crate) async fn dispatch_contact_bus_request(
     state: &mut LocalBusDaemonState,
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let account_id = request_account_id(request)?;
+    let pin = state.config.username_directory.clone();
+    let response = dispatch_contact_recorded(request, state).await?;
+    if mirrors_relationship(request.method.as_str())
+        && let Some(pin) = pin.as_ref()
+    {
+        let account = local_bus_account(state, account_id)?;
+        crate::bus::username_directory::relationship::report(account, pin).await?;
+    }
+    Ok(response)
+}
+
+async fn dispatch_contact_recorded(
+    request: &LocalBusFrame,
+    state: &mut LocalBusDaemonState,
+) -> Result<LocalBusDispatchResult, SdkError> {
+    let account_id = request_account_id(request)?;
     if let Some(response) = super::contact_requests::dispatch(request, state, account_id).await? {
         return Ok(response);
     }
@@ -105,6 +121,21 @@ pub(crate) async fn dispatch_contact_bus_request(
         }
         other => Err(SdkError::LocalBus(format!("unsupported local bus method: {other}"))),
     }
+}
+
+fn mirrors_relationship(method: &str) -> bool {
+    matches!(
+        method,
+        "contact.accept"
+            | "contact.add"
+            | "contact.card.import"
+            | "contact.remove"
+            | "contact.reject"
+            | "contact.block"
+            | "contact.unblock"
+            | "contact.decline"
+            | "contact.requests.decline"
+    )
 }
 
 fn contact_safety_request(

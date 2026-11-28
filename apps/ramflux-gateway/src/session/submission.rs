@@ -110,7 +110,8 @@ pub(crate) async fn handle_gateway_submit(
         return Ok(());
     }
     let mesh: serde_json::Value =
-        crate::submit_target::post(&context.router, decision, &envelope).await?;
+        crate::submit_target::post(&context.router, decision, &envelope, submit.send_cost.as_ref())
+            .await?;
     let response: ramflux_node_core::EnvelopeSubmitResponse = serde_json::from_value(mesh.clone())?;
     let mut deferred = match admit_or_defer_call_intent(
         send,
@@ -236,7 +237,7 @@ pub(crate) async fn enforce_call_resolution(
         call_ref: submit.call_ref.as_deref(),
         now,
     };
-    let Some(call_context) = submit.call_context.as_ref() else {
+    let Some(call_context) = submit.call_context.as_deref() else {
         nack_call_resolution(send).await?;
         return Ok(false);
     };

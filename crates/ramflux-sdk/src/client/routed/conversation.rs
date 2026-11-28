@@ -103,6 +103,7 @@ impl RamfluxClient {
             engine,
             envelope,
             message.recipient_principal_commitment.as_deref(),
+            None,
         )
         .await?;
         self.account_db()?.write_transaction(|| {

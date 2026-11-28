@@ -170,7 +170,8 @@ impl HomeService {
         match call.request.action {
             action @ (w::NativeUsernameAction::ReplyAuthorize { .. }
             | w::NativeUsernameAction::ReachGet
-            | w::NativeUsernameAction::ReachSet { .. }) => {
+            | w::NativeUsernameAction::ReachSet { .. }
+            | w::NativeUsernameAction::RelationshipReport { .. }) => {
                 self.execute_reach(root, &call.authority, &call.history, action)
             }
             w::NativeUsernameAction::Recover { operation, profile } => {

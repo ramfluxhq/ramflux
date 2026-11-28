@@ -5,11 +5,12 @@
 mod open_messages;
 mod reach;
 mod recovery;
+pub(crate) mod relationship;
 mod retry;
 mod submission;
 use crate::prelude::{
     LocalBusDaemonState, LocalBusDispatchResult, LocalBusFrame, SdkError, local_bus_account,
-    local_bus_ok, request_account_id,
+    local_bus_account_mut, local_bus_ok, request_account_id,
 };
 use crate::username_directory::{self as directory, UsernameChange};
 use ramflux_protocol::username_directory as w;
@@ -170,7 +171,7 @@ pub(super) async fn apply(
     prepared: Prepared,
     result: directory::UsernameNetworkReply,
 ) -> Result<LocalBusDispatchResult, SdkError> {
-    let account = local_bus_account(state, id)?;
+    let account = local_bus_account_mut(state, id)?;
     if account.principal_commitment != prepared.root {
         return Err(w::DirectoryCode::OwnershipMismatch.into());
     }
@@ -191,7 +192,20 @@ pub(super) async fn apply(
             let resolved =
                 directory::observe_resolution(db, result, &prepared.pin, &name, &nonce, now)?;
             if let Some(input) = start {
-                open_messages::start(account, &resolved, input)
+                let queued = open_messages::start(account, &resolved, input)?;
+                let message_id = queued
+                    .response_body
+                    .get("message_id")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or(w::DirectoryCode::DirectoryUnavailable)?
+                    .to_owned();
+                open_messages::deliver(account, &resolved, &message_id).await?;
+                Ok(local_bus_ok(serde_json::json!({
+                    "conversation_id": queued.response_body["conversation_id"],
+                    "message_id": message_id,
+                    "placement": queued.response_body["placement"],
+                    "state": "submitted",
+                })))
             } else if add {
                 super::dispatch::contact_resolution::add_username(state, id, &resolved).await
             } else {

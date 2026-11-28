@@ -161,6 +161,30 @@ impl GatewaySessionAccess for SessionClient {
             self.generation,
         ))
     }
+    fn submit_envelope_with_cost(
+        &mut self,
+        envelope: ramflux_protocol::Envelope,
+        send_cost: Option<ramflux_protocol::send_cost::SendCost>,
+        target_node: Option<String>,
+    ) -> GatewayCallFuture<'_, GatewayInboxEntry> {
+        Box::pin(self.handle.call_generation(
+            move |engine| {
+                Box::pin(async move {
+                    let mut extras = crate::gateway::engine::CallSubmitExtras::from_intent(None);
+                    extras.send_cost = send_cost;
+                    extras.target_node = target_node;
+                    match engine.submit_envelope_classified_with_intent(envelope, extras).await? {
+                        Ok(entry) => Ok(entry),
+                        Err(refusal) => Err(crate::SdkError::GatewaySessionRejected(
+                            refusal.reason().to_owned(),
+                        )),
+                    }
+                })
+            },
+            self.deadline,
+            self.generation,
+        ))
+    }
     fn submit_ephemeral(
         &mut self,
         envelope: ramflux_protocol::Envelope,

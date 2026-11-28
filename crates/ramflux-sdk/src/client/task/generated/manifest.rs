@@ -139,6 +139,7 @@ pub(crate) fn generated_manifest_fields(
                 })
             })
             .collect::<Result<Vec<_>, SdkError>>()?,
+        send_cost: None,
     };
     // The native deserializer owns mixed custody/legacy projection consistency.
     let native: SdkDeviceManifestResponse = serde_json::from_value(serde_json::to_value(native)?)?;

@@ -29,6 +29,7 @@ impl HomeService {
                     &conversation_id,
                     &operation_id,
                 )?;
+                self.publish_open_account(root)?;
                 Ok(w::NativeUsernameReply::ReplyAuthorized { permission })
             }
             w::NativeUsernameAction::ReachGet => {
@@ -46,10 +47,51 @@ impl HomeService {
                     crate::now_unix_seconds()?,
                 )?;
                 self.report_reach(root)?;
+                self.publish_open_account(root)?;
                 Ok(w::NativeUsernameReply::Reach { state: Box::new(state) })
+            }
+            w::NativeUsernameAction::RelationshipReport {
+                expected_revision,
+                accepted,
+                blocked,
+            } => {
+                let committed = self.directory.commit_relationship(
+                    root,
+                    expected_revision,
+                    &accepted,
+                    &blocked,
+                )?;
+                let (revision, conflict) = match committed {
+                    directory::RelationshipCommit::Stored(row) => (row.revision, false),
+                    directory::RelationshipCommit::Conflict(row) => (row.revision, true),
+                };
+                if !conflict {
+                    self.publish_open_account(root)?;
+                }
+                Ok(w::NativeUsernameReply::Relationship { revision, conflict })
             }
             _ => refuse("unsupported reach action"),
         }
+    }
+
+    fn publish_open_account(&self, root: &str) -> Result<()> {
+        let mode = self.directory.reach_commit(root)?.map(|row| row.policy.body.mode);
+        let relationship = self.directory.relationship(root)?;
+        let reply = self.directory.reply_peers(root)?;
+        let (accepted, blocked) =
+            relationship.map_or((Vec::new(), Vec::new()), |row| (row.accepted, row.blocked));
+        let body = ramflux_node_core::open_account::OpenAccountPush {
+            owner: root.to_owned(),
+            policy: ramflux_node_core::open_account::OpenAccountPolicy {
+                mode,
+                accepted: accepted.into_iter().collect(),
+                blocked: blocked.into_iter().collect(),
+                reply: reply.into_iter().collect(),
+            },
+        };
+        let _: serde_json::Value =
+            crate::router_post_json(&self.client.router, "/internal/open-account/policy", &body)?;
+        Ok(())
     }
 
     fn report_reach(&self, root: &str) -> Result<()> {

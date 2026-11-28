@@ -562,6 +562,7 @@ fn handle_home_submit_forward(
         delivery_class: "opaque_event".into(),
         required_capability: "opaque_delivery".into(),
         envelope: request.envelope,
+        send_cost: request.send_cost,
     };
     let response = crate::flow::handle_s8_forward_envelope(
         &forward,

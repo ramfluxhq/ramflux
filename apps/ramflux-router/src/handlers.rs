@@ -163,7 +163,11 @@ fn handle_itest_directory_request(
         }
         ("GET", path) if is_identity_manifest_path(path) => {
             let response = handle_mvp1_device_manifest_fetch(path, router.state(), router.store())?;
-            ramflux_node_core::write_itest_json_response(stream, "200 OK", &response)?;
+            let value = match response {
+                Some(response) => with_send_cost(router.state(), serde_json::to_value(response)?),
+                None => serde_json::Value::Null,
+            };
+            ramflux_node_core::write_itest_json_response(stream, "200 OK", &value)?;
         }
         ("GET", path) if path.starts_with("/mvp1/device-auth-key/") => {
             let response = handle_mvp1_device_auth_key_fetch(path, router.state())?;
@@ -571,6 +575,45 @@ fn gateway_identity_forbidden(reason: &'static str) -> MeshResponse {
 fn gateway_instance_mismatch() -> MeshResponse {
     gateway_identity_forbidden("gateway_instance_mismatch")
 }
+
+fn username_history(
+    peer_service_id: &str,
+    body: &[u8],
+    router: &crate::router_runtime::RouterHandle,
+) -> anyhow::Result<MeshResponse> {
+    if peer_service_id != "ramflux-federation" {
+        return Ok(MeshResponse::text(
+            "403 Forbidden",
+            "username history requires federation identity",
+        ));
+    }
+    let request: ramflux_node_core::username_directory::UsernameHistoryRequest =
+        ramflux_protocol::home_migration::decode(body, 1024)?;
+    Ok(MeshResponse::json(
+        "200 OK",
+        ramflux_protocol::canonical_json_bytes(&router.username_home_history(&request.root)?)?,
+    ))
+}
+
+fn open_account_policy(
+    peer_service_id: &str,
+    body: &[u8],
+    router: &crate::router_runtime::RouterHandle,
+) -> anyhow::Result<MeshResponse> {
+    if peer_service_id != "ramflux-federation" {
+        return Ok(MeshResponse::text(
+            "403 Forbidden",
+            "open account policy requires federation identity",
+        ));
+    }
+    let push: ramflux_node_core::open_account::OpenAccountPush =
+        ramflux_protocol::parse_i_json(body).map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    if push.owner.is_empty() || push.owner.len() > 128 {
+        return Ok(MeshResponse::text("400 Bad Request", "open account owner"));
+    }
+    router.store().put_open_account_policy(&push.owner, &push.policy)?;
+    Ok(MeshResponse::json("200 OK", serde_json::to_vec(&serde_json::json!({"ok": true}))?))
+}
 fn handle_mesh_request_inner(
     request: ramflux_transport::MeshHttpRequest,
     router: &crate::router_runtime::RouterHandle,
@@ -613,19 +656,11 @@ fn handle_mesh_request_inner(
         );
         return Ok(MeshResponse::json(reply.status, reply.body));
     }
+    if method == "POST" && path == "/internal/open-account/policy" {
+        return open_account_policy(peer_service_id, &body, router);
+    }
     if method == "POST" && path == ramflux_node_core::username_directory::USERNAME_HISTORY_PATH {
-        if peer_service_id != "ramflux-federation" {
-            return Ok(MeshResponse::text(
-                "403 Forbidden",
-                "username history requires federation identity",
-            ));
-        }
-        let request: ramflux_node_core::username_directory::UsernameHistoryRequest =
-            ramflux_protocol::home_migration::decode(&body, 1024)?;
-        return Ok(MeshResponse::json(
-            "200 OK",
-            ramflux_protocol::canonical_json_bytes(&router.username_home_history(&request.root)?)?,
-        ));
+        return username_history(peer_service_id, &body, router);
     }
     if method == "POST" && path == ramflux_node_core::MIGRATION_PEER_PATH {
         if peer_service_id != "ramflux-federation" {
@@ -983,7 +1018,7 @@ fn handle_mesh_device_lookup(
 
         ("GET", path) if path.starts_with("/mvp1/prekey/") => {
             handle_mvp1_prekey_fetch(path, state, router.store())
-                .and_then(|r| Ok(serde_json::to_value(r)?))
+                .and_then(|r| Ok(with_send_cost(state, serde_json::to_value(r)?)))
         }
         ("GET", path) if path.starts_with("/mvp1/device-auth-key/") => {
             handle_mvp1_device_auth_key_fetch(path, state)
@@ -1082,7 +1117,11 @@ fn handle_mesh_general_value(
         ("POST", "/mvp1/principal-lookup") => authenticated_principal_mesh_response(body, router),
         ("GET", path) if is_identity_manifest_path(path) => {
             let response = handle_mvp1_device_manifest_fetch(path, router.state(), router.store())?;
-            Ok(MeshResponse::json("200 OK", serde_json::to_vec(&response)?))
+            let value = match response {
+                Some(response) => with_send_cost(router.state(), serde_json::to_value(response)?),
+                None => serde_json::Value::Null,
+            };
+            Ok(MeshResponse::json("200 OK", serde_json::to_vec(&value)?))
         }
         ("GET", path) if path.starts_with("/mvp1/inbox-entry/") => {
             entry_fetch::reply(path, router.state())
@@ -1460,6 +1499,23 @@ fn handle_mvp1_device_revoke(
     let response = state.mvp1_revoke_device(&request)?;
     state.persist_identity_registry(store)?;
     Ok(response)
+}
+
+fn with_send_cost(
+    state: &ramflux_node_core::RouterCore,
+    mut value: serde_json::Value,
+) -> serde_json::Value {
+    let Some(params) = state.current_send_cost_parameters(ramflux_node_core::now_unix_seconds())
+    else {
+        return value;
+    };
+    let Ok(encoded) = serde_json::to_value(params) else {
+        return value;
+    };
+    if let Some(object) = value.as_object_mut() {
+        object.insert("send_cost".to_owned(), encoded);
+    }
+    value
 }
 
 fn handle_mvp1_prekey_publish(

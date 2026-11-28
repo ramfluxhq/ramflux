@@ -360,6 +360,7 @@ fn federation_request(
         required_capability: "opaque_delivery".into(),
         envelope: request.envelope,
         migration_evidence: request.migration_evidence,
+        send_cost: None,
     };
     crate::sign_federated_envelope_forward(&mut request, [81; 32])?;
     Ok(request)
