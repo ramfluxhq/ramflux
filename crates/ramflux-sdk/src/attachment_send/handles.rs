@@ -257,15 +257,22 @@ fn admit_record(
     fresh: Option<(&str, &str)>,
 ) -> Result<(), SdkError> {
     let db = client.account_db()?;
-    import_journal::save_record(db, record)?;
-    if let Some((operation_id, fingerprint)) = fresh {
-        import_journal::save_binding(
-            db,
-            operation_id,
-            &Binding { import_id: record.import_id.clone(), fingerprint: fingerprint.to_owned() },
-        )?;
-    }
-    Ok(())
+    // The handle and operation binding become durable together before the
+    // immediate begin reply or the first worker can observe either one.
+    db.write_transaction(|| -> Result<(), SdkError> {
+        import_journal::save_record(db, record)?;
+        if let Some((operation_id, fingerprint)) = fresh {
+            import_journal::save_binding(
+                db,
+                operation_id,
+                &Binding {
+                    import_id: record.import_id.clone(),
+                    fingerprint: fingerprint.to_owned(),
+                },
+            )?;
+        }
+        Ok(())
+    })
 }
 
 fn register_recovery_privacy(
@@ -544,7 +551,7 @@ pub(crate) fn download_paused(import_id: &str) -> bool {
 /// # Errors
 /// Returns `not_ready`, `expired`, `cancelled`, or `stream_offset`.
 pub(crate) fn read(
-    account: &mut crate::bus::state::LocalBusAccountState,
+    client: &crate::RamfluxClient,
     request: &LocalBusFrame,
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let body: ReadBody = serde_json::from_value(request.body.clone())?;
@@ -555,7 +562,7 @@ pub(crate) fn read(
     if body.generation != job.generation {
         return Err(Refusal::new(CODE_STALE_GENERATION).into());
     }
-    gate(&account.client, &job)?;
+    gate(client, &job)?;
     ready_or_refuse(&job)?;
     if body.offset > job.length {
         return Err(Refusal::new(CODE_STREAM_OFFSET).into());
@@ -563,6 +570,7 @@ pub(crate) fn read(
     let available = job.length.saturating_sub(body.offset);
     let take = available.min(body.max_bytes);
     let bytes = read_at(&job.path, body.offset, take)?;
+    gate(client, &job)?;
     Ok(local_bus_ok(json!({
         "offset": body.offset,
         "bytes": ramflux_protocol::encode_base64url(&bytes),
@@ -583,12 +591,12 @@ fn ready_or_refuse(job: &Job) -> Result<(), SdkError> {
 /// # Errors
 /// Returns `not_owner` when the handle belongs to another account.
 pub(crate) fn status(
-    account: &mut crate::bus::state::LocalBusAccountState,
+    client: &crate::RamfluxClient,
     request: &LocalBusFrame,
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let body: IdBody = serde_json::from_value(request.body.clone())?;
     let job = lookup(&body.import_id, request_account_id(request)?)?;
-    gate(&account.client, &job)?;
+    gate(client, &job)?;
     if let Some(code) = failed_code(&job) {
         return Err(Refusal::new(code).into());
     }
@@ -675,22 +683,46 @@ pub(crate) fn cancel(
 /// # Errors
 /// Returns `not_owner`, `stale_generation`, `not_ready`, `cancelled`, `expired`, or `path_refused`.
 pub(crate) fn export(
-    account: &mut crate::bus::state::LocalBusAccountState,
+    client: &crate::RamfluxClient,
     request: &LocalBusFrame,
+    alive: &dyn Fn() -> Result<(), SdkError>,
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let body: ExportBody = serde_json::from_value(request.body.clone())?;
     let job = lookup(&body.import_id, request_account_id(request)?)?;
     if body.generation != job.generation {
         return Err(Refusal::new(CODE_STALE_GENERATION).into());
     }
-    gate(&account.client, &job)?;
+    gate(client, &job)?;
     ready_or_refuse(&job)?;
-    super::import_export::publish(&job.path, job.length, Path::new(&body.path))?;
+    super::import_export::publish(&job.path, job.length, Path::new(&body.path), &|| {
+        alive()?;
+        gate(client, &job)
+    })?;
     Ok(local_bus_ok(json!({
         "import_id": body.import_id,
         "generation": job.generation,
         "plaintext_length": job.length,
     })))
+}
+
+/// Runs on the bounded account reader pool, outside a read snapshot so export's
+/// authorization checks see deletions committed while the file is being copied.
+/// # Errors
+/// Returns the same import refusals as the actor entry points, or a retired reader error.
+pub(crate) fn read_import(
+    client: &crate::RamfluxClient,
+    request: &LocalBusFrame,
+    alive: &dyn Fn() -> Result<(), SdkError>,
+) -> Result<Value, SdkError> {
+    alive()?;
+    let result = match request.method.as_str() {
+        "attachment.import.status" => status(client, request),
+        "attachment.import.read" => read(client, request),
+        "attachment.import.export" => export(client, request, alive),
+        _ => return Err(SdkError::LocalBus("unsupported import read".to_owned())),
+    }?;
+    alive()?;
+    Ok(result.response_body)
 }
 
 /// `relay_erased` is reported only after a confirmed cleanup ACK.

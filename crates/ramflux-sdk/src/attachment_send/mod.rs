@@ -59,7 +59,7 @@ pub(crate) use codes::{
 };
 pub use digest::PlaintextDigester;
 pub(crate) use grant_wrap::{load as grants_of, stored_media};
-pub(crate) use handles::remember_sent;
+pub(crate) use handles::{read_import, remember_sent};
 pub(crate) use hooks::Binding;
 pub(crate) use meta::{MAX_ATTACHMENTS, Phase, Recipient, Row};
 pub(crate) use plane::{OwnerCall, Plane, ReadCall, RegisterCall, RetireCall, UploadQuery};

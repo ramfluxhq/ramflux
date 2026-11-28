@@ -103,12 +103,14 @@ impl AccountReaders {
         let search = ramflux_storage::local_search::SearchActivation::configured()
             .ok()
             .and_then(|activation| crate::search::LocalSearch::for_db(db, activation).ok());
+        let suspended = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut senders = Vec::new();
         for _ in 0..2 {
             let reader = db.open_reader()?;
             let search = search.clone();
             let identity = Arc::clone(&identity);
             let view = Arc::clone(&view);
+            let suspended = Arc::clone(&suspended);
             let (sender, mut receiver) = mpsc::channel::<ReadCommand>(64);
             std::thread::Builder::new().name("ramflux-account-reader".to_owned()).spawn(
                 move || {
@@ -130,26 +132,14 @@ impl AccountReaders {
                             }
                             ReadCommand::Request(request, reply) => {
                                 if !reply.is_closed() {
-                                    let result = identity
-                                        .read()
-                                        .map_err(|_| closed())
-                                        .map(|device| device.clone())
-                                        .and_then(|device| {
-                                            client.reader_device_identity = device;
-                                            let view =
-                                                Arc::clone(&*view.read().map_err(|_| closed())?);
-                                            view.install_reader_authority(&mut client);
-                                            client.account_db().and_then(|db| {
-                                                db.read_snapshot(|| {
-                                                    if let Some(result) =
-                                                        local::read(&client, &view, &request)?
-                                                    {
-                                                        return Ok(result);
-                                                    }
-                                                    read(&client, &request)
-                                                })
-                                            })
-                                        });
+                                    let result = reader_request(
+                                        &mut client,
+                                        &identity,
+                                        &view,
+                                        &suspended,
+                                        &request,
+                                        &reply,
+                                    );
                                     let _ = reply.send(result);
                                 }
                             }
@@ -191,7 +181,7 @@ impl AccountReaders {
             view,
             senders,
             next: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            suspended: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            suspended,
         })
     }
 
@@ -231,6 +221,7 @@ impl AccountReaders {
     }
 
     pub(super) async fn stop(&self) {
+        self.suspended.store(true, std::sync::atomic::Ordering::Release);
         if let Some(search) = self.search.as_ref() {
             search.invalidate();
         }
@@ -243,12 +234,48 @@ impl AccountReaders {
     }
 }
 
+/// Import file I/O must not hold the actor or a SQLite snapshot. Each export
+/// slice rechecks current authorization and pool lifetime before publication.
+fn reader_request(
+    client: &mut RamfluxClient,
+    identity: &ReaderIdentity,
+    view: &Arc<RwLock<Arc<local::AccountView>>>,
+    suspended: &std::sync::atomic::AtomicBool,
+    request: &LocalBusFrame,
+    reply: &oneshot::Sender<Result<serde_json::Value, SdkError>>,
+) -> Result<serde_json::Value, SdkError> {
+    client.reader_device_identity = identity.read().map_err(|_| closed())?.clone();
+    let view = Arc::clone(&*view.read().map_err(|_| closed())?);
+    view.install_reader_authority(client);
+    if import_read(&request.method) {
+        return crate::attachment_send::read_import(client, request, &|| {
+            if suspended.load(std::sync::atomic::Ordering::Acquire) || reply.is_closed() {
+                return Err(closed());
+            }
+            Ok(())
+        });
+    }
+    client.account_db()?.read_snapshot(|| {
+        local::read(client, &view, request)?.map_or_else(|| read(client, request), Ok)
+    })
+}
+
+fn import_read(method: &str) -> bool {
+    matches!(
+        method,
+        "attachment.import.status" | "attachment.import.read" | "attachment.import.export"
+    )
+}
+
 pub(super) fn read_account(
     state: &LocalBusDaemonState,
     id: &str,
     request: &LocalBusFrame,
 ) -> Result<serde_json::Value, SdkError> {
     let account = local_bus_account(state, id)?;
+    if import_read(&request.method) {
+        return crate::attachment_send::read_import(&account.client, request, &|| Ok(()));
+    }
     let view = local::AccountView::capture(state, id)?;
     local::read(&account.client, &view, request)?.map_or_else(|| read(&account.client, request), Ok)
 }

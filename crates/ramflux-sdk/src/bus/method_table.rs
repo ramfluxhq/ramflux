@@ -51,7 +51,12 @@ macro_rules! methods {
 methods! {
     LocalRead(Always) => Reader: ["search.query", "search.index.status"];
     LocalRead(Always) => Supervisor: ["search.cancel", "search.cursor.close", "search.index.rebuild.cancel"];
-    LocalRead(Always) => Reader: ["attachment.transfer.list"];
+    LocalRead(Always) => Reader: [
+        "attachment.transfer.list",
+        "attachment.import.status",
+        "attachment.import.read",
+        "attachment.import.export",
+    ];
     LocalMutation(Always) => Supervisor: ["attachment.transfer.pause", "attachment.transfer.resume"];
     LocalMutation(Always) => Actor: ["search.index.rebuild"];
     LocalRead(Always) => Actor: ["account.config.get", "diag.residue"];
@@ -74,10 +79,7 @@ methods! {
         "agent.update",
         "attachment.import.begin",
         "attachment.import.cancel",
-        "attachment.import.export",
         "attachment.import.finish",
-        "attachment.import.read",
-        "attachment.import.status",
         "attachment.prepare.begin",
         "attachment.prepare.cancel",
         "attachment.prepare.chunk",

@@ -563,6 +563,16 @@ impl AccountRuntime {
             let _ = reply.send(result);
             return false;
         }
+        // These admissions have already persisted their local records. They emit no
+        // outbox-projected response state, and must not wait for an unrelated
+        // receive/publication backlog before returning their stable handle.
+        if matches!(
+            command.request.method.as_str(),
+            "attachment.import.begin" | "attachment.prepare.begin"
+        ) {
+            let _ = reply.send(result);
+            return false;
+        }
         let result = match self.initialize_readers() {
             Ok(()) => result,
             Err(error) => Err(error),
