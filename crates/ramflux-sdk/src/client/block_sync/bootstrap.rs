@@ -13,8 +13,10 @@ impl RamfluxClient {
     pub(crate) fn stage_block_decision_bootstrap(&self) -> Result<(), SdkError> {
         let db = self.account_db()?;
         let now = crate::custody::network_now()?;
+        let timestamp = i64::try_from(now)
+            .map_err(|_| SdkError::InboundRejected("block sync time out of range".into()))?;
         // A stale restored archive must not answer another device's synchronization gate.
-        if db.block_sync_pending(now)? {
+        if db.block_sync_pending(timestamp)? {
             return Ok(());
         }
         let local = self.owned_device_identity()?;
@@ -74,7 +76,7 @@ impl RamfluxClient {
                 if db.load_actor_state::<bool>(&marker)?.unwrap_or(false) {
                     continue;
                 }
-                match self.stage_block_decisions_to(&target, now) {
+                match self.stage_block_decisions_to(&target, timestamp) {
                     Ok(()) => {}
                     Err(SdkError::InboundPending(_)) => continue,
                     Err(error) => return Err(error),
