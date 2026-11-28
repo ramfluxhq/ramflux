@@ -578,7 +578,7 @@ impl Supervisor {
         }
         match request.method.as_str() {
             "account.list" => {
-                return self.account_list().await;
+                return self.account_list(request.account_id.as_deref()).await;
             }
             "account.switch" => {
                 let id = request_account_id(&request)?.to_owned();
@@ -932,7 +932,7 @@ impl Supervisor {
         }
     }
 
-    async fn account_list(&self) -> Result<ActorResponse, SdkError> {
+    async fn account_list(&self, header_account: Option<&str>) -> Result<ActorResponse, SdkError> {
         let index = self.index.clone();
         let root = self.config.data_root.clone();
         let (active, mut known) = super::lifecycle::spawn_blocking(move || {
@@ -969,9 +969,9 @@ impl Supervisor {
             super::account_local::attach_from_state(row);
         }
         let mut details = known;
-        self.redact_app_accounts(&mut details, true)?;
+        self.redact_app_accounts(&mut details, true, header_account)?;
         let mut accounts = super::account_local::picker(&details);
-        self.redact_app_accounts(&mut accounts, false)?;
+        self.redact_app_accounts(&mut accounts, false, header_account)?;
         Ok(reply(serde_json::json!({
             "accounts": accounts,
             "account_details": details,
