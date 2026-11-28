@@ -42,13 +42,17 @@ const DRAIN_DEADLINE: Duration = Duration::from_secs(30);
 
 type Reply = oneshot::Sender<Result<ActorResponse, SdkError>>;
 
+/// Restarts one stopped import. `None` releases its handle without starting I/O.
+#[cfg(feature = "c-abi")]
+pub(crate) type ImportRestart =
+    Box<dyn FnOnce(Option<&mut LocalBusAccountState>) -> Result<(), SdkError> + Send + Sync>;
+
 /// Reopens an import through its original admission after its worker stopped.
 #[cfg(feature = "c-abi")]
 pub(crate) struct ImportResume {
     pub(crate) ready: Box<dyn Fn(&LocalBusAccountState) -> bool + Send + Sync>,
     /// None releases a stopped handle during lock or shutdown, without starting I/O.
-    pub(crate) run:
-        Box<dyn FnOnce(Option<&mut LocalBusAccountState>) -> Result<(), SdkError> + Send + Sync>,
+    pub(crate) run: ImportRestart,
 }
 
 #[cfg(feature = "c-abi")]
@@ -345,7 +349,7 @@ impl AttachmentSends {
 impl AttachmentSends {
     /// Stops attachment I/O while retaining the original admitted requests for resume.
     /// # Errors
-    /// Returns a journal error before stopping work, or SuspendFailed on the drain deadline.
+    /// Returns a journal error before stopping work, or `SuspendFailed` on the drain deadline.
     /// A timed-out worker remains tracked and fenced until its completion is observed.
     pub(super) async fn suspend(
         &mut self,

@@ -222,6 +222,7 @@ fn begin_with_pause(
 
 /// Retires a stopped in-memory handle without deleting its durable ciphertext cache.
 /// Called only after its streaming code has returned, or after its completion barrier.
+#[cfg(feature = "c-abi")]
 fn detach_preserving_cache(import_id: &str, job: &Arc<Job>) -> Result<(), Refusal> {
     {
         let mut table = jobs().lock().map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
