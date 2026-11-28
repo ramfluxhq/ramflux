@@ -133,6 +133,10 @@ pub(crate) struct OpenedRoster {
     pub p: [u8; 32],
     pub credential: Vec<u8>,
     pub device_chain: Vec<u8>,
+    pub ai_flag: u8,
+    pub role: u8,
+    pub mention_key: [u8; 32],
+    pub self_name: Option<String>,
     pub key_ack: [u8; 64],
 }
 
@@ -143,12 +147,27 @@ pub(crate) fn parse_opened(plain: &[u8]) -> Result<OpenedRoster, SdkError> {
     let p = read_fixed::<32>(&mut dec)?;
     let credential = read_var(&mut dec, 16 * 1024)?.to_vec();
     let device_chain = read_var(&mut dec, 4 * 1024)?.to_vec();
-    let _ai = dec.u8().map_err(|error| fail("bad_request", error.to_string()))?;
-    let _role = dec.u8().map_err(|error| fail("bad_request", error.to_string()))?;
-    let _mention = read_fixed::<32>(&mut dec)?;
+    let ai_flag = dec.u8().map_err(|error| fail("bad_request", error.to_string()))?;
+    let role = dec.u8().map_err(|error| fail("bad_request", error.to_string()))?;
+    let mention_key = read_fixed::<32>(&mut dec)?;
+    let name = read_var(&mut dec, 64)?;
+    let self_name = if name.is_empty() {
+        None
+    } else {
+        Some(String::from_utf8(name.to_vec()).map_err(|_| fail("bad_request", "self_name"))?)
+    };
     let _proof = read_var(&mut dec, 64)?;
     finish_dec(&dec)?;
-    Ok(OpenedRoster { p, credential, device_chain, key_ack: *ack })
+    Ok(OpenedRoster {
+        p,
+        credential,
+        device_chain,
+        ai_flag,
+        role,
+        mention_key,
+        self_name,
+        key_ack: *ack,
+    })
 }
 
 pub(crate) fn roster_checks(
@@ -357,6 +376,7 @@ pub(crate) async fn join_invite(
     let chain = id.chain.clone();
     let ai = id.ai_flag;
     let mention = super::host::random_bytes::<32>()?;
+    let self_name = local_name_bytes(client);
     let p = minted.p;
     let seed = minted.seed;
     let gid = parts.group_id;
@@ -365,7 +385,17 @@ pub(crate) async fn join_invite(
     let plain_of = move |join_pk: &[u8; 32]| {
         let join_pk_id = *blake3::hash(join_pk).as_bytes();
         let ack = key_ack_sign(&seed, &gid, &join_pk_id);
-        Ok(roster_plain(&p, &cred, &chain, ai, super::host::ROLE_MEMBER, &mention, &[], &ack))
+        Ok(roster_plain(
+            &p,
+            &cred,
+            &chain,
+            ai,
+            super::host::ROLE_MEMBER,
+            &mention,
+            &self_name,
+            &[],
+            &ack,
+        ))
     };
     let reply = match send_attempts(
         &parts.host_node_id,
@@ -475,6 +505,7 @@ pub(crate) async fn join_member_kind(
     let proof = join_proof_sign(&old_seed, &minted.p).to_vec();
     let ai_flag = id.ai_flag;
     let mention = group.mention_key;
+    let self_name = local_name_bytes(client);
     let p = minted.p;
     let seed = minted.seed;
     let gid = *group_id;
@@ -488,6 +519,7 @@ pub(crate) async fn join_member_kind(
             ai_flag,
             super::host::ROLE_MEMBER,
             &mention,
+            &self_name,
             &proof,
             &ack,
         ))
@@ -655,4 +687,71 @@ fn placeholder_group(row: &PendingRow, now_ms: u64) -> GroupRow {
         removed: false,
         last_commit_ms: 0,
     }
+}
+
+pub(crate) struct LocalMaterial {
+    pub anchor: String,
+    pub device_id: String,
+    pub ai_flag: u8,
+}
+
+pub(crate) fn local_material(client: &crate::RamfluxClient) -> Result<LocalMaterial, SdkError> {
+    let id = identity_of(client)?;
+    Ok(LocalMaterial { anchor: id.anchor, device_id: id.device_id, ai_flag: id.ai_flag })
+}
+
+fn local_name_bytes(client: &crate::RamfluxClient) -> Vec<u8> {
+    let Some(account) = client.born_v3_account.as_ref() else {
+        return Vec::new();
+    };
+    let raw = account.record().body.profile.display_name.clone();
+    match super::display::clean_self_name(&raw) {
+        Ok(Some(name)) => name.into_bytes(),
+        _ => Vec::new(),
+    }
+}
+
+pub(crate) fn credential_anchor(credential: &[u8]) -> Result<String, SdkError> {
+    let mut dec = LgReader::new(credential);
+    let raw = read_var(&mut dec, 256)?;
+    String::from_utf8(raw.to_vec()).map_err(|_| fail("bad_request", "anchor"))
+}
+
+pub(crate) fn credential_device(credential: &[u8]) -> Result<String, SdkError> {
+    let mut dec = LgReader::new(credential);
+    let _anchor = read_var(&mut dec, 256)?;
+    let raw = read_var(&mut dec, 256)?;
+    String::from_utf8(raw.to_vec()).map_err(|_| fail("bad_request", "device"))
+}
+
+pub(crate) fn remember_roster(
+    store: &Store,
+    group_id: &[u8; 32],
+    opened: &OpenedRoster,
+) -> Result<(), SdkError> {
+    let mut rows = store.roster(group_id)?;
+    let anchor = credential_anchor(&opened.credential).unwrap_or_default();
+    let device = credential_device(&opened.credential).unwrap_or_default();
+    if let Some(row) = rows.iter_mut().find(|row| row.p == opened.p) {
+        row.anchor = anchor;
+        row.self_name.clone_from(&opened.self_name);
+        row.role = opened.role;
+        row.ai_flag = opened.ai_flag;
+        row.mention_key = opened.mention_key;
+        if !device.is_empty() && !row.devices.iter().any(|item| item == &device) {
+            row.devices.push(device);
+        }
+    } else {
+        rows.push(super::store::RosterEntry {
+            p: opened.p,
+            anchor,
+            self_name: opened.self_name.clone(),
+            role: opened.role,
+            ai_flag: opened.ai_flag,
+            mention_key: opened.mention_key,
+            devices: if device.is_empty() { Vec::new() } else { vec![device] },
+            leaf: None,
+        });
+    }
+    store.put_roster(group_id, &rows)
 }

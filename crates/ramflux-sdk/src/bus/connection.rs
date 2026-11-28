@@ -586,6 +586,7 @@ fn ephemeral_subscription_topic(topic: &str) -> bool {
             | "account.restore.finished"
             | "mcp.approval.request"
             | "device.notifications.cleared"
+            | "group.event"
             | ramflux_protocol::message::TRANSIENT_TOPIC
     )
 }

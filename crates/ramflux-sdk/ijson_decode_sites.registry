@@ -329,6 +329,9 @@ crates/ramflux-sdk/src/gateway/session_push.rs | direct_frame | 1 | A | strict=p
 crates/ramflux-sdk/src/gateway/session_push.rs | from_bytes | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/gateway/session_push.rs | from_bytes | 2 | E | excluded=establishment echo; the key set document inside is verified by push_keyset offer before use
 crates/ramflux-sdk/src/gateway/session_push.rs | route | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
+crates/ramflux-sdk/src/mls/group/apply.rs | apply_profile_post | 1 | E | excluded=decrypted MLS application plaintext already admitted by the group epoch; serde_json::Value is outside Envelope/Ack/Nack containment closure
+crates/ramflux-sdk/src/mls/group/apply.rs | apply_state | 1 | E | excluded=decrypted MLS application plaintext already admitted by the group epoch; serde_json::Value is outside Envelope/Ack/Nack containment closure
+crates/ramflux-sdk/src/mls/group/post.rs | is_profile | 1 | E | excluded=local outbound MLS application content classified before send; not signed Envelope/Ack/Nack ingress
 crates/ramflux-sdk/src/mls/group/store.rs | read | 1 | D | admitted-before-persist: device-local group rows are serialized from typed state into mls_kv by this module; not an ingress decoder
 crates/ramflux-sdk/src/mls/order.rs | decode_establish_row | 1 | D | admitted-before-persist: the establish row is written by this module before submit from a typed EstablishRow; not an ingress decoder
 crates/ramflux-sdk/src/mls/order.rs | get | 1 | D | admitted-before-persist: the conversation row is written by this module through put from a typed ConvState; not an ingress decoder

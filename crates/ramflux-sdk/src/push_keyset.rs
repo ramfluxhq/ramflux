@@ -379,9 +379,21 @@ pub(crate) fn adopt_mid_session(
     config.push.adopt(&pin, doc, now_ms);
 }
 
+/// The home-node key already stored for direct-message sealing. Group routes pass the host
+/// identity key instead and do not write it here.
+///
+/// # Errors
+/// Returns [`SdkError::PushRouteRefused`] when the pinned centre or its stored node key is absent.
+pub(crate) fn sealed_node_key(config: &GatewaySessionConfig) -> Result<String, SdkError> {
+    let unavailable = || SdkError::PushRouteRefused(GatewayPushRouteRefusal::PushKeysetUnavailable);
+    let pin = configured_push_centre().ok_or_else(unavailable)?;
+    config.push.snapshot(Some(&pin.centre_id)).node_public_key.ok_or_else(unavailable)
+}
+
 /// Re-verifies the held record and seals a registration to the active key of that verified
-/// document. The registration leaves with `sealed: true`, the sealed token as `token`, and no
-/// `app` (it is sealed only).
+/// document. `node_public_key` is the sealed plaintext `nk` and must decode to 32 bytes. The
+/// registration leaves with `sealed: true`, the sealed token as `token`, and no `app` (it is
+/// sealed only).
 ///
 /// # Errors
 /// Returns [`SdkError::PushRouteRefused`] with `push_keyset_unavailable` when no usable key set,
@@ -390,6 +402,7 @@ pub(crate) fn seal_registration(
     config: &GatewaySessionConfig,
     registration: GatewayPushRouteRegistration,
     app: Option<String>,
+    node_public_key: &str,
     now_ms: Option<u64>,
 ) -> Result<GatewayPushRouteRegistration, SdkError> {
     let unavailable = || SdkError::PushRouteRefused(GatewayPushRouteRefusal::PushKeysetUnavailable);
@@ -398,10 +411,11 @@ pub(crate) fn seal_registration(
     let snapshot = config.push.snapshot(Some(&pin.centre_id));
     let held = snapshot.held.as_ref().ok_or_else(unavailable)?;
     let now_ms = now_ms.ok_or_else(unavailable)?;
-    // Every sealing input comes from this verified document, never from the stored fields.
+    // The sealed `nk` is the caller-supplied key. The centre recipient still comes from the
+    // verified document. This function does not write that key into the shared snapshot.
     let verified = offer(&pin, &held.doc, None, now_ms).map_err(|_| unavailable())?;
-    let node_key = snapshot.node_public_key.as_deref().ok_or_else(unavailable)?;
-    let nk_bytes = ramflux_protocol::decode_base64url(node_key).map_err(|_| unavailable())?;
+    let nk_bytes =
+        ramflux_protocol::decode_base64url(node_public_key).map_err(|_| unavailable())?;
     <[u8; 32]>::try_from(nk_bytes.as_slice()).map_err(|_| unavailable())?;
     let recipient_bytes =
         ramflux_protocol::decode_base64url(&verified.active_pk).map_err(|_| unavailable())?;
@@ -422,7 +436,7 @@ pub(crate) fn seal_registration(
         tok: registration.token.clone(),
         app: app.ok_or_else(rejected)?,
         env,
-        nk: node_key.to_owned(),
+        nk: node_public_key.to_owned(),
         rt: registration.route_tag.clone(),
         iat: now_ms,
         cap: None,

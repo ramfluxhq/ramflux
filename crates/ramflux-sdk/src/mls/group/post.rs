@@ -36,18 +36,22 @@ pub(crate) async fn post_text(
 ) -> Result<SendState, SdkError> {
     let group = commit::load_group(parts.store, group_id)?;
     require_member(&group)?;
+    let post_id = random_bytes()?;
     deliver(
         parts,
         &group,
         KIND_TEXT,
         "text",
-        random_bytes()?,
+        post_id,
         text.as_bytes(),
         &[],
         Vec::new(),
         None,
         now_ms,
         false,
+        plain_tags(&post_id)?,
+        &[],
+        None,
     )
     .await
 }
@@ -63,18 +67,22 @@ pub(crate) async fn post_card(
     if card_json.len() > CARD_JSON_MAX {
         return Err(fail("bad_request", "card_json exceeds 64 KiB"));
     }
+    let post_id = random_bytes()?;
     deliver(
         parts,
         &group,
         KIND_CARD,
         "card",
-        random_bytes()?,
+        post_id,
         card_json.as_bytes(),
         &[],
         Vec::new(),
         None,
         now_ms,
         false,
+        plain_tags(&post_id)?,
+        &[],
+        None,
     )
     .await
 }
@@ -106,6 +114,11 @@ pub(crate) async fn post_attachments(
         stored.push(AttachRef {
             blob_ref: b64(&sealed.secret.blob_ref),
             state: "available".to_owned(),
+            attachment_id: b64(&sealed.secret.blob_ref),
+            name: String::new(),
+            mime: String::new(),
+            size: u64::try_from(file.len()).map_err(|_| fail("attachment_too_large", "length"))?,
+            thumb: None,
         });
     }
     deliver(
@@ -120,6 +133,9 @@ pub(crate) async fn post_attachments(
         del_hash,
         now_ms,
         false,
+        plain_tags(&post_id)?,
+        &[],
+        None,
     )
     .await
 }
@@ -132,18 +148,22 @@ pub(crate) async fn submit_application(
 ) -> Result<SendState, SdkError> {
     let group = commit::load_group(parts.store, group_id)?;
     require_member(&group)?;
+    let post_id = random_bytes()?;
     deliver(
         parts,
         &group,
         KIND_APP,
         "application",
-        random_bytes()?,
+        post_id,
         bytes,
         &[],
         Vec::new(),
         None,
         now_ms,
         false,
+        plain_tags(&post_id)?,
+        &[],
+        None,
     )
     .await
 }
@@ -179,8 +199,16 @@ pub(crate) async fn delete_own(
     let Some(secret) = secrets.pop() else {
         return Ok(super::rate_limited_state("post"));
     };
-    let envelope =
-        commit::seal_application(parts, &group, EnvKind::Tombstone, id, &plain, &secret, None)?;
+    let envelope = commit::seal_application(
+        parts,
+        &group,
+        EnvKind::Tombstone,
+        id,
+        &plain,
+        &secret,
+        None,
+        plain_tags(&id)?,
+    )?;
     commit::remember_outbox(parts.store, &group, envelope.clone(), "tombstone")?;
     match commit::submit(parts, &group, &envelope, "post", now_ms).await {
         Ok(receipt) => {
@@ -219,6 +247,8 @@ pub(crate) async fn flush_delayed(
         for attach in &row.attachments {
             refs.push(b64_fixed::<32>(&attach.blob_ref)?);
         }
+        let mentions = row.mentions.clone();
+        let reply = row.reply_to.clone();
         let _ = deliver(
             parts,
             group,
@@ -231,6 +261,9 @@ pub(crate) async fn flush_delayed(
             None,
             now_ms,
             true,
+            plain_tags(&id)?,
+            &mentions,
+            reply.as_deref(),
         )
         .await?;
     }
@@ -249,9 +282,26 @@ async fn deliver(
     del_hash: Option<[u8; 32]>,
     now_ms: u64,
     existing: bool,
+    tags: [[u8; 16]; 8],
+    mentions: &[String],
+    reply_to: Option<&str>,
 ) -> Result<SendState, SdkError> {
+    let skip_history = kind_code == KIND_APP && is_profile(content);
     if !existing && let Some(held) = privacy_hold(parts, group, now_ms)? {
-        store_pending(parts, group, &post_id, kind_name, content, attachments, &held)?;
+        if skip_history {
+            return Ok(held);
+        }
+        store_pending(
+            parts,
+            group,
+            &post_id,
+            kind_name,
+            content,
+            attachments,
+            &held,
+            mentions,
+            reply_to,
+        )?;
         return Ok(held);
     }
     let mut secrets = match take(
@@ -271,30 +321,52 @@ async fn deliver(
     let Some(secret) = secrets.pop() else {
         return Ok(super::rate_limited_state("post"));
     };
-    let plain = commit::padded(framed(kind_code, content, refs)?)?;
-    let envelope =
-        commit::seal_application(parts, group, EnvKind::Post, post_id, &plain, &secret, del_hash)?;
+    let plain = commit::padded(framed(kind_code, content, refs, mentions, reply_to)?)?;
+    let envelope = commit::seal_application(
+        parts,
+        group,
+        EnvKind::Post,
+        post_id,
+        &plain,
+        &secret,
+        del_hash,
+        tags,
+    )?;
     commit::remember_outbox(parts.store, group, envelope.clone(), "post")?;
     match commit::submit(parts, group, &envelope, "post", now_ms).await {
         Ok(receipt) => {
             parts.store.clear_outbox(&group.group_id)?;
-            store_sent(
-                parts,
-                group,
-                &post_id,
-                kind_name,
-                content,
-                attachments,
-                receipt.log_seq,
-                receipt.appended_at_ms,
-            )?;
+            if !skip_history {
+                store_sent(
+                    parts,
+                    group,
+                    &post_id,
+                    kind_name,
+                    content,
+                    attachments,
+                    receipt.log_seq,
+                    receipt.appended_at_ms,
+                    mentions,
+                    reply_to,
+                )?;
+            }
             Ok(SendState::Sent { log_seq: receipt.log_seq })
         }
         Err(error) => {
             if rate_limited(&error) {
                 parts.store.clear_outbox(&group.group_id)?;
-            } else {
-                store_queued(parts, group, &post_id, kind_name, content, attachments, &error)?;
+            } else if !skip_history {
+                store_queued(
+                    parts,
+                    group,
+                    &post_id,
+                    kind_name,
+                    content,
+                    attachments,
+                    &error,
+                    mentions,
+                    reply_to,
+                )?;
             }
             as_send(error)
         }
@@ -330,7 +402,13 @@ pub(crate) fn draw_u(row: &mut PrivacyU, roll_at: u64, te: u32) -> Result<(), Sd
     Ok(())
 }
 
-fn framed(kind: u8, content: &[u8], refs: &[[u8; 32]]) -> Result<Vec<u8>, SdkError> {
+fn framed(
+    kind: u8,
+    content: &[u8],
+    refs: &[[u8; 32]],
+    mentions: &[String],
+    reply_to: Option<&str>,
+) -> Result<Vec<u8>, SdkError> {
     let mut enc = LgWriter::default();
     enc.u8(kind);
     put_var(&mut enc, content);
@@ -339,7 +417,24 @@ fn framed(kind: u8, content: &[u8], refs: &[[u8; 32]]) -> Result<Vec<u8>, SdkErr
     for item in refs {
         enc.fixed(item);
     }
+    let named = u32::try_from(mentions.len()).map_err(|_| fail("bad_request", "mentions"))?;
+    enc.u32(named);
+    for item in mentions {
+        put_var(&mut enc, item.as_bytes());
+    }
+    put_var(&mut enc, reply_to.unwrap_or("").as_bytes());
     Ok(enc.finish())
+}
+
+fn plain_tags(post_id: &[u8; 16]) -> Result<[[u8; 16]; 8], SdkError> {
+    super::routes::post_tags(post_id, &[], random_bytes)
+}
+
+fn is_profile(content: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<Value>(content) else {
+        return false;
+    };
+    value.get("kind").and_then(Value::as_str) == Some("profile")
 }
 
 fn store_pending(
@@ -350,6 +445,8 @@ fn store_pending(
     content: &[u8],
     attachments: Vec<AttachRef>,
     state: &SendState,
+    mentions: &[String],
+    reply_to: Option<&str>,
 ) -> Result<(), SdkError> {
     let SendState::DelayedPrivacy { send_after, .. } = state else {
         return Ok(());
@@ -368,7 +465,8 @@ fn store_pending(
             state: "pending".to_owned(),
             send: Some(json!({ "state": "delayed_privacy", "send_after": send_after })),
             attachments,
-            mentions: Vec::new(),
+            mentions: mentions.to_vec(),
+            reply_to: reply_to.map(str::to_owned),
         },
     )
 }
@@ -381,6 +479,8 @@ fn store_queued(
     content: &[u8],
     attachments: Vec<AttachRef>,
     error: &SdkError,
+    mentions: &[String],
+    reply_to: Option<&str>,
 ) -> Result<(), SdkError> {
     upsert(
         parts,
@@ -396,7 +496,8 @@ fn store_queued(
             state: "pending".to_owned(),
             send: Some(json!({ "state": "queued", "reason": error.to_string() })),
             attachments,
-            mentions: Vec::new(),
+            mentions: mentions.to_vec(),
+            reply_to: reply_to.map(str::to_owned),
         },
     )
 }
@@ -410,6 +511,8 @@ fn store_sent(
     attachments: Vec<AttachRef>,
     log_seq: u64,
     appended_at: u64,
+    mentions: &[String],
+    reply_to: Option<&str>,
 ) -> Result<(), SdkError> {
     upsert(
         parts,
@@ -425,7 +528,8 @@ fn store_sent(
             state: "sent".to_owned(),
             send: Some(json!({ "state": "sent" })),
             attachments,
-            mentions: Vec::new(),
+            mentions: mentions.to_vec(),
+            reply_to: reply_to.map(str::to_owned),
         },
     )
 }
@@ -479,6 +583,110 @@ fn as_send(error: SdkError) -> Result<SendState, SdkError> {
         }
     }
     Err(error)
+}
+
+pub(crate) struct OutboundFile {
+    pub bytes: Vec<u8>,
+    pub name: String,
+    pub mime: String,
+}
+
+pub(crate) enum Outbound {
+    Text(String),
+    Card(String),
+    Files(Vec<OutboundFile>),
+}
+
+pub(crate) struct TrackedSend {
+    pub post_id: String,
+    pub state: SendState,
+    pub events: Vec<super::events::GroupEvent>,
+}
+
+pub(crate) async fn send_tracked(
+    parts: &Parts<'_>,
+    group_id: &[u8; 32],
+    body: Outbound,
+    mention_keys: &[[u8; 32]],
+    mentions: &[String],
+    reply_to: Option<&str>,
+    now_ms: u64,
+) -> Result<TrackedSend, SdkError> {
+    let group = commit::load_group(parts.store, group_id)?;
+    require_member(&group)?;
+    let post_id = random_bytes::<16>()?;
+    let tags = super::routes::post_tags(&post_id, mention_keys, random_bytes)?;
+    let mut events = Vec::new();
+    let (code, name, content, refs, stored, del_hash) = match body {
+        Outbound::Text(text) => {
+            (KIND_TEXT, "text", text.into_bytes(), Vec::new(), Vec::new(), None)
+        }
+        Outbound::Card(card) => {
+            if card.len() > CARD_JSON_MAX {
+                return Err(fail("bad_request", "card_json exceeds 64 KiB"));
+            }
+            (KIND_CARD, "card", card.into_bytes(), Vec::new(), Vec::new(), None)
+        }
+        Outbound::Files(files) => {
+            too_many(files.len())?;
+            events.push(super::events::post_state_event(
+                group_id,
+                &b64(&post_id),
+                "uploading",
+                json!({}),
+                None,
+            ));
+            let packed = pack_files(parts, &group, &post_id, &files, now_ms).await?;
+            (KIND_ATTACH, "attachment", Vec::new(), packed.0, packed.1, packed.2)
+        }
+    };
+    let state = deliver(
+        parts, &group, code, name, post_id, &content, &refs, stored, del_hash, now_ms, false, tags,
+        mentions, reply_to,
+    )
+    .await?;
+    if let SendState::Sent { log_seq } = &state {
+        events.push(super::events::post_state_event(
+            group_id,
+            &b64(&post_id),
+            "sent",
+            json!({ "log_seq": log_seq }),
+            Some(*log_seq),
+        ));
+    }
+    Ok(TrackedSend { post_id: b64(&post_id), state, events })
+}
+
+async fn pack_files(
+    parts: &Parts<'_>,
+    group: &GroupRow,
+    post_id: &[u8; 16],
+    files: &[OutboundFile],
+    now_ms: u64,
+) -> Result<(Vec<[u8; 32]>, Vec<AttachRef>, Option<[u8; 32]>), SdkError> {
+    let mut refs = Vec::new();
+    let mut stored = Vec::new();
+    let mut del_hash = None;
+    for file in files {
+        let sealed = attach::seal(&b64(post_id), &file.bytes)?;
+        if del_hash.is_none() {
+            del_hash = Some(sealed.secret.del_hash);
+        }
+        attach::upload(parts.store, group, &parts.root, &sealed, now_ms, &group.owner_seed).await?;
+        refs.push(sealed.secret.blob_ref);
+        let size =
+            u64::try_from(file.bytes.len()).map_err(|_| fail("attachment_too_large", "length"))?;
+        stored.push(AttachRef {
+            blob_ref: b64(&sealed.secret.blob_ref),
+            state: "available".to_owned(),
+            attachment_id: b64(&sealed.secret.blob_ref),
+            name: file.name.clone(),
+            mime: file.mime.clone(),
+            size,
+            thumb: None,
+        });
+    }
+    Ok((refs, stored, del_hash))
 }
 
 #[cfg(test)]

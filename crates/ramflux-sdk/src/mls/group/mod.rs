@@ -3,23 +3,41 @@
 
 //! SDK group engine. Decisions take the caller's `now_ms` and do not read a clock.
 
+mod admin;
 mod apply;
 mod attach;
 mod commit;
+mod display;
 mod events;
 mod host;
 mod join;
+mod json_out;
+mod members;
 mod post;
+mod routes;
 pub(crate) mod session;
 mod store;
 mod tokens;
 
+use std::cell::RefCell;
 use std::path::PathBuf;
 
 use ramflux_mls::Mls;
 use serde_json::Value;
 
-use self::events::GroupEvent;
+pub(crate) use self::events::GroupEvent;
+
+pub(crate) fn b64_id(bytes: &[u8]) -> String {
+    host::b64(bytes)
+}
+
+pub(crate) fn parse_id(text: &str) -> Result<[u8; 32], SdkError> {
+    host::b64_fixed(text)
+}
+
+pub(crate) fn parse_id16(text: &str) -> Result<[u8; 16], SdkError> {
+    host::b64_fixed(text)
+}
 use self::store::{HistoryRow, PendingRow, Store};
 use self::tokens::QuotaView;
 use crate::mls::{MlsRuntime, SqlMlsKv};
@@ -35,6 +53,7 @@ pub(crate) struct Parts<'a> {
 pub(crate) struct GroupEngine<'a> {
     client: &'a RamfluxClient,
     runtime: &'a MlsRuntime,
+    events: RefCell<Vec<GroupEvent>>,
 }
 
 pub(crate) struct CreateResult {
@@ -78,7 +97,7 @@ pub(crate) struct InviteRecord {
 
 impl<'a> GroupEngine<'a> {
     pub(crate) fn new(client: &'a RamfluxClient, runtime: &'a MlsRuntime) -> Self {
-        Self { client, runtime }
+        Self { client, runtime, events: RefCell::new(Vec::new()) }
     }
 
     fn store_handle(&self) -> Result<Store, SdkError> {

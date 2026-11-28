@@ -27,6 +27,8 @@ pub(crate) use debug::*;
 mod device;
 mod diag;
 mod dm;
+mod group;
+pub(crate) use group::*;
 mod grant;
 mod keychain;
 mod prx;
@@ -104,6 +106,8 @@ pub(crate) enum Command {
     Transfer(TransferCommand),
     Dm(DmCommand),
     Conversation(ConversationCommand),
+    /// Large groups: `group.*` methods over the local bus.
+    Group(GroupCommand),
     Object(ObjectCommand),
     Call(CallCommand),
     Bot(BotCommand),

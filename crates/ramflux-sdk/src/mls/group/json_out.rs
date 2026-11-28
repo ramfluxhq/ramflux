@@ -1,0 +1,859 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) 2026 Span Brain
+
+//! JSON faces the bus calls. This is a compiled module (`mod json_out` in `group/mod.rs`).
+//!
+//! `GroupEngine` also gains `events: std::cell::RefCell<Vec<GroupEvent>>`, set in `new`.
+//! Re-export `clean_self_name`, `resolve_display`, `GroupEvent`, and
+//! `b64_id` / `parse_id` / `parse_id16` (thin wrappers over `host::b64` / `b64_fixed`).
+
+use ramflux_crypto::large_group::settle_at_ms;
+use serde_json::{Value, json};
+
+use super::admin;
+use super::display::{self, resolve_display};
+use super::events::{self, GroupEvent};
+use super::host::{self, b64, fail};
+use super::join;
+use super::members;
+use super::post::{self, Outbound};
+use super::routes;
+use super::store::{AttachRef, GroupRow, HistoryRow, RosterEntry};
+use super::tokens::QuotaView;
+use super::{GroupEngine, Parts, SendState};
+use crate::SdkError;
+use crate::gateway::GatewaySessionConfig;
+
+const ATTACH_MAX: usize = 16 * 1024 * 1024;
+
+macro_rules! open_parts {
+    ($self:ident, $store:ident, $parts:ident) => {
+        let $store = $self.store_handle()?;
+        let root = join::data_root($self.client)?;
+        let $parts = Parts { mls: $self.runtime.mls(), store: &$store, root };
+    };
+}
+
+impl GroupEngine<'_> {
+    pub(crate) fn take_events(&self) -> Vec<GroupEvent> {
+        self.events.borrow_mut().drain(..).collect()
+    }
+
+    fn push_events(&self, events: Vec<GroupEvent>) {
+        self.events.borrow_mut().extend(events);
+    }
+
+    pub(crate) async fn fan_self_name(&self, name: &str, now_ms: u64) -> Result<(), SdkError> {
+        open_parts!(self, store, parts);
+        display::fan_self_name(&parts, name, now_ms).await
+    }
+
+    pub(crate) async fn delete_routes_before_remove(&self) -> Result<(), SdkError> {
+        open_parts!(self, store, parts);
+        routes::delete_routes_before_remove(&parts).await
+    }
+
+    pub(crate) async fn create_json(
+        &self,
+        name: &str,
+        approval: bool,
+        now_ms: u64,
+    ) -> Result<Value, SdkError> {
+        let created = self.create(name, approval, now_ms).await?;
+        seed_owner(self, &created.group_id)?;
+        let invite =
+            self.invite_put(&created.group_id, 100, 7 * 24 * 60 * 60 * 1000, now_ms).await?;
+        Ok(json!({
+            "group_id": b64(&created.group_id),
+            "invite": invite_value(&invite, false),
+        }))
+    }
+
+    pub(crate) fn list_json(
+        &self,
+        cursor: Option<&str>,
+        limit: Option<u32>,
+        now_ms: u64,
+    ) -> Result<Value, SdkError> {
+        open_parts!(self, store, parts);
+        let (groups, next) = members::list_groups(&parts, cursor, limit)?;
+        let mut rows = Vec::new();
+        for item in &groups {
+            rows.push(info_value(self, &parts, &item.row, item.activity, now_ms)?);
+        }
+        Ok(json!({ "groups": rows, "cursor": next }))
+    }
+
+    pub(crate) fn info_json(&self, group_id: &[u8; 32], now_ms: u64) -> Result<Value, SdkError> {
+        open_parts!(self, store, parts);
+        let group = super::commit::load_group(&store, group_id)?;
+        super::commit::require_member(&group)?;
+        let activity = activity_of(&parts, &group)?;
+        info_value(self, &parts, &group, activity, now_ms)
+    }
+
+    pub(crate) fn members_json(
+        &self,
+        group_id: &[u8; 32],
+        cursor: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<Value, SdkError> {
+        open_parts!(self, store, parts);
+        let page = members::members(&parts, group_id, cursor, limit)?;
+        let group = super::commit::load_group(&store, group_id)?;
+        let mine = display::our_p(&group.owner_seed);
+        let mut rows = Vec::new();
+        for entry in page.rows {
+            rows.push(member_row(self, &group, &entry, mine));
+        }
+        Ok(json!({ "rows": rows, "cursor": page.cursor }))
+    }
+
+    pub(crate) fn invites_json(&self, group_id: &[u8; 32]) -> Result<Value, SdkError> {
+        let invites = self.invite_list(group_id)?;
+        let rows: Vec<Value> = invites.iter().map(|invite| invite_value(invite, true)).collect();
+        Ok(json!({ "invites": rows }))
+    }
+
+    pub(crate) async fn invite_json(
+        &self,
+        group_id: &[u8; 32],
+        max_uses: u32,
+        ttl_ms: u64,
+        now_ms: u64,
+    ) -> Result<Value, SdkError> {
+        let invite = self.invite_put(group_id, max_uses, ttl_ms, now_ms).await?;
+        Ok(invite_value(&invite, false))
+    }
+
+    pub(crate) fn pending_json(&self) -> Result<Value, SdkError> {
+        let rows = self.pending_joins()?;
+        let requests: Vec<Value> = rows
+            .iter()
+            .map(|row| {
+                json!({
+                    "request_id": row.request_id,
+                    "group_id": b64(&row.group_id),
+                    "host_node": row.host_node_id,
+                    "reason": row.reason,
+                    "requested_at": row.requested_at,
+                    "expires_at": row.expires_at,
+                })
+            })
+            .collect();
+        Ok(json!({ "requests": requests }))
+    }
+
+    pub(crate) async fn requests_json(
+        &self,
+        group_id: &[u8; 32],
+        cursor: Option<&str>,
+        limit: Option<u32>,
+        now_ms: u64,
+    ) -> Result<Value, SdkError> {
+        open_parts!(self, store, parts);
+        let rows = admin::requests(&parts, group_id, now_ms).await?;
+        let limit = members::page_limit(limit)?;
+        let start = request_start(cursor, &rows);
+        let end = start.saturating_add(limit).min(rows.len());
+        let kept: Vec<Value> = rows
+            .get(start..end)
+            .unwrap_or(&[])
+            .iter()
+            .map(|row| enrich_request(self, row))
+            .collect();
+        let next = if end < rows.len() {
+            kept.last()
+                .and_then(|row| row.get("request_id"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        Ok(json!({ "requests": kept, "cursor": next }))
+    }
+
+    pub(crate) async fn approve(
+        &self,
+        group_id: &[u8; 32],
+        request_id: &str,
+        now_ms: u64,
+    ) -> Result<u64, SdkError> {
+        open_parts!(self, store, parts);
+        admin::approve(&parts, group_id, request_id, now_ms).await
+    }
+
+    pub(crate) async fn decline(
+        &self,
+        group_id: &[u8; 32],
+        request_id: &str,
+    ) -> Result<(), SdkError> {
+        open_parts!(self, store, parts);
+        admin::decline(&parts, group_id, request_id).await
+    }
+
+    pub(crate) async fn send_json(
+        &self,
+        group_id: &[u8; 32],
+        body: &Value,
+        now_ms: u64,
+    ) -> Result<Value, SdkError> {
+        let outbound = one_outbound(body)?;
+        let mentions = mention_list(body)?;
+        let reply_to = body.get("reply_to").and_then(Value::as_str).map(str::to_owned);
+        open_parts!(self, store, parts);
+        let keys = mention_keys(&parts, group_id, &mentions)?;
+        let tracked = post::send_tracked(
+            &parts,
+            group_id,
+            outbound,
+            &keys,
+            &mentions,
+            reply_to.as_deref(),
+            now_ms,
+        )
+        .await?;
+        self.push_events(tracked.events);
+        let group = super::commit::load_group(&store, group_id)?;
+        let wallet = store.wallet(group_id)?;
+        let quota = super::tokens::quota_view(&group, &wallet, now_ms);
+        let (state, params) = state_value(&tracked.state, &quota);
+        Ok(json!({ "post_id": tracked.post_id, "state": state, "params": params }))
+    }
+
+    pub(crate) fn history_json(
+        &self,
+        group_id: &[u8; 32],
+        after: Option<u64>,
+        before: Option<u64>,
+        limit: Option<u32>,
+    ) -> Result<Value, SdkError> {
+        open_parts!(self, store, parts);
+        let (rows, floor, last, more) =
+            members::history_page(&parts, group_id, after, before, limit)?;
+        let group = super::commit::load_group(&store, group_id)?;
+        let mine = display::our_p(&group.owner_seed);
+        let roster = store.roster(group_id)?;
+        let posts: Vec<Value> =
+            rows.iter().map(|row| history_value(self, &roster, row, mine)).collect();
+        Ok(json!({
+            "posts": posts,
+            "floor_log_seq": floor,
+            "last_log_seq": last,
+            "more": more,
+        }))
+    }
+
+    pub(crate) async fn refresh_json(
+        &self,
+        group_id: Option<[u8; 32]>,
+        now_ms: u64,
+    ) -> Result<Value, SdkError> {
+        open_parts!(self, store, parts);
+        let (groups, events) = members::refresh(&parts, group_id, now_ms).await?;
+        self.push_events(events);
+        Ok(json!({ "groups": groups }))
+    }
+
+    pub(crate) fn mark_read_json(
+        &self,
+        group_id: &[u8; 32],
+        log_seq: u64,
+    ) -> Result<Value, SdkError> {
+        let _ = self.mark_read(group_id, log_seq)?;
+        open_parts!(self, store, parts);
+        let group = super::commit::load_group(&store, group_id)?;
+        let (unread, mentions) = unread_counts(self, &parts, &group)?;
+        self.push_events(vec![events::read_event(
+            &group.group_id,
+            group.read_log_seq,
+            unread,
+            mentions,
+        )]);
+        Ok(json!({
+            "read_log_seq": group.read_log_seq,
+            "unread": unread,
+            "unread_mentions": mentions,
+        }))
+    }
+
+    pub(crate) async fn delete_json(
+        &self,
+        group_id: &[u8; 32],
+        post_id: &str,
+        now_ms: u64,
+    ) -> Result<Value, SdkError> {
+        open_parts!(self, store, _parts);
+        let rows = store.history(group_id)?;
+        match rows.iter().find(|row| row.post_id == post_id) {
+            None => return Err(fail("message_not_found", post_id)),
+            Some(row) if !row.is_me => return Err(fail("not_author", post_id)),
+            Some(_) => {}
+        }
+        let state = self.delete_own(group_id, post_id, now_ms).await?;
+        let group = super::commit::load_group(&store, group_id)?;
+        let wallet = store.wallet(group_id)?;
+        let quota = super::tokens::quota_view(&group, &wallet, now_ms);
+        let (name, params) = state_value(&state, &quota);
+        if name == "sent" {
+            let log_seq = params.get("log_seq").and_then(Value::as_u64).unwrap_or(0);
+            return Ok(json!({ "post_id": post_id, "state": "deleted", "log_seq": log_seq }));
+        }
+        Ok(json!({ "post_id": post_id, "state": name, "params": params }))
+    }
+
+    pub(crate) async fn leave(&self, group_id: &[u8; 32], now_ms: u64) -> Result<(), SdkError> {
+        open_parts!(self, store, parts);
+        admin::leave(&parts, group_id, now_ms).await
+    }
+
+    pub(crate) async fn remove(
+        &self,
+        group_id: &[u8; 32],
+        anchor: &str,
+        ban: bool,
+        now_ms: u64,
+    ) -> Result<u64, SdkError> {
+        open_parts!(self, store, parts);
+        admin::remove(&parts, group_id, anchor, ban, now_ms).await
+    }
+
+    pub(crate) async fn set_role(
+        &self,
+        group_id: &[u8; 32],
+        anchor: &str,
+        role: &str,
+        now_ms: u64,
+    ) -> Result<u64, SdkError> {
+        open_parts!(self, store, parts);
+        admin::set_role(&parts, group_id, anchor, role, now_ms).await
+    }
+
+    pub(crate) async fn settings_json(
+        &self,
+        group_id: &[u8; 32],
+        body: &Value,
+        config: &GatewaySessionConfig,
+        now_ms: u64,
+    ) -> Result<Value, SdkError> {
+        let name = body.get("name").and_then(Value::as_str).filter(|text| !text.is_empty());
+        let approval = body.get("approval").and_then(Value::as_bool);
+        let push = body.get("push").and_then(Value::as_str);
+        if name.is_none() && approval.is_none() && push.is_none() {
+            return Err(fail("bad_request", "settings"));
+        }
+        open_parts!(self, store, parts);
+        if let Some(mode) = push {
+            routes::set_push(
+                &parts,
+                self.client,
+                config,
+                group_id,
+                routes::parse_mode(mode)?,
+                now_ms,
+            )
+            .await?;
+        }
+        if name.is_some() || approval.is_some() {
+            let seq = admin::set_named(&parts, group_id, name, approval, now_ms).await?;
+            return Ok(json!({ "state": "applied", "log_seq": seq }));
+        }
+        Ok(json!({ "state": "applied" }))
+    }
+
+    pub(crate) async fn catch_up_json(
+        &self,
+        group_id: &[u8; 32],
+        skip: bool,
+        now_ms: u64,
+    ) -> Result<Value, SdkError> {
+        open_parts!(self, store, parts);
+        let (body, events) = members::catch_up(self.client, &parts, group_id, skip, now_ms).await?;
+        self.push_events(events);
+        Ok(body)
+    }
+
+    pub(crate) async fn void_head(
+        &self,
+        group_id: &[u8; 32],
+        log_seq: u64,
+    ) -> Result<u64, SdkError> {
+        open_parts!(self, store, parts);
+        admin::void_head(&parts, group_id, log_seq).await
+    }
+}
+
+fn seed_owner(engine: &GroupEngine<'_>, group_id: &[u8; 32]) -> Result<(), SdkError> {
+    let store = engine.store_handle()?;
+    let Some(group) = store.group(group_id)? else {
+        return Ok(());
+    };
+    let material = join::local_material(engine.client)?;
+    let mine = display::our_p(&group.owner_seed);
+    let mut rows = store.roster(group_id)?;
+    if rows.iter().any(|row| row.p == mine) {
+        return Ok(());
+    }
+    let name = local_name(engine.client);
+    rows.push(RosterEntry {
+        p: mine,
+        anchor: material.anchor,
+        self_name: name,
+        role: host::ROLE_OWNER,
+        ai_flag: material.ai_flag,
+        mention_key: group.mention_key,
+        devices: vec![material.device_id],
+        leaf: Some(group.own_leaf),
+    });
+    store.put_roster(group_id, &rows)
+}
+
+fn invite_value(invite: &super::InviteRecord, list: bool) -> Value {
+    let mut row = json!({
+        "invite_id": b64(&invite.invite_id),
+        "link": posted_link(&invite.link),
+        "max_uses": invite.max_uses,
+        "uses_left": Value::Null,
+        "expires_at": invite.expires_at,
+    });
+    if list && let Some(object) = row.as_object_mut() {
+        object.insert("revoked".to_owned(), json!(invite.revoked));
+    }
+    row
+}
+
+fn posted_link(link: &str) -> String {
+    if link.starts_with("ramflux://") {
+        return link.to_owned();
+    }
+    format!("ramflux://group/join?l={}", percent_encode(link))
+}
+
+fn percent_encode(text: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::new();
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+            continue;
+        }
+        let hi = usize::from(byte >> 4);
+        let lo = usize::from(byte & 0x0f);
+        let Some(hi) = HEX.get(hi).copied() else {
+            continue;
+        };
+        let Some(lo) = HEX.get(lo).copied() else {
+            continue;
+        };
+        out.push('%');
+        out.push(char::from(hi));
+        out.push(char::from(lo));
+    }
+    out
+}
+
+fn info_value(
+    engine: &GroupEngine<'_>,
+    parts: &Parts<'_>,
+    group: &GroupRow,
+    activity: u64,
+    now_ms: u64,
+) -> Result<Value, SdkError> {
+    let roster = parts.store.roster(&group.group_id)?;
+    let wallet = parts.store.wallet(&group.group_id)?;
+    let quota = super::tokens::quota_view(group, &wallet, now_ms);
+    let (unread, mentions) = unread_counts(engine, parts, group)?;
+    let agents = roster.iter().filter(|row| row.ai_flag != 0).count();
+    Ok(json!({
+        "group_id": b64(&group.group_id),
+        "name": group.name,
+        "tier": 1000,
+        "members": roster.len(),
+        "leaves": group.leaf_count,
+        "agents": agents,
+        "approval": group.approval,
+        "my_role": members::my_role(group),
+        "host_node": group.host_node_id,
+        "push": routes::mode_name(parts.store.push_mode(&group.group_id)?),
+        "catch_up": catch_up_view(group),
+        "privacy_delay": privacy_view(parts, group, now_ms)?,
+        "quota": {
+            "post": bucket_json(quota.post_limit, quota.post_spent, quota.open_first_day),
+            "commit": bucket_json(quota.commit_limit, quota.commit_spent, quota.open_first_day),
+        },
+        "last_log_seq": group.log_seq,
+        "last_activity_at": activity,
+        "unread": unread,
+        "unread_mentions": mentions,
+        "read_log_seq": group.read_log_seq,
+        "last_post": last_post(engine, group, &roster)?,
+        "warnings": warning_rows(&group.warnings),
+    }))
+}
+
+fn bucket_json(limit: u32, spent: u32, first_day: u32) -> Value {
+    json!({
+        "limit": limit,
+        "remaining": limit.saturating_sub(spent),
+        "first_day": first_day,
+    })
+}
+
+fn catch_up_view(group: &GroupRow) -> Value {
+    let state = if group.applied_seq == group.log_seq { "idle" } else { "running" };
+    json!({ "state": state, "done": group.applied_seq, "total": group.log_seq })
+}
+
+fn privacy_view(parts: &Parts<'_>, group: &GroupRow, now_ms: u64) -> Result<Value, SdkError> {
+    if post::privacy_skips(group.leaf_count) {
+        return Ok(Value::Null);
+    }
+    let row = parts.store.privacy(&group.group_id)?;
+    if row.roll_appended_at_ms == 0 {
+        return Ok(json!({ "send_after": Value::Null }));
+    }
+    let settle = settle_at_ms(now_ms, row.roll_appended_at_ms, row.u_ms);
+    if now_ms < settle {
+        Ok(json!({ "send_after": settle }))
+    } else {
+        Ok(json!({ "send_after": Value::Null }))
+    }
+}
+
+fn warning_rows(raw: &[String]) -> Vec<Value> {
+    raw.iter()
+        .filter(|code| !code.starts_with("fork_alarm"))
+        .map(|code| json!({ "code": code, "params": {} }))
+        .collect()
+}
+
+fn activity_of(parts: &Parts<'_>, group: &GroupRow) -> Result<u64, SdkError> {
+    let hist = parts
+        .store
+        .history(&group.group_id)?
+        .into_iter()
+        .filter_map(|row| row.appended_at)
+        .max()
+        .unwrap_or(0);
+    Ok(group.last_commit_ms.max(group.created_at_ms).max(hist))
+}
+
+fn member_row(
+    engine: &GroupEngine<'_>,
+    group: &GroupRow,
+    entry: &RosterEntry,
+    mine: [u8; 32],
+) -> Value {
+    let is_me = entry.p == mine;
+    let resolved = if is_me {
+        resolve_display(None, local_name(engine.client).as_deref(), true)
+    } else {
+        let contact = contact_name(engine.client, &entry.anchor);
+        resolve_display(contact.as_deref(), entry.self_name.as_deref(), false)
+    };
+    json!({
+        "anchor": entry.anchor,
+        "display": resolved.display,
+        "display_source": resolved.display_source,
+        "role": role_name(group, entry),
+        "ai_flag": entry.ai_flag != 0,
+        "devices": entry.devices,
+        "is_me": is_me,
+    })
+}
+
+fn role_name(group: &GroupRow, entry: &RosterEntry) -> &'static str {
+    if entry.p == group.owner_p || entry.role == host::ROLE_OWNER {
+        "owner"
+    } else if entry.role == host::ROLE_ADMIN {
+        "admin"
+    } else {
+        "member"
+    }
+}
+
+fn local_name(client: &crate::RamfluxClient) -> Option<String> {
+    let raw = client.born_v3_account.as_ref()?.record().body.profile.display_name.clone();
+    display::clean_self_name(&raw).ok().flatten()
+}
+
+fn contact_name(client: &crate::RamfluxClient, anchor: &str) -> Option<String> {
+    if anchor.is_empty() || !client.friend_link_peer_is_accepted(anchor).unwrap_or(false) {
+        return None;
+    }
+    let entry = client.contact_entry(anchor).ok()?;
+    entry
+        .get("display_name")
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+}
+
+fn enrich_request(engine: &GroupEngine<'_>, row: &Value) -> Value {
+    let anchor = row.get("anchor").and_then(Value::as_str).unwrap_or("");
+    let self_name = row.get("self_name").and_then(Value::as_str);
+    let contact = contact_name(engine.client, anchor);
+    let resolved = resolve_display(contact.as_deref(), self_name, false);
+    json!({
+        "request_id": row.get("request_id").cloned().unwrap_or(Value::Null),
+        "anchor": anchor,
+        "display": resolved.display,
+        "display_source": resolved.display_source,
+        "ai_flag": row.get("ai_flag").cloned().unwrap_or(Value::Bool(false)),
+        "requested_at": row.get("requested_at").cloned().unwrap_or(Value::Null),
+        "expires_at": row.get("expires_at").cloned().unwrap_or(Value::Null),
+    })
+}
+
+fn request_start(cursor: Option<&str>, rows: &[Value]) -> usize {
+    let Some(cursor) = cursor.filter(|text| !text.is_empty()) else {
+        return 0;
+    };
+    rows.iter()
+        .position(|row| row.get("request_id").and_then(Value::as_str) == Some(cursor))
+        .map_or(0, |index| index.saturating_add(1))
+}
+
+fn one_outbound(body: &Value) -> Result<Outbound, SdkError> {
+    let text = body.get("text").and_then(Value::as_str);
+    let card = body.get("card_json").and_then(Value::as_str);
+    let media = body.get("media").filter(|value| !value.is_null());
+    let mut kinds = 0u8;
+    if text.is_some() {
+        kinds = kinds.saturating_add(1);
+    }
+    if card.is_some() {
+        kinds = kinds.saturating_add(1);
+    }
+    if media.is_some() {
+        kinds = kinds.saturating_add(1);
+    }
+    if kinds != 1 {
+        return Err(invalid("text|media|card_json"));
+    }
+    if let Some(text) = text {
+        return Ok(Outbound::Text(text.to_owned()));
+    }
+    if let Some(card) = card {
+        return Ok(Outbound::Card(card.to_owned()));
+    }
+    let Some(media) = media else {
+        return Err(invalid("media"));
+    };
+    Ok(Outbound::Files(media_files(media)?))
+}
+
+fn media_files(value: &Value) -> Result<Vec<post::OutboundFile>, SdkError> {
+    let items = value.as_array().ok_or_else(|| invalid("media"))?;
+    if items.len() > 10 {
+        return Err(fail("too_many_attachments", "10"));
+    }
+    let mut files = Vec::new();
+    for item in items {
+        let data = item.get("data").and_then(Value::as_str).ok_or_else(|| invalid("media"))?;
+        let bytes = host::b64_bytes(data).map_err(|_| invalid("media"))?;
+        if bytes.len() > ATTACH_MAX {
+            return Err(fail("attachment_too_large", "16777216"));
+        }
+        files.push(post::OutboundFile {
+            bytes,
+            name: item.get("name").and_then(Value::as_str).unwrap_or("").to_owned(),
+            mime: item.get("mime").and_then(Value::as_str).unwrap_or("").to_owned(),
+        });
+    }
+    if files.is_empty() {
+        return Err(invalid("media"));
+    }
+    Ok(files)
+}
+
+fn mention_list(body: &Value) -> Result<Vec<String>, SdkError> {
+    match body.get("mentions") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) if items.len() <= 50 => {
+            Ok(items.iter().filter_map(|item| item.as_str().map(str::to_owned)).collect())
+        }
+        Some(Value::Array(_)) => Err(fail("bad_request", "mentions")),
+        Some(_) => Err(invalid("mentions")),
+    }
+}
+
+fn mention_keys(
+    parts: &Parts<'_>,
+    group_id: &[u8; 32],
+    mentions: &[String],
+) -> Result<Vec<[u8; 32]>, SdkError> {
+    let roster = parts.store.roster(group_id)?;
+    let mut keys = Vec::new();
+    for anchor in mentions {
+        if let Some(row) = roster.iter().find(|row| row.anchor == *anchor) {
+            keys.push(row.mention_key);
+        }
+    }
+    Ok(keys)
+}
+
+fn state_value(state: &SendState, quota: &QuotaView) -> (String, Value) {
+    match state {
+        SendState::Sent { log_seq } => ("sent".to_owned(), json!({ "log_seq": log_seq })),
+        SendState::Uploading => ("uploading".to_owned(), json!({})),
+        SendState::Queued { reason } => {
+            ("queued".to_owned(), json!({ "reason": queue_reason(reason) }))
+        }
+        SendState::DelayedPrivacy { send_after, delay_s } => {
+            ("delayed_privacy".to_owned(), json!({ "send_after": send_after, "delay_s": delay_s }))
+        }
+        SendState::RateLimited { bucket, .. } => {
+            let (limit, first_day) = match *bucket {
+                "commit" => (quota.commit_limit, quota.open_first_day),
+                "attach" => (quota.attach_limit, quota.open_first_day),
+                "open" => (quota.open_per_day, quota.open_first_day),
+                _ => (quota.post_limit, quota.open_first_day),
+            };
+            (
+                "rate_limited".to_owned(),
+                json!({ "bucket": bucket, "limit": limit, "remaining": 0, "first_day": first_day }),
+            )
+        }
+        SendState::Failed { reason } => ("failed".to_owned(), json!({ "reason": reason })),
+    }
+}
+
+fn queue_reason(raw: &str) -> &'static str {
+    if raw.contains("token") {
+        "fetching_tokens"
+    } else if raw.contains("unreachable") || raw.contains("connect") {
+        "host_unreachable"
+    } else {
+        "catching_up"
+    }
+}
+
+fn history_value(
+    engine: &GroupEngine<'_>,
+    roster: &[RosterEntry],
+    row: &HistoryRow,
+    mine: [u8; 32],
+) -> Value {
+    let author = author_value(engine, roster, &row.author_p, row.is_me, mine);
+    json!({
+        "log_seq": row.log_seq,
+        "appended_at": row.appended_at,
+        "kind": row.kind,
+        "post_id": row.post_id,
+        "author": author,
+        "body": row.body,
+        "mentions": row.mentions,
+        "reply_to": row.reply_to,
+        "attachments": row.attachments.iter().map(attachment_value).collect::<Vec<_>>(),
+        "state": history_state(&row.state),
+        "send": row.send,
+    })
+}
+
+fn history_state(state: &str) -> &str {
+    match state {
+        "sent" => "visible",
+        other => other,
+    }
+}
+
+fn attachment_value(item: &AttachRef) -> Value {
+    let id = if item.attachment_id.is_empty() {
+        item.blob_ref.clone()
+    } else {
+        item.attachment_id.clone()
+    };
+    json!({
+        "attachment_id": id,
+        "name": item.name,
+        "mime": item.mime,
+        "size": item.size,
+        "thumb": item.thumb,
+        "state": if item.state == "expired" { "expired" } else { "available" },
+    })
+}
+
+fn author_value(
+    engine: &GroupEngine<'_>,
+    roster: &[RosterEntry],
+    author_p: &str,
+    is_me: bool,
+    mine: [u8; 32],
+) -> Value {
+    let entry = roster.iter().find(|row| b64(&row.p) == author_p || (is_me && row.p == mine));
+    let anchor = entry.map_or("", |row| row.anchor.as_str());
+    let self_name = entry.and_then(|row| row.self_name.as_deref());
+    let ai = entry.is_some_and(|row| row.ai_flag != 0);
+    let resolved = if is_me {
+        resolve_display(None, local_name(engine.client).as_deref(), true)
+    } else {
+        let contact = contact_name(engine.client, anchor);
+        resolve_display(contact.as_deref(), self_name, false)
+    };
+    json!({
+        "anchor": anchor,
+        "display": resolved.display,
+        "display_source": resolved.display_source,
+        "ai_flag": ai,
+        "is_me": is_me,
+    })
+}
+
+fn last_post(
+    engine: &GroupEngine<'_>,
+    group: &GroupRow,
+    roster: &[RosterEntry],
+) -> Result<Option<Value>, SdkError> {
+    let mut rows = engine.store_handle()?.history(&group.group_id)?;
+    rows.retain(|row| row.kind == "text" && row.log_seq.is_some());
+    rows.sort_by_key(|left| std::cmp::Reverse(left.log_seq));
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    let snippet: String = row.body.chars().take(100).collect();
+    let mine = display::our_p(&group.owner_seed);
+    Ok(Some(json!({
+        "log_seq": row.log_seq,
+        "kind": "text",
+        "author": author_value(engine, roster, &row.author_p, row.is_me, mine),
+        "snippet": snippet,
+        "appended_at": row.appended_at,
+    })))
+}
+
+fn unread_counts(
+    engine: &GroupEngine<'_>,
+    parts: &Parts<'_>,
+    group: &GroupRow,
+) -> Result<(u64, u64), SdkError> {
+    let mine = display::our_p(&group.owner_seed);
+    let material = join::local_material(engine.client).ok();
+    let anchor = material.as_ref().map_or("", |item| item.anchor.as_str());
+    let history = parts.store.history(&group.group_id)?;
+    let mine_posts: Vec<&str> =
+        history.iter().filter(|row| row.is_me).map(|row| row.post_id.as_str()).collect();
+    let mut unread = 0u64;
+    let mut mentions = 0u64;
+    for row in &history {
+        let Some(seq) = row.log_seq else { continue };
+        if row.is_me || seq <= group.read_log_seq || history_state(&row.state) != "visible" {
+            continue;
+        }
+        unread = unread.saturating_add(1);
+        let named = row.mentions.iter().any(|item| item == anchor || item == &b64(&mine));
+        let replied = row.reply_to.as_deref().is_some_and(|id| mine_posts.contains(&id));
+        if named || replied {
+            mentions = mentions.saturating_add(1);
+        }
+    }
+    Ok((unread, mentions))
+}
+
+fn invalid(what: &str) -> SdkError {
+    SdkError::LocalBusRefused {
+        code: "InvalidArgument".to_owned(),
+        message: what.to_owned(),
+        body: Box::new(json!({ "field": what })),
+    }
+}
