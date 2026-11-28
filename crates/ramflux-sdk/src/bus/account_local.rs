@@ -182,17 +182,22 @@ fn append_custody(root: &Path, known: &mut Vec<Listed>) -> Result<(), SdkError> 
 }
 
 fn attach_picker_fields(row: &mut serde_json::Value, locked: bool) {
-    let display = row
-        .get("display_name")
-        .and_then(serde_json::Value::as_str)
-        .filter(|name| !name.is_empty())
-        .map(str::to_owned)
-        .or_else(|| row.get("label").and_then(serde_json::Value::as_str).map(str::to_owned))
-        .unwrap_or_default();
+    let display = picker_display_name(row);
     if let Some(map) = row.as_object_mut() {
         map.insert("display_name".to_owned(), serde_json::Value::String(display));
         map.insert("locked".to_owned(), serde_json::Value::Bool(locked));
     }
+}
+
+/// Picker name: a non-empty `display_name`, otherwise `label`. Empty when neither is set.
+#[must_use]
+pub(super) fn picker_display_name(row: &serde_json::Value) -> String {
+    row.get("display_name")
+        .and_then(serde_json::Value::as_str)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .or_else(|| row.get("label").and_then(serde_json::Value::as_str).map(str::to_owned))
+        .unwrap_or_default()
 }
 
 fn delete_secrets(

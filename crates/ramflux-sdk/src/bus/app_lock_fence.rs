@@ -137,12 +137,14 @@ impl Fences {
         Ok(token)
     }
     /// Whether a request is admitted without any access token. Control methods always are.
-    /// Recovery and local removal are too, but only when the header names an account whose
-    /// epoch is closed: that is the one way out of the lock screen for that account. A missing
-    /// or different header keeps the ordinary token (`scope`), so another locked account
-    /// still refuses it.
+    /// A device-level call (no account) is too, unless `device_level_open` is false: those
+    /// methods can read, export or change a locked account, so they keep the ordinary token
+    /// and a missing account fences every account. Recovery and local removal are admitted
+    /// only when the header names an account whose epoch is closed. A missing or different
+    /// header keeps the ordinary token (`scope`), so another locked account still refuses them.
+    /// A call that names an account is never opened here.
     pub(crate) fn open_for(&self, method: &str, account: Option<&str>) -> Result<bool, SdkError> {
-        if control(method) {
+        if control(method) || (account.is_none() && device_level_open(method)) {
             return Ok(true);
         }
         match account {
@@ -296,6 +298,26 @@ pub(crate) fn control(method: &str) -> bool {
             | "subscription.close"
             | "account.app_lock.changed"
     )
+}
+
+/// Device-level methods that do not read, export or change a locked account's data.
+/// Backup, restore and the no-account job stream are absent: they can.
+fn device_level_open(method: &str) -> bool {
+    matches!(
+        method,
+        "node.list"
+            | "node.add"
+            | "node.probe"
+            | "node.confirm"
+            | "node.remove"
+            | "node.set_default"
+            | "node.set_enabled"
+            | "diag.export"
+            | "diag.snapshot"
+            | "agent.host.manage"
+    ) || method == "account.create"
+        || method.starts_with("account.create.")
+        || method.starts_with("account.custody.")
 }
 pub(crate) fn locked() -> SdkError {
     SdkError::LocalBusRefused {
