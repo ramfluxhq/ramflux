@@ -84,6 +84,7 @@ crates/ramflux-sdk/src/bus/dispatch/deferred_attachment.rs | dispatch_until | 1 
 crates/ramflux-sdk/src/bus/dispatch/device.rs | dispatch_device_bus_request | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/bus/dispatch/device.rs | dispatch_device_bus_request | 2 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/bus/dispatch/device.rs | dispatch_device_bus_request | 3 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
+crates/ramflux-sdk/src/bus/dispatch/device.rs | dispatch_device_bus_request | 4 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/bus/dispatch/device.rs | dispatch_push_route_set | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/bus/dispatch/device.rs | dispatch_push_route_test | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/bus/dispatch/device.rs | stored_device_policy | 1 | D | admitted-before-persist; stored row is not an ingress decoder
@@ -229,6 +230,9 @@ crates/ramflux-sdk/src/client/contact_requests/metadata.rs | read | 2 | D | admi
 crates/ramflux-sdk/src/client/contact_requests/metadata.rs | read | 3 | D | admitted-before-persist; stored row is not an ingress decoder
 crates/ramflux-sdk/src/client/contact_roots.rs | contact_root_source | 1 | D | admitted-before-persist; stored row is not an ingress decoder
 crates/ramflux-sdk/src/client/delivery_receipts.rs | restage_failed_delivery_receipt | 1 | D | admitted-before-persist; stored row is not an ingress decoder
+crates/ramflux-sdk/src/client/device_label.rs | pending_from_checkpoint | 1 | E | excluded=account-local pending label written by this device; not signed Envelope/Ack/Nack ingress
+crates/ramflux-sdk/src/client/device_label.rs | read_pending_file | 1 | E | excluded=account-local pending label written by this device; not signed Envelope/Ack/Nack ingress
+crates/ramflux-sdk/src/client/device_label.rs | receive_device_label | 1 | A | strict=parse_i_json; admission=own-device signed label verified before the local label store
 crates/ramflux-sdk/src/client/dm.rs | franking_report_metadata_for_delivery | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/client/dm.rs | receive_gateway_plaintext_deliveries | 1 | D | admitted-before-persist; stored row is not an ingress decoder
 crates/ramflux-sdk/src/client/generated_fields.rs | shape | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure

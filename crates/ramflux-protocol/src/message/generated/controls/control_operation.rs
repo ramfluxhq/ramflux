@@ -28,6 +28,7 @@ pub enum ControlOperation {
     ControlAgentSync = 17,
     ControlBlockSync = 19,
     ControlOwnLayerRenewal = 18,
+    ControlOwnDeviceLabel = 20,
 }
 impl ControlOperation {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -56,6 +57,7 @@ impl ControlOperation {
             Self::ControlAgentSync => "CONTROL_AGENT_SYNC",
             Self::ControlBlockSync => "CONTROL_BLOCK_SYNC",
             Self::ControlOwnLayerRenewal => "CONTROL_OWN_LAYER_RENEWAL",
+            Self::ControlOwnDeviceLabel => "CONTROL_OWN_DEVICE_LABEL",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -81,6 +83,7 @@ impl ControlOperation {
             "CONTROL_AGENT_SYNC" => Some(Self::ControlAgentSync),
             "CONTROL_BLOCK_SYNC" => Some(Self::ControlBlockSync),
             "CONTROL_OWN_LAYER_RENEWAL" => Some(Self::ControlOwnLayerRenewal),
+            "CONTROL_OWN_DEVICE_LABEL" => Some(Self::ControlOwnDeviceLabel),
             _ => None,
         }
     }
@@ -112,6 +115,7 @@ impl serde::Serialize for ControlOperation {
             Self::ControlAgentSync => "CONTROL_AGENT_SYNC",
             Self::ControlBlockSync => "CONTROL_BLOCK_SYNC",
             Self::ControlOwnLayerRenewal => "CONTROL_OWN_LAYER_RENEWAL",
+            Self::ControlOwnDeviceLabel => "CONTROL_OWN_DEVICE_LABEL",
         };
         serializer.serialize_str(variant)
     }
@@ -143,6 +147,7 @@ impl<'de> serde::Deserialize<'de> for ControlOperation {
             "CONTROL_AGENT_SYNC",
             "CONTROL_BLOCK_SYNC",
             "CONTROL_OWN_LAYER_RENEWAL",
+            "CONTROL_OWN_DEVICE_LABEL",
         ];
         struct GeneratedVisitor;
         impl serde::de::Visitor<'_> for GeneratedVisitor {
@@ -193,6 +198,7 @@ impl<'de> serde::Deserialize<'de> for ControlOperation {
                     "CONTROL_AGENT_SYNC" => Ok(ControlOperation::ControlAgentSync),
                     "CONTROL_BLOCK_SYNC" => Ok(ControlOperation::ControlBlockSync),
                     "CONTROL_OWN_LAYER_RENEWAL" => Ok(ControlOperation::ControlOwnLayerRenewal),
+                    "CONTROL_OWN_DEVICE_LABEL" => Ok(ControlOperation::ControlOwnDeviceLabel),
                     _ => Err(serde::de::Error::unknown_variant(value, FIELDS)),
                 }
             }

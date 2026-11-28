@@ -262,6 +262,7 @@ enum ControlOperation {
   CONTROL_AGENT_SYNC = 17;
   CONTROL_BLOCK_SYNC = 19;
   CONTROL_OWN_LAYER_RENEWAL = 18;
+  CONTROL_OWN_DEVICE_LABEL = 20;
 }
 message Control {
   ControlOperation operation = 1;
@@ -288,7 +289,14 @@ message Control {
     AgentHostPacket agent_sync = 32;
     BlockDecisionSync block_sync = 33;
     OwnLayerRenewal own_layer_renewal = 34;
+    // Private own-device label. Never a field of the public device set.
+    OwnDeviceLabel own_device_label = 35;
   }
+}
+// Signed own-device label carried only between the account's own devices.
+// signed_record_json is the canonical signed record, at most 1024 bytes.
+message OwnDeviceLabel {
+  bytes signed_record_json = 1;
 }
 // Secondary-device request for a fresh primary-endorsed message-layer declaration (SECONDARY-LAYER-01).
 // signed_declaration_json is the canonical native SignedLayerDeclaration, at most 4096 bytes.

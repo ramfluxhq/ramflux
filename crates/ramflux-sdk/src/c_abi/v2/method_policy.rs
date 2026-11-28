@@ -183,6 +183,7 @@ policies! {
     "device.push_route.test" => ("device", true, true, false, false),
     "push.keyset.get" => ("push", false, true, false, false),
     "device.refresh" => ("device", true, true, false, false),
+    "device.rename" => ("device", true, true, false, false),
     "device.revoke" => ("device", true, true, false, false),
     "device.sync.export" => ("device", true, true, false, true),
     "device.transfer.affirm" => ("device", true, true, false, false),
@@ -340,9 +341,9 @@ pub(super) const CONTACT_VERIFY_CAS_RESPONSE_TYPE: &str =
     "ramflux.message.v1.ContactSafetyVerifyResult";
 /// blake3 of the generated message descriptor set.
 pub(super) const CONTACT_VERIFY_CAS_DESCRIPTOR: &str =
-    "a9950e756b0d6b039c56da2b6e0630d03cbf5d621765b429e42047ce1f3a1665";
+    "fabd913fb438e9731585b825c5ef39e4f042952d5731b8d77f8f030cc3a942d0";
 /// Immutable product commit whose tree contains this CAS policy and descriptor.
-pub(super) const CONTACT_VERIFY_CAS_PRODUCT_PIN: &str = "400f452571af0fc301cba8fb8a9bcc9c5f77cf0a";
+pub(super) const CONTACT_VERIFY_CAS_PRODUCT_PIN: &str = "43bcbd863e836f07a08da22e0812e73f90bd9fea";
 
 pub(super) fn loaded_cas_descriptor_matches(descriptor_hex: &str) -> bool {
     let mut rows = METHOD_POLICIES.iter().filter(|row| row.name == "contact.verify");
@@ -358,7 +359,7 @@ pub(super) fn loaded_cas_descriptor_matches(descriptor_hex: &str) -> bool {
         && CONTACT_VERIFY_CAS_CONTRACT == "CONTACT-VERIFY-CAS-01"
         && CONTACT_VERIFY_CAS_REQUEST_TYPE == "ramflux.message.v1.ContactSafetyVerifyRequest"
         && CONTACT_VERIFY_CAS_RESPONSE_TYPE == "ramflux.message.v1.ContactSafetyVerifyResult"
-        && CONTACT_VERIFY_CAS_PRODUCT_PIN == "400f452571af0fc301cba8fb8a9bcc9c5f77cf0a"
+        && CONTACT_VERIFY_CAS_PRODUCT_PIN == "43bcbd863e836f07a08da22e0812e73f90bd9fea"
 }
 
 #[cfg(test)]

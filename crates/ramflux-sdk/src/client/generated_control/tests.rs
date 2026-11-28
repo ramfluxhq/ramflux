@@ -152,12 +152,21 @@ fn samples() -> Result<Vec<Control>, SdkError> {
         friend()?,
         agent_sync()?,
         own_layer_renewal()?,
-        control_from_payload(control::Payload::BlockSync(g::BlockDecisionSync {
-            owner_anchor: "owner".into(),
-            source: Some(author()),
-            decisions: Vec::new(),
-        }))?,
+        own_device_label()?,
+        control_from_payload(control::Payload::BlockSync(
+            ramflux_protocol::message::BlockDecisionSync {
+                owner_anchor: "owner".into(),
+                source: Some(author()),
+                decisions: Vec::new(),
+            },
+        ))?,
     ])
+}
+
+fn own_device_label() -> Result<Control, SdkError> {
+    control_from_payload(control::Payload::OwnDeviceLabel(
+        ramflux_protocol::message::OwnDeviceLabel { signed_record_json: b"{}".to_vec() },
+    ))
 }
 
 /// `CONTROL_OWN_LAYER_RENEWAL` (18, tag 34): the registry grew by one operation in RFCORE-139.
@@ -291,11 +300,11 @@ fn friend() -> Result<Control, SdkError> {
 }
 
 fn round_trip_all_operations() -> TestResult {
-    assert_eq!(CONTROLS.len(), 19);
+    assert_eq!(CONTROLS.len(), 20);
     let operations: BTreeSet<u32> = CONTROLS.iter().map(|binding| binding.operation).collect();
     let tags: BTreeSet<u32> = CONTROLS.iter().map(|binding| binding.tag).collect();
-    assert_eq!(operations, (1..=19).collect());
-    assert_eq!(tags, (16..=34).collect());
+    assert_eq!(operations, (1..=20).collect());
+    assert_eq!(tags, (16..=35).collect());
     let mut events = stream();
     let mut seen = BTreeSet::new();
     for (index, control) in samples()?.into_iter().enumerate() {
