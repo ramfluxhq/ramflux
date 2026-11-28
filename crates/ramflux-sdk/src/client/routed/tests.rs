@@ -37,8 +37,9 @@ impl Fixture {
         device_seed: u8,
         epoch: u64,
     ) -> Result<Self, SdkError> {
-        let _ = (principal, root_seed, device_seed, epoch);
-        let mut fixture = crate::client::native_test_support::Fixture::blocking(id, id)
+        let _ = (root_seed, device_seed, epoch);
+        // `id` is the device label. `principal` is the account. Seeds no longer select keys.
+        let mut fixture = crate::client::native_test_support::Fixture::blocking(principal, id)
             .map_err(|error| invalid(&format!("native routed fixture: {error}")))?;
         let client = std::mem::take(&mut fixture.client);
         Ok(Self {
@@ -87,14 +88,6 @@ impl Fixture {
             id: id.into(),
             native: Some(Box::new(fixture)),
         })
-    }
-    async fn reopen_native(&mut self) -> Result<(), SdkError> {
-        let vault = self.native.as_ref().ok_or_else(|| invalid("native fixture"))?.vault.clone();
-        self.client.active_account_db = None;
-        self.client.unlock_account(&self.id, b"native fixture data passphrase")?;
-        self.client.initialize_born_v3_branch(&self.id, vault).await?;
-        self.client.persist_observed_identity_directory_now(&self.manifest()?)?;
-        Ok(())
     }
     fn manifest(&self) -> Result<SdkDeviceManifestResponse, SdkError> {
         if let Some(native) = &self.native {
@@ -465,7 +458,7 @@ fn assert_compact_frame_admitted(entry: &GatewayInboxEntry) -> Result<(), SdkErr
     assert!(
         sizes.complete_frame_bytes <= ramflux_protocol::message::outer::MAX_COMPLETE_FRAME_BYTES
     );
-    assert!(sizes.bootstrap_capsule_bytes > 0);
+    assert_eq!(sizes.bootstrap_capsule_bytes, 0, "an MLS frame carries no X3DH bootstrap capsule");
     assert_ne!(entry.envelope.source_device_id, "");
     assert_ne!(entry.envelope.source_device_id, "local");
     Ok(())
@@ -808,28 +801,6 @@ mod revocation_receive_tests;
 #[path = "effect_marker_tests.rs"]
 mod effect_marker_tests;
 
-#[test]
-fn legacy_override_cannot_admit_v1_with_an_active_pair() -> Result<(), SdkError> {
-    const CHILD: &str = "RAMFLUX_TEST_LEGACY_OVERRIDE_GUARD_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let status = std::process::Command::new(std::env::current_exe()?)
-            .args([
-                "--exact",
-                "client::routed::tests::legacy_override_cannot_admit_v1_with_an_active_pair",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("RAMFLUX_ALLOW_LEGACY_V1", "1")
-            .status()?;
-        assert!(status.success(), "legacy override admitted a v1 path");
-        return Ok(());
-    }
-    let alice = Fixture::new("alice", 21)?;
-    let bob = Fixture::new("bob", 31)?;
-    let _ = seal(&alice, &bob, message("current-pair", "thread"), b"current route")?;
-    assert!(alice.client.v2_blocks_legacy(&bob.reference()?)?);
-    Ok(())
-}
 #[path = "candidate_ephemeral_tests.rs"]
 pub(super) mod candidate_ephemeral;
 

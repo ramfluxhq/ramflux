@@ -39,7 +39,7 @@ pub(crate) fn ensure_dm(
     let anchor_a = a.own_account_anchor()?;
     let anchor_b = b.own_account_anchor()?;
     if anchor_a == anchor_b {
-        return ensure_self(a, &anchor_a, now);
+        return ensure_own_devices(a, b, &anchor_a, now);
     }
     ensure_pair(a, b, &anchor_a, &anchor_b, now)
 }
@@ -62,6 +62,126 @@ pub(crate) fn install_dm(a: &RamfluxClient, b: &RamfluxClient) -> Result<(), Sdk
         }
         Err(error) => Err(error),
     }
+}
+
+fn ensure_own_devices(
+    a: &RamfluxClient,
+    b: &RamfluxClient,
+    anchor: &str,
+    now: u64,
+) -> Result<[u8; 32], SdkError> {
+    if a.owned_device_identity()?.storage_key() == b.owned_device_identity()?.storage_key() {
+        return ensure_self(a, anchor, now);
+    }
+    let scope = Scope::own(anchor);
+    match (live_group(a, &scope)?, live_group(b, &scope)?) {
+        (Some(left), Some(right)) if left == right => return Ok(left),
+        (None, None) => {}
+        (Some(group_id), None) => return join_own_member(a, b, anchor, group_id, now),
+        _ => {
+            return Err(SdkError::Mls {
+                code: "internal",
+                detail: "the fixture own group is only on one side".to_owned(),
+            });
+        }
+    }
+    let joiner_runtime = MlsRuntime::open_for(b, &[])?;
+    let package = joiner_runtime
+        .mls()
+        .key_package(GroupKind::Own, false)?
+        .commit_plain()
+        .map_err(kv_error)?;
+    let creator_runtime = MlsRuntime::open_for(a, &[])?;
+    let group_id = derived_id(MLS_KIND_SELF, &scope.conversation_id)?;
+    let binding = RfConversation::own(anchor);
+    let welcome = match stage_add(
+        creator_runtime.mls(),
+        GroupKind::Own,
+        group_id,
+        &binding,
+        &package.bytes,
+    ) {
+        Ok(welcome) => welcome,
+        Err(error) => {
+            abandon(creator_runtime.mls(), &group_id);
+            return Err(error);
+        }
+    };
+    finish_join(creator_runtime.mls(), joiner_runtime.mls(), &group_id, anchor, &welcome)?;
+    record(&creator_runtime, &scope, &group_id, now)?;
+    record(&joiner_runtime, &scope, &group_id, now)?;
+    Ok(group_id)
+}
+
+fn join_dm_member(
+    creator: &RamfluxClient,
+    joiner: &RamfluxClient,
+    anchor_creator: &str,
+    anchor_joiner: &str,
+    group_id: [u8; 32],
+    now: u64,
+) -> Result<[u8; 32], SdkError> {
+    let joiner_runtime = MlsRuntime::open_for(joiner, &[anchor_creator])?;
+    let package =
+        joiner_runtime.mls().key_package(GroupKind::Dm, false)?.commit_plain().map_err(kv_error)?;
+    let creator_runtime = MlsRuntime::open_for(creator, &[anchor_joiner])?;
+    let welcome = admit(creator_runtime.mls(), &group_id, &package.bytes)?;
+    let expected = ExpectedPrincipals::dm(anchor_joiner, anchor_creator)?;
+    if let Err(error) = join_welcome(joiner_runtime.mls(), &welcome, &expected) {
+        abandon(creator_runtime.mls(), &group_id);
+        abandon(joiner_runtime.mls(), &group_id);
+        return Err(error);
+    }
+    if let Err(error) = sync_generation(creator_runtime.mls(), joiner_runtime.mls(), &group_id) {
+        abandon(creator_runtime.mls(), &group_id);
+        abandon(joiner_runtime.mls(), &group_id);
+        return Err(error);
+    }
+    record(&joiner_runtime, &Scope::dm(anchor_joiner, anchor_creator)?, &group_id, now)?;
+    Ok(group_id)
+}
+
+fn join_own_member(
+    creator: &RamfluxClient,
+    joiner: &RamfluxClient,
+    anchor: &str,
+    group_id: [u8; 32],
+    now: u64,
+) -> Result<[u8; 32], SdkError> {
+    let joiner_runtime = MlsRuntime::open_for(joiner, &[])?;
+    let package = joiner_runtime
+        .mls()
+        .key_package(GroupKind::Own, false)?
+        .commit_plain()
+        .map_err(kv_error)?;
+    let creator_runtime = MlsRuntime::open_for(creator, &[])?;
+    let welcome = admit(creator_runtime.mls(), &group_id, &package.bytes)?;
+    let scope = Scope::own(anchor);
+    finish_join(creator_runtime.mls(), joiner_runtime.mls(), &group_id, anchor, &welcome)?;
+    record(&creator_runtime, &scope, &group_id, now)?;
+    record(&joiner_runtime, &scope, &group_id, now)?;
+    Ok(group_id)
+}
+
+fn finish_join<K: MlsKv>(
+    creator: &Mls<K>,
+    joiner: &Mls<K>,
+    group_id: &[u8],
+    anchor: &str,
+    welcome: &[u8],
+) -> Result<(), SdkError> {
+    let expected = ExpectedPrincipals::own(anchor);
+    if let Err(error) = join_welcome(joiner, welcome, &expected) {
+        abandon(creator, group_id);
+        abandon(joiner, group_id);
+        return Err(error);
+    }
+    if let Err(error) = sync_generation(creator, joiner, group_id) {
+        abandon(creator, group_id);
+        abandon(joiner, group_id);
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn ensure_self(client: &RamfluxClient, anchor: &str, now: u64) -> Result<[u8; 32], SdkError> {
@@ -93,6 +213,9 @@ fn ensure_pair(
     match (live_group(creator, &creator_scope)?, live_group(joiner, &joiner_scope)?) {
         (Some(left), Some(right)) if left == right => return Ok(left),
         (None, None) => {}
+        (Some(group_id), None) => {
+            return join_dm_member(creator, joiner, anchor_creator, anchor_joiner, group_id, now);
+        }
         _ => {
             return Err(SdkError::Mls {
                 code: "internal",
@@ -106,13 +229,14 @@ fn ensure_pair(
     let creator_runtime = MlsRuntime::open_for(creator, &[anchor_joiner])?;
     let group_id = derived_id(MLS_KIND_DM, &creator_scope.conversation_id)?;
     let binding = RfConversation::dm(anchor_creator, anchor_joiner)?;
-    let welcome = match stage_add(creator_runtime.mls(), group_id, &binding, &package.bytes) {
-        Ok(welcome) => welcome,
-        Err(error) => {
-            abandon(creator_runtime.mls(), &group_id);
-            return Err(error);
-        }
-    };
+    let welcome =
+        match stage_add(creator_runtime.mls(), GroupKind::Dm, group_id, &binding, &package.bytes) {
+            Ok(welcome) => welcome,
+            Err(error) => {
+                abandon(creator_runtime.mls(), &group_id);
+                return Err(error);
+            }
+        };
     let expected = ExpectedPrincipals::dm(anchor_joiner, anchor_creator)?;
     let admitted = match join_welcome(joiner_runtime.mls(), &welcome, &expected) {
         Ok(admitted) => admitted,
@@ -157,16 +281,19 @@ fn ensure_pair(
 
 fn stage_add<K: MlsKv>(
     mls: &Mls<K>,
+    kind: GroupKind,
     group_id: [u8; 32],
     binding: &RfConversation,
     key_package: &[u8],
 ) -> Result<Vec<u8>, SdkError> {
-    mls.create_with(GroupKind::Dm, None, Some(binding), Some(group_id))?
-        .commit_plain()
-        .map_err(kv_error)?;
+    mls.create_with(kind, None, Some(binding), Some(group_id))?.commit_plain().map_err(kv_error)?;
+    admit(mls, &group_id, key_package)
+}
+
+fn admit<K: MlsKv>(mls: &Mls<K>, group_id: &[u8], key_package: &[u8]) -> Result<Vec<u8>, SdkError> {
     let packages = [key_package.to_vec()];
-    let added = mls.add(&group_id, &packages)?.commit_plain().map_err(kv_error)?;
-    mls.merge_own(&group_id)?.commit_plain().map_err(kv_error)?;
+    let added = mls.add(group_id, &packages)?.commit_plain().map_err(kv_error)?;
+    mls.merge_own(group_id)?.commit_plain().map_err(kv_error)?;
     Ok(added.welcome)
 }
 

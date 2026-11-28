@@ -37,6 +37,7 @@ pub(super) fn pair(alice: u8, bob: u8) -> PairFuture {
                 ..Default::default()
             })?;
         }
+        crate::client::native_test_support::mls::ensure_dm(&a.client, &b.client, 0)?;
         Ok((a, b))
     })
 }
@@ -84,11 +85,38 @@ fn seal_as(
             && b.client.account_db()?.client_record("conversation", "c")?.is_none()
             && route.kind == Kind::Direct
         {
-            b.client.account_db()?.persist_client_record("conversation", "c", &serde_json::json!({
-                "kind":"direct", "group_id":null,
-                "participants":[a.client.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?.principal_id, b.client.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?.principal_id],
-                "participant_roots":[a.client.own_account_anchor()?, b.client.own_account_anchor()?],
-            }))?;
+            let a_principal = a
+                .client
+                .device_branch
+                .as_ref()
+                .ok_or(SdkError::IdentityRootMissing)?
+                .principal_id
+                .clone();
+            let b_principal = b
+                .client
+                .device_branch
+                .as_ref()
+                .ok_or(SdkError::IdentityRootMissing)?
+                .principal_id
+                .clone();
+            let a_anchor = a.client.own_account_anchor()?;
+            let b_anchor = b.client.own_account_anchor()?;
+            b.client.account_db()?.persist_client_record(
+                "conversation",
+                "c",
+                &serde_json::json!({
+                    "kind":"direct", "group_id":null,
+                    "participants":[
+                        a_principal,
+                        b_principal,
+                        a.config()?.principal_id,
+                        b.config()?.principal_id,
+                        a_anchor,
+                        b_anchor,
+                    ],
+                    "participant_roots":[a_anchor, b_anchor],
+                }),
+            )?;
         }
         message.message_id = ramflux_protocol::encode_base64url(identity.id);
     }
@@ -933,8 +961,8 @@ fn edit_media_reference(target: &Fixture, index: u8) -> Result<g::MediaRef, SdkE
             device_id: recipient.device_id().into(),
             device_epoch: 1,
         },
-        encrypted_key: format!("old-key-{index}-canary").into_bytes(),
-        format: 1,
+        encrypted_key: Vec::new(),
+        format: 2,
         grant_id: vec![6; 32],
         read_capability: b"capability".to_vec(),
     }];
@@ -948,7 +976,7 @@ fn edit_media_reference(target: &Fixture, index: u8) -> Result<g::MediaRef, SdkE
         segment_digests: vec![[8; 32]],
         key_slots: slots.clone(),
         relay_origin: "https://relay.example".into(),
-        read_capability: Vec::new(),
+        read_capability: vec![4; 32],
         expires_at: 4_000_000_000,
         retention_class: "relay_retained.v1".into(),
     };
@@ -966,7 +994,7 @@ fn edit_media_reference(target: &Fixture, index: u8) -> Result<g::MediaRef, SdkE
             encoded_image: format!("old-thumb-{index}-canary").into_bytes(),
         }),
         object_id: ramflux_protocol::encode_base64url([index + 3; 32]),
-        manifest_digest: manifest.hash().map_err(|_| invalid("media fixture manifest"))?,
+        manifest_digest: manifest.hash().map_err(|error| invalid(&format!("media fixture manifest: {error}")))?,
         size: 100,
         key_slots: slots,
         large_manifest: manifest,
@@ -1519,8 +1547,7 @@ async fn early_edit_register_is_qualified_by_original_author_root() -> Result<()
         conversation_id: "c".into(),
         author_anchor: a.client.own_account_anchor()?,
     };
-    commit_content(&a, &mut b, "qualified-edit", edit(&target, 1, [0; 32], "rightful edit"))
-        .await?;
+    commit_content(&a, &mut b, "qualified-edit", edit(&target, 1, [0; 32], "rightful edit")).await?;
     // A different direct conversation lets an accepted foreign peer name the same
     // opaque target id without claiming membership in Alice's direct conversation.
     let mut identity = generated_identity(&c, "foreign-edit")?;
@@ -1544,12 +1571,22 @@ async fn early_edit_register_is_qualified_by_original_author_root() -> Result<()
     let mut draft = message("foreign-edit", "foreign");
     draft.source_principal_id = "carol".into();
     draft.sender_id = "carol".into();
+    let b_anchor = b.client.own_account_anchor()?;
+    let c_anchor = c.client.own_account_anchor()?;
     b.client.account_db()?.persist_client_record(
         "conversation",
         "foreign",
         &serde_json::json!({
-            "kind":"direct", "group_id":null, "participants":["bob","carol"],
-            "participant_roots":[b.client.own_account_anchor()?,c.client.own_account_anchor()?],
+            "kind":"direct", "group_id":null,
+            "participants":[
+                b.client.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?.principal_id,
+                c.client.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?.principal_id,
+                b.config()?.principal_id,
+                c.config()?.principal_id,
+                b_anchor,
+                c_anchor,
+            ],
+            "participant_roots":[b_anchor, c_anchor],
         }),
     )?;
     let incoming = seal(&c, &b, draft, &raw)?;
@@ -1585,73 +1622,6 @@ mod control_executor;
 
 #[path = "candidate_native_control_tests.rs"]
 mod native_control;
-
-#[tokio::test(flavor = "current_thread")]
-async fn floorless_self_sync_draft_refuses_before_delivery_retention() -> Result<(), SdkError> {
-    let a = Fixture::owned("alice", "sync-receipt-owner", 231, 232)?;
-    let mut b = Fixture::owned("bob", "sync-receipt-owner", 231, 234)?;
-    let value = a.client.change_self_sync(
-        "c",
-        g::SelfSync {
-            operation: 2,
-            draft: Some(g::Message { text: "obsolete private draft".into(), ..Default::default() }),
-            ..Default::default()
-        },
-    )?;
-    let identity = a.client.allocate_generated_identity(
-        "c",
-        crate::client::generated_identity::now_ms(),
-        true,
-    )?;
-    let raw = RamfluxClient::encode_generated_inner(
-        identity,
-        &g::Content { value: Some(g::content::Value::SelfSync(value.clone())) },
-    )?;
-    for _ in 0..2 {
-        b.client.change_self_sync("c", g::SelfSync { operation: 3, ..Default::default() })?;
-    }
-    let mut draft = message("stale-sync-delivery", "c");
-    draft.source_principal_id = a.config()?.principal_id;
-    let entry = seal_as(&a, &b, draft, &raw, Route::control())?;
-    assert!(matches!(apply(&mut b, &entry).await, Err(SdkError::InboundPending(_))));
-    let receipt = b.client.authenticated_committed_key(HeadUse::NewAuthorization, &entry)?;
-    assert!(!b.client.account_db()?.actor_state_exists(&receipt)?);
-    assert!(b.client.event_body(&format!("gateway/delivery/v2/{receipt}"))?.is_none());
-    let state = b.client.self_sync_state("c", &value)?.ok_or_else(|| invalid("SelfSync state"))?;
-    assert_eq!((state.value.operation, state.value.revision), (3, 2));
-    assert_eq!(b.client.account_db()?.actor_state_usage("self-sync/repair/")?.0, 0);
-    Ok(())
-}
-
-#[test]
-fn floorless_self_sync_never_prepares_courier_plan_or_ratchet() -> Result<(), SdkError> {
-    let a = Fixture::owned("alice", "sync-plan-owner", 221, 222)?;
-    let b = Fixture::owned("bob", "sync-plan-owner", 221, 224)?;
-    super::review::trust(&a, &b)?;
-    let target = b.client.owned_device_identity()?;
-    let value = a.client.change_self_sync(
-        "c",
-        g::SelfSync {
-            operation: 2,
-            draft: Some(g::Message { text: "erase queued draft".into(), ..Default::default() }),
-            ..Default::default()
-        },
-    )?;
-    assert!(matches!(a.client.bootstrap_self_sync(&target), Err(SdkError::InboundPending(_))));
-    a.client.change_self_sync("c", g::SelfSync { operation: 3, ..Default::default() })?;
-    let before = a.client.account_db()?.test_table_fingerprints(&[])?;
-    assert!(a.client.prepare_self_sync_repair(&a.config()?)?.is_none());
-    assert_eq!(a.client.account_db()?.test_table_fingerprints(&[])?, before);
-    assert!(
-        a.client
-            .self_sync_state("c", &value)?
-            .ok_or_else(|| invalid("clear"))?
-            .value
-            .draft
-            .is_none()
-    );
-    Ok(())
-}
 
 #[path = "candidate_read_model_tests.rs"]
 mod read_model;

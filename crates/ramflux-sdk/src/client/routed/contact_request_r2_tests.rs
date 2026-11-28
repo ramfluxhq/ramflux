@@ -744,9 +744,18 @@ async fn known_peer_traffic(
     let receiver = bus_state.accounts.get("bob").ok_or_else(|| invalid("receiver"))?;
     receiver.client.persist_observed_identity_directory_now(&manifest)?;
     receiver.client.establish_friend_link("known-peer", &source_root, &peer_root)?;
+    {
+        let source = bus_state.accounts.get_mut("carol").ok_or_else(|| invalid("source"))?;
+        source.client.persist_observed_identity_directory_now(&bob_manifest)?;
+        source.client.establish_friend_link("known-peer", &source_root, &peer_root)?;
+    }
+    let carol = bus_state.accounts.remove("carol").ok_or_else(|| invalid("source"))?;
+    {
+        let bob = bus_state.accounts.get("bob").ok_or_else(|| invalid("receiver"))?;
+        crate::client::native_test_support::mls::ensure_dm(&carol.client, &bob.client, 0)?;
+    }
+    bus_state.accounts.insert("carol".into(), carol);
     let source = bus_state.accounts.get_mut("carol").ok_or_else(|| invalid("source"))?;
-    source.client.persist_observed_identity_directory_now(&bob_manifest)?;
-    source.client.establish_friend_link("known-peer", &source_root, &peer_root)?;
     let device = bob_manifest.devices.first().ok_or_else(|| invalid("peer device"))?;
     let message = GatewayDirectMessage {
         conversation_id: conversation.clone(),
