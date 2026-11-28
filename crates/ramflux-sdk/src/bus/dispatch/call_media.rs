@@ -4,7 +4,7 @@
 //! Public `call.media.*` controls. They run on the account writer, which owns the engine
 //! and the SDK authority; the host supplies only the closed bodies below.
 
-use crate::bus::media::{MediaCommand, apply};
+use crate::bus::media::{MediaCommand, MediaResult, apply};
 use crate::bus::protocol::MediaOwnership;
 use crate::client::call::media_contract::{
     ActiveBody, MutedBody, OpenBody, RouteBody, TokenBody, media_view,
@@ -185,9 +185,12 @@ fn audio_route(account: &mut LocalBusAccountState, body: &RouteBody) -> Result<V
 
 fn close(account: &mut LocalBusAccountState, token: u64) -> Result<Value, SdkError> {
     let call_id = owned_by_token(account, token)?.receipt.call_id.clone();
-    let status = apply(account, MediaCommand::Close { call_id: call_id.clone() })?;
+    let drained = match apply(account, MediaCommand::Close { call_id: call_id.clone() })? {
+        MediaResult::Status(status) => status.drained,
+        MediaResult::Taken(_) => return Err(invalid("media reply mismatch")),
+    };
     finish(account, token, &call_id)?;
-    if !status.drained {
+    if !drained {
         return Err(invalid("media drain pending"));
     }
     Ok(json!({"media_token": token.to_string(), "phase": "closed", "drained": true}))
