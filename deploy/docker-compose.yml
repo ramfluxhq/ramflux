@@ -267,9 +267,6 @@ services:
       - signaling-redb:/var/lib/ramflux/signaling
       - ./config/signaling.toml:/etc/ramflux/config/signaling.toml:ro
       - ./certs/signaling:/etc/ramflux/mesh:ro
-    ports:
-      - "${RAMFLUX_SIGNALING_TURN_UDP_PORT:-3478}:3478/udp"
-      - "${RAMFLUX_SIGNALING_TURN_TCP_PORT:-3478}:3478/tcp"
     healthcheck:
       test: ["CMD", "/usr/local/bin/ramflux-signaling", "--health-check"]
       interval: 10s

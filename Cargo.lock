@@ -4537,6 +4537,7 @@ version = "0.2.9"
 dependencies = [
  "aes-gcm 0.10.3",
  "arc-swap",
+ "base64",
  "blake3",
  "crc32fast",
  "curve25519-dalek",
@@ -4550,6 +4551,7 @@ dependencies = [
  "ramflux-protocol",
  "ramflux-test-support",
  "redb",
+ "ring",
  "rustix",
  "rustls",
  "rustls-pemfile",
@@ -4817,13 +4819,13 @@ version = "0.2.9"
 dependencies = [
  "anyhow",
  "ramflux-node-core",
+ "ramflux-protocol",
+ "ramflux-transport",
  "redb",
  "serde_json",
- "stun",
  "tempfile",
  "tracing",
  "tracing-subscriber",
- "turn",
 ]
 
 [[package]]
