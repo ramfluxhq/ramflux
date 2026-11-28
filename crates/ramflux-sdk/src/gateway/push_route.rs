@@ -418,10 +418,12 @@ impl GatewaySessionEngine {
         let app = body.app.take();
         let body = if self.config.push.is_central() {
             self.config.push.retry_save();
+            let node_key = crate::push_keyset::sealed_node_key(&self.config)?;
             crate::push_keyset::seal_registration(
                 &self.config,
                 body,
                 app,
+                &node_key,
                 crate::push_keyset::unix_millis_now(),
             )?
         } else {

@@ -345,6 +345,17 @@ fn elapsed_ms(started: tokio::time::Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
+/// Inserts `at` on a nested group event. The engine payload is not flattened.
+pub(crate) fn stamp_group_event(event: &impl serde::Serialize, at_ms: u64) -> serde_json::Value {
+    let Ok(mut body) = serde_json::to_value(event) else {
+        return serde_json::json!({ "at": at_ms });
+    };
+    if let Some(map) = body.as_object_mut() {
+        map.insert("at".to_owned(), serde_json::Value::from(at_ms));
+    }
+    body
+}
+
 #[cfg(test)]
 mod transient_tests {
     use super::*;

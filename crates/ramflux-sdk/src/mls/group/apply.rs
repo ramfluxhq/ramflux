@@ -6,15 +6,16 @@
 use ramflux_crypto::large_group::{
     EnvKind, LgReader, ReadReply, ReadRequest, late_roll, parse_void_payload,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::Parts;
 use super::commit::{self, require_member};
+use super::display;
 use super::events::{self, GroupEvent};
-use super::host::{b64, fail, read_var};
+use super::host::{b64, b64_fixed, fail};
 use super::post::{self, draw_u};
 use super::session::{member_op, reply_bytes};
-use super::store::GroupRow;
+use super::store::{AttachRef, GroupRow, HistoryRow, RosterEntry};
 use crate::SdkError;
 
 pub(crate) async fn apply(
@@ -66,6 +67,7 @@ pub(crate) async fn apply(
         return Err(error);
     }
     parts.store.put_group_merged(&group)?;
+    super::display::flush_pending(parts, group_id, now_ms).await;
     Ok(events)
 }
 
@@ -103,10 +105,13 @@ fn apply_one(
         | EnvKind::State
         | EnvKind::Tombstone => match parts.mls.receive(&entry.envelope.payload) {
             Ok(staged) => {
+                let leaves_before = commit::roster_leaves(parts, &group.group_id)?;
                 let output = staged.commit_plain().map_err(super::host::kv_err)?;
                 match output {
-                    ramflux_mls::ReceivedMessage::Application { plaintext, .. } => {
-                        record_application(parts, group, entry, &plaintext, events)?;
+                    ramflux_mls::ReceivedMessage::Application {
+                        plaintext, sender_leaf, ..
+                    } => {
+                        record_application(parts, group, entry, &plaintext, sender_leaf, events)?;
                     }
                     ramflux_mls::ReceivedMessage::Commit { epoch, removed } => {
                         group.epoch = epoch;
@@ -114,6 +119,12 @@ fn apply_one(
                             group.removed = true;
                             group.member = false;
                         }
+                        commit::assign_added_leaves(
+                            parts,
+                            &group.group_id,
+                            &header.added_p,
+                            &leaves_before,
+                        )?;
                         let changes = header
                             .added_p
                             .iter()
@@ -175,9 +186,10 @@ fn record_plain(
 
 fn record_application(
     parts: &Parts<'_>,
-    group: &GroupRow,
+    group: &mut GroupRow,
     entry: &ramflux_crypto::large_group::LogView,
     plaintext: &[u8],
+    sender_leaf: u32,
     events: &mut Vec<GroupEvent>,
 ) -> Result<(), SdkError> {
     let header = &entry.envelope.header;
@@ -193,21 +205,19 @@ fn record_application(
         events.push(events::post_deleted_event(&group.group_id, &post_id, post_log_seq, entry.seq));
         return Ok(());
     }
+    if header.kind == EnvKind::State {
+        return apply_state(parts, group, trim_pad(plaintext), sender_leaf, events);
+    }
     if header.kind != EnvKind::Post {
         return Ok(());
     }
-    let (kind, text) =
-        parse_plain(plaintext).map_or(("text", String::new()), |(kind, text)| (kind, text));
-    events.push(events::post_event(
-        &group.group_id,
-        json!({
-            "kind": kind,
-            "post_id": b64(&header.post_id),
-            "text": text,
-            "author": { "anchor": "", "display": "", "ai_flag": false, "is_me": false }
-        }),
-    ));
-    Ok(())
+    let Some(frame) = parse_frame(plaintext) else {
+        return Ok(());
+    };
+    if frame.kind == "application" {
+        return apply_profile_post(parts, group, frame.content, sender_leaf);
+    }
+    store_received(parts, group, entry, &frame, sender_leaf, events)
 }
 
 fn note_sent(
@@ -258,18 +268,275 @@ async fn resubmit(parts: &Parts<'_>, group: &mut GroupRow, now_ms: u64) -> Resul
     Ok(())
 }
 
-fn parse_plain(bytes: &[u8]) -> Option<(&'static str, String)> {
+struct ReceivedFrame<'a> {
+    kind: &'static str,
+    content: &'a [u8],
+    refs: Vec<[u8; 32]>,
+    mentions: Vec<String>,
+    reply_to: Option<String>,
+}
+
+fn trim_pad(bytes: &[u8]) -> &[u8] {
+    match bytes.iter().rposition(|byte| *byte != 0) {
+        Some(index) => &bytes[..=index],
+        None => &[],
+    }
+}
+
+fn parse_frame(bytes: &[u8]) -> Option<ReceivedFrame<'_>> {
     let mut dec = LgReader::new(bytes);
-    let kind = dec.u8().ok()?;
-    let content = read_var(&mut dec, 64 * 1024).ok()?;
-    let name = match kind {
+    let kind = match dec.u8().ok()? {
         1 => "text",
         2 => "card",
         3 => "attachment",
         4 => "application",
         _ => return None,
     };
-    Some((name, String::from_utf8_lossy(content).into_owned()))
+    let content = dec.var(64 * 1024).ok()?;
+    let count = usize::try_from(dec.u32().ok()?).ok()?;
+    if count > 64 {
+        return None;
+    }
+    let mut refs = Vec::with_capacity(count);
+    for _ in 0..count {
+        refs.push(dec.fixed::<32>().ok()?);
+    }
+    let (mentions, reply_to) = read_frame_tail(&mut dec);
+    Some(ReceivedFrame { kind, content, refs, mentions, reply_to })
+}
+
+fn read_frame_tail(dec: &mut LgReader<'_>) -> (Vec<String>, Option<String>) {
+    let Ok(named) = dec.u32() else {
+        return (Vec::new(), None);
+    };
+    if named > 50 {
+        return (Vec::new(), None);
+    }
+    let mut mentions = Vec::new();
+    for _ in 0..named {
+        let Ok(raw) = dec.var(256) else {
+            return (mentions, None);
+        };
+        if let Ok(text) = String::from_utf8(raw.to_vec()) {
+            mentions.push(text);
+        }
+    }
+    let reply_to = dec
+        .var(128)
+        .ok()
+        .and_then(|raw| String::from_utf8(raw.to_vec()).ok())
+        .filter(|text| !text.is_empty());
+    (mentions, reply_to)
+}
+
+fn apply_state(
+    parts: &Parts<'_>,
+    group: &mut GroupRow,
+    bytes: &[u8],
+    sender_leaf: u32,
+    events: &mut Vec<GroupEvent>,
+) -> Result<(), SdkError> {
+    let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
+        return Ok(());
+    };
+    match value.get("kind").and_then(Value::as_str) {
+        Some("settings") => {
+            let name = value.get("name").and_then(Value::as_str);
+            let approval = value.get("approval").and_then(Value::as_bool);
+            if let Some(name) = name {
+                name.clone_into(&mut group.name);
+            }
+            if let Some(approval) = approval {
+                group.approval = approval;
+            }
+            let by = leaf_author(parts, group, sender_leaf);
+            events.push(events::settings_event(&group.group_id, name, approval, Some(&by)));
+        }
+        Some("ban") => apply_ban(parts, group, value.get("p").and_then(Value::as_str))?,
+        Some("roster") => apply_roster(parts, group, &value)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+fn apply_ban(parts: &Parts<'_>, group: &GroupRow, text: Option<&str>) -> Result<(), SdkError> {
+    let Some(text) = text else {
+        return Ok(());
+    };
+    let Ok(p) = b64_fixed::<32>(text) else {
+        return Ok(());
+    };
+    let mut bans = parts.store.bans(&group.group_id)?;
+    if !bans.contains(&p) {
+        bans.push(p);
+        parts.store.put_bans(&group.group_id, &bans)?;
+    }
+    Ok(())
+}
+
+fn apply_roster(parts: &Parts<'_>, group: &GroupRow, value: &Value) -> Result<(), SdkError> {
+    let Some(text) = value.get("p").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    let Ok(p) = b64_fixed::<32>(text) else {
+        return Ok(());
+    };
+    let anchor = value.get("anchor").and_then(Value::as_str).unwrap_or("").to_owned();
+    let self_name = value
+        .get("self_name")
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned);
+    let role = value
+        .get("role")
+        .and_then(Value::as_u64)
+        .and_then(|role| u8::try_from(role).ok())
+        .unwrap_or(0);
+    let ai_flag = u8::from(value.get("ai").and_then(Value::as_bool) == Some(true));
+    let mention_key = value
+        .get("mention")
+        .and_then(Value::as_str)
+        .and_then(|text| b64_fixed::<32>(text).ok())
+        .unwrap_or([0; 32]);
+    let mut rows = parts.store.roster(&group.group_id)?;
+    if let Some(row) = rows.iter_mut().find(|row| row.p == p) {
+        row.anchor = anchor;
+        row.self_name = self_name;
+        row.role = role;
+        row.ai_flag = ai_flag;
+        row.mention_key = mention_key;
+    } else {
+        rows.push(RosterEntry {
+            p,
+            anchor,
+            self_name,
+            role,
+            ai_flag,
+            mention_key,
+            devices: Vec::new(),
+            leaf: None,
+        });
+    }
+    parts.store.put_roster(&group.group_id, &rows)
+}
+
+fn apply_profile_post(
+    parts: &Parts<'_>,
+    group: &GroupRow,
+    content: &[u8],
+    sender_leaf: u32,
+) -> Result<(), SdkError> {
+    let Ok(value) = serde_json::from_slice::<Value>(content) else {
+        return Ok(());
+    };
+    if value.get("kind").and_then(Value::as_str) != Some("profile") {
+        return Ok(());
+    }
+    let Some(raw) = value.get("self_name").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    let Ok(cleaned) = display::clean_self_name(raw) else {
+        return Ok(());
+    };
+    let mut rows = parts.store.roster(&group.group_id)?;
+    let Some(row) = rows.iter_mut().find(|row| row.leaf == Some(sender_leaf)) else {
+        return Ok(());
+    };
+    row.self_name = cleaned;
+    parts.store.put_roster(&group.group_id, &rows)
+}
+
+fn store_received(
+    parts: &Parts<'_>,
+    group: &GroupRow,
+    entry: &ramflux_crypto::large_group::LogView,
+    frame: &ReceivedFrame<'_>,
+    sender_leaf: u32,
+    events: &mut Vec<GroupEvent>,
+) -> Result<(), SdkError> {
+    let roster = parts.store.roster(&group.group_id)?;
+    let author = roster.iter().find(|row| row.leaf == Some(sender_leaf));
+    let mine = display::our_p(&group.owner_seed);
+    let is_me = author.is_some_and(|row| row.p == mine);
+    let author_p = author.map(|row| b64(&row.p)).unwrap_or_default();
+    let post_id = b64(&entry.envelope.header.post_id);
+    let body = String::from_utf8_lossy(frame.content).into_owned();
+    let attachments = frame
+        .refs
+        .iter()
+        .map(|blob| AttachRef {
+            blob_ref: b64(blob),
+            state: "available".to_owned(),
+            attachment_id: b64(blob),
+            name: String::new(),
+            mime: String::new(),
+            size: 0,
+            thumb: None,
+        })
+        .collect();
+    let mut rows = parts.store.history(&group.group_id)?;
+    let stored = HistoryRow {
+        log_seq: Some(entry.seq),
+        appended_at: Some(entry.appended_at_ms),
+        post_id: post_id.clone(),
+        kind: frame.kind.to_owned(),
+        body: body.clone(),
+        author_p,
+        is_me,
+        state: "sent".to_owned(),
+        send: Some(json!({ "state": "sent" })),
+        attachments,
+        mentions: frame.mentions.clone(),
+        reply_to: frame.reply_to.clone(),
+    };
+    if let Some(existing) = rows.iter_mut().find(|row| row.post_id == stored.post_id) {
+        *existing = stored;
+    } else {
+        rows.push(stored);
+    }
+    parts.store.put_history(&group.group_id, &rows)?;
+    let author_body = leaf_author(parts, group, sender_leaf);
+    events.push(events::post_event(
+        &group.group_id,
+        json!({
+            "log_seq": entry.seq,
+            "appended_at": entry.appended_at_ms,
+            "kind": frame.kind,
+            "post_id": post_id,
+            "author": author_body,
+            "body": body.clone(),
+            "text": body,
+            "reply_to": frame.reply_to,
+            "mentions": frame.mentions,
+            "state": "visible",
+        }),
+    ));
+    Ok(())
+}
+
+fn leaf_author(parts: &Parts<'_>, group: &GroupRow, sender_leaf: u32) -> Value {
+    let Ok(roster) = parts.store.roster(&group.group_id) else {
+        return json!({
+            "anchor": "",
+            "display": Value::Null,
+            "display_source": Value::Null,
+            "ai_flag": false,
+            "is_me": false,
+        });
+    };
+    let row = roster.iter().find(|row| row.leaf == Some(sender_leaf));
+    let mine = display::our_p(&group.owner_seed);
+    let is_me = row.is_some_and(|row| row.p == mine);
+    let anchor = row.map_or("", |row| row.anchor.as_str());
+    let self_name = row.and_then(|row| row.self_name.as_deref());
+    let resolved = display::resolve_display(None, self_name, is_me);
+    json!({
+        "anchor": anchor,
+        "display": resolved.display,
+        "display_source": resolved.display_source,
+        "ai_flag": row.is_some_and(|row| row.ai_flag != 0),
+        "is_me": is_me,
+    })
 }
 
 fn soft(error: &SdkError) -> bool {
