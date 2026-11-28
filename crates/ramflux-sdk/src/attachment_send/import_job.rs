@@ -25,7 +25,7 @@ use super::plane::{Plane, ReadCall};
 use super::seal_job::segment_name_of;
 use super::store::Store;
 
-const NETWORK_CHUNK: u32 = 524_288;
+pub(crate) const NETWORK_CHUNK: u32 = 524_288;
 const READER_RIGHTS: u32 = 15;
 
 /// The calling device. `secret` is its X25519 agreement secret.
@@ -187,9 +187,36 @@ pub(crate) fn open_entry(
     })
 }
 
-/// Streams the ciphertext from the relay in network-chunk ranges, checks each segment against
-/// the manifest, and writes the plaintext to `sink`. Memory stays at one segment of ciphertext
-/// plus one of plaintext.
+/// The durable cache of one remote download: `verified[i]` says segment `i` is on disk and
+/// digest-checked. `checkpoint` receives the bitmap after every newly written segment.
+pub(crate) struct SegmentCache<'a> {
+    pub(crate) dir: &'a std::path::Path,
+    pub(crate) verified: Vec<bool>,
+    pub(crate) checkpoint: &'a dyn Fn(&[bool]) -> Result<(), Refusal>,
+    /// Announces a corrupt or missing cached segment before its refetch. The bit stays set until
+    /// the fresh bytes are durable, so the counts never drop.
+    pub(crate) integrity: &'a dyn Fn(u32) -> Result<(), Refusal>,
+    /// Holds the worker while the download is paused. No relay read happens meanwhile.
+    pub(crate) paused: &'a dyn Fn() -> bool,
+}
+
+/// How long a paused download sleeps between checks of its flag and the cancel fence.
+const PAUSE_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+
+fn hold_while_paused(paused: &dyn Fn() -> bool, fenced: &dyn Fn() -> bool) -> Result<(), Refusal> {
+    while paused() {
+        if fenced() {
+            return Err(Refusal::new(CODE_CANCELLED));
+        }
+        std::thread::sleep(PAUSE_POLL);
+    }
+    Ok(())
+}
+
+/// Streams the ciphertext from the relay in network-chunk ranges. Verified cached segments are
+/// read from the cache (refetched if they no longer match); every other segment is fetched,
+/// checked, persisted, and only then marked in the bitmap. Memory stays at one segment of
+/// ciphertext plus one of plaintext.
 /// # Errors
 /// Returns `seal_failed` for any digest, length or open failure, and `cancelled` when
 /// `fenced` reports the handle was fenced.
@@ -199,23 +226,57 @@ pub(crate) fn stream_remote(
     sink: &mut dyn Write,
     fenced: &dyn Fn() -> bool,
     meter: &budget::Meter,
+    mut cache: Option<&mut SegmentCache<'_>>,
 ) -> Result<(), Refusal> {
     let (count, _) = opened.layout.dimensions().map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?;
     if opened.manifest.segment_digests.len() != count as usize {
         return Err(Refusal::new(CODE_LAYOUT_INVALID));
     }
+    if cache.as_ref().is_some_and(|cache| cache.verified.len() != count as usize) {
+        return Err(Refusal::new(CODE_LAYOUT_INVALID));
+    }
     let mut plain_digest = blake3::Hasher::new();
     let mut written = 0_u64;
+    let paused = cache.as_ref().map(|cache| cache.paused);
+    let gate = || match paused {
+        Some(paused) => hold_while_paused(paused, fenced),
+        None => Ok(()),
+    };
     for index in 0..count {
         if fenced() {
             return Err(Refusal::new(CODE_CANCELLED));
         }
         let _held = budget::memory_metered(2 * u64::from(SEGMENT_BYTES), meter)?;
-        let cipher = fetch_segment(plane, opened, index)?;
         let expected = opened.manifest.segment_digests[index as usize];
-        if segment_digest(&cipher).map_err(|_| Refusal::new(CODE_SEAL_FAILED))? != expected {
-            return Err(Refusal::new(CODE_SEAL_FAILED));
+        if let Some(paused) = cache.as_ref().map(|cache| cache.paused) {
+            hold_while_paused(paused, fenced)?;
         }
+        let mut corrupt = false;
+        let cached = match cache.as_ref() {
+            Some(cache) if cache.verified[index as usize] => {
+                let hit = super::import_cache::read(cache.dir, index, expected);
+                corrupt = hit.is_none();
+                hit
+            }
+            _ => None,
+        };
+        if corrupt && let Some(cache) = cache.as_ref() {
+            (cache.integrity)(index)?;
+        }
+        let cipher = if let Some(bytes) = cached {
+            bytes
+        } else {
+            let fresh = fetch_segment(plane, opened, index, &gate)?;
+            if segment_digest(&fresh).map_err(|_| Refusal::new(CODE_SEAL_FAILED))? != expected {
+                return Err(Refusal::new(CODE_SEAL_FAILED));
+            }
+            if let Some(cache) = cache.as_mut() {
+                super::import_cache::write(cache.dir, index, &fresh)?;
+                cache.verified[index as usize] = true;
+                (cache.checkpoint)(&cache.verified)?;
+            }
+            fresh
+        };
         let plain =
             open_segment(&opened.key, &opened.object_id, opened.layout, u64::from(index), &cipher)
                 .map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
@@ -234,10 +295,13 @@ fn finish_checks(written: u64, plain: [u8; 32], manifest: &MediaManifest) -> Res
     Ok(())
 }
 
+/// Fetches one encrypted segment in network chunks. `gate` runs before every relay read, so a
+/// paused download issues no further GET; it may block or refuse.
 pub(super) fn fetch_segment(
     plane: &dyn Plane,
     opened: &Opened,
     index: u32,
+    gate: &dyn Fn() -> Result<(), Refusal>,
 ) -> Result<Vec<u8>, Refusal> {
     let total = opened
         .layout
@@ -259,6 +323,7 @@ pub(super) fn fetch_segment(
             offset,
             length,
         };
+        gate()?;
         super::plane::read_bounded(&call)?;
         let part = plane.read(&call)?;
         if u64::try_from(part.len()).ok() != Some(length) {
