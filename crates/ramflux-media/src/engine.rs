@@ -201,6 +201,13 @@ fn random_u32() -> Result<u32, EngineError> {
     Ok(u32::from_be_bytes(bytes))
 }
 
+/// Frames `set_muted(true)` waits after the sender fence.
+/// Already-sent speech stays in the peer jitter (it cannot be recalled) and
+/// must finish playing before mute completion. The wait is the jitter maximum
+/// ([`crate::jitter::MAX_TARGET`]), the two frames the in-process render ring
+/// may hold, and two frames of scheduling slack.
+const MUTE_COMPLETION_FRAMES: u64 = crate::jitter::MAX_TARGET as u64 + 4;
+
 impl Engine {
     /// Starts carrying `session` with `capture` and `playback`. The engine
     /// consumes the session: its keys start here, once, at counter zero,
@@ -445,8 +452,27 @@ impl Engine {
     }
 
     /// Mutes or unmutes the microphone (silence is sent while muted).
+    ///
+    /// The flag is stored first. The sender holds the authorization lock across
+    /// the mute check and the send, so taking the lock here returns only after
+    /// any frame that observed the old flag has been sent. Muting then waits
+    /// out the peer's maximum playout hold: already-sent speech cannot be
+    /// recalled, and it finishes playing before this call returns.
     pub fn set_muted(&self, muted: bool) {
         self.muted.store(muted, Ordering::SeqCst);
+        drop(self.authorization.lock());
+        if muted {
+            std::thread::sleep(Duration::from_millis(
+                MUTE_COMPLETION_FRAMES.saturating_mul(FRAME_MS),
+            ));
+        }
+    }
+
+    /// Rotate the I/O generation after an accepted route change: audio closes, playout is
+    /// flushed, and the generation advances even if audio was already inactive.
+    pub fn rotate_io(&self) {
+        self.authorization.rotate();
+        self.flush_playout();
     }
 
     /// Whether the microphone is muted.
@@ -692,6 +718,7 @@ impl SendLoop {
         let mut last_sent = Instant::now();
         let mut silent_frames = 0_u32;
         let mut generation = 0;
+        let mut mute_applied = false;
         while !self.stop.load(Ordering::SeqCst) {
             let current = {
                 let mut gate = self.authorization.lock();
@@ -737,12 +764,18 @@ impl SendLoop {
             };
             let mut frame = frame;
             if self.muted.load(Ordering::SeqCst) {
+                if !mute_applied {
+                    // A fresh encoder does not carry the pre-mute tone forward.
+                    // Retry on the next frame when libopus refuses the reset.
+                    mute_applied = self.outbound.reset_encoder().is_ok();
+                }
                 frame.zeroize();
                 silent_frames = 0;
             } else if frame.iter().all(|s| *s == 0) {
                 silent_frames = silent_frames.saturating_add(1);
             } else {
                 silent_frames = 0;
+                mute_applied = false;
             }
             let sent = self.outbound.packet(&frame).ok().and_then(|datagram| {
                 gate.admitted().then(|| self.socket.send_to(&datagram, self.endpoint).is_ok())
