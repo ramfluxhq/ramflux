@@ -19,6 +19,13 @@ const JOIN_SK: &str = "rf/lg/join_sk";
 const TOKENS: &str = "rf/lg/tokens";
 const ATTACH: &str = "rf/lg/attach";
 const PRIVACY_U: &str = "rf/lg/privacy_u";
+pub(crate) const INDEX: &str = "rf/lg/index";
+pub(crate) const ROSTER: &str = "rf/lg/roster";
+pub(crate) const BAN: &str = "rf/lg/ban";
+pub(crate) const ROUTE: &str = "rf/lg/route";
+pub(crate) const PUSH: &str = "rf/lg/push";
+pub(crate) const FAN: &str = "rf/lg/fan";
+pub(crate) const DECLINED: &str = "rf/lg/declined";
 
 const UPSERT: &str = "INSERT INTO mls_kv(label,key,value) VALUES(?1,?2,?3) \
     ON CONFLICT(label,key) DO UPDATE SET value=excluded.value";
@@ -88,12 +95,24 @@ pub(crate) struct HistoryRow {
     pub send: Option<Value>,
     pub attachments: Vec<AttachRef>,
     pub mentions: Vec<String>,
+    #[serde(default)]
+    pub reply_to: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct AttachRef {
     pub blob_ref: String,
     pub state: String,
+    #[serde(default)]
+    pub attachment_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub mime: String,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub thumb: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -202,6 +221,35 @@ pub(crate) struct PrivacyU {
     pub te: u32,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct RosterEntry {
+    pub p: [u8; 32],
+    pub anchor: String,
+    #[serde(default)]
+    pub self_name: Option<String>,
+    pub role: u8,
+    pub ai_flag: u8,
+    pub mention_key: [u8; 32],
+    #[serde(default)]
+    pub devices: Vec<String>,
+    #[serde(default)]
+    pub leaf: Option<u32>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct LocalRoute {
+    pub rt: [u8; 16],
+    pub del_secret: [u8; 32],
+    pub mode: u8,
+    pub registered_day: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub(crate) struct FanStamp {
+    pub last_post_ms: u64,
+    pub pending: Option<String>,
+}
+
 pub(crate) struct Store {
     kv: MlsKvStore,
 }
@@ -216,7 +264,8 @@ impl Store {
     }
 
     pub(crate) fn put_group(&self, row: &GroupRow) -> Result<(), SdkError> {
-        self.write(GROUP, &row.group_id, row)
+        self.write(GROUP, &row.group_id, row)?;
+        self.note_index(&row.group_id)
     }
 
     /// Write `row`, keeping a higher `open_spent` already stored by `open_frame`.
@@ -396,6 +445,75 @@ impl Store {
                 ramflux_storage::MlsKvCommitError::Storage(error) => storage_err(error),
                 ramflux_storage::MlsKvCommitError::Caller(error) => super::host::kv_err(error),
             })
+    }
+
+    pub(crate) fn index_ids(&self) -> Result<Vec<[u8; 32]>, SdkError> {
+        Ok(self.read(INDEX, b"all")?.unwrap_or_default())
+    }
+
+    fn note_index(&self, id: &[u8; 32]) -> Result<(), SdkError> {
+        let mut ids = self.index_ids()?;
+        if !ids.contains(id) {
+            ids.push(*id);
+            self.write(INDEX, b"all", &ids)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn roster(&self, group: &[u8; 32]) -> Result<Vec<RosterEntry>, SdkError> {
+        Ok(self.read(ROSTER, group)?.unwrap_or_default())
+    }
+
+    pub(crate) fn put_roster(
+        &self,
+        group: &[u8; 32],
+        rows: &[RosterEntry],
+    ) -> Result<(), SdkError> {
+        self.write(ROSTER, group, &rows)
+    }
+
+    pub(crate) fn bans(&self, group: &[u8; 32]) -> Result<Vec<[u8; 32]>, SdkError> {
+        Ok(self.read(BAN, group)?.unwrap_or_default())
+    }
+
+    pub(crate) fn put_bans(&self, group: &[u8; 32], rows: &[[u8; 32]]) -> Result<(), SdkError> {
+        self.write(BAN, group, &rows)
+    }
+
+    pub(crate) fn route_of(&self, group: &[u8; 32]) -> Result<Option<LocalRoute>, SdkError> {
+        self.read(ROUTE, group)
+    }
+
+    pub(crate) fn put_route(&self, group: &[u8; 32], row: &LocalRoute) -> Result<(), SdkError> {
+        self.write(ROUTE, group, row)
+    }
+
+    pub(crate) fn clear_route(&self, group: &[u8; 32]) -> Result<(), SdkError> {
+        self.remove(ROUTE, group)
+    }
+
+    pub(crate) fn push_mode(&self, group: &[u8; 32]) -> Result<u8, SdkError> {
+        Ok(self.read::<u8>(PUSH, group)?.unwrap_or(1))
+    }
+
+    pub(crate) fn put_push_mode(&self, group: &[u8; 32], mode: u8) -> Result<(), SdkError> {
+        self.write(PUSH, group, &mode)
+    }
+
+    pub(crate) fn fan(&self, group: &[u8; 32]) -> Result<FanStamp, SdkError> {
+        Ok(self.read(FAN, group)?.unwrap_or_default())
+    }
+
+    pub(crate) fn put_fan(&self, group: &[u8; 32], row: &FanStamp) -> Result<(), SdkError> {
+        self.write(FAN, group, row)
+    }
+
+    pub(crate) fn declined(&self, group: &[u8; 32]) -> Result<Vec<String>, SdkError> {
+        Ok(self.read(DECLINED, group)?.unwrap_or_default())
+    }
+
+    pub(crate) fn put_declined(&self, group: &[u8; 32], rows: &[String]) -> Result<(), SdkError> {
+        self.write(DECLINED, group, &rows)
     }
 
     fn remove(&self, label: &str, key: &[u8]) -> Result<(), crate::SdkError> {

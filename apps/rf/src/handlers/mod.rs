@@ -24,6 +24,7 @@ pub(crate) mod device;
 pub(crate) mod diag;
 pub(crate) mod dm;
 pub(crate) mod grant;
+pub(crate) mod group;
 pub(crate) mod keychain;
 pub(crate) mod mcp;
 pub(crate) mod node;

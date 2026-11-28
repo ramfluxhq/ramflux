@@ -287,6 +287,36 @@ methods! {
         "node.add",
         "node.probe",
     ];
+    LocalRead(Always) => Actor: [
+        "group.history",
+        "group.info",
+        "group.invite.list",
+        "group.join.pending",
+        "group.list",
+        "group.members",
+    ];
+    LocalMutation(Always) => Actor: [
+        "group.mark_read",
+        "group.requests.decline",
+    ];
+    NeedsNetwork(Always) => Actor: [
+        "group.catch_up",
+        "group.create",
+        "group.invite.create",
+        "group.invite.revoke",
+        "group.join",
+        "group.leave",
+        "group.member.ban",
+        "group.member.remove",
+        "group.message.delete",
+        "group.refresh",
+        "group.requests.approve",
+        "group.requests.list",
+        "group.role.set",
+        "group.send",
+        "group.settings.set",
+        "group.void",
+    ];
 }
 
 #[cfg(test)]

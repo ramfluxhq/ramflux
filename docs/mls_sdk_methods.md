@@ -2,4 +2,125 @@
 
 Direct messages. The first send to a peer establishes one MLS group and fans the Welcome only after the orderer's merge. A lost race deletes only the losing group. While an identity change is pending, `conversation.send` with that same operation id returns `identity_change_pending` and does not send. `contact.trust.accept_change` records the acceptance and does not send; the client sends again with a new operation id. `conversation.security` reports the group's phase, epoch, and members.
 
-from G6
+## 1. Methods
+
+Tier is always 1000. `group_id` is 32 bytes, hex or base64url as the rest of the SDK already emits; clients treat it as an opaque string. Limits default to 50 and reject above 200.
+
+| Method | Request | Result | Errors |
+|---|---|---|---|
+| `group.create` | `{name, tier: 1000, approval: bool}` | `{group_id, invite: {invite_id, link, max_uses, uses_left, expires_at}}` | `tier_unavailable{allowed:[1000]}`, `host_unreachable` |
+| `group.list` | `{cursor?, limit?}` | `{groups[info row], cursor?}` order `last_activity_at` desc, then `group_id` | — |
+| `group.info` | `{group_id}` | one info row | `not_member{group_id}` |
+| `group.members` | `{group_id, cursor?, limit?}` | `{rows[{anchor, display, display_source, role, ai_flag, devices, is_me}], cursor?}` | `not_member` |
+| `group.invite.create` | `{group_id, max_uses?: 100, ttl_s?: 604800}` | `{invite_id, link, max_uses, uses_left, expires_at}` | `not_member`, `rate_limited`, `host_unreachable` |
+| `group.invite.revoke` | `{group_id, invite_id}` | `{state: revoked}` | `unknown_invite`, `not_member` |
+| `group.invite.list` | `{group_id}` | `{invites[{invite_id, link, max_uses, uses_left: null, expires_at, revoked}]}` | `not_member` |
+| `group.join` | `{link}` | `{state: joined, group_id}` · `{state: pending, request_id, reason, expires_at}` · `{state: refused, reason, params}` | `host_unreachable` |
+| `group.join.pending` | `{}` | `{requests[{request_id, group_id, host_node, reason, requested_at, expires_at}]}` | — |
+| `group.requests.list` | `{group_id, cursor?, limit?}` | `{requests[{request_id, anchor, display, display_source, ai_flag, requested_at, expires_at}], cursor?}` | `not_admin` |
+| `group.requests.approve` | `{group_id, request_id}` | `{state: committed, log_seq}` | `not_admin`, `request_not_found`, `group_full{leaf_cap}`, `paced{retry_at}`, `rate_limited` |
+| `group.requests.decline` | `{group_id, request_id}` | `{state: declined}` | `not_admin`, `request_not_found` |
+| `group.send` | `{group_id, text? \| media? \| card_json?, reply_to?, mentions?}` | `{post_id, state, params}` | `not_member`, `too_large{max_bytes}`, `attachment_too_large{max_bytes: 16777216}`, `too_many_attachments{max: 10}`, `rejoin_needed{reason}`, `rate_limited` |
+| `group.history` | `{group_id, after_log_seq? \| before_log_seq?, limit?}` | `{posts[history row], floor_log_seq, last_log_seq, more}` | `not_member` |
+| `group.refresh` | `{group_id?}` | `{groups[{group_id, last_log_seq, new_posts}]}` | `host_unreachable`, `not_member` |
+| `group.mark_read` | `{group_id, log_seq}` | `{read_log_seq, unread, unread_mentions}` | `not_member` |
+| `group.message.delete` | `{group_id, post_id}` | `{post_id, state: deleted, log_seq}` or `{post_id, state: queued \| delayed_privacy, params}` | `message_not_found`, `not_author`, `rate_limited` |
+| `group.leave` | `{group_id}` | `{state: left}` | `owner_protected`, `not_member` |
+| `group.member.remove` | `{group_id, anchor}` | `{state: committed, log_seq}` | `not_admin`, `owner_protected`, `paced`, `rate_limited` |
+| `group.member.ban` | `{group_id, anchor}` | `{state: committed, log_seq}` | same as remove |
+| `group.role.set` | `{group_id, anchor, role: admin \| member}` | `{state: committed, log_seq}` | `not_admin`, `owner_protected`, `paced` |
+| `group.settings.set` | `{group_id, name?, approval?, push?}` | name/approval: `{state: applied, log_seq}`; push only: `{state: applied}` | `not_admin` (name/approval only), `paced`, `not_member` |
+| `group.catch_up` | `{group_id, skip?: bool}` | `{state: running \| idle, done, total}` or `{state: rejoining}` | `not_member`, `rate_limited` |
+| `group.void` | `{group_id, log_seq}` | `{state: voided, epoch}` | `not_admin`, `void_not_head{head_log_seq}` |
+
+`group.read` is removed. Call `group.refresh`. `group.sender_key.export`, `group.sender_key.import`, `group.invitations.list`, `group.invitation.accept`, `group.invitation.decline`, `group.owner.transfer`, `group.member.add`, `group.member.kick`, and `group.name.set` stay removed.
+
+`media` and `card_json` are the `conversation.send` inputs of those names. Exactly one of `text`, `media`, `card_json`. `mentions` is at most 50 anchors; an anchor that is not in the roster is dropped. `push` is `mentions_replies` (default) | `all` | `none`. Any member may set `push`. It is this device only: no commit and no `settings` row. `name` and `approval` need an admin and do commit.
+
+Invite create: any member. A member spends one commit token. An admin or the owner signs on an ident session and spends none. List and revoke show only invites this account created. `uses_left` on a stored invite is null. Records are device-local.
+
+`group.join` accepts the opaque link or `ramflux://group/join?l=` plus that link percent-encoded. Clients do not parse the opaque part. The prefix is the OS deep link.
+
+There is no `account.profile.set`. The local display name is the existing `profile.update`, or `username.mutate` with a profile change. After either succeeds, the SDK posts `state profile` into each group whose copy differs, at most once per group per 10 minutes.
+
+## 2. Info row
+
+`{group_id, name, tier, members, leaves, agents, approval, my_role, host_node, push, catch_up{state: idle|running|rejoining, done, total}, privacy_delay: null | {send_after: ms|null}, quota{post, commit}, last_log_seq, last_activity_at, unread, unread_mentions, read_log_seq, last_post?, warnings[{code, params}]}`
+
+`quota.post` and `quota.commit` are `{limit, remaining, first_day, resets_at?}`. `privacy_delay: null` means under 50 leaves. `{send_after: null}` means the delay applies and a send now goes at once. `{send_after: t}` means a send now waits until `t`.
+
+`unread` counts posts by others with `log_seq > read_log_seq` and state `visible`. `unread_mentions` counts those that mention me or reply to me. `last_post` is `{log_seq, kind, author, snippet, appended_at}` with `snippet` at most 100 characters, text only, otherwise null. `read_log_seq` is device-local and monotonic. A lower `group.mark_read` is ignored.
+
+`my_role` is `owner` | `admin` | `member`. `members` is the roster count. `leaves` is the leaf count. `agents` is the count of rows with `ai_flag: true`.
+
+## 3. Display
+
+`author.display`, `group.members[].display`, and `group.requests.list[].display` use the viewer's contact name when the anchor is a contact, otherwise `self_name`, otherwise null. `display_source` is `contact`, `self`, or null. `is_me` uses the local profile name and `display_source: self`. No directory fetch and no home-node profile fetch.
+
+`self_name` is UTF-8, NFC, at most 64 bytes after normalisation. C0, C1, U+202A–U+202E, and U+2066–U+2069 are removed. Empty after cleaning is absent. It is set in the join roster entry and replaced by a later `state profile` post from the same P. A post signed by another P is dropped. It is not a leaf credential.
+
+## 4. History row
+
+Common: `log_seq`, `appended_at`, `kind`.
+
+| kind | Fields |
+|---|---|
+| `text` \| `attachment` \| `card` | `post_id, author{anchor, display, display_source, ai_flag, is_me}, body, reply_to?, mentions[], attachments?[{attachment_id, name, mime, size, thumb, state: available\|expired}], state: visible\|deleted\|undecryptable` |
+| `membership` | `changes[{change: joined\|left\|removed\|banned\|role_changed\|device_added\|device_removed, anchor, display, display_source, ai_flag, is_me, role?}], by?` |
+| `settings` | `name?, approval?, by` — no `push` |
+| `void` | `voided_log_seq, epoch, by` |
+
+`by` is an Author `{anchor, display, display_source, ai_flag, is_me}`. It is omitted when the committer is the subject (`left`, own `device_added` / `device_removed`, `joined` by `own_device` / `rejoin`) or only the automatic admitter. It is present for `removed`, `banned`, `role_changed`, approval-on `joined`, `settings`, and `void`. Service rows have no `author`.
+
+Own unsent posts sit after the appended rows on the newest page, and on an `after_log_seq` page whose `more` is false. They are `{log_seq: null, appended_at: null, post_id, kind, author, body, reply_to?, mentions[], state: pending, send{state, params}}`. `rate_limited` and `failed` are not stored.
+
+`more` means more rows in the requested direction. A group leaves `group.list` when this device's leaf leaves. `group.info`, `group.history`, and `group.send` then return `not_member`.
+
+## 5. Send states
+
+| state | params |
+|---|---|
+| `sent` | `{log_seq}` |
+| `uploading` | `{}` |
+| `queued` | `{reason: catching_up \| host_unreachable \| fetching_tokens}` |
+| `delayed_privacy` | `{send_after, delay_s}` |
+| `rate_limited` | `{bucket: post\|commit\|attach, limit, remaining: 0, first_day, resets_at?}` |
+| `failed` | `{reason}` |
+
+`post_state` carries `log_seq` on the envelope only when `state` is `sent`. Groups under 50 leaves never return `delayed_privacy`. A `rate_limited` send is not stored and not retried.
+
+## 6. Join refusals
+
+`link_invalid` · `invite_expired{expired_at}` · `invite_invalid` · `group_full{leaf_cap: 3000}` · `queue_full` · `request_expired{expired_at}` · `already_member{group_id}` · `rate_limited{retry_after_s}`.
+
+`join_key_stale` is not a GUI value. The SDK re-seals by itself, at most three times, then `rate_limited{retry_after_s: 10}`. `invite_unknown`, `invite_used_up`, and `invite_revoked` are not returned; the host's single `invite_invalid` covers them. Pending reason is `awaiting_admin` or `awaiting_member_online`. `group_id` is always present on a join result. At most 100 local pending joins.
+
+## 7. Warnings
+
+`host_ip_visible{host_node}` · `admission_needs_online` · `fork_alarm{head_n}` · `undecryptable{count, from_log_seq}` · `rejoin_needed{reason: pruned|gate_rejected|apply_failed|welcome_expired|state_lost}` · `head_commit_rejected{log_seq}` · `host_unusual{kind: late_roll|late_reply}`.
+
+A non-admin commit that adds a waiting joiner is a gate refusal. Honest members do not raise `fork_alarm` for it.
+
+## 8. Event `group.event`
+
+Bus envelope `{seq, at, group_id, kind, …}`. Dedupe `(group_id, log_seq)` for appended rows, `post_id` for an unsent post. The engine payload stays nested.
+
+| kind | Payload |
+|---|---|
+| `post` | `post: {history row}`; the row's type is `post.kind` |
+| `post_state` | envelope `post_id, state, params`, and `log_seq` only when `sent` |
+| `post_deleted` | envelope `post_id, post_log_seq, log_seq` |
+| `membership` | `body: {changes[], by?}` |
+| `settings` | `body: {name?, approval?, by}` |
+| `void` | `body: {voided_log_seq, epoch, by}` |
+| `pending_join` | `body: {request_id, anchor, display, display_source, ai_flag, requested_at, expires_at}` |
+| `join_result` | `body: {request_id, group_id, state: joined\|refused, reason?, params?}` |
+| `catch_up` | `body: {state, done, total}` |
+| `warning` | `body: {code, params, cleared}` |
+| `read` | envelope `read_log_seq, unread, unread_mentions` |
+
+Removed event names: `group.changed`, `group.invitation`, `group.message.received`, `group.state.conflict`, `group.state.delivery_failed`.
+
+## 9. Error codes
+
+`not_member{group_id}` · `not_admin{required}` · `owner_protected` · `tier_unavailable{allowed}` · `group_full{leaf_cap}` · `paced{retry_at}` · `rate_limited{…}` · `rejoin_needed{reason}` · `too_large{max_bytes}` · `attachment_too_large{max_bytes}` · `too_many_attachments{max}` · `host_unreachable{retry_after_s?}` · `unknown_invite` · `request_not_found` · `message_not_found` · `not_author` · `void_not_head{head_log_seq}`. Field checks stay `ValidationFailed` / `InvalidArgument`. `group.invite.revoke` has no `not_admin`.

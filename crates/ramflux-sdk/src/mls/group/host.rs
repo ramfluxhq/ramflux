@@ -139,6 +139,7 @@ pub(crate) fn roster_plain(
     ai_flag: u8,
     role: u8,
     mention_key: &[u8; 32],
+    self_name: &[u8],
     member_proof: &[u8],
     key_ack: &[u8; 64],
 ) -> Vec<u8> {
@@ -147,6 +148,7 @@ pub(crate) fn roster_plain(
     put_var(&mut enc, credential);
     put_var(&mut enc, device_chain);
     enc.u8(ai_flag).u8(role).fixed(mention_key);
+    put_var(&mut enc, self_name);
     put_var(&mut enc, member_proof);
     let mut out = enc.finish();
     out.extend_from_slice(key_ack);
@@ -288,7 +290,8 @@ mod tests {
     #[test]
     fn roster_plain_ends_with_key_ack() {
         let ack = [0x5A; 64];
-        let plain = roster_plain(&[1; 32], b"cred", b"chain", 0, ROLE_MEMBER, &[2; 32], &[], &ack);
+        let plain =
+            roster_plain(&[1; 32], b"cred", b"chain", 0, ROLE_MEMBER, &[2; 32], b"ada", &[], &ack);
         let tail = plain.get(plain.len().saturating_sub(64)..).expect("test: roster has a suffix");
         assert_eq!(tail.len(), 64, "test: key_ack is 64 raw bytes, not a length-prefixed field");
         assert_eq!(tail, ack.as_slice(), "test: key_ack is the roster suffix");
