@@ -343,7 +343,7 @@ pub(super) const CONTACT_VERIFY_CAS_RESPONSE_TYPE: &str =
 pub(super) const CONTACT_VERIFY_CAS_DESCRIPTOR: &str =
     "fabd913fb438e9731585b825c5ef39e4f042952d5731b8d77f8f030cc3a942d0";
 /// Immutable product commit whose tree contains this CAS policy and descriptor.
-pub(super) const CONTACT_VERIFY_CAS_PRODUCT_PIN: &str = "5a19c7ac1d4ba27338bd7912d9e3509284007ef0";
+pub(super) const CONTACT_VERIFY_CAS_PRODUCT_PIN: &str = "43bcbd863e836f07a08da22e0812e73f90bd9fea";
 
 pub(super) fn loaded_cas_descriptor_matches(descriptor_hex: &str) -> bool {
     let mut rows = METHOD_POLICIES.iter().filter(|row| row.name == "contact.verify");
