@@ -570,7 +570,7 @@ impl RamfluxClient {
         match self.open_shared(remote, message) {
             Ok(opened) => {
                 #[cfg(test)]
-                self.remember_test_open(entry, message, &opened);
+                Self::remember_test_open(entry, message, &opened);
                 Ok(opened)
             }
             Err(error) => {
@@ -581,7 +581,7 @@ impl RamfluxClient {
                     "routed envelope decryption failed"
                 );
                 #[cfg(test)]
-                if let Some(opened) = self.recall_test_open(entry, message, allow_same, &error) {
+                if let Some(opened) = Self::recall_test_open(entry, message, allow_same, &error) {
                     return Ok(opened);
                 }
                 Err(error)
@@ -591,7 +591,6 @@ impl RamfluxClient {
 
     #[cfg(test)]
     fn remember_test_open(
-        &self,
         entry: &GatewayInboxEntry,
         message: &[u8],
         opened: &mls_channel::OpenedMessage,
@@ -609,7 +608,6 @@ impl RamfluxClient {
 
     #[cfg(test)]
     fn recall_test_open(
-        &self,
         entry: &GatewayInboxEntry,
         message: &[u8],
         allow_same: bool,

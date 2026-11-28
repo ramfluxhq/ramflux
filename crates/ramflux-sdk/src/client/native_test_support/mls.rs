@@ -114,8 +114,8 @@ fn ensure_pair(
         }
     };
     let expected = ExpectedPrincipals::dm(anchor_joiner, anchor_creator)?;
-    let joined = match join_welcome(joiner_runtime.mls(), &welcome, &expected) {
-        Ok(joined) => joined,
+    let admitted = match join_welcome(joiner_runtime.mls(), &welcome, &expected) {
+        Ok(admitted) => admitted,
         Err(error) => {
             abandon(creator_runtime.mls(), &group_id);
             abandon(joiner_runtime.mls(), &group_id);
@@ -123,8 +123,8 @@ fn ensure_pair(
         }
     };
     let creator_status = creator_runtime.mls().status(&group_id)?;
-    if creator_status.epoch != joined.epoch
-        || creator_status.leaves != joined.leaves
+    if creator_status.epoch != admitted.epoch
+        || creator_status.leaves != admitted.leaves
         || creator_status.leaves < 2
     {
         abandon(creator_runtime.mls(), &group_id);
@@ -133,7 +133,7 @@ fn ensure_pair(
             code: "internal",
             detail: format!(
                 "fixture group diverged: creator epoch {} leaves {}, joiner epoch {} leaves {}",
-                creator_status.epoch, creator_status.leaves, joined.epoch, joined.leaves
+                creator_status.epoch, creator_status.leaves, admitted.epoch, admitted.leaves
             ),
         });
     }
