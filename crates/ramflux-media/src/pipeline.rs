@@ -144,6 +144,17 @@ impl Outbound {
         Ok(relay::frame(&self.token, &packet))
     }
 
+    /// Drop encoder prediction so the next frame does not carry the previous
+    /// tone. RTP sequence and `SFrame` counters stay where they are.
+    ///
+    /// # Errors
+    ///
+    /// libopus refused to start a replacement encoder. The current one is kept.
+    pub fn reset_encoder(&mut self) -> Result<(), PipelineError> {
+        self.encoder = Encoder::new()?;
+        Ok(())
+    }
+
     /// A datagram that only keeps the relay binding alive (an empty
     /// packet: the peer drops it). `None` without a relay.
     #[must_use]

@@ -237,5 +237,6 @@ pub(crate) fn reconcile(account: &super::state::LocalBusAccountState) {
             .and_then(|metadata| metadata.session.call_session_generation.clone())
     });
     *account.client.media_connection_generation.borrow_mut() = current;
-    account.client.reconcile_in_process_media();
+    // A failed journal append leaves the mark unchanged, so the next reconcile retries it.
+    let _ = account.client.reconcile_in_process_media();
 }

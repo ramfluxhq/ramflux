@@ -42,6 +42,8 @@ impl BusStream for MemoryStream {
 
 pub(crate) struct LifecycleRequest {
     pub resume: bool,
+    /// Only check for live calls; no lifecycle change and no completion callback.
+    pub probe: bool,
     pub complete: Box<dyn FnOnce(bool, bool) + Send>,
     pub reply: std::sync::mpsc::SyncSender<Result<(), SdkError>>,
 }
@@ -82,8 +84,14 @@ pub(crate) async fn serve(
     let mut lease_error = None;
     let mut lease_poll = tokio::time::interval(super::session_lease::POLL);
     lease_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut media_tick = tokio::time::interval(crate::client::call::media_owner::MEDIA_TICK);
+    media_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
+            _ = media_tick.tick() => {
+                // A failed journal append keeps its mark, so the next tick retries the row.
+                let _ = supervisor.media_tick().await;
+            }
             _ = lease_poll.tick(), if supervisor.config.session_lease.is_some() => {
                 match super::session_lease::handoff_requested(&supervisor.config.data_root) {
                     Ok(false) => {},
@@ -158,6 +166,15 @@ async fn drive_lifecycle(
     request: Option<LifecycleRequest>,
 ) -> bool {
     let Some(request) = request else { return false };
+    if request.probe {
+        let result = match supervisor.live_call_busy().await {
+            Ok(true) => Err(super::background::live_call_refused()),
+            Ok(false) => Ok(()),
+            Err(error) => Err(error),
+        };
+        let _ = request.reply.send(result);
+        return true;
+    }
     let result = if request.resume {
         supervisor.resume_for_background().await
     } else {

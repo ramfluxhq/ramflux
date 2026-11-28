@@ -131,6 +131,18 @@ impl Authorization {
         true
     }
 
+    /// Close audio and advance the I/O generation even when audio was already inactive.
+    /// Used when the host's applied route changes: every frame of the old generation is stale.
+    /// Video authority is left as it is: a route change is an audio fence.
+    pub fn rotate(&self) {
+        let mut state = self.lock();
+        state.audio_active = false;
+        match state.generation.checked_add(1) {
+            Some(next) => state.generation = next,
+            None => state.retired = true,
+        }
+    }
+
     /// Sets video authority. Refused once the gate is closed or retired. A
     /// video change never bumps the generation or touches audio.
     pub fn activate_video(&self, active: bool) -> bool {

@@ -39,7 +39,7 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 /// The commit the binary must report (`GET /api/capabilities` `commit`).
-const PIN: &str = "aa1110ddbd5c3d454e3d9cb194af0603a9a75843";
+const PIN: &str = "5ac8b09a6df002014072c0de5f202ed932b0403c";
 /// Overall deadline of one contract test.
 const TEST_DEADLINE: Duration = Duration::from_secs(600);
 /// Deadline of one wait (readiness, pairing code, hot reload).
@@ -875,7 +875,7 @@ async fn k_ac2_no_credential_store_then_reload() {
 /// `RateLimited` with the body's `retry_after_ms`; the raw answer carries the documented
 /// `Retry-After` header as well. The limit is 60 requests a minute, so the probe makes at most
 /// `PROBE_LIMIT` calls. Authenticated requests are limited only when
-/// `gateway.api_rate_limit_authenticated` is set (PRX aa1110ddb).
+/// `gateway.api_rate_limit_authenticated` is set (PRX 5ac8b09a6).
 #[tokio::test]
 #[ignore = "needs RAMFLUX_PRX_BIN: a prx binary built at the pinned commit"]
 async fn k_ac2_12_rate_limit_is_coded() {
