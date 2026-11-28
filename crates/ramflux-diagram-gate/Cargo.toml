@@ -1,0 +1,22 @@
+[package]
+name = "ramflux-diagram-gate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Size-gate probe that links one flowchart layout and one mindmap layout."
+
+[dependencies]
+# Published merman 0.11.0 has no `layout-dagre` feature. Dagre is the in-tree
+# layout in merman-render (`src/dagre`), used when `layout-elk` is off.
+# `layout-elk` pulls merman-layout-elk. `math` pulls ratex-font.
+# Both stay off. `layout-cytoscape` stays off so manatee is not required.
+merman = { version = "=0.11.0", default-features = false, features = [
+    "svg",
+    "diagram-flowchart",
+    "diagram-mindmap",
+] }
+
+[lints]
+workspace = true

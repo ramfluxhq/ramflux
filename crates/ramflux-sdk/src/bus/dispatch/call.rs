@@ -207,8 +207,8 @@ fn media(account: &mut LocalBusAccountState, id: &str) -> Result<LocalBusDispatc
     let receive = c.receive_key.as_ref().ok_or_else(|| invalid("receive key unavailable"))?;
     let outgoing = c.local == c.caller;
     let value = json!({"relay":{"endpoint":allocation.endpoint,"token":allocation.token,"rebind_key":allocation.rebind_key,"lease_id":allocation.lease_id,"side":allocation.side},
-        "sframe":{"cipher_suite":5,"send":{"kid":u64::from(!outgoing),"base_key":ramflux_protocol::encode_base64url(c.send_key.as_ref())},
-        "receive":{"kid":u64::from(outgoing),"base_key":ramflux_protocol::encode_base64url(receive.as_ref())}}});
+        "sframe":{"cipher_suite":5,"send":{"kid":u64::from(!outgoing),"base_key":ramflux_protocol::encode_base64url(AsRef::<[u8]>::as_ref(&c.send_key))},
+        "receive":{"kid":u64::from(outgoing),"base_key":ramflux_protocol::encode_base64url(AsRef::<[u8]>::as_ref(receive))}}});
     // This contract's client always restarts at counter zero. Never return a used key twice.
     c.media_taken = true;
     Ok(local_bus_ok(value))

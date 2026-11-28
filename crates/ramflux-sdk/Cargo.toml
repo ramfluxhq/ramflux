@@ -28,7 +28,7 @@ itest-identity-proof = []
 itest-short-layer-lease = []
 c-abi = ["dep:ramflux-client-model"]
 # Bundle the independently versioned renderer into this same Rust library.
-card-runtime = ["c-abi", "dep:ramflux-card", "ramflux-card/c-abi"]
+card-runtime = ["c-abi", "dep:ramflux-card", "ramflux-card/c-abi", "dep:ramflux-diagram-gate"]
 # Read-only introspection for realnet integration tests (T21-A2a / CTRL-028). Never enabled by
 # production binaries; exposes recv-commit checkpoints/cursor as evidence, no control or mutation.
 itest-fingerprint = ["ramflux-transport/itest-fingerprint"]
@@ -57,6 +57,7 @@ durability-test-hooks = ["ramflux-storage/durability-test-hooks"]
 bytes.workspace = true
 ramflux-client-model = { workspace = true, optional = true }
 ramflux-card = { workspace = true, optional = true }
+ramflux-diagram-gate = { workspace = true, optional = true }
 ed25519-dalek.workspace = true
 prost.workspace = true
 prost-reflect = "=0.16.5"

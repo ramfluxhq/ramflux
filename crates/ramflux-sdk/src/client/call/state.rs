@@ -144,8 +144,9 @@ impl LiveCall {
         call.invited = invited;
         for peer in call.invited.clone() {
             let key = Zeroizing::new(ramflux_crypto::random_32()?);
-            let body =
-                CallAction::Invite { base_key: ramflux_protocol::encode_base64url(key.as_ref()) };
+            let body = CallAction::Invite {
+                base_key: ramflux_protocol::encode_base64url(AsRef::<[u8]>::as_ref(&key)),
+            };
             call.offer_keys.insert(peer.clone(), key);
             let mut control = call.control(body, now)?;
             control.callee = peer;
@@ -455,7 +456,7 @@ impl LiveCall {
         }
         let answer = self.control(
             CallAction::Answer {
-                base_key: ramflux_protocol::encode_base64url(self.send_key.as_ref()),
+                base_key: ramflux_protocol::encode_base64url(AsRef::<[u8]>::as_ref(&self.send_key)),
             },
             now,
         )?;

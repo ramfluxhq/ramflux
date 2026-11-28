@@ -43,6 +43,8 @@ pub mod bindings;
 mod bus;
 #[cfg(feature = "c-abi")]
 pub mod c_abi;
+#[cfg(feature = "card-runtime")]
+pub mod diagram_gate;
 mod client;
 pub mod mls;
 #[cfg(all(feature = "diag-realrun", ramflux_production))]

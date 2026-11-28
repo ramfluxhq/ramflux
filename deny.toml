@@ -51,6 +51,10 @@ deny = [
     # exception when changing the locked rusqlite/libsqlite3-sys crypto backend.
     # https://embarkstudios.github.io/cargo-deny/checks/bans/cfg.html#the-wrappers-field-optional
     { name = "openssl-sys", wrappers = ["libsqlite3-sys"] },
+    # Diagram beta keeps in-tree dagre. These crates are the ELK and math closures.
+    { name = "merman-elk-layered" },
+    { name = "merman-layout-elk" },
+    { name = "ratex-font" },
 ]
 
 [sources]
