@@ -19,6 +19,8 @@ pub const KIND_FRIEND_LINK: &str = "friend_link";
 pub const BLOCK_SYNC_PENDING_KEY: &str = "block_sync/pending";
 /// Bounded wait for a live sibling to answer after a restore (seconds).
 pub const BLOCK_SYNC_WINDOW_SECS: i64 = 3600;
+/// Maximum block decisions read or carried in one own-device snapshot.
+pub const MAX_BLOCK_DECISIONS: usize = 65_536;
 
 /// One replicated block or unblock decision.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -78,9 +80,11 @@ impl AccountDb {
         Ok(self.connection.call(|db| {
             let mut records = Vec::new();
             let mut requests = db.prepare(
-                "SELECT root,state,counter,device_id,decided_at FROM contact_request_decision WHERE state IN ('blocked','lifted') ORDER BY root",
+                "SELECT root,state,counter,device_id,decided_at FROM contact_request_decision WHERE state IN ('blocked','lifted') ORDER BY root LIMIT ?1",
             )?;
-            for row in requests.query_map([], |r| {
+            let limit = i64::try_from(MAX_BLOCK_DECISIONS)
+                .map_err(|_| rusqlite::Error::InvalidQuery)?.saturating_add(1);
+            for row in requests.query_map([limit], |r| {
                 Ok(BlockDecisionRecord {
                     kind: KIND_CONTACT_REQUEST.to_owned(),
                     root: r.get(0)?,
@@ -90,12 +94,15 @@ impl AccountDb {
                     decided_at: r.get(4)?,
                 })
             })? {
+                if records.len() >= MAX_BLOCK_DECISIONS {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
                 records.push(row?);
             }
             let mut links = db.prepare(
-                "SELECT link_id,state,counter,device_id,decided_at FROM contact_link_decision WHERE state IN ('blocked','lifted') ORDER BY link_id",
+                "SELECT link_id,state,counter,device_id,decided_at FROM contact_link_decision WHERE state IN ('blocked','lifted') ORDER BY link_id LIMIT ?1",
             )?;
-            for row in links.query_map([], |r| {
+            for row in links.query_map([limit], |r| {
                 Ok(BlockDecisionRecord {
                     kind: KIND_FRIEND_LINK.to_owned(),
                     root: r.get(0)?,
@@ -105,6 +112,9 @@ impl AccountDb {
                     decided_at: r.get(4)?,
                 })
             })? {
+                if records.len() >= MAX_BLOCK_DECISIONS {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
                 records.push(row?);
             }
             Ok(records)
@@ -169,7 +179,9 @@ impl AccountDb {
             )
             .optional()?;
         Ok(match until {
-            Some(text) => text.trim().parse::<i64>().is_ok_and(|until| now < until),
+            Some(text) => {
+                now < text.trim().parse::<i64>().map_err(|_| StorageError::AuthorizationRejected)?
+            }
             None => false,
         })
     }
@@ -193,8 +205,17 @@ fn apply_request_decision(db: &Connection, record: &BlockDecisionRecord) -> rusq
             "INSERT INTO contact_request_fence(root,state,until) VALUES(?1,'blocked',0) ON CONFLICT(root) DO UPDATE SET state=excluded.state,until=excluded.until",
             params![record.root],
         )?;
+        db.execute(
+            "UPDATE contact_request_projection SET state='blocked',updated_at=?2 WHERE contact_identity_commitment=?1 AND direction='inbound'",
+            params![record.root, record.decided_at / 1_000],
+        )?;
     } else {
         db.execute("DELETE FROM contact_request_fence WHERE root=?1", params![record.root])?;
+        // A lift permits a fresh request; it does not accept a previously blocked request.
+        db.execute(
+            "UPDATE contact_request_projection SET state='expired',updated_at=?2 WHERE contact_identity_commitment=?1 AND direction='inbound' AND state='blocked'",
+            params![record.root, record.decided_at / 1_000],
+        )?;
     }
     db.execute(
         "INSERT INTO contact_request_decision(root,state,decided_at,counter,device_id) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(root) DO UPDATE SET state=excluded.state,decided_at=excluded.decided_at,counter=excluded.counter,device_id=excluded.device_id",

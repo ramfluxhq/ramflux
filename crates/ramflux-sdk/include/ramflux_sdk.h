@@ -219,6 +219,35 @@ typedef int32_t (*CredentialProviderCallback)(const uint8_t*,
                                               size_t*,
                                               void*);
 
+/*
+ Metadata of one access unit. `struct_size` is `size_of` of this struct.
+ Flags: bit 0 IDR, bit 1 parameter sets. `rotation` is quarter turns, `0..=3`.
+ */
+struct RamfluxV2VideoFrame {
+  uint32_t struct_size;
+  uint32_t version;
+  uint64_t frame_id;
+  uint64_t pts_us;
+  uint32_t track_revision;
+  uint32_t config_revision;
+  uint16_t rotation;
+  uint16_t flags;
+  /*
+   Must be zero. Keeps the header a multiple of its alignment.
+   */
+  uint32_t reserved;
+};
+
+/*
+ Redacted video status. The itest feeder counters are not here.
+ */
+struct RamfluxV2VideoStatus {
+  uint32_t struct_size;
+  uint32_t video_target_bps;
+  uint32_t keyframe_request_revision;
+  uint32_t keyframe_ack_revision;
+};
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
@@ -298,6 +327,29 @@ int32_t ramflux_client_put_object(struct RamfluxClient *client,
                                   size_t request_json_len,
                                   uint64_t *out_operation_id,
                                   struct RamfluxBuffer **out_error_json);
+
+/*
+ Starts the process sink. The config carries the C-1 keys plus `dir`, the data root
+ that holds `diag/`. Idempotent for the same policy.
+ */
+int32_t ramflux_v2_diag_init(const uint8_t *config_json, size_t len);
+
+/*
+ Writes one host record (`ui` or `bridge` layer) through the sink. With no sink open the
+ record is dropped and the call succeeds: diagnostics never fail the application.
+ */
+int32_t ramflux_v2_diag_write(const uint8_t *record_json, size_t len);
+
+/*
+ Flushes the process sink to disk. Blocks at most five seconds (see `Session::flush`).
+ */
+int32_t ramflux_v2_diag_flush(void);
+
+/*
+ Sets the verbose window. `debug` and `trace` need `until_ms` within the next 24 hours;
+ `error`, `warn` and `info` return to the configured level.
+ */
+int32_t ramflux_v2_diag_set_level(const char *level, uint64_t until_ms);
 
 /*
  Return ABI v2 metadata, descriptor fingerprint, limits and the operation inventory.
@@ -456,6 +508,35 @@ int32_t ramflux_v2_set_host_credential_provider(uint64_t handle,
 int32_t ramflux_v2_diag_support_key(struct RamfluxBuffer **out);
 
 /*
+ Capture one 20 ms frame of host PCM. Input is never altered.
+ Callback touches: slot atomics, capture ring atomics and counters. No allocation, lock,
+ registry, log, I/O, codec or wait.
+ Threading (SPSC): at most one thread may call capture at a time for a given `media_token`.
+ Capture and render may run concurrently with each other. Concurrent capture calls can
+ overwrite a slot and garble a frame; memory stays safe.
+ Returns 0, or 1 (shape/token/generation), 12 (closed gate), 15 (capture ring full), 26 (closed).
+ */
+int32_t ramflux_v2_media_capture(uint64_t client,
+                                 uint64_t media_token,
+                                 uint64_t io_generation,
+                                 const int16_t *pcm,
+                                 size_t samples);
+
+/*
+ Render one 20 ms frame into host memory. Underrun is zero-filled success (0).
+ Threading (SPSC): at most one thread may call render at a time for a given `media_token`.
+ Render and capture may run concurrently with each other.
+ Callback touches: slot atomics, render ring atomics and counters, and the lent buffer only.
+ No allocation, lock, registry, log, I/O, codec or wait. Every failure with a valid buffer
+ zero-fills it; an invalid buffer is left untouched.
+ */
+int32_t ramflux_v2_media_render(uint64_t client,
+                                uint64_t media_token,
+                                uint64_t io_generation,
+                                int16_t *pcm,
+                                size_t samples);
+
+/*
  Read one committed account snapshot. Does not start a supervisor or take a writer lease.
 
  Config is `{data_root, account_id}`. The host supplies the shared OS custody provider.
@@ -477,7 +558,12 @@ int32_t ramflux_v2_shared_snapshot(const uint8_t *config,
  A release failure rolls back parked files and returns `StorageFailed` (8).
  Diagnostics contain `SuspendFailed` and `suspend_release_failed` or `suspend_rollback_failed`.
  Call resume after any failure, then reopen the event subscription from its cursor.
- Call off the UI thread. A killed process is a cold start and must unlock again.
+ A live or pending call in any account is probed before anything is cancelled or parked and
+ returns `AccountBusy` (18) from that probe. Known race: a call admitted after the probe and
+ before the file release is refused by the release and returns `AccountBusy` (18) after the
+ rollback, so operations cancelled in that window are lost and the event subscription must be
+ reopened from its cursor after any 18. Idle suspend is unchanged. Call off the UI thread. A
+ killed process is a cold start and must unlock again.
  */
 int32_t ramflux_v2_client_suspend(uint64_t handle);
 
@@ -490,7 +576,45 @@ int32_t ramflux_v2_client_suspend(uint64_t handle);
 int32_t ramflux_v2_client_resume(uint64_t handle);
 
 /*
- Fetch one encrypted inbox page for one existing account without opening a full client.
+ Copy one AVCC access unit into the live in-process engine.
+ An IDR acknowledges the peer's current keyframe request.
+ Returns 0, or 1 for a bad buffer, 12 when the account cannot use the engine.
+ */
+int32_t ramflux_v2_video_submit(uint64_t client,
+                                const uint8_t *account,
+                                size_t account_len,
+                                const uint8_t *call_id,
+                                size_t call_len,
+                                const struct RamfluxV2VideoFrame *frame,
+                                const uint8_t *au,
+                                size_t au_len);
+
+/*
+ Copy one complete access unit out. `written` is 0 when none is waiting; the buffer is unchanged.
+ A unit larger than `capacity` stays queued and returns 1.
+ */
+int32_t ramflux_v2_video_take(uint64_t client,
+                              const uint8_t *account,
+                              size_t account_len,
+                              const uint8_t *call_id,
+                              size_t call_len,
+                              struct RamfluxV2VideoFrame *frame,
+                              uint8_t *au,
+                              size_t capacity,
+                              size_t *written);
+
+/*
+ Copy `video_target_bps`, the peer's keyframe request, and this side's ack.
+ */
+int32_t ramflux_v2_video_status(uint64_t client,
+                                const uint8_t *account,
+                                size_t account_len,
+                                const uint8_t *call_id,
+                                size_t call_len,
+                                struct RamfluxV2VideoStatus *out);
+
+/*
+ Fetch and durably apply one inbox page, then ACK, without opening a full client.
  Config: `{data_root,account_id,deadline_ms,lease_wait_ms?}`; `deadline_ms` is absolute Unix
  milliseconds as a decimal string. Budget is capped at 20s; lease wait defaults to 50ms
  and cannot exceed 5s or the remaining deadline. Invoke off the UI thread.
@@ -498,7 +622,9 @@ int32_t ramflux_v2_client_resume(uint64_t handle);
  Supply the same ABI-v1 custody provider as the app; callbacks must return promptly.
  On status 0, JSON has outcome fetched/busy/locked/deadline; fetched items contain only
  `envelope_id` and decimal-string `inbox_seq`. Empty items means no pending page.
- Fetched means transport receipt, not durable application, ACK or a notification result.
+ Entries use ordinary fenced receive policy: terminal application/refusal or durable hold.
+ Only committed terminal intents are acknowledged; uncertain ACKs remain durable for replay.
+ Deadline/error may follow partial durable progress. Fetched is not a notification result.
  No couriers, subscriptions, media, card runtime or downloads are started. No account code
  is checked and an explicitly locked account stays locked. Network/auth failures retain
  ordinary nonzero SDK statuses and leave output null. Free with `ramflux_v2_buffer_free`.

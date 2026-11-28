@@ -49,6 +49,7 @@ impl AccountDb {
                 state.as_str()
             } else {
                 db.execute("DELETE FROM contact_request_fence WHERE root=?1", [&root])?;
+                db.execute("UPDATE contact_request_projection SET state='expired' WHERE contact_identity_commitment=?1 AND direction='inbound' AND state='blocked'", [&root])?;
                 "lifted"
             };
             let counter = next_block_counter(db)?;

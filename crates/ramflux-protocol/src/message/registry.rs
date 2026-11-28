@@ -12,7 +12,7 @@ use prost_reflect::{DescriptorPool, MessageDescriptor};
 use std::{collections::BTreeMap, sync::OnceLock};
 
 /// Highest application layer implemented by this schema stage.
-pub const COMPILED_LAYER: u32 = 5;
+pub const COMPILED_LAYER: u32 = 6;
 /// Admitted schema floor; declaration freshness cannot lower it.
 pub const PROFILE_FLOOR: u32 = 3;
 /// Permanently withdrawn kind numbers.
@@ -95,8 +95,8 @@ pub struct ControlBinding {
     /// Exact payload descriptor name.
     pub body: &'static str,
 }
-/// Exact section 3.2 operation/payload map, all first introduced at layer 1.
-pub const CONTROLS: [ControlBinding; 18] = [
+/// Exact operation/payload map; field introductions are declared in `FIELD_LAYERS`.
+pub const CONTROLS: [ControlBinding; 19] = [
     ControlBinding { operation: 1, tag: 16, body: "PairReset" },
     ControlBinding { operation: 2, tag: 17, body: "PairResetAck" },
     ControlBinding { operation: 3, tag: 18, body: "ContactControl" },
@@ -114,7 +114,8 @@ pub const CONTROLS: [ControlBinding; 18] = [
     ControlBinding { operation: 15, tag: 30, body: "OwnMessageCopy" },
     ControlBinding { operation: 16, tag: 31, body: "FriendControl" },
     ControlBinding { operation: 17, tag: 32, body: "AgentHostPacket" },
-    ControlBinding { operation: 18, tag: 33, body: "BlockDecisionSync" },
+    ControlBinding { operation: 18, tag: 34, body: "OwnLayerRenewal" },
+    ControlBinding { operation: 19, tag: 33, body: "BlockDecisionSync" },
 ];
 
 /// Immutable descriptor shared by scanners and operation/field consumers.

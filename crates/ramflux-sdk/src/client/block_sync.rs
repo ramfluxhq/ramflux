@@ -9,6 +9,8 @@
 //! A receiver authorizes the sender (own root, current device epoch) and applies each decision by
 //! the storage ordering `(counter, device_id, state rank)`. No new key and no clear text reach
 //! the home.
+mod bootstrap;
+
 use crate::bus::own_device_copy;
 use crate::client::generated_control::control_from_payload;
 use crate::client::identity_authority::HeadUse;
@@ -24,7 +26,7 @@ const SEND_DOMAIN: &str = "ramflux.sdk.block_decision_sync.v1";
 /// Conversation scope prefix of the block-set packets (one per owner root).
 const SCOPE_PREFIX: &str = "block-sync:";
 /// Upper bound on decisions in one packet; a larger set is refused, never truncated.
-pub(crate) const MAX_BLOCK_DECISIONS: usize = 65_536;
+pub(crate) use ramflux_storage::MAX_BLOCK_DECISIONS;
 
 fn refused(reason: &str) -> SdkError {
     SdkError::GeneratedRefused { code: GeneratedRefusalCode::Content, reason: reason.into() }
@@ -58,13 +60,11 @@ fn from_proto(decision: &g::BlockDecision) -> Result<BlockDecisionRecord, SdkErr
 
 impl RamfluxClient {
     /// Stages the full block set for the other devices of this root (after a local block or
-    /// unblock). An empty set stages nothing.
+    /// unblock).
     /// # Errors
     /// Refuses a missing owner or device, an oversized set, or a failed stage.
     pub(crate) fn stage_block_decisions(&self, now: i64) -> Result<(), SdkError> {
-        let Some((scope, body)) = self.block_set_body()? else {
-            return Ok(());
-        };
+        let (scope, body) = self.block_set_body()?;
         let id = ramflux_protocol::hash_base64url(SEND_DOMAIN, &body);
         own_device_copy::stage(
             self,
@@ -81,7 +81,7 @@ impl RamfluxClient {
     }
 
     /// Stages the full block set to one sibling only: the pairing backfill of a new device,
-    /// sent after its add-device history transfer. An empty set stages nothing.
+    /// sent independently of its history transfer. Empty sets acknowledge synchronization too.
     /// # Errors
     /// As `stage_block_decisions`, and a target outside this root.
     pub(crate) fn stage_block_decisions_to(
@@ -89,10 +89,18 @@ impl RamfluxClient {
         target: &ramflux_crypto::RootQualifiedDeviceRef,
         now: i64,
     ) -> Result<(), SdkError> {
-        let Some((scope, body)) = self.block_set_body()? else {
-            return Ok(());
-        };
-        let id = ramflux_protocol::hash_base64url(SEND_DOMAIN, &body);
+        let (scope, body) = self.block_set_body()?;
+        // Queue identity includes both certified incarnations. A previous successful fan-out
+        // must not suppress a new sibling or a restored device retaining the same device id.
+        let id = ramflux_protocol::hash_base64url(
+            SEND_DOMAIN,
+            &ramflux_protocol::canonical_json_bytes(&(
+                &body,
+                target.root_commitment(),
+                target.device_id(),
+                self.device_epoch_of(target)?,
+            ))?,
+        );
         own_device_copy::stage_to(
             self,
             OwnMessageInput {
@@ -107,12 +115,9 @@ impl RamfluxClient {
         )
     }
 
-    /// The encoded block-set control with its conversation scope, or `None` when empty.
-    fn block_set_body(&self) -> Result<Option<(String, Vec<u8>)>, SdkError> {
+    /// The encoded block-set control with its conversation scope, including empty sets.
+    fn block_set_body(&self) -> Result<(String, Vec<u8>), SdkError> {
         let records = self.account_db()?.block_decision_records()?;
-        if records.is_empty() {
-            return Ok(None);
-        }
         if records.len() > MAX_BLOCK_DECISIONS {
             return Err(refused("block set too large"));
         }
@@ -129,7 +134,7 @@ impl RamfluxClient {
             decisions,
         };
         let body = control_from_payload(g::control::Payload::BlockSync(packet))?.encode_to_vec();
-        Ok(Some((format!("{SCOPE_PREFIX}{owner}"), body)))
+        Ok((format!("{SCOPE_PREFIX}{owner}"), body))
     }
 
     /// Receive authorization of one `BlockDecisionSync`: the sender must be an authenticated
@@ -151,6 +156,16 @@ impl RamfluxClient {
             || declared.device_id != source.device_id()
         {
             return Err(refused("block sync endpoints do not match the authenticated device"));
+        }
+        let local = self.owned_device_identity()?;
+        if source == local {
+            return Err(refused("block sync requires a sibling"));
+        }
+        for device in [&source, &local] {
+            self.require_native_operation(
+                device,
+                crate::client::identity_authority::NativeOperation::Sync,
+            )?;
         }
         if self.device_epoch_of(&source)? != declared.device_epoch {
             return Err(refused("block sync device epoch is not current"));

@@ -39,6 +39,9 @@ struct Registry {
 }
 static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registry::default()));
 
+/// Video frame exports are minor 1. A host that requires a later minor is refused.
+const ABI_V2_MINOR: u32 = 1;
+
 #[derive(zeroize::ZeroizeOnDrop)]
 pub(super) struct Config {
     #[zeroize(skip)]
@@ -47,6 +50,7 @@ pub(super) struct Config {
     pub(super) username_directory: Option<ramflux_protocol::username_directory::NativeDirectoryPin>,
     #[zeroize(skip)]
     pub(super) session_lease: Option<(crate::SessionLeasePriority, u64)>,
+    pub(super) resume_wait_ms: Option<u64>,
     pub(super) allow_raw_messages: bool,
     pub(super) allow_secret_exports: bool,
     pub(super) data_root: String,
@@ -61,6 +65,8 @@ struct Request {
     /// Required absolute Unix milliseconds. The bridge never fabricates a mutation key.
     deadline_ms: u64,
     operation_id: Option<String>,
+    /// Optional caller trace id (C-8); the SDK creates one when absent.
+    trace_id: Option<String>,
 }
 
 impl Drop for Request {
@@ -173,6 +179,12 @@ pub(super) fn call(action: impl FnOnce() -> Result<(), CAbiError>) -> i32 {
             code
         }
         Err(payload) => {
+            // The diagnostic write is guarded too: nothing may unwind across the C boundary.
+            if let Err(inner) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                crate::diag::events::panic_caught,
+            )) {
+                std::mem::forget(inner);
+            }
             // Arbitrary panic payload destructors may panic again. Never unwind from this boundary.
             std::mem::forget(payload);
             RamfluxErrorCode::PanicAborted as i32
@@ -208,13 +220,13 @@ pub extern "C" fn ramflux_v2_negotiate(
 ) -> i32 {
     call(|| {
         super::super::clear_out_ptr(out)?;
-        if major != 2 || min_minor > 0 {
+        if major != 2 || min_minor > ABI_V2_MINOR {
             return Err(CAbiError::new(RamfluxErrorCode::UnsupportedVersion, "unsupported ABI"));
         }
         super::buffer::write_json_buffer(
             out,
             &json!({
-                "abi_major":2,"abi_minor":0,"bus_protocol":"ramflux.local_bus.v1",
+                "abi_major":2,"abi_minor":ABI_V2_MINOR,"bus_protocol":"ramflux.local_bus.v1",
                 "message_schema_generation":ramflux_protocol::schema_profile::ACTIVE_STORAGE_GENERATION,
                 "message_descriptor_blake3":blake3::hash(crate::message::FILE_DESCRIPTOR_SET).to_hex().to_string(),
                 "max_frame_bytes":MAX_FRAME_BYTES,"max_operations":MAX_OPERATIONS,
@@ -222,6 +234,7 @@ pub extern "C" fn ramflux_v2_negotiate(
                 "methods":crate::bus::inprocess::method_names().into_iter().filter(|name| super::method_policy::allowed(name)).collect::<Vec<_>>(),
             "method_policy":super::method_policy::manifest(),
                 "card_runtime":super::card::metadata(),
+                "voice_media":super::media::voice_media_capability(),
             }),
         )
     })
@@ -317,6 +330,7 @@ fn open_inner(
         id
     };
     let _opening = Opening(candidate_root.clone());
+    let opened_at = std::time::Instant::now();
     let diagnostics = crate::diag::start(&candidate_root, config.diag.clone())
         .map_err(|e| super::super::map_sdk_error(&e))?;
     let mut bus = LocalBusConfig::in_process(
@@ -325,6 +339,9 @@ fn open_inner(
     );
     if let Some((priority, wait_ms)) = config.session_lease {
         bus = bus.with_session_lease(priority, std::time::Duration::from_millis(wait_ms));
+    }
+    if let Some(wait_ms) = config.resume_wait_ms {
+        bus = bus.with_resume_wait(std::time::Duration::from_millis(wait_ms));
     }
     bus.builtin_nodes = std::mem::take(&mut config.builtin_nodes)
         .into_iter()
@@ -344,6 +361,10 @@ fn open_inner(
         .allow_secret_exports
         .store(config.allow_secret_exports, std::sync::atomic::Ordering::Release);
     registry.clients.insert(id, client);
+    crate::diag::events::account_event(
+        "account.open.end",
+        serde_json::json!({"result": "ok", "duration_ms": crate::diag::events::elapsed_ms(opened_at)}),
+    );
     write_handle(out_client, id)
 }
 
@@ -405,6 +426,7 @@ pub(super) fn register_test_client(client: Arc<Client>) -> u64 {
 
 fn reject_request_shape(request: &Request) -> Result<(), CAbiError> {
     if request.method.contains("itest")
+        || request.method.starts_with("debug.")
         || request.method.is_empty()
         || request.method.len() > 128
         || request.sdk_api.len() > 128
@@ -475,6 +497,7 @@ pub extern "C" fn ramflux_v2_execute(
             request.account_id.as_deref(),
         )
         .map_err(|_| internal())?;
+        let trace_id = request.trace_id.take().unwrap_or_else(crate::diag::events::new_cid);
         let mut frame = LocalBusFrame::request(
             id.to_string(),
             request.account_id.take(),
@@ -484,18 +507,24 @@ pub extern "C" fn ramflux_v2_execute(
         );
         frame.deadline_ms = Some(request.deadline_ms);
         frame.operation_id = request.operation_id.take();
+        frame.trace_id = Some(trace_id.clone());
         let bytes = crate::bus::inprocess::encode_request(frame);
         let bytes =
             zeroize::Zeroizing::new(bytes.map_err(|error| super::super::map_sdk_error(&error))?);
         let operation = Arc::new(Operation::default());
-        operation.state.lock().map_err(|_| internal())?.access = access;
-        operation.state.lock().map_err(|_| internal())?.kind = if subscription {
-            OperationKind::Subscription
-        } else if frame_method_close {
-            OperationKind::SubscriptionClose
-        } else {
-            OperationKind::Request
-        };
+        {
+            let mut state = operation.state.lock().map_err(|_| internal())?;
+            state.access = access;
+            state.trace_id = Some(trace_id);
+            if attended_method == "call.media.open" {
+                state.media_client = Some(handle);
+            }
+            state.kind = match (subscription, frame_method_close) {
+                (true, _) => OperationKind::Subscription,
+                (_, true) => OperationKind::SubscriptionClose,
+                _ => OperationKind::Request,
+            };
+        }
         let mut operations = client.shared.operations.lock().map_err(|_| internal())?;
         if client.shared.suspended.load(std::sync::atomic::Ordering::Acquire) {
             return Err(CAbiError::with_status(RamfluxV2Status::Suspended as i32, "suspended"));
@@ -726,6 +755,20 @@ pub(super) fn failure(status: RamfluxV2Status, effects: &str) -> serde_json::Val
     json!({"code":status as i32,"effects":effects})
 }
 
+/// Typed card session refusals (`card_session_*`) and the resident-VM cap `card_limit_exceeded`.
+fn is_card_code(name: &str) -> bool {
+    matches!(
+        name,
+        "card_session_expired"
+            | "card_session_inactive"
+            | "card_session_limit"
+            | "card_session_refused"
+            | "card_session_stale"
+            | "card_session_busy"
+            | "card_limit_exceeded"
+    )
+}
+
 pub(super) fn error_code(name: &str) -> i32 {
     use RamfluxErrorCode as E;
     match name {
@@ -777,6 +820,7 @@ pub(super) fn error_code(name: &str) -> i32 {
         | "cancelled"
         | "retirement_pending"
         | "large_attachments" => E::InvalidArgument as i32,
+        name if is_card_code(name) => E::InvalidArgument as i32,
         "InvalidCanonicalJson" => E::InvalidCanonicalJson as i32,
         "UnsupportedVersion"
         | "AccountSchemaTooNew"
@@ -784,7 +828,7 @@ pub(super) fn error_code(name: &str) -> i32 {
         | "manifest_unavailable"
         | "unsupported_platform" => E::UnsupportedVersion as i32,
         name if super::native_error::auth_failure(name) => E::AuthFailed as i32,
-        "CapabilityRejected" => E::CapabilityRejected as i32,
+        "CapabilityRejected" | "push_route_refused" => E::CapabilityRejected as i32,
         "ReplayRejected" | "ReplayMismatch" => E::ReplayRejected as i32,
         "McpGrantRejected" => E::McpGrantRejected as i32,
         "ObjectTransferFailed" => E::ObjectTransferFailed as i32,
@@ -804,11 +848,14 @@ pub(super) fn error_code(name: &str) -> i32 {
         | "runtime_stale" => E::TransportUnavailable as i32,
         "Timeout" | "DeadlineExceeded" => E::Timeout as i32,
         "PermissionDenied"
+        | "UnlockAttemptsExhausted"
         | "authorization_rejected"
         | "not_authorized"
         | "desktop_required"
         | "ancestor_rejected" => E::PermissionDenied as i32,
-        "RateLimited" | "rate_limited" | "Busy" | "quota_exceeded" => E::RateLimited as i32,
+        "RateLimited" | "UnlockRetryLater" | "rate_limited" | "Busy" | "quota_exceeded" => {
+            E::RateLimited as i32
+        }
         "AccountBusy" | "DataRootInUse" | "account_busy" | "SessionLeaseBusy" => {
             E::AccountBusy as i32
         }
@@ -955,8 +1002,12 @@ impl super::input::Decode for Request {
         use super::input as i;
         i::object(
             value,
-            &["account_id", "sdk_api", "method", "body", "deadline_ms", "operation_id"],
+            &["account_id", "sdk_api", "method", "body", "deadline_ms", "operation_id", "trace_id"],
         )?;
+        let trace = i::optional(value, "trace_id")?;
+        if trace.is_some_and(|id| !crate::diag::events::valid_trace_id(id)) {
+            return Err(i::invalid());
+        }
         let account = i::optional(value, "account_id")?;
         let api = i::string(value, "sdk_api")?;
         let method = i::string(value, "method")?;
@@ -974,6 +1025,7 @@ impl super::input::Decode for Request {
             body: serde_json::Value::Null,
             deadline_ms: deadline,
             operation_id: operation.map(str::to_owned),
+            trace_id: trace.map(str::to_owned),
         };
         let mut result = result;
         result.body =

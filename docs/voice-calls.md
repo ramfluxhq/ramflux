@@ -93,7 +93,7 @@ The media profile is Opus 48 kHz mono, 20 ms, minimal RTP with payload type 111.
 `AES_256_GCM_SHA512_128`; the RTP header is authenticated metadata. KIDs are 0 for
 caller-to-callee and 1 for the reverse direction; counters begin at zero per fresh
 key and the receive replay window has 128 counters
-(`ramflux_crypto::SFRAME_REPLAY_WINDOW`, also used by `crates/ramflux-media`).
+(`REPLAY_WINDOW` in `crates/ramflux-media/src/sframe.rs`).
 That crate is the platform-independent engine: the host implements `Capture`
 and `Playback` for one 20 ms mono PCM frame (`[i16; 960]` at 48 kHz). It does
 not open a microphone or a speaker.
@@ -170,7 +170,17 @@ is delayed. Repeated status reconciliation cannot extend that deadline; an actua
 lease renewal can. Terminal calls, definitive authority loss, lock and shutdown
 fence output, join workers and discard the session. Restart retains public call
 history with the existing restart reason and cannot recover consumed media keys.
-These typed controls add no C ABI execute methods or direct PCM exports.
+The C ABI exposes the same controls as execute methods (`call.media.*`, see
+`docs/design/c-abi-v2.md`) and two PCM exports. Only one process-wide
+in-process session exists (`max_sessions: 1`). Suspend refuses with
+`AccountBusy` (18) while any account has a live or pending call; that probe runs
+before anything is cancelled or parked. A call admitted after the probe is refused
+by the file release and also yields 18 after the rollback, not a storage failure;
+operations cancelled in that window are lost, so the host reopens its event
+subscription from its cursor after any 18. Stats-only `call.media.changed` rows are coalesced to at most 4 per
+second; control and terminal changes are journaled at once. A media tick on the
+in-process loop (every 125 ms) reconciles the session, so a terminal change is
+journaled within that tick and a pending stats row is published after its window.
 
 ## Node configuration and acceptance
 

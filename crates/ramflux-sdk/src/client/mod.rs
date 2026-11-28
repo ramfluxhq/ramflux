@@ -8,7 +8,6 @@ mod app_lock;
 pub(crate) mod attachment_diagnostics;
 pub(crate) mod attachment_roster;
 mod backup_activation;
-mod backup_contacts;
 pub(crate) mod call;
 pub mod contact;
 pub(crate) mod contact_requests;
@@ -67,6 +66,7 @@ pub mod home_migration;
 pub mod identity;
 pub mod identity_authority;
 pub(crate) mod inbox_failure;
+pub(crate) mod layer_renewal;
 #[cfg(test)]
 mod legacy_activation_guard_tests;
 pub mod mcp_a2ui;

@@ -455,6 +455,12 @@ impl RamfluxClient {
             self.apply_generated_metadata_control_once(entry, identity, bytes, || {
                 self.receive_generated_own_group_consent(&source, consent).map(|_| ())
             })?;
+        } else if let Some(g::control::Payload::OwnLayerRenewal(renewal)) = control.payload.as_ref()
+        {
+            let source = self.authenticated_device_identity(HeadUse::NewAuthorization, entry)?;
+            self.apply_generated_metadata_control_once(entry, identity, bytes, || {
+                self.receive_own_layer_renewal(&source, renewal)
+            })?;
         } else if let Some(g::control::Payload::Friend(friend)) = control.payload.as_ref() {
             self.apply_generated_friend_control(entry, identity, friend, bytes)?;
         } else if let Some(g::control::Payload::GroupKeyControl(key)) = control.payload.as_ref() {
@@ -470,7 +476,9 @@ impl RamfluxClient {
         } else if let Some(g::control::Payload::AgentSync(packet)) = control.payload.as_ref() {
             self.apply_generated_agent_sync(opened, entry, packet)?;
         } else if let Some(g::control::Payload::BlockSync(packet)) = control.payload.as_ref() {
-            self.apply_generated_block_sync(entry, packet)?;
+            self.apply_generated_metadata_control_once(entry, identity, bytes, || {
+                self.apply_generated_block_sync(entry, packet)
+            })?;
         } else if matches!(control.operation, 8 | 10) {
             return Err(SdkError::GeneratedRefused {
                 code: crate::error::GeneratedRefusalCode::Content,

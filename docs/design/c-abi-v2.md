@@ -23,17 +23,39 @@ produce declarative intents; SDK authority validates and signs any send.
 [`ramflux_v2_wake_fetch`](wake-fetch-host.md) runs one bounded authenticated inbox
 fetch for one account using shared custody and the notification-priority session
 lease. It does not open a full client or start background workers. Its typed
-outcomes are `fetched`, `busy`, `locked` and `deadline`; transport receipt does
-not imply durable application, ACK or a notification result.
+outcomes are `fetched`, `busy`, `locked` and `deadline`. Receive uses the ordinary
+fenced projection/receipt/cursor transaction and sends ACKs only from committed
+terminal intents. Durable holds are not ACKed. Interrupted/uncertain ACKs replay
+on the next wake or ordinary receive. A deadline/error may follow partial durable
+progress; no notification result is constructed.
 
 ## Negotiation and requests
 
-Call `ramflux_v2_negotiate(2, 0, &buffer)` before opening a client. Negotiation
+Call `ramflux_v2_negotiate(2, 0, &buffer)` before opening a client, or
+`(2, 1, &buffer)` when the host needs the voice bridge. Negotiation
 returns the binding major/minor, BLAKE3 fingerprint of the message descriptor,
 carrier protocol, operation inventory and limits. Binding version and message
 schema version are independent. A major mismatch or a newer minimum minor
 returns UnsupportedVersion (3). A host must compare the descriptor with the one
 its typed message binding was built against.
+
+Minor 1 (ABI 2.1) adds `voice_media`: `{version:1, ownership:"in_process",
+pcm:{sample_format:"s16_native", sample_rate_hz:48000, channels:1,
+frame_samples:960}, max_sessions:1}`. Absent means unavailable. The methods
+`call.media.open`, `.status`, `.set_muted`, `.audio_active`, `.audio_route` and
+`.close` are execute methods of capability `call`; their bodies carry decimal
+u64 strings. `call.media.session` stays denied. Two PCM exports carry audio
+without any other path: `ramflux_v2_media_capture(client, media_token,
+io_generation, pcm, samples)` and `ramflux_v2_media_render(...)`. Each call
+takes exactly 960 samples (1,920 bytes) of native-endian signed 16-bit mono PCM
+at 48 kHz. Codes: 0 success (including underrun silence on render), 1 invalid
+shape, token or stale generation, 12 valid closed gate, 15 capture queue full,
+26 retired token or client. Callbacks take no locks, allocate nothing and log
+nothing; the host lends memory for one call and keeps no pointer.
+SPSC rule: at most one host thread calls capture at a time for a given
+`media_token`, and at most one calls render at a time; capture and render may run
+concurrently with each other. Concurrent callers of one endpoint can garble a frame
+(memory stays safe, all shared fields are atomics).
 
 `client_open` accepts I-JSON `{ "data_root": "/absolute/private/path",
 "builtin_nodes": [] }`. It creates one current-thread supervisor and acquires
@@ -75,6 +97,99 @@ code twice and the copies must match. Unlock and phrase take one copy and an
 empty confirmation. A null callback unregisters and drains. The host must not
 reenter the client from the callback. Close and replacement wait until the
 callback returns. `account.passphrase.rotate` stays in the wiped request body.
+
+The callback runs only for these parent methods, with these actions:
+
+| Parent method | Action |
+|---|---|
+| `device.pair.join`, `device.transfer.join` | `setup` or `unlock` |
+| `device.transfer.prepare` | `phrase` |
+| `device.transfer.status` | `unlock` |
+| `account.unlock` with no `passphrase` in the body | `unlock` |
+| `account.app_lock.configure` (weakening only: disable or a longer timeout) | `unlock` |
+
+Strengthening (enable or a shorter timeout) asks nothing. With no callback
+registered, a weakening `account.app_lock.configure` answers `reauth_required`
+and sends no prompt. Around a configure the host also sees
+`account.app_lock.changed` events on the same connection; they are not a reply
+to the prompt.
+
+After a recovery the client did not see finish (for example `account.recover.begin`
+answered `NetworkingPending`), it unlocks with `account.unlock` and the account code.
+
+`account.app_lock.state` reports the code throttle in its ready body:
+`code_retry_after_ms` (milliseconds until a code is accepted; 0 when accepted
+now or when attempts are exhausted), `code_retry_after_secs` (the same wait in
+whole seconds, integer; 0 when no wait applies), `code_attempts_exhausted`
+(boolean), `code_attempts_before_wait` (free failed attempts left before the
+next wait starts; 0 while a wait is active) and `code_attempts_before_exhausted`
+(attempts left before exhaustion; 0 once attempts are exhausted).
+
+The `wrong_passphrase` refusal body carries those same two counters, read after
+the failed attempt has been counted. `reason_code` stays `wrong_passphrase`.
+After `n` counted failures the counters are `max(0, 5 - n)` and `max(0, 10 - n)`.
+A wait in progress forces `code_attempts_before_wait` to 0. The waits are 30,
+60, 120, 240 and 480 seconds after failures 5 through 9. Failure 10 exhausts
+the account: both counters are 0.
+
+### App lock and recovery
+
+An app-locked account has one exit besides its code. `account.recover.begin`,
+`.confirm`, `.cancel` and `account.remove_local` are admitted without an access
+token when the envelope `account_id` names an account whose app lock is closed.
+Without that header, or with the id of an account that is not locked while
+another account is, they answer `app_locked` as every other account method does.
+`account.recover.begin` with an envelope id different from the body id, and
+`confirm` or `cancel` with an id different from the ceremony's, answer
+`CustodySetupInvalid`.
+
+- Recovery needs the current account code too. A wrong phrase answers
+  `CustodyConfirmationFailed` before any code check and changes no counter.
+- A correct phrase on an exhausted account grants exactly one more code try, under
+  the existing wait (no counter reset). A wrong code answers `wrong_passphrase` and
+  exhausts the account again; a correct code resets the counter.
+- A successful recovery with app lock on reopens the fence (`account.app_lock.changed`
+  with state `unlocked`, reason `authenticated`). The policy stays on. The
+  recovering connection receives the event.
+- A forgotten code has no cryptographic exit that keeps local data: the phrase does
+  not open the database key. The exit is `account.remove_local` (typed confirmation
+  equal to the account id), then data restore from a backup and recovery. Removal
+  drops the account's lock state so other accounts and global methods such as
+  `account.restore.*` are no longer refused. `rf account remove-local --account ID`
+  asks for the account id on the controlling terminal.
+- `account.remove_local` never unlocks the account, opens its data, reads the code or
+  starts an actor. On an open account it first asks the node to clear every push route
+  (limit 5 s; a failure is logged as `push_clear_failed` and never blocks the erase). A
+  locked account makes no network call, so its node route lapses at its expiry. After the
+  reply the client drops the platform push-token association for that id and discards
+  wakes for ids it does not know.
+
+No header, enum or method-manifest change.
+
+Code refusals on `account.unlock`, `account.app_lock.configure` and activation
+use these names. Status values come from the existing enum; the header is
+unchanged.
+
+| Name | Status | `reason_code` | Retry field |
+|---|---|---|---|
+| `wrong_passphrase` | `AuthFailed` (5) | `wrong_passphrase` | none |
+| `reauth_required` | `AuthFailed` (5) | `reauth_required` | none |
+| `AccountCodeRequired` | `AuthFailed` (5) | `account_code_required` | none |
+| `UnlockRetryLater` | `RateLimited` (15) | `unlock_retry_later` | `retry_after_ms`, `retry_after_secs` |
+| `UnlockAttemptsExhausted` | `PermissionDenied` (12) | `unlock_attempts_exhausted` | none |
+
+- `retry_after_ms` is the number of milliseconds until the next code is
+  accepted (whole seconds times 1000); `retry_after_secs` carries the seconds.
+- A damaged wrapped key is cryptographically indistinguishable from a wrong
+  code. It is reported, and counted, as `wrong_passphrase`.
+- All prompted and JSON code checks share one persistent counter per account:
+  5 free failures, then a 30 s wait that doubles per failure, 10 failures is
+  `UnlockAttemptsExhausted`, and a correct code resets it. The counter survives
+  a daemon restart.
+- A throttled account answers `UnlockRetryLater` before the credential provider
+  is called; the host sees no `device.credential.request`.
+- `account.app_lock.configure` weakening asks the same provider with action
+  `"unlock"` and no `operation_id`.
 
 ## Generated method policy
 
@@ -571,7 +686,7 @@ when adopting this SDK commit; ABI majors remain SDK 2 and Card 4.
 ### Receipt capacity and key exports (policy version 2)
 
 The export permission applies only to `account.export_agent_credentials`,
-`account.backup.export`, `group.sender_key.export`, `device.sync.export`,
+`group.sender_key.export`, `device.sync.export`,
 `account.create.show_once` and `account.custody.show_once`. Ordinary reads and
 conversation operations work with the default configuration; `secret_output`
 remains confidential-data handling metadata.
@@ -770,6 +885,18 @@ the named admission refusal. A group `message.focus` returns the typed
 `unsupported_for_group` refusal; group typing is outside the beta scope.
 
 
+### Push route refusals
+
+`device.push_route.set` (and `ramflux_v2_execute` with it) reports a node refusal
+as a typed business error, not a validation error. A gateway `push_route_refused`
+answer with `code` `provider_unavailable`, `rejected`, `rejected_owner`,
+`unavailable` or `superseded` completes the operation with the C status
+`CapabilityRejected` (4), `name` and `reason_code` `push_route_refused`, and
+`response.error.details` `{"refusal":"<code>"}`. A newer node's unknown code is
+reported as `unavailable`. No retry hint is carried: the gateway frame has none,
+so `retry_after_ms` is absent. Retry timing stays the SDK's backoff; hosts do not parse
+the message text.
+
 ### Suspend failure recovery
 
 `ramflux_v2_client_suspend` rolls back a failed release by reopening parked files
@@ -780,6 +907,17 @@ reason `suspend_release_failed`. If reopening also fails, admission stays fenced
 and the reason is `suspend_rollback_failed`; no new work is admitted into partially
 reopened owners. Call `ramflux_v2_client_resume` after any failed suspend (including
 a timeout), check its result, and reopen the event subscription from the last cursor.
-Resume needs no unlock prompt. The worker publishes the completed lifecycle state
+Resume needs no unlock prompt. An open config may set `"resume_wait_ms"` (0 to 5000,
+default 250) to let resume retry the data root lock (`daemon.lock`) for that long.
+The wait only polls the kernel lock; it never asks the holder to yield, unlike
+`session_lease`. When the lock is still held after the wait, resume returns
+`AccountBusy` (18) and the client stays suspended. The worker publishes the completed lifecycle state
 even if the synchronous caller times out. Normal successful suspend still cancels
 the subscription, releases files and stops networking; resume reopens them.
+
+A live or pending call in any account makes suspend return `AccountBusy` (18),
+reason `live_call_active`. The probe runs before anything is cancelled or parked.
+A call admitted after the probe is refused by the file release; the parked files
+are rolled back and suspend also returns 18. In that race operations and the event
+subscription were already cancelled, so after any 18 the host reopens the event
+subscription from its cursor.

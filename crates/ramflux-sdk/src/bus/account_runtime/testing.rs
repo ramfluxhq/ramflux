@@ -167,6 +167,7 @@ impl AccountSessionHarness {
         let (connection_sender, connection_work) = mpsc::channel(2);
         let (head_completion_sender, head_rx) = mpsc::channel(1);
         let mut runtime = AccountRuntime {
+            attachment_sends: super::attachment_sends::AttachmentSends::default(),
             timeouts,
             id,
             state,
@@ -302,6 +303,7 @@ impl AccountSessionHarness {
                 thread,
                 account.client.call_local_endpoint()?,
                 vec![peer.clone()],
+                false,
                 crate::time::now_unix_timestamp(),
             )?;
             call.pin_peer(peer.clone(), device.branch_public_key.clone())?;

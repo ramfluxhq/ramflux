@@ -364,6 +364,7 @@ impl RamfluxClient {
             for root in [&link.requester_id, &link.target_id] {
                 db.clear_contact_request_fence(root, None)?;
             }
+            self.stage_block_decisions(now_unix_timestamp())?;
             Ok(link)
         })
     }

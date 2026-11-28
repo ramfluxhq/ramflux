@@ -46,7 +46,7 @@ pub(super) enum AgentPrivate {
 pub(super) enum PrivateCommand {
     Media {
         command: super::media::MediaCommand,
-        reply: oneshot::Sender<Result<crate::client::call::InProcessMediaStatus, SdkError>>,
+        reply: oneshot::Sender<Result<super::media::MediaResult, SdkError>>,
     },
     SearchRebuild {
         owner: u64,
@@ -81,6 +81,8 @@ pub(super) enum PrivateCommand {
         activity: Box<OwnerActivity>,
         reply: oneshot::Sender<Result<(), SdkError>>,
     },
+    /// Drop the card sessions of bus connections that closed. Fire and forget.
+    CardSweep,
     AuthorizeBackup {
         generation: i64,
         reply: oneshot::Sender<Result<(), SdkError>>,
@@ -93,6 +95,17 @@ pub(super) enum PrivateCommand {
     /// Reopen descriptors closed by `ReleaseFiles`. Does not ask for the unlock code.
     #[cfg(feature = "c-abi")]
     ReopenFiles {
+        reply: oneshot::Sender<Result<(), SdkError>>,
+    },
+    /// Whether this account has a live or pending call. Answered in the normal command order,
+    /// so it sees every invite or answer admitted before it.
+    #[cfg(feature = "c-abi")]
+    LiveCallProbe {
+        reply: oneshot::Sender<Result<bool, SdkError>>,
+    },
+    /// Reconcile the owned media session and journal any row that is now due.
+    #[cfg(feature = "c-abi")]
+    MediaTick {
         reply: oneshot::Sender<Result<(), SdkError>>,
     },
 }
@@ -355,6 +368,20 @@ impl AccountActor {
         response.await.map_err(|_| stopped())?
     }
 
+    #[cfg(feature = "c-abi")]
+    pub(super) async fn live_call_probe(&self) -> Result<bool, SdkError> {
+        let (reply, response) = oneshot::channel();
+        self.send_private(PrivateCommand::LiveCallProbe { reply })?;
+        response.await.map_err(|_| stopped())?
+    }
+
+    #[cfg(feature = "c-abi")]
+    pub(super) async fn media_tick(&self) -> Result<(), SdkError> {
+        let (reply, response) = oneshot::channel();
+        self.send_private(PrivateCommand::MediaTick { reply })?;
+        response.await.map_err(|_| stopped())?
+    }
+
     /// Releases a pre-send hold on the actor so it never shares the account connection across
     /// threads (the connection tracks one transaction at a time and is not a cross-thread lock).
     #[cfg(test)]
@@ -470,6 +497,11 @@ impl AccountActor {
     ) -> Result<super::backup_jobs::MissingAttachments, SdkError> {
         self.reader_pool()?.backup_missing_references().await
     }
+    /// Ask the actor to drop the card sessions of connections that closed.
+    pub(super) fn sweep_card_sessions(&self) -> Result<(), SdkError> {
+        self.send_private(PrivateCommand::CardSweep)
+    }
+
     pub(super) fn send_private(&self, backup: PrivateCommand) -> Result<(), SdkError> {
         let (outbound, _events) = mpsc::channel(1);
         let lifecycle = is_lifecycle_private(&backup);
@@ -503,6 +535,11 @@ impl AccountActor {
         self.readers.lock().map_err(|_| stopped())?.clone().ok_or_else(stopped)
     }
 
+    /// Whether both handles drive the same running actor.
+    pub(super) fn same(&self, other: &Self) -> bool {
+        self.sender.same_channel(&other.sender)
+    }
+
     pub(super) fn is_open(&self) -> bool {
         self.readers.lock().is_ok_and(|readers| readers.is_some())
     }
@@ -512,8 +549,13 @@ impl AccountActor {
         matches!(*self.done.borrow(), ActorExit::Complete(_))
     }
 
-    pub(super) async fn stop(&self) -> Result<(), SdkError> {
+    /// Asks the actor to stop without waiting; `stop` then only waits for the exit.
+    pub(super) fn signal_stop(&self) {
         let _ = self.shutdown_signal.send(true);
+    }
+
+    pub(super) async fn stop(&self) -> Result<(), SdkError> {
+        self.signal_stop();
         let mut done = self.done.clone();
         loop {
             let status = done.borrow().clone();

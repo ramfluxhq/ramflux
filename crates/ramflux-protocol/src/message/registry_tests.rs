@@ -29,7 +29,6 @@ fn kind_registry_is_exhaustive_and_reserved() -> TestResult {
     );
     assert!(proto.reserved_name.iter().any(|name| name == "KIND_LEGACY_OPAQUE"));
     for binding in CONTROLS {
-        assert_eq!(binding.tag, binding.operation + 15, "approved section 3.2 binding");
         let field = descriptor("Control")?.get_field(binding.tag).ok_or("Control arm missing")?;
         assert!(matches!(field.kind(), Kind::Message(message) if message.name()==binding.body));
     }
@@ -107,7 +106,7 @@ fn verify_approved_fields() -> TestResult {
         assert_eq!(actual, expected, "{message}.{name}");
         count += 1;
     }
-    assert_eq!(count, 484, "v3 native mapping inventory covers every descriptor field");
+    assert_eq!(count, 504, "v3 native mapping inventory covers every descriptor field");
     Ok(())
 }
 
@@ -313,7 +312,7 @@ fn verify_every_operation() -> TestResult {
                 // JsonValue.number/string/bool are primitive arms, covered by conformance;
                 // all message-valued operation arms, including unit markers, are exercised.
                 assert_eq!(
-                    scan_message(message.name(), &bytes, 4)?,
+                    scan_message(message.name(), &bytes, COMPILED_LAYER)?,
                     ScanOutcome::Supported,
                     "{}.{}",
                     message.name(),

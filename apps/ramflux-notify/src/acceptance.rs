@@ -261,14 +261,11 @@ fn all_provider_payloads_and_headers_exclude_message_identifiers() -> Result<(),
             "aps.alert.loc-key",
             "aps.mutable-content",
             "aps.sound",
-            "class",
-            "collapse_key",
             "rf",
             "rf.c",
             "rf.t",
             "rf.v",
             "rf.w",
-            "wake_id",
         ],
     );
     let voip = build_provider_parts(&input(
@@ -279,10 +276,7 @@ fn all_provider_payloads_and_headers_exclude_message_identifiers() -> Result<(),
         (2_000, 1_000),
         ProviderWireMode::ApnsVoip,
     ))?;
-    assert_exact_keys(
-        &parse(&voip)?,
-        &["aps", "class", "rf", "rf.c", "rf.t", "rf.v", "rf.w", "wake_id"],
-    );
+    assert_exact_keys(&parse(&voip)?, &["aps", "rf", "rf.c", "rf.t", "rf.v", "rf.w"]);
     let fcm = build_provider_parts(&input(
         WakeClass::CallWake,
         &id,
@@ -344,7 +338,11 @@ fn apns_push(
             endpoint: "https://api.push.apple.com".to_owned(),
             webpush_p256dh: None,
             webpush_auth: None,
-            registered_at: 1_000,
+            registered_at_ms: 1_000,
+            sealed: false,
+            needs_reseal: false,
+            unserved_until_ms: 0,
+            central_first_send: Vec::new(),
             expires_at: 9_000,
             route_generation: 1,
             route_tag: "AAAAAAAAAAAAAAAAAAAAAA".into(),

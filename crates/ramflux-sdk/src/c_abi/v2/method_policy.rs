@@ -39,8 +39,6 @@ policies! {
     "account.app_lock.state" => ("account", false, false, false, false),
     "account.backup.cancel" => ("account", true, false, false, false),
     "account.backup.create" => ("account", true, false, false, false),
-    "account.backup.export" => ("account", true, true, false, true),
-    "account.backup.import" => ("account", true, true, false, false),
     "account.backup.jobs" => ("account", true, false, false, false),
     "conversation.start" => ("conversation", true, true, false, false),
     "contact.requests.reply" => ("contact", true, true, false, false),
@@ -77,6 +75,7 @@ policies! {
     "agent.approval.decide" => ("agent", false, false, false, false),
     "agent.approval.list" => ("agent", false, false, false, false),
     "agent.approval.publish" => ("agent", false, false, false, false),
+    "agent.catalog" => ("agent", false, false, false, false),
     "agent.job.list" => ("agent", false, false, false, false),
     "agent.job.pause" => ("agent", false, false, false, false),
     "agent.job.remove" => ("agent", false, false, false, false),
@@ -90,6 +89,9 @@ policies! {
     "agent.host.manage" => ("agent", false, false, false, false),
     "agent.list" => ("agent", false, false, false, false),
     "agent.operation.get" => ("agent", false, false, false, false),
+    "agent.pause" => ("agent", false, false, false, false),
+    "agent.resume" => ("agent", false, false, false, false),
+    "agent.update" => ("agent", false, false, false, false),
     "agent.persona.edit" => ("agent", false, false, false, false),
     "agent.delete" => ("agent", false, false, false, false),
     "agent.retire" => ("agent", false, false, false, false),
@@ -100,6 +102,7 @@ policies! {
     "attachment.import.finish" => ("account", true, true, false, false),
     "attachment.import.read" => ("account", true, true, false, false),
     "attachment.import.status" => ("account", false, true, false, false),
+    "attachment.limits" => ("account", false, false, false, false),
     "attachment.prepare.begin" => ("account", true, true, false, false),
     "attachment.prepare.cancel" => ("account", true, true, false, false),
     "attachment.prepare.chunk" => ("account", true, true, false, false),
@@ -107,6 +110,9 @@ policies! {
     "attachment.prepare.renew" => ("account", true, true, false, false),
     "attachment.prepare.status" => ("account", false, true, false, false),
     "attachment.revoke" => ("account", true, true, false, false),
+    "attachment.transfer.list" => ("account", false, false, false, false),
+    "attachment.transfer.pause" => ("account", false, false, false, false),
+    "attachment.transfer.resume" => ("account", false, false, false, false),
     "bot.install" => ("bot", true, true, false, false),
     "bot.list" => ("bot", false, true, false, false),
     "bot.revoke" => ("bot", true, true, false, false),
@@ -116,6 +122,12 @@ policies! {
     "call.hangup" => ("call", true, true, false, false),
     "call.invite" => ("call", true, true, false, false),
     "call.list" => ("call", false, true, false, false),
+    "call.media.audio_active" => ("call", true, true, false, false),
+    "call.media.audio_route" => ("call", true, true, false, false),
+    "call.media.close" => ("call", true, true, false, false),
+    "call.media.open" => ("call", true, true, false, false),
+    "call.media.set_muted" => ("call", true, true, false, false),
+    "call.media.status" => ("call", true, true, false, false),
     "call.media.session" => ("call", true, true, false, false),
     "call.reject" => ("call", true, true, false, false),
     "card.session.dispose" => ("card", false, true, false, false),
@@ -154,14 +166,21 @@ policies! {
     "daemon.status" => ("daemon", false, false, false, false),
     "daemon.stop" => ("daemon", true, false, false, false),
     "diag.residue" => ("diag", true, false, false, false),
+    "diag.export" => ("diag", true, false, false, false),
+    "diag.snapshot" => ("diag", true, false, false, false),
+    "device.activity.report" => ("device", true, true, false, false),
     "device.list" => ("device", false, true, false, false),
+    "device.notifications.cleared" => ("device", true, true, false, false),
     "device.pair.approve" => ("device", true, true, false, false),
     "device.pair.begin" => ("device", true, true, false, false),
     "device.pair.cancel" => ("device", true, true, false, false),
     "device.pair.confirm" => ("device", true, true, false, false),
     "device.pair.join" => ("device", true, true, false, false),
     "device.pair.status" => ("device", false, true, false, false),
+    "device.push_policy.set" => ("device", true, true, false, false),
     "device.push_route.set" => ("device", true, true, false, false),
+    "device.push_route.test" => ("device", true, true, false, false),
+    "push.keyset.get" => ("push", false, true, false, false),
     "device.refresh" => ("device", true, true, false, false),
     "device.revoke" => ("device", true, true, false, false),
     "device.sync.export" => ("device", true, true, false, true),
@@ -308,6 +327,7 @@ pub(super) fn requires_key_export(name: &str) -> bool {
 pub(super) fn allowed(name: &str) -> bool {
     !DENIED_METHODS.contains(&name)
         && !name.contains("itest")
+        && !name.starts_with("debug.mls.")
         && METHOD_POLICIES.iter().any(|row| row.name == name)
 }
 
@@ -319,9 +339,9 @@ pub(super) const CONTACT_VERIFY_CAS_RESPONSE_TYPE: &str =
     "ramflux.message.v1.ContactSafetyVerifyResult";
 /// blake3 of the generated message descriptor set.
 pub(super) const CONTACT_VERIFY_CAS_DESCRIPTOR: &str =
-    "424943ce9bcc6b1b629366deed741bd9dbd2c9bd154643346cd8ced5051ee78d";
+    "a9950e756b0d6b039c56da2b6e0630d03cbf5d621765b429e42047ce1f3a1665";
 /// Immutable product commit whose tree contains this CAS policy and descriptor.
-pub(super) const CONTACT_VERIFY_CAS_PRODUCT_PIN: &str = "dd18e6794fb5477f687e4818c1c2d081ce684ffa";
+pub(super) const CONTACT_VERIFY_CAS_PRODUCT_PIN: &str = "206666d26134babcfc491af326b308d4deb8cb83";
 
 pub(super) fn loaded_cas_descriptor_matches(descriptor_hex: &str) -> bool {
     let mut rows = METHOD_POLICIES.iter().filter(|row| row.name == "contact.verify");
@@ -337,7 +357,7 @@ pub(super) fn loaded_cas_descriptor_matches(descriptor_hex: &str) -> bool {
         && CONTACT_VERIFY_CAS_CONTRACT == "CONTACT-VERIFY-CAS-01"
         && CONTACT_VERIFY_CAS_REQUEST_TYPE == "ramflux.message.v1.ContactSafetyVerifyRequest"
         && CONTACT_VERIFY_CAS_RESPONSE_TYPE == "ramflux.message.v1.ContactSafetyVerifyResult"
-        && CONTACT_VERIFY_CAS_PRODUCT_PIN == "dd18e6794fb5477f687e4818c1c2d081ce684ffa"
+        && CONTACT_VERIFY_CAS_PRODUCT_PIN == "206666d26134babcfc491af326b308d4deb8cb83"
 }
 
 #[cfg(test)]

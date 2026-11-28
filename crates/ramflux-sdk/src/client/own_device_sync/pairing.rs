@@ -81,15 +81,14 @@ impl RamfluxClient {
         device_id: &str,
     ) -> Result<PairingHistoryProgress, SdkError> {
         let target = self.device_identity_for_root(root, device_id)?;
+        // Retry block staging even when the history transfer was already created. A prior
+        // failed block stage must not be hidden by the durable history job's progress.
+        self.stage_block_decisions_to(&target, crate::time::now_unix_timestamp())?;
         match self.generated_history_transfer_done(&target)? {
             Some(true) => Ok(PairingHistoryProgress::Complete),
             Some(false) => Ok(PairingHistoryProgress::Pending),
             None => match self.stage_generated_history_transfer(&target) {
-                Ok(_) => {
-                    // BLOCK-PERSIST-01: the new device gets the block set with its history.
-                    self.stage_block_decisions_to(&target, crate::prelude::now_unix_timestamp())?;
-                    Ok(PairingHistoryProgress::Pending)
-                }
+                Ok(_) => Ok(PairingHistoryProgress::Pending),
                 // The sibling is not sync-admitted or its prekey is not published yet.
                 Err(SdkError::GeneratedRefused { .. } | SdkError::InboundPending(_)) => {
                     Ok(PairingHistoryProgress::Pending)
