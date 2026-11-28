@@ -180,7 +180,6 @@ fn autonomy_wire(level: Autonomy) -> &'static str {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireConfig {
     provider: String,
     model: String,
@@ -202,7 +201,6 @@ struct WireConfig {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireLimits {
     #[serde(default)]
     max_concurrent_turns: Option<u32>,
@@ -264,7 +262,6 @@ pub struct AgentReadback {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireReadback {
     name: AgentName,
     config: WireConfig,
@@ -303,7 +300,6 @@ pub struct AgentList {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireList {
     revision: ConfigRevision,
     agents: Vec<WireReadback>,
@@ -323,7 +319,6 @@ pub struct MainReadback {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireMainConfig {
     provider: String,
     model: String,
@@ -337,7 +332,6 @@ struct WireMainConfig {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireMain {
     name: String,
     config: WireMainConfig,
@@ -367,7 +361,6 @@ pub struct Retired {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireRetired {
     name: AgentName,
     status: String,
@@ -571,7 +564,7 @@ mod tests {
     }
 
     #[test]
-    fn retired_status_and_strict_fields() {
+    fn retired_status_and_known_fields_are_validated_but_unknown_fields_are_ignored() {
         let retired = readback(
             r#"{"provider":"p","model":"m","autonomy":"full","tools":["*"],"enabled":false}"#,
             "retired",
@@ -597,7 +590,20 @@ mod tests {
             "active",
         )
         .replace(r#""status""#, r#""enabled":true,"status""#);
-        for bad in [bad_status, bad_autonomy, string_bool, top_enabled] {
+        let extended = top_enabled.replace(
+            r#""enabled":true}"#,
+            r#""enabled":true,"parent":"main","profile":{"display_name":"Worker","avatar":null,"description":"Helper"},"skills":["read"],"skills_unavailable":[],"credential_ref":"primary","credential_legacy_inline":false,"tool_approvals":{},"approval_wait_secs":30,"limits":{"max_concurrent_turns":1,"future_limit":2}}"#,
+        );
+        let parsed = AgentReadback::from_body(extended.as_bytes(), &name())
+            .expect("test: unknown readback, config and limit fields are ignored");
+        assert_eq!(parsed.status, AgentStatus::Active, "unknown fields preserve agent status");
+        assert_eq!(parsed.config.approval_wait_secs, 30, "known approval wait is still decoded");
+        assert_eq!(
+            parsed.config.limits,
+            Some(AgentLimits { max_concurrent_turns: Some(1), max_cost_per_day_cents: None }),
+            "unknown limits preserve known admission bounds"
+        );
+        for bad in [bad_status, bad_autonomy, string_bool] {
             assert!(
                 matches!(
                     AgentReadback::from_body(bad.as_bytes(), &name()),
@@ -634,7 +640,7 @@ mod tests {
     }
 
     #[test]
-    fn main_readback_has_no_enabled_or_prompt() {
+    fn main_readback_ignores_unknown_fields_and_validates_known_fields() {
         let body = format!(
             r#"{{"name":"main","config":{{"provider":"kimi-code","model":"k3","autonomy":"full","tools":["*"]}},"revision":"{HEX}","incarnation":"{UUID}"}}"#
         );
@@ -643,12 +649,23 @@ mod tests {
         assert_eq!(main.autonomy, Autonomy::Full);
         assert_eq!(main.tools, Tools::All);
         assert_eq!(main.approval_wait_secs, DEFAULT_APPROVAL_WAIT_SECS, "an absent wait is 600");
-        let with_enabled = body.replace(r#""tools":["*"]}"#, r#""tools":["*"],"enabled":true}"#);
+        let extended = body
+            .replace(
+                r#""tools":["*"]}"#,
+                r#""tools":["*"],"enabled":true,"profile":{"display_name":"Main"},"tool_approvals":{}}"#,
+            )
+            .replace(r#""name":"main""#, r#""extra":true,"name":"main""#);
+        assert_eq!(
+            MainReadback::from_body(extended.as_bytes())
+                .expect("test: unknown Main fields ignored"),
+            main,
+            "unknown Main fields preserve its known configuration"
+        );
         let wait_zero =
             body.replace(r#""tools":["*"]}"#, r#""tools":["*"],"approval_wait_secs":0}"#);
         let wait_high =
             body.replace(r#""tools":["*"]}"#, r#""tools":["*"],"approval_wait_secs":86401}"#);
-        for bad in [with_enabled, wait_zero, wait_high] {
+        for bad in [wait_zero, wait_high] {
             assert!(
                 matches!(MainReadback::from_body(bad.as_bytes()), Err(PrxError::Protocol { .. })),
                 "Main readback must fail closed: {bad}"
@@ -658,11 +675,12 @@ mod tests {
 
     #[test]
     fn list_and_retire_decode_their_documented_shapes() {
-        let list = format!(r#"{{"revision":"{HEX}","agents":[]}}"#);
+        let list = format!(r#"{{"revision":"{HEX}","agents":[],"future":{{}}}}"#);
         let parsed = AgentList::from_body(list.as_bytes())
             .expect("test: empty list still carries the revision");
         assert_eq!(parsed.agents, Vec::new(), "an empty list has no agents");
-        let retire = format!(r#"{{"name":"{NAME}","status":"retired","revision":"{HEX}"}}"#);
+        let retire =
+            format!(r#"{{"name":"{NAME}","status":"retired","revision":"{HEX}","future":{{}}}}"#);
         let retired = Retired::from_body(retire.as_bytes(), &name())
             .expect("test: documented retire decodes");
         assert_eq!(retired.revision.as_str(), HEX);
