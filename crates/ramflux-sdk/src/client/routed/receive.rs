@@ -475,10 +475,17 @@ impl RamfluxClient {
     ) -> Result<(), SdkError> {
         if route.kind == Kind::Direct && route.conversation_id.starts_with("dm:") {
             let source = self.authenticated_device_identity(HeadUse::NewAuthorization, entry)?;
+            let peer = if source.root_commitment() == self.own_account_anchor()? {
+                let packet = decode(&entry.envelope)?;
+                let header = crate::mls::channel::outer_header(&packet.ciphertext.ciphertext)?;
+                self.mls_group_peer(&header.group_id)?
+            } else {
+                source.root_commitment().to_owned()
+            };
             ramflux_protocol::message::dm_scope::validate_direct(
                 &route.conversation_id,
                 &self.own_account_anchor()?,
-                source.root_commitment(),
+                &peer,
             )
             .map_err(|_| invalid("reserved DM root pair mismatch"))?;
         }

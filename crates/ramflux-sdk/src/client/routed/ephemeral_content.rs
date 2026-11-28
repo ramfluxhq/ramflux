@@ -3,11 +3,9 @@
 
 //! S10a endpoint admission after the transport's authenticated ciphertext handoff.
 use super::{
-    GatewayInboxEntry, HeadUse, Kind, Opened, RamfluxClient, Routing, SdkError,
-    associated_data_from_outer, decode, invalid, refuse_received_outer_fields,
-    report::{
-        opened_inner_plaintext, refuse_direct_candidate_opening, refuse_payload_outer_mismatch,
-    },
+    GatewayInboxEntry, HeadUse, Kind, Opened, RamfluxClient, Routing, SdkError, decode, invalid,
+    refuse_received_outer_fields,
+    report::{opened_inner_plaintext, refuse_payload_outer_mismatch, require_report_commitment},
 };
 use prost::Message as _;
 use ramflux_protocol::message::{
@@ -34,9 +32,8 @@ impl RamfluxClient {
                 target_delivery_id: envelope.target_delivery_id.clone(),
                 envelope: envelope.clone(),
             };
-            let (opened, session, bundle_hash) = self.open_ephemeral_inner(&entry, local)?;
+            let opened = self.open_ephemeral_inner(&entry, local)?;
             let result = self.admit_ephemeral_inner(&opened, &entry)?;
-            self.persist_pair(&opened.local_device, &opened.remote_device, &bundle_hash, &session)?;
             Ok::<_, SdkError>((result, opened.remote_device.storage_key().to_owned()))
         })?;
         self.typing_sender.borrow_mut().received(&result.1);
@@ -47,7 +44,7 @@ impl RamfluxClient {
         &self,
         entry: &GatewayInboxEntry,
         local: &str,
-    ) -> Result<(Opened, ramflux_crypto::DmSession, [u8; 32]), SdkError> {
+    ) -> Result<Opened, SdkError> {
         let envelope = &entry.envelope;
         if envelope.delivery_mode.as_deref() != Some("ephemeral") {
             return Err(invalid("ephemeral endpoint requires ephemeral mode"));
@@ -69,13 +66,8 @@ impl RamfluxClient {
         {
             return Err(invalid("ephemeral source requires accepted peer consent"));
         }
-        let (mut session, bundle_hash) =
-            self.recv_pair_session(&local_device, &remote_device, &envelope.envelope_id, &packet)?;
-        refuse_direct_candidate_opening(envelope, &session, &Kind::Direct)?;
-        let aad =
-            associated_data_from_outer(envelope, &envelope.source_device_id, local, &bundle_hash)?;
-        let decrypted =
-            zeroize::Zeroizing::new(session.decrypt_with_franking_keys(&packet.ciphertext, &aad)?);
+        require_report_commitment(envelope)?;
+        let decrypted = self.open_ephemeral_mls(&remote_device, &packet.ciphertext.ciphertext)?;
         let body = opened_inner_plaintext(envelope, &decrypted.plaintext)?;
         let decoded = Inner::decode(body.as_slice()).ok();
         let identity = decoded.as_ref().and_then(|inner| inner.identity.as_ref());
@@ -101,12 +93,14 @@ impl RamfluxClient {
         if !self.raw_reparse_scope_allowed(&remote_device, &routing.conversation_id)? {
             return Err(invalid("ephemeral direct root binding conflict"));
         }
-        let framed = zeroize::Zeroizing::new(decrypted.plaintext.clone());
-        Ok((
-            Opened { routing, body, framed, group_id: Vec::new(), local_device, remote_device },
-            session,
-            bundle_hash,
-        ))
+        Ok(Opened {
+            routing,
+            body,
+            framed: decrypted.plaintext,
+            group_id: decrypted.group_id,
+            local_device,
+            remote_device,
+        })
     }
 
     fn check_ephemeral_identity(

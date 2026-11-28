@@ -283,6 +283,7 @@ impl RamfluxClient {
         }
         Ok(())
     }
+    #[allow(dead_code, reason = "MLS: allowance removed in D16")]
     pub(super) fn own_sent_receipt_owner(
         &self,
         source: &ramflux_crypto::RootQualifiedDeviceRef,

@@ -28,6 +28,7 @@ pub(super) struct Channel {
     runtime: MlsRuntime,
     scope: Scope,
     group_id: Vec<u8>,
+    own_copy: bool,
 }
 
 impl Channel {
@@ -89,6 +90,56 @@ impl RamfluxClient {
         Ok(())
     }
 
+    pub(super) fn mls_group_peer(&self, group_id: &[u8]) -> Result<String, SdkError> {
+        let runtime = MlsRuntime::open_for(self, &[])?;
+        let store = ConvStore::new(runtime.mls().kv());
+        let id = store.scope_of(group_id)?.ok_or_else(no_group)?;
+        let own = self.own_account_anchor()?;
+        let status = runtime.mls().status(group_id)?;
+        let roots: std::collections::BTreeSet<_> =
+            status.members.iter().filter_map(|member| member.root_commitment.as_deref()).collect();
+        if !roots.contains(own.as_str()) {
+            return Err(invalid("MLS conversation omits the local root"));
+        }
+        if status.kind == ramflux_mls::GroupKind::Own && id == Scope::own(&own).conversation_id {
+            return Ok(own);
+        }
+        if status.kind != ramflux_mls::GroupKind::Dm || roots.len() != 2 {
+            return Err(invalid("MLS direct conversation root set invalid"));
+        }
+        let peer = roots
+            .into_iter()
+            .find(|root| *root != own)
+            .ok_or_else(|| invalid("MLS direct peer missing"))?;
+        if Scope::dm(&own, peer)?.conversation_id != id {
+            return Err(invalid("MLS direct root scope mismatch"));
+        }
+        Ok(peer.to_owned())
+    }
+
+    pub(super) fn send_conversation_channel(
+        &self,
+        remote: &ramflux_crypto::RootQualifiedDeviceRef,
+        conversation: &str,
+        dm_content: bool,
+    ) -> Result<Channel, SdkError> {
+        let own = self.own_account_anchor()?;
+        if remote.root_commitment() != own || !dm_content || !conversation.starts_with("dm:") {
+            return self.send_channel(remote);
+        }
+        let runtime = MlsRuntime::open_for(self, &[])?;
+        let state = ConvStore::new(runtime.mls().kv())
+            .get(conversation.as_bytes())?
+            .ok_or_else(no_group)?;
+        if state.removed {
+            return Err(invalid("local device removed from the DM group"));
+        }
+        let peer = self.mls_group_peer(&state.group_id)?;
+        let scope = Scope::dm(&own, &peer)?;
+        let runtime = MlsRuntime::open_for(self, &[&peer])?;
+        Ok(Channel { runtime, scope, group_id: state.group_id, own_copy: true })
+    }
+
     /// The group a message to `remote` is sealed in.
     pub(super) fn send_channel(
         &self,
@@ -104,7 +155,7 @@ impl RamfluxClient {
                 detail: "this device was removed from the conversation group".to_owned(),
             });
         }
-        Ok(Channel { runtime, scope, group_id: state.group_id })
+        Ok(Channel { runtime, scope, group_id: state.group_id, own_copy: false })
     }
 
     /// Seal `inner` once: a retry (same group, epoch and plaintext) returns the record kept by the
@@ -120,6 +171,12 @@ impl RamfluxClient {
         let mls = channel.runtime.mls();
         let epoch = mls.status(&channel.group_id)?.epoch;
         let binding = Binding::new(body, &channel.group_id, epoch)?;
+        if channel.own_copy {
+            let binding = binding.as_ref().ok_or_else(|| invalid("DM origin binding missing"))?;
+            return binding.load_origin(self)?.ok_or_else(|| {
+                invalid("the original DM seal is unavailable; a sibling delivery cannot reseal it")
+            });
+        }
         if let Some(binding) = &binding
             && let Some(shared) = binding.load(self)?
         {
@@ -144,6 +201,49 @@ impl RamfluxClient {
         Ok(shared)
     }
 
+    pub(super) fn seal_ephemeral_shared(
+        &self,
+        channel: &Channel,
+        inner: &[u8],
+    ) -> Result<SealedShared, SdkError> {
+        if inner.len() > crate::RECEIVER_MAX_FRAME_BYTES {
+            return Err(SdkError::PayloadTooLarge);
+        }
+        let mls = channel.runtime.mls();
+        let epoch = mls.status(&channel.group_id)?.epoch;
+        let key = (channel.group_id.clone(), epoch, *blake3::hash(inner).as_bytes());
+        if let Some((message, opening)) = self.ephemeral_seals.borrow().get(&key) {
+            return Ok(SealedShared {
+                message: message.clone(),
+                epoch,
+                opening: Some(Zeroizing::new(**opening)),
+            });
+        }
+        let opening = report::fresh_report_opening()?;
+        let plaintext = Zeroizing::new(
+            ramflux_crypto::frame_report_plaintext(inner, &opening)?.as_bytes().to_vec(),
+        );
+        let sealed =
+            seal_once(mls, &mut self.seal_cache.borrow_mut(), &channel.group_id, &plaintext)?;
+        let mut cache = self.ephemeral_seals.borrow_mut();
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.insert(key, (sealed.message.clone(), opening.clone()));
+        Ok(SealedShared { message: sealed.message, epoch, opening: Some(opening) })
+    }
+
+    pub(super) fn open_ephemeral_mls(
+        &self,
+        remote: &ramflux_crypto::RootQualifiedDeviceRef,
+        message: &[u8],
+    ) -> Result<OpenedMessage, SdkError> {
+        if !self.inbox_allows_ephemeral() {
+            return Err(invalid("durable inbox has not drained"));
+        }
+        self.open_shared(remote, message)
+    }
+
     /// Open one `PrivateMessage` from `remote`. The group must be the conversation's current
     /// group, or its old group inside the read-only window; the sender leaf must be the device
     /// that signed the outer envelope and must pass the local directory check (rule V, V6).
@@ -153,8 +253,13 @@ impl RamfluxClient {
         message: &[u8],
     ) -> Result<OpenedMessage, SdkError> {
         let header = outer_header(message)?;
-        let scope = self.dm_scope(remote.root_commitment())?;
-        let runtime = MlsRuntime::open_for(self, &[remote.root_commitment()])?;
+        let peer = self.mls_group_peer(&header.group_id)?;
+        let own = self.own_account_anchor()?;
+        if remote.root_commitment() != own && remote.root_commitment() != peer {
+            return Err(invalid("MLS signing root is outside the conversation"));
+        }
+        let scope = self.dm_scope(&peer)?;
+        let runtime = MlsRuntime::open_for(self, &[&peer])?;
         let mls = runtime.mls();
         let state = ConvStore::new(mls.kv()).get(&scope.conversation_id)?.ok_or_else(no_group)?;
         let now = u64::try_from(crate::time::now_unix_timestamp()).unwrap_or(0);

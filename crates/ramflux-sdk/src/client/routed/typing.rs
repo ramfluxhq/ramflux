@@ -3,8 +3,8 @@
 
 //! Transient pair encryption. Only ratchet metadata persists; Typing never enters W0/W1 or history.
 use super::{
-    CandidateAadBinding, GatewayDirectMessage, GatewaySessionAccess, RamfluxClient,
-    SdkDmEncryptedEnvelope, SdkError, SealedRouted, associated_data_bound, decode, invalid, report,
+    GatewayDirectMessage, GatewaySessionAccess, RamfluxClient, SdkError, SealedRouted, decode,
+    invalid, report,
 };
 use crate::GatewayServerFrame;
 use crate::bindings::{AdapterError, GeneratedErrorCode};
@@ -29,9 +29,9 @@ impl RamfluxClient {
         message: &GatewayDirectMessage,
         active: bool,
     ) -> Result<(ramflux_protocol::Envelope, g::MessageUpdate), SdkError> {
-        // No ciphertext or transient response escapes a failed writer commit.
-        self.account_db()?
-            .write_transaction(|| self.prepare_typing_delivery_in(engine, message, active))
+        // MLS seals commit their ratchet before publishing the RAM-only retry entry.
+        // Do not wrap that commit in an application transaction that can roll it back.
+        self.prepare_typing_delivery_in(engine, message, active)
     }
 
     fn prepare_typing_delivery_in(
@@ -75,26 +75,15 @@ impl RamfluxClient {
             .checked_add(i64::from(message.ttl))
             .and_then(|at| u64::try_from(at).ok())
             .ok_or_else(|| invalid("ephemeral deadline overflow"))?;
-        let (mut session, header, bundle) = self
-            .sendable_pair(source, remote)?
-            .ok_or_else(|| typing_unavailable("typing requires an established pair session"))?;
-        if header.is_some()
-            || !self
-                .account_db()?
-                .load_actor_state::<bool>(&format!("dm-pair/confirmed/{}", session.session_id))?
-                .unwrap_or(false)
-        {
-            return Err(typing_unavailable("typing cannot bootstrap or confirm a pair session"));
-        }
-        let seals_key = format!("dm-pair/ephemeral-seals/{}", session.session_id);
-        if self.account_db()?.load_actor_state::<u16>(&seals_key)?.unwrap_or(0) >= 256 {
-            return Err(typing_unavailable("typing pair session seal budget exhausted"));
-        }
-        let report = report::assemble_report_with_policy(
+        let _ = source;
+        let channel = self.send_channel(remote)?;
+        let shared = self.seal_ephemeral_shared(&channel, inner)?;
+        let opening =
+            shared.opening.as_ref().ok_or_else(|| invalid("typing report opening missing"))?;
+        let report = report::assemble_target_report(
             self,
             message,
-            &session,
-            inner,
+            &report::SharedReport { kcollapse: &*channel.collapse_key()?, inner, opening },
             remote,
             &report::ReportPolicy {
                 outer_profile: None,
@@ -103,30 +92,13 @@ impl RamfluxClient {
                 priority: ramflux_protocol::Priority::Low,
             },
         )?;
-        let aad = associated_data_bound(
-            &message.envelope_id,
-            &engine.config().device_id,
-            remote.device_id(),
-            &bundle,
-            CandidateAadBinding {
-                delivery_mode: "ephemeral",
-                collapse_tag: report.collapse_tag,
-                report_commitment: Some(report.report_commitment),
-            },
-        )?;
-        let ciphertext = session.encrypt(report.framed.as_bytes(), &aad)?;
         let sealed = SealedRouted {
-            packet: SdkDmEncryptedEnvelope {
-                source_principal_commitment: Some(source.root_commitment().into()),
-                schema: "ramflux.sdk.dm_x3dh_envelope.v2".into(),
-                version: 2,
-                x3dh: header,
-                ciphertext,
-                collapse_tag: Some(ramflux_protocol::encode_base64url(report.collapse_tag)),
-                report_commitment: Some(ramflux_protocol::encode_base64url(
-                    report.report_commitment,
-                )),
-            },
+            packet: super::mls_channel::packet(
+                self,
+                &shared.message,
+                Some(ramflux_protocol::encode_base64url(report.collapse_tag)),
+                Some(ramflux_protocol::encode_base64url(report.report_commitment)),
+            )?,
             committed_a0: Some(report.a0_bytes),
             metadata_commitment: None,
             suppress_wake: true,
@@ -138,14 +110,6 @@ impl RamfluxClient {
             sealed,
         )?;
         Self::check_typing_frame(&envelope, expires)?;
-        self.account_db()?.write_transaction(|| {
-            let count = self.account_db()?.load_actor_state::<u16>(&seals_key)?.unwrap_or(0);
-            if count >= 256 {
-                return Err(typing_unavailable("typing pair session seal budget exhausted"));
-            }
-            self.account_db()?.persist_actor_state(&seals_key, &(count + 1))?;
-            self.persist_pair(source, remote, &bundle, &session)
-        })?;
         Ok(envelope)
     }
 
@@ -242,7 +206,18 @@ impl RamfluxClient {
         expires_at: u64,
     ) -> Result<(Vec<u8>, g::EventIdentity, g::Typing), SdkError> {
         let identity = g::EventIdentity {
-            id: ramflux_crypto::random_32()?.to_vec(),
+            id: ramflux_protocol::decode_base64url(&ramflux_crypto::blake3_256_base64url(
+                "ramflux.typing.event.v1",
+                &ramflux_protocol::canonical_json_bytes(&(
+                    source.root_commitment(),
+                    source.device_id(),
+                    &message.conversation_id,
+                    &message.message_id,
+                    message.created_at,
+                    active,
+                ))?,
+            ))
+            .map_err(|_| invalid("typing event identity malformed"))?,
             conversation_id: message.conversation_id.clone(),
             author: Some(g::QualifiedDevice {
                 account_anchor: source.root_commitment().into(),
@@ -271,13 +246,14 @@ impl RamfluxClient {
         if packet.x3dh.is_some() {
             return Ok(None);
         }
-        let Some(tag) = envelope.collapse_tag.as_deref() else {
-            return Ok(None);
-        };
-        Ok(self.account_db()?.load_actor_state(&format!(
-            "dm-pair/collapse-scope/{}/{tag}",
-            packet.ciphertext.session_id
-        ))?)
+        let header = crate::mls::channel::outer_header(&packet.ciphertext.ciphertext)?;
+        let runtime = crate::mls::MlsRuntime::open_for(self, &[])?;
+        crate::mls::order::ConvStore::new(runtime.mls().kv())
+            .scope_of(&header.group_id)?
+            .map(|bytes| {
+                String::from_utf8(bytes).map_err(|_| invalid("MLS conversation index invalid"))
+            })
+            .transpose()
     }
 
     #[cfg(test)]

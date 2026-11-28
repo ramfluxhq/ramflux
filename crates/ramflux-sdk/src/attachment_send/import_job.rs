@@ -9,9 +9,7 @@
 use std::io::Write;
 
 use prost::Message as _;
-use ramflux_crypto::large_attachment::{
-    DeviceTarget, KeySlotBinding, KeySlotParties, open_file_key, open_segment, segment_digest,
-};
+use ramflux_crypto::large_attachment::{DeviceTarget, open_segment, segment_digest};
 use ramflux_protocol::large_attachment::{
     AttachmentRegistrationReceipt, MediaManifest, MediaRef, SEGMENT_BYTES, SegmentLayout, digest,
 };
@@ -161,24 +159,16 @@ pub(crate) fn open_entry(
     {
         return Err(Refusal::new(CODE_LAYOUT_INVALID));
     }
-    let key = open_file_key(
-        slot.format,
-        &slot.encrypted_key,
-        importer.secret,
-        &KeySlotBinding {
-            object_id,
-            relay_hash: manifest.manifest_id,
-            account_anchor: importer.account_anchor.to_owned(),
-            device_id: importer.device_id.to_owned(),
-            device_epoch: importer.device_epoch,
-            grant_id,
-            reference_id: g.reference_id,
-        },
-        &KeySlotParties { caller: &device, slot_recipient: &recipient, grant_grantee: &grantee },
-    )
-    .map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+    // MLS has already authenticated and decrypted this common key. Relay grants
+    // above still authorize this exact local device before any object read.
+    let key: [u8; 32] = manifest
+        .read_capability
+        .as_slice()
+        .try_into()
+        .map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+    let _ = importer.secret;
     Ok(Opened {
-        key: zeroize::Zeroizing::new(*key),
+        key: zeroize::Zeroizing::new(key),
         object_id,
         relay_hash: manifest.manifest_id,
         layout: manifest.layout(),

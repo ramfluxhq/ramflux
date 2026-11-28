@@ -19,6 +19,9 @@ mod rate;
 mod send;
 pub(crate) mod sender;
 
+pub(crate) type EphemeralSeals =
+    BTreeMap<(Vec<u8>, u64, [u8; 32]), (Vec<u8>, zeroize::Zeroizing<[u8; 32]>)>;
+
 const MAX_ROWS: usize = 64;
 const MAX_DEDUP: usize = 256;
 const MAX_BYTES: usize = 256 * 1024;
@@ -384,7 +387,40 @@ impl RamfluxClient {
         now_ms: u64,
         monotonic: Instant,
     ) -> Result<TypingOutcome, SdkError> {
+        if !self.inbox_allows_ephemeral() {
+            return Ok(TypingOutcome::Dropped(EphemeralDropReason::Invalid));
+        }
         self.typing_receiver.borrow_mut().receive(self, envelope, local_device, now_ms, monotonic)
+    }
+
+    pub(crate) fn begin_inbox_drain(&self, generation: u64) {
+        let mut gate = self.inbox_drain.get();
+        // Receive passes are serialized by their account owner/executor. Starting
+        // a fresh pass closes a cancelled pass's fence before any new fetch.
+        gate.reset(generation);
+        gate.begin_open(generation);
+        self.inbox_drain.set(gate);
+    }
+
+    pub(crate) fn finish_inbox_drain(&self, generation: u64, empty: bool, opened: bool) {
+        let mut gate = self.inbox_drain.get();
+        if empty {
+            gate.note_empty(generation);
+        }
+        gate.finish_open(generation, opened);
+        self.inbox_drain.set(gate);
+    }
+
+    pub(crate) fn durable_inbox_opened(&self, target: &str) -> Result<bool, SdkError> {
+        let db = self.account_db()?;
+        Ok(db.due_inbox_retry_rows(i64::MAX)?.is_empty()
+            && db.unrouted_count()? == 0
+            && db.receive_status_counters(target)?.held_entries == 0)
+    }
+
+    pub(crate) fn inbox_allows_ephemeral(&self) -> bool {
+        let gate = self.inbox_drain.get();
+        gate.allows_ephemeral(gate.generation())
     }
 
     pub(crate) fn clear_transient_indicators(&self) {
@@ -446,5 +482,7 @@ impl RamfluxClient {
     /// Reconnecting never replays a prior source's indicators.
     pub fn reset_transient_content(&self) {
         *self.typing_receiver.borrow_mut() = TypingReceiver::default();
+        self.inbox_drain.set(crate::ephemeral::receiver::InboxDrainGate::default());
+        self.ephemeral_seals.borrow_mut().clear();
     }
 }

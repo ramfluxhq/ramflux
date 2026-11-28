@@ -448,6 +448,50 @@ async fn catch_up(
     call_timeout: std::time::Duration,
     progress: Option<&progress::Progress>,
 ) -> Result<(bool, bool, Box<crate::bus::contact_backpressure::Backpressure>), SdkError> {
+    let writer = crate::bus::couriers::writer::Writer::new(work.clone(), generation);
+    writer
+        .apply(move |account| {
+            account.client.begin_inbox_drain(generation);
+            Ok(())
+        })
+        .await?;
+    let result = catch_up_inner(handle, work, generation, trigger, call_timeout, progress).await;
+    let mut empty = false;
+    if result.as_ref().is_ok_and(|(_, paused, _)| !paused) {
+        let cursor = writer
+            .apply(|account| account.client.gateway_receive_cursor(&account.target_delivery_id))
+            .await?;
+        empty = handle
+            .call(
+                move |engine| {
+                    Box::pin(engine.resume_authoritative_after(cursor, RECEIVE_PAGE_LIMIT))
+                },
+                Instant::now() + call_timeout,
+            )
+            .await?
+            .is_empty();
+    }
+    let completed =
+        result.as_ref().is_ok_and(|(_, paused, backpressure)| !paused && backpressure.is_drained());
+    writer
+        .apply(move |account| {
+            let opened =
+                completed && account.client.durable_inbox_opened(&account.target_delivery_id)?;
+            account.client.finish_inbox_drain(generation, empty, opened);
+            Ok(())
+        })
+        .await?;
+    result
+}
+
+async fn catch_up_inner(
+    handle: &ConnectionHandle,
+    work: &mpsc::Sender<AccountWork>,
+    generation: u64,
+    trigger: ReceiveTrigger,
+    call_timeout: std::time::Duration,
+    progress: Option<&progress::Progress>,
+) -> Result<(bool, bool, Box<crate::bus::contact_backpressure::Backpressure>), SdkError> {
     let (reply, response) = oneshot::channel();
     work.send(AccountWork::PrepareReceive { generation, trigger, reply })
         .await

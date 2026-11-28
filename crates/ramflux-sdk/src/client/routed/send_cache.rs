@@ -21,6 +21,7 @@ pub(super) struct SealedShared {
 
 #[derive(Serialize, Deserialize)]
 struct Stored {
+    group_id: Vec<u8>,
     epoch: u64,
     message: String,
     opening: Option<String>,
@@ -29,6 +30,8 @@ struct Stored {
 pub(super) struct Binding {
     owner: String,
     key: String,
+    origin: String,
+    group_id: Vec<u8>,
     epoch: u64,
 }
 
@@ -63,7 +66,9 @@ impl Binding {
                 &ramflux_protocol::canonical_json_bytes(&(group_id, epoch, plaintext_hash))?,
             )
         );
-        Ok(Some(Self { owner, key, epoch }))
+        let origin =
+            format!("routed/sealed-origin/{}", ramflux_protocol::encode_base64url(plaintext_hash));
+        Ok(Some(Self { owner, key, origin, group_id: group_id.to_vec(), epoch }))
     }
 
     pub(super) fn load(&self, client: &RamfluxClient) -> Result<Option<SealedShared>, SdkError> {
@@ -72,7 +77,7 @@ impl Binding {
             return Err(invalid("cannot resend erased content"));
         }
         let Some(stored) = db.load_actor_state::<Stored>(&self.key)? else { return Ok(None) };
-        if stored.epoch != self.epoch {
+        if stored.epoch != self.epoch || stored.group_id != self.group_id {
             return Err(invalid("sealed retry record epoch mismatch"));
         }
         let message = ramflux_protocol::decode_base64url(&stored.message)
@@ -90,23 +95,56 @@ impl Binding {
         Ok(Some(SealedShared { message, epoch: stored.epoch, opening }))
     }
 
+    /// Siblings reuse the original ciphertext even if a later epoch starts before
+    /// their courier runs. Missing/replaced origin is a typed refusal, never a reseal.
+    pub(super) fn load_origin(
+        &self,
+        client: &RamfluxClient,
+    ) -> Result<Option<SealedShared>, SdkError> {
+        let db = client.account_db()?;
+        if db.message_is_deleted(&self.owner)? {
+            return Err(invalid("cannot copy erased content"));
+        }
+        let Some(stored) = db.load_actor_state::<Stored>(&self.origin)? else {
+            return Ok(None);
+        };
+        if stored.group_id != self.group_id {
+            return Err(invalid("the original DM ciphertext belongs to a replaced group"));
+        }
+        let opening = stored
+            .opening
+            .map(|encoded| {
+                ramflux_protocol::decode_base64url(&encoded)
+                    .ok()
+                    .and_then(|raw| <[u8; 32]>::try_from(raw).ok())
+                    .map(Zeroizing::new)
+                    .ok_or_else(|| invalid("sealed origin opening malformed"))
+            })
+            .transpose()?;
+        let message = ramflux_protocol::decode_base64url(&stored.message)
+            .map_err(|_| invalid("sealed origin malformed"))?;
+        Ok(Some(SealedShared { message, epoch: stored.epoch, opening }))
+    }
+
     pub(super) fn persist(
         &self,
         client: &RamfluxClient,
         shared: &SealedShared,
     ) -> Result<(), SdkError> {
-        client.account_db()?.persist_message_actor_state(
-            &self.owner,
-            &self.key,
-            &Stored {
-                epoch: shared.epoch,
-                message: ramflux_protocol::encode_base64url(&shared.message),
-                opening: shared
-                    .opening
-                    .as_ref()
-                    .map(|opening| ramflux_protocol::encode_base64url(opening.as_slice())),
-            },
-        )?;
+        let stored = Stored {
+            group_id: self.group_id.clone(),
+            epoch: shared.epoch,
+            message: ramflux_protocol::encode_base64url(&shared.message),
+            opening: shared
+                .opening
+                .as_ref()
+                .map(|opening| ramflux_protocol::encode_base64url(opening.as_slice())),
+        };
+        let db = client.account_db()?;
+        db.persist_message_actor_state(&self.owner, &self.key, &stored)?;
+        if !db.actor_state_exists(&self.origin)? {
+            db.persist_message_actor_state(&self.owner, &self.origin, &stored)?;
+        }
         Ok(())
     }
 }

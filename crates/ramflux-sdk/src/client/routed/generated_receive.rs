@@ -966,7 +966,12 @@ impl RamfluxClient {
     ) -> Result<(), SdkError> {
         let own = self.own_account_anchor()?;
         let source = self.authenticated_device_identity(HeadUse::NewAuthorization, entry)?;
-        let peer = source.root_commitment();
+        let peer_root = if source.root_commitment() == own {
+            self.mls_group_peer(&opened.group_id)?
+        } else {
+            source.root_commitment().to_owned()
+        };
+        let peer = peer_root.as_str();
         let conversation = &opened.routing.conversation_id;
         g::dm_scope::validate_direct(conversation, &own, peer)
             .map_err(|_| invalid("reserved DM root pair mismatch"))?;
@@ -1006,7 +1011,19 @@ impl RamfluxClient {
         let local = self.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?;
         let own = self.own_account_anchor()?;
         let source = self.authenticated_device_identity(HeadUse::NewAuthorization, entry)?;
-        let peer = source.root_commitment();
+        let peer_root = if source.root_commitment() == own {
+            self.mls_group_peer(&opened.group_id)?
+        } else {
+            source.root_commitment().to_owned()
+        };
+        let peer = peer_root.as_str();
+        let source_principal = if source.root_commitment() == own {
+            crate::client::recipient_home::principal_for_commitment(self, peer)?.ok_or_else(
+                || SdkError::InboundPending("MLS DM peer identity is not available yet".into()),
+            )?
+        } else {
+            entry.envelope.source_principal_id.clone()
+        };
         let conversation = &opened.routing.conversation_id;
         let canonical =
             g::dm_scope::derive(&own, peer).map_err(|_| invalid("invalid DM root pair"))?;
@@ -1023,7 +1040,7 @@ impl RamfluxClient {
                     conversation,
                     &serde_json::json!({
                         "id": conversation, "kind": "direct", "group_id": null,
-                        "participants": [local.principal_id, entry.envelope.source_principal_id],
+                        "participants": [local.principal_id, source_principal],
                         "participant_roots": [own, peer],
                     }),
                 )?;
