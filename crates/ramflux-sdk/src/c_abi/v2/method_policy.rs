@@ -102,6 +102,7 @@ policies! {
     "attachment.import.finish" => ("account", true, true, false, false),
     "attachment.import.read" => ("account", true, true, false, false),
     "attachment.import.status" => ("account", false, true, false, false),
+    "attachment.limits" => ("account", false, false, false, false),
     "attachment.prepare.begin" => ("account", true, true, false, false),
     "attachment.prepare.cancel" => ("account", true, true, false, false),
     "attachment.prepare.chunk" => ("account", true, true, false, false),
@@ -121,6 +122,12 @@ policies! {
     "call.hangup" => ("call", true, true, false, false),
     "call.invite" => ("call", true, true, false, false),
     "call.list" => ("call", false, true, false, false),
+    "call.media.audio_active" => ("call", true, true, false, false),
+    "call.media.audio_route" => ("call", true, true, false, false),
+    "call.media.close" => ("call", true, true, false, false),
+    "call.media.open" => ("call", true, true, false, false),
+    "call.media.set_muted" => ("call", true, true, false, false),
+    "call.media.status" => ("call", true, true, false, false),
     "call.media.session" => ("call", true, true, false, false),
     "call.reject" => ("call", true, true, false, false),
     "card.session.dispose" => ("card", false, true, false, false),
@@ -333,9 +340,9 @@ pub(super) const CONTACT_VERIFY_CAS_RESPONSE_TYPE: &str =
     "ramflux.message.v1.ContactSafetyVerifyResult";
 /// blake3 of the generated message descriptor set.
 pub(super) const CONTACT_VERIFY_CAS_DESCRIPTOR: &str =
-    "4592908138d7d8c4663410190eb494c646b94994b579388f4bff8b4a41bc1546";
+    "a584a3b5f6fdb46c1de53daa74b33084c61b49f06d47e08fc380e29db1699939";
 /// Immutable product commit whose tree contains this CAS policy and descriptor.
-pub(super) const CONTACT_VERIFY_CAS_PRODUCT_PIN: &str = "9434d71db5b24728720a3762303fa467b7b99284";
+pub(super) const CONTACT_VERIFY_CAS_PRODUCT_PIN: &str = "206666d26134babcfc491af326b308d4deb8cb83";
 
 pub(super) fn loaded_cas_descriptor_matches(descriptor_hex: &str) -> bool {
     let mut rows = METHOD_POLICIES.iter().filter(|row| row.name == "contact.verify");
@@ -351,7 +358,7 @@ pub(super) fn loaded_cas_descriptor_matches(descriptor_hex: &str) -> bool {
         && CONTACT_VERIFY_CAS_CONTRACT == "CONTACT-VERIFY-CAS-01"
         && CONTACT_VERIFY_CAS_REQUEST_TYPE == "ramflux.message.v1.ContactSafetyVerifyRequest"
         && CONTACT_VERIFY_CAS_RESPONSE_TYPE == "ramflux.message.v1.ContactSafetyVerifyResult"
-        && CONTACT_VERIFY_CAS_PRODUCT_PIN == "9434d71db5b24728720a3762303fa467b7b99284"
+        && CONTACT_VERIFY_CAS_PRODUCT_PIN == "206666d26134babcfc491af326b308d4deb8cb83"
 }
 
 #[cfg(test)]

@@ -44,6 +44,8 @@ pub(super) struct Client {
     pub closing: AtomicBool,
     pub(super) lifecycle_gate: Mutex<()>,
     pub data_root: std::path::PathBuf,
+    /// Same control the supervisor registered. Absent when media ownership is external.
+    pub(super) media: Option<crate::bus::media::InProcessMediaControl>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -143,6 +145,7 @@ impl Client {
     ) -> Result<Arc<Self>, SdkError> {
         let data_root = config.data_root.clone();
         let username_directory = config.username_directory.clone();
+        let media = config.media_control();
         let (commands, receiver) = mpsc::channel(MAX_OPERATIONS);
         let (lifecycle, lifecycle_rx) = mpsc::channel(4);
         let (shutdown, shutdown_rx) = watch::channel(false);
@@ -205,6 +208,7 @@ impl Client {
             done: Mutex::new(CloseCompletion { receiver: done, terminal: None }),
             close_wait,
             closing: AtomicBool::new(false),
+            media,
         }))
     }
 
@@ -234,18 +238,30 @@ impl Client {
     }
 
     pub(super) fn drive_lifecycle(&self, resume: bool, wait: Duration) -> Result<(), DriveError> {
-        let (reply, response) = std::sync::mpsc::sync_channel(1);
         let shared = Arc::clone(&self.shared);
-        let request = crate::bus::inprocess::LifecycleRequest {
-            resume,
-            complete: Box::new(move |suspended, succeeded| {
-                if !resume && succeeded {
-                    shared.finish_suspend();
-                }
-                shared.suspended.store(suspended, Ordering::Release);
-            }),
-            reply,
-        };
+        let complete = Box::new(move |suspended: bool, succeeded: bool| {
+            if !resume && succeeded {
+                shared.finish_suspend();
+            }
+            shared.suspended.store(suspended, Ordering::Release);
+        });
+        self.send_lifecycle(resume, false, complete, wait)
+    }
+
+    /// Ask the account writers whether a call is live or pending. Changes nothing.
+    pub(super) fn probe_live_calls(&self, wait: Duration) -> Result<(), DriveError> {
+        self.send_lifecycle(false, true, Box::new(|_, _| {}), wait)
+    }
+
+    fn send_lifecycle(
+        &self,
+        resume: bool,
+        probe: bool,
+        complete: Box<dyn FnOnce(bool, bool) + Send>,
+        wait: Duration,
+    ) -> Result<(), DriveError> {
+        let (reply, response) = std::sync::mpsc::sync_channel(1);
+        let request = crate::bus::inprocess::LifecycleRequest { resume, probe, complete, reply };
         if self.lifecycle.blocking_send(request).is_err() {
             return Err(DriveError::Unavailable);
         }

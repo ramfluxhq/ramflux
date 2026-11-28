@@ -46,7 +46,7 @@ pub(super) enum AgentPrivate {
 pub(super) enum PrivateCommand {
     Media {
         command: super::media::MediaCommand,
-        reply: oneshot::Sender<Result<crate::client::call::InProcessMediaStatus, SdkError>>,
+        reply: oneshot::Sender<Result<super::media::MediaResult, SdkError>>,
     },
     SearchRebuild {
         owner: u64,
@@ -95,6 +95,17 @@ pub(super) enum PrivateCommand {
     /// Reopen descriptors closed by `ReleaseFiles`. Does not ask for the unlock code.
     #[cfg(feature = "c-abi")]
     ReopenFiles {
+        reply: oneshot::Sender<Result<(), SdkError>>,
+    },
+    /// Whether this account has a live or pending call. Answered in the normal command order,
+    /// so it sees every invite or answer admitted before it.
+    #[cfg(feature = "c-abi")]
+    LiveCallProbe {
+        reply: oneshot::Sender<Result<bool, SdkError>>,
+    },
+    /// Reconcile the owned media session and journal any row that is now due.
+    #[cfg(feature = "c-abi")]
+    MediaTick {
         reply: oneshot::Sender<Result<(), SdkError>>,
     },
 }
@@ -354,6 +365,20 @@ impl AccountActor {
     pub(super) async fn reopen_files(&self) -> Result<(), SdkError> {
         let (reply, response) = oneshot::channel();
         self.send_private(PrivateCommand::ReopenFiles { reply })?;
+        response.await.map_err(|_| stopped())?
+    }
+
+    #[cfg(feature = "c-abi")]
+    pub(super) async fn live_call_probe(&self) -> Result<bool, SdkError> {
+        let (reply, response) = oneshot::channel();
+        self.send_private(PrivateCommand::LiveCallProbe { reply })?;
+        response.await.map_err(|_| stopped())?
+    }
+
+    #[cfg(feature = "c-abi")]
+    pub(super) async fn media_tick(&self) -> Result<(), SdkError> {
+        let (reply, response) = oneshot::channel();
+        self.send_private(PrivateCommand::MediaTick { reply })?;
         response.await.map_err(|_| stopped())?
     }
 

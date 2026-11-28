@@ -39,6 +39,9 @@ struct Registry {
 }
 static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registry::default()));
 
+/// Video frame exports are minor 1. A host that requires a later minor is refused.
+const ABI_V2_MINOR: u32 = 1;
+
 #[derive(zeroize::ZeroizeOnDrop)]
 pub(super) struct Config {
     #[zeroize(skip)]
@@ -217,13 +220,13 @@ pub extern "C" fn ramflux_v2_negotiate(
 ) -> i32 {
     call(|| {
         super::super::clear_out_ptr(out)?;
-        if major != 2 || min_minor > 0 {
+        if major != 2 || min_minor > ABI_V2_MINOR {
             return Err(CAbiError::new(RamfluxErrorCode::UnsupportedVersion, "unsupported ABI"));
         }
         super::buffer::write_json_buffer(
             out,
             &json!({
-                "abi_major":2,"abi_minor":0,"bus_protocol":"ramflux.local_bus.v1",
+                "abi_major":2,"abi_minor":ABI_V2_MINOR,"bus_protocol":"ramflux.local_bus.v1",
                 "message_schema_generation":ramflux_protocol::schema_profile::ACTIVE_STORAGE_GENERATION,
                 "message_descriptor_blake3":blake3::hash(crate::message::FILE_DESCRIPTOR_SET).to_hex().to_string(),
                 "max_frame_bytes":MAX_FRAME_BYTES,"max_operations":MAX_OPERATIONS,
@@ -231,6 +234,7 @@ pub extern "C" fn ramflux_v2_negotiate(
                 "methods":crate::bus::inprocess::method_names().into_iter().filter(|name| super::method_policy::allowed(name)).collect::<Vec<_>>(),
             "method_policy":super::method_policy::manifest(),
                 "card_runtime":super::card::metadata(),
+                "voice_media":super::media::voice_media_capability(),
             }),
         )
     })
@@ -508,15 +512,19 @@ pub extern "C" fn ramflux_v2_execute(
         let bytes =
             zeroize::Zeroizing::new(bytes.map_err(|error| super::super::map_sdk_error(&error))?);
         let operation = Arc::new(Operation::default());
-        operation.state.lock().map_err(|_| internal())?.access = access;
-        operation.state.lock().map_err(|_| internal())?.trace_id = Some(trace_id);
-        operation.state.lock().map_err(|_| internal())?.kind = if subscription {
-            OperationKind::Subscription
-        } else if frame_method_close {
-            OperationKind::SubscriptionClose
-        } else {
-            OperationKind::Request
-        };
+        {
+            let mut state = operation.state.lock().map_err(|_| internal())?;
+            state.access = access;
+            state.trace_id = Some(trace_id);
+            if attended_method == "call.media.open" {
+                state.media_client = Some(handle);
+            }
+            state.kind = match (subscription, frame_method_close) {
+                (true, _) => OperationKind::Subscription,
+                (_, true) => OperationKind::SubscriptionClose,
+                _ => OperationKind::Request,
+            };
+        }
         let mut operations = client.shared.operations.lock().map_err(|_| internal())?;
         if client.shared.suspended.load(std::sync::atomic::Ordering::Acquire) {
             return Err(CAbiError::with_status(RamfluxV2Status::Suspended as i32, "suspended"));

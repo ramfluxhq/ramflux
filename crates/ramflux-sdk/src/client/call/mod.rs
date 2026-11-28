@@ -6,8 +6,11 @@ pub(crate) mod handoff;
 pub(crate) mod history;
 pub(crate) mod intent;
 mod lease;
+pub(crate) mod media_contract;
 pub(crate) mod media_owner;
+pub(crate) mod pcm_bridge;
 pub(crate) mod state;
+pub(crate) mod video_signaling;
 
 pub use handoff::InProcessMediaReceipt;
 pub use media_owner::InProcessMediaStatus;

@@ -662,6 +662,15 @@
       "bridge_allowed": true,
       "capability": "account",
       "key_export": false,
+      "name": "attachment.limits",
+      "secret_input": false,
+      "secret_output": false,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "account",
+      "key_export": false,
       "name": "attachment.prepare.begin",
       "secret_input": true,
       "secret_output": true,
@@ -826,6 +835,60 @@
       "key_export": false,
       "name": "call.list",
       "secret_input": false,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "call",
+      "key_export": false,
+      "name": "call.media.audio_active",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "call",
+      "key_export": false,
+      "name": "call.media.audio_route",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "call",
+      "key_export": false,
+      "name": "call.media.close",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "call",
+      "key_export": false,
+      "name": "call.media.open",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "call",
+      "key_export": false,
+      "name": "call.media.set_muted",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "call",
+      "key_export": false,
+      "name": "call.media.status",
+      "secret_input": true,
       "secret_output": true,
       "show_once": false
     },
@@ -1095,9 +1158,9 @@
       "capability": "contact.verify.cas",
       "contract": "CONTACT-VERIFY-CAS-01",
       "key_export": false,
-      "message_descriptor_blake3": "4592908138d7d8c4663410190eb494c646b94994b579388f4bff8b4a41bc1546",
+      "message_descriptor_blake3": "b81c4216fc565566fe75bdc8b9958afc22aebb40e643d5952fc1cb563553fd4a",
       "name": "contact.verify",
-      "product_pin": "9434d71db5b24728720a3762303fa467b7b99284",
+      "product_pin": "206666d26134babcfc491af326b308d4deb8cb83",
       "request_type": "ramflux.message.v1.ContactSafetyVerifyRequest",
       "response_type": "ramflux.message.v1.ContactSafetyVerifyResult",
       "secret_input": true,
