@@ -1478,27 +1478,17 @@ pub(crate) async fn read_gateway_server_frame_bytes(
     let body = ramflux_transport::GatewaySessionFrameSource::recv_frame(stream)
         .await
         .map_err(SdkError::from)?;
+    decode_gateway_server_frame_bytes(body)
+}
+
+pub(crate) fn decode_gateway_server_frame_bytes(
+    body: Vec<u8>,
+) -> Result<(GatewayServerFrame, Vec<u8>), SdkError> {
     ramflux_protocol::validate_call_resolution_frame(&body)?;
     let frame = ramflux_protocol::parse_i_json(&body)
         .map_err(ramflux_transport::TransportError::from)
         .map_err(SdkError::from)?;
     Ok((frame, body))
-}
-
-/// Anonymous group session. `first` is `GroupOpen` or `GroupIdent` and is the first frame on the
-/// socket. Authenticated [`GatewaySessionEngine::connect`] is unchanged.
-///
-/// # Errors
-/// Discovery, transport, or a refused group handshake.
-#[allow(dead_code)] // G6 is the caller. G5 only opens the socket.
-pub(crate) async fn connect_group(
-    endpoint: &str,
-    data_root: &std::path::Path,
-    first: GatewayClientFrame,
-    group_id: [u8; 32],
-    member: bool,
-) -> Result<crate::mls::group::session::GroupSocket, SdkError> {
-    crate::mls::group::session::open(endpoint, data_root, first, group_id, member).await
 }
 
 #[cfg(test)]

@@ -8,7 +8,7 @@
 use std::path::Path;
 
 use ramflux_crypto::large_group::{
-    LgReader, LgWriter, SignedReq, Token, TokenBucket, TokenSecret, begin_token_batch_sized,
+    LgReader, LgWriter, SignedReq, TokenBucket, TokenSecret, begin_token_batch_sized,
     finish_token_batch,
 };
 
@@ -71,7 +71,7 @@ fn add_spent(wallet: &mut Wallet, bucket: TokenBucket, n: u32) {
 
 fn limit_of(bucket: TokenBucket, group: &GroupRow, now_ms: u64) -> u32 {
     let quota = bucket.quota(OPEN_PER_DAY_PLACEHOLDER);
-    if first_day(group.created_at_ms, now_ms) { quota.first_day } else { quota.per_day }
+    if first_day(group.joined_at_ms, now_ms) { quota.first_day } else { quota.per_day }
 }
 
 fn roll_day(wallet: &mut Wallet, now_ms: u64) {
@@ -240,10 +240,6 @@ async fn issue(
     Ok(())
 }
 
-pub(crate) fn bind_one(secret: &TokenSecret, hash: &[u8; 32]) -> Token {
-    secret.bind(hash)
-}
-
 pub(crate) fn quota_view(group: &GroupRow, wallet: &Wallet, now_ms: u64) -> QuotaView {
     QuotaView {
         post_limit: limit_of(TokenBucket::Post, group, now_ms),
@@ -251,9 +247,7 @@ pub(crate) fn quota_view(group: &GroupRow, wallet: &Wallet, now_ms: u64) -> Quot
         commit_limit: limit_of(TokenBucket::Commit, group, now_ms),
         commit_spent: wallet.spent_commit,
         attach_limit: limit_of(TokenBucket::Attach, group, now_ms),
-        attach_spent: wallet.spent_attach,
         open_per_day: group.open_per_day,
-        open_spent: group.open_spent,
         open_first_day: OPEN_PER_DAY_PLACEHOLDER.div_ceil(3),
     }
 }
@@ -264,8 +258,6 @@ pub(crate) struct QuotaView {
     pub commit_limit: u32,
     pub commit_spent: u32,
     pub attach_limit: u32,
-    pub attach_spent: u32,
     pub open_per_day: u32,
-    pub open_spent: u32,
     pub open_first_day: u32,
 }

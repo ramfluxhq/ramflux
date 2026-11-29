@@ -59,6 +59,7 @@ async fn drive(
     let body = &request.body;
     let method = request.method.as_str();
     let result = match method {
+        "group.attachment.get" => attachment_get(&engine, body, now_ms).await?,
         "group.create" => create(&engine, body, now_ms).await?,
         "group.list" => {
             engine.list_json(opt_str(body, "cursor"), opt_u32(body, "limit"), now_ms)?
@@ -134,6 +135,20 @@ async fn drive(
     };
     let events = engine.take_events();
     Ok(Done { body: result, events })
+}
+
+async fn attachment_get(engine: &GroupEngine<'_>, body: &Value, now_ms: u64) -> Result<Value, SdkError> {
+    let number = |name: &str, default: u64| -> Result<u64, SdkError> {
+        body.get(name).map_or(Ok(default), |value| value.as_u64().ok_or_else(|| invalid(name)))
+    };
+    let offset = number("offset", 0)?;
+    let limit = u32::try_from(number("limit", 512 * 1024)?).map_err(|_| invalid("limit"))?;
+    let id = req_str(body, "attachment_id")?;
+    let (bytes, size) = engine.load_attachment(&gid(body)?, &crate::mls::group::parse_id(id)?, offset, limit, now_ms).await?;
+    let width = u64::try_from(bytes.len()).map_err(|_| invalid("attachment length"))?;
+    let next = offset.saturating_add(width);
+    Ok(json!({ "attachment_id":id, "data":crate::mls::group::b64_id(&bytes),
+        "offset":offset, "size":size, "next_offset":(next < size).then_some(next) }))
 }
 
 fn committed(log_seq: u64) -> Value {

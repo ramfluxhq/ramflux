@@ -4,12 +4,12 @@
 //! Nested `group.event` values. The envelope is `kind` + `group_id`, except `read`,
 //! `post_state` and `post_deleted`.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::host::b64;
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct GroupEvent {
     pub kind: String,
     pub group_id: String,

@@ -60,7 +60,7 @@ impl GroupEngine<'_> {
         now_ms: u64,
     ) -> Result<Value, SdkError> {
         let created = self.create(name, approval, now_ms).await?;
-        seed_owner(self, &created.group_id)?;
+        seed_owner(self, &created.group_id, now_ms).await?;
         let invite =
             self.invite_put(&created.group_id, 100, 7 * 24 * 60 * 60 * 1000, now_ms).await?;
         Ok(json!({
@@ -179,6 +179,7 @@ impl GroupEngine<'_> {
         request_id: &str,
         now_ms: u64,
     ) -> Result<u64, SdkError> {
+        self.require_current(group_id, now_ms).await?;
         open_parts!(self, store, parts);
         admin::approve(&parts, group_id, request_id, now_ms).await
     }
@@ -192,12 +193,29 @@ impl GroupEngine<'_> {
         admin::decline(&parts, group_id, request_id).await
     }
 
+    async fn require_current(&self, group_id: &[u8; 32], now_ms: u64) -> Result<(), SdkError> {
+        self.push_events(self.apply(group_id, now_ms).await?);
+        let store = self.store_handle()?;
+        let group = super::commit::load_group(&store, group_id)?;
+        if group.applied_seq != group.log_seq {
+            return Err(fail("catch_up_running", "replay is still running"));
+        }
+        if store.pending()?.iter().any(|row| &row.group_id == group_id) {
+            return Err(fail("rejoin_needed", "rejoining"));
+        }
+        Ok(())
+    }
+
     pub(crate) async fn send_json(
         &self,
         group_id: &[u8; 32],
         body: &Value,
         now_ms: u64,
     ) -> Result<Value, SdkError> {
+        self.push_events(self.apply(group_id, now_ms).await?);
+        if self.store_handle()?.pending()?.iter().any(|row| &row.group_id == group_id) {
+            return Err(fail("rejoin_needed", "rejoining"));
+        }
         let outbound = one_outbound(body)?;
         let mentions = mention_list(body)?;
         let reply_to = body.get("reply_to").and_then(Value::as_str).map(str::to_owned);
@@ -249,9 +267,18 @@ impl GroupEngine<'_> {
         group_id: Option<[u8; 32]>,
         now_ms: u64,
     ) -> Result<Value, SdkError> {
-        open_parts!(self, store, parts);
-        let (groups, events) = members::refresh(&parts, group_id, now_ms).await?;
-        self.push_events(events);
+        self.poll(group_id.into_iter().collect(), group_id.is_none(), now_ms).await?;
+        let store = self.store_handle()?;
+        let ids = group_id.map_or_else(|| store.index_ids(), |id| Ok(vec![id]))?;
+        let mut groups = Vec::new();
+        for id in ids {
+            let Some(group) = store.group(&id)? else { continue };
+            if !group.member || group.removed {
+                continue;
+            }
+            groups.push(json!({ "group_id": b64(&id), "last_log_seq": group.log_seq,
+                "new_posts": group.log_seq.saturating_sub(group.read_log_seq) }));
+        }
         Ok(json!({ "groups": groups }))
     }
 
@@ -303,6 +330,7 @@ impl GroupEngine<'_> {
     }
 
     pub(crate) async fn leave(&self, group_id: &[u8; 32], now_ms: u64) -> Result<(), SdkError> {
+        self.require_current(group_id, now_ms).await?;
         open_parts!(self, store, parts);
         admin::leave(&parts, group_id, now_ms).await
     }
@@ -314,6 +342,7 @@ impl GroupEngine<'_> {
         ban: bool,
         now_ms: u64,
     ) -> Result<u64, SdkError> {
+        self.require_current(group_id, now_ms).await?;
         open_parts!(self, store, parts);
         admin::remove(&parts, group_id, anchor, ban, now_ms).await
     }
@@ -325,6 +354,7 @@ impl GroupEngine<'_> {
         role: &str,
         now_ms: u64,
     ) -> Result<u64, SdkError> {
+        self.require_current(group_id, now_ms).await?;
         open_parts!(self, store, parts);
         admin::set_role(&parts, group_id, anchor, role, now_ms).await
     }
@@ -342,6 +372,7 @@ impl GroupEngine<'_> {
         if name.is_none() && approval.is_none() && push.is_none() {
             return Err(fail("bad_request", "settings"));
         }
+        self.require_current(group_id, now_ms).await?;
         open_parts!(self, store, parts);
         if let Some(mode) = push {
             routes::set_push(
@@ -367,10 +398,25 @@ impl GroupEngine<'_> {
         skip: bool,
         now_ms: u64,
     ) -> Result<Value, SdkError> {
-        open_parts!(self, store, parts);
-        let (body, events) = members::catch_up(self.client, &parts, group_id, skip, now_ms).await?;
-        self.push_events(events);
-        Ok(body)
+        if skip {
+            return match self.rejoin(group_id, now_ms).await? {
+                super::JoinOutcome::Pending { .. } => Ok(json!({ "state": "rejoining" })),
+                super::JoinOutcome::Joined { .. } => self.info_json(group_id, now_ms),
+                super::JoinOutcome::Refused { reason, .. } => Err(fail("rejoin_needed", reason)),
+            };
+        }
+        self.push_events(self.apply(group_id, now_ms).await?);
+        let store = self.store_handle()?;
+        let group = super::commit::load_group(&store, group_id)?;
+        let rejoining = store.pending()?.iter().any(|row| &row.group_id == group_id);
+        let state = if rejoining {
+            "rejoining"
+        } else if group.applied_seq == group.log_seq {
+            "idle"
+        } else {
+            "running"
+        };
+        Ok(json!({ "state": state, "done": group.applied_seq, "total": group.log_seq }))
     }
 
     pub(crate) async fn void_head(
@@ -383,29 +429,28 @@ impl GroupEngine<'_> {
     }
 }
 
-fn seed_owner(engine: &GroupEngine<'_>, group_id: &[u8; 32]) -> Result<(), SdkError> {
+async fn seed_owner(
+    engine: &GroupEngine<'_>,
+    group_id: &[u8; 32],
+    now_ms: u64,
+) -> Result<(), SdkError> {
     let store = engine.store_handle()?;
-    let Some(group) = store.group(group_id)? else {
-        return Ok(());
+    let mut group = super::commit::load_group(&store, group_id)?;
+    let opened = join::local_roster(engine.client, &group)?;
+    let admission = super::roster::Admission {
+        kind: ramflux_crypto::large_group::JoinKind::Invite.code(),
+        join_pk_id: *blake3::hash(&group.join_pk).as_bytes(),
+        raw: super::roster::raw(&opened),
     };
-    let material = join::local_material(engine.client)?;
-    let mine = display::our_p(&group.owner_seed);
-    let mut rows = store.roster(group_id)?;
-    if rows.iter().any(|row| row.p == mine) {
-        return Ok(());
-    }
-    let name = local_name(engine.client);
-    rows.push(RosterEntry {
-        p: mine,
-        anchor: material.anchor,
-        self_name: name,
-        role: host::ROLE_OWNER,
-        ai_flag: material.ai_flag,
-        mention_key: group.mention_key,
-        devices: vec![material.device_id],
-        leaf: Some(group.own_leaf),
-    });
-    store.put_roster(group_id, &rows)
+    let parts =
+        Parts { mls: engine.runtime.mls(), store: &store, root: join::data_root(engine.client)? };
+    let body = super::roster::state(&admission);
+    let seq = super::admin::admin_state(&parts, &mut group, &body, now_ms).await?;
+    super::roster::remember(&store, group_id, &admission)?;
+    super::roster::activate(&store, group_id, &[opened.p])?;
+    super::commit::assign_added_leaves(&parts, group_id, &[opened.p], &[])?;
+    group.log_seq = seq;
+    store.put_group_merged(&group)
 }
 
 fn invite_value(invite: &super::InviteRecord, list: bool) -> Value {
@@ -475,7 +520,7 @@ fn info_value(
         "my_role": members::my_role(group),
         "host_node": group.host_node_id,
         "push": routes::mode_name(parts.store.push_mode(&group.group_id)?),
-        "catch_up": catch_up_view(group),
+        "catch_up": catch_up_view(parts, group)?,
         "privacy_delay": privacy_view(parts, group, now_ms)?,
         "quota": {
             "post": bucket_json(quota.post_limit, quota.post_spent, quota.open_first_day),
@@ -499,9 +544,16 @@ fn bucket_json(limit: u32, spent: u32, first_day: u32) -> Value {
     })
 }
 
-fn catch_up_view(group: &GroupRow) -> Value {
-    let state = if group.applied_seq == group.log_seq { "idle" } else { "running" };
-    json!({ "state": state, "done": group.applied_seq, "total": group.log_seq })
+fn catch_up_view(parts: &Parts<'_>, group: &GroupRow) -> Result<Value, SdkError> {
+    let rejoining = parts.store.pending()?.iter().any(|row| row.group_id == group.group_id);
+    let state = if rejoining {
+        "rejoining"
+    } else if group.applied_seq == group.log_seq {
+        "idle"
+    } else {
+        "running"
+    };
+    Ok(json!({ "state": state, "done": group.applied_seq, "total": group.log_seq }))
 }
 
 fn privacy_view(parts: &Parts<'_>, group: &GroupRow, now_ms: u64) -> Result<Value, SdkError> {
@@ -696,7 +748,6 @@ fn mention_keys(
 fn state_value(state: &SendState, quota: &QuotaView) -> (String, Value) {
     match state {
         SendState::Sent { log_seq } => ("sent".to_owned(), json!({ "log_seq": log_seq })),
-        SendState::Uploading => ("uploading".to_owned(), json!({})),
         SendState::Queued { reason } => {
             ("queued".to_owned(), json!({ "reason": queue_reason(reason) }))
         }

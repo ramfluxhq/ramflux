@@ -1,0 +1,303 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) 2026 Span Brain
+
+//! Group-only reads and pairing work. DM wakes never enter this scheduler.
+
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::sync::{mpsc, oneshot, watch};
+
+use super::{GroupEngine, JoinOutcome, Parts, events, host, join, session, store::Store};
+use crate::bus::connection_manager::AccountWork;
+use crate::bus::state::LocalBusAccountState;
+use crate::{RamfluxClient, SdkError};
+
+pub(super) const DEVICE_JOBS: &str = "rf/lg/device-jobs";
+const POLL_SECONDS: u64 = 10;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct DeviceJob {
+    pub group_id: [u8; 32],
+    pub device_id: String,
+    pub replace: bool,
+}
+
+pub(crate) fn schedule_own_device_add(
+    client: &RamfluxClient,
+    account: &str,
+    new_device: &str,
+) -> Result<(), SdkError> {
+    schedule_device(client, account, new_device, false)
+}
+
+pub(crate) fn schedule_own_sibling_replacement(
+    client: &RamfluxClient,
+    account: &str,
+    lost_device: &str,
+) -> Result<(), SdkError> {
+    schedule_device(client, account, lost_device, true)
+}
+
+fn schedule_device(
+    client: &RamfluxClient,
+    account: &str,
+    device: &str,
+    replace: bool,
+) -> Result<(), SdkError> {
+    let db = client.account_db()?;
+    if account != db.local_account_id || device.is_empty() || device.len() > 256 {
+        return Err(host::fail("bad_request", "group device-add account or device"));
+    }
+    let store = Store::open(db.mls_kv());
+    let mut jobs: Vec<DeviceJob> = store.read(DEVICE_JOBS, b"all")?.unwrap_or_default();
+    for id in store.index_ids()? {
+        let Some(group) = store.group(&id)? else { continue };
+        if !group.member || group.removed {
+            continue;
+        }
+        if let Some(job) = jobs.iter_mut().find(|job| job.group_id == id && job.device_id == device)
+        {
+            job.replace |= replace;
+        } else {
+            if jobs.len() >= 1000 {
+                return Err(host::fail("rate_limited", "group device-add queue"));
+            }
+            jobs.push(DeviceJob { group_id: id, device_id: device.to_owned(), replace });
+        }
+    }
+    store.write(DEVICE_JOBS, b"all", &jobs)
+}
+
+static GENERATION: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) struct Background {
+    pub(crate) generation: u64,
+    stopping: watch::Sender<bool>,
+    foreground: std::sync::Arc<tokio::sync::Notify>,
+    task: Option<tokio::task::JoinHandle<()>>,
+    root: std::path::PathBuf,
+    account: String,
+}
+
+impl Background {
+    pub(crate) fn start(
+        root: std::path::PathBuf,
+        account: String,
+        sender: mpsc::Sender<AccountWork>,
+    ) -> Result<Self, SdkError> {
+        let generation = GENERATION
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| value.checked_add(1))
+            .map_err(|_| host::fail("internal", "group lifecycle generation exhausted"))?;
+        let (stopping, cancel) = watch::channel(false);
+        let foreground = std::sync::Arc::new(tokio::sync::Notify::new());
+        let task = tokio::spawn(background(
+            root.clone(),
+            account.clone(),
+            generation,
+            std::sync::Arc::clone(&foreground),
+            cancel,
+            sender,
+        ));
+        Ok(Self { generation, stopping, foreground, task: Some(task), root, account })
+    }
+
+    pub(crate) fn request_read(&self) {
+        self.foreground.notify_one();
+    }
+
+    pub(crate) async fn stop(mut self) {
+        let _ = self.stopping.send(true);
+        if let Some(task) = self.task.take()
+            && let Err(error) = task.await
+        {
+            tracing::debug!(%error, "group lifecycle task stopped");
+        }
+        session::close(&self.root, &self.account).await;
+    }
+}
+
+impl Drop for Background {
+    fn drop(&mut self) {
+        let _ = self.stopping.send(true);
+        if let Some(task) = &self.task {
+            task.abort();
+        }
+    }
+}
+
+async fn background(
+    root: std::path::PathBuf,
+    account: String,
+    generation: u64,
+    demand: std::sync::Arc<tokio::sync::Notify>,
+    mut cancel: watch::Receiver<bool>,
+    sender: mpsc::Sender<AccountWork>,
+) {
+    let mut foreground = false;
+    loop {
+        let notices = tokio::select! { biased; _ = cancel.changed() => break, result = session::notices(&root, &account) => result };
+        let (reply, done) = oneshot::channel();
+        let work = AccountWork::GroupPoll { generation, notices, foreground, reply };
+        tokio::select! { biased; _ = cancel.changed() => break, result = sender.send(work) => if result.is_err() { break; } }
+        tokio::select! { biased; _ = cancel.changed() => break, _ = done => {} }
+        foreground = tokio::select! { biased; _ = cancel.changed() => break, _ = demand.notified() => true, _ = tokio::time::sleep(std::time::Duration::from_secs(POLL_SECONDS)) => false };
+    }
+}
+
+pub(crate) async fn poll_account(
+    account: &mut LocalBusAccountState,
+    notices: Vec<[u8; 32]>,
+    foreground: bool,
+) -> Result<(), SdkError> {
+    let mut slot = None;
+    let runtime = account.client.mls_runtime(&mut slot)?;
+    let engine = GroupEngine::new(&account.client, runtime);
+    let outcome = engine.poll(notices, foreground, now_ms()?).await;
+    for event in engine.take_events() {
+        persist_event(&account.client, &event)?;
+    }
+    outcome
+}
+
+fn now_ms() -> Result<u64, SdkError> {
+    crate::push_keyset::unix_millis_now().ok_or_else(|| host::fail("internal", "clock"))
+}
+
+pub(crate) fn load_event(
+    client: &RamfluxClient,
+    key: &str,
+) -> Result<Option<events::GroupEvent>, SdkError> {
+    Ok(client.account_db()?.load_actor_state::<events::GroupEvent>(key)?)
+}
+
+fn persist_event(client: &RamfluxClient, event: &events::GroupEvent) -> Result<(), SdkError> {
+    let key = format!(
+        "mls-group-event/{}/{}/{}",
+        event.group_id,
+        event.kind,
+        event
+            .log_seq
+            .map(|seq| seq.to_string())
+            .or_else(|| event.post.as_ref()?.get("log_seq")?.as_u64().map(|seq| seq.to_string()))
+            .or_else(|| event.body.as_ref()?.get("request_id")?.as_str().map(str::to_owned))
+            .or_else(|| event.post_id.clone())
+            .unwrap_or_default()
+    );
+    client.account_db()?.persist_actor_state(&key, event)?;
+    Ok(())
+}
+
+impl GroupEngine<'_> {
+    async fn poll_welcomes(
+        &self,
+        store: &Store,
+        ids: &mut Vec<[u8; 32]>,
+        now_ms: u64,
+    ) -> Result<(), SdkError> {
+        for row in store.pending()? {
+            let outcome = match self.welcome_poll(&row.group_id, now_ms).await {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    tracing::debug!(group_id = %host::b64(&row.group_id), %error, "group Welcome polling deferred");
+                    continue;
+                }
+            };
+            match outcome {
+                JoinOutcome::Pending { .. } => continue,
+                JoinOutcome::Joined { group_id } => {
+                    self.events.borrow_mut().push(events::body_event("join_result", &group_id,
+                        json!({ "request_id": row.request_id, "group_id": host::b64(&group_id), "state": "joined" })));
+                    ids.push(group_id);
+                }
+                JoinOutcome::Refused { reason, params } => {
+                    let mut pending = store.pending()?;
+                    pending.retain(|entry| entry.request_id != row.request_id);
+                    store.put_pending(&pending)?;
+                    self.events.borrow_mut().push(events::body_event("join_result", &row.group_id,
+                        json!({ "request_id": row.request_id, "group_id": host::b64(&row.group_id), "state": "refused", "reason": reason, "params": params })));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn poll(
+        &self,
+        mut ids: Vec<[u8; 32]>,
+        foreground: bool,
+        now_ms: u64,
+    ) -> Result<(), SdkError> {
+        let store = self.store_handle()?;
+        let mut caught_up_before = Vec::new();
+        for id in store.index_ids()? {
+            if let Some(group) = store.group(&id)?
+                && group.member
+                && !group.removed
+                && group.applied_seq == group.log_seq
+            {
+                caught_up_before.push(id);
+            }
+        }
+        self.poll_welcomes(&store, &mut ids, now_ms).await?;
+        for id in store.index_ids()? {
+            let Some(group) = store.group(&id)? else { continue };
+            if !group.member || group.removed {
+                continue;
+            }
+            if foreground || group.applied_seq < group.log_seq {
+                ids.push(id);
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        for id in ids {
+            match self.apply(&id, now_ms).await {
+                Ok(events) => self.events.borrow_mut().extend(events),
+                Err(SdkError::Mls { code: "pruned", .. }) => {
+                    match self.rejoin(&id, now_ms).await? {
+                        JoinOutcome::Pending { .. } => self.events.borrow_mut().push(
+                            events::body_event("catch_up", &id, json!({"state":"rejoining"})),
+                        ),
+                        JoinOutcome::Refused { reason, .. } => {
+                            return Err(host::fail("rejoin_needed", reason));
+                        }
+                        JoinOutcome::Joined { .. } => {}
+                    }
+                }
+                Err(error) => {
+                    tracing::debug!(group_id = %host::b64(&id), %error, "group replay deferred");
+                    continue;
+                }
+            }
+        }
+        // Admission is distinct from replay. The next scheduler turn performs it only on
+        // groups whose replay cursor was already at the head before this turn.
+        if !foreground {
+            let active =
+                session::held_groups(&join::data_root(self.client)?, store.session_owner()?).await;
+            for id in caught_up_before {
+                if !active.contains(&id) {
+                    continue;
+                }
+                let Some(group) = store.group(&id)? else { continue };
+                if !group.member
+                    || group.removed
+                    || group.applied_seq != group.log_seq
+                    || store.pending()?.iter().any(|row| row.group_id == id)
+                {
+                    continue;
+                }
+                let parts = Parts {
+                    mls: self.runtime.mls(),
+                    store: &store,
+                    root: join::data_root(self.client)?,
+                };
+                if let Err(error) = super::apply::maintain(&parts, &id, now_ms).await {
+                    tracing::debug!(group_id = %host::b64(&id), %error, "group maintenance deferred");
+                }
+            }
+        }
+        Ok(())
+    }
+}

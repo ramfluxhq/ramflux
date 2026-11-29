@@ -7,13 +7,18 @@ mod admin;
 mod apply;
 mod attach;
 mod commit;
+mod device;
 mod display;
+pub(crate) use device::debug_dispatch;
 mod events;
 mod host;
 mod join;
 mod json_out;
+mod lifecycle;
 mod members;
 mod post;
+pub(super) mod roster;
+mod rotation;
 mod routes;
 pub(crate) mod session;
 mod store;
@@ -26,6 +31,8 @@ use ramflux_mls::Mls;
 use serde_json::Value;
 
 pub(crate) use self::events::GroupEvent;
+pub(crate) use join::data_root;
+pub(crate) use lifecycle::{Background, load_event, poll_account};
 
 pub(crate) fn b64_id(bytes: &[u8]) -> String {
     host::b64(bytes)
@@ -38,8 +45,7 @@ pub(crate) fn parse_id(text: &str) -> Result<[u8; 32], SdkError> {
 pub(crate) fn parse_id16(text: &str) -> Result<[u8; 16], SdkError> {
     host::b64_fixed(text)
 }
-use self::store::{HistoryRow, PendingRow, Store};
-use self::tokens::QuotaView;
+use self::store::{PendingRow, Store};
 use crate::mls::{MlsRuntime, SqlMlsKv};
 use crate::{RamfluxClient, SdkError};
 
@@ -58,7 +64,6 @@ pub(crate) struct GroupEngine<'a> {
 
 pub(crate) struct CreateResult {
     pub group_id: [u8; 32],
-    pub epoch: u64,
 }
 
 pub(crate) enum JoinOutcome {
@@ -71,20 +76,8 @@ pub(crate) enum SendState {
     Sent { log_seq: u64 },
     Queued { reason: String },
     DelayedPrivacy { send_after: u64, delay_s: u64 },
-    Uploading,
-    RateLimited { bucket: &'static str, retry_after_s: Option<u64> },
+    RateLimited { bucket: &'static str },
     Failed { reason: String },
-}
-
-pub(crate) struct GroupInfo {
-    pub group_id: [u8; 32],
-    pub name: String,
-    pub epoch: u64,
-    pub leaf_count: u32,
-    pub member: bool,
-    pub approval: bool,
-    pub warnings: Vec<String>,
-    pub quota: QuotaView,
 }
 
 pub(crate) struct InviteRecord {
@@ -101,7 +94,8 @@ impl<'a> GroupEngine<'a> {
     }
 
     fn store_handle(&self) -> Result<Store, SdkError> {
-        Ok(Store::open(self.client.account_db()?.mls_kv()))
+        let db = self.client.account_db()?;
+        Ok(Store::with_owner(db.mls_kv(), db.local_account_id.clone()))
     }
 
     pub(crate) async fn create(
@@ -155,21 +149,22 @@ impl<'a> GroupEngine<'a> {
         join::join_invite(self.client, self.runtime.mls(), &store, link, now_ms).await
     }
 
-    pub(crate) async fn join_own_device(
+    pub(crate) fn join_own_device(
         &self,
-        group_id: &[u8; 32],
+        group_id: [u8; 32],
+        host: &str,
+        join_pk: [u8; 32],
         now_ms: u64,
-    ) -> Result<JoinOutcome, SdkError> {
-        let store = self.store_handle()?;
-        join::join_member_kind(
+    ) -> Result<Value, SdkError> {
+        join::prepare_device(
             self.client,
             self.runtime.mls(),
-            &store,
+            &self.store_handle()?,
             group_id,
-            ramflux_crypto::large_group::JoinKind::OwnDevice,
+            host,
+            join_pk,
             now_ms,
         )
-        .await
     }
 
     pub(crate) async fn rejoin(
@@ -198,54 +193,6 @@ impl<'a> GroupEngine<'a> {
         join::welcome_poll(self.client, self.runtime.mls(), &store, group_id, now_ms).await
     }
 
-    pub(crate) async fn post_text(
-        &self,
-        group_id: &[u8; 32],
-        text: &str,
-        now_ms: u64,
-    ) -> Result<SendState, SdkError> {
-        let store = self.store_handle()?;
-        let parts =
-            Parts { mls: self.runtime.mls(), store: &store, root: join::data_root(self.client)? };
-        post::post_text(&parts, group_id, text, now_ms).await
-    }
-
-    pub(crate) async fn post_card(
-        &self,
-        group_id: &[u8; 32],
-        card_json: &str,
-        now_ms: u64,
-    ) -> Result<SendState, SdkError> {
-        let store = self.store_handle()?;
-        let parts =
-            Parts { mls: self.runtime.mls(), store: &store, root: join::data_root(self.client)? };
-        post::post_card(&parts, group_id, card_json, now_ms).await
-    }
-
-    pub(crate) async fn post_attachments(
-        &self,
-        group_id: &[u8; 32],
-        files: &[&[u8]],
-        now_ms: u64,
-    ) -> Result<SendState, SdkError> {
-        let store = self.store_handle()?;
-        let parts =
-            Parts { mls: self.runtime.mls(), store: &store, root: join::data_root(self.client)? };
-        post::post_attachments(&parts, group_id, files, now_ms).await
-    }
-
-    pub(crate) async fn submit_application(
-        &self,
-        group_id: &[u8; 32],
-        bytes: &[u8],
-        now_ms: u64,
-    ) -> Result<SendState, SdkError> {
-        let store = self.store_handle()?;
-        let parts =
-            Parts { mls: self.runtime.mls(), store: &store, root: join::data_root(self.client)? };
-        post::submit_application(&parts, group_id, bytes, now_ms).await
-    }
-
     pub(crate) async fn delete_own(
         &self,
         group_id: &[u8; 32],
@@ -262,12 +209,14 @@ impl<'a> GroupEngine<'a> {
         &self,
         group_id: &[u8; 32],
         blob_ref: &[u8; 32],
+        offset: u64,
+        limit: u32,
         now_ms: u64,
-    ) -> Result<Vec<u8>, SdkError> {
+    ) -> Result<(Vec<u8>, u64), SdkError> {
         let store = self.store_handle()?;
         let parts =
             Parts { mls: self.runtime.mls(), store: &store, root: join::data_root(self.client)? };
-        post::load_attachment(&parts, group_id, blob_ref, now_ms).await
+        post::load_attachment(&parts, group_id, blob_ref, offset, limit, now_ms).await
     }
 
     pub(crate) async fn apply(
@@ -278,37 +227,21 @@ impl<'a> GroupEngine<'a> {
         let store = self.store_handle()?;
         let parts =
             Parts { mls: self.runtime.mls(), store: &store, root: join::data_root(self.client)? };
-        apply::apply(&parts, group_id, now_ms).await
-    }
-
-    #[allow(clippy::unused_self)]
-    pub(crate) fn member_live(&self, group_id: &[u8; 32]) -> bool {
-        session::member_live(group_id)
-    }
-
-    pub(crate) fn history(&self, group_id: &[u8; 32]) -> Result<Vec<HistoryRow>, SdkError> {
-        let store = self.store_handle()?;
-        let group = commit::load_group(&store, group_id)?;
-        commit::require_member(&group)?;
-        store.history(group_id)
-    }
-
-    pub(crate) fn info(&self, group_id: &[u8; 32], now_ms: u64) -> Result<GroupInfo, SdkError> {
-        let store = self.store_handle()?;
-        let group = commit::load_group(&store, group_id)?;
-        commit::require_member(&group)?;
-        let wallet = store.wallet(group_id)?;
-        let quota = tokens::quota_view(&group, &wallet, now_ms);
-        Ok(GroupInfo {
-            group_id: group.group_id,
-            name: group.name,
-            epoch: group.epoch,
-            leaf_count: group.leaf_count,
-            member: group.member,
-            approval: group.approval,
-            warnings: group.warnings,
-            quota,
-        })
+        match apply::apply(&parts, group_id, now_ms).await {
+            Ok(events) => Ok(events),
+            Err(SdkError::Mls { code: "pruned" | "gate_rejected" | "apply_failed", .. }) => {
+                match self.rejoin(group_id, now_ms).await? {
+                    JoinOutcome::Pending { .. } => Ok(vec![events::body_event(
+                        "catch_up",
+                        group_id,
+                        serde_json::json!({ "state": "rejoining" }),
+                    )]),
+                    JoinOutcome::Refused { reason, .. } => Err(host::fail("rejoin_needed", reason)),
+                    JoinOutcome::Joined { .. } => Ok(Vec::new()),
+                }
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub(crate) fn mark_read(
@@ -340,8 +273,7 @@ pub(crate) fn rate_limited_state(detail: &str) -> SendState {
         Some("attach") => "attach",
         _ => "post",
     };
-    let retry_after_s = parts.next().and_then(|text| text.parse().ok());
-    SendState::RateLimited { bucket, retry_after_s }
+    SendState::RateLimited { bucket }
 }
 
 pub(crate) fn send_state_of(result: Result<u64, SdkError>) -> SendState {
@@ -357,4 +289,22 @@ pub(crate) fn send_state_of(result: Result<u64, SdkError>) -> SendState {
             _ => SendState::Queued { reason: error.to_string() },
         },
     }
+}
+
+/// Approver-side pairing seam; the pairing lane installs its caller after integration.
+pub(crate) fn schedule_own_device_add(
+    client: &RamfluxClient,
+    account: &str,
+    new_device: &str,
+) -> Result<(), SdkError> {
+    lifecycle::schedule_own_device_add(client, account, new_device)
+}
+
+/// A sibling retains the old leaf until the replacement is admitted.
+pub(crate) fn schedule_own_sibling_replacement(
+    client: &RamfluxClient,
+    account: &str,
+    device: &str,
+) -> Result<(), SdkError> {
+    lifecycle::schedule_own_sibling_replacement(client, account, device)
 }

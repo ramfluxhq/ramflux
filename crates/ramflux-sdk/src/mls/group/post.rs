@@ -28,118 +28,6 @@ pub(crate) fn privacy_skips(leaf_count: u32) -> bool {
     !privacy_delay_applies(leaf_count)
 }
 
-pub(crate) async fn post_text(
-    parts: &Parts<'_>,
-    group_id: &[u8; 32],
-    text: &str,
-    now_ms: u64,
-) -> Result<SendState, SdkError> {
-    let group = commit::load_group(parts.store, group_id)?;
-    require_member(&group)?;
-    let post_id = random_bytes()?;
-    deliver(
-        parts,
-        &group,
-        KIND_TEXT,
-        "text",
-        post_id,
-        text.as_bytes(),
-        &[],
-        Vec::new(),
-        None,
-        now_ms,
-        false,
-        plain_tags(&post_id)?,
-        &[],
-        None,
-    )
-    .await
-}
-
-pub(crate) async fn post_card(
-    parts: &Parts<'_>,
-    group_id: &[u8; 32],
-    card_json: &str,
-    now_ms: u64,
-) -> Result<SendState, SdkError> {
-    let group = commit::load_group(parts.store, group_id)?;
-    require_member(&group)?;
-    if card_json.len() > CARD_JSON_MAX {
-        return Err(fail("bad_request", "card_json exceeds 64 KiB"));
-    }
-    let post_id = random_bytes()?;
-    deliver(
-        parts,
-        &group,
-        KIND_CARD,
-        "card",
-        post_id,
-        card_json.as_bytes(),
-        &[],
-        Vec::new(),
-        None,
-        now_ms,
-        false,
-        plain_tags(&post_id)?,
-        &[],
-        None,
-    )
-    .await
-}
-
-pub(crate) async fn post_attachments(
-    parts: &Parts<'_>,
-    group_id: &[u8; 32],
-    files: &[&[u8]],
-    now_ms: u64,
-) -> Result<SendState, SdkError> {
-    let group = commit::load_group(parts.store, group_id)?;
-    require_member(&group)?;
-    too_many(files.len())?;
-    if let Some(held) = privacy_hold(parts, &group, now_ms)? {
-        return Ok(held);
-    }
-    let post_id = random_bytes::<16>()?;
-    let mut refs = Vec::new();
-    let mut stored = Vec::new();
-    let mut del_hash = None;
-    for file in files {
-        let sealed = attach::seal(&b64(&post_id), file)?;
-        if del_hash.is_none() {
-            del_hash = Some(sealed.secret.del_hash);
-        }
-        attach::upload(parts.store, &group, &parts.root, &sealed, now_ms, &group.owner_seed)
-            .await?;
-        refs.push(sealed.secret.blob_ref);
-        stored.push(AttachRef {
-            blob_ref: b64(&sealed.secret.blob_ref),
-            state: "available".to_owned(),
-            attachment_id: b64(&sealed.secret.blob_ref),
-            name: String::new(),
-            mime: String::new(),
-            size: u64::try_from(file.len()).map_err(|_| fail("attachment_too_large", "length"))?,
-            thumb: None,
-        });
-    }
-    deliver(
-        parts,
-        &group,
-        KIND_ATTACH,
-        "attachment",
-        post_id,
-        b"",
-        &refs,
-        stored,
-        del_hash,
-        now_ms,
-        false,
-        plain_tags(&post_id)?,
-        &[],
-        None,
-    )
-    .await
-}
-
 pub(crate) async fn submit_application(
     parts: &Parts<'_>,
     group_id: &[u8; 32],
@@ -209,7 +97,7 @@ pub(crate) async fn delete_own(
         None,
         plain_tags(&id)?,
     )?;
-    commit::remember_outbox(parts.store, &group, envelope.clone(), "tombstone")?;
+    commit::remember_outbox(parts.store, &group, envelope.clone(), "tombstone", now_ms)?;
     match commit::submit(parts, &group, &envelope, "post", now_ms).await {
         Ok(receipt) => {
             parts.store.clear_outbox(group_id)?;
@@ -224,13 +112,26 @@ pub(crate) async fn load_attachment(
     parts: &Parts<'_>,
     group_id: &[u8; 32],
     blob_ref: &[u8; 32],
+    offset: u64,
+    limit: u32,
     now_ms: u64,
-) -> Result<Vec<u8>, SdkError> {
+) -> Result<(Vec<u8>, u64), SdkError> {
     let group = commit::load_group(parts.store, group_id)?;
     require_member(&group)?;
     let secret =
         parts.store.attach(group_id, blob_ref)?.ok_or_else(|| fail("not_found", "attachment"))?;
-    attach::download(parts.store, &group, &parts.root, &secret, now_ms, &group.owner_seed).await
+    let bytes = attach::download(
+        parts.store,
+        &group,
+        &parts.root,
+        &secret,
+        offset,
+        limit,
+        now_ms,
+        &group.owner_seed,
+    )
+    .await?;
+    Ok((bytes, secret.plain_len))
 }
 
 pub(crate) async fn flush_delayed(
@@ -287,6 +188,23 @@ async fn deliver(
     reply_to: Option<&str>,
 ) -> Result<SendState, SdkError> {
     let skip_history = kind_code == KIND_APP && is_profile(content);
+    if group.applied_seq < group.log_seq || parts.store.outbox(&group.group_id)?.is_some() {
+        let held = SendState::Queued { reason: "catch_up".to_owned() };
+        if !existing && !skip_history {
+            store_pending(
+                parts,
+                group,
+                &post_id,
+                kind_name,
+                content,
+                attachments,
+                &held,
+                mentions,
+                reply_to,
+            )?;
+        }
+        return Ok(held);
+    }
     if !existing && let Some(held) = privacy_hold(parts, group, now_ms)? {
         if skip_history {
             return Ok(held);
@@ -304,35 +222,30 @@ async fn deliver(
         )?;
         return Ok(held);
     }
-    let mut secrets = match take(
-        parts.store,
+    if !existing && !skip_history {
+        store_pending(parts, group, &post_id, kind_name, content, attachments.clone(),
+            &SendState::Queued { reason: "submitting".to_owned() }, mentions, reply_to)?;
+    }
+    let envelope = match seal_post(
+        parts,
         group,
-        &parts.root,
-        TokenBucket::Post,
-        1,
+        kind_code,
+        post_id,
+        content,
+        refs,
+        &attachments,
+        del_hash,
+        tags,
+        mentions,
+        reply_to,
         now_ms,
-        &group.owner_seed,
     )
     .await
     {
-        Ok(secrets) => secrets,
+        Ok(bytes) => bytes,
         Err(error) => return as_send(error),
     };
-    let Some(secret) = secrets.pop() else {
-        return Ok(super::rate_limited_state("post"));
-    };
-    let plain = commit::padded(framed(kind_code, content, refs, mentions, reply_to)?)?;
-    let envelope = commit::seal_application(
-        parts,
-        group,
-        EnvKind::Post,
-        post_id,
-        &plain,
-        &secret,
-        del_hash,
-        tags,
-    )?;
-    commit::remember_outbox(parts.store, group, envelope.clone(), "post")?;
+    commit::remember_outbox(parts.store, group, envelope.clone(), "post", now_ms)?;
     match commit::submit(parts, group, &envelope, "post", now_ms).await {
         Ok(receipt) => {
             parts.store.clear_outbox(&group.group_id)?;
@@ -371,6 +284,45 @@ async fn deliver(
             as_send(error)
         }
     }
+}
+
+async fn seal_post(
+    parts: &Parts<'_>,
+    group: &GroupRow,
+    kind_code: u8,
+    post_id: [u8; 16],
+    content: &[u8],
+    refs: &[[u8; 32]],
+    attachments: &[AttachRef],
+    del_hash: Option<[u8; 32]>,
+    tags: [[u8; 16]; 8],
+    mentions: &[String],
+    reply_to: Option<&str>,
+    now_ms: u64,
+) -> Result<Vec<u8>, SdkError> {
+    let mut secrets =
+        take(parts.store, group, &parts.root, TokenBucket::Post, 1, now_ms, &group.owner_seed)
+            .await?;
+    let secret = secrets.pop().ok_or_else(|| fail("rate_limited", "post"))?;
+    let attachment_content;
+    let wire_content = if kind_code == KIND_ATTACH {
+        attachment_content = attach::post_content(parts.store, &group.group_id, attachments)?;
+        attachment_content.as_slice()
+    } else {
+        content
+    };
+    let plain = commit::padded(framed(kind_code, wire_content, refs, mentions, reply_to)?)?;
+    let envelope = commit::seal_application(
+        parts,
+        group,
+        EnvKind::Post,
+        post_id,
+        &plain,
+        &secret,
+        del_hash,
+        tags,
+    )?;
+    Ok(envelope)
 }
 
 fn privacy_hold(
@@ -556,8 +508,9 @@ fn delayed_due(row: &HistoryRow, now_ms: u64) -> bool {
     let Some(send) = &row.send else {
         return false;
     };
-    send.get("state").and_then(Value::as_str) == Some("delayed_privacy")
-        && send.get("send_after").and_then(Value::as_u64).is_some_and(|at| now_ms >= at)
+    send.get("state").and_then(Value::as_str) == Some("queued")
+        || send.get("state").and_then(Value::as_str) == Some("delayed_privacy")
+            && send.get("send_after").and_then(Value::as_u64).is_some_and(|at| now_ms >= at)
 }
 
 fn kind_code(name: &str) -> u8 {

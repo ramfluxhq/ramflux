@@ -10,10 +10,10 @@ use serde_json::{Value, json};
 
 use crate::RfError;
 use crate::cli::{
-    GroupAction, GroupCatchUp, GroupCommand, GroupCreate, GroupHistory, GroupJoin, GroupList,
-    GroupMarkRead, GroupPage, GroupRefresh, GroupScoped, GroupSend, GroupVoid, InviteAction,
-    InviteCreate, InviteRevoke, MemberAction, MessageAction, RequestId, RequestsAction, RoleAction,
-    SettingsAction,
+    GroupAction, GroupAttachmentAction, GroupCatchUp, GroupCommand, GroupCreate, GroupHistory,
+    GroupJoin, GroupList, GroupMarkRead, GroupPage, GroupRefresh, GroupScoped, GroupSend,
+    GroupVoid, InviteAction, InviteCreate, InviteRevoke, MemberAction, MessageAction, RequestId,
+    RequestsAction, RoleAction, SettingsAction,
 };
 
 pub(crate) async fn handle(socket: PathBuf, command: GroupCommand) -> Result<(), RfError> {
@@ -32,6 +32,13 @@ fn body_of(action: GroupAction) -> Result<(String, &'static str, Value), RfError
             (account, "group.list", json!({ "cursor": cursor, "limit": limit }))
         }
         GroupAction::Info(scope) => scoped(scope, "group.info", json!({})),
+        GroupAction::Attachment(attachment) => match attachment.action {
+            GroupAttachmentAction::Get(row) => scoped(
+                row.group,
+                "group.attachment.get",
+                json!({ "attachment_id": row.attachment_id, "offset": row.offset, "limit": row.limit }),
+            ),
+        },
         GroupAction::Members(GroupPage { group, cursor, limit }) => {
             scoped(group, "group.members", json!({ "cursor": cursor, "limit": limit }))
         }

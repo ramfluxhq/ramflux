@@ -137,6 +137,7 @@ pub(crate) struct OpenedRoster {
     pub role: u8,
     pub mention_key: [u8; 32],
     pub self_name: Option<String>,
+    pub member_proof: Vec<u8>,
     pub key_ack: [u8; 64],
 }
 
@@ -156,7 +157,7 @@ pub(crate) fn parse_opened(plain: &[u8]) -> Result<OpenedRoster, SdkError> {
     } else {
         Some(String::from_utf8(name.to_vec()).map_err(|_| fail("bad_request", "self_name"))?)
     };
-    let _proof = read_var(&mut dec, 64)?;
+    let member_proof = read_var(&mut dec, 64)?.to_vec();
     finish_dec(&dec)?;
     Ok(OpenedRoster {
         p,
@@ -166,6 +167,7 @@ pub(crate) fn parse_opened(plain: &[u8]) -> Result<OpenedRoster, SdkError> {
         role,
         mention_key,
         self_name,
+        member_proof,
         key_ack: *ack,
     })
 }
@@ -184,7 +186,7 @@ pub(crate) fn roster_checks(
     let pk = read_fixed::<32>(&mut dec)?;
     let anchor = std::str::from_utf8(anchor).map_err(|_| fail("bad_request", "anchor"))?;
     let device = std::str::from_utf8(device).map_err(|_| fail("bad_request", "device"))?;
-    verify_device_chain(
+    let verified = verify_device_chain(
         &roster.device_chain,
         anchor,
         device,
@@ -193,6 +195,11 @@ pub(crate) fn roster_checks(
         DeviceChainCapability::Group,
     )
     .map_err(|error| fail("host_unusual", error.to_string()))?;
+    if roster.ai_flag != u8::from(verified.principal_kind != ramflux_protocol::PrincipalKind::Human)
+    {
+        return Err(fail("policy_rejected", "roster principal kind"));
+    }
+    finish_dec(&dec)?;
     Ok(())
 }
 
@@ -248,7 +255,7 @@ async fn post_join(
     if member {
         let group = group.ok_or_else(|| fail("not_member", "group"))?;
         let seed = seed.ok_or_else(|| fail("internal", "member seed"))?;
-        return super::session::member_op(endpoint, root, group_id, "join", body, || {
+        return super::session::member_op(endpoint, root, store, group_id, "join", body, || {
             super::commit::open_frame(store, group, root, now_ms, seed)
         })
         .await;
@@ -264,7 +271,7 @@ async fn send_attempts(
     group_id: [u8; 32],
     member: bool,
     kind: JoinKind,
-    minted: &Minted,
+    key_package: &[u8],
     auth_of: impl Fn(&[u8; 32]) -> Vec<u8>,
     mut join_pk: [u8; 32],
     plain_of: JoinPlain<'_>,
@@ -284,7 +291,7 @@ async fn send_attempts(
         let join_pk_id = *blake3::hash(&join_pk).as_bytes();
         let mut request = JoinRequest {
             kind,
-            key_package: minted.key_package.clone(),
+            key_package: key_package.to_vec(),
             auth: Vec::new(),
             join_pk_id,
             sealed,
@@ -328,7 +335,7 @@ async fn send_attempts(
 
 fn save_pending(store: &Store, row: PendingRow) -> Result<super::JoinOutcome, SdkError> {
     let mut rows = store.pending()?;
-    rows.retain(|item| item.request_id != row.request_id);
+    rows.retain(|item| item.group_id != row.group_id);
     if rows.len() >= PENDING_CAP {
         return Ok(refused("rate_limited", json!({ "retry_after_s": RETRY_AFTER_S })));
     }
@@ -383,8 +390,7 @@ pub(crate) async fn join_invite(
     let invite_sk = parts.invite_sk;
     let invite_id = parts.invite_id;
     let plain_of = move |join_pk: &[u8; 32]| {
-        let join_pk_id = *blake3::hash(join_pk).as_bytes();
-        let ack = key_ack_sign(&seed, &gid, &join_pk_id);
+        let ack = key_ack_sign(&seed, &gid, blake3::hash(join_pk).as_bytes());
         Ok(roster_plain(
             &p,
             &cred,
@@ -403,7 +409,7 @@ pub(crate) async fn join_invite(
         parts.group_id,
         false,
         JoinKind::Invite,
-        &minted,
+        &minted.key_package,
         |join_pk_id| invite_auth(&invite_sk, &gid, &p, join_pk_id, &invite_id),
         parts.join_pk,
         &plain_of,
@@ -433,13 +439,14 @@ pub(crate) async fn join_invite(
             request_id,
             group_id: parts.group_id,
             host_node_id: parts.host_node_id,
-            reason: "approval".to_owned(),
+            reason: "awaiting_member_online".to_owned(),
             requested_at: now_ms,
-            expires_at: parts.expires_at,
+            expires_at: parts.expires_at.min(now_ms.saturating_add(DAY_MS)),
             p: minted.p,
             seed: minted.seed,
             key_package: minted.key_package,
             link: link.to_owned(),
+            mention_key: mention,
         },
     )
 }
@@ -496,8 +503,11 @@ pub(crate) async fn join_member_kind(
         return Ok(refused("not_member", json!({ "group_id": b64(group_id) })));
     }
     let root = data_root(client)?;
-    let status = mls.status(group_id).map_err(SdkError::from)?;
-    let old_seed = leaf_secret(store.kv_handle(), &status.own_sig_pk)?;
+    if let Some(row) = store.pending()?.into_iter().find(|row| row.group_id == *group_id) {
+        return Ok(pending_outcome(&row));
+    }
+    // The separately stored leaf signer survives loss of the MLS tree.
+    let old_seed = group.owner_seed;
     let minted = mint_with_store(mls, store)?;
     let id = identity_of(client)?;
     let cred = credential_bytes(&id);
@@ -530,7 +540,7 @@ pub(crate) async fn join_member_kind(
         *group_id,
         true,
         kind,
-        &minted,
+        &minted.key_package,
         |_| Vec::new(),
         group.join_pk,
         &plain_of,
@@ -553,13 +563,14 @@ pub(crate) async fn join_member_kind(
             request_id: format!("{:016x}", u128::from_be_bytes(super::host::random_bytes::<16>()?)),
             group_id: *group_id,
             host_node_id: group.host_node_id.clone(),
-            reason: "queued".to_owned(),
+            reason: "awaiting_member_online".to_owned(),
             requested_at: now_ms,
             expires_at: now_ms.saturating_add(DAY_MS),
             p: minted.p,
             seed: minted.seed,
             key_package: minted.key_package,
             link: String::new(),
+            mention_key: mention,
         },
     )
 }
@@ -577,9 +588,6 @@ pub(crate) async fn welcome_poll(
         }
         return Ok(refused("not_found", Value::Null));
     };
-    if row.expires_at <= now_ms {
-        return Ok(refused("request_expired", json!({ "expired_at": row.expires_at })));
-    }
     let root = data_root(client)?;
     let signed = ramflux_crypto::large_group::SignedReq::sign(
         "welcome.get",
@@ -591,70 +599,162 @@ pub(crate) async fn welcome_poll(
         ident_call(&row.host_node_id, &root, *group_id, "welcome.get", &signed.encode()).await?;
     if reply.status == "not_found" || reply.status != "ok" {
         if reply.status == "not_found" {
+            if row.expires_at <= now_ms {
+                return Ok(refused("request_expired", json!({"expired_at": row.expires_at})));
+            }
             return Ok(pending_outcome(&row));
         }
         return Ok(map_host(&reply.status, ramflux_crypto::large_group::LEAF_CAP));
     }
     let bytes = reply_bytes(&reply)?;
-    let mut dec = LgReader::new(&bytes);
-    let _commit_seq = dec.u64().map_err(|error| fail("bad_request", error.to_string()))?;
+    let (mut group, commit_seq, blob_ref, total, size) =
+        welcome_bootstrap(store, &row, &bytes, now_ms)?;
+    let welcome = fetch_welcome(store, &group, &root, &row, blob_ref, total, size, now_ms).await?;
+    let read_body =
+        ramflux_crypto::large_group::ReadRequest { from_seq: commit_seq, limit: 1 }.encode();
+    let read = super::session::member_op(
+        &row.host_node_id,
+        &root,
+        store,
+        *group_id,
+        "read",
+        &read_body,
+        || super::commit::open_frame(store, &group, &root, now_ms, &row.seed),
+    )
+    .await?;
+    if read.status != "ok" {
+        return Ok(map_host(&read.status, ramflux_crypto::large_group::LEAF_CAP));
+    }
+    let page = ramflux_crypto::large_group::ReadReply::decode(&reply_bytes(&read)?)
+        .map_err(|error| fail("bad_request", error.to_string()))?;
+    if !page.entries.iter().any(|entry| {
+        entry.seq == commit_seq
+            && entry.envelope.header.kind == ramflux_crypto::large_group::EnvKind::Commit
+            && entry.envelope.header.welcome_ref == Some(blob_ref)
+            && entry.envelope.header.added_p.contains(&row.p)
+    }) {
+        return Err(fail("policy_rejected", "Welcome does not match its accepted Add"));
+    }
+    let genesis = ramflux_crypto::large_group::Genesis::decode(&page.genesis)
+        .map_err(|error| fail("bad_request", error.to_string()))?;
+    if genesis.group_id() != *group_id || page.genesis != group.genesis {
+        return Err(fail("bad_request", "Welcome group binding"));
+    }
+    group.genesis.clone_from(&page.genesis);
+    group.owner_p = genesis.owner_p_pub;
+    group.owner_seed = row.seed;
+    store.put_group(&group)?;
+    let staged = mls.join_group(&welcome, &page.genesis).map_err(SdkError::from)?;
+    let joined = staged.output();
+    if joined.group_id != group_id.to_vec() {
+        return Err(fail("bad_request", "Welcome group id"));
+    }
+    group.member = true;
+    group.removed = false;
+    group.genesis = page.genesis;
+    group.applied_seq = commit_seq;
+    group.log_seq = page.last_seq;
+    group.read_log_seq = commit_seq;
+    group.epoch = joined.epoch;
+    group.te = page.te;
+    group.leaf_count = u32::try_from(joined.leaves).map_err(|_| fail("internal", "leaf count"))?;
+    group.own_leaf = joined
+        .members
+        .iter()
+        .find_map(|member| (member.pseudonym_pk == Some(row.p)).then_some(member.leaf))
+        .ok_or_else(|| fail("bad_request", "Welcome lacks own leaf"))?;
+    group.token_root_pk = genesis.token_root_pk;
+    group.approval = genesis.approval;
+    group.created_at_ms = genesis.created_at;
+    group.join_pk = genesis.join_pk_0;
+    let checkpoint = store.staging();
+    checkpoint.put_group_merged(&group)?;
+    let mut pending = store.pending()?;
+    pending.retain(|item| &item.group_id != group_id);
+    checkpoint.put_pending(&pending)?;
+    checkpoint.commit_staged(staged)?;
+    Ok(super::JoinOutcome::Joined { group_id: *group_id })
+}
+
+fn welcome_bootstrap(
+    store: &Store,
+    row: &PendingRow,
+    bytes: &[u8],
+    now_ms: u64,
+) -> Result<(GroupRow, u64, [u8; 32], u32, u64), SdkError> {
+    let group_id = &row.group_id;
+    let mut dec = LgReader::new(bytes);
+    let commit_seq = dec.u64().map_err(|error| fail("bad_request", error.to_string()))?;
     let blob_ref = read_fixed::<32>(&mut dec)?;
     let total = dec.u32().map_err(|error| fail("bad_request", error.to_string()))?;
-    let _size = dec.u64().map_err(|error| fail("bad_request", error.to_string()))?;
+    let size = dec.u64().map_err(|error| fail("bad_request", error.to_string()))?;
+    if size == 0 || size > 16 * 1024 * 1024 || total != super::host::chunk_count(size)? {
+        return Err(fail("bad_request", "Welcome bounds"));
+    }
+    let bootstrap = read_var(&mut dec, 16 * 1024)?.to_vec();
+    let te = dec.u32().map_err(|error| fail("bad_request", error.to_string()))?;
     finish_dec(&dec)?;
+    let genesis = ramflux_crypto::large_group::Genesis::decode(&bootstrap)
+        .map_err(|error| fail("bad_request", error.to_string()))?;
+    if genesis.group_id() != *group_id || genesis.host_node_id != row.host_node_id {
+        return Err(fail("policy_rejected", "Welcome genesis binding"));
+    }
     let mut group = store.group(group_id)?.unwrap_or_else(|| placeholder_group(&row, now_ms));
+    group.genesis = bootstrap;
+    group.token_root_pk = genesis.token_root_pk;
+    group.te = te;
+    group.created_at_ms = genesis.created_at;
+    group.joined_at_ms = now_ms;
+    group.owner_p = genesis.owner_p_pub;
+    group.owner_seed = row.seed;
+    group.mention_key = row.mention_key;
+    group.admin = false;
+    store.put_group(&group)?;
+    Ok((group, commit_seq, blob_ref, total, size))
+}
+
+async fn fetch_welcome(
+    store: &Store,
+    group: &GroupRow,
+    root: &std::path::Path,
+    row: &PendingRow,
+    blob_ref: [u8; 32],
+    total: u32,
+    size: u64,
+    now_ms: u64,
+) -> Result<Vec<u8>, SdkError> {
+    let group_id = &row.group_id;
     let mut welcome = Vec::new();
     for idx in 0..total {
         let mut body = LgWriter::default();
         body.fixed(&blob_ref).u32(idx);
         let chunk = super::session::member_op(
             &row.host_node_id,
-            &root,
+            root,
+            store,
             *group_id,
             "blob.get",
             &body.finish(),
-            || super::commit::open_frame(store, &group, &root, now_ms, &row.seed),
+            || super::commit::open_frame(store, group, root, now_ms, &row.seed),
         )
         .await?;
         if chunk.status != "ok" {
-            return Ok(map_host(&chunk.status, ramflux_crypto::large_group::LEAF_CAP));
+            return Err(fail(super::session::status_code(&chunk.status), chunk.status));
         }
-        welcome.extend_from_slice(&reply_bytes(&chunk)?);
+        let bytes = reply_bytes(&chunk)?;
+        if bytes.len() > super::host::CHUNK_BYTES
+            || u64::try_from(welcome.len().saturating_add(bytes.len())).unwrap_or(u64::MAX) > size
+        {
+            return Err(fail("bad_request", "Welcome chunk bounds"));
+        }
+        welcome.extend_from_slice(&bytes);
     }
-    let read_body = ramflux_crypto::large_group::ReadRequest { from_seq: 0, limit: 1 }.encode();
-    let read =
-        super::session::member_op(&row.host_node_id, &root, *group_id, "read", &read_body, || {
-            super::commit::open_frame(store, &group, &root, now_ms, &row.seed)
-        })
-        .await?;
-    if read.status != "ok" {
-        return Ok(map_host(&read.status, ramflux_crypto::large_group::LEAF_CAP));
+    if u64::try_from(welcome.len()).ok() != Some(size)
+        || blake3::hash(&welcome).as_bytes() != &blob_ref
+    {
+        return Err(fail("bad_request", "Welcome content address"));
     }
-    let page = ramflux_crypto::large_group::ReadReply::decode(&reply_bytes(&read)?)
-        .map_err(|error| fail("bad_request", error.to_string()))?;
-    let joined = mls
-        .join_group(&welcome, &page.genesis)
-        .map_err(SdkError::from)?
-        .commit_plain()
-        .map_err(super::host::kv_err)?;
-    group.member = true;
-    group.removed = false;
-    group.genesis = page.genesis;
-    group.epoch = joined.epoch;
-    group.te = page.te;
-    group.leaf_count = u32::try_from(joined.leaves).map_err(|_| fail("internal", "leaf count"))?;
-    group.own_leaf = mls.status(group_id).map_or(0, |status| status.own_leaf);
-    if let Ok(genesis) = ramflux_crypto::large_group::Genesis::decode(&group.genesis) {
-        group.token_root_pk = genesis.token_root_pk;
-        group.approval = genesis.approval;
-        group.created_at_ms = genesis.created_at;
-        group.join_pk = genesis.join_pk_0;
-    }
-    store.put_group_merged(&group)?;
-    let mut pending = store.pending()?;
-    pending.retain(|item| &item.group_id != group_id);
-    store.put_pending(&pending)?;
-    Ok(super::JoinOutcome::Joined { group_id: *group_id })
+    Ok(welcome)
 }
 
 fn placeholder_group(row: &PendingRow, now_ms: u64) -> GroupRow {
@@ -664,11 +764,12 @@ fn placeholder_group(row: &PendingRow, now_ms: u64) -> GroupRow {
         host_node_id: row.host_node_id.clone(),
         approval: true,
         created_at_ms: now_ms,
+        joined_at_ms: now_ms,
         owner_seed: row.seed,
         owner_p: row.p,
         join_pk: [0; 32],
         join_sk: [0; 32],
-        mention_key: [0; 32],
+        mention_key: row.mention_key,
         epoch: 0,
         log_seq: 0,
         applied_seq: 0,
@@ -691,13 +792,11 @@ fn placeholder_group(row: &PendingRow, now_ms: u64) -> GroupRow {
 
 pub(crate) struct LocalMaterial {
     pub anchor: String,
-    pub device_id: String,
-    pub ai_flag: u8,
 }
 
 pub(crate) fn local_material(client: &crate::RamfluxClient) -> Result<LocalMaterial, SdkError> {
     let id = identity_of(client)?;
-    Ok(LocalMaterial { anchor: id.anchor, device_id: id.device_id, ai_flag: id.ai_flag })
+    Ok(LocalMaterial { anchor: id.anchor })
 }
 
 fn local_name_bytes(client: &crate::RamfluxClient) -> Vec<u8> {
@@ -724,34 +823,160 @@ pub(crate) fn credential_device(credential: &[u8]) -> Result<String, SdkError> {
     String::from_utf8(raw.to_vec()).map_err(|_| fail("bad_request", "device"))
 }
 
+pub(super) fn roster_entry(opened: &OpenedRoster) -> Result<super::store::RosterEntry, SdkError> {
+    Ok(super::store::RosterEntry {
+        p: opened.p,
+        anchor: credential_anchor(&opened.credential)?,
+        devices: vec![credential_device(&opened.credential)?],
+        self_name: opened.self_name.clone(),
+        role: opened.role,
+        ai_flag: opened.ai_flag,
+        mention_key: opened.mention_key,
+        leaf: None,
+    })
+}
+
 pub(crate) fn remember_roster(
     store: &Store,
     group_id: &[u8; 32],
     opened: &OpenedRoster,
 ) -> Result<(), SdkError> {
+    let mut entry = roster_entry(opened)?;
     let mut rows = store.roster(group_id)?;
-    let anchor = credential_anchor(&opened.credential).unwrap_or_default();
-    let device = credential_device(&opened.credential).unwrap_or_default();
     if let Some(row) = rows.iter_mut().find(|row| row.p == opened.p) {
-        row.anchor = anchor;
-        row.self_name.clone_from(&opened.self_name);
-        row.role = opened.role;
-        row.ai_flag = opened.ai_flag;
-        row.mention_key = opened.mention_key;
-        if !device.is_empty() && !row.devices.iter().any(|item| item == &device) {
-            row.devices.push(device);
-        }
+        entry.leaf = row.leaf;
+        *row = entry;
     } else {
-        rows.push(super::store::RosterEntry {
-            p: opened.p,
-            anchor,
-            self_name: opened.self_name.clone(),
-            role: opened.role,
-            ai_flag: opened.ai_flag,
-            mention_key: opened.mention_key,
-            devices: if device.is_empty() { Vec::new() } else { vec![device] },
-            leaf: None,
-        });
+        rows.push(entry);
     }
     store.put_roster(group_id, &rows)
+}
+
+pub(super) fn local_roster(
+    client: &crate::RamfluxClient,
+    group: &GroupRow,
+) -> Result<OpenedRoster, SdkError> {
+    let id = identity_of(client)?;
+    let p = super::display::our_p(&group.owner_seed);
+    Ok(OpenedRoster {
+        p,
+        credential: credential_bytes(&id),
+        device_chain: id.chain,
+        ai_flag: id.ai_flag,
+        role: super::host::ROLE_OWNER,
+        mention_key: group.mention_key,
+        self_name: String::from_utf8(local_name_bytes(client)).ok().filter(|name| !name.is_empty()),
+        member_proof: Vec::new(),
+        key_ack: key_ack_sign(
+            &group.owner_seed,
+            &group.group_id,
+            blake3::hash(&group.join_pk).as_bytes(),
+        ),
+    })
+}
+
+pub(super) fn prepare_device(
+    client: &crate::RamfluxClient,
+    mls: &Mls<SqlMlsKv>,
+    store: &Store,
+    group_id: [u8; 32],
+    host: &str,
+    join_pk: [u8; 32],
+    now_ms: u64,
+) -> Result<Value, SdkError> {
+    if host.is_empty() || host.len() > 256 {
+        return Err(fail("bad_request", "host node"));
+    }
+    let held = store
+        .pending()?
+        .into_iter()
+        .find(|row| row.group_id == group_id && row.expires_at > now_ms);
+    let minted = if let Some(row) = &held {
+        Minted { p: row.p, seed: row.seed, key_package: row.key_package.clone() }
+    } else {
+        mint_with_store(mls, store)?
+    };
+    let id = identity_of(client)?;
+    let mention_key = if let Some(row) = held {
+        row.mention_key
+    } else {
+        store.group(&group_id)?.map_or_else(super::host::random_bytes, |row| Ok(row.mention_key))?
+    };
+    let entry = OpenedRoster {
+        p: minted.p,
+        credential: credential_bytes(&id),
+        device_chain: id.chain,
+        ai_flag: id.ai_flag,
+        role: super::host::ROLE_MEMBER,
+        mention_key,
+        self_name: String::from_utf8(local_name_bytes(client)).ok().filter(|name| !name.is_empty()),
+        member_proof: Vec::new(),
+        key_ack: key_ack_sign(&minted.seed, &group_id, blake3::hash(&join_pk).as_bytes()),
+    };
+    let response = json!({ "p": b64(&minted.p), "key_package": b64(&minted.key_package),
+        "roster": b64(&super::roster::raw(&entry)), "group_id": b64(&group_id) });
+    let outcome = save_pending(
+        store,
+        PendingRow {
+            request_id: format!("{:032x}", u128::from_be_bytes(super::host::random_bytes()?)),
+            group_id,
+            host_node_id: host.to_owned(),
+            reason: "awaiting_member_online".to_owned(),
+            requested_at: now_ms,
+            expires_at: now_ms.saturating_add(DAY_MS),
+            p: minted.p,
+            seed: minted.seed,
+            key_package: minted.key_package,
+            link: String::new(),
+            mention_key,
+        },
+    )?;
+    if let super::JoinOutcome::Refused { reason, .. } = outcome {
+        return Err(fail("queue_full", reason));
+    }
+    Ok(response)
+}
+
+pub(super) async fn submit_device(
+    parts: &super::Parts<'_>,
+    group: &GroupRow,
+    key_package: &[u8],
+    mut opened: OpenedRoster,
+    now_ms: u64,
+) -> Result<(), SdkError> {
+    roster_checks(&group.group_id, &opened, blake3::hash(&group.join_pk).as_bytes())?;
+    if ramflux_mls::key_package_signature_key(key_package)
+        .map_err(|error| fail("bad_request", error.to_string()))?
+        != opened.p
+    {
+        return Err(fail("policy_rejected", "device KeyPackage pseudonym"));
+    }
+    opened.member_proof = join_proof_sign(&group.owner_seed, &opened.p).to_vec();
+    let raw = super::roster::raw(&opened);
+    let plain_of = |public: &[u8; 32]| {
+        if public != &group.join_pk {
+            return Err(fail("rate_limited", "commit:10"));
+        }
+        Ok(raw.clone())
+    };
+    let reply = send_attempts(
+        &group.host_node_id,
+        &parts.root,
+        group.group_id,
+        true,
+        JoinKind::OwnDevice,
+        key_package,
+        |_| Vec::new(),
+        group.join_pk,
+        &plain_of,
+        Some(&group.owner_seed),
+        parts.store,
+        Some(group),
+        now_ms,
+    )
+    .await?;
+    if reply.status != "ok" {
+        return Err(fail(status_code(&reply.status), reply.status));
+    }
+    Ok(())
 }

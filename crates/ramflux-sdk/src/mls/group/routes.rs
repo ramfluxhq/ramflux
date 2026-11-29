@@ -150,6 +150,7 @@ async fn register_route(
     let reply = super::session::member_op(
         &group.host_node_id,
         &parts.root,
+        parts.store,
         group.group_id,
         "route.register",
         &body.finish(),

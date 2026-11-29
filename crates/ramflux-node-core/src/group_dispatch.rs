@@ -199,7 +199,12 @@ fn ident(
         "welcome.get" => {
             let info = host.welcome_get(store, now, &scoped(gid, body)?)?;
             let mut enc = Enc::default();
-            enc.u64(info.commit_seq).fixed(&info.blob_ref).u32(info.total).u64(info.bytes);
+            enc.u64(info.commit_seq)
+                .fixed(&info.blob_ref)
+                .u32(info.total)
+                .u64(info.bytes)
+                .var(&info.genesis)
+                .u32(info.te);
             Ok(enc.finish())
         }
         "submit" | "leave" | "void" => {

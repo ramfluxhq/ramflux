@@ -128,6 +128,9 @@ methods! {
         "grant.revoke",
         "grant.revoke_standing_approval",
         "debug.mls.key_package",
+        "debug.mls.group.device_schedule",
+        "debug.mls.group.device_prepare",
+        "debug.mls.group.device_submit",
         "debug.mls.create",
         "debug.mls.add",
         "debug.mls.bulk_add",
@@ -298,6 +301,7 @@ methods! {
         "group.requests.decline",
     ];
     NeedsNetwork(Always) => Actor: [
+        "group.attachment.get",
         "group.catch_up",
         "group.create",
         "group.invite.create",

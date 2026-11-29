@@ -120,6 +120,13 @@ pub struct Staged<'k, K: MlsKv, T> {
 }
 
 impl<'k, K: MlsKv, T> Staged<'k, K, T> {
+    /// Inspect the result to prepare caller rows for the same transaction.
+    /// The result is released only by [`Self::commit`]; dropping this value discards it.
+    #[must_use]
+    pub fn output(&self) -> &T {
+        &self.output
+    }
+
     pub(crate) fn new(
         kv: &'k K,
         batch: WriteBatch,

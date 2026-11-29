@@ -1,0 +1,613 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) 2026 Span Brain
+
+//! Authenticated in-log roster additions and the MLS policy hooks.
+
+use ramflux_crypto::large_group::{EnvHeader, Envelope, JoinKind, RemoveGround, join_proof_verify};
+use ramflux_mls::{CommitCtx, CommitPolicy, MemberIdentity, MlsError, RosterPolicy, WelcomeCtx};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::{
+    Parts, commit, host, join,
+    store::{GroupRow, Store},
+};
+use crate::SdkError;
+
+const ADMISSIONS: &str = "rf/lg/admissions";
+const HEADERS: &str = "rf/lg/policy-header";
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Admission {
+    pub kind: u8,
+    pub join_pk_id: [u8; 32],
+    pub raw: Vec<u8>,
+}
+
+pub(super) fn raw(entry: &join::OpenedRoster) -> Vec<u8> {
+    host::roster_plain(
+        &entry.p,
+        &entry.credential,
+        &entry.device_chain,
+        entry.ai_flag,
+        entry.role,
+        &entry.mention_key,
+        entry.self_name.as_deref().unwrap_or("").as_bytes(),
+        &entry.member_proof,
+        &entry.key_ack,
+    )
+}
+
+pub(super) fn state(entry: &Admission) -> Vec<u8> {
+    json!({ "kind": "roster", "join_kind": entry.kind,
+        "join_pk_id": host::b64(&entry.join_pk_id), "roster": host::b64(&entry.raw) })
+    .to_string()
+    .into_bytes()
+}
+
+pub(super) fn remember(
+    store: &Store,
+    group_id: &[u8; 32],
+    admission: &Admission,
+) -> Result<(), SdkError> {
+    let opened = join::parse_opened(&admission.raw)?;
+    let mut rows: Vec<Admission> = store.read(ADMISSIONS, group_id)?.unwrap_or_default();
+    rows.retain(|row| join::parse_opened(&row.raw).is_ok_and(|entry| entry.p != opened.p));
+    if rows.len() >= 3100 {
+        return Err(host::fail("group_full", "3000"));
+    }
+    rows.push(admission.clone());
+    store.write(ADMISSIONS, group_id, &rows)
+}
+
+pub(super) fn record_leave(
+    store: &Store,
+    group: &GroupRow,
+    envelope: &Envelope,
+) -> Result<(), SdkError> {
+    let p: [u8; 32] = envelope
+        .payload
+        .as_slice()
+        .try_into()
+        .map_err(|_| host::fail("policy_rejected", "leave payload"))?;
+    let ramflux_crypto::large_group::EnvAuth::PSig(signature) = &envelope.header.auth else {
+        return Err(host::fail("policy_rejected", "leave signature"));
+    };
+    if p == group.owner_p || !store.roster(&group.group_id)?.iter().any(|row| row.p == p) {
+        return Err(host::fail("policy_rejected", "leave member"));
+    }
+    ramflux_crypto::large_group::verify_envelope_sig(
+        &p,
+        &envelope.header,
+        &envelope.payload,
+        signature,
+    )
+    .map_err(|error| host::fail("policy_rejected", error.to_string()))?;
+    let mut rows: Vec<[u8; 32]> = store.read("rf/lg/leaves", &group.group_id)?.unwrap_or_default();
+    if !rows.contains(&p) {
+        rows.push(p);
+    }
+    store.write("rf/lg/leaves", &group.group_id, &rows)
+}
+
+pub(super) fn prune(
+    store: &Store,
+    id: &[u8; 32],
+    removed: &[ramflux_crypto::large_group::Removal],
+) -> Result<(), SdkError> {
+    if removed.is_empty() {
+        return Ok(());
+    }
+    let mut rows: Vec<Admission> = store.read(ADMISSIONS, id)?.unwrap_or_default();
+    rows.retain(|row| {
+        join::parse_opened(&row.raw)
+            .is_ok_and(|entry| !removed.iter().any(|removal| removal.p == entry.p))
+    });
+    store.write(ADMISSIONS, id, &rows)
+}
+
+pub(super) fn admission(store: &Store, id: &[u8; 32], p: &[u8; 32]) -> Result<Admission, SdkError> {
+    let rows: Vec<Admission> = store.read(ADMISSIONS, id)?.unwrap_or_default();
+    rows.into_iter()
+        .find(|row| join::parse_opened(&row.raw).is_ok_and(|entry| &entry.p == p))
+        .ok_or_else(|| host::fail("policy_rejected", "missing in-log roster entry"))
+}
+
+pub(super) fn source(
+    store: &Store,
+    group: &GroupRow,
+    opened: &join::OpenedRoster,
+) -> Result<[u8; 32], SdkError> {
+    let anchor = join::credential_anchor(&opened.credential)?;
+    let signature: [u8; 64] = opened
+        .member_proof
+        .as_slice()
+        .try_into()
+        .map_err(|_| host::fail("policy_rejected", "member proof length"))?;
+    store
+        .roster(&group.group_id)?
+        .iter()
+        .filter(|entry| entry.anchor == anchor)
+        .find(|entry| join_proof_verify(&entry.p, &opened.p, &signature).is_ok())
+        .map(|entry| entry.p)
+        .ok_or_else(|| host::fail("policy_rejected", "member proof signer"))
+}
+
+pub(super) fn verify(
+    store: &Store,
+    group: &GroupRow,
+    entry: &Admission,
+) -> Result<join::OpenedRoster, SdkError> {
+    let opened = join::parse_opened(&entry.raw)?;
+    join::roster_checks(&group.group_id, &opened, &entry.join_pk_id)?;
+    let kind = JoinKind::from_code(entry.kind)
+        .map_err(|e| host::fail("policy_rejected", e.to_string()))?;
+    if opened.p != group.owner_p && opened.role != host::ROLE_MEMBER {
+        return Err(host::fail("policy_rejected", "new leaves cannot choose an admin role"));
+    }
+    if kind != JoinKind::Invite {
+        source(store, group, &opened)?;
+    }
+    Ok(opened)
+}
+
+pub(super) fn replacement(
+    store: &Store,
+    group: &GroupRow,
+    entry: &Admission,
+) -> Result<Option<([u8; 32], u32, RemoveGround)>, SdkError> {
+    let opened = verify(store, group, entry)?;
+    let rows = store.roster(&group.group_id)?;
+    let candidate = if entry.kind == JoinKind::Rejoin.code() {
+        let old = source(store, group, &opened)?;
+        rows.iter().find(|row| row.p == old).map(|row| (row, RemoveGround::Rejoin))
+    } else if entry.kind == JoinKind::OwnDevice.code() {
+        let anchor = join::credential_anchor(&opened.credential)?;
+        let device = join::credential_device(&opened.credential)?;
+        rows.iter()
+            .find(|row| row.anchor == anchor && row.devices.contains(&device))
+            .map(|row| (row, RemoveGround::OwnSibling))
+    } else {
+        None
+    };
+    candidate
+        .map(|(row, ground)| {
+            let leaf = row.leaf.ok_or_else(|| host::fail("policy_rejected", "replacement leaf"))?;
+            Ok((row.p, leaf, ground))
+        })
+        .transpose()
+}
+
+pub(super) fn apply_state(store: &Store, group: &GroupRow, value: &Value) -> Result<(), SdkError> {
+    let field = |key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .ok_or_else(|| host::fail("bad_request", "roster state field"))
+    };
+    let kind = value
+        .get("join_kind")
+        .and_then(Value::as_u64)
+        .and_then(|v| u8::try_from(v).ok())
+        .ok_or_else(|| host::fail("bad_request", "join kind"))?;
+    let entry = Admission {
+        kind,
+        join_pk_id: host::b64_fixed(field("join_pk_id")?)?,
+        raw: host::b64_bytes(field("roster")?)?,
+    };
+    verify(store, group, &entry)?;
+    remember(store, &group.group_id, &entry)
+}
+
+pub(super) fn prepare(store: &Store, header: &EnvHeader) -> Result<(), SdkError> {
+    store.write(
+        HEADERS,
+        &header.group_id,
+        &Envelope { header: header.clone(), payload: Vec::new() }.encode(),
+    )
+}
+
+pub(super) fn activate(store: &Store, id: &[u8; 32], added: &[[u8; 32]]) -> Result<(), SdkError> {
+    for p in added {
+        let entry = admission(store, id, p)?;
+        let opened = join::parse_opened(&entry.raw)?;
+        join::remember_roster(store, id, &opened)?;
+    }
+    Ok(())
+}
+
+pub(super) fn cache_tree(parts: &Parts<'_>, id: &[u8; 32]) -> Result<(), SdkError> {
+    let status = parts.mls.status(id)?;
+    let tree: Vec<([u8; 32], u32)> = status
+        .members
+        .into_iter()
+        .filter_map(|row| row.pseudonym_pk.map(|p| (p, row.leaf)))
+        .collect();
+    parts.store.write("rf/lg/tree", id, &tree)
+}
+
+pub(super) async fn publish_snapshot(
+    parts: &Parts<'_>,
+    group: &GroupRow,
+    now_ms: u64,
+) -> Result<(), SdkError> {
+    let rows: Vec<Admission> = parts.store.read(ADMISSIONS, &group.group_id)?.unwrap_or_default();
+    let roster = parts.store.roster(&group.group_id)?;
+    let entries: Vec<Value> = rows
+        .iter()
+        .filter_map(|entry| {
+            let mut opened = join::parse_opened(&entry.raw).ok()?;
+            let member = roster.iter().find(|member| member.p == opened.p)?;
+            opened.self_name.clone_from(&member.self_name);
+            Some(json!({ "join_kind": entry.kind, "join_pk_id": host::b64(&entry.join_pk_id),
+            "roster": host::b64(&raw(&opened)), "leaf": member.leaf, "role": member.role }))
+        })
+        .collect();
+    let chain: Vec<Vec<u8>> =
+        parts.store.read("rf/lg/admin-chain", &group.group_id)?.unwrap_or_default();
+    let body = json!({ "kind": "snapshot", "admin_chain": chain.iter().map(|row| host::b64(row)).collect::<Vec<_>>(),
+        "join_pk": host::b64(&group.join_pk), "join_sk": host::b64(&group.join_sk),
+        "entries": entries, "bans": parts.store.bans(&group.group_id)? }).to_string().into_bytes();
+    commit::publish_state(parts, group, &body, now_ms).await?;
+    parts.store.remove("rf/lg/snapshot-due", &group.group_id)
+}
+
+pub(super) fn apply_snapshot(
+    parts: &Parts<'_>,
+    group: &mut GroupRow,
+    value: &Value,
+    now_ms: u64,
+) -> Result<(), SdkError> {
+    let entries = value
+        .get("entries")
+        .and_then(Value::as_array)
+        .filter(|rows| rows.len() <= 3000)
+        .ok_or_else(|| host::fail("bad_request", "snapshot roster"))?;
+    let tree: Vec<([u8; 32], u32)> =
+        parts.store.read("rf/lg/tree", &group.group_id)?.unwrap_or_default();
+    if tree.len() != entries.len() {
+        return Err(host::fail("policy_rejected", "snapshot does not cover current MLS tree"));
+    }
+    let mut roster = Vec::new();
+    let mut admissions = Vec::new();
+    let admins = snapshot_admins(group, value)?;
+    for value in entries {
+        let field = |key: &str| {
+            value
+                .get(key)
+                .and_then(Value::as_str)
+                .ok_or_else(|| host::fail("bad_request", "snapshot entry"))
+        };
+        let entry = Admission {
+            kind: value
+                .get("join_kind")
+                .and_then(Value::as_u64)
+                .and_then(|v| u8::try_from(v).ok())
+                .ok_or_else(|| host::fail("bad_request", "snapshot join kind"))?,
+            join_pk_id: host::b64_fixed(field("join_pk_id")?)?,
+            raw: host::b64_bytes(field("roster")?)?,
+        };
+        let opened = join::parse_opened(&entry.raw)?;
+        join::roster_checks(&group.group_id, &opened, &entry.join_pk_id)?;
+        if roster.iter().any(|row: &super::store::RosterEntry| row.p == opened.p) {
+            return Err(host::fail("policy_rejected", "duplicate snapshot leaf"));
+        }
+        let leaf =
+            tree.iter().find(|(p, _)| p == &opened.p).map(|(_, leaf)| *leaf).ok_or_else(|| {
+                host::fail("policy_rejected", "snapshot pseudonym is not in the MLS tree")
+            })?;
+        let mut row = join::roster_entry(&opened)?;
+        row.leaf = Some(leaf);
+        row.role = if row.p == group.owner_p {
+            host::ROLE_OWNER
+        } else if admins.contains(&row.p) {
+            host::ROLE_ADMIN
+        } else {
+            host::ROLE_MEMBER
+        };
+        roster.push(row);
+        admissions.push(entry);
+    }
+    group.admin = admins.contains(&super::display::our_p(&group.owner_seed));
+    parts.store.write(ADMISSIONS, &group.group_id, &admissions)?;
+    parts.store.put_roster(&group.group_id, &roster)?;
+    let public = host::b64_fixed(
+        value
+            .get("join_pk")
+            .and_then(Value::as_str)
+            .ok_or_else(|| host::fail("bad_request", "snapshot join key"))?,
+    )?;
+    let own_p = super::display::our_p(&group.owner_seed);
+    let own_entry = admissions
+        .iter()
+        .find(|entry| join::parse_opened(&entry.raw).is_ok_and(|row| row.p == own_p));
+    if public != group.join_pk
+        && !own_entry.is_some_and(|entry| entry.join_pk_id == *blake3::hash(&public).as_bytes())
+    {
+        return Err(host::fail(
+            "policy_rejected",
+            "snapshot join key is not bound by own admission or a removal",
+        ));
+    }
+    group.join_pk = public;
+    super::rotation::receive(parts, group, value, now_ms)
+}
+
+fn snapshot_admins(group: &GroupRow, value: &Value) -> Result<Vec<[u8; 32]>, SdkError> {
+    let chain = value
+        .get("admin_chain")
+        .and_then(Value::as_array)
+        .filter(|rows| rows.len() <= 64)
+        .ok_or_else(|| host::fail("bad_request", "snapshot admin chain"))?;
+    let chain = chain
+        .iter()
+        .map(|row| {
+            row.as_str()
+                .ok_or_else(|| host::fail("bad_request", "admin chain entry"))
+                .and_then(host::b64_bytes)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    verify_admin_chain(group, &chain)
+}
+
+pub(super) fn verify_admin_chain(
+    group: &GroupRow,
+    chain: &[Vec<u8>],
+) -> Result<Vec<[u8; 32]>, SdkError> {
+    if chain.len() > 64 {
+        return Err(host::fail("bad_request", "admin chain bound"));
+    }
+    let mut admins = vec![group.owner_p];
+    let mut previous = group.group_id;
+    for bytes in chain {
+        let mut dec = ramflux_crypto::large_group::LgReader::new(bytes);
+        if host::read_fixed::<32>(&mut dec)? != previous {
+            return Err(host::fail("policy_rejected", "admin chain link"));
+        }
+        let signed =
+            ramflux_crypto::large_group::SignedReq::decode(host::read_var(&mut dec, 16 * 1024)?)
+                .map_err(|error| host::fail("policy_rejected", error.to_string()))?;
+        host::finish_dec(&dec)?;
+        signed.verify("admin").map_err(|error| host::fail("policy_rejected", error.to_string()))?;
+        if signed.gid != group.group_id || !admins.contains(&signed.p) {
+            return Err(host::fail("policy_rejected", "admin chain authority"));
+        }
+        let mut body = ramflux_crypto::large_group::LgReader::new(&signed.body);
+        let action = body.u8().map_err(|error| host::fail("bad_request", error.to_string()))?;
+        let target = host::read_fixed(&mut body)?;
+        host::finish_dec(&body)?;
+        match action {
+            1 if signed.p == group.owner_p && !admins.contains(&target) => admins.push(target),
+            2 if target != group.owner_p && admins.contains(&target) => {
+                admins.retain(|p| p != &target)
+            }
+            _ => return Err(host::fail("policy_rejected", "admin chain action")),
+        }
+        previous = *blake3::hash(bytes).as_bytes();
+    }
+    Ok(admins)
+}
+
+pub(crate) struct GroupPolicy {
+    kv: ramflux_storage::MlsKvStore,
+}
+
+impl GroupPolicy {
+    pub(crate) fn new(kv: ramflux_storage::MlsKvStore) -> Self {
+        Self { kv }
+    }
+
+    fn context(&self, ctx: &CommitCtx<'_>) -> Result<(Store, GroupRow, EnvHeader), MlsError> {
+        let id: [u8; 32] = ctx.group_id.try_into().map_err(|_| denied("group id"))?;
+        let store = Store::open(self.kv.clone());
+        let group = store.group(&id).map_err(sdk)?.ok_or_else(|| denied("group context"))?;
+        let bytes: Vec<u8> =
+            store.read(HEADERS, &id).map_err(sdk)?.ok_or_else(|| denied("envelope context"))?;
+        let envelope = Envelope::decode(&bytes).map_err(|_| denied("envelope header"))?;
+        if envelope.header.aad_bytes() != ctx.meta || envelope.header.epoch != ctx.epoch {
+            return Err(denied("commit AAD does not match its envelope"));
+        }
+        Ok((store, group, envelope.header))
+    }
+}
+
+fn sdk(error: SdkError) -> MlsError {
+    MlsError::PolicyRejected(error.to_string())
+}
+fn denied(reason: &str) -> MlsError {
+    MlsError::PolicyRejected(reason.to_owned())
+}
+fn pseudonym(identity: &MemberIdentity) -> Result<[u8; 32], MlsError> {
+    match identity {
+        MemberIdentity::Pseudonym { pseudonym_pk } => Ok(*pseudonym_pk),
+        _ => Err(denied("group pseudonym required")),
+    }
+}
+
+impl CommitPolicy for GroupPolicy {
+    fn may_add(
+        &self,
+        ctx: &CommitCtx<'_>,
+        committer: &MemberIdentity,
+        added: &MemberIdentity,
+    ) -> Result<(), MlsError> {
+        if !matches!(added, MemberIdentity::Pseudonym { .. }) {
+            return Ok(());
+        }
+        let (store, group, header) = self.context(ctx)?;
+        let p = pseudonym(added)?;
+        if !header.added_p.contains(&p) {
+            return Err(denied("unlisted Add"));
+        }
+        let entry = admission(&store, &group.group_id, &p).map_err(sdk)?;
+        verify(&store, &group, &entry).map_err(sdk)?;
+        if entry.kind == JoinKind::Invite.code() && group.approval {
+            let author = pseudonym(committer)?;
+            if author != group.owner_p
+                && !store
+                    .roster(&group.group_id)
+                    .map_err(sdk)?
+                    .iter()
+                    .any(|row| row.p == author && row.role == host::ROLE_ADMIN)
+            {
+                return Err(denied("invite requires an admin commit"));
+            }
+        }
+        Ok(())
+    }
+
+    fn may_remove(
+        &self,
+        ctx: &CommitCtx<'_>,
+        committer: &MemberIdentity,
+        _proposer: &MemberIdentity,
+        removed: &MemberIdentity,
+    ) -> Result<(), MlsError> {
+        if !matches!(removed, MemberIdentity::Pseudonym { .. }) {
+            return Ok(());
+        }
+        let (store, group, header) = self.context(ctx)?;
+        let target = pseudonym(removed)?;
+        let author = pseudonym(committer)?;
+        if target == group.owner_p {
+            return Err(denied("owner protected"));
+        }
+        let removal = header
+            .removed
+            .iter()
+            .find(|row| row.p == target)
+            .ok_or_else(|| denied("unlisted Remove"))?;
+        let rows = store.roster(&group.group_id).map_err(sdk)?;
+        match removal.ground {
+            RemoveGround::Admin
+                if author == group.owner_p
+                    || rows.iter().any(|row| row.p == author && row.role == host::ROLE_ADMIN) =>
+            {
+                Ok(())
+            }
+            RemoveGround::Leave
+                if store
+                    .read::<Vec<[u8; 32]>>("rf/lg/leaves", &group.group_id)
+                    .map_err(sdk)?
+                    .unwrap_or_default()
+                    .contains(&target) =>
+            {
+                Ok(())
+            }
+            RemoveGround::OwnSibling => {
+                let own = rows
+                    .iter()
+                    .find(|row| row.p == author)
+                    .ok_or_else(|| denied("committer roster"))?;
+                if rows.iter().any(|row| row.p == target && row.anchor == own.anchor) {
+                    Ok(())
+                } else {
+                    Err(denied("own sibling anchor"))
+                }
+            }
+            RemoveGround::Rejoin => {
+                for p in &header.added_p {
+                    let entry = admission(&store, &group.group_id, p).map_err(sdk)?;
+                    let opened = verify(&store, &group, &entry).map_err(sdk)?;
+                    if entry.kind == JoinKind::Rejoin.code()
+                        && source(&store, &group, &opened).map_err(sdk)? == target
+                    {
+                        return Ok(());
+                    }
+                }
+                Err(denied("rejoin replacement proof"))
+            }
+            _ => Err(denied("removal ground")),
+        }
+    }
+
+    fn check_delta(
+        &self,
+        ctx: &CommitCtx<'_>,
+        committer: &MemberIdentity,
+        added: &[MemberIdentity],
+        removed: &[MemberIdentity],
+    ) -> Result<(), MlsError> {
+        if !matches!(committer, MemberIdentity::Pseudonym { .. }) {
+            return Ok(());
+        }
+        let (store, group, header) = self.context(ctx)?;
+        let mut actual_adds = added.iter().map(pseudonym).collect::<Result<Vec<_>, _>>()?;
+        let mut actual_removes = removed.iter().map(pseudonym).collect::<Result<Vec<_>, _>>()?;
+        let mut expected_adds = header.added_p;
+        let mut expected_removes: Vec<_> = header.removed.iter().map(|row| row.p).collect();
+        actual_adds.sort_unstable();
+        actual_removes.sort_unstable();
+        expected_adds.sort_unstable();
+        expected_removes.sort_unstable();
+        if actual_adds != expected_adds || actual_removes != expected_removes {
+            return Err(denied("header delta"));
+        }
+        for p in &actual_adds {
+            let entry = admission(&store, &group.group_id, p).map_err(sdk)?;
+            if entry.kind == JoinKind::Rejoin.code() {
+                let opened = verify(&store, &group, &entry).map_err(sdk)?;
+                if !actual_removes.contains(&source(&store, &group, &opened).map_err(sdk)?) {
+                    return Err(denied("rejoin must remove old leaf in the same commit"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl RosterPolicy for GroupPolicy {
+    fn accept_member(&self, ctx: &CommitCtx<'_>, member: &MemberIdentity) -> Result<(), MlsError> {
+        if !matches!(member, MemberIdentity::Pseudonym { .. }) {
+            return Ok(());
+        }
+        let (store, group, _) = self.context(ctx)?;
+        let entry = admission(&store, &group.group_id, &pseudonym(member)?).map_err(sdk)?;
+        verify(&store, &group, &entry).map_err(sdk)?;
+        Ok(())
+    }
+
+    fn accept_successor(
+        &self,
+        _ctx: &CommitCtx<'_>,
+        old: &MemberIdentity,
+        new: &MemberIdentity,
+    ) -> Result<(), MlsError> {
+        if !matches!(old, MemberIdentity::Pseudonym { .. })
+            && !matches!(new, MemberIdentity::Pseudonym { .. })
+        {
+            return Ok(());
+        }
+        if pseudonym(old)? == pseudonym(new)? {
+            Ok(())
+        } else {
+            Err(denied("group leaf key changes require rejoin"))
+        }
+    }
+
+    fn accept_welcome(
+        &self,
+        ctx: &WelcomeCtx<'_>,
+        members: &[MemberIdentity],
+    ) -> Result<(), MlsError> {
+        if members.iter().all(|member| !matches!(member, MemberIdentity::Pseudonym { .. })) {
+            return Ok(());
+        }
+        let id: [u8; 32] = ctx.group_id.try_into().map_err(|_| denied("Welcome group id"))?;
+        let store = Store::open(self.kv.clone());
+        let pending = store
+            .pending()
+            .map_err(sdk)?
+            .into_iter()
+            .find(|row| row.group_id == id)
+            .ok_or_else(|| denied("unsolicited Welcome"))?;
+        let group = store.group(&id).map_err(sdk)?.ok_or_else(|| denied("Welcome genesis"))?;
+        let keys = members.iter().map(pseudonym).collect::<Result<Vec<_>, _>>()?;
+        if !keys.contains(&pending.p) || !keys.contains(&group.owner_p) {
+            return Err(denied("Welcome lacks joiner or owner"));
+        }
+        // Device names are not trusted from this tree. The following encrypted snapshot
+        // supplies independently verified device chains for display.
+        Ok(())
+    }
+}

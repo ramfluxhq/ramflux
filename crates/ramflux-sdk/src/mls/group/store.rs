@@ -6,6 +6,7 @@
 use ramflux_storage::{MlsKvParam, MlsKvStore, MlsKvWrite};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::cell::RefCell;
 
 use super::host::{fail, storage_err};
 use crate::SdkError;
@@ -38,6 +39,7 @@ pub(crate) struct GroupRow {
     pub host_node_id: String,
     pub approval: bool,
     pub created_at_ms: u64,
+    pub joined_at_ms: u64,
     pub owner_seed: [u8; 32],
     pub owner_p: [u8; 32],
     pub join_pk: [u8; 32],
@@ -76,6 +78,7 @@ pub(crate) struct InviteRow {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct OutboxRow {
+    pub prepared_at_ms: u64,
     pub group_id: [u8; 32],
     pub epoch: u64,
     pub bytes: Vec<u8>,
@@ -127,6 +130,7 @@ pub(crate) struct PendingRow {
     pub seed: [u8; 32],
     pub key_package: Vec<u8>,
     pub link: String,
+    pub mention_key: [u8; 32],
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -252,11 +256,84 @@ pub(crate) struct FanStamp {
 
 pub(crate) struct Store {
     kv: MlsKvStore,
+    overlay: Option<RefCell<Vec<MlsKvWrite>>>,
+    owner: Option<String>,
 }
 
 impl Store {
     pub(crate) fn open(kv: MlsKvStore) -> Self {
-        Self { kv }
+        Self { kv, overlay: None, owner: None }
+    }
+
+    pub(super) fn with_owner(kv: MlsKvStore, owner: String) -> Self {
+        Self { kv, overlay: None, owner: Some(owner) }
+    }
+
+    pub(super) fn session_owner(&self) -> Result<&str, SdkError> {
+        self.owner.as_deref().ok_or_else(|| fail("internal", "group session owner is missing"))
+    }
+
+    pub(crate) fn staging(&self) -> Self {
+        Self {
+            kv: self.kv.clone(),
+            overlay: Some(RefCell::new(Vec::new())),
+            owner: self.owner.clone(),
+        }
+    }
+
+    pub(crate) fn take_writes(&self) -> Vec<MlsKvWrite> {
+        self.overlay.as_ref().map_or_else(Vec::new, |rows| rows.borrow_mut().drain(..).collect())
+    }
+
+    pub(crate) fn commit_staged<T>(
+        &self,
+        staged: ramflux_mls::Staged<'_, crate::mls::SqlMlsKv, T>,
+    ) -> Result<T, SdkError> {
+        let writes = self.take_writes();
+        staged
+            .commit(move |tx| {
+                for write in writes {
+                    let (sql, params) = match write {
+                        MlsKvWrite::Put { label, key, value } => (
+                            UPSERT,
+                            vec![
+                                MlsKvParam::Text(label),
+                                MlsKvParam::Blob(key),
+                                MlsKvParam::Blob(value.to_vec()),
+                            ],
+                        ),
+                        MlsKvWrite::Delete { label, key } => (
+                            "DELETE FROM mls_kv WHERE label=?1 AND key=?2",
+                            vec![MlsKvParam::Text(label), MlsKvParam::Blob(key)],
+                        ),
+                    };
+                    tx.execute(sql, &params)
+                        .map_err(|e| ramflux_mls::MlsKvError::Backend(e.to_string()))?;
+                }
+                Ok(())
+            })
+            .map_err(super::host::kv_err)
+    }
+
+    pub(crate) fn note_accepted(
+        &self,
+        group: &[u8; 32],
+        seq: u64,
+        bytes: &[u8],
+    ) -> Result<(), SdkError> {
+        let mut key = group.to_vec();
+        key.extend_from_slice(&seq.to_be_bytes());
+        self.write("rf/lg/accepted", &key, blake3::hash(bytes).as_bytes())
+    }
+
+    pub(crate) fn accepted(
+        &self,
+        group: &[u8; 32],
+        seq: u64,
+    ) -> Result<Option<[u8; 32]>, SdkError> {
+        let mut key = group.to_vec();
+        key.extend_from_slice(&seq.to_be_bytes());
+        self.read("rf/lg/accepted", &key)
     }
 
     pub(crate) fn group(&self, id: &[u8; 32]) -> Result<Option<GroupRow>, SdkError> {
@@ -371,48 +448,24 @@ impl Store {
         self.write(PRIVACY_U, group, row)
     }
 
-    /// Write one JSON row inside an MLS `Staged` transaction.
-    pub(crate) fn upsert_sql() -> &'static str {
-        UPSERT
-    }
-
-    pub(crate) fn json_params(
-        label: &str,
-        key: &[u8],
-        value: &impl Serialize,
-    ) -> Result<Vec<MlsKvParam>, SdkError> {
-        let bytes =
-            serde_json::to_vec(value).map_err(|error| fail("internal", error.to_string()))?;
-        Ok(vec![
-            MlsKvParam::Text(label.to_owned()),
-            MlsKvParam::Blob(key.to_vec()),
-            MlsKvParam::Blob(bytes),
-        ])
-    }
-
-    pub(crate) fn group_params(row: &GroupRow) -> Result<Vec<MlsKvParam>, SdkError> {
-        Self::json_params(GROUP, &row.group_id, row)
-    }
-
-    pub(crate) fn history_params(
-        group: &[u8; 32],
-        rows: &[HistoryRow],
-    ) -> Result<Vec<MlsKvParam>, SdkError> {
-        let bytes =
-            serde_json::to_vec(rows).map_err(|error| fail("internal", error.to_string()))?;
-        Ok(vec![
-            MlsKvParam::Text(HISTORY.to_owned()),
-            MlsKvParam::Blob(group.to_vec()),
-            MlsKvParam::Blob(bytes),
-        ])
-    }
-
-    fn read<T: for<'de> Deserialize<'de>>(
+    pub(super) fn read<T: for<'de> Deserialize<'de>>(
         &self,
         label: &str,
         key: &[u8],
     ) -> Result<Option<T>, crate::SdkError> {
-        let raw = self.kv.get(label, key).map_err(storage_err)?;
+        let raw = if let Some(overlay) = &self.overlay {
+            let rows = overlay.borrow();
+            let pending = rows.iter().rev().find_map(|row| match row {
+                MlsKvWrite::Put { label: l, key: k, value } if l == label && k == key => {
+                    Some(Some(value.to_vec()))
+                }
+                MlsKvWrite::Delete { label: l, key: k } if l == label && k == key => Some(None),
+                _ => None,
+            });
+            pending.unwrap_or(self.kv.get(label, key).map_err(storage_err)?.map(|v| v.to_vec()))
+        } else {
+            self.kv.get(label, key).map_err(storage_err)?.map(|v| v.to_vec())
+        };
         match raw {
             None => Ok(None),
             Some(bytes) => {
@@ -423,7 +476,7 @@ impl Store {
         }
     }
 
-    fn write<T: Serialize>(
+    pub(super) fn write<T: Serialize>(
         &self,
         label: &str,
         key: &[u8],
@@ -431,6 +484,14 @@ impl Store {
     ) -> Result<(), crate::SdkError> {
         let bytes =
             serde_json::to_vec(value).map_err(|error| fail("internal", error.to_string()))?;
+        if let Some(overlay) = &self.overlay {
+            overlay.borrow_mut().push(MlsKvWrite::Put {
+                label: label.to_owned(),
+                key: key.to_vec(),
+                value: zeroize::Zeroizing::new(bytes),
+            });
+            return Ok(());
+        }
         self.kv
             .commit_batch(
                 vec![MlsKvWrite::Put {
@@ -516,7 +577,13 @@ impl Store {
         self.write(DECLINED, group, &rows)
     }
 
-    fn remove(&self, label: &str, key: &[u8]) -> Result<(), crate::SdkError> {
+    pub(super) fn remove(&self, label: &str, key: &[u8]) -> Result<(), crate::SdkError> {
+        if let Some(overlay) = &self.overlay {
+            overlay
+                .borrow_mut()
+                .push(MlsKvWrite::Delete { label: label.to_owned(), key: key.to_vec() });
+            return Ok(());
+        }
         self.kv
             .commit_batch(
                 vec![MlsKvWrite::Delete { label: label.to_owned(), key: key.to_vec() }],

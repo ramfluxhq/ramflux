@@ -3,8 +3,6 @@
 
 //! Paged roster, group list, refresh and catch-up. The background loop is G7.
 
-use serde_json::{Value, json};
-
 use super::Parts;
 use super::commit::{self, require_member};
 use super::display::our_p;
@@ -115,76 +113,6 @@ fn list_cursor(cursor: Option<&str>, groups: &[ListedGroup]) -> Result<usize, Sd
             item.activity < activity || (item.activity == activity && item.row.group_id > id)
         })
         .unwrap_or(groups.len()))
-}
-
-pub(crate) async fn refresh(
-    parts: &Parts<'_>,
-    group_id: Option<[u8; 32]>,
-    now_ms: u64,
-) -> Result<(Vec<Value>, Vec<super::events::GroupEvent>), SdkError> {
-    let ids = match group_id {
-        Some(id) => vec![id],
-        None => parts.store.index_ids()?,
-    };
-    let mut out = Vec::new();
-    let mut events = Vec::new();
-    for id in ids {
-        let Some(group) = parts.store.group(&id)? else {
-            if group_id.is_some() {
-                return Err(fail("not_member", b64(&id)));
-            }
-            continue;
-        };
-        if !group.member || group.removed {
-            if group_id.is_some() {
-                return Err(fail("not_member", b64(&id)));
-            }
-            continue;
-        }
-        events.extend(super::apply::apply(parts, &id, now_ms).await?);
-        let fresh = commit::load_group(parts.store, &id)?;
-        let new_posts = fresh.log_seq.saturating_sub(fresh.read_log_seq);
-        out.push(json!({
-            "group_id": b64(&fresh.group_id),
-            "last_log_seq": fresh.log_seq,
-            "new_posts": new_posts,
-        }));
-    }
-    Ok((out, events))
-}
-
-pub(crate) async fn catch_up(
-    client: &crate::RamfluxClient,
-    parts: &Parts<'_>,
-    group_id: &[u8; 32],
-    skip: bool,
-    now_ms: u64,
-) -> Result<(Value, Vec<super::events::GroupEvent>), SdkError> {
-    let group = commit::load_group(parts.store, group_id)?;
-    require_member(&group)?;
-    if skip {
-        let _ = super::join::join_member_kind(
-            client,
-            parts.mls,
-            parts.store,
-            group_id,
-            ramflux_crypto::large_group::JoinKind::Rejoin,
-            now_ms,
-        )
-        .await;
-        return Ok((json!({ "state": "rejoining" }), Vec::new()));
-    }
-    let events = super::apply::apply(parts, group_id, now_ms).await?;
-    let fresh = commit::load_group(parts.store, group_id)?;
-    let state = if fresh.applied_seq == fresh.log_seq { "idle" } else { "running" };
-    Ok((
-        json!({
-            "state": state,
-            "done": fresh.applied_seq,
-            "total": fresh.log_seq,
-        }),
-        events,
-    ))
 }
 
 pub(crate) fn history_page(

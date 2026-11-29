@@ -19,6 +19,16 @@ enum WorkRace {
 
 impl AccountRuntime {
     pub(super) fn start_connection(&mut self) -> Result<(), SdkError> {
+        if self.groups.is_none()
+            && let Some(account) = self.state.accounts.get(&self.id)
+            && let Ok(root) = crate::mls::group::data_root(&account.client)
+        {
+            self.groups = Some(crate::mls::group::Background::start(
+                root,
+                self.id.clone(),
+                self.connection_sender.clone(),
+            )?);
+        }
         if let Some(account) = self.state.accounts.get_mut(&self.id) {
             self.transfers.restart();
             account.timeouts = self.timeouts.clone();
@@ -279,6 +289,18 @@ impl AccountRuntime {
         // A directory attempt awaits one queued command between commits. That
         // retry cannot hold the account borrow the other arms use.
         let work = match work {
+            AccountWork::GroupPoll { generation, notices, foreground, reply } => {
+                let current = self.groups.as_ref().is_some_and(|groups| groups.generation == generation) && !reply.is_closed();
+                if current
+                    && let Some(account) = self.state.accounts.get_mut(&self.id)
+                    && let Err(error) =
+                        crate::mls::group::poll_account(account, notices, foreground).await
+                {
+                    tracing::debug!(%error, "group lifecycle deferred");
+                }
+                let _ = reply.send(());
+                return Ok(current);
+            }
             AccountWork::Directory(work) => {
                 self.apply_directory_pausing(*work).await?;
                 return Ok(false);
@@ -316,7 +338,7 @@ impl AccountRuntime {
                     super::super::delivery_receipts::apply_background(account, *work);
                 }
             }
-            AccountWork::Directory(_) => return Ok(false),
+            AccountWork::Directory(_) | AccountWork::GroupPoll { .. } => return Ok(false),
             AccountWork::PrepareReceiveEpoch { .. }
             | AccountWork::ResetReceiveEpoch { .. }
             | AccountWork::PrepareReceive { .. }
