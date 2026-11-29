@@ -93,6 +93,7 @@ async fn retry_entry(
     let retry_head = retry.last_seq;
     if retry.entries.iter().any(|row| {
         row.envelope.header.kind == EnvKind::Void
+            && super::roster::verify_void(parts.store, group, &row.envelope).is_ok()
             && parse_void_payload(&row.envelope.payload).ok() == Some(entry.seq)
     }) {
         group.applied_seq = entry.seq;
@@ -137,6 +138,7 @@ pub(crate) async fn maintain(
 ) -> Result<(), SdkError> {
     let mut group = commit::load_group(parts.store, group_id)?;
     require_member(&group)?;
+    super::rotation::prune(parts.store, &mut group, now_ms)?;
     if group.applied_seq != group.log_seq {
         return Ok(());
     }
@@ -173,6 +175,9 @@ pub(crate) async fn maintain(
         return Ok(());
     }
     super::rotation::publish(parts, &mut group, now_ms).await?;
+    if parts.store.read::<bool>("rf/lg/snapshot-due", group_id)?.unwrap_or(false) {
+        super::roster::publish_snapshot(parts, &group, now_ms).await?;
+    }
     post::flush_delayed(parts, &group, now_ms).await?;
     if parts.store.outbox(&group.group_id)?.is_some() {
         return Ok(());
@@ -190,9 +195,6 @@ pub(crate) async fn maintain(
     }
     parts.store.put_group_merged(&group)?;
     super::rotation::publish(parts, &mut group, now_ms).await?;
-    if parts.store.read::<bool>("rf/lg/snapshot-due", group_id)?.unwrap_or(false) {
-        super::roster::publish_snapshot(parts, &group, now_ms).await?;
-    }
     super::display::flush_pending(parts, group_id, now_ms).await;
     Ok(())
 }
@@ -308,9 +310,6 @@ fn apply_one(
                         }
                         ramflux_mls::ReceivedMessage::Commit { epoch, removed } => {
                             group.epoch = *epoch;
-                            if let Some(public) = header.join_pk_new {
-                                group.join_pk = public;
-                            }
                             if *removed {
                                 group.removed = true;
                                 group.member = false;
@@ -333,11 +332,7 @@ fn apply_one(
                     pending.put_group_merged(group)?;
                     pending.commit_staged(staged)?;
                     if header.kind == EnvKind::Commit && !group.removed {
-                        commit::assign_added_leaves(
-                            parts,
-                            &group.group_id,
-                            &header.added_p,
-                        )?;
+                        commit::assign_added_leaves(parts, &group.group_id, &header.added_p)?;
                     }
                     Ok(())
                 }
@@ -382,9 +377,6 @@ fn apply_own(
             if header.kind == EnvKind::Commit {
                 let staged = parts.mls.merge_own(&group.group_id)?;
                 group.epoch = staged.output().epoch;
-                if let Some(public) = header.join_pk_new {
-                    group.join_pk = public;
-                }
                 group.last_commit_ms = now_ms;
                 project_commit(&projected, group, entry, now_ms, events)?;
                 pending.put_group_merged(group)?;
@@ -415,7 +407,7 @@ fn project_commit(
 ) -> Result<(), SdkError> {
     let header = &entry.envelope.header;
     if let Some(public) = header.join_pk_new {
-        group.join_pk = public;
+        super::rotation::note_public(parts.store, group, public, entry.appended_at_ms)?;
     }
     group.last_commit_ms = now_ms;
     let mut roster = parts.store.roster(&group.group_id)?;
@@ -423,6 +415,10 @@ fn project_commit(
     parts.store.put_roster(&group.group_id, &roster)?;
     super::roster::prune(parts.store, &group.group_id, &header.removed)?;
     super::roster::activate(parts.store, &group.group_id, &header.added_p)?;
+    let snapshot_seq: u64 = parts.store.read("rf/lg/snapshot-seq", &group.group_id)?.unwrap_or(0);
+    if !header.added_p.is_empty() && snapshot_seq < entry.seq && !group.removed {
+        parts.store.write("rf/lg/snapshot-due", &group.group_id, &true)?;
+    }
     let mut changes =
         header.added_p.iter().map(|p| json!({ "change":"joined", "p":b64(p) })).collect::<Vec<_>>();
     changes.extend(header.removed.iter().map(|row| json!({"change":"removed", "p":b64(&row.p)})));
@@ -441,6 +437,7 @@ fn record_plain(
 ) -> Result<(), SdkError> {
     match entry.envelope.header.kind {
         EnvKind::Void => {
+            super::roster::verify_void(parts.store, group, &entry.envelope)?;
             let voided = parse_void_payload(&entry.envelope.payload).unwrap_or(entry.seq);
             events.push(events::void_event(
                 &group.group_id,
@@ -495,6 +492,7 @@ fn record_application(
             trim_pad(plaintext),
             sender_leaf,
             entry.appended_at_ms,
+            entry.seq,
             events,
         );
     }
@@ -626,7 +624,7 @@ async fn resubmit(parts: &Parts<'_>, group: &mut GroupRow, now_ms: u64) -> Resul
         let envelope = ramflux_crypto::large_group::Envelope::decode(&out.bytes)
             .map_err(|error| fail("bad_request", error.to_string()))?;
         if let Some(public) = envelope.header.join_pk_new {
-            group.join_pk = public;
+            super::rotation::note_public(parts.store, group, public, receipt.appended_at_ms)?;
         }
     }
     parts.store.clear_outbox(&group.group_id)?;
@@ -701,6 +699,7 @@ fn apply_state(
     bytes: &[u8],
     sender_leaf: u32,
     now_ms: u64,
+    log_seq: u64,
     events: &mut Vec<GroupEvent>,
 ) -> Result<(), SdkError> {
     let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
@@ -725,7 +724,11 @@ fn apply_state(
             apply_ban(parts, group, value.get("p").and_then(Value::as_str))?;
         }
         Some("roster") => super::roster::apply_state(parts.store, group, &value)?,
-        Some("snapshot") => super::roster::apply_snapshot(parts, group, &value, now_ms)?,
+        Some("snapshot") => {
+            super::roster::apply_snapshot(parts, group, &value, now_ms)?;
+            parts.store.write("rf/lg/snapshot-seq", &group.group_id, &log_seq)?;
+            parts.store.remove("rf/lg/snapshot-due", &group.group_id)?;
+        }
         Some("join_key") => super::rotation::receive(parts, group, &value, now_ms)?,
         _ => {}
     }

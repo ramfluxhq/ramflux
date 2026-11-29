@@ -8,12 +8,43 @@ use serde_json::{Value, json};
 
 use super::{
     Parts, commit, host,
-    store::{GroupRow, RetiredJoinSk},
+    store::{GroupRow, RetiredJoinSk, Store},
     tokens,
 };
 use crate::SdkError;
 
 const NEXT: &str = "rf/lg/next-join-key";
+
+/// Retire the old private key at the removal's log time, independent of next-state delivery.
+pub(super) fn note_public(
+    store: &Store,
+    group: &mut GroupRow,
+    public: [u8; 32],
+    at_ms: u64,
+) -> Result<(), SdkError> {
+    if group.join_pk == public {
+        return Ok(());
+    }
+    let old = ramflux_crypto::X25519KeyPair::from_seed(group.join_sk).public;
+    let mut retired = store.retired(&group.group_id)?;
+    if group.join_sk != [0; 32] && old != public && !retired.iter().any(|row| row.join_pk == old) {
+        retired.push(RetiredJoinSk { join_pk: old, join_sk: group.join_sk, retired_at_ms: at_ms });
+        store.put_retired(&group.group_id, &retired)?;
+    }
+    group.join_pk = public;
+    Ok(())
+}
+
+pub(super) fn prune(store: &Store, group: &mut GroupRow, now_ms: u64) -> Result<(), SdkError> {
+    let mut retired = store.retired(&group.group_id)?;
+    retired.retain(|row| now_ms.saturating_sub(row.retired_at_ms) < 24 * 60 * 60 * 1000);
+    let old = ramflux_crypto::X25519KeyPair::from_seed(group.join_sk).public;
+    if old != group.join_pk && !retired.iter().any(|row| row.join_pk == old) {
+        group.join_sk = [0; 32];
+    }
+    store.put_retired(&group.group_id, &retired)?;
+    store.put_group_merged(group)
+}
 
 pub(super) fn prepare(
     parts: &Parts<'_>,
@@ -99,23 +130,10 @@ fn install(
     group: &mut GroupRow,
     public: [u8; 32],
     secret: [u8; 32],
-    now_ms: u64,
+    _now_ms: u64,
 ) -> Result<(), SdkError> {
     if ramflux_crypto::X25519KeyPair::from_seed(secret).public != public {
         return Err(host::fail("policy_rejected", "join key pair"));
-    }
-    if group.join_sk != secret {
-        let old_public = ramflux_crypto::X25519KeyPair::from_seed(group.join_sk).public;
-        let mut retired = parts.store.retired(&group.group_id)?;
-        retired.retain(|row| now_ms.saturating_sub(row.retired_at_ms) < 24 * 60 * 60 * 1000);
-        if !retired.iter().any(|row| row.join_pk == old_public) {
-            retired.push(RetiredJoinSk {
-                join_pk: old_public,
-                join_sk: group.join_sk,
-                retired_at_ms: now_ms,
-            });
-        }
-        parts.store.put_retired(&group.group_id, &retired)?;
     }
     group.join_pk = public;
     group.join_sk = secret;

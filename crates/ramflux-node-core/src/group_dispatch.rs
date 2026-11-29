@@ -61,11 +61,12 @@ pub fn dispatch(
             let mut reply = refusal_reply(&refusal);
             if matches!(refusal, LgRefusal::TokenEpochStale)
                 && let Some(gid) = decode_b64(&call.group_id)
-                && let Ok(status) = host.status(store, &gid) {
+                && let Ok(status) = host.status(store, &gid)
+            {
                 reply.te = Some(status.te);
             }
             reply
-        },
+        }
     }
 }
 

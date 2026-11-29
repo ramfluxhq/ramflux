@@ -236,7 +236,7 @@ impl GroupEngine<'_> {
                 && !group.removed
                 && group.applied_seq == group.log_seq
             {
-                caught_up_before.push(id);
+                caught_up_before.push((id, group.applied_seq));
             }
         }
         self.poll_welcomes(&store, &mut ids, now_ms).await?;
@@ -276,7 +276,7 @@ impl GroupEngine<'_> {
         if !foreground {
             let active =
                 session::held_groups(&join::data_root(self.client)?, store.session_owner()?).await;
-            for id in caught_up_before {
+            for (id, before) in caught_up_before {
                 if !active.contains(&id) {
                     continue;
                 }
@@ -284,6 +284,7 @@ impl GroupEngine<'_> {
                 if !group.member
                     || group.removed
                     || group.applied_seq != group.log_seq
+                    || group.applied_seq != before
                     || store.pending()?.iter().any(|row| row.group_id == id)
                 {
                     continue;

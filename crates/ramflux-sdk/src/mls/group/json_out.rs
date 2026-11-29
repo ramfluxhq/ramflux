@@ -203,6 +203,16 @@ impl GroupEngine<'_> {
         if store.pending()?.iter().any(|row| &row.group_id == group_id) {
             return Err(fail("rejoin_needed", "rejoining"));
         }
+        if store.outbox(group_id)?.is_some() {
+            return Err(fail("queued", "pending group submission"));
+        }
+        let parts =
+            Parts { mls: self.runtime.mls(), store: &store, root: join::data_root(self.client)? };
+        let mut group = group;
+        super::rotation::publish(&parts, &mut group, now_ms).await?;
+        if store.read::<bool>("rf/lg/snapshot-due", group_id)?.unwrap_or(false) {
+            super::roster::publish_snapshot(&parts, &group, now_ms).await?;
+        }
         Ok(())
     }
 

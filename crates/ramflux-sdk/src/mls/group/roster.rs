@@ -24,6 +24,11 @@ pub(super) struct Admission {
     pub raw: Vec<u8>,
 }
 
+pub(super) fn reset(store: &Store, id: &[u8; 32]) -> Result<(), SdkError> {
+    store.put_roster(id, &[])?;
+    store.write(ADMISSIONS, id, &Vec::<Admission>::new())
+}
+
 pub(super) fn raw(entry: &join::OpenedRoster) -> Vec<u8> {
     host::roster_plain(
         &entry.p,
@@ -58,6 +63,35 @@ pub(super) fn remember(
     }
     rows.push(admission.clone());
     store.write(ADMISSIONS, group_id, &rows)
+}
+
+pub(super) fn verify_void(
+    store: &Store,
+    group: &GroupRow,
+    envelope: &Envelope,
+) -> Result<(), SdkError> {
+    let ramflux_crypto::large_group::EnvAuth::AdminSig(signature) = &envelope.header.auth else {
+        return Err(host::fail("policy_rejected", "void requires an admin signature"));
+    };
+    if envelope.header.group_id != group.group_id
+        || envelope.header.kind != ramflux_crypto::large_group::EnvKind::Void
+    {
+        return Err(host::fail("policy_rejected", "void scope"));
+    }
+    let chain: Vec<Vec<u8>> = store.read("rf/lg/admin-chain", &group.group_id)?.unwrap_or_default();
+    if verify_admin_chain(group, &chain)?.iter().any(|p| {
+        ramflux_crypto::large_group::verify_envelope_sig(
+            p,
+            &envelope.header,
+            &envelope.payload,
+            signature,
+        )
+        .is_ok()
+    }) {
+        Ok(())
+    } else {
+        Err(host::fail("policy_rejected", "void authority"))
+    }
 }
 
 pub(super) fn record_leave(
@@ -248,7 +282,8 @@ pub(super) async fn publish_snapshot(
     let body = json!({ "kind": "snapshot", "admin_chain": chain.iter().map(|row| host::b64(row)).collect::<Vec<_>>(),
         "join_pk": host::b64(&group.join_pk), "join_sk": host::b64(&group.join_sk),
         "entries": entries, "bans": parts.store.bans(&group.group_id)? }).to_string().into_bytes();
-    commit::publish_state(parts, group, &body, now_ms).await?;
+    let seq = commit::publish_state(parts, group, &body, now_ms).await?;
+    parts.store.write("rf/lg/snapshot-seq", &group.group_id, &seq)?;
     parts.store.remove("rf/lg/snapshot-due", &group.group_id)
 }
 

@@ -124,7 +124,10 @@ pub(crate) async fn take(
         Err(SdkError::Mls { code: "token_epoch_stale", .. }) => {
             let current = super::commit::load_group(store, &group.group_id)?;
             wallet.te = current.te;
-            wallet.post.clear(); wallet.commit.clear(); wallet.open.clear(); wallet.attach.clear();
+            wallet.post.clear();
+            wallet.commit.clear();
+            wallet.open.clear();
+            wallet.attach.clear();
             ensure(store, &current, data_root, &mut wallet, bucket, count, now_ms, seed).await?;
         }
         result => result?,
@@ -207,7 +210,9 @@ async fn issue(
             .await?;
     if reply.status == "token_epoch_stale" {
         let te = reply.te.ok_or_else(|| fail("bad_request", "missing current token epoch"))?;
-        if te <= group.te { return Err(fail("policy_rejected", "token epoch rollback")); }
+        if te <= group.te {
+            return Err(fail("policy_rejected", "token epoch rollback"));
+        }
         let mut current = super::commit::load_group(store, &group.group_id)?;
         current.te = te;
         store.put_group_merged(&current)?;

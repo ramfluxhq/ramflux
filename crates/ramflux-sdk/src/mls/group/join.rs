@@ -627,14 +627,17 @@ pub(crate) async fn welcome_poll(
     }
     let page = ramflux_crypto::large_group::ReadReply::decode(&reply_bytes(&read)?)
         .map_err(|error| fail("bad_request", error.to_string()))?;
-    if !page.entries.iter().any(|entry| {
-        entry.seq == commit_seq
-            && entry.envelope.header.kind == ramflux_crypto::large_group::EnvKind::Commit
-            && entry.envelope.header.welcome_ref == Some(blob_ref)
-            && entry.envelope.header.added_p.contains(&row.p)
-    }) {
-        return Err(fail("policy_rejected", "Welcome does not match its accepted Add"));
-    }
+    let accepted = page
+        .entries
+        .iter()
+        .find(|entry| {
+            entry.seq == commit_seq
+                && entry.envelope.header.kind == ramflux_crypto::large_group::EnvKind::Commit
+                && entry.envelope.header.welcome_ref == Some(blob_ref)
+                && entry.envelope.header.added_p.contains(&row.p)
+        })
+        .ok_or_else(|| fail("policy_rejected", "Welcome does not match its accepted Add"))?;
+    let replacement_join_key = accepted.envelope.header.join_pk_new;
     let genesis = ramflux_crypto::large_group::Genesis::decode(&page.genesis)
         .map_err(|error| fail("bad_request", error.to_string()))?;
     if genesis.group_id() != *group_id || page.genesis != group.genesis {
@@ -666,9 +669,12 @@ pub(crate) async fn welcome_poll(
     group.token_root_pk = genesis.token_root_pk;
     group.approval = genesis.approval;
     group.created_at_ms = genesis.created_at;
-    group.join_pk = genesis.join_pk_0;
+    group.join_pk = replacement_join_key.unwrap_or(genesis.join_pk_0);
+    group.join_sk = [0; 32];
     let checkpoint = store.staging();
     checkpoint.put_group_merged(&group)?;
+    checkpoint.put_retired(group_id, &[])?;
+    super::roster::reset(&checkpoint, group_id)?;
     let mut pending = store.pending()?;
     pending.retain(|item| &item.group_id != group_id);
     checkpoint.put_pending(&pending)?;

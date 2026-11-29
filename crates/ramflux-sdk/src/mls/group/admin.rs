@@ -384,7 +384,7 @@ pub(super) async fn remove_leaf(
     let seq = receipt.log_seq;
     commit::merge_own(parts, group, now_ms)?;
     parts.store.clear_outbox(&group.group_id)?;
-    group.join_pk = rotated;
+    super::rotation::note_public(parts.store, group, rotated, receipt.appended_at_ms)?;
     group.last_commit_ms = now_ms;
     group.log_seq = group.log_seq.max(seq);
     drop_roster(parts, &group.group_id, &target)?;

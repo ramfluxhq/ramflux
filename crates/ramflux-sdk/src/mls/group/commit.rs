@@ -589,7 +589,7 @@ pub(crate) async fn admit(
     parts.store.put_roster(&group.group_id, &roster)?;
     super::roster::prune(parts.store, &group.group_id, &accepted.header.removed)?;
     if let Some(public) = accepted.header.join_pk_new {
-        group.join_pk = public;
+        super::rotation::note_public(parts.store, group, public, receipt.appended_at_ms)?;
     }
     super::roster::activate(parts.store, &group.group_id, &[added_p])?;
     assign_added_leaves(parts, &group.group_id, &[added_p])?;
@@ -864,7 +864,9 @@ pub(crate) fn open_with_keys(
     sealed: &[u8],
     now_ms: u64,
 ) -> Result<Vec<u8>, SdkError> {
-    if let Ok(plain) = open_sealed(&group.join_sk, sealed) {
+    if ramflux_crypto::X25519KeyPair::from_seed(group.join_sk).public == group.join_pk
+        && let Ok(plain) = open_sealed(&group.join_sk, sealed)
+    {
         return Ok(plain);
     }
     let day = 24 * 60 * 60 * 1000;
