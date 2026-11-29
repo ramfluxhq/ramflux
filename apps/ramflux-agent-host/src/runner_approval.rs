@@ -1005,7 +1005,7 @@ mod tests {
         let config = host.config.clone();
         drop(host);
         let engine = crate::PrxEngine::new(
-            &config
+            config
                 .engine
                 .as_ref()
                 .and_then(crate::EngineConfig::prx)
@@ -1223,7 +1223,7 @@ mod tests {
         let config = host.config.clone();
         drop(host);
         let engine = crate::PrxEngine::new(
-            &config.engine.as_ref().and_then(crate::EngineConfig::prx).ok_or("config")?,
+            config.engine.as_ref().and_then(crate::EngineConfig::prx).ok_or("config")?,
             8,
         )?;
         let before = crate::bus::now_ms();
