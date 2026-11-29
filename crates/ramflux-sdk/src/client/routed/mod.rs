@@ -571,7 +571,7 @@ impl RamfluxClient {
             opened.receive_writes = None;
             return Ok(opened);
         }
-        self.open_routed_captured(entry, local, None)
+        self.account_db()?.write_transaction(|| self.open_routed_captured(entry, local, None))
     }
 
     fn open_routed_captured(

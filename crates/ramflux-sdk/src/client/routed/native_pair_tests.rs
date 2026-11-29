@@ -105,7 +105,7 @@ async fn device_pair_session_reuses_canonical_scope_and_rejects_replay_and_tampe
         assert!(target.client.open_routed(&first, &target.config.device_id).is_err());
         let exact = text(&source, &target, "two")?;
         let second = entry(&source, &target, &exact)?;
-        let opened = target.client.open_routed(&second, &target.config.device_id)?;
+        let opened = target.client.open_routed_for_apply(&second, &target.config.device_id)?;
         assert_eq!(ramflux_protocol::encode_base64url(&opened.group_id), session);
         assert_eq!(opened.body.as_slice(), exact);
         let mut tampered = second.clone();

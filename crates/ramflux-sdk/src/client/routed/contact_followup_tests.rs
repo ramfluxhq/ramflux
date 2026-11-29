@@ -396,7 +396,7 @@ async fn declining_a_crossed_request_preserves_the_pending_outbound_acceptance_b
     let mut outbound = frames(&directory)?
         .into_iter()
         .map(|frame| {
-            let opened = receiver.open_routed(&frame, "alice")?;
+            let opened = receiver.open_routed_for_apply(&frame, "alice")?;
             let control = receiver.verify_contact_control(&frame, &opened.routing, &opened.body)?;
             Ok::<_, SdkError>((control.body.kind == contact_requests::Decision::Request, frame))
         })

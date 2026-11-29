@@ -481,7 +481,9 @@ pub(crate) fn schedule_observed_devices(
     };
     let role = if body.account_anchor != own.root_commitment() {
         "peer"
-    } else if pairing_approver || body.master_certificate.body.primary_device_ref.device_id == own.device_id() {
+    } else if pairing_approver
+        || body.master_certificate.body.primary_device_ref.device_id == own.device_id()
+    {
         "approver"
     } else {
         "sibling"
@@ -494,7 +496,9 @@ pub(crate) fn schedule_observed_devices(
         let target = client.device_identity_for_root(&body.account_anchor, &device_id)?;
         let key = format!("{DEVICE_ADD_PREFIX}{}", target.storage_key());
         let previous = db.load_actor_state::<DeviceAdd>(&key)?;
-        if previous.as_ref().is_some_and(|row| role != "approver" || row.role == role) { continue; }
+        if previous.as_ref().is_some_and(|row| role != "approver" || row.role == role) {
+            continue;
+        }
         let mut missing = false;
         for scope in rows
             .iter()
@@ -519,10 +523,18 @@ pub(crate) fn schedule_observed_devices(
             row.role = role.into();
             row
         } else {
-            let jitter = ramflux_crypto::random_32()?.into_iter().take(8)
+            let jitter = ramflux_crypto::random_32()?
+                .into_iter()
+                .take(8)
                 .fold(0_u64, |n, byte| (n << 8) | u64::from(byte));
-            DeviceAdd { device_id, anchor: body.account_anchor.clone(), role: role.into(),
-                jitter, missing_since: now_u64(), expires_at: far() }
+            DeviceAdd {
+                device_id,
+                anchor: body.account_anchor.clone(),
+                role: role.into(),
+                jitter,
+                missing_since: now_u64(),
+                expires_at: far(),
+            }
         };
         db.persist_actor_state(&key, &row)?;
     }
@@ -636,20 +648,33 @@ pub(crate) async fn prepare_welcome(
     engine: &impl crate::gateway::access::GatewaySessionAccess,
     entry: &GatewayInboxEntry,
 ) -> Result<Option<PreparedWelcome>, SdkError> {
-    let Some(bytes) = stranger_welcome_bytes(&entry.envelope.encrypted_payload) else { return Ok(None) };
+    let Some(bytes) = stranger_welcome_bytes(&entry.envelope.encrypted_payload) else {
+        return Ok(None);
+    };
     let reference = client.inbound_device_reference(entry)?;
-    let (root, _) = ramflux_protocol::parse_qualified_device_id(&reference)?.ok_or(SdkError::IdentityRootMissing)?;
+    let (root, _) = ramflux_protocol::parse_qualified_device_id(&reference)?
+        .ok_or(SdkError::IdentityRootMissing)?;
     client.cache_verified_device_manifest(engine.config(), &root, "mls-welcome").await?;
-    client.authenticated_envelope_sender(crate::client::identity_authority::HeadUse::NewAuthorization, entry)?;
+    client.authenticated_envelope_sender(
+        crate::client::identity_authority::HeadUse::NewAuthorization,
+        entry,
+    )?;
     Ok(Some(PreparedWelcome { bytes, from_own: root == client.own_account_anchor()? }))
 }
 
 /// Join or hold the authenticated Welcome inside the receive owner's transaction.
-pub(crate) fn commit_welcome(client: &RamfluxClient, bytes: &[u8], from_own: bool) -> Result<(), SdkError> {
+pub(crate) fn commit_welcome(
+    client: &RamfluxClient,
+    bytes: &[u8],
+    from_own: bool,
+) -> Result<(), SdkError> {
     note_stranger_welcome_client(client, bytes, from_own)
 }
 
-pub(crate) async fn reconcile_welcomes(client: &RamfluxClient, engine: &mut impl crate::gateway::access::GatewaySessionAccess) -> Result<(), SdkError> {
+pub(crate) async fn reconcile_welcomes(
+    client: &RamfluxClient,
+    engine: &mut impl crate::gateway::access::GatewaySessionAccess,
+) -> Result<(), SdkError> {
     for scope in scopes(client)?.iter().filter_map(scope_of_row) {
         let peers: Vec<&str> = scope.anchors.iter().map(String::as_str).collect();
         let runtime = crate::mls::MlsRuntime::open_for(client, &peers)?;
@@ -660,9 +685,15 @@ pub(crate) async fn reconcile_welcomes(client: &RamfluxClient, engine: &mut impl
 }
 
 /// Standalone receive uses the same Welcome preparation and transactional join as live W1.
-pub(crate) async fn receive_welcome(client: &RamfluxClient, engine: &mut impl crate::gateway::access::GatewaySessionAccess, entry: &GatewayInboxEntry) -> Result<bool, SdkError> {
+pub(crate) async fn receive_welcome(
+    client: &RamfluxClient,
+    engine: &mut impl crate::gateway::access::GatewaySessionAccess,
+    entry: &GatewayInboxEntry,
+) -> Result<bool, SdkError> {
     let Some(prepared) = prepare_welcome(client, engine, entry).await? else { return Ok(false) };
-    client.account_db()?.write_transaction(|| commit_welcome(client, &prepared.bytes, prepared.from_own))?;
+    client
+        .account_db()?
+        .write_transaction(|| commit_welcome(client, &prepared.bytes, prepared.from_own))?;
     note_error(reconcile_welcomes(client, engine).await, "MLS Welcome reconciliation deferred");
     Ok(true)
 }
@@ -1339,7 +1370,8 @@ async fn drain_device_adds(
             let role = match row.role.as_str() {
                 "approver" => DeviceAdder::Approver,
                 "sibling" => DeviceAdder::OwnSibling,
-                _ => DeviceAdder::PeerDevice,
+                "peer" => DeviceAdder::PeerDevice,
+                _ => return Err(SdkError::InboundRejected("invalid MLS device Add role".into())),
             };
             if lifecycle::add_due(role, row.missing_since, now, row.jitter) {
                 due.push((key, row));

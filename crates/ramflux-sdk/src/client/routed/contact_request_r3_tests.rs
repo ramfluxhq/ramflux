@@ -233,7 +233,7 @@ async fn contact02_r3_pruned_decline_fences_session_control_and_outbound_retries
         .cloned()
         .ok_or_else(|| invalid("source manifest"))?;
     account(&state, "bob")?.persist_observed_identity_directory_now(&manifest)?;
-    let opened = account(&state, "bob")?.open_routed(&entry, "bob")?;
+    let opened = account(&state, "bob")?.open_routed_for_apply(&entry, "bob")?;
     let control =
         account(&state, "bob")?.verify_contact_control(&entry, &opened.routing, &opened.body)?;
     deliver(&mut state, "bob", &entry).await?;

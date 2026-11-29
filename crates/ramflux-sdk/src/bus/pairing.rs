@@ -552,7 +552,6 @@ pub(super) fn refresh_source_role(
         )?;
         // MLS-G7 hook: for each newly enrolled active device in this confirmed record,
         // crate::mls::group::schedule_own_device_add(&account.client, &id, new_device)?;
-
     }
     // A pairing generation restart stores a config with no branch and no source.
     // Put back the same fields `sealing_config` reads, so the stored copy is not

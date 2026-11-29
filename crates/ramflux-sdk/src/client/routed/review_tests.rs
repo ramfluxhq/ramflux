@@ -353,7 +353,10 @@ async fn gateway_franking_receipts_preserve_sender_signatures_without_unbinding_
         alice.config()?.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?,
         &entry.envelope,
     )?;
-    assert!(bob.client.open_routed(&entry, "bob").is_ok(), "signed sender fields must verify");
+    assert!(
+        bob.client.open_routed_for_apply(&entry, "bob").is_ok(),
+        "signed sender fields must verify"
+    );
     let signature = entry.envelope.signed.signature.clone();
     let franking = entry.envelope.ext.ext.get_mut("franking").ok_or_else(|| invalid("franking"))?;
     franking["franking_tag"] = serde_json::json!("node receipt");
@@ -361,12 +364,15 @@ async fn gateway_franking_receipts_preserve_sender_signatures_without_unbinding_
     franking["accepted_at"] = serde_json::json!(1);
     assert_eq!(entry.envelope.signed.signature, signature);
     assert!(
-        bob.client.open_routed(&entry, "bob").is_ok(),
+        bob.client.open_routed_for_apply(&entry, "bob").is_ok(),
         "node fields cannot break sender binding"
     );
     entry.envelope.ext.ext.get_mut("franking").ok_or_else(|| invalid("franking"))?["commitment"] =
         serde_json::json!("tampered");
-    assert!(bob.client.open_routed(&entry, "bob").is_err(), "sender commitment must remain bound");
+    assert!(
+        bob.client.open_routed_for_apply(&entry, "bob").is_err(),
+        "sender commitment must remain bound"
+    );
     Ok(())
 }
 

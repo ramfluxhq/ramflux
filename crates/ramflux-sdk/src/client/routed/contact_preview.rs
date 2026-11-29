@@ -70,11 +70,21 @@ impl RamfluxClient {
         Ok(Some(preview))
     }
 
-    pub(super) fn prepared_routed_open(&self, entry: &GatewayInboxEntry, local: &str) -> Result<Option<Opened>, SdkError> {
-        let Some(pending) = self.pending_routed_opens.borrow().get(&binding(entry, local)?).cloned() else { return Ok(None) };
+    pub(super) fn prepared_routed_open(
+        &self,
+        entry: &GatewayInboxEntry,
+        local: &str,
+    ) -> Result<Option<Opened>, SdkError> {
+        let Some(pending) =
+            self.pending_routed_opens.borrow().get(&binding(entry, local)?).cloned()
+        else {
+            return Ok(None);
+        };
         let remote = self.authenticated_device_identity(HeadUse::NewAuthorization, entry)?;
         self.authenticated_envelope_sender(HeadUse::NewAuthorization, entry)?;
-        if remote != pending.opened.remote_device || self.local_device_identity(local)? != pending.opened.local_device {
+        if remote != pending.opened.remote_device
+            || self.local_device_identity(local)? != pending.opened.local_device
+        {
             return Err(super::invalid("prepared receive device changed"));
         }
         let mut opened = pending.opened;
@@ -82,20 +92,31 @@ impl RamfluxClient {
         Ok(Some(opened))
     }
 
-    pub(super) fn open_routed_for_apply(&self, entry: &GatewayInboxEntry, local: &str) -> Result<Opened, SdkError> {
+    pub(super) fn open_routed_for_apply(
+        &self,
+        entry: &GatewayInboxEntry,
+        local: &str,
+    ) -> Result<Opened, SdkError> {
         if self.prepared_routed_open(entry, local)?.is_none() {
             self.preview_inbound_route(entry, local)?;
         }
-        self.prepared_routed_open(entry, local)?.ok_or_else(|| super::invalid("prepared receive missing"))
+        self.prepared_routed_open(entry, local)?
+            .ok_or_else(|| super::invalid("prepared receive missing"))
     }
 
     /// The receive owner calls this inside the projection/receipt transaction. A changed MLS
     /// snapshot invalidates the preparation; no plaintext is recovered after a decrypt failure.
-    pub(super) fn commit_prepared_mls(&self, entry: &GatewayInboxEntry, opened: &Opened) -> Result<(), SdkError> {
+    pub(super) fn commit_prepared_mls(
+        &self,
+        entry: &GatewayInboxEntry,
+        opened: &Opened,
+    ) -> Result<(), SdkError> {
         let Some(writes) = &opened.receive_writes else { return Ok(()) };
-        self.pending_routed_opens.borrow_mut().remove(&binding(entry, opened.local_device.device_id())?);
+        self.pending_routed_opens
+            .borrow_mut()
+            .remove(&binding(entry, opened.local_device.device_id())?);
         let kv = crate::mls::SqlMlsKv::new(self.account_db()?.mls_kv());
-        if !kv.apply_received(std::sync::Arc::clone(writes)).map_err(ramflux_mls::MlsError::from)? {
+        if !kv.apply_received(writes).map_err(ramflux_mls::MlsError::from)? {
             return Err(SdkError::NetworkingPending);
         }
         Ok(())

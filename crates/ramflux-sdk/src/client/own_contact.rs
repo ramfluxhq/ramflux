@@ -424,84 +424,93 @@ mod tests {
     async fn sibling_acceptance_supplies_the_pinned_root_but_never_replaces_a_pin_or_local_block()
     -> TestResult {
         crate::client::native_test_support::watchdog::within(async {
-        let own_fixture = Fixture::named("bob", "bob", "primary").await?;
-        let own = &own_fixture.client;
-        let peer_fixture = Fixture::named("alice", "alice", "shared").await?;
-        let impostor_fixture = Fixture::named("impostor", "alice", "shared").await?;
-        let manifest = peer_fixture.manifest.clone();
-        let own_root = own.owned_device_identity()?.root_commitment().to_owned();
-        own.establish_friend_link("accepted", &own_root, &manifest.principal_commitment)?;
-        let link = own.account_db()?.friend_link("accepted")?;
-        let packet = |manifest: SdkDeviceManifestResponse,
-                      link: ramflux_storage::FriendLinkRecord|
-         -> Result<Vec<u8>, SdkError> { Contact { manifest, link }.bytes() };
-        assert!(own.account_db()?.client_record("identity", "alice")?.is_none());
-        assert!(own.receive_own_contact(&packet(manifest.clone(), link.clone())?)?);
-        assert_eq!(own.trusted_recipient_root("shared")?, manifest.principal_commitment);
-        assert!(own.inbound_relationship_names_root("alice", &manifest.principal_commitment)?);
-        let forged_manifest =
-            impostor_fixture.manifest.clone();
-        let mut forged_link = link.clone();
-        forged_link.target_id.clone_from(&forged_manifest.principal_commitment);
-        assert!(own.receive_own_contact(&packet(forged_manifest, forged_link)?).is_err());
-        assert_eq!(own.trusted_recipient_root("shared")?, manifest.principal_commitment);
-        own.block_friend_link("accepted")?;
-        own.receive_own_contact(&packet(manifest, link)?)?;
-        assert!(own.account_db()?.friend_link("accepted")?.blocked);
-        Ok(())
-
-        }).await?
+            let own_fixture = Fixture::named("bob", "bob", "primary").await?;
+            let own = &own_fixture.client;
+            let peer_fixture = Fixture::named("alice", "alice", "shared").await?;
+            let impostor_fixture = Fixture::named("impostor", "alice", "shared").await?;
+            let manifest = peer_fixture.manifest.clone();
+            let own_root = own.owned_device_identity()?.root_commitment().to_owned();
+            own.establish_friend_link("accepted", &own_root, &manifest.principal_commitment)?;
+            let link = own.account_db()?.friend_link("accepted")?;
+            let packet = |manifest: SdkDeviceManifestResponse,
+                          link: ramflux_storage::FriendLinkRecord|
+             -> Result<Vec<u8>, SdkError> {
+                Contact { manifest, link }.bytes()
+            };
+            assert!(own.account_db()?.client_record("identity", "alice")?.is_none());
+            assert!(own.receive_own_contact(&packet(manifest.clone(), link.clone())?)?);
+            assert_eq!(own.trusted_recipient_root("shared")?, manifest.principal_commitment);
+            assert!(own.inbound_relationship_names_root("alice", &manifest.principal_commitment)?);
+            let forged_manifest = impostor_fixture.manifest.clone();
+            let mut forged_link = link.clone();
+            forged_link.target_id.clone_from(&forged_manifest.principal_commitment);
+            assert!(own.receive_own_contact(&packet(forged_manifest, forged_link)?).is_err());
+            assert_eq!(own.trusted_recipient_root("shared")?, manifest.principal_commitment);
+            own.block_friend_link("accepted")?;
+            own.receive_own_contact(&packet(manifest, link)?)?;
+            assert!(own.account_db()?.friend_link("accepted")?.blocked);
+            Ok(())
+        })
+        .await?
     }
     #[tokio::test(flavor = "current_thread")]
-    async fn sibling_link_id_collision_cannot_replace_a_different_blocked_relationship() -> TestResult {
+    async fn sibling_link_id_collision_cannot_replace_a_different_blocked_relationship()
+    -> TestResult {
         crate::client::native_test_support::watchdog::within(async {
-        let own_fixture = Fixture::named("bob", "bob", "primary").await?;
-        let own = &own_fixture.client;
-        let peer_fixture = Fixture::named("alice", "alice", "shared").await?;
-        let other_fixture = Fixture::named("carol", "carol", "shared").await?;
-        let manifest = peer_fixture.manifest.clone();
-        let other_manifest =
-            other_fixture.manifest.clone();
-        let own_root = own.owned_device_identity()?.root_commitment().to_owned();
-        own.establish_friend_link("collision", &own_root, &other_manifest.principal_commitment)?;
-        own.block_friend_link("collision")?;
-        let before = own.account_db()?.friend_link("collision")?;
-        let mut link = before.clone();
-        link.target_id.clone_from(&manifest.principal_commitment);
-        link.blocked = false;
-        link.state = "accepted".into();
-        link.capability_revoked_at = None;
-        let packet = Contact { manifest, link }.bytes()?;
-        assert!(own.receive_own_contact(&packet).is_err());
-        assert_eq!(own.account_db()?.friend_link("collision")?, before);
-        Ok(())
-
-        }).await?
+            let own_fixture = Fixture::named("bob", "bob", "primary").await?;
+            let own = &own_fixture.client;
+            let peer_fixture = Fixture::named("alice", "alice", "shared").await?;
+            let other_fixture = Fixture::named("carol", "carol", "shared").await?;
+            let manifest = peer_fixture.manifest.clone();
+            let other_manifest = other_fixture.manifest.clone();
+            let own_root = own.owned_device_identity()?.root_commitment().to_owned();
+            own.establish_friend_link(
+                "collision",
+                &own_root,
+                &other_manifest.principal_commitment,
+            )?;
+            own.block_friend_link("collision")?;
+            let before = own.account_db()?.friend_link("collision")?;
+            let mut link = before.clone();
+            link.target_id.clone_from(&manifest.principal_commitment);
+            link.blocked = false;
+            link.state = "accepted".into();
+            link.capability_revoked_at = None;
+            let packet = Contact { manifest, link }.bytes()?;
+            assert!(own.receive_own_contact(&packet).is_err());
+            assert_eq!(own.account_db()?.friend_link("collision")?, before);
+            Ok(())
+        })
+        .await?
     }
     #[tokio::test(flavor = "current_thread")]
     async fn contacts_accepted_before_activation_are_backfilled_once_per_own_set() -> TestResult {
         crate::client::native_test_support::watchdog::within(async {
-        let mut own_fixture = Fixture::named("bob", "bob", "primary").await?;
-        let own = &own_fixture.client;
-        let peer_fixture = Fixture::named("alice", "alice", "shared").await?;
-        let manifest = peer_fixture.manifest.clone();
-        let set = own_fixture.manifest.clone();
-        own.persist_identity_directory(&set)?;
-        own.persist_identity_directory(&manifest)?;
-        let own_root = own.owned_device_identity()?.root_commitment().to_owned();
-        own.establish_friend_link("before-activation", &own_root, &manifest.principal_commitment)?;
-        own.stage_own_contact(&manifest, "before-activation")?;
-        assert_eq!(own.account_db()?.actor_state_usage("own-device/send/")?.0, 0);
-        // Enrollment advances the real custody roster after contact acceptance.
-        let _sibling_fixture = own_fixture.enroll_sibling("backfill-sibling", "second").await?;
-        let own = &own_fixture.client;
-        assert_eq!(own.stage_contact_backfill_batch()?, 0); // Restriction pass precedes acceptances.
-        assert_eq!(own.stage_contact_backfill_batch()?, 1);
-        assert_eq!(own.stage_contact_backfill_batch()?, 0);
-        assert_eq!(own.account_db()?.actor_state_usage("own-device/send/")?.0, 1);
-        Ok(())
-
-        }).await?
+            let mut own_fixture = Fixture::named("bob", "bob", "primary").await?;
+            let own = &own_fixture.client;
+            let peer_fixture = Fixture::named("alice", "alice", "shared").await?;
+            let manifest = peer_fixture.manifest.clone();
+            let set = own_fixture.manifest.clone();
+            own.persist_identity_directory(&set)?;
+            own.persist_identity_directory(&manifest)?;
+            let own_root = own.owned_device_identity()?.root_commitment().to_owned();
+            own.establish_friend_link(
+                "before-activation",
+                &own_root,
+                &manifest.principal_commitment,
+            )?;
+            own.stage_own_contact(&manifest, "before-activation")?;
+            assert_eq!(own.account_db()?.actor_state_usage("own-device/send/")?.0, 0);
+            // Enrollment advances the real custody roster after contact acceptance.
+            let _sibling_fixture = own_fixture.enroll_sibling("backfill-sibling", "second").await?;
+            let own = &own_fixture.client;
+            assert_eq!(own.stage_contact_backfill_batch()?, 0); // Restriction pass precedes acceptances.
+            assert_eq!(own.stage_contact_backfill_batch()?, 1);
+            assert_eq!(own.stage_contact_backfill_batch()?, 0);
+            assert_eq!(own.account_db()?.actor_state_usage("own-device/send/")?.0, 1);
+            Ok(())
+        })
+        .await?
     }
 }
 

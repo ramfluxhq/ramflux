@@ -39,9 +39,11 @@ async fn contact_and_identity_warn_about_confusable_names_without_rejecting_non_
     Ok(())
 }
 #[tokio::test(flavor = "current_thread")]
-async fn authenticated_public_rename_emits_one_contact_change_with_old_and_new_names() -> TestResult {
+async fn authenticated_public_rename_emits_one_contact_change_with_old_and_new_names() -> TestResult
+{
     crate::client::native_test_support::watchdog::within(async {
-        let owner = crate::client::native_test_support::Fixture::named("owner", "owner", "phone").await?;
+        let owner =
+            crate::client::native_test_support::Fixture::named("owner", "owner", "phone").await?;
         let reader = crate::client::native_test_support::Fixture::new("reader").await?;
         let old = native_profile(&owner, &owner.manifest, "Old Name")?;
         reader.client.persist_observed_identity_directory_now(&old)?;
@@ -51,24 +53,34 @@ async fn authenticated_public_rename_emits_one_contact_change_with_old_and_new_n
         reader.client.persist_observed_identity_directory_now(&renamed)?;
         reader.client.persist_observed_identity_directory_now(&renamed)?;
         let rows = db.journal_after(before, 100)?;
-        let events = rows.iter().filter(|event| event.topic == "contact.changed"
-            && event.body["reason"] == "public_profile_renamed").collect::<Vec<_>>();
+        let events = rows
+            .iter()
+            .filter(|event| {
+                event.topic == "contact.changed" && event.body["reason"] == "public_profile_renamed"
+            })
+            .collect::<Vec<_>>();
         assert_eq!(events.len(), 1, "one verified custody rename must emit one contact change");
         let event = events.first().ok_or("test: rename event")?;
         assert_eq!(event.body["old_display_name"], "Old Name");
         assert_eq!(event.body["new_display_name"], "New Name");
         assert_eq!(event.body["principal_id"], "owner");
         Ok(())
-    }).await?
+    })
+    .await?
 }
 
-fn native_profile(owner: &crate::client::native_test_support::Fixture,
-    manifest: &crate::SdkDeviceManifestResponse, name: &str) -> Result<crate::SdkDeviceManifestResponse, Box<dyn std::error::Error>> {
+fn native_profile(
+    owner: &crate::client::native_test_support::Fixture,
+    manifest: &crate::SdkDeviceManifestResponse,
+    name: &str,
+) -> Result<crate::SdkDeviceManifestResponse, Box<dyn std::error::Error>> {
     let mut native = manifest.custody.as_deref().ok_or("test: custody manifest")?.clone();
     let primary = owner.vault.primary_for_public_key(
-        &native.publication.record.body.master_certificate.body.self_signing_public_key)?;
+        &native.publication.record.body.master_certificate.body.self_signing_public_key,
+    )?;
     let mut body = native.publication.record.body.clone();
-    body.previous_record_hash = Some(ramflux_protocol::custody::object_hash(&native.publication.record)?);
+    body.previous_record_hash =
+        Some(ramflux_protocol::custody::object_hash(&native.publication.record)?);
     body.device_set_epoch += 1;
     body.profile.display_name = name.into();
     native.publication.record = primary.sign_record(body)?;
@@ -85,26 +97,40 @@ fn corrupt_native_profile(reader: &RamfluxClient, root: &str) -> TestResult {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn profile_reads_verify_once_per_full_record_and_do_not_reuse_same_epoch_substitutions() -> TestResult {
+async fn profile_reads_verify_once_per_full_record_and_do_not_reuse_same_epoch_substitutions()
+-> TestResult {
     crate::client::native_test_support::watchdog::within(async {
-        let owner = crate::client::native_test_support::Fixture::named("owner", "owner", "phone").await?;
+        let owner =
+            crate::client::native_test_support::Fixture::named("owner", "owner", "phone").await?;
         let reader = crate::client::native_test_support::Fixture::new("reader").await?;
         reader.client.persist_observed_identity_directory_now(&owner.manifest)?;
         reader.client.with_profile_read_scope(|| -> TestResult {
             assert!(reader.client.read_profile_facts("owner").is_some());
             assert_eq!(reader.client.profile_read_verifications(), 1);
             corrupt_native_profile(&reader.client, &owner.manifest.principal_commitment)?;
-            assert!(reader.client.current_custody_authority(&owner.manifest.principal_commitment, crate::custody::network_now()?).is_err(),
-                "the current custody authority must reject the same-epoch substitution");
+            assert!(
+                reader
+                    .client
+                    .current_custody_authority(
+                        &owner.manifest.principal_commitment,
+                        crate::custody::network_now()?
+                    )
+                    .is_err(),
+                "the current custody authority must reject the same-epoch substitution"
+            );
             assert!(reader.client.read_profile_facts("owner").is_none());
             assert!(reader.client.read_profile_facts("owner").is_none());
-            assert_eq!(reader.client.profile_read_verifications(), 1,
-                "invalid custody must be refused before materializing or reusing profile facts");
+            assert_eq!(
+                reader.client.profile_read_verifications(),
+                1,
+                "invalid custody must be refused before materializing or reusing profile facts"
+            );
             Ok(())
         })?;
         assert_eq!(reader.client.profile_read_verifications(), 0, "cache ends at request boundary");
         Ok(())
-    }).await?
+    })
+    .await?
 }
 #[tokio::test(flavor = "current_thread")]
 async fn corrupt_profile_unverifies_only_that_actor_and_preserves_other_directory_and_task_rows()

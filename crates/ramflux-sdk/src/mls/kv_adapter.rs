@@ -36,7 +36,12 @@ impl SqlMlsKv {
         self
     }
 
-    pub(crate) fn apply_received(&self, capture: ReceiveCapture) -> Result<bool, MlsKvError> {
+    pub(crate) fn apply_received(&self, capture: &ReceiveCapture) -> Result<bool, MlsKvError> {
+        if self.capture.is_some() {
+            return Err(MlsKvError::Backend(
+                "receive writes require an uncaptured destination".into(),
+            ));
+        }
         let mut saved = capture.lock().map_err(|_| MlsKvError::Poisoned)?;
         for ((label, key), expected) in &saved.reads {
             if self.get(label, key)? != *expected {

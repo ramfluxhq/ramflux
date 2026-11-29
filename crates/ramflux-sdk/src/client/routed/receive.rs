@@ -65,7 +65,10 @@ type RoutedW1Persist = (Option<Vec<u8>>, Vec<usize>, bool);
 pub(crate) enum JoinedW1<'a> {
     Project(Commit<'a>),
     Cover,
-    Welcome { bytes: &'a [u8], from_own: bool },
+    Welcome {
+        bytes: &'a [u8],
+        from_own: bool,
+    },
     ContactBootstrap {
         entry: &'a GatewayInboxEntry,
         manifest: &'a crate::prekey::SdkDeviceManifestResponse,
@@ -313,16 +316,35 @@ impl RamfluxClient {
         let fault_entry = crate::itest_rfd_fault::tamper_received_binding(entry)?;
         #[cfg(feature = "itest-rfd-fault")]
         let entry = fault_entry.as_deref().unwrap_or(entry);
-        if let Some(welcome) = crate::bus::dispatch::conversation_security::prepare_welcome(self, engine, entry).await? {
+        if let Some(welcome) =
+            crate::bus::dispatch::conversation_security::prepare_welcome(self, engine, entry)
+                .await?
+        {
             if JOINING {
-                persist(self, JoinedW1::Welcome { bytes: &welcome.bytes, from_own: welcome.from_own })?;
+                persist(
+                    self,
+                    JoinedW1::Welcome { bytes: &welcome.bytes, from_own: welcome.from_own },
+                )?;
             } else {
-                self.account_db()?.write_transaction(|| crate::bus::dispatch::conversation_security::commit_welcome(self, &welcome.bytes, welcome.from_own))?;
+                self.account_db()?.write_transaction(|| {
+                    crate::bus::dispatch::conversation_security::commit_welcome(
+                        self,
+                        &welcome.bytes,
+                        welcome.from_own,
+                    )
+                })?;
             }
-            if let Err(error) = crate::bus::dispatch::conversation_security::reconcile_welcomes(self, engine).await {
+            if let Err(error) =
+                crate::bus::dispatch::conversation_security::reconcile_welcomes(self, engine).await
+            {
                 tracing::warn!(%error, "MLS Welcome reconciliation deferred");
             }
-            return Ok(Delivery { routing: None, plaintext: None, call_control: false, pair_reply: None });
+            return Ok(Delivery {
+                routing: None,
+                plaintext: None,
+                call_control: false,
+                pair_reply: None,
+            });
         }
         let consume_erased = CONSUME_ERASED;
         let ApplyOpts { prepared } = opts;
