@@ -284,7 +284,7 @@ async fn incoming(
         journal.refuse_reply(params)?;
         return answer(writer, id, diagnostics).await;
     }
-    match journal.receive(method, params) {
+    match journal.receive_request(id, method, params) {
         Ok(()) => {
             #[cfg(all(feature = "itest-bridge-tap", ramflux_itest, not(ramflux_production)))]
             if method == "reply.text" && params.get("final") == Some(&Value::Bool(true)) {

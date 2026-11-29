@@ -864,6 +864,14 @@ async fn bridge_every_progress_request_gets_one_result_in_arrival_order() -> Tes
                 // PRX waits for this result before it is allowed to produce the next frame.
                 await_peer_result(&mut reader, &mut writer, &id).await?;
             }
+            let replay_id = Id::String("ack-frame-6".into());
+            for _ in 0..2 {
+                send(&mut writer, wire::request(&replay_id, "turn.status", json!({"conversation_id":"dm","turn_id":"m.input","state":"done"}))).await?;
+                await_peer_result(&mut reader, &mut writer, &replay_id).await?;
+            }
+            let barrier = Id::String("ack-replay-barrier".into());
+            send(&mut writer, wire::request(&barrier, "future.extension", json!({"conversation_id":"dm","turn_id":"m.input"}))).await?;
+            await_peer_result(&mut reader, &mut writer, &barrier).await?;
             done_tx.send(()).map_err(|()| Error::State)?;
             stop_rx.await.map_err(|_| Error::State)?;
             Ok::<(), Error>(())
@@ -987,6 +995,50 @@ fn bridge_agent_update_cancellation_is_interruption_without_a_user_error() -> Te
             "an interrupted accepted turn must retire rather than become eligible for input resend"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn bridge_p9_terminal_request_ids_survive_restart_and_refuse_conflicts() -> TestResult {
+    let (_dir, store) = store()?;
+    let mut state = State::new("agent");
+    state.next_input = 1;
+    state.turns.insert(State::key("dm", "m.input"), turn());
+    let journal = Journal::new(state, Arc::clone(&store))?;
+    let id = Id::String("prx-update-1".into());
+    let params = json!({"conversation_id":"dm","turn_id":"m.input","state":"failed","error":{"code":"agent_updated"},"idempotency_key":"update:1"});
+    journal.receive_request(&id, "turn.status", &params)?;
+    let saved = journal.snapshot()?.value()?;
+    let restarted = Journal::new(State::restore(&saved, "agent")?, store)?;
+    restarted.receive_request(&id, "turn.status", &params)?;
+    assert_eq!(
+        restarted.snapshot()?.value()?,
+        saved,
+        "P9 replay of the same request id must preserve the exact durable terminal effect"
+    );
+    assert!(
+        matches!(restarted.snapshot()?.events().as_slice(), [EngineEvent::Intents { intents, .. }] if intents.is_empty()),
+        "agent_updated must retire softly without an extra chat error"
+    );
+    restarted.complete("dm", "input")?;
+    restarted.receive_request(&id, "turn.status", &params)?;
+    assert!(
+        restarted.snapshot()?.events().is_empty(),
+        "a replay after terminal retirement must remain answerable without another output"
+    );
+    let mut changed = params;
+    changed["error"]["code"] = json!("prx_restarted");
+    assert!(
+        matches!(
+            restarted.receive_request(&id, "turn.status", &changed),
+            Err(Error::EngineRejected)
+        ),
+        "the same request id with a changed body is a conflict, not another terminal event"
+    );
+    assert!(
+        restarted.snapshot()?.events().is_empty(),
+        "a conflicting replay must not mutate the retired turn"
+    );
     Ok(())
 }
 

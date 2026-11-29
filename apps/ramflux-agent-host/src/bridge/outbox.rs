@@ -95,6 +95,7 @@ pub(super) struct State {
     pub turns: BTreeMap<String, Turn>,
     pub next_input: u64,
     receipts: VecDeque<Receipt>,
+    terminal_requests: VecDeque<Receipt>,
     pub(super) retired: BTreeMap<String, Retired>,
     // A connection-local gate; turn phase and admission facts themselves remain durable.
     #[serde(skip)]
@@ -111,6 +112,7 @@ impl State {
             turns: BTreeMap::new(),
             next_input: 0,
             receipts: VecDeque::new(),
+            terminal_requests: VecDeque::new(),
             retired: BTreeMap::new(),
             recovery_armed: false,
         }
@@ -153,6 +155,9 @@ impl State {
         let now = crate::bus::now_ms();
         self.retired.retain(|_, old| now.saturating_sub(old.at_ms) < RETENTION_MS);
         self.receipts.retain(|receipt| {
+            self.turns.contains_key(&receipt.turn) || self.retired.contains_key(&receipt.turn)
+        });
+        self.terminal_requests.retain(|receipt| {
             self.turns.contains_key(&receipt.turn) || self.retired.contains_key(&receipt.turn)
         });
     }
@@ -403,6 +408,34 @@ impl Journal {
     }
     pub(super) fn receive(&self, method: &str, params: &Value) -> Result<()> {
         self.update(|state| state.receive(method, params))
+    }
+    pub(super) fn receive_request(
+        &self,
+        id: &wire::Id,
+        method: &str,
+        params: &Value,
+    ) -> Result<()> {
+        if method != "turn.status"
+            || !matches!(params.get("state").and_then(Value::as_str), Some("done" | "failed"))
+        {
+            return self.receive(method, params);
+        }
+        let key = serde_json::to_string(id).map_err(|_| Error::State)?;
+        let hash = wire::digest(params)?;
+        let turn =
+            State::key(wire::field(params, "conversation_id")?, wire::field(params, "turn_id")?);
+        self.update(|state| {
+            if let Some(old) = state.terminal_requests.iter().find(|old| old.key == key) {
+                return if old.hash == hash && old.turn == turn {
+                    Ok(())
+                } else {
+                    Err(Error::EngineRejected)
+                };
+            }
+            state.receive(method, params)?;
+            state.terminal_requests.push_back(Receipt { key, hash, turn });
+            Ok(())
+        })
     }
     pub(super) fn begin_recovery(&self) -> Result<()> {
         let mut state = self.state.lock().map_err(|_| Error::Storage)?;

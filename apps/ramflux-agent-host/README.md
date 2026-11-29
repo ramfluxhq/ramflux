@@ -395,11 +395,15 @@ a completed text suppresses a late `bridge_lost` notice. Accepted input is never
 rerun to manufacture missing state. Real-provider and client acceptance must be
 measured separately from the fake-peer unit fixtures.
 
-Every agent-record PUT or DELETE restarts all PRX bridge sockets. The host
-reconnects and repeats hello with backoff, preserving accepted input receipts.
-Cancelled or aborted turns, including explicit `agent_updated`, retire as
-interruptions without an extra user error. The host does not infer update causes
-from a timing window.
+An agent-record write restarts only the account whose bridge inputs changed.
+Its running turns receive `agent_updated` before disconnect. The socket returns
+at the same configured path with a new inode; the host reconnects and repeats
+hello with backoff, preserving accepted input receipts. Terminal JSON-RPC request
+IDs and fingerprints are durable, so a live event and its replay have one effect
+and both receive results. A changed body under the same ID is refused.
+`agent_updated` retires as an interruption without an extra user error. The host
+does not infer update causes from a timing window. First binding and last
+unbinding do not require a PRX daemon restart.
 A missing socket can mean a disabled or unbound agent.
 
 Start the same provisioned host with the bridge configuration:
