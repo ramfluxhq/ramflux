@@ -206,6 +206,13 @@ pub(crate) async fn dispatch_group_send_request(
     } else {
         Some(super::super::group_delivery::resolve_current(account, &body).await?)
     };
+    if let Some(routes) = &fanout_routes {
+        let targets = routes
+            .iter()
+            .map(|route| (route.member_principal_commitment.clone(), route.member_id.clone()))
+            .collect::<Vec<_>>();
+        crate::attachment_send::send_reconcile::plan(&account.client, &targets)?;
+    }
     let group_state = account.client.group_state(&body.group_id)?;
     if !group_state.members.contains(&body.sender_id) {
         return Err(StorageError::GroupPermissionDenied.into());
@@ -418,6 +425,19 @@ pub(crate) async fn dispatch_group_send_request(
             let mut local = Vec::new();
             let mut federated = Vec::new();
             for route in routes {
+                if let Some(id) = crate::attachment_send::send_reconcile::submitted(
+                    &account.client,
+                    route.member_principal_commitment.as_deref(),
+                    &route.member_id,
+                )? {
+                    let entry = serde_json::json!({"message_id": id});
+                    if route.federation.is_some() {
+                        federated.push(entry);
+                    } else {
+                        local.push(entry);
+                    }
+                    continue;
+                }
                 let target_delivery_id = route.target_delivery_id.clone().ok_or_else(|| {
                     SdkError::LocalBus(format!("group route lost for member {}", route.member_id))
                 })?;
@@ -488,14 +508,24 @@ pub(crate) async fn dispatch_group_send_request(
                         .await;
                     let entry = match sealed {
                         Ok(sealed) => {
-                            engine
-                                .submit_envelope(gateway_envelope_from_sealed(
-                                    &engine.sealing_config()?,
-                                    &mut message,
-                                    sealed,
-                                    None,
-                                )?)
-                                .await
+                            let envelope = gateway_envelope_from_sealed(
+                                &engine.sealing_config()?,
+                                &mut message,
+                                sealed,
+                                None,
+                            )?;
+                            crate::attachment_send::send_reconcile::delivery(
+                                &account.client,
+                                &message,
+                                None,
+                            )?;
+                            let sent = engine.submit_envelope(envelope).await;
+                            crate::attachment_send::send_reconcile::delivery(
+                                &account.client,
+                                &message,
+                                Some(sent.as_ref().map(|_| ())),
+                            )?;
+                            sent
                         }
                         Err(error) => Err(error),
                     };
