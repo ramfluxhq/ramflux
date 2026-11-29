@@ -26,6 +26,8 @@ pub(crate) const CODE_STALE_GENERATION: &str = "stale_generation";
 pub(crate) const CODE_NOT_OWNER: &str = "not_owner";
 pub(crate) const CODE_NOT_READY: &str = "not_ready";
 pub(crate) const CODE_CANCELLED: &str = "cancelled";
+/// The worker was asked to stop and join. ACKs stay; this is not a failed upload.
+pub(crate) const CODE_TRANSFER_STOPPED: &str = "transfer_stopped";
 pub(crate) const CODE_DUPLICATE: &str = "duplicate_operation";
 pub(crate) const CODE_ATTACHMENT_DELETED: &str = "attachment_deleted";
 pub(crate) const CODE_RETIREMENT_PENDING: &str = "retirement_pending";

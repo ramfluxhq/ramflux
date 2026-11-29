@@ -166,6 +166,9 @@ pub(super) fn put_segments(input: &PublishInput<'_>, row: &mut Row) -> Result<bo
             }
         }
         // The failure snapshot is best effort: the refusal itself is what the caller acts on.
+        Err(refusal) if refusal.code == super::codes::CODE_TRANSFER_STOPPED => {
+            let _ = publish_transfer(input, row, "paused", None, true, true);
+        }
         Err(refusal) => {
             let _ = publish_transfer(input, row, "failed", Some(refusal.code), true, true);
         }

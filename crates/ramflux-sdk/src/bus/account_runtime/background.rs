@@ -84,6 +84,15 @@ impl AccountRuntime {
             return Err(super::super::background::live_call_refused());
         }
         self.resume_receive_until = None;
+        let account = self.state.accounts.get(&self.id);
+        self.attachment_sends
+            .drain(
+                &self.id,
+                account,
+                super::attachment_sends::DrainScope::Hold,
+                super::attachment_sends::shutdown_draining,
+            )
+            .await?;
         self.stop_connection().await;
         self.stop_courier().await;
         self.transfers.stop().await;
@@ -107,6 +116,7 @@ impl AccountRuntime {
             return Ok(());
         }
         self.reopen_account_db()?;
+        self.attachment_sends.clear_lifecycle_hold();
         if let Some(account) = self.state.accounts.get_mut(&self.id) {
             account.head_refresh.release_after_suspend();
         }

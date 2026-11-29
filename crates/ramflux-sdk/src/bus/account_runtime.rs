@@ -583,8 +583,14 @@ impl AccountRuntime {
         }
         let account = self.state.accounts.get(&self.id);
         self.attachment_sends
-            .drain(&self.id, account, None, attachment_sends::shutdown_draining)
-            .await;
+            .drain(
+                &self.id,
+                account,
+                attachment_sends::DrainScope::Join,
+                attachment_sends::shutdown_draining,
+            )
+            .await?;
+        self.attachment_sends.abandon(attachment_sends::shutdown_draining);
         command_park::cancel(&self.id, || SdkError::NetworkingPending)?;
         Ok(())
     }
@@ -598,6 +604,9 @@ impl AccountRuntime {
         username_deadline: Option<tokio::time::Instant>,
     ) -> Result<bool, SdkError> {
         self.reap_transfer_jobs();
+        if self.release_ready_holds().await? {
+            return Ok(true);
+        }
         let pairing = crate::custody::pairing::work_signal(&self.state.config.data_root, &self.id);
         let command = tokio::select! {
             biased;

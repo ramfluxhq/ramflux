@@ -555,8 +555,8 @@ fn download_page(
 /// Transfer control of this process's running uploads. Served beside the account actor, so it
 /// answers while an upload holds that actor; it never waits on the upload itself.
 /// # Errors
-/// Returns a local-bus error for a missing or oversized `prepare_id`, and `not_ready` when the
-/// prepare has no running upload.
+/// Returns a local-bus error for a missing or oversized `prepare_id`. A resume whose worker has
+/// already left is success; the account actor starts that operation again.
 pub(crate) fn transfer_body(request: &LocalBusFrame) -> Result<Value, SdkError> {
     let account = request_account_id(request)?;
     match request.method.as_str() {
