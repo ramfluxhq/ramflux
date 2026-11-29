@@ -131,6 +131,19 @@ fn refuse_closed(client: &Client) -> Result<(), CAbiError> {
     }
     Ok(())
 }
+
+/// `suspending` is not a finished suspend. `suspended` is.
+fn refuse_lifecycle(client: &Client) -> Result<(), CAbiError> {
+    match client.shared.lifecycle_phase() {
+        super::state::LIFECYCLE_SUSPENDED => {
+            Err(CAbiError::with_status(RamfluxV2Status::Suspended as i32, "suspended"))
+        }
+        super::state::LIFECYCLE_SUSPENDING => {
+            Err(CAbiError::new(RamfluxErrorCode::AccountBusy, "suspending"))
+        }
+        _ => Ok(()),
+    }
+}
 fn internal() -> CAbiError {
     CAbiError::new(RamfluxErrorCode::Internal, "bridge lock poisoned")
 }
@@ -525,10 +538,8 @@ pub extern "C" fn ramflux_v2_execute(
                 _ => OperationKind::Request,
             };
         }
+        refuse_lifecycle(&client)?;
         let mut operations = client.shared.operations.lock().map_err(|_| internal())?;
-        if client.shared.suspended.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(CAbiError::with_status(RamfluxV2Status::Suspended as i32, "suspended"));
-        }
         if operations.len() >= MAX_OPERATIONS {
             return Err(busy());
         }

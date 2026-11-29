@@ -508,7 +508,7 @@ impl AccountRuntime {
         if self.attachment_sends.take_resumed(operation) {
             return None;
         }
-        if self.attachment_sends.full() {
+        if self.attachment_sends.full(operation) {
             return Some(super::super::command_admission::unavailable(
                 "too many parked attachment sends",
             ));

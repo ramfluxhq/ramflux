@@ -13,6 +13,22 @@ pub(super) const MAX_OPERATIONS: usize = 64;
 pub(super) const MAX_EVENTS: usize = 64;
 pub(super) const MAX_EVENT_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const MAX_FRAME_BYTES: usize = 1024 * 1024;
+/// Admits work. The client is not in a suspend drain.
+pub(super) const LIFECYCLE_ACTIVE: u8 = 0;
+/// Suspend has started and the actor may still be draining. A timed-out C ABI
+/// call stays here until the worker publishes `suspended` or `active`.
+pub(super) const LIFECYCLE_SUSPENDING: u8 = 1;
+/// Files are released, or a failed rollback left admission fenced.
+pub(super) const LIFECYCLE_SUSPENDED: u8 = 2;
+
+/// Same spellings the bus puts in a `ClientSuspended` refusal body.
+pub(super) fn lifecycle_name(phase: u8) -> &'static str {
+    match phase {
+        LIFECYCLE_SUSPENDING => "suspending",
+        LIFECYCLE_SUSPENDED => "suspended",
+        _ => "active",
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Operation {
@@ -76,6 +92,9 @@ pub(super) struct Shared {
     pub events: Mutex<Events>,
     pub closed: std::sync::atomic::AtomicBool,
     pub suspended: std::sync::atomic::AtomicBool,
+    /// `LIFECYCLE_ACTIVE`, `LIFECYCLE_SUSPENDING`, or `LIFECYCLE_SUSPENDED`.
+    /// The words match the bus refusal body.
+    pub lifecycle: std::sync::atomic::AtomicU8,
     pub subscription: Mutex<Option<u64>>,
     /// Weak so the worker's channel still closes when the client is dropped.
     pub commands: std::sync::OnceLock<tokio::sync::mpsc::WeakSender<super::runtime::Command>>,
@@ -220,8 +239,43 @@ impl Shared {
         events.queue.push_back(Event { generation, bytes });
     }
 
-    pub fn cancel_for_suspend(&self) {
+    pub(super) fn lifecycle_phase(&self) -> u8 {
+        self.lifecycle.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(super) fn lifecycle_label(&self) -> &'static str {
+        lifecycle_name(self.lifecycle_phase())
+    }
+
+    /// True while a suspend drain or a finished suspend must not admit new work.
+    pub(super) fn stops_admission(&self) -> bool {
+        self.lifecycle_phase() != LIFECYCLE_ACTIVE
+    }
+
+    /// Report `suspending` and freeze operations already admitted. The client is
+    /// not `suspended` until the drain publishes that state.
+    pub(super) fn begin_suspend(&self) {
+        self.lifecycle.store(LIFECYCLE_SUSPENDING, std::sync::atomic::Ordering::Release);
+        self.freeze_for_suspend();
+    }
+
+    pub(super) fn mark_suspended(&self) {
+        self.lifecycle.store(LIFECYCLE_SUSPENDED, std::sync::atomic::Ordering::Release);
         self.suspended.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(super) fn mark_active(&self) {
+        self.lifecycle.store(LIFECYCLE_ACTIVE, std::sync::atomic::Ordering::Release);
+        self.suspended.store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Puts back the phase from before a suspend that never reached the owner.
+    pub(super) fn restore_lifecycle(&self, phase: u8) {
+        self.lifecycle.store(phase, std::sync::atomic::Ordering::Release);
+        self.suspended.store(phase == LIFECYCLE_SUSPENDED, std::sync::atomic::Ordering::Release);
+    }
+
+    fn freeze_for_suspend(&self) {
         let Ok(operations) = self.operations.lock() else { return };
         for operation in operations.values() {
             let Ok(mut state) = operation.state.lock() else { continue };
