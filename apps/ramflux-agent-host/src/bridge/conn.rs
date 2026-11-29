@@ -204,7 +204,12 @@ fn reject_input(journal: &Journal, id: &str) -> Result<()> {
     })
 }
 
-struct Call<'a> { account: &'a str, id: &'a Id, method: &'a str, params: &'a Value }
+struct Call<'a> {
+    account: &'a str,
+    id: &'a Id,
+    method: &'a str,
+    params: &'a Value,
+}
 async fn incoming(
     writer: &mut OwnedWriteHalf,
     number: &mut u64,
@@ -213,13 +218,23 @@ async fn incoming(
     call: Call<'_>,
 ) -> Result<()> {
     let Call { account, id, method, params } = call;
-    if !method.starts_with("reply.") && !matches!(
-        method,
-        "reply.text" | "reply.surface" | "reply.task_update" | "turn.status" | "reply.typing" | "tool.event" | "approval.request"
-    ) {
+    if !method.starts_with("reply.")
+        && !matches!(
+            method,
+            "reply.text"
+                | "reply.surface"
+                | "reply.task_update"
+                | "turn.status"
+                | "reply.typing"
+                | "tool.event"
+                | "approval.request"
+        )
+    {
         return write(writer, &wire::answer(id, Some(-32601))).await;
     }
-    if method.starts_with("reply.") && !matches!(method, "reply.text" | "reply.surface" | "reply.typing" | "reply.task_update") {
+    if method.starts_with("reply.")
+        && !matches!(method, "reply.text" | "reply.surface" | "reply.typing" | "reply.task_update")
+    {
         journal.refuse_reply(params)?;
         return write(writer, &wire::answer(id, None)).await;
     }

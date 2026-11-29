@@ -48,6 +48,8 @@ pub enum EngineConfig {
 #[serde(deny_unknown_fields)]
 pub struct BridgeConfig {
     pub socket: PathBuf,
+    /// Account-private attachment staging; provisioned mode 0700 by rfd.
+    pub object_dir: PathBuf,
     pub authorization: BridgeAuthorization,
 }
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -159,6 +161,10 @@ impl Config {
             || self.engine.as_ref().is_some_and(|engine| match engine {
                 EngineConfig::Bridge { bridge } => {
                     !bridge.socket.is_absolute()
+                        || !bridge.object_dir.is_absolute()
+                        || bridge.object_dir == bridge.socket
+                        || bridge.object_dir == self.socket
+                        || bridge.object_dir == self.state_file
                         || bridge.socket == self.socket
                         || bridge.socket == self.state_file
                 }

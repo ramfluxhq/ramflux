@@ -485,7 +485,15 @@ impl<E: EngineProvider> AgentHost<E> {
             if text.is_empty() || text.len() > crate::config::MAX_TEXT_BYTES {
                 return Err(Error::Limit);
             }
-            participant::reply_outputs(bus, &self.state, &conversation, &message, text, self.engine.reply_index(conversation_id, message_id)?).await?
+            participant::reply_outputs(
+                bus,
+                &self.state,
+                &conversation,
+                &message,
+                text,
+                self.engine.reply_index(conversation_id, message_id)?,
+            )
+            .await?
         } else {
             if !matches!(intents.first(), Some(Intent::CreateSurface(_))) {
                 return Err(Error::State);

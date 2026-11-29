@@ -55,22 +55,36 @@ impl Supervisor {
         action: &str,
     ) -> Result<(), SdkError> {
         #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
-        if matches!(action, "install" | "update" | "restart" | "stop" | "uninstall") {
+        if matches!(action, "install" | "update" | "restart" | "stop" | "uninstall")
+            || (action == "status" && status.fresh && self.config.prx_client().is_none())
+        {
             let _control = self.agent_host_control.lock().await;
+            if action == "status" && self.config.prx_client().is_some() {
+                return Ok(());
+            }
             let children = self.agent_hosts.borrow_mut().shutdown();
             crate::prx_host::participant::stop(children).await?;
             if status.fresh && !matches!(action, "stop" | "uninstall") {
                 let directory = std::path::Path::new(&status.runtime_path)
                     .parent()
                     .ok_or_else(|| crate::prx_host::refused("runtime_invalid", "runtime path"))?;
-                let mut settings = self.agent_host_settings.borrow().clone().unwrap_or_else(|| {
-                    crate::prx_host::participant::Settings::http(
+                let client = std::sync::Arc::new(
+                    ramflux_prx_client::PrxClient::new(&ramflux_prx_client::ClientConfig::new(
                         &status.api_base,
+                        directory.join("owner.token"),
+                    ))
+                    .map_err(|_| crate::prx_host::refused("prx_unconfigured", "runtime client"))?,
+                );
+                let existing = self.agent_host_settings.borrow().clone();
+                let mut settings = match existing {
+                    Some(settings) => settings,
+                    None => crate::prx_host::participant::Settings::bridge(
                         &directory.join("owner.token"),
-                    )
-                });
-                settings.base_url.clone_from(&status.api_base);
-                settings.token_file = directory.join("owner.token");
+                        std::sync::Arc::clone(&client),
+                    )?,
+                };
+                settings.attach(&directory.join("owner.token"), std::sync::Arc::clone(&client))?;
+                self.config.prx.send_replace(Some(client));
                 *self.agent_host_settings.borrow_mut() = Some(settings);
                 self.agent_hosts.borrow_mut().resume();
             }
@@ -90,20 +104,32 @@ impl Supervisor {
             }
             let desired = self.agent_host_candidates();
             let children = self.agent_hosts.borrow_mut().prune(&desired);
-            if crate::prx_host::participant::stop(children).await.is_err() {
-                tracing::warn!(reason_code = "host_stop_failed", "agent host stop failed");
+            if !self.reap_agent_hosts(children).await {
                 return;
             }
             // Lock/retire/shutdown may have run while the removed children were being reaped.
             let desired = self.agent_host_candidates();
             let Some(settings) = self.agent_host_settings.borrow().clone() else { return };
-            self.agent_hosts.borrow_mut().maintain(
+            let children = self.agent_hosts.borrow_mut().maintain(
                 desired,
                 &settings,
                 &self.config.data_root,
                 &self.config.socket_path,
             );
+            self.reap_agent_hosts(children).await;
         }
+    }
+
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+    async fn reap_agent_hosts(&self, children: Vec<tokio::process::Child>) -> bool {
+        if crate::prx_host::participant::stop(children).await.is_ok() {
+            return true;
+        }
+        // Uncertain termination must never allow a replacement beside its predecessor.
+        let children = self.agent_hosts.borrow_mut().shutdown();
+        let _ = crate::prx_host::participant::stop(children).await;
+        tracing::warn!(reason_code = "host_stop_failed", "agent host launcher fenced");
+        false
     }
 
     #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]

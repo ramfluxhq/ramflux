@@ -15,8 +15,7 @@ pub(super) fn prx_client(
     account(request, state).map(|_| ())?;
     state
         .config
-        .prx
-        .clone()
+        .prx_client()
         .ok_or_else(|| refused("prx_unconfigured", "the desktop daemon has no PRX client"))
 }
 

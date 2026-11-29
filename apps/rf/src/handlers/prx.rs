@@ -26,8 +26,7 @@ pub(crate) async fn handle(socket: std::path::PathBuf, command: PrxCommand) -> R
             .await
         }
         PrxAction::Bootstrap(opts) => {
-            let _ = socket;
-            crate::prx::bootstrap(crate::prx::Options {
+            crate::prx::bootstrap(socket, crate::prx::Options {
                 state_dir: opts.state_dir,
                 provider: opts.provider,
                 model: opts.model,

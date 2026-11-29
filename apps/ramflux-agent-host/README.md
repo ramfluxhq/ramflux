@@ -41,17 +41,30 @@ Start rfd with its existing `--prx-state-dir` option, or the paired `--prx-base-
 `agent.create` automatically starts one host per local, active, enabled agent while its
 owner and agent accounts are unlocked. No hand-written participant config or credential
 export is required. `rf prx bootstrap --via-bus` attaches a newly installed runtime
-to the participant launcher. The daemon's agent-management client is configured at
-startup: after an initial install, restart rfd with `--prx-state-dir` before creating
-agents. Standalone bootstrap likewise requires starting rfd with the runtime flags.
+to the participant launcher and existing account actors without restarting rfd.
+Default-state `rf prx bootstrap` also attaches the runtime to the running daemon.
+An explicit `--state-dir` is a standalone install; start rfd with matching runtime flags. PRX must have its
+Ramflux channel enabled and expose named-agent bindings.
 
 rfd writes `<data-root>/custody_accounts/<account-id>/agent_host/config.json` mode 0600 and keeps the
 directory mode 0700. The checkpoint is `state.json` in that directory, also mode 0600.
 Config contains the bus socket, account ID, checkpoint path and engine settings; it
-contains no passphrase, bearer, signing key or provider key. HTTP uses the existing
-anchor-derived PRX agent name. A trusted daemon configuration can select the
-bootstrap-provided `engine.bridge.socket` for an account; the bridge-engine consumer is
-provided by the bridge integration. There is exactly one selected engine per host.
+contains no passphrase, bearer, signing key or provider key. The daemon reads the
+anchor-derived named agent over the existing HTTP admin client and sets `rf_account_id`
+with that read's `If-Match` revision. It preserves the full persona, policy and hierarchy.
+Each account connects to `workspace/ramflux/run/<first16_hex_sha256(utf8(account_id))>.sock`
+beside the PRX state directory. Overlong or invalid full socket paths are refused with
+`host_socket_path_refused` and a workspace-shortening diagnostic. It waits for a same-user mode 0600 socket before spawning.
+`engine.bridge.object_dir` is the per-account `agent_host/objects` directory (0700).
+There is exactly one selected engine per host; managed hosts use the bridge.
+
+Binding probes run asynchronously with a 15-second deadline, at most one per hosted
+account and four active probes per daemon, and check again every five seconds. A recorded binding that is later cleared,
+changed, disabled or retired stops its child; reconciliation does not undo that operator
+action. A new local account for the same custody-derived agent name can replace the old
+binding. PRX retains the old account's data until explicit `agent_removed` erasure.
+Any agent PUT/DELETE restarts every PRX bridge socket. Hosts reconnect and send hello
+with backoff on the same account path; a missing socket never selects the HTTP engine.
 Native agent deletion and local account removal erase these files with the custody tree.
 
 On Linux and macOS, rfd unlocks the agent through its existing device-wrapped database
@@ -348,7 +361,8 @@ providers; checkpoints are provider/account bound and are not migrated.
   "account_id": "agent-account",
   "engine": {
     "bridge": {
-      "socket": "/private/prx/ramflux/run/ramflux.sock",
+      "socket": "/private/prx/workspace/ramflux/run/<account-sha256-first16>.sock",
+      "object_dir": "/private/agent-host/objects",
       "authorization": "full"
     }
   },
@@ -357,7 +371,8 @@ providers; checkpoints are provider/account bound and are not migrated.
 }
 ```
 
-PRX listens; the host connects as the same Unix user. The bridge socket must be
+PRX listens; the host connects as the same Unix user. The account object directory
+must already exist, owned by that user at mode 0700. The bridge socket must be
 owner-only and its immediate parent must be an owner-only directory; symlinks are
 rejected. A second-connection refusal stops the host instead of taking over a slot.
 The host sends protocol version 1 and `authorization: full`; PRX operator policy can

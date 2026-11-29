@@ -42,7 +42,10 @@ fn turn(request: Value) -> Turn {
         started: false,
         lost: false,
         text: String::new(),
-        outputs: Default::default(), next_output: 0, terminal: false, saw_final: false,
+        outputs: Default::default(),
+        next_output: 0,
+        terminal: false,
+        saw_final: false,
     }
 }
 fn reply(key: &str, text: &str, final_: bool) -> Value {
@@ -142,7 +145,10 @@ fn bridge_replay_conflict_and_snapshot_survive_restart() -> TestResult {
         Some(8),
         "background journal commits must preserve the runner cursor"
     );
-    resumed.receive("turn.status", &json!({"conversation_id":"dm","turn_id":"m.input","state":"done"}))?;
+    resumed.receive(
+        "turn.status",
+        &json!({"conversation_id":"dm","turn_id":"m.input","state":"done"}),
+    )?;
     let mut output = store.load()?;
     output.pending = Some(crate::checkpoint::Pending {
         seq: 8,
@@ -181,7 +187,7 @@ async fn bridge_socket_round_trip_and_host_restart_replay() -> TestResult {
         let path = dir.path().join("bridge.sock");
         let listener = UnixListener::bind(&path)?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-        let config = BridgeConfig { socket: path, authorization: BridgeAuthorization::Full };
+        let config = BridgeConfig { socket: path, object_dir: dir.path().to_path_buf(), authorization: BridgeAuthorization::Full };
         let (first_tx, first_rx) = tokio::sync::oneshot::channel();
         let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
@@ -273,7 +279,7 @@ async fn bridge_framing_survives_cancelled_read_and_refuses_truncation() -> Test
 
 #[test]
 fn bridge_configuration_excludes_dual_dialogue_engines() -> TestResult {
-    let bridge = json!({"socket":"/private/run/bridge.sock","authorization":"full"});
+    let bridge = json!({"socket":"/private/run/bridge.sock","object_dir":"/private/objects","authorization":"full"});
     assert!(
         serde_json::from_value::<crate::EngineConfig>(json!({"bridge":bridge})).is_ok(),
         "the bridge configuration must be selectable"
@@ -292,7 +298,7 @@ async fn bridge_second_connection_is_a_fatal_typed_refusal() -> TestResult {
         let path = dir.path().join("bridge.sock");
         let listener = UnixListener::bind(&path)?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-        let config = BridgeConfig { socket: path, authorization: BridgeAuthorization::Full };
+        let config = BridgeConfig { socket: path, object_dir: dir.path().to_path_buf(), authorization: BridgeAuthorization::Full };
         let peer = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.map_err(|_| Error::State)?;
             let (reader, mut writer) = socket.into_split();
@@ -322,21 +328,39 @@ fn bridge_multiple_final_messages_close_only_on_terminal_status() -> TestResult 
     journal.receive("reply.text", &reply("run:1", "notice", true))?;
     journal.receive("reply.surface", &json!({"conversation_id":"dm","turn_id":"m.input","idempotency_key":"run:2","surface_id":"final-m.input","content":{"text":"mirror"}}))?;
     journal.receive("reply.text", &reply("run:3", "answer", true))?;
-    assert!(!journal.snapshot()?.turns.get("m.input").ok_or("turn")?.terminal, "final text is one message, not a terminal turn status");
+    assert!(
+        !journal.snapshot()?.turns.get("m.input").ok_or("turn")?.terminal,
+        "final text is one message, not a terminal turn status"
+    );
     let mut checkpoint = store.load()?;
     for (index, expected) in ["notice", "answer"].into_iter().enumerate() {
         let events = journal.snapshot()?.events();
-        let Some(EngineEvent::Intents { intents, .. }) = events.first() else { return Err("output missing".into()) };
-        assert!(intents.as_slice() == &[crate::Intent::ReplyText(expected.into())], "completed messages must preserve arrival order and suppress mirrored surfaces");
-        assert_eq!(journal.reply_index("dm", "input")?, index, "each final text needs its own stable RF operation id");
+        let Some(EngineEvent::Intents { intents, .. }) = events.first() else {
+            return Err("output missing".into());
+        };
+        assert!(
+            intents.as_slice() == &[crate::Intent::ReplyText(expected.into())],
+            "completed messages must preserve arrival order and suppress mirrored surfaces"
+        );
+        assert_eq!(
+            journal.reply_index("dm", "input")?,
+            index,
+            "each final text needs its own stable RF operation id"
+        );
         checkpoint.pending = None;
         journal.handoff("dm", "input", &checkpoint)?;
     }
     journal.receive("turn.status", &json!({"conversation_id":"dm","turn_id":"m.input","state":"failed","error":{"code":"bridge_lost"}}))?;
     let events = journal.snapshot()?.events();
-    assert!(matches!(events.as_slice(), [EngineEvent::Intents { intents, .. }] if intents.is_empty()), "a completed text wins over late bridge_lost; no failure notice");
+    assert!(
+        matches!(events.as_slice(), [EngineEvent::Intents { intents, .. }] if intents.is_empty()),
+        "a completed text wins over late bridge_lost; no failure notice"
+    );
     journal.complete("dm", "input")?;
-    assert!(journal.snapshot()?.turns.is_empty(), "terminal status retires the turn after its outputs transfer");
+    assert!(
+        journal.snapshot()?.turns.is_empty(),
+        "terminal status retires the turn after its outputs transfer"
+    );
     journal.receive("reply.text", &reply("run:3", "answer", true))?;
     assert!(journal.snapshot()?.events().is_empty(), "dedupe receipts survive terminal retirement");
     Ok(())

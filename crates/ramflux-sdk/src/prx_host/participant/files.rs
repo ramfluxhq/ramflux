@@ -15,10 +15,10 @@ pub(super) fn directory(root: &Path, account: &str) -> Result<PathBuf, SdkError>
     require_private_dir(&base)?;
     let path = base.join("agent_host");
     private_dir(&path)?;
-    Ok(path)
+    Ok(std::path::absolute(path)?)
 }
 
-fn private_dir(path: &Path) -> Result<(), SdkError> {
+pub(super) fn private_dir(path: &Path) -> Result<(), SdkError> {
     match crate::platform::fs::create_owner_only_dir(path) {
         Ok(()) => {}
         Err(SdkError::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -43,7 +43,18 @@ pub(super) fn write_config(
     directory: &Path,
     config: &serde_json::Value,
 ) -> Result<PathBuf, SdkError> {
-    let path = directory.join("config.json");
+    write_private(directory, "config.json", &serde_json::to_vec(config)?)
+}
+
+pub(super) fn write_private(
+    directory: &Path,
+    name: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, SdkError> {
+    if bytes.len() > 65_536 {
+        return Err(SdkError::LocalBus("agent host file too large".into()));
+    }
+    let path = directory.join(name);
     // A random, exclusive temp prevents following a substituted link or truncating live config.
     let temporary = directory.join(format!(
         ".config-{}.tmp",
@@ -51,11 +62,7 @@ pub(super) fn write_config(
     ));
     let mut file = crate::platform::fs::create_new_owner_only(&temporary)?;
     let result = (|| {
-        let bytes = serde_json::to_vec(config)?;
-        if bytes.len() > 65_536 {
-            return Err(SdkError::LocalBus("agent host config too large".into()));
-        }
-        file.write_all(&bytes)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         std::fs::rename(&temporary, &path)?;
         crate::platform::fs::sync_path(directory)?;

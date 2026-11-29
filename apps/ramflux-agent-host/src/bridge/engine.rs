@@ -27,11 +27,17 @@ impl BridgeEngine {
     /// # Errors
     /// Rejects an invalid account identifier or non-absolute socket path.
     pub fn new(config: &BridgeConfig, account: &str) -> Result<Self> {
-        if !config.socket.is_absolute()
+        use std::os::unix::fs::MetadataExt;
+        let objects = std::fs::symlink_metadata(&config.object_dir).map_err(|_| Error::Config)?;
+        if !objects.is_dir()
+            || objects.file_type().is_symlink()
+            || objects.uid() != rustix::process::geteuid().as_raw()
+            || objects.mode() & 0o777 != 0o700
+            || !config.object_dir.is_absolute()
+            || !config.socket.is_absolute()
             || account.is_empty()
             || account.len() > 256
             || wire::inert_text(account) != account
-           
         {
             return Err(Error::Config);
         }
@@ -56,7 +62,10 @@ impl BridgeEngine {
         {
             return format!("m.{message}");
         }
-        format!("m.{}", ramflux_protocol::hash_base64url("ramflux.agent.bridge.turn.v1", message.as_bytes()))
+        format!(
+            "m.{}",
+            ramflux_protocol::hash_base64url("ramflux.agent.bridge.turn.v1", message.as_bytes())
+        )
     }
     /// Stop the owned socket task and release its checkpoint reference.
     pub async fn shutdown(&mut self) {
@@ -122,32 +131,41 @@ impl EngineProvider for BridgeEngine {
             "idempotency_key":idempotency,
         }));
         self.journal()?.healthy()?;
-        self.journal()?
-            .update(|state| {
-                if let Some(old) = state.turns.get(&id) {
-                    return if old.conversation == conversation && old.message == message { Ok(()) } else { Err(Error::EngineRejected) };
-                }
-                if let Some(old) = state.retired.get(&id) {
-                    return if old.conversation == conversation { Ok(()) } else { Err(Error::EngineRejected) };
-                }
-                state.next_input = state.next_input.checked_add(1).ok_or(Error::Limit)?;
-                state.turns.insert(
-                    id,
-                    Turn {
-                        ordinal: state.next_input,
-                        conversation: conversation.into(),
-                        message: message.into(),
-                        request,
-                        accepted: false,
-                        started: false,
-                        lost: false,
-                        text: String::new(),
-                        outputs: Default::default(), next_output: 0, terminal: false, saw_final: false,
-                    },
-                );
-                Ok(())
-            })
-            ?;
+        self.journal()?.update(|state| {
+            if let Some(old) = state.turns.get(&id) {
+                return if old.conversation == conversation && old.message == message {
+                    Ok(())
+                } else {
+                    Err(Error::EngineRejected)
+                };
+            }
+            if let Some(old) = state.retired.get(&id) {
+                return if old.conversation == conversation {
+                    Ok(())
+                } else {
+                    Err(Error::EngineRejected)
+                };
+            }
+            state.next_input = state.next_input.checked_add(1).ok_or(Error::Limit)?;
+            state.turns.insert(
+                id,
+                Turn {
+                    ordinal: state.next_input,
+                    conversation: conversation.into(),
+                    message: message.into(),
+                    request,
+                    accepted: false,
+                    started: false,
+                    lost: false,
+                    text: String::new(),
+                    outputs: Default::default(),
+                    next_output: 0,
+                    terminal: false,
+                    saw_final: false,
+                },
+            );
+            Ok(())
+        })?;
         Ok(Vec::new())
     }
     async fn poll(&mut self, _now_ms: u64) -> Result<Vec<EngineEvent>> {
@@ -186,12 +204,14 @@ impl EngineProvider for BridgeEngine {
         match event {
             EngineEvent::Intents { conversation_id, message_id, .. }
             | EngineEvent::VisibleFailure { conversation_id, message_id, .. } => {
-                {
-                if self.handed.as_ref().is_some_and(|(conversation, message)| conversation == conversation_id && message == message_id) {
+                if self.handed.as_ref().is_some_and(|(conversation, message)| {
+                    conversation == conversation_id && message == message_id
+                }) {
                     self.handed = None;
                     Ok(())
-                } else { self.journal()?.complete(conversation_id, message_id) }
-            }
+                } else {
+                    self.journal()?.complete(conversation_id, message_id)
+                }
             }
             EngineEvent::ApprovalRequired { .. } => Err(Error::State),
         }

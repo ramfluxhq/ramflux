@@ -7,9 +7,11 @@ use crate::SdkError;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::time::{Duration, Instant};
 use tokio::process::{Child, Command};
 
+mod binding;
 mod files;
 
 pub(crate) const MAX_HOSTS: usize = 64;
@@ -17,41 +19,59 @@ pub(crate) const MAX_HOSTS: usize = 64;
 /// Trusted daemon configuration; never accepted from a bus request.
 #[derive(Clone)]
 pub(crate) struct Settings {
-    pub(crate) base_url: String,
-    pub(crate) token_file: PathBuf,
     pub(crate) binary: PathBuf,
+    pub(crate) client: std::sync::Arc<ramflux_prx_client::PrxClient>,
+    bridge_root: PathBuf,
+    probes: std::sync::Arc<tokio::sync::Semaphore>,
     pub(crate) bridge_sockets: BTreeMap<String, PathBuf>,
 }
 
 impl Settings {
-    pub(crate) fn http(base_url: &str, token_file: &Path) -> Self {
-        Self {
-            base_url: base_url.to_owned(),
-            token_file: token_file.to_path_buf(),
+    pub(crate) fn bridge(
+        token_file: &Path,
+        client: std::sync::Arc<ramflux_prx_client::PrxClient>,
+    ) -> Result<Self, SdkError> {
+        Ok(Self {
             binary: PathBuf::from("ramflux-agent-host"),
+            client,
+            probes: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
+            bridge_root: Self::root(token_file)?,
             bridge_sockets: BTreeMap::new(),
-        }
+        })
+    }
+
+    fn root(token_file: &Path) -> Result<PathBuf, SdkError> {
+        let token = std::path::absolute(token_file)?;
+        Ok(token
+            .parent()
+            .ok_or_else(|| super::refused("field_invalid", "runtime directory"))?
+            .join("workspace/ramflux/run"))
+    }
+
+    pub(crate) fn attach(
+        &mut self,
+        token_file: &Path,
+        client: std::sync::Arc<ramflux_prx_client::PrxClient>,
+    ) -> Result<(), SdkError> {
+        self.bridge_root = Self::root(token_file)?;
+        self.client = client;
+        Ok(())
+    }
+
+    fn bridge_socket(&self, account: &str) -> PathBuf {
+        use sha2::{Digest, Sha256};
+        self.bridge_sockets.get(account).cloned().unwrap_or_else(|| {
+            let hash = Sha256::digest(account.as_bytes());
+            let name = format!("{hash:x}").chars().take(16).collect::<String>();
+            self.bridge_root.join(format!("{name}.sock"))
+        })
     }
 
     fn config(&self, launch: &Launch, socket: &Path, state_file: &Path) -> Value {
-        let bridge = self.bridge_sockets.get(&launch.account);
-        let engine = match bridge {
-            Some(socket) => json!({"bridge": {"socket": socket, "authorization": "full"}}),
-            None => json!({"prx": {
-                "base_url": self.base_url, "token_file": self.token_file,
-                "session_scope": "per_conversation", "request_timeout_s": 30,
-                "turn_timeout_s": 240, "approval_timeout_s": 600,
-                "max_in_flight_per_conversation": 1, "agent_name": launch.name,
-            }}),
-        };
-        let mut config = json!({"socket": socket, "state_file": state_file, "account_id": launch.account,
-            "engine": engine, "poll_interval_ms": 250});
-        if bridge.is_none()
-            && let Some(body) = config.as_object_mut()
-        {
-            body.insert("max_pending_turns".into(), json!(16));
-        }
-        config
+        json!({"socket": socket, "state_file": state_file, "account_id": launch.account,
+            "engine": {"bridge": {"socket": self.bridge_socket(&launch.account), "authorization": "full",
+                "object_dir": state_file.parent().map(|path| path.join("objects"))}},
+            "poll_interval_ms": 250})
     }
 }
 
@@ -69,6 +89,9 @@ struct Host {
     retry: Instant,
     started: Instant,
     error: Option<&'static str>,
+    probe: Option<binding::Probe>,
+    binding_ready: bool,
+    next_probe: Instant,
 }
 
 #[derive(Default)]
@@ -124,9 +147,10 @@ impl Participants {
         settings: &Settings,
         root: &Path,
         socket: &Path,
-    ) {
+    ) -> Vec<Child> {
+        let mut stopped = Vec::new();
         if self.stopped {
-            return;
+            return stopped;
         }
         for launch in desired.into_iter().take(MAX_HOSTS) {
             if self.blocked.contains(&launch.account) || self.blocked.contains(&launch.owner) {
@@ -140,9 +164,20 @@ impl Participants {
                 retry: now,
                 started: now,
                 error: None,
+                probe: None,
+                binding_ready: false,
+                next_probe: now,
             });
+            host.probe(settings, root);
+            if !host.binding_ready {
+                if let Some(child) = host.child.take() {
+                    stopped.push(child);
+                }
+                continue;
+            }
             host.tick(settings, root, socket);
         }
+        stopped
     }
 
     pub(crate) fn status(&self, visible: impl Fn(&Launch) -> bool) -> Value {
@@ -153,7 +188,7 @@ impl Participants {
                 .map(|host| {
                     let retry = host.retry.saturating_duration_since(Instant::now()).as_millis();
                     json!({"account_id": host.launch.account, "owner_account_id": host.launch.owner,
-                "state": if host.child.is_some() { "running" } else { "backoff" },
+                "state": if host.child.is_some() { "running" } else if !host.binding_ready { "waiting_for_binding" } else { "backoff" },
                 "pid": host.child.as_ref().and_then(Child::id),
                 "failures": host.failures, "retry_after_ms": u64::try_from(retry).unwrap_or(60_000),
                 "reason_code": host.error})
@@ -164,6 +199,27 @@ impl Participants {
 }
 
 impl Host {
+    fn probe(&mut self, settings: &Settings, root: &Path) {
+        if let Some(result) = self.probe.as_mut().and_then(binding::Probe::poll) {
+            self.probe = None;
+            let (ready, error) = match result {
+                Ok(true) => (true, None),
+                Err(SdkError::LocalBusRefused { code, .. }) if code == "host_socket_path_refused" => (false, Some("host_socket_path_refused")),
+                _ => (false, Some("host_binding_unavailable")),
+            };
+            self.binding_ready = ready;
+            self.error = error;
+            self.next_probe = Instant::now() + Duration::from_secs(5);
+        }
+        if self.probe.is_none() && Instant::now() >= self.next_probe {
+            self.probe = Some(binding::Probe::start(
+                settings.clone(),
+                root.to_path_buf(),
+                self.launch.clone(),
+            ));
+        }
+    }
+
     fn tick(&mut self, settings: &Settings, root: &Path, socket: &Path) {
         if let Some(child) = &mut self.child {
             match child.try_wait() {
@@ -205,6 +261,14 @@ impl Host {
     }
 
     fn spawn(&self, settings: &Settings, root: &Path, socket: &Path) -> Result<Child, SdkError> {
+        let bridge = settings.bridge_socket(&self.launch.account);
+        let meta = std::fs::symlink_metadata(&bridge)?;
+        if !meta.file_type().is_socket()
+            || meta.uid() != rustix::process::getuid().as_raw()
+            || meta.mode() & 0o777 != 0o600
+        {
+            return Err(super::refused("host_socket_unavailable", "bridge socket"));
+        }
         let directory = files::directory(root, &self.launch.account)?;
         let config = settings.config(&self.launch, socket, &directory.join("state.json"));
         let path = files::write_config(&directory, &config)?;

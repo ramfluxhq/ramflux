@@ -29,7 +29,9 @@ impl Read for Chunks {
     fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
         loop {
             let count = self.current.read(output)?;
-            if count != 0 || output.is_empty() { return Ok(count); }
+            if count != 0 || output.is_empty() {
+                return Ok(count);
+            }
             let Some(chunk) = self.receiver.blocking_recv() else { return Ok(0) };
             self.current = Cursor::new(chunk);
         }
@@ -43,12 +45,18 @@ impl Drain {
     pub(super) fn start(prefix: Vec<u8>) -> Self {
         let (sender, receiver) = mpsc::channel(2);
         let parser = tokio::task::spawn_blocking(move || {
-            let input = Cursor::new(prefix).chain(Chunks { receiver, current: Cursor::new(Vec::new()) });
+            let input =
+                Cursor::new(prefix).chain(Chunks { receiver, current: Cursor::new(Vec::new()) });
             // Deliberate transport-only escape: ignored oversized payloads cannot fit I-JSON's
             // in-memory Value budget. No payload is authorized or delivered from this decoder.
-            let frame: Envelope = serde_json::from_reader(input).map_err(|_| Error::EngineRejected)?;
-            if frame.jsonrpc != "2.0" || matches!(frame.id, Id::Null) || !frame.method.starts_with("reply.")
-                || frame.params.conversation_id.len() > 1024 || frame.params.turn_id.len() > 128 {
+            let frame: Envelope =
+                serde_json::from_reader(input).map_err(|_| Error::EngineRejected)?;
+            if frame.jsonrpc != "2.0"
+                || matches!(frame.id, Id::Null)
+                || !frame.method.starts_with("reply.")
+                || frame.params.conversation_id.len() > 1024
+                || frame.params.turn_id.len() > 128
+            {
                 return Err(Error::EngineRejected);
             }
             Ok(frame)
@@ -62,7 +70,9 @@ impl Drain {
         permit.send(chunk.to_vec());
         Ok(())
     }
-    pub(super) fn end(&mut self) { self.sender = None; }
+    pub(super) fn end(&mut self) {
+        self.sender = None;
+    }
     pub(super) async fn finish(&mut self) -> Result<Envelope> {
         (&mut self.parser).await.map_err(|_| Error::State)?
     }
