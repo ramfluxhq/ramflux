@@ -6,8 +6,10 @@ the pairing routes and advertises `device_pairing_v2` and `primary_transfer_full
 only when its operator sets `RAMFLUX_DEVICE_PAIRING_ENABLED=1`; a node without the
 opt-in advertises neither. A client refuses to start a ceremony with a node whose
 discovery record does not advertise `device_pairing_v2`. A phone joins an
-existing account through in-process C ABI v2. Desktop GUI pairing companions
-remain outside this release.
+existing account through in-process C ABI v2. A desktop client uses the same
+daemon: the local bus methods `device.pair.*`, or the existing pairing C ABI
+(`ramflux_pairing_call`, the credential provider, and event poll). It does not
+open a second account owner. Passphrases stay on the private credential channel.
 
 The product follows a phone-first account model: the phone is the primary device,
 desktop clients mainly host agents, and the web client is a linked secondary.
@@ -29,7 +31,15 @@ Pairing enrolls a separately generated device branch. Each device keeps its own
 signing and agreement keys, local encrypted store and data passphrase. Pairing
 never copies an existing device's ratchet state or account authority seeds.
 Both people using the devices must compare the displayed SAS and confirm locally
-before the primary can approve enrollment. An invitation token is a temporary
+before the primary can approve enrollment. The comparison is two scans of
+`SasComparison.v1`, not a number read from the node. The joiner may send one
+`match=true` pre-confirmation only after the first scan was the real invitation
+and the joiner is showing the comparison record from its own `sas_pending`
+state. The primary sends its confirm only after a second in-person scan matches
+that device's current local SDK record (`device.pair.compare`). Approval still
+requires both confirmation MACs, the transcript hash, and the proposal. A
+peer-confirmed flag or a single MAC does not replace the primary scan. A
+restart, a cancel, or a changed transcript discards the scan. An invitation token is a temporary
 bearer credential: transfer it through the attended pairing flow and keep it out
 of logs, command arguments, saved status and shell history.
 
