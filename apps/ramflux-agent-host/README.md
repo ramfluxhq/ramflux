@@ -8,9 +8,9 @@ trimmed whole messages exactly and return one text reply or one bounded
 surface batch.
 The host can use either deterministic rules or a local PRX console API.
 
-The live native human owner creates the `headless_ai` account through the local-bus
-ceremony in an unlocked owner session documented in `docs/local_bus_account_creation.md`, saves the service phrase,
-and exports the agent credentials to a new private path. Add the resulting principal as
+The live native human owner creates an agent through `agent.create` and its primary-device
+approval flow in an unlocked owner session documented in `docs/local_bus_account_creation.md`.
+Add the resulting principal as
 a contact through normal rfd flows. The host verifies self identity
 kind before acting. Native status checks the local branch's message authorization against
 the current persisted custody record, independently of
@@ -34,6 +34,48 @@ authorize a reply. Removal or a changed group binding discards prepared output.
 normal custody flow and send a fresh command. The host never obtains primary authority
 or retries a refused intent after restart.
 
+## Managed lifecycle
+
+Start rfd with its existing `--prx-state-dir` option, or the paired `--prx-base-url` and
+`--prx-token-file` options. Put `ramflux-agent-host` on the daemon's PATH. Completing
+`agent.create` automatically starts one host per local, active, enabled agent while its
+owner and agent accounts are unlocked. No hand-written participant config or credential
+export is required. `rf prx bootstrap --via-bus` attaches a newly installed runtime
+to the participant launcher. The daemon's agent-management client is configured at
+startup: after an initial install, restart rfd with `--prx-state-dir` before creating
+agents. Standalone bootstrap likewise requires starting rfd with the runtime flags.
+
+rfd writes `<data-root>/custody_accounts/<account-id>/agent_host/config.json` mode 0600 and keeps the
+directory mode 0700. The checkpoint is `state.json` in that directory, also mode 0600.
+Config contains the bus socket, account ID, checkpoint path and engine settings; it
+contains no passphrase, bearer, signing key or provider key. HTTP uses the existing
+anchor-derived PRX agent name. A trusted daemon configuration can select the
+bootstrap-provided `engine.bridge.socket` for an account; the bridge-engine consumer is
+provided by the bridge integration. There is exactly one selected engine per host.
+Native agent deletion and local account removal erase these files with the custody tree.
+
+On Linux and macOS, rfd unlocks the agent through its existing device-wrapped database
+key and platform vault. Restart reopens only eligible accounts that were not explicitly
+locked; an explicit lock removes the device wrap and still requires normal authenticated
+unlock. The supervised host never imports or reads that credential. This avoids the
+standalone Linux host's unsupported credential-vault path.
+
+Locking either the owner or agent stops its host before acknowledgement; retirement,
+deletion, rebind/branch fences and disabled agents are removed by lifecycle reconciliation.
+Crashes retry with 1, 2, 4, 8, 16, 32, then at most 60 seconds of backoff; a run lasting
+60 seconds resets the failure count. `daemon.status` and `agent.host.manage` responses
+include `agent_hosts` with account, owner, PID, running/backoff state and a fixed failure
+code. These fields describe child process state, not model or network readiness.
+The daemon admits at most 64 managed hosts; additional eligible accounts wait for a slot.
+
+rfd retains the child's stdin as a liveness pipe. EOF stops a supervised host even if
+the daemon exits unexpectedly. Graceful stop attempts bounded live-run cancellation;
+the daemon forcibly kills and reaps a child that misses its stop deadline. The managed
+host uses `--supervised`; do not combine it with a provisioning bundle or start a second
+manual host for the same account.
+
+## Standalone rule host
+
 Copy `example.json` and set the socket, account and durable state paths. Create the
 state directory with mode 0700. Use persistent local storage for the state path when
 resuming across machine restarts. The example uses a runtime directory for an ephemeral
@@ -48,19 +90,11 @@ cargo run -p ramflux-agent-host -- \
 
 The first successful import stores the data passphrase in the operator Mac Keychain,
 removes the bundle, and unlocks the rfd account. Later starts need only `--config`.
-Run rfd and the agent host on the operator Mac with the signed profile for the
-chosen node. Create and unlock the human owner first, then run:
-
-```sh
-rf account create --display-name "Demo agent" --kind headless_ai --custodian "$OWNER_ACCOUNT"
-rf account export-agent-credentials --account "$AGENT_ACCOUNT" --out /private/path/agent.bundle
-```
-
-The owner account must remain the active unlocked account for export. Record the service
-phrase shown once by the first command. Export is one-shot: if the bundle is lost, recover
-the agent with that phrase rather than trying to export the credential again. Add the two
-native principals as contacts, and then start the host with the bundle. Linux production provisioning requires a supported credential-vault provider;
-do not copy the bundle to a Linux service host without that support. Integration tests compile the explicit
+For this manual mode, use the existing owner-attended agent-creation and one-shot
+`account.export_agent_credentials` flow in the linked account-creation documentation.
+The owner account must remain unlocked for export. Linux standalone provisioning still
+requires a supported credential-vault provider; managed hosts use daemon-owned unlock
+instead. Integration tests compile the explicit
 `--itest-memory-vault` alternative, which is volatile and unavailable in production.
 
 ## PRX engine
