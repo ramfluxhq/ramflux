@@ -153,7 +153,7 @@ History and events expose attachment ids and verified metadata only. History rea
 
 Cross-node opaque reads use the existing admitted federation transport with matching signed `attachment-read.v1` advertisements and negotiation. The source router uses its configured `RAMFLUX_RELAY_ATTACHMENT_ENDPOINT`; calls carry a single bounded hop budget and independently verified source authority. Account/device identities are omitted from relay reader requests. No peer-supplied URL selects a relay.
 
-The CLI uses `rf group send GROUP --attach PATH --operation-id ID` (repeat `--attach` up to 16 times), or `--prepare ID`. `rf attachment import --group-id GROUP --post-id POST --index N --output PATH` uses the same verified staging and export flow as direct messages.
+The CLI uses `rf group send --account ACCOUNT --group-id GROUP --attach PATH --operation-id ID` (repeat `--attach` up to 16 times), or `--prepare ID`. `rf attachment import --account ACCOUNT --group-id GROUP --post-id POST --index N --output PATH` uses the same verified staging and export flow as direct messages.
 
 The host `welcome.get` reply is `commit_seq u64, blob_ref[32], total u32, bytes u64, var genesis, te u32`. Genesis is verified against the invited group id before the joiner obtains its first anonymous-session token. Replay starts strictly after `commit_seq`.
 
