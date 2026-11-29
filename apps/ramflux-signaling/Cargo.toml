@@ -16,10 +16,10 @@ itest-http = ["ramflux-node-core/itest-http"]
 [dependencies]
 anyhow = { workspace = true }
 ramflux-node-core = { workspace = true }
-stun = { workspace = true }
+ramflux-protocol = { workspace = true }
+ramflux-transport = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-turn = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"
