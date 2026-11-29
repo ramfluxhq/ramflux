@@ -304,17 +304,7 @@ impl<E: EngineProvider> AgentHost<E> {
                     )
                     .await;
             }
-            let sender = participant::bridge_sender(bus, &message).await?;
-            let principal = participant::field(&sender, "principal_id")?;
-            if !conversation["group_id"].is_string()
-                && (conversation["participants"]
-                    .as_array()
-                    .is_none_or(|members| members.len() != 2)
-                    || !participant::array_has(&conversation["participants"], principal))
-            {
-                return Err(Error::Unauthorized);
-            }
-            self.engine.set_sender(sender)?;
+            self.set_bridge_sender(bus, &conversation, &message).await?;
         }
         if self.engine.bridge_lifecycle() {
             let count = self.member_count(bus, &conversation).await?;
@@ -347,6 +337,24 @@ impl<E: EngineProvider> AgentHost<E> {
             .await?;
         self.save_state()?;
         self.handle_engine_events(bus, events, seq, now_ms).await
+    }
+
+    async fn set_bridge_sender(
+        &mut self,
+        bus: &mut impl AgentBus,
+        conversation: &serde_json::Value,
+        message: &serde_json::Value,
+    ) -> Result<()> {
+        let sender = participant::bridge_sender(bus, message).await?;
+        let principal = participant::field(&sender, "principal_id")?;
+        if !conversation["group_id"].is_string()
+            && (conversation["participants"].as_array().is_none_or(|members| members.len() != 2)
+                || !participant::array_has(&conversation["participants"], principal))
+        {
+            return Err(Error::Unauthorized);
+        }
+        self.engine.set_sender(sender)?;
+        Ok(())
     }
 
     async fn erase_deleted_message(

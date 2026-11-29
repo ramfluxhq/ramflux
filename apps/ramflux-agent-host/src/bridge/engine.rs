@@ -420,34 +420,27 @@ impl EngineProvider for BridgeEngine {
             self.queue_lifecycle("inbound.message_deleted", params, key, true, "")
         })())
     }
-    fn bridge_control<'a>(
-        &'a mut self,
-        conversation_id: &'a str,
-        kind: &'a str,
+    async fn bridge_control(
+        &mut self,
+        conversation_id: &str,
+        kind: &str,
         now_ms: u64,
         seq: u64,
-    ) -> impl std::future::Future<Output = Result<()>> + 'a {
-        async move {
-            let key = map_in::control_key(&self.account, conversation_id, kind, seq)?;
-            let params = map_in::control_params(conversation_id, kind, now_ms, &key)?;
-            self.queue_lifecycle("inbound.control", params, key.clone(), false, kind)?;
-            if kind == "agent_offline" {
-                self.wait_lifecycle(&key).await?;
-            }
-            Ok(())
+    ) -> Result<()> {
+        let key = map_in::control_key(&self.account, conversation_id, kind, seq)?;
+        let params = map_in::control_params(conversation_id, kind, now_ms, &key)?;
+        self.queue_lifecycle("inbound.control", params, key.clone(), false, kind)?;
+        if kind == "agent_offline" {
+            self.wait_lifecycle(&key).await?;
         }
+        Ok(())
     }
-    fn bridge_online_after_unlock(
-        &mut self,
-        now_ms: u64,
-    ) -> impl std::future::Future<Output = Result<()>> + '_ {
-        async move {
-            if self.journal()?.needs_agent_online()? {
-                let account = self.account.clone();
-                self.bridge_control(&account, "agent_online", now_ms, 0).await?;
-            }
-            Ok(())
+    async fn bridge_online_after_unlock(&mut self, now_ms: u64) -> Result<()> {
+        if self.journal()?.needs_agent_online()? {
+            let account = self.account.clone();
+            self.bridge_control(&account, "agent_online", now_ms, 0).await?;
         }
+        Ok(())
     }
     fn cancel(&mut self, conversation: &str) -> impl std::future::Future<Output = Result<()>> {
         std::future::ready(self.journal().and_then(|journal| {

@@ -371,7 +371,10 @@ Accepted inputs are not resubmitted; uncertain input acknowledgements reuse the 
 message/turn/idempotency identity. Reconnect uses 1, 2, 4, 8, 16, 32, then 60 seconds.
 
 The host creates a private per-account object directory under its state parent,
-sends `object_dir` in hello, and requires `bridge_v1` and `bridge_object_ref_v1`.
+sends `object_dir` in every hello, and checks the complete required peer contract.
+The six bridge/account/file capabilities remain required, together with
+`bridge_approval_outcome_v1` and `bridge_agent_runtime_v1`. Missing capabilities
+refuse startup; the host does not downgrade to an earlier peer contract.
 This default requires a P6-capable PRX peer; earlier hello schemas are refused,
 without an inline fallback. Object frames name a single `object_name`, never
 an absolute path. `copy_bridge_object` opens that name relative to the pinned

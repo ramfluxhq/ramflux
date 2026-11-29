@@ -23,6 +23,18 @@ use tokio::{
     net::{UnixStream, unix::OwnedWriteHalf},
 };
 
+/// Required peer contract; host request capabilities describe a different direction.
+pub(super) const REQUIRED_PEER_CAPABILITIES: [&str; 8] = [
+    "bridge_v1",
+    "bridge_multi_account_v1",
+    "bridge_reply_attachment_v1",
+    "bridge_attachment_verify_v1",
+    "bridge_named_agent_v1",
+    "bridge_object_ref_v1",
+    "bridge_approval_outcome_v1",
+    "bridge_agent_runtime_v1",
+];
+
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 enum PendingKind {
     Hello,
@@ -429,7 +441,7 @@ async fn response(
             }
             if body.get("capabilities").and_then(Value::as_array).is_none_or(|items| {
                 !items.iter().all(Value::is_string)
-                    || !["bridge_v1", "bridge_object_ref_v1"]
+                    || !REQUIRED_PEER_CAPABILITIES
                         .iter()
                         .all(|name| items.iter().any(|value| value.as_str() == Some(*name)))
             }) {

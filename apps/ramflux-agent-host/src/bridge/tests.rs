@@ -92,7 +92,7 @@ async fn hello(
         metadata.is_dir() && metadata.permissions().mode() & 0o777 == 0o700,
         "hello must advertise a real private directory, never a symlink"
     );
-    send(writer, json!({"jsonrpc":"2.0","id":frame.id,"result":{"ok":true,"prx_version":"fixture","effective_autonomy":"full","capabilities":["bridge_v1","bridge_object_ref_v1"]}})).await?;
+    send(writer, json!({"jsonrpc":"2.0","id":frame.id,"result":{"ok":true,"prx_version":"fixture","effective_autonomy":"full","capabilities":super::conn::REQUIRED_PEER_CAPABILITIES}})).await?;
     let ping = read(reader).await?;
     assert_eq!(
         ping.method.as_deref(),
@@ -266,7 +266,7 @@ async fn bridge_socket_round_trip_and_host_restart_replay() -> TestResult {
             let (reader, mut writer) = socket.into_split();
             let mut reader = BufReader::new(reader);
             let greeting = read(&mut reader).await?;
-            send(&mut writer, json!({"jsonrpc":"2.0","id":greeting.id,"result":{"ok":true,"prx_version":"fixture","effective_autonomy":"full","capabilities":["bridge_v1","bridge_object_ref_v1"]}})).await?;
+            send(&mut writer, json!({"jsonrpc":"2.0","id":greeting.id,"result":{"ok":true,"prx_version":"fixture","effective_autonomy":"full","capabilities":super::conn::REQUIRED_PEER_CAPABILITIES}})).await?;
             // Replay comes before the ping response: no accepted input may be resubmitted.
             send(&mut writer, wire::request(&Id::String("prx-1".into()), "reply.text", reply("run:1", "one ", false))).await?;
             let mut replay_acked = false;

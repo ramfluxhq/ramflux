@@ -1397,7 +1397,7 @@ async fn release_terminal(
 ) -> Result<()> {
     let state = journal.snapshot()?;
     for (id, files) in &state.files {
-        let terminal = state.turns.get(id).is_none_or(|turn| turn.is_terminal());
+        let terminal = state.turns.get(id).is_none_or(super::super::outbox::Turn::is_terminal);
         if !terminal || files.released || files.pending() || journal.files.busy(id)? {
             continue;
         }
