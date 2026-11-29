@@ -97,8 +97,11 @@ async fn drive(
     result
 }
 
-async fn invoke(engine: &GroupEngine<'_>, request: &LocalBusFrame,
-    config: &crate::gateway::GatewaySessionConfig, now_ms: u64,
+async fn invoke(
+    engine: &GroupEngine<'_>,
+    request: &LocalBusFrame,
+    config: &crate::gateway::GatewaySessionConfig,
+    now_ms: u64,
 ) -> Result<Value, SdkError> {
     let body = &request.body;
     let method = request.method.as_str();
@@ -121,12 +124,7 @@ async fn invoke(engine: &GroupEngine<'_>, request: &LocalBusFrame,
         "group.join.pending" => engine.pending_json()?,
         "group.requests.list" => {
             engine
-                .requests_json(
-                    &gid(body)?,
-                    opt_str(body, "cursor"),
-                    opt_u32(body, "limit"),
-                    now_ms,
-                )
+                .requests_json(&gid(body)?, opt_str(body, "cursor"), opt_u32(body, "limit"), now_ms)
                 .await?
         }
         "group.requests.approve" => {
@@ -153,9 +151,9 @@ async fn invoke(engine: &GroupEngine<'_>, request: &LocalBusFrame,
             engine.leave(&gid(body)?, now_ms).await?;
             json!({ "state": "left" })
         }
-        "group.member.remove" => committed(
-            engine.remove(&gid(body)?, req_str(body, "anchor")?, false, now_ms).await?,
-        ),
+        "group.member.remove" => {
+            committed(engine.remove(&gid(body)?, req_str(body, "anchor")?, false, now_ms).await?)
+        }
         "group.member.ban" => {
             committed(engine.remove(&gid(body)?, req_str(body, "anchor")?, true, now_ms).await?)
         }
@@ -165,9 +163,7 @@ async fn invoke(engine: &GroupEngine<'_>, request: &LocalBusFrame,
                 .await?;
             committed(seq)
         }
-        "group.settings.set" => {
-            engine.settings_json(&gid(body)?, body, config, now_ms).await?
-        }
+        "group.settings.set" => engine.settings_json(&gid(body)?, body, config, now_ms).await?,
         "group.catch_up" => {
             engine
                 .catch_up_json(

@@ -23,7 +23,11 @@ pub(super) const CLEANUP: &str = "attachment-group-cleanup/";
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum CleanupState { Open, Pending, Settled }
+enum CleanupState {
+    Open,
+    Pending,
+    Settled,
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct PostRecord {
@@ -56,9 +60,15 @@ struct OwnedReference {
 
 impl PostRecord {
     #[must_use]
-    pub(crate) fn is_fenced(&self) -> bool { self.cleanup != CleanupState::Open }
-    pub(crate) fn fence(&mut self) { self.cleanup = CleanupState::Pending; }
-    pub(crate) fn settle(&mut self) { self.cleanup = CleanupState::Settled; }
+    pub(crate) fn is_fenced(&self) -> bool {
+        self.cleanup != CleanupState::Open
+    }
+    pub(crate) fn fence(&mut self) {
+        self.cleanup = CleanupState::Pending;
+    }
+    pub(crate) fn settle(&mut self) {
+        self.cleanup = CleanupState::Settled;
+    }
 
     pub(crate) fn existing(db: &AccountDb, operation: &str) -> Result<Option<Self>, SdkError> {
         Ok(db.load_actor_state(&key(operation))?)

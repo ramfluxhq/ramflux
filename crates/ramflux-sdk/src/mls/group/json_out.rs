@@ -425,7 +425,11 @@ impl GroupEngine<'_> {
         Ok(super::media::pending_post(&self.store_handle()?, group, post)?.into_iter().collect())
     }
 
-    pub(crate) fn note_media_attempt(&self, group: &[u8; 32], post: &[u8; 16]) -> Result<(), SdkError> {
+    pub(crate) fn note_media_attempt(
+        &self,
+        group: &[u8; 32],
+        post: &[u8; 16],
+    ) -> Result<(), SdkError> {
         let store = self.store_handle()?;
         super::media::gate(&store, group, post)?;
         super::media::note_attempt(&store, group, post)

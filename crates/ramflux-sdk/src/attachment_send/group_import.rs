@@ -69,7 +69,10 @@ async fn hydrate_pending(
     let mut first = None;
     for expected in pending {
         if let Err(error) = hydrate_one(account, group, &plane, &expected, &decoder).await {
-            if matches!(&error, SdkError::Mls { code: "not_member" | "group_dissolved" | "rejoin_needed", .. }) {
+            if matches!(
+                &error,
+                SdkError::Mls { code: "not_member" | "group_dissolved" | "rejoin_needed", .. }
+            ) {
                 return Err(error);
             }
             first.get_or_insert(error);
@@ -78,8 +81,12 @@ async fn hydrate_pending(
     first.map_or(Ok(()), Err)
 }
 
-async fn hydrate_one(account: &LocalBusAccountState, group: &[u8; 32],
-    plane: &std::sync::Arc<dyn Plane>, expected: &PendingMedia, decoder: &std::sync::Arc<DecodePermit>,
+async fn hydrate_one(
+    account: &LocalBusAccountState,
+    group: &[u8; 32],
+    plane: &std::sync::Arc<dyn Plane>,
+    expected: &PendingMedia,
+    decoder: &std::sync::Arc<DecodePermit>,
 ) -> Result<(), SdkError> {
     require_reader(account, group, now_ms()?).await?;
     {
@@ -90,7 +97,7 @@ async fn hydrate_one(account: &LocalBusAccountState, group: &[u8; 32],
     let worker = std::sync::Arc::clone(plane);
     let decoder = std::sync::Arc::clone(decoder);
     let captured = expected.clone();
-    let decoded = tokio::task::spawn_blocking(move || {
+    let verified = tokio::task::spawn_blocking(move || {
         let held = metadata_budget()?;
         let capability =
             ramflux_protocol::decode_base64url(&captured.locator.bundle.read_capability)
@@ -128,7 +135,7 @@ async fn hydrate_one(account: &LocalBusAccountState, group: &[u8; 32],
     let mut slot = None;
     let runtime = account.client.mls_runtime(&mut slot)?;
     let engine = GroupEngine::new(&account.client, runtime);
-    engine.install_media(expected, decoded.bundle)?;
+    engine.install_media(expected, verified.bundle)?;
     crate::mls::group::journal_events(&account.client, &engine.take_events())?;
 
     Ok(())
