@@ -20,7 +20,7 @@ async fn conversation_send_derives_routes_and_seals_for_every_verified_peer_devi
             Arc::new(AtomicBool::new(false)),
         )?;
         let PeerFixture { peers, config, directory, .. } =
-            peer_fixture(root.path(), &mut source).await?;
+            Box::pin(peer_fixture(root.path(), &mut source)).await?;
         let captured = Arc::new(Mutex::new(Vec::new()));
         source.install_test_session(GatewaySessionEngine::with_test_transport(
             config,
@@ -119,7 +119,7 @@ async fn two_device_peer_retries_keep_one_logical_timeline_and_safe_failed_fallb
         Arc::new(AtomicBool::new(false)),
     )?;
     let PeerFixture { mut peers, config, address, directory } =
-        peer_fixture(&root, &mut source).await?;
+        Box::pin(peer_fixture(&root, &mut source)).await?;
     let captured = Arc::new(Mutex::new(Vec::new()));
     let mut gateway = super::fixture::RecordingGateway::new(captured.clone());
     gateway.fail_after = Some(1);
@@ -184,7 +184,7 @@ pub(super) async fn peer_fixture(
     root: &Path,
     source: &mut LocalBusAccountState,
 ) -> Result<PeerFixture, Box<dyn std::error::Error>> {
-    peer_fixture_devices(root, source, &["device-peer-one", "device-peer-two"]).await
+    Box::pin(peer_fixture_devices(root, source, &["device-peer-one", "device-peer-two"])).await
 }
 pub(super) async fn peer_fixture_devices(
     root: &Path,

@@ -343,7 +343,7 @@ async fn first_peer_device_failure_does_not_hide_delivery_to_the_second_device()
         None,
         Arc::new(AtomicBool::new(false)),
     )?;
-    let fixture = super::dm_tests::peer_fixture(&root, &mut source).await?;
+    let fixture = Box::pin(super::dm_tests::peer_fixture(&root, &mut source)).await?;
     let captured = Arc::new(Mutex::new(Vec::new()));
     let mut gateway = super::fixture::RecordingGateway::new(captured.clone());
     gateway.fail_target = Some(fixture.peers[0].target_delivery_id.clone());
