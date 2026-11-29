@@ -290,7 +290,9 @@ impl AccountRuntime {
         // retry cannot hold the account borrow the other arms use.
         let work = match work {
             AccountWork::GroupPoll { generation, notices, foreground, reply } => {
-                let current = self.groups.as_ref().is_some_and(|groups| groups.generation == generation) && !reply.is_closed();
+                let current =
+                    self.groups.as_ref().is_some_and(|groups| groups.generation == generation)
+                        && !reply.is_closed();
                 if current
                     && let Some(account) = self.state.accounts.get_mut(&self.id)
                     && let Err(error) =

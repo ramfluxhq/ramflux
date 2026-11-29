@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Span Brain
 
-//! Group-side device exchange seam. The target owns its KeyPackage private state.
+//! Group-side device exchange seam. The target owns its `KeyPackage` private state.
 
 use serde_json::{Value, json};
 

@@ -57,7 +57,15 @@ pub fn dispatch(
 ) -> GroupHostReply {
     match run(host, store, now_ms, call) {
         Ok(body) => GroupHostReply::ok(&body),
-        Err(refusal) => refusal_reply(&refusal),
+        Err(refusal) => {
+            let mut reply = refusal_reply(&refusal);
+            if matches!(refusal, LgRefusal::TokenEpochStale)
+                && let Some(gid) = decode_b64(&call.group_id)
+                && let Ok(status) = host.status(store, &gid) {
+                reply.te = Some(status.te);
+            }
+            reply
+        },
     }
 }
 

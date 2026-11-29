@@ -864,6 +864,9 @@ pub struct GroupHostReply {
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epoch: Option<u64>,
+    /// Current token epoch on a stale-token refusal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub te: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

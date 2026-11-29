@@ -134,6 +134,9 @@ pub struct GroupHostReply {
     /// Head epoch (`stale`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epoch: Option<u64>,
+    /// Current token epoch on a stale-token refusal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub te: Option<u32>,
     /// Earliest host time a commit is accepted again (`paced`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_at_ms: Option<u64>,

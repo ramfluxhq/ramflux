@@ -97,6 +97,7 @@ pub(crate) async fn open_frame(
     let mut secrets = take(store, &row, data_root, TokenBucket::Open, 1, now_ms, seed).await?;
     let secret = secrets.pop().ok_or_else(|| fail("rate_limited", "open"))?;
     let token = secret.bind(&bind);
+    row.te = token.te;
     row.open_spent = row.open_spent.saturating_add(1);
     store.put_group(&row)?;
     Ok(GatewayClientFrame::GroupOpen {
@@ -524,7 +525,6 @@ pub(crate) async fn admit(
         return Err(fail("queued", "pending group submission"));
     }
     let added_p = opened.p;
-    let before = roster_leaves(parts, &group.group_id)?;
     let admission =
         super::roster::Admission { kind: kind.code(), join_pk_id, raw: super::roster::raw(opened) };
     super::roster::verify(parts.store, group, &admission)?;
@@ -592,7 +592,7 @@ pub(crate) async fn admit(
         group.join_pk = public;
     }
     super::roster::activate(parts.store, &group.group_id, &[added_p])?;
-    assign_added_leaves(parts, &group.group_id, &[added_p], &before)?;
+    assign_added_leaves(parts, &group.group_id, &[added_p])?;
     parts.store.put_group_merged(group)?;
     super::rotation::publish(parts, group, now_ms).await?;
     super::roster::publish_snapshot(parts, group, now_ms).await?;
@@ -808,15 +808,10 @@ fn header_of(
     }
 }
 
-pub(crate) fn roster_leaves(parts: &Parts<'_>, group_id: &[u8; 32]) -> Result<Vec<u32>, SdkError> {
-    Ok(parts.store.roster(group_id)?.into_iter().filter_map(|row| row.leaf).collect())
-}
-
 pub(crate) fn assign_added_leaves(
     parts: &Parts<'_>,
     group_id: &[u8; 32],
     added: &[[u8; 32]],
-    _before: &[u32],
 ) -> Result<(), SdkError> {
     if added.is_empty() {
         return Ok(());

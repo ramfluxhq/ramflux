@@ -120,7 +120,15 @@ pub(crate) async fn take(
             return Err(limited(bucket, None));
         }
     }
-    ensure(store, group, data_root, &mut wallet, bucket, count, now_ms, seed).await?;
+    match ensure(store, group, data_root, &mut wallet, bucket, count, now_ms, seed).await {
+        Err(SdkError::Mls { code: "token_epoch_stale", .. }) => {
+            let current = super::commit::load_group(store, &group.group_id)?;
+            wallet.te = current.te;
+            wallet.post.clear(); wallet.commit.clear(); wallet.open.clear(); wallet.attach.clear();
+            ensure(store, &current, data_root, &mut wallet, bucket, count, now_ms, seed).await?;
+        }
+        result => result?,
+    }
     let mut out = Vec::with_capacity(count);
     let pool = list(&mut wallet, bucket);
     for _ in 0..count {
@@ -162,16 +170,17 @@ async fn ensure(
         if room == 0 {
             return Ok(());
         }
-        issue(group, data_root, wallet, bucket, need.min(room), now_ms, seed).await?;
+        issue(store, group, data_root, wallet, bucket, need.min(room), now_ms, seed).await?;
         store.put_wallet(&group.group_id, wallet)?;
         return Ok(());
     }
-    issue(group, data_root, wallet, bucket, need, now_ms, seed).await?;
+    issue(store, group, data_root, wallet, bucket, need, now_ms, seed).await?;
     store.put_wallet(&group.group_id, wallet)?;
     Ok(())
 }
 
 async fn issue(
+    store: &Store,
     group: &GroupRow,
     data_root: &Path,
     wallet: &mut Wallet,
@@ -196,6 +205,14 @@ async fn issue(
     let reply =
         ident_call(&group.host_node_id, data_root, group.group_id, "tokens", &signed.encode())
             .await?;
+    if reply.status == "token_epoch_stale" {
+        let te = reply.te.ok_or_else(|| fail("bad_request", "missing current token epoch"))?;
+        if te <= group.te { return Err(fail("policy_rejected", "token epoch rollback")); }
+        let mut current = super::commit::load_group(store, &group.group_id)?;
+        current.te = te;
+        store.put_group_merged(&current)?;
+        return Err(fail("token_epoch_stale", "token epoch refreshed"));
+    }
     if reply.status != "ok" {
         let code = status_code(&reply.status);
         if code == "rate_limited" {

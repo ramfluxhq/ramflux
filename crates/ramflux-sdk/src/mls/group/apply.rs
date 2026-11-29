@@ -282,7 +282,6 @@ fn apply_one(
             if header.kind == EnvKind::Commit {
                 super::roster::prepare(parts.store, header)?;
             }
-            let leaves_before = commit::roster_leaves(parts, &group.group_id)?;
             match parts.mls.receive(&entry.envelope.payload) {
                 Ok(staged) => {
                     let pending = parts.store.staging();
@@ -338,7 +337,6 @@ fn apply_one(
                             parts,
                             &group.group_id,
                             &header.added_p,
-                            &leaves_before,
                         )?;
                     }
                     Ok(())
@@ -364,7 +362,7 @@ fn apply_own(
         {
             if header.kind == EnvKind::Commit {
                 project_commit(parts, group, entry, now_ms, events)?;
-                commit::assign_added_leaves(parts, &group.group_id, &header.added_p, &[])?;
+                commit::assign_added_leaves(parts, &group.group_id, &header.added_p)?;
             }
             group.applied_seq = entry.seq;
             group.log_seq = group.log_seq.max(entry.seq);

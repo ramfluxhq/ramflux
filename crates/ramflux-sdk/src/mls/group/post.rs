@@ -223,8 +223,17 @@ async fn deliver(
         return Ok(held);
     }
     if !existing && !skip_history {
-        store_pending(parts, group, &post_id, kind_name, content, attachments.clone(),
-            &SendState::Queued { reason: "submitting".to_owned() }, mentions, reply_to)?;
+        store_pending(
+            parts,
+            group,
+            &post_id,
+            kind_name,
+            content,
+            attachments.clone(),
+            &SendState::Queued { reason: "submitting".to_owned() },
+            mentions,
+            reply_to,
+        )?;
     }
     let envelope = match seal_post(
         parts,

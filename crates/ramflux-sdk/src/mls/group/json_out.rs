@@ -448,7 +448,7 @@ async fn seed_owner(
     let seq = super::admin::admin_state(&parts, &mut group, &body, now_ms).await?;
     super::roster::remember(&store, group_id, &admission)?;
     super::roster::activate(&store, group_id, &[opened.p])?;
-    super::commit::assign_added_leaves(&parts, group_id, &[opened.p], &[])?;
+    super::commit::assign_added_leaves(&parts, group_id, &[opened.p])?;
     group.log_seq = seq;
     store.put_group_merged(&group)
 }
