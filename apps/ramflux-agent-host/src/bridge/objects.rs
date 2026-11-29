@@ -46,17 +46,12 @@ fn child(parent: &File, name: &str) -> Result<File> {
 }
 
 pub(crate) fn validate_location(state_path: &Path, account: &str, workspace: &Path) -> Result<()> {
-    if !workspace.is_absolute() {
-        return Err(Error::Config);
-    }
-    let parent = state_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let parent = std::fs::canonicalize(parent).map_err(|_| Error::BridgeObjectDirectory)?;
-    let workspace = std::fs::canonicalize(workspace).map_err(|_| Error::Config)?;
-    let objects = parent.join("bridge-objects").join(hash::sha256_hex(account.as_bytes())?);
-    if objects.starts_with(&workspace) || workspace.starts_with(&objects) {
-        return Err(Error::BridgeWorkspaceOverlap);
-    }
-    Ok(())
+    ramflux_sdk::prx_host::validate_bridge_object_workspace(state_path, account, workspace)
+        .map_err(|error| match error {
+            ramflux_sdk::SdkError::LocalBusRefused { code, .. } if code == "host_workspace_overlap" => Error::BridgeWorkspaceOverlap,
+            ramflux_sdk::SdkError::LocalBusRefused { code, .. } if code == "host_workspace_invalid" => Error::Config,
+            _ => Error::BridgeObjectDirectory,
+        })
 }
 
 impl Objects {

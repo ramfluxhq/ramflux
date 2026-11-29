@@ -71,10 +71,15 @@ impl Settings {
         })
     }
 
+    fn workspace(&self) -> Result<&Path, SdkError> {
+        self.bridge_root.parent().and_then(Path::parent)
+            .ok_or_else(|| super::refused("host_path_invalid", "PRX workspace"))
+    }
+
     fn config(&self, launch: &Launch, socket: &Path, state_file: &Path) -> Result<Value, SdkError> {
         let bridge = self.bridge_socket(&launch.account);
-        let workspace = self.bridge_root.parent().and_then(Path::parent)
-            .ok_or_else(|| super::refused("host_path_invalid", "PRX workspace"))?;
+        let workspace = self.workspace()?;
+        super::validate_bridge_object_workspace(state_file, &launch.account, workspace)?;
         Ok(
             json!({"socket": path_text(socket)?, "state_file": path_text(state_file)?, "account_id": launch.account,
             "engine": {"bridge": {"socket": path_text(&bridge)?, "workspace_dir": path_text(workspace)?, "authorization": "full"}},
@@ -216,11 +221,13 @@ impl Host {
             self.probe = None;
             let (ready, error) = match result {
                 Ok(true) => (true, None),
-                Err(SdkError::LocalBusRefused { code, .. })
-                    if code == "host_socket_path_refused" =>
-                {
-                    (false, Some("host_socket_path_refused"))
-                }
+                Err(SdkError::LocalBusRefused { code, .. }) => (false, Some(match code.as_str() {
+                    "host_socket_path_refused" => "host_socket_path_refused",
+                    "host_workspace_overlap" => "host_workspace_overlap",
+                    "host_workspace_invalid" => "host_workspace_invalid",
+                    "host_directory_refused" | "ancestor_rejected" => "host_directory_refused",
+                    _ => "host_binding_unavailable",
+                })),
                 _ => (false, Some("host_binding_unavailable")),
             };
             self.binding_ready = ready;

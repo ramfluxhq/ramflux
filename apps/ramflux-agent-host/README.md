@@ -66,6 +66,8 @@ Managed agent/account removal stops and reaps the child, then erases the enclosi
 native account tree, including both object directories. PRX never removes them.
 `engine.bridge.workspace_dir` names PRX's actual workspace. Startup refuses either
 workspace/object-directory containment direction with `BridgeWorkspaceOverlap`.
+The managed launcher performs the same check before spawn and exposes
+`host_workspace_overlap` through its host status reason code.
 There is exactly one selected engine per host; managed hosts use the bridge.
 
 Binding probes run asynchronously with a 15-second deadline, at most one per hosted
