@@ -674,7 +674,7 @@ impl Service {
             output.file.sync_all().await.map_err(|_| Error::Storage)?;
             scope.revalidate(bus).await?;
             self.objects.path()?;
-            Ok(json!({"object_name":object_name}))
+            Ok(json!({"object_name":object_name,"mime":description.source.mime}))
         }
         .await;
         if result.is_err() {
