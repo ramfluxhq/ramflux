@@ -66,8 +66,14 @@ fn removed_and_blocked_contacts_arrive_before_acceptances_and_cannot_be_resurrec
     assert_eq!(own.stage_contact_backfill_batch()?, 2);
     assert_eq!(own.stage_contact_backfill_batch()?, 4);
     let work = own.account_db()?.list_actor_states::<serde_json::Value>("own-device/send/")?;
+    // BLOCK-PERSIST-01 also queues one full-set broadcast. Contact order is the assertion.
     let mut staged = work
         .iter()
+        .filter(|job| {
+            !job["intent"]["conversation"]
+                .as_str()
+                .is_some_and(|conversation| conversation.starts_with("block-sync:"))
+        })
         .map(|job| {
             Ok((
                 job["intent"]["sequence"].as_u64().ok_or("seq")?,
