@@ -473,7 +473,7 @@ impl<K: MlsKv> Gate<'_, '_, K> {
         self.stage_remove_many(group, signer, std::slice::from_ref(&leaf), meta)
     }
 
-    /// Stage and check a bounded batch atomically through OpenMLS's ordinary Remove builder.
+    /// Stage and check a bounded batch atomically through `OpenMLS`'s ordinary Remove builder.
     pub(crate) fn stage_remove_many(
         &self,
         group: &mut MlsGroup,

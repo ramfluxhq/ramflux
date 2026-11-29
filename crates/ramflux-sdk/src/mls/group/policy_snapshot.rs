@@ -38,6 +38,15 @@ impl io::Write for BoundedBody {
     }
 }
 
+#[derive(Serialize)]
+struct RosterRow {
+    join_kind: u8,
+    join_pk_id: String,
+    roster: String,
+    leaf: Option<u32>,
+    role: u8,
+}
+
 struct Roster<'a> {
     rows: &'a [RosterEntry],
     admissions: BTreeMap<[u8; 32], &'a roster::Admission>,
@@ -52,15 +61,7 @@ impl Serialize for Roster<'_> {
                 .ok_or_else(|| S::Error::custom("snapshot missing verified roster binding"))?;
             let mut opened = join::parse_opened(&entry.raw).map_err(S::Error::custom)?;
             opened.self_name.clone_from(&member.self_name);
-            #[derive(Serialize)]
-            struct Row {
-                join_kind: u8,
-                join_pk_id: String,
-                roster: String,
-                leaf: Option<u32>,
-                role: u8,
-            }
-            seq.serialize_element(&Row {
+            seq.serialize_element(&RosterRow {
                 join_kind: entry.kind,
                 join_pk_id: host::b64(&entry.join_pk_id),
                 roster: host::b64(&roster::raw(&opened)),

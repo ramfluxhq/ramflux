@@ -369,7 +369,7 @@ pub(super) fn evidence_for(
     }))
 }
 
-/// Advisory only: this result never consumes a pending request or deletes a KeyPackage. The
+/// Advisory only: this result never consumes a pending request or deletes a `KeyPackage`. The
 /// shared join state machine must durably reconcile its signed cancellation with Add's CAS.
 pub(super) fn verify_evidence(
     genesis: &[u8],
