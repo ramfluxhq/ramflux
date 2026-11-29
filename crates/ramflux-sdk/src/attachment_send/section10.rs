@@ -429,6 +429,8 @@ fn one_entry_imports_only_its_grantee_and_a_copy_sends_no_get() {
     listener.set_reader(owner);
     let copied = listener
         .read(&ReadCall {
+            operation: ramflux_protocol::attachment_wire::AttachmentReadOperation::Get,
+            reader: None,
             capability: &slot.read_capability,
             object_id: &object,
             manifest_hash: &hash,

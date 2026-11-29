@@ -12,6 +12,7 @@ use ramflux_node_core::{
     AttachmentMeshReply, AttachmentMeshRequest, AttachmentReplyFrame, GatewayServerFrame,
     RequesterWire, WireBytes,
 };
+use ramflux_protocol::large_attachment::{AttachmentAudience, AttachmentRegistrationReceipt};
 use tokio::sync::Semaphore;
 
 use crate::{GatewayQuicContext, GatewaySendHandle, GatewaySessionRuntime};
@@ -73,8 +74,13 @@ fn oversize(call: &AttachmentCall) -> bool {
         AttachmentCall::Register { manifest, grant, upload_id } => {
             manifest.0.len() > 1_048_576 || grant.0.len() > 16_384 || upload_id.0.len() != 32
         }
-        AttachmentCall::Read { capability, object_id, manifest_hash, .. } => {
-            capability.0.len() > 8192 || object_id.0.len() != 32 || manifest_hash.0.len() != 32
+        AttachmentCall::Read { capability, object_id, manifest_hash, reader_proof, .. } => {
+            capability.0.len() > 8192
+                || object_id.0.len() != 32
+                || manifest_hash.0.len() != 32
+                || reader_proof.as_ref().is_some_and(|proof| {
+                    proof.proof.0.len() != 152 || proof.signature.0.len() != 64
+                })
         }
         AttachmentCall::Retire { retirement, signature } => {
             retirement.0.len() > 512 || signature.0.len() != 64
@@ -95,8 +101,9 @@ async fn serve(
     if id.is_empty() || id.len() > 128 || oversize(&request.call) {
         return refused(id, CODE_LAYOUT);
     }
-    let Some(requester) = requester_of(runtime, &context.node_id) else {
-        return refused(id, CODE_UNAVAILABLE);
+    let requester = match mesh_requester(runtime, &context.node_id, &request.call) {
+        Ok(requester) => requester,
+        Err(code) => return refused(id, code),
     };
     let Ok(endpoint) = ramflux_node_core::environment::var(ENDPOINT_ENV) else {
         return refused(id, CODE_UNAVAILABLE);
@@ -131,6 +138,26 @@ async fn serve(
             refused(id, CODE_UNAVAILABLE)
         }
     }
+}
+
+fn mesh_requester(
+    runtime: &GatewaySessionRuntime,
+    node: &str,
+    call: &AttachmentCall,
+) -> Result<Option<RequesterWire>, &'static str> {
+    if let AttachmentCall::Read { capability, reader_proof, .. } = call {
+        let grant =
+            AttachmentRegistrationReceipt::signed_grant(&capability.0).map_err(|_| CODE_LAYOUT)?;
+        if matches!(grant.grant().audience, AttachmentAudience::OpaqueKey(_)) {
+            if reader_proof.is_none() {
+                return Err(CODE_LAYOUT);
+            }
+            // The source verifies the registered key/PoP. Do not forward this session's
+            // account, device or home identity with an opaque-key read.
+            return Ok(None);
+        }
+    }
+    requester_of(runtime, node).map(Some).ok_or(CODE_UNAVAILABLE)
 }
 
 #[cfg(test)]

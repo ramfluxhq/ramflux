@@ -172,7 +172,7 @@ fn new_grant(
         object_id,
         manifest_hash: input.relay_hash,
         owner: input.owner.clone(),
-        grantee: grantee(target),
+        audience: grantee(target).into(),
         epoch: 1,
         rights: READER_RIGHTS,
         issued_at: input.now,

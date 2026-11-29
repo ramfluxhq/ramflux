@@ -124,7 +124,7 @@ fn renewal_validation_refuses_each_independent_grant_and_policy_mismatch() -> Re
         "../../tests/fixtures/large_attachment_renewal_v1.json"
     ))?;
     let gbytes = bytes(j["case"]["grant_unsigned_hex"].as_str().ok_or("grant")?)?;
-    let mut container = b"RFC1".to_vec();
+    let mut container = b"RFC2".to_vec();
     container.extend(u32::try_from(gbytes.len())?.to_be_bytes());
     container.extend(gbytes);
     container.extend(64_u32.to_be_bytes());
@@ -134,7 +134,8 @@ fn renewal_validation_refuses_each_independent_grant_and_policy_mismatch() -> Re
     let baseline = signed_grant(original.grant().clone(), &owner)?;
     let request = fixture()?;
     let (renew, target) = request.target()?;
-    let requester = baseline.grant().grantee.clone();
+    let requester =
+        baseline.grant().audience.device().expect("test: device grant audience").clone();
     let now = 1_700_000_001;
 
     request.validate(&baseline, &requester, &renew.audience, &target.audience, now)?;
@@ -286,7 +287,7 @@ fn renewal_attestation_and_pop_refuse_each_signed_binding() -> Result {
     let w = ForwardAttestation::decode(&read(&r["home"]["bytes_hex"])?)?;
     let p = RequesterPop::decode(&read(&r["renewal_pop"]["bytes_hex"])?)?;
     let gbytes = read(&j["case"]["grant_unsigned_hex"])?;
-    let mut container = b"RFC1".to_vec();
+    let mut container = b"RFC2".to_vec();
     container.extend(u32::try_from(gbytes.len())?.to_be_bytes());
     container.extend(gbytes);
     container.extend(64_u32.to_be_bytes());
@@ -544,7 +545,7 @@ fn read_hex(v: &serde_json::Value) -> Result<Vec<u8>> {
 
 fn load_grant(j: &serde_json::Value) -> Result<VerifiedScopedGrant> {
     let gbytes = read_hex(&j["case"]["grant_unsigned_hex"])?;
-    let mut container = b"RFC1".to_vec();
+    let mut container = b"RFC2".to_vec();
     container.extend(u32::try_from(gbytes.len())?.to_be_bytes());
     container.extend(gbytes);
     container.extend(64_u32.to_be_bytes());
@@ -1196,7 +1197,7 @@ fn rows_renewal_bindings(v: &Vectors, r: &mut Rows) {
 fn rows_renewal_grant(v: &Vectors, r: &mut Rows) -> Result {
     let owner = ed25519_dalek::SigningKey::from_bytes(&[81; 32]);
     let base = signed_grant(v.grant.grant().clone(), &owner)?;
-    let requester = base.grant().grantee.clone();
+    let requester = base.grant().audience.device().expect("test: device grant audience").clone();
     let now = 1_700_000_001;
     let source = v.renew.audience.clone();
     let relay = v.target.audience.clone();
@@ -1217,35 +1218,46 @@ fn rows_renewal_grant(v: &Vectors, r: &mut Rows) -> Result {
         r,
         "E01",
         "grantee account anchor",
-        check(&with_grantee(&|c| c.grantee.account_anchor.push('x'))?),
+        check(&with_grantee(&|c| {
+            c.audience.device_mut().expect("test: device grant audience").account_anchor.push('x');
+        })?),
         who,
     );
     row(
         r,
         "E02",
         "grantee device id",
-        check(&with_grantee(&|c| c.grantee.device_id.push('x'))?),
+        check(&with_grantee(&|c| {
+            c.audience.device_mut().expect("test: device grant audience").device_id.push('x');
+        })?),
         who,
     );
     row(
         r,
         "E03",
         "grantee device epoch",
-        check(&with_grantee(&|c| c.grantee.device_epoch += 1)?),
+        check(&with_grantee(&|c| {
+            c.audience.device_mut().expect("test: device grant audience").device_epoch += 1;
+        })?),
         who,
     );
     row(
         r,
         "E04",
         "grantee signing key",
-        check(&with_grantee(&|c| c.grantee.signing_public_key[0] ^= 1)?),
+        check(&with_grantee(&|c| {
+            c.audience.device_mut().expect("test: device grant audience").signing_public_key[0] ^=
+                1;
+        })?),
         who,
     );
     row(
         r,
         "E05",
         "grantee home node",
-        check(&with_grantee(&|c| c.grantee.home_node_id.push('x'))?),
+        check(&with_grantee(&|c| {
+            c.audience.device_mut().expect("test: device grant audience").home_node_id.push('x');
+        })?),
         who,
     );
     rows_renewal_audience(v, r)?;
@@ -1288,7 +1300,7 @@ fn rows_renewal_grant(v: &Vectors, r: &mut Rows) -> Result {
 fn rows_renewal_audience(v: &Vectors, r: &mut Rows) -> Result {
     let owner = ed25519_dalek::SigningKey::from_bytes(&[81; 32]);
     let base = signed_grant(v.grant.grant().clone(), &owner)?;
-    let requester = base.grant().grantee.clone();
+    let requester = base.grant().audience.device().expect("test: device grant audience").clone();
     let now = 1_700_000_001;
     let source = v.renew.audience.clone();
     let relay = v.target.audience.clone();

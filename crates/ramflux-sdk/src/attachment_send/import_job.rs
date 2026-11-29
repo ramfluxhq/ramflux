@@ -119,10 +119,11 @@ pub(crate) fn open_entry(
         device_id: importer.device_id.to_owned(),
         device_epoch: importer.device_epoch,
     };
+    let device_audience = g.device_grantee().map_err(|_| Refusal::new(CODE_NOT_GRANTEE))?;
     let grantee = DeviceTarget {
-        account_anchor: g.grantee.account_anchor.clone(),
-        device_id: g.grantee.device_id.clone(),
-        device_epoch: g.grantee.device_epoch,
+        account_anchor: device_audience.account_anchor.clone(),
+        device_id: device_audience.device_id.clone(),
+        device_epoch: device_audience.device_epoch,
     };
     let recipient = DeviceTarget {
         account_anchor: slot.recipient.account_anchor.clone(),
@@ -242,6 +243,8 @@ pub(super) fn fetch_segment(
     while offset < total {
         let length = (total - offset).min(u64::from(NETWORK_CHUNK));
         let call = ReadCall {
+            operation: ramflux_protocol::attachment_wire::AttachmentReadOperation::Get,
+            reader: None,
             capability: &opened.capability,
             object_id: &opened.object_id,
             manifest_hash: &opened.relay_hash,

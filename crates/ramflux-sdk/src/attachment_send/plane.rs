@@ -29,12 +29,20 @@ pub(crate) struct RetireCall<'a> {
 
 /// One ciphertext range. The caller already checked that it is the grantee.
 pub(crate) struct ReadCall<'a> {
+    pub operation: ramflux_protocol::attachment_wire::AttachmentReadOperation,
+    pub reader: Option<OpaqueReader<'a>>,
     pub capability: &'a [u8],
     pub object_id: &'a [u8; 32],
     pub manifest_hash: &'a [u8; 32],
     pub index: u64,
     pub offset: u64,
     pub length: u64,
+}
+
+/// An MLS-protected per-post reader key and its verified source receipt ceiling.
+pub(crate) struct OpaqueReader<'a> {
+    pub key: &'a ed25519_dalek::SigningKey,
+    pub expires_at: u64,
 }
 
 /// # Errors
@@ -74,11 +82,20 @@ pub(crate) fn read_bounded(call: &ReadCall<'_>) -> Result<(), Refusal> {
     {
         return Err(Refusal::new(CODE_LAYOUT_INVALID));
     }
-    if call.length == 0
-        || call.length > 524_288
-        || call.offset.saturating_add(call.length)
-            > u64::from(ramflux_protocol::large_attachment::SEGMENT_BYTES)
-    {
+    if matches!(
+        call.operation,
+        ramflux_protocol::attachment_wire::AttachmentReadOperation::Get
+            | ramflux_protocol::attachment_wire::AttachmentReadOperation::Renew
+    ) {
+        if call.length == 0
+            || call.length > 524_288
+            || call.offset.checked_add(call.length).is_none_or(|end| {
+                end > u64::from(ramflux_protocol::large_attachment::SEGMENT_BYTES)
+            })
+        {
+            return Err(Refusal::new(CODE_STREAM_OFFSET));
+        }
+    } else if call.offset != 0 || call.length != 0 {
         return Err(Refusal::new(CODE_STREAM_OFFSET));
     }
     Ok(())
