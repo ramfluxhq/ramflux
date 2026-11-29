@@ -71,6 +71,9 @@ pub(crate) async fn dispatch_account_bus_request(
             // Only native custody accounts exist; any other id is unknown.
             Err(super::super::account_local::missing())
         }
+        "account.presence.note" => {
+            crate::bus::dispatch::notification_class::dispatch(request, state)
+        }
         "account.passphrase.rotate" => {
             let account_id = request_account_id(request)?.to_owned();
             let mut body: LocalBusAccountPassphraseRotateRequest = account_request(&request.body)?;

@@ -19,6 +19,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::SdkError;
+#[cfg(feature = "c-abi")]
+use crate::bus::account_runtime::attachment_sends::ImportResume;
 use crate::bus::account_runtime::attachment_sends::ParkedImport;
 use crate::bus::daemon::LocalBusDispatchResult;
 use crate::bus::dispatch::local_bus_ok;
@@ -122,6 +124,14 @@ pub(crate) fn begin(
     account: &mut crate::bus::state::LocalBusAccountState,
     request: &LocalBusFrame,
 ) -> Result<LocalBusDispatchResult, SdkError> {
+    begin_with_pause(account, request, false)
+}
+
+fn begin_with_pause(
+    account: &mut crate::bus::state::LocalBusAccountState,
+    request: &LocalBusFrame,
+    paused: bool,
+) -> Result<LocalBusDispatchResult, SdkError> {
     let body: BeginBody = serde_json::from_value(request.body.clone())?;
     let id = request_account_id(request)?.to_owned();
     super::retire::barrier(&account.client, &body.message_id)?;
@@ -163,6 +173,7 @@ pub(crate) fn begin(
         plane: plane.as_ref(),
         prior: resumed.as_ref(),
     })?;
+    job.paused.store(paused, Ordering::Release);
     let fresh = resumed.is_none().then_some((body.operation_id.as_str(), fingerprint.as_str()));
     if let Err(error) = admit_record(&account.client, &record, fresh) {
         job.invalidate();
@@ -196,10 +207,96 @@ pub(crate) fn begin(
         return Err(refusal.into());
     }
     // The worker runs off the actor; the actor serves its journal calls until it stops.
-    account.attachment_send.import =
-        Some(ParkedImport { import_id: import_id.clone(), calls, done: done_rx, stop });
+    account.attachment_send.import = Some(ParkedImport {
+        import_id: import_id.clone(),
+        calls,
+        done: done_rx,
+        stop,
+        #[cfg(feature = "c-abi")]
+        resume: import_resume(
+            Arc::clone(&job),
+            request.clone(),
+            import_id.clone(),
+            matches!(&job.range, import_job::RangeKey::Remote { .. }),
+        ),
+    });
     let (state, through) = progress_of(&job);
     Ok(local_bus_ok(view(&import_id, generation, state, through, length, expires_at)))
+}
+
+/// Retires a stopped in-memory handle without deleting its durable ciphertext cache.
+/// Called only after its streaming code has returned, or after its completion barrier.
+#[cfg(feature = "c-abi")]
+fn detach_preserving_cache(import_id: &str, job: &Arc<Job>) -> Result<(), Refusal> {
+    {
+        let mut table = jobs().lock().map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+        if table.get(import_id).is_some_and(|current| !Arc::ptr_eq(current, job)) {
+            return Err(Refusal::new(CODE_CANCELLED));
+        }
+        table.remove(import_id);
+    }
+    job.release();
+    let registration = job.privacy.lock().map_err(|_| Refusal::new(CODE_SEAL_FAILED))?.take();
+    drop(registration);
+    Ok(())
+}
+
+#[cfg(feature = "c-abi")]
+fn import_resume(
+    job: Arc<Job>,
+    request: LocalBusFrame,
+    import_id: String,
+    needs_network: bool,
+) -> ImportResume {
+    let waiting = Arc::clone(&job);
+    ImportResume {
+        ready: Box::new(move |account| {
+            if waiting.ready.load(Ordering::Acquire)
+                || bus::unix_now().map_or(true, |now| waiting.dead(now))
+            {
+                return true;
+            }
+            !needs_network
+                || account.client.attachment_plane.is_some()
+                || account.connection.as_ref().is_some_and(|connection| {
+                    connection.snapshot().state
+                        == crate::bus::connection_manager::NetworkingState::Live
+                })
+        }),
+        run: Box::new(move |account| {
+            let result = (|| {
+                let Some(account) = account else {
+                    return detach_preserving_cache(&import_id, &job).map_err(SdkError::from);
+                };
+                gate(&account.client, &job)?;
+                let body: BeginBody = serde_json::from_value(request.body.clone())?;
+                let db = account.client.account_db()?;
+                let binding = import_journal::load_binding(db, &body.operation_id)?
+                    .ok_or(Refusal::new(CODE_CANCELLED))?;
+                if binding.import_id != import_id {
+                    return Err(Refusal::new(CODE_DUPLICATE).into());
+                }
+                let record = import_journal::load_record(db, &import_id)?
+                    .ok_or(Refusal::new(CODE_CANCELLED))?;
+                if record.generation != job.generation {
+                    return Err(Refusal::new(CODE_STALE_GENERATION).into());
+                }
+                import_journal::admissible(&record, bus::unix_now()?)?;
+                let paused = job.paused.load(Ordering::Acquire);
+                detach_preserving_cache(&import_id, &job)?;
+                // The original binding supplies the same ID, generation, expiry, and verified bitmap.
+                // Admission reopens the grant from the authorized message instead of retaining its key.
+                begin_with_pause(account, &request, paused).map(|_| ())
+            })();
+            if result.is_err() {
+                if bus::unix_now().is_ok_and(|now| job.dead(now)) {
+                    job.invalidate();
+                }
+                let _ = detach_preserving_cache(&import_id, &job);
+            }
+            result
+        }),
+    }
 }
 
 /// What `begin` resolves to: the live handle of a resumed import, or the admission to make.
@@ -429,19 +526,16 @@ struct Task {
 
 impl Task {
     fn run(self) {
-        let Self { job, source, plane, ledger, done: _done } = self;
+        let Self { job, source, plane, ledger, done } = self;
         let result = stream(&job, &source, plane.as_deref(), &ledger);
-        // `_done` is released only when this function returns, after the final settle: the actor
-        // serves the journal calls until then. Releasing it earlier drops the final write and
-        // fails a finished download.
         match result.and_then(|()| ledger.settle(ImportPhase::Ready, None)) {
             Ok(()) => job.ready.store(true, Ordering::Release),
+            Err(_)
+                if job.stop.load(Ordering::Acquire) && !job.cancelled.load(Ordering::Acquire) =>
+            {
+                // The stopped handle and its cache reservation remain counted until resume/release.
+            }
             Err(refusal) => {
-                // Shutdown keeps the Pending record and the verified cache for a same-operation resume.
-                if job.stop.load(Ordering::Acquire) && !job.cancelled.load(Ordering::Acquire) {
-                    return;
-                }
-                // A cancel already wrote its terminal record; only a real failure is recorded.
                 if !job.cancelled.load(Ordering::Acquire) && refusal.code != CODE_CANCELLED {
                     let _ = ledger.settle(ImportPhase::Failed, Some(refusal.code));
                 }
@@ -450,6 +544,9 @@ impl Task {
                 job.release();
             }
         }
+        // Completion is a descriptor-close barrier, including the recovered source's DB reader.
+        drop((source, plane, ledger, job));
+        let _ = done.send(());
     }
 }
 
