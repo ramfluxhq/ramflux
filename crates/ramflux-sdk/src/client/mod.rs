@@ -164,6 +164,7 @@ pub struct RamfluxClient {
     pub(crate) attachment_plane: Option<std::sync::Arc<dyn crate::attachment_send::Plane>>,
     /// Set only while one attachment message is being authored; binds its grants to the id.
     pub(crate) attachment_binding: Option<crate::attachment_send::Binding>,
+    pub(crate) conversation_send: Option<crate::attachment_send::send_reconcile::Context>,
     pub(crate) mcp_registry: McpRegistry,
     #[cfg(test)]
     pub(crate) native_bus_fixture: Option<Box<native_test_support::bus::Material>>,
@@ -208,6 +209,7 @@ impl Default for RamfluxClient {
             object_store: ObjectStore::new(),
             attachment_plane: None,
             attachment_binding: None,
+            conversation_send: None,
             mcp_registry: McpRegistry::new(),
         }
     }

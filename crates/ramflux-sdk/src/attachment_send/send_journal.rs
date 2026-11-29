@@ -44,6 +44,22 @@ pub(crate) struct SendRecord {
     /// An owner pause is a separate `UserPause` row and is not cleared here.
     #[serde(default)]
     pub(crate) paused: bool,
+    pub(crate) client_message_id: String,
+    pub(crate) conversation_id: String,
+    pub(crate) prepare_ids: Vec<String>,
+    pub(crate) message_id: Option<String>,
+    pub(crate) deliveries: Vec<SendDelivery>,
+    pub(crate) cancelled: bool,
+    pub(crate) response: Option<serde_json::Value>,
+}
+
+/// A target's last durable submission attempt. Failed attempts may have remote effects.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct SendDelivery {
+    pub(crate) target: String,
+    pub(crate) recipient_principal_commitment: Option<String>,
+    pub(crate) state: String,
+    pub(crate) error_code: Option<String>,
 }
 
 impl SendRecord {
@@ -56,6 +72,13 @@ impl SendRecord {
             completed_at: None,
             phase: SendPhase::Reserved,
             paused: false,
+            client_message_id: String::new(),
+            conversation_id: String::new(),
+            prepare_ids: Vec::new(),
+            message_id: None,
+            deliveries: Vec::new(),
+            cancelled: false,
+            response: None,
         }
     }
 }
