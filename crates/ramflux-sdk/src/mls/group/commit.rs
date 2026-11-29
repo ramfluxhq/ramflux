@@ -58,6 +58,30 @@ pub(crate) fn require_member(group: &GroupRow) -> Result<(), SdkError> {
     }
 }
 
+/// `left` after this account's own leave, `removed` after removal or ban.
+/// A current member returns `None`.
+#[must_use]
+pub(crate) fn departure_state(group: &GroupRow) -> Option<&'static str> {
+    departure_label(group.member, group.removed)
+}
+
+#[must_use]
+pub(crate) fn departure_label(member: bool, removed: bool) -> Option<&'static str> {
+    if removed {
+        Some("removed")
+    } else if !member {
+        Some("left")
+    } else {
+        None
+    }
+}
+
+/// A departed account keeps committed rows only through the leave or removal log position.
+#[must_use]
+pub(crate) fn keep_history_seq(departed: bool, seq: u64, floor: u64, cap: u64) -> bool {
+    seq >= floor && (!departed || seq <= cap)
+}
+
 pub(crate) fn remember_outbox(
     store: &Store,
     group: &GroupRow,
@@ -989,4 +1013,25 @@ pub(super) async fn publish_state(
     let result = submit(parts, group, &bytes, "commit", now_ms).await?;
     parts.store.clear_outbox(&group.group_id)?;
     Ok(result.log_seq)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{departure_label, keep_history_seq};
+
+    #[test]
+    fn left_and_removed_are_distinct_and_a_member_is_neither() {
+        assert_eq!(departure_label(false, false), Some("left"));
+        assert_eq!(departure_label(false, true), Some("removed"));
+        assert_eq!(departure_label(true, true), Some("removed"), "test: a ban is removal");
+        assert_eq!(departure_label(true, false), None);
+    }
+
+    #[test]
+    fn departed_history_stops_at_the_leave_position() {
+        assert!(keep_history_seq(true, 4, 1, 4), "test: the leave row stays");
+        assert!(!keep_history_seq(true, 5, 1, 4), "test: a later row is hidden");
+        assert!(!keep_history_seq(true, 0, 1, 4), "test: a row under the floor is hidden");
+        assert!(keep_history_seq(false, 9, 1, 4), "test: a current member is not capped");
+    }
 }
