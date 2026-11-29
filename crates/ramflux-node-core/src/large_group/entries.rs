@@ -114,7 +114,7 @@ impl Cx<'_> {
         // 2: authorisation.
         let signer = self.authorize_entry(&gid, &mut head, env)?;
         head.require_active()?;
-        self.check_prefix(&gid, &head, env)?;
+        Self::check_prefix(&gid, &head, env)?;
         // 3: outer header and kind; 4: epoch rule.
         let mls = self.mls_bytes(&gid, env)?;
         let outer = check_outer_header(&env.header, mls.bytes())?;
@@ -200,10 +200,10 @@ impl Cx<'_> {
             }
             EnvAuth::AdminSig(sig) => {
                 for p in self.admin_set(gid)? {
-                    if verify_envelope_sig(&p, &env.header, &env.payload, sig).is_ok() {
-                        if self.pset(gid, &p)?.is_some_and(|row| !row.leaving) {
-                            return Ok(Signer::Admin(p));
-                        }
+                    if verify_envelope_sig(&p, &env.header, &env.payload, sig).is_ok()
+                        && self.pset(gid, &p)?.is_some_and(|row| !row.leaving)
+                    {
+                        return Ok(Signer::Admin(p));
                     }
                 }
                 Err(LgRefusal::Unauthorized)

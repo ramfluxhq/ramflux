@@ -374,29 +374,6 @@ impl Cx<'_> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_stale_join_key_answers_with_the_current_key() {
-        let current = [7_u8; 32];
-        let current_id = *blake3::hash(&current).as_bytes();
-        assert_eq!(join_key_check(&current, &current_id), Ok(()), "the current key passes");
-        let old_id = *blake3::hash(&[6_u8; 32]).as_bytes();
-        assert_eq!(
-            join_key_check(&current, &old_id),
-            Err(LgRefusal::JoinKeyStale { join_pk: current }),
-            "a retired key id gets the current join key"
-        );
-        assert_eq!(
-            join_key_check(&current, &current).map_err(|refusal| refusal.code()),
-            Err("join_key_stale"),
-            "the id is the hash of the key, never the key"
-        );
-    }
-}
-
 fn pending_view(p: [u8; 32], queue: u8, row: JoinRow) -> PendingJoin {
     PendingJoin {
         p,
@@ -424,7 +401,7 @@ impl Cx<'_> {
             let Some((last, _)) = rows.last() else {
                 break;
             };
-            start = last.clone();
+            start.clone_from(last);
             start.push(0);
             for (k, bytes) in rows {
                 let row = JoinRow::decode(&bytes)?;
@@ -442,5 +419,28 @@ impl Cx<'_> {
             }
         }
         Ok(found)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stale_join_key_answers_with_the_current_key() {
+        let current = [7_u8; 32];
+        let current_id = *blake3::hash(&current).as_bytes();
+        assert_eq!(join_key_check(&current, &current_id), Ok(()), "the current key passes");
+        let old_id = *blake3::hash(&[6_u8; 32]).as_bytes();
+        assert_eq!(
+            join_key_check(&current, &old_id),
+            Err(LgRefusal::JoinKeyStale { join_pk: current }),
+            "a retired key id gets the current join key"
+        );
+        assert_eq!(
+            join_key_check(&current, &current).map_err(|refusal| refusal.code()),
+            Err("join_key_stale"),
+            "the id is the hash of the key, never the key"
+        );
     }
 }

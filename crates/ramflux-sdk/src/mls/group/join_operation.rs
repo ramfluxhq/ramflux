@@ -124,23 +124,18 @@ impl GroupEngine<'_> {
             operations.push(operation.to_owned());
             store.write(INTENTS, &link_key, &operations)?;
         }
-        let outcome = match tokio::time::timeout(
+        let attempt = tokio::time::timeout(
             std::time::Duration::from_millis(deadline - current),
             self.join_invite(link, now),
         )
-        .await
-        {
-            Ok(outcome) => outcome?,
-            Err(_) => {
-                let row =
-                    store.pending()?.into_iter().find(|r| r.link == link).ok_or_else(|| {
-                        host::fail(
-                            "operation_pending",
-                            "join submission interrupted; retry same operation",
-                        )
-                    })?;
-                join::pending_outcome(&row)
-            }
+        .await;
+        let outcome = if let Ok(outcome) = attempt {
+            outcome?
+        } else {
+            let row = store.pending()?.into_iter().find(|r| r.link == link).ok_or_else(|| {
+                host::fail("operation_pending", "join submission interrupted; retry same operation")
+            })?;
+            join::pending_outcome(&row)
         };
         if !matches!(outcome, JoinOutcome::Pending { .. }) {
             store.remove(INTENTS, &link_key)?;

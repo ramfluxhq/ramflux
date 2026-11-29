@@ -267,7 +267,7 @@ pub(super) fn has_outgoing(store: &Store, key: &[u8; 32]) -> Result<bool, SdkErr
 }
 
 impl GroupEngine<'_> {
-    pub(super) async fn forward_owner_command(
+    pub(super) fn forward_owner_command(
         &self,
         method: &str,
         body: &Value,
@@ -659,11 +659,11 @@ fn owner_reply(
     };
     match result {
         Ok(value) => {
-            reply.state = value
+            value
                 .get("state")
                 .and_then(Value::as_str)
                 .ok_or_else(|| invalid("owner result state"))?
-                .to_owned();
+                .clone_into(&mut reply.state);
             reply.log_seq = value.get("log_seq").and_then(Value::as_u64).unwrap_or(0);
             reply.epoch = value.get("epoch").and_then(Value::as_u64).unwrap_or(0);
             reply.appended_at = value.get("appended_at").and_then(Value::as_u64).unwrap_or(0);

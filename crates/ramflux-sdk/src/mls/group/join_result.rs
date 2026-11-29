@@ -503,10 +503,9 @@ impl GroupEngine<'_> {
         let op_key = blake3::hash(operation.as_bytes());
         if let Some(previous) =
             store.read::<String>("rf/lg/join-cancel-operations", op_key.as_bytes())?
+            && previous != request_id
         {
-            if previous != request_id {
-                return Err(host::fail("operation_conflict", "cancel operation input changed"));
-            }
+            return Err(host::fail("operation_conflict", "cancel operation input changed"));
         }
         if let Some(identity) =
             store.read::<[u8; 32]>("rf/lg/join-terminal-request", request_id.as_bytes())?

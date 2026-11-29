@@ -138,7 +138,7 @@ impl Cx<'_> {
         .encode())
     }
     fn require_join_admin(&self, gid: &[u8; 32], p: &[u8; 32]) -> LgResult<()> {
-        if self.admin_role(gid, p)?.is_none() || !self.pset(gid, p)?.is_some_and(|p| !p.leaving) {
+        if self.admin_role(gid, p)?.is_none() || self.pset(gid, p)?.is_none_or(|p| p.leaving) {
             return Err(LgRefusal::Forbidden);
         }
         Ok(())

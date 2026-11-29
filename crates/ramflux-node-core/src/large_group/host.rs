@@ -614,7 +614,7 @@ impl Cx<'_> {
                     return Err(LgRefusal::Unauthorized);
                 }
                 self.admin_role(gid, &req.p)?.ok_or(LgRefusal::Unauthorized)?;
-                if !self.pset(gid, &req.p)?.is_some_and(|member| !member.leaving) {
+                if self.pset(gid, &req.p)?.is_none_or(|member| member.leaving) {
                     return Err(LgRefusal::Unauthorized);
                 }
                 head.require_active()?;

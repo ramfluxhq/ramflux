@@ -59,7 +59,8 @@ impl GroupEngine<'_> {
             }
             saved
         } else {
-            self.events.borrow_mut().extend(super::apply::apply(&parts, group_id, now).await?);
+            let events = super::apply::apply(&parts, group_id, now).await?;
+            self.events.borrow_mut().extend(events);
             let group = commit::load_group(&store, group_id)?;
             super::ownership::require_active(&group)?;
             super::admin::require_admin(&group)?;
@@ -80,7 +81,8 @@ impl GroupEngine<'_> {
         };
         let group = commit::load_group(&store, group_id)?;
         if operation.submission.is_empty() {
-            self.events.borrow_mut().extend(super::apply::apply(&parts, group_id, now).await?);
+            let events = super::apply::apply(&parts, group_id, now).await?;
+            self.events.borrow_mut().extend(events);
             let current = commit::load_group(&store, group_id)?;
             prepare(&current, &mut operation)?;
             store.write(OPERATIONS, &key, &operation)?;

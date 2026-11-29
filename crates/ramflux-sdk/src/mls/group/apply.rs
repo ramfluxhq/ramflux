@@ -58,16 +58,15 @@ pub(crate) async fn apply(
             if let Some(reference) = entry.envelope.header.blob_ref {
                 entry.envelope.payload = fetch_blob(parts, &group, &reference, now_ms).await?;
             }
-            if apply_checked(parts, &mut group, &entry, now_ms, &mut events).is_err() {
-                if let Err(error) =
+            if apply_checked(parts, &mut group, &entry, now_ms, &mut events).is_err()
+                && let Err(error) =
                     retry_entry(parts, &mut group, &entry, now_ms, &mut events).await
-                {
-                    if page.closure.as_ref().is_some_and(|closure| closure.seq == entry.seq) {
-                        super::authority::terminal(parts, &mut group, &page)?;
-                        return Ok(events);
-                    }
-                    return Err(error);
+            {
+                if page.closure.as_ref().is_some_and(|closure| closure.seq == entry.seq) {
+                    super::authority::terminal(parts, &mut group, &page)?;
+                    return Ok(events);
                 }
+                return Err(error);
             }
             group.applied_seq = entry.seq;
             group.log_seq = page.last_seq;

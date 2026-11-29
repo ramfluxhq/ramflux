@@ -199,12 +199,12 @@ pub(super) fn transfer(
     let by = presentation::member(&old, group);
     let mut changes = Vec::new();
     for (subject, role) in [(&old, "admin"), (&new, "owner")] {
-        let mut changed = presentation::change(subject, group, "role_changed");
-        changed
+        let mut payload = presentation::change(subject, group, "role_changed");
+        payload
             .as_object_mut()
             .ok_or_else(|| rejected("transfer change object"))?
             .insert("role".to_owned(), json!(role));
-        changes.push(changed);
+        changes.push(payload);
     }
     advance(parts, group, entry, AuthorityChange::Transfer(*record.clone()))?;
     presentation::membership(parts.store, group, entry, &changes, Some(&by))
@@ -240,7 +240,7 @@ pub(super) fn dissolve(
     let mut history = parts.store.history(&group.group_id)?;
     for row in &mut history {
         if row.log_seq.is_none() && row.is_me && row.state == "pending" {
-            row.state = "failed".to_owned();
+            "failed".clone_into(&mut row.state);
             row.send = Some(json!({"state":"failed","reason":"group_dissolved"}));
             parts.store.queue_event(
                 &group.group_id,

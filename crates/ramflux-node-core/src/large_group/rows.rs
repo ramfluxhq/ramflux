@@ -261,11 +261,6 @@ impl HeadRow {
         let transfer_undo_role = dec.u8().map_err(bad)?;
         dec.finish().map_err(bad)?;
         Ok(Self {
-            authority_hash,
-            owner_p,
-            dissolved_seq,
-            closure,
-            transfer_undo_role,
             genesis,
             epoch,
             log_seq,
@@ -293,6 +288,11 @@ impl HeadRow {
             undo_removed,
             route_count,
             evals,
+            authority_hash,
+            owner_p,
+            dissolved_seq,
+            closure,
+            transfer_undo_role,
         })
     }
 }

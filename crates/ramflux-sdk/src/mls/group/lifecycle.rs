@@ -213,7 +213,7 @@ pub(super) fn persist_event(
     publication: Option<String>,
 ) -> Result<(), SdkError> {
     let encoded = serde_json::to_vec(event)?;
-    let identity = publication.map_or_else(|| blake3::hash(&encoded).to_hex().to_string(), |id| id);
+    let identity = publication.unwrap_or_else(|| blake3::hash(&encoded).to_hex().to_string());
     let key = format!("mls-group-event/{}/{}", event.group_id, identity);
     if client.account_db()?.load_actor_state::<JournaledEvent>(&key)?.is_some() {
         return Ok(());
