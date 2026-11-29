@@ -341,7 +341,7 @@ pub(super) const CONTACT_VERIFY_CAS_RESPONSE_TYPE: &str =
     "ramflux.message.v1.ContactSafetyVerifyResult";
 /// blake3 of the generated message descriptor set.
 pub(super) const CONTACT_VERIFY_CAS_DESCRIPTOR: &str =
-    "fabd913fb438e9731585b825c5ef39e4f042952d5731b8d77f8f030cc3a942d0";
+    "296ab9f5bcaa4dc6b5ca2811ae8baecf3e438c83eca8f9003a53b9504bb5eeb7";
 /// Immutable product commit whose tree contains this CAS policy and descriptor.
 pub(super) const CONTACT_VERIFY_CAS_PRODUCT_PIN: &str = "43bcbd863e836f07a08da22e0812e73f90bd9fea";
 
