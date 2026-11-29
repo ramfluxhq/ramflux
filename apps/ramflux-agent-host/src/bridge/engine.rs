@@ -4,7 +4,8 @@
 //! Engine integration; socket acknowledgements and RFD output have independent lifecycles.
 use super::{
     conn,
-    outbox::{Journal, State, Turn},
+    objects::Objects,
+    outbox::{Journal, State, Turn, TurnPhase},
     wire,
 };
 use crate::{
@@ -12,7 +13,7 @@ use crate::{
     EngineProvider, Error, Intent, Result,
 };
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::{collections::VecDeque, sync::Arc};
 
 pub struct BridgeEngine {
     config: BridgeConfig,
@@ -20,6 +21,7 @@ pub struct BridgeEngine {
     handed: Option<(String, String)>,
     restored: State,
     journal: Option<Arc<Journal>>,
+    objects: Option<Arc<Objects>>,
     sender: Option<Value>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -31,7 +33,6 @@ impl BridgeEngine {
             || account.is_empty()
             || account.len() > 256
             || wire::inert_text(account) != account
-           
         {
             return Err(Error::Config);
         }
@@ -41,6 +42,7 @@ impl BridgeEngine {
             handed: None,
             restored: State::new(account),
             journal: None,
+            objects: None,
             sender: None,
             task: None,
         })
@@ -48,15 +50,95 @@ impl BridgeEngine {
     fn journal(&self) -> Result<&Arc<Journal>> {
         self.journal.as_ref().ok_or(Error::State)
     }
-    fn identity(input: &ConversationInput<'_>) -> String {
+    pub(super) fn identity(input: &ConversationInput<'_>) -> Result<String> {
         let message = input.message_id;
         if !message.is_empty()
             && message.len() <= 126
             && message.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
         {
-            return format!("m.{message}");
+            return Ok(format!("m.{message}"));
         }
-        format!("m.{}", ramflux_protocol::hash_base64url("ramflux.agent.bridge.turn.v1", message.as_bytes()))
+        Ok(format!("m.{}", super::hash::sha256_hex(message.as_bytes())?))
+    }
+    /// The current account's private P-6 directory.
+    /// # Errors
+    /// Requires an attached checkpoint and an unchanged, private directory.
+    pub fn bridge_object_dir(&self) -> Result<&std::path::Path> {
+        let objects = self.objects.as_ref().ok_or(Error::State)?;
+        objects.validate()?;
+        Ok(objects.path())
+    }
+    /// Copy a P-6 object in bounded chunks into the attachment pipeline's staging destination.
+    /// The caller must discard staging on any error and commit it only after this succeeds.
+    /// # Errors
+    /// Rejects path segments, symlinks, non-files, foreign ownership and size or digest mismatches.
+    pub fn copy_bridge_object(
+        &self,
+        object_name: &str,
+        size: u64,
+        sha256: &str,
+        writer: &mut impl std::io::Write,
+    ) -> Result<()> {
+        self.objects.as_ref().ok_or(Error::State)?.copy_verified(object_name, size, sha256, writer)
+    }
+    fn stage_input(&mut self, input: &EngineInput<'_>, now_ms: u64) -> Result<Vec<EngineEvent>> {
+        if input.chat_kind == "group"
+            || input.conversation.text.len() > crate::config::MAX_TEXT_BYTES
+        {
+            return Err(Error::EngineRejected);
+        }
+        let mut sender = self.sender.take().ok_or(Error::Unauthorized)?;
+        let fields = sender.as_object_mut().ok_or(Error::State)?;
+        let timestamp =
+            fields.remove("timestamp_ms").and_then(|value| value.as_u64()).unwrap_or(now_ms);
+        fields.insert("display_name".into(), json!(input.sender_display_name));
+        let id = Self::identity(&input.conversation)?;
+        let conversation = input.conversation.conversation_id;
+        let message = input.conversation.message_id;
+        let idempotency = format!("rf:{}", id.strip_prefix("m.").ok_or(Error::State)?);
+        let request = wire::neutralize(json!({
+            "conversation_id":conversation,"message_id":message,"sender":sender,
+            "chat":{"conversation_id":conversation,"kind":"dm","member_count":2,"mentioned":input.chat_kind != "group" || input.mentioned},
+            "text":input.conversation.text,"timestamp_ms":timestamp,"turn_id":id,
+            "idempotency_key":idempotency,
+        }));
+        let key = State::key(conversation, &id);
+        self.journal()?.healthy()?;
+        self.journal()?.update(|state| {
+            if let Some(old) = state.turns.get(&key) {
+                return if old.conversation == conversation && old.message == message {
+                    Ok(())
+                } else {
+                    Err(Error::EngineRejected)
+                };
+            }
+            if let Some(old) = state.retired.get(&key) {
+                return if old.conversation == conversation {
+                    Ok(())
+                } else {
+                    Err(Error::EngineRejected)
+                };
+            }
+            state.next_input = state.next_input.checked_add(1).ok_or(Error::Storage)?;
+            state.turns.insert(
+                key,
+                Turn {
+                    id,
+                    ordinal: state.next_input,
+                    conversation: conversation.into(),
+                    message: message.into(),
+                    request,
+                    accepted: false,
+                    text: String::new(),
+                    outputs: VecDeque::new(),
+                    next_output: 0,
+                    phase: TurnPhase::Queued,
+                    saw_final: false,
+                },
+            );
+            Ok(())
+        })?;
+        Ok(Vec::new())
     }
     /// Stop the owned socket task and release its checkpoint reference.
     pub async fn shutdown(&mut self) {
@@ -76,14 +158,20 @@ impl Drop for BridgeEngine {
 impl EngineProvider for BridgeEngine {
     fn attach_checkpoint(&mut self, store: Arc<CheckpointStore>) -> Result<()> {
         tokio::runtime::Handle::try_current().map_err(|_| Error::State)?;
+        let objects = Arc::new(Objects::create(store.state_path(), &self.account)?);
         let journal = Arc::new(Journal::new(self.restored.clone(), store)?);
         self.task = Some(tokio::spawn(conn::run(
             self.config.clone(),
             self.account.clone(),
             Arc::clone(&journal),
+            Arc::clone(&objects),
         )));
+        self.objects = Some(objects);
         self.journal = Some(journal);
         Ok(())
+    }
+    fn is_bridge(&self) -> bool {
+        true
     }
     fn dm_text_only(&self) -> bool {
         true
@@ -100,58 +188,20 @@ impl EngineProvider for BridgeEngine {
     fn intents(&mut self, _input: &ConversationInput<'_>) -> Result<Vec<Intent>> {
         Err(Error::State)
     }
-    async fn submit(&mut self, input: EngineInput<'_>, now_ms: u64) -> Result<Vec<EngineEvent>> {
-        if input.chat_kind == "group"
-            || input.conversation.text.len() > crate::config::MAX_TEXT_BYTES
-        {
-            return Err(Error::EngineRejected);
-        }
-        let mut sender = self.sender.take().ok_or(Error::Unauthorized)?;
-        let fields = sender.as_object_mut().ok_or(Error::State)?;
-        let timestamp =
-            fields.remove("timestamp_ms").and_then(|value| value.as_u64()).unwrap_or(now_ms);
-        fields.insert("display_name".into(), json!(input.sender_display_name));
-        let id = Self::identity(&input.conversation);
-        let conversation = input.conversation.conversation_id;
-        let message = input.conversation.message_id;
-        let idempotency = format!("rf:{}", id.strip_prefix("m.").ok_or(Error::State)?);
-        let request = wire::neutralize(json!({
-            "conversation_id":conversation,"message_id":message,"sender":sender,
-            "chat":{"conversation_id":conversation,"kind":"dm","member_count":2,"mentioned":input.mentioned},
-            "text":input.conversation.text,"timestamp_ms":timestamp,"turn_id":id,
-            "idempotency_key":idempotency,
-        }));
-        self.journal()?.healthy()?;
-        self.journal()?
-            .update(|state| {
-                if let Some(old) = state.turns.get(&id) {
-                    return if old.conversation == conversation && old.message == message { Ok(()) } else { Err(Error::EngineRejected) };
-                }
-                if let Some(old) = state.retired.get(&id) {
-                    return if old.conversation == conversation { Ok(()) } else { Err(Error::EngineRejected) };
-                }
-                state.next_input = state.next_input.checked_add(1).ok_or(Error::Limit)?;
-                state.turns.insert(
-                    id,
-                    Turn {
-                        ordinal: state.next_input,
-                        conversation: conversation.into(),
-                        message: message.into(),
-                        request,
-                        accepted: false,
-                        started: false,
-                        lost: false,
-                        text: String::new(),
-                        outputs: Default::default(), next_output: 0, terminal: false, saw_final: false,
-                    },
-                );
-                Ok(())
-            })
-            ?;
-        Ok(Vec::new())
+    fn submit(
+        &mut self,
+        input: EngineInput<'_>,
+        now_ms: u64,
+    ) -> impl std::future::Future<Output = Result<Vec<EngineEvent>>> {
+        std::future::ready(self.stage_input(&input, now_ms))
     }
-    async fn poll(&mut self, _now_ms: u64) -> Result<Vec<EngineEvent>> {
-        Ok(self.journal()?.snapshot()?.events())
+    fn poll(
+        &mut self,
+        _now_ms: u64,
+    ) -> impl std::future::Future<Output = Result<Vec<EngineEvent>>> {
+        std::future::ready(
+            self.journal().and_then(|journal| journal.snapshot()).map(|state| state.events()),
+        )
     }
     fn restore(&mut self, state: Option<&Value>) -> Result<()> {
         if self.journal.is_some() {
@@ -186,12 +236,14 @@ impl EngineProvider for BridgeEngine {
         match event {
             EngineEvent::Intents { conversation_id, message_id, .. }
             | EngineEvent::VisibleFailure { conversation_id, message_id, .. } => {
-                {
-                if self.handed.as_ref().is_some_and(|(conversation, message)| conversation == conversation_id && message == message_id) {
+                if self.handed.as_ref().is_some_and(|(conversation, message)| {
+                    conversation == conversation_id && message == message_id
+                }) {
                     self.handed = None;
                     Ok(())
-                } else { self.journal()?.complete(conversation_id, message_id) }
-            }
+                } else {
+                    self.journal()?.complete(conversation_id, message_id)
+                }
             }
             EngineEvent::ApprovalRequired { .. } => Err(Error::State),
         }
@@ -199,10 +251,12 @@ impl EngineProvider for BridgeEngine {
     fn active_conversations(&self) -> Vec<String> {
         self.journal.as_ref().and_then(|journal| journal.conversations().ok()).unwrap_or_default()
     }
-    async fn cancel(&mut self, conversation: &str) -> Result<()> {
-        self.journal()?.update(|state| {
-            state.turns.retain(|_, turn| turn.conversation != conversation);
-            Ok(())
-        })
+    fn cancel(&mut self, conversation: &str) -> impl std::future::Future<Output = Result<()>> {
+        std::future::ready(self.journal().and_then(|journal| {
+            journal.update(|state| {
+                state.turns.retain(|_, turn| turn.conversation != conversation);
+                Ok(())
+            })
+        }))
     }
 }

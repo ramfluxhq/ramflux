@@ -4,7 +4,8 @@
 //! Bounded fake-peer unit fixtures for durable acknowledgement and reconnect ordering.
 use super::{
     BridgeEngine,
-    outbox::{Journal, State, Turn},
+    objects::Objects,
+    outbox::{Journal, State, Turn, TurnPhase},
     wire::{self, Frame, Id},
 };
 use crate::{
@@ -12,7 +13,7 @@ use crate::{
     EngineInput, EngineProvider, Error,
 };
 use serde_json::{Value, json};
-use std::{os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
+use std::{collections::VecDeque, os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncWriteExt, BufReader},
     net::{
@@ -22,7 +23,10 @@ use tokio::{
 };
 
 type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
+const OVERSIZE_CHUNK: [u8; 8192] = [b'x'; 8192];
 const TEST_DEADLINE: Duration = Duration::from_secs(20);
+const OVERLONG_MESSAGE_ID_BYTES: usize = 127;
+const MAX_HOST_REQUESTS: usize = 16;
 
 fn store()
 -> std::result::Result<(tempfile::TempDir, Arc<CheckpointStore>), Box<dyn std::error::Error>> {
@@ -32,17 +36,19 @@ fn store()
     store.save(&Checkpoint { account_id: "agent".into(), ..Checkpoint::default() })?;
     Ok((dir, store))
 }
-fn turn(request: Value) -> Turn {
+fn turn() -> Turn {
     Turn {
+        id: "m.input".into(),
         ordinal: 1,
         conversation: "dm".into(),
         message: "input".into(),
-        request,
+        request: json!({"conversation_id":"dm","message_id":"input","turn_id":"m.input"}),
         accepted: true,
-        started: false,
-        lost: false,
         text: String::new(),
-        outputs: Default::default(), next_output: 0, terminal: false, saw_final: false,
+        outputs: VecDeque::new(),
+        next_output: 0,
+        phase: TurnPhase::Queued,
+        saw_final: false,
     }
 }
 fn reply(key: &str, text: &str, final_: bool) -> Value {
@@ -70,18 +76,67 @@ async fn hello(
         Some(&json!("full")),
         "R1 must declare full as directed by the controller"
     );
-    send(writer, json!({"jsonrpc":"2.0","id":frame.id,"result":{"ok":true,"prx_version":"fixture","effective_autonomy":"full"}})).await?;
+    let object_dir = frame
+        .params
+        .as_ref()
+        .and_then(|params| params.get("object_dir"))
+        .and_then(Value::as_str)
+        .ok_or(Error::State)?;
+    let path = std::path::Path::new(object_dir);
+    assert!(
+        path.is_absolute(),
+        "object references must use the host-created absolute account directory"
+    );
+    let metadata = std::fs::symlink_metadata(path).map_err(|_| Error::State)?;
+    assert!(
+        metadata.is_dir() && metadata.permissions().mode() & 0o777 == 0o700,
+        "hello must advertise a real private directory, never a symlink"
+    );
+    send(writer, json!({"jsonrpc":"2.0","id":frame.id,"result":{"ok":true,"prx_version":"fixture","effective_autonomy":"full","capabilities":["bridge_v1","bridge_object_ref_v1"]}})).await?;
     let ping = read(reader).await?;
     assert_eq!(
         ping.method.as_deref(),
         Some("bridge.ping"),
-        "ping fences replay before new input publication"
+        "readiness ping precedes new input publication without fencing terminal statuses"
     );
     send(writer, json!({"jsonrpc":"2.0","id":ping.id,"result":{"ok":true}})).await
 }
 
 #[test]
 fn bridge_strict_frames_and_media_markers() -> TestResult {
+    let identity = |message_id| {
+        BridgeEngine::identity(&ConversationInput {
+            conversation_id: "dm",
+            message_id,
+            text: "question",
+        })
+    };
+    assert_eq!(
+        identity("native_id-1")?,
+        "m.native_id-1",
+        "native IDs must preserve their direct v2 identity"
+    );
+    assert_eq!(
+        identity("hello world")?,
+        "m.b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9",
+        "nonconforming IDs must use the independent SHA-256 hello-world vector"
+    );
+    assert_eq!(
+        identity(&"A".repeat(OVERLONG_MESSAGE_ID_BYTES))?,
+        "m.026134f6117e45a37c5c2dc2f330bdd274c6dc087526b91ecec4d6dac9bb7346",
+        "IDs beyond the 126-byte direct suffix must hash without truncation"
+    );
+    assert!(
+        matches!(Frame::parse(b"{"), Err(Error::BridgeRefused { code: -32700 })),
+        "malformed JSON must use the v1 parse-error code"
+    );
+    assert!(
+        matches!(
+            Frame::parse(br#"{"jsonrpc":"2.0","id":null,"result":{}}"#),
+            Err(Error::BridgeRefused { code: -32600 })
+        ),
+        "invalid envelopes must remain distinct from malformed JSON"
+    );
     for bytes in [
         br#"{"jsonrpc":"2.0","id":null,"result":{}}"#.as_slice(),
         br#"{"jsonrpc":"2.0","id":1,"result":{},"error":{"code":1,"message":"x"}}"#,
@@ -109,7 +164,7 @@ fn bridge_replay_conflict_and_snapshot_survive_restart() -> TestResult {
     let (_dir, store) = store()?;
     let mut state = State::new("agent");
     state.next_input = 1;
-    state.turns.insert("m.input".into(), turn(json!({})));
+    state.turns.insert(State::key("dm", "m.input"), turn());
     let journal = Journal::new(state, Arc::clone(&store))?;
     let first = reply("run:1", "first ", false);
     journal.receive("reply.text", &first)?;
@@ -134,7 +189,7 @@ fn bridge_replay_conflict_and_snapshot_survive_restart() -> TestResult {
         return Err("missing final reply".into());
     };
     assert!(
-        intents.as_slice() == &[crate::Intent::ReplyText("first last".into())],
+        intents.as_slice() == [crate::Intent::ReplyText("first last".into())],
         "restart and replay must produce one exact accumulated reply"
     );
     assert_eq!(
@@ -142,7 +197,10 @@ fn bridge_replay_conflict_and_snapshot_survive_restart() -> TestResult {
         Some(8),
         "background journal commits must preserve the runner cursor"
     );
-    resumed.receive("turn.status", &json!({"conversation_id":"dm","turn_id":"m.input","state":"done"}))?;
+    resumed.receive(
+        "turn.status",
+        &json!({"conversation_id":"dm","turn_id":"m.input","state":"done"}),
+    )?;
     let mut output = store.load()?;
     output.pending = Some(crate::checkpoint::Pending {
         seq: 8,
@@ -184,6 +242,8 @@ async fn bridge_socket_round_trip_and_host_restart_replay() -> TestResult {
         let config = BridgeConfig { socket: path, authorization: BridgeAuthorization::Full };
         let (first_tx, first_rx) = tokio::sync::oneshot::channel();
         let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+        let (recovered_tx, recovered_rx) = tokio::sync::oneshot::channel();
+        let (final_tx, final_rx) = tokio::sync::oneshot::channel();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
         let peer = tokio::spawn(async move {
@@ -199,28 +259,36 @@ async fn bridge_socket_round_trip_and_host_restart_replay() -> TestResult {
             send(&mut writer, json!({"jsonrpc":"2.0","id":input.id,"result":{"ok":true}})).await?;
             send(&mut writer, wire::request(&Id::String("prx-1".into()), "reply.text", reply("run:1", "one ", false))).await?;
             assert!(read(&mut reader).await?.result.is_some(), "partial reply must be journaled before acknowledgement");
-            first_tx.send(()).map_err(|_| Error::State)?;
+            first_tx.send(()).map_err(|()| Error::State)?;
             resume_rx.await.map_err(|_| Error::State)?;
             drop(writer); drop(reader);
             let (socket, _) = listener.accept().await.map_err(|_| Error::State)?;
             let (reader, mut writer) = socket.into_split();
             let mut reader = BufReader::new(reader);
             let greeting = read(&mut reader).await?;
-            send(&mut writer, json!({"jsonrpc":"2.0","id":greeting.id,"result":{"ok":true,"prx_version":"fixture","effective_autonomy":"full"}})).await?;
+            send(&mut writer, json!({"jsonrpc":"2.0","id":greeting.id,"result":{"ok":true,"prx_version":"fixture","effective_autonomy":"full","capabilities":["bridge_v1","bridge_object_ref_v1"]}})).await?;
             // Replay comes before the ping response: no accepted input may be resubmitted.
             send(&mut writer, wire::request(&Id::String("prx-1".into()), "reply.text", reply("run:1", "one ", false))).await?;
-            send(&mut writer, wire::request(&Id::String("prx-2".into()), "reply.text", reply("run:2", "two", true))).await?;
-            let mut replies = 0;
-            while replies < 2 {
+            let mut replay_acked = false;
+            let mut ping_acked = false;
+            while !replay_acked || !ping_acked {
                 let frame = read(&mut reader).await?;
                 if frame.method.as_deref() == Some("bridge.ping") {
                     send(&mut writer, json!({"jsonrpc":"2.0","id":frame.id,"result":{"ok":true}})).await?;
+                    ping_acked = true;
                 } else {
                     assert!(frame.method.is_none() && frame.result.is_some(), "accepted input must not be sent again after host restart");
-                    replies += 1;
+                    replay_acked = true;
                 }
             }
-            done_tx.send(()).map_err(|_| Error::State)?;
+            recovered_tx.send(()).map_err(|()| Error::State)?;
+            final_rx.await.map_err(|_| Error::State)?;
+            send(&mut writer, wire::request(&Id::String("prx-2".into()), "reply.text", reply("run:2", "two", true))).await?;
+            send(&mut writer, wire::request(&Id::String("lost".into()), "turn.status", json!({"conversation_id":"dm","turn_id":"m.input","state":"failed","error":{"code":"bridge_lost"}}))).await?;
+            for _ in 0..2 {
+                assert!(read(&mut reader).await?.result.is_some(), "P0 final reply and asynchronous terminal status must both receive results");
+            }
+            done_tx.send(()).map_err(|()| Error::State)?;
             stop_rx.await.map_err(|_| Error::State)?;
             Ok::<(), Error>(())
         });
@@ -235,14 +303,19 @@ async fn bridge_socket_round_trip_and_host_restart_replay() -> TestResult {
         drop(engine);
         let mut restarted = BridgeEngine::new(&config, "agent")?;
         restarted.restore(Some(&saved))?;
-        resume_tx.send(()).map_err(|_| "resume")?;
+        resume_tx.send(()).map_err(|()| "resume")?;
         restarted.attach_checkpoint(Arc::clone(&store))?;
+        recovered_rx.await?;
+        assert!(restarted.poll(2).await?.is_empty(), "a ping response must not invent a terminal failure before P0's asynchronous status arrives");
+        final_tx.send(()).map_err(|()| "release final")?;
         done_rx.await?;
         let events = restarted.poll(2).await?;
         let Some(EngineEvent::Intents { intents, .. }) = events.first() else { return Err("missing reply".into()) };
-        assert!(intents.as_slice() == &[crate::Intent::ReplyText("one two".into())], "replayed partial plus final must produce one complete reply");
+        assert!(intents.as_slice() == [crate::Intent::ReplyText("one two".into())], "replayed partial plus final must produce one complete reply");
+        for event in &events { restarted.acknowledge(event)?; }
+        assert!(restarted.poll(3).await?.is_empty(), "a completed replayed final must suppress the later bridge_lost notice");
         restarted.shutdown().await;
-        stop_tx.send(()).map_err(|_| "stop peer")?;
+        stop_tx.send(()).map_err(|()| "stop peer")?;
         peer.await??;
         Ok::<(), Box<dyn std::error::Error>>(())
     }).await??;
@@ -272,17 +345,21 @@ async fn bridge_framing_survives_cancelled_read_and_refuses_truncation() -> Test
 }
 
 #[test]
-fn bridge_configuration_excludes_dual_dialogue_engines() -> TestResult {
+fn bridge_configuration_excludes_dual_dialogue_engines() {
     let bridge = json!({"socket":"/private/run/bridge.sock","authorization":"full"});
     assert!(
         serde_json::from_value::<crate::EngineConfig>(json!({"bridge":bridge})).is_ok(),
         "the bridge configuration must be selectable"
     );
+    let prx = json!({"base_url":"http://127.0.0.1","token_file":"/private/token","session_scope":"per_conversation","request_timeout_s":30,"max_in_flight_per_conversation":1});
     assert!(
-        serde_json::from_value::<crate::EngineConfig>(json!({"bridge":bridge,"prx":{}})).is_err(),
+        serde_json::from_value::<crate::EngineConfig>(json!({"prx":prx})).is_ok(),
+        "the HTTP variant must also be valid alone"
+    );
+    assert!(
+        serde_json::from_value::<crate::EngineConfig>(json!({"bridge":bridge,"prx":prx})).is_err(),
         "one account must never have two active dialogue paths"
     );
-    Ok(())
 }
 
 #[tokio::test]
@@ -317,27 +394,49 @@ fn bridge_multiple_final_messages_close_only_on_terminal_status() -> TestResult 
     let (_dir, store) = store()?;
     let mut state = State::new("agent");
     state.next_input = 1;
-    state.turns.insert("m.input".into(), turn(json!({})));
+    state.turns.insert(State::key("dm", "m.input"), turn());
     let journal = Journal::new(state, Arc::clone(&store))?;
     journal.receive("reply.text", &reply("run:1", "notice", true))?;
     journal.receive("reply.surface", &json!({"conversation_id":"dm","turn_id":"m.input","idempotency_key":"run:2","surface_id":"final-m.input","content":{"text":"mirror"}}))?;
     journal.receive("reply.text", &reply("run:3", "answer", true))?;
-    assert!(!journal.snapshot()?.turns.get("m.input").ok_or("turn")?.terminal, "final text is one message, not a terminal turn status");
+    assert!(
+        !journal.snapshot()?.turns.get(&State::key("dm", "m.input")).ok_or("turn")?.is_terminal(),
+        "final text is one message, not a terminal turn status"
+    );
     let mut checkpoint = store.load()?;
     for (index, expected) in ["notice", "answer"].into_iter().enumerate() {
         let events = journal.snapshot()?.events();
-        let Some(EngineEvent::Intents { intents, .. }) = events.first() else { return Err("output missing".into()) };
-        assert!(intents.as_slice() == &[crate::Intent::ReplyText(expected.into())], "completed messages must preserve arrival order and suppress mirrored surfaces");
-        assert_eq!(journal.reply_index("dm", "input")?, index, "each final text needs its own stable RF operation id");
+        let Some(EngineEvent::Intents { intents, .. }) = events.first() else {
+            return Err("output missing".into());
+        };
+        assert!(
+            intents.as_slice() == [crate::Intent::ReplyText(expected.into())],
+            "completed messages must preserve arrival order and suppress mirrored surfaces"
+        );
+        assert_eq!(
+            journal.reply_index("dm", "input")?,
+            index,
+            "each final text needs its own stable RF operation id"
+        );
         checkpoint.pending = None;
         journal.handoff("dm", "input", &checkpoint)?;
     }
     journal.receive("turn.status", &json!({"conversation_id":"dm","turn_id":"m.input","state":"failed","error":{"code":"bridge_lost"}}))?;
     let events = journal.snapshot()?.events();
-    assert!(matches!(events.as_slice(), [EngineEvent::Intents { intents, .. }] if intents.is_empty()), "a completed text wins over late bridge_lost; no failure notice");
+    assert!(
+        matches!(events.as_slice(), [EngineEvent::Intents { intents, .. }] if intents.is_empty()),
+        "a completed text wins over late bridge_lost; no failure notice"
+    );
     journal.complete("dm", "input")?;
-    assert!(journal.snapshot()?.turns.is_empty(), "terminal status retires the turn after its outputs transfer");
+    assert!(
+        journal.snapshot()?.turns.is_empty(),
+        "terminal status retires the turn after its outputs transfer"
+    );
     journal.receive("reply.text", &reply("run:3", "answer", true))?;
+    journal.receive(
+        "turn.status",
+        &json!({"conversation_id":"dm","turn_id":"m.input","state":"done"}),
+    )?;
     assert!(journal.snapshot()?.events().is_empty(), "dedupe receipts survive terminal retirement");
     Ok(())
 }
@@ -350,18 +449,461 @@ async fn bridge_oversized_reply_drains_without_losing_next_frame() -> TestResult
         let mut framing = wire::Reader::default();
         let peer = tokio::spawn(async move {
             writer.write_all(b"{\"jsonrpc\":\"2.0\",\"params\":{\"text\":\"").await?;
-            const CHUNK: [u8; 8192] = [b'x'; 8192];
-            for _ in 0..(wire::MAX_FRAME / CHUNK.len() + 2) { writer.write_all(&CHUNK).await?; }
+            for _ in 0..(wire::MAX_FRAME / OVERSIZE_CHUNK.len() + 2) { writer.write_all(&OVERSIZE_CHUNK).await?; }
             writer.write_all(b"\",\"conversation_id\":\"dm\",\"turn_id\":\"m.input\"},\"id\":\"large\",\"method\":\"reply.text\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}\n").await?;
             Ok::<(), std::io::Error>(())
         });
         let wire::ReadFrame::Oversized(frame) = framing.read(&mut reader).await? else { return Err("oversized frame admitted".into()) };
         assert_eq!(frame.id, Id::String("large".into()), "late correlation id must survive skipped payload");
-        assert_eq!(frame.params.turn_id, "m.input", "oversize must retain scope for typed failure");
+        assert_eq!(frame.params.turn_id.as_deref(), Some("m.input"), "oversize must retain scope for typed failure");
         let wire::ReadFrame::Normal(bytes) = framing.read(&mut reader).await? else { return Err("normal frame lost".into()) };
         assert!(Frame::parse(&bytes).is_ok(), "draining an oversize must preserve the following frame");
         peer.await??;
         Ok::<(), Box<dyn std::error::Error>>(())
     }).await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn bridge_unknown_input_ack_retries_exact_body_and_accepts_duplicate() -> TestResult {
+    tokio::time::timeout(TEST_DEADLINE, async {
+        let (dir, store) = store()?;
+        let path = dir.path().join("bridge.sock");
+        let listener = UnixListener::bind(&path)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        let config = BridgeConfig { socket: path, authorization: BridgeAuthorization::Full };
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let peer = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.map_err(|_| Error::State)?;
+            let (reader, mut writer) = socket.into_split();
+            let mut reader = BufReader::new(reader);
+            hello(&mut reader, &mut writer).await?;
+            let first = read(&mut reader).await?;
+            assert_eq!(first.method.as_deref(), Some("inbound.message"), "fixture must lose an admission response, not a reply ACK");
+            let original = first.params.ok_or(Error::State)?;
+            assert_eq!(original.get("turn_id"), Some(&json!("m.input")), "native IDs must use the v2 turn namespace");
+            assert_eq!(original.get("idempotency_key"), Some(&json!("rf:input")), "input replay key must follow the v2 contract");
+            drop(reader); drop(writer); // Unknown ACK; causal socket EOF triggers reconnect backoff.
+            let (socket, _) = listener.accept().await.map_err(|_| Error::State)?;
+            let (reader, mut writer) = socket.into_split();
+            let mut reader = BufReader::new(reader);
+            hello(&mut reader, &mut writer).await?;
+            let retried = read(&mut reader).await?;
+            assert_eq!(retried.params, Some(original), "unknown ACK must retry exact stored metadata, message, turn and idempotency identities");
+            send(&mut writer, json!({"jsonrpc":"2.0","id":retried.id,"result":{"ok":true,"duplicate":true}})).await?;
+            send(&mut writer, wire::request(&Id::String("status".into()), "turn.status", json!({"conversation_id":"dm","turn_id":"m.input","state":"done"}))).await?;
+            assert!(read(&mut reader).await?.result.is_some(), "duplicate success must permit a normal terminal status ACK");
+            send(&mut writer, wire::request(&Id::String("future".into()), "future.extension", json!({}))).await?;
+            assert!(read(&mut reader).await?.result.is_some(), "P0 requires a result for every valid request, including unsupported extensions");
+            done_tx.send(()).map_err(|()| Error::State)?;
+            stop_rx.await.map_err(|_| Error::State)?;
+            Ok::<(), Error>(())
+        });
+        let mut engine = BridgeEngine::new(&config, "agent")?;
+        engine.attach_checkpoint(store)?;
+        engine.set_sender(json!({"principal_id":"human","device_id":"device","kind":"human","trust":"unverified","is_self":false}))?;
+        engine.submit(EngineInput { conversation: ConversationInput { conversation_id: "dm", message_id: "input", text: "question" }, sender_display_name: "Human", chat_kind: "direct", mentioned: false }, 1).await?;
+        done_rx.await?;
+        let events = engine.poll(2).await?;
+        assert!(matches!(events.as_slice(), [EngineEvent::Intents { intents, .. }] if intents.is_empty()), "duplicate:true must not create an already-accepted notice or a second model reply");
+        engine.shutdown().await;
+        stop_tx.send(()).map_err(|()| "stop peer")?;
+        peer.await??;
+        Ok::<(), Box<dyn std::error::Error>>(())
+    }).await??;
+    Ok(())
+}
+
+#[test]
+fn bridge_same_message_id_in_two_dms_keeps_reply_scope_separate() -> TestResult {
+    let (_dir, store) = store()?;
+    let mut state = State::new("agent");
+    state.next_input = 2;
+    state.turns.insert(State::key("dm", "m.input"), turn());
+    let mut second = turn();
+    second.conversation = "other-dm".into();
+    second.request["conversation_id"] = json!("other-dm");
+    second.ordinal = 2;
+    state.turns.insert(State::key("other-dm", "m.input"), second);
+    let journal = Journal::new(state, Arc::clone(&store))?;
+    journal.receive("reply.text", &reply("run:1", "first conversation", true))?;
+    let mut other = reply("other-run:1", "second conversation", true);
+    other["conversation_id"] = json!("other-dm");
+    journal.receive("reply.text", &other)?;
+    journal.receive("reply.text", &other)?;
+    let events = journal.snapshot()?.events();
+    assert_eq!(
+        events.len(),
+        2,
+        "reusing a native message id across conversations must preserve both turns"
+    );
+    assert!(
+        matches!(&events[0], EngineEvent::Intents { conversation_id, intents, .. } if conversation_id == "dm" && intents.as_slice() == [crate::Intent::ReplyText("first conversation".into())]),
+        "first reply must remain in its authorized conversation"
+    );
+    assert!(
+        matches!(&events[1], EngineEvent::Intents { conversation_id, intents, .. } if conversation_id == "other-dm" && intents.as_slice() == [crate::Intent::ReplyText("second conversation".into())]),
+        "other reply and replay dedupe must use the full conversation scope"
+    );
+    let saved = store.load()?.engine.ok_or("checkpoint")?;
+    assert_eq!(
+        State::restore(&saved, "agent")?.turns.len(),
+        2,
+        "scoped keys must remain valid after restart"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn bridge_unsupported_approval_cancels_without_claiming_a_human_decision() -> TestResult {
+    tokio::time::timeout(TEST_DEADLINE, async {
+        let (dir, store) = store()?;
+        let path = dir.path().join("bridge.sock");
+        let listener = UnixListener::bind(&path)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        let config = BridgeConfig { socket: path, authorization: BridgeAuthorization::Full };
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let peer = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.map_err(|_| Error::State)?;
+            let (reader, mut writer) = socket.into_split();
+            let mut reader = BufReader::new(reader);
+            hello(&mut reader, &mut writer).await?;
+            let input = read(&mut reader).await?;
+            send(&mut writer, json!({"jsonrpc":"2.0","id":input.id,"result":{"ok":true}})).await?;
+            send(&mut writer, wire::request(&Id::String("ask".into()), "approval.request", json!({"conversation_id":"dm","turn_id":"m.input","approval_id":"ask","tool_name":"tool","arguments_redacted":{},"args_hash":"redacted","risk":"high","expires_at_ms":null}))).await?;
+            assert!(read(&mut reader).await?.result.is_some(), "an unsupported approval ask still needs a durable transport result");
+            let cancel = read(&mut reader).await?;
+            assert_eq!(cancel.method.as_deref(), Some("turn.cancel"), "unsupported approval must stop the turn, never manufacture an approval.decision");
+            assert_eq!(cancel.params.as_ref().and_then(|value| value.get("turn_id")), Some(&json!("m.input")), "cancellation must target the initiating turn only");
+            send(&mut writer, json!({"jsonrpc":"2.0","id":cancel.id,"result":{"ok":true}})).await?;
+            send(&mut writer, wire::request(&Id::String("cancelled".into()), "turn.status", json!({"conversation_id":"dm","turn_id":"m.input","state":"failed","error":{"code":"cancelled"}}))).await?;
+            assert!(read(&mut reader).await?.result.is_some(), "the cancellation status must not leave PRX waiting");
+            done_tx.send(()).map_err(|()| Error::State)?;
+            stop_rx.await.map_err(|_| Error::State)?;
+            Ok::<(), Error>(())
+        });
+        let mut engine = BridgeEngine::new(&config, "agent")?;
+        engine.attach_checkpoint(store)?;
+        engine.set_sender(json!({"principal_id":"human","device_id":"device","kind":"human","trust":"unverified","is_self":false}))?;
+        engine.submit(EngineInput { conversation: ConversationInput { conversation_id: "dm", message_id: "input", text: "question" }, sender_display_name: "Human", chat_kind: "direct", mentioned: false }, 1).await?;
+        done_rx.await?;
+        let events = engine.poll(2).await?;
+        assert!(matches!(events.as_slice(), [EngineEvent::VisibleFailure { reason: crate::EngineFailure::Rejected, .. }]), "unsupported approval must yield one typed refusal, not an invented human grant or an indefinite wait");
+        for event in &events { engine.acknowledge(event)?; }
+        assert!(engine.poll(3).await?.is_empty(), "late cancellation status must not produce a second notice");
+        engine.shutdown().await;
+        stop_tx.send(()).map_err(|()| "stop peer")?;
+        peer.await??;
+        Ok::<(), Box<dyn std::error::Error>>(())
+    }).await??;
+    Ok(())
+}
+
+async fn await_peer_result(
+    reader: &mut BufReader<OwnedReadHalf>,
+    writer: &mut OwnedWriteHalf,
+    expected: &Id,
+) -> crate::Result<()> {
+    // At most sixteen host transport calls can precede a result on this connection.
+    for _ in 0..=MAX_HOST_REQUESTS {
+        let frame = read(reader).await?;
+        if frame.method.is_none() {
+            assert_eq!(&frame.id, expected, "result must acknowledge the exact PRX request");
+            assert_eq!(
+                frame.result,
+                Some(json!({})),
+                "each valid PRX request must receive an empty result, never an RPC error or no answer"
+            );
+            return Ok(());
+        }
+        match frame.method.as_deref() {
+            Some("inbound.message") => {} // Keep these admission ACKs unknown in the fixture.
+            Some("bridge.ping") => send(writer, wire::answer(&frame.id, None)).await?,
+            _ => return Err(Error::State),
+        }
+    }
+    Err(Error::Limit)
+}
+
+#[tokio::test]
+async fn bridge_restart_closes_only_started_known_admissions_after_later_turn_frame() -> TestResult
+{
+    tokio::time::timeout(TEST_DEADLINE, async {
+        let (dir, store) = store()?;
+        let path = dir.path().join("bridge.sock");
+        let listener = UnixListener::bind(&path)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        let mut state = State::new("agent");
+        state.next_input = 5;
+        for (ordinal, conversation, message, accepted, phase) in [
+            (1, "dm", "z-old", true, TurnPhase::Running),
+            (2, "dm", "queued", true, TurnPhase::Queued),
+            (3, "dm", "unknown", false, TurnPhase::Running),
+            (4, "other-dm", "other", true, TurnPhase::Running),
+            (5, "dm", "a-later", true, TurnPhase::Queued),
+        ] {
+            let id = format!("m.{message}");
+            let request = json!({"conversation_id":conversation,"message_id":message,"turn_id":id});
+            state.turns.insert(State::key(conversation, &id), Turn {
+                id, ordinal, conversation: conversation.into(), message: message.into(),
+                request, accepted, phase, ..turn()
+            });
+        }
+        let (first_tx, first_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let peer = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.map_err(|_| Error::State)?;
+            let (reader, mut writer) = socket.into_split();
+            let mut reader = BufReader::new(reader);
+            hello(&mut reader, &mut writer).await?;
+            let id = Id::String("later-frame".into());
+            send(&mut writer, wire::request(&id, "tool.event", json!({"conversation_id":"dm","turn_id":"m.a-later","state":"started"}))).await?;
+            await_peer_result(&mut reader, &mut writer, &id).await?;
+            first_tx.send(()).map_err(|()| Error::State)?;
+            release_rx.await.map_err(|_| Error::State)?;
+            let id = Id::String("authoritative-restart".into());
+            send(&mut writer, wire::request(&id, "turn.status", json!({"conversation_id":"other-dm","turn_id":"m.other","state":"failed","error":{"code":"prx_restarted"}}))).await?;
+            await_peer_result(&mut reader, &mut writer, &id).await?;
+            done_tx.send(()).map_err(|()| Error::State)?;
+            stop_rx.await.map_err(|_| Error::State)?;
+            Ok::<(), Error>(())
+        });
+        let config = BridgeConfig { socket: path, authorization: BridgeAuthorization::Full };
+        let mut engine = BridgeEngine::new(&config, "agent")?;
+        engine.restore(Some(&state.value()?))?;
+        engine.attach_checkpoint(Arc::clone(&store))?;
+        first_rx.await?;
+        let saved = State::restore(&store.load()?.engine.ok_or("journal")?, "agent")?;
+        for (conversation, message, terminal) in [
+            ("dm", "z-old", true), ("dm", "queued", false),
+            ("dm", "unknown", false), ("other-dm", "other", false),
+        ] {
+            assert_eq!(saved.turns.get(&State::key(conversation, &format!("m.{message}"))).ok_or("turn")?.is_terminal(), terminal, "only a pre-hello observed running, accepted turn in the same conversation may close");
+        }
+        assert!(matches!(engine.poll(1).await?.as_slice(), [EngineEvent::VisibleFailure { message_id, reason: crate::EngineFailure::PrxRestarted, .. }] if message_id == "z-old"), "later input order, not lexical turn ID order, must produce one typed orphan failure");
+        release_tx.send(()).map_err(|()| "release status")?;
+        done_rx.await?;
+        assert_eq!(engine.poll(2).await?.len(), 2, "an explicit PRX prx_restarted status must also produce its typed failure");
+        engine.shutdown().await;
+        stop_tx.send(()).map_err(|()| "stop peer")?;
+        peer.await??;
+        Ok::<(), Box<dyn std::error::Error>>(())
+    }).await??;
+    Ok(())
+}
+
+#[test]
+fn bridge_orphan_eligibility_tracks_new_observation_and_resolved_admission() -> TestResult {
+    let (_dir, store) = store()?;
+    let mut state = State::new("agent");
+    state.next_input = 3;
+    for (ordinal, message, accepted) in
+        [(1, "first", true), (2, "unknown", false), (3, "last", true)]
+    {
+        let id = format!("m.{message}");
+        state.turns.insert(
+            State::key("dm", &id),
+            Turn {
+                id: id.clone(),
+                ordinal,
+                message: message.into(),
+                accepted,
+                request: json!({"conversation_id":"dm","message_id":message,"turn_id":id}),
+                ..turn()
+            },
+        );
+    }
+    let journal = Journal::new(state, store)?;
+    journal.begin_recovery()?;
+    for id in ["m.first", "m.unknown", "m.last"] {
+        journal.receive("tool.event", &json!({"conversation_id":"dm","turn_id":id}))?;
+    }
+    let saved = journal.snapshot()?;
+    assert!(
+        saved.turns.get(&State::key("dm", "m.first")).ok_or("first")?.is_terminal(),
+        "a turn first observed after hello still qualifies once a later frame proves it orphaned"
+    );
+    assert!(
+        !saved.turns.get(&State::key("dm", "m.unknown")).ok_or("unknown")?.is_terminal(),
+        "an unresolved admission must remain retryable despite later frames"
+    );
+    journal.update(|state| {
+        state.turns.get_mut(&State::key("dm", "m.unknown")).ok_or(Error::State)?.accepted = true;
+        Ok(())
+    })?;
+    journal.receive("tool.event", &json!({"conversation_id":"dm","turn_id":"m.last"}))?;
+    assert!(
+        journal
+            .snapshot()?
+            .turns
+            .get(&State::key("dm", "m.unknown"))
+            .ok_or("resolved")?
+            .is_terminal(),
+        "after duplicate admission confirms success, a subsequent later frame may close the observed orphan without another reconnect"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn bridge_every_progress_request_gets_one_result_in_arrival_order() -> TestResult {
+    tokio::time::timeout(TEST_DEADLINE, async {
+        let (dir, store) = store()?;
+        let path = dir.path().join("bridge.sock");
+        let listener = UnixListener::bind(&path)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let peer = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.map_err(|_| Error::State)?;
+            let (reader, mut writer) = socket.into_split();
+            let mut reader = BufReader::new(reader);
+            hello(&mut reader, &mut writer).await?;
+            let input = read(&mut reader).await?;
+            send(&mut writer, json!({"jsonrpc":"2.0","id":input.id,"result":{"ok":true}})).await?;
+            let frames = [
+                ("turn.status", json!({"state":"started"})),
+                ("turn.status", json!({"state":"thinking"})),
+                ("reply.typing", json!({"on":true,"idempotency_key":"ack-run:1"})),
+                ("tool.event", json!({"state":"started","tool":"fixture"})),
+                ("reply.surface", json!({"surface_id":"mirror","idempotency_key":"ack-run:2"})),
+                ("reply.text", reply("ack-run:3", "one answer", true)),
+                ("turn.status", json!({"state":"done"})),
+                ("future.extension", json!({})),
+            ];
+            for (index, (method, mut params)) in frames.into_iter().enumerate() {
+                params["conversation_id"] = json!("dm");
+                params["turn_id"] = json!("m.input");
+                let id = Id::String(format!("ack-frame-{index}"));
+                send(&mut writer, wire::request(&id, method, params)).await?;
+                // PRX waits for this result before it is allowed to produce the next frame.
+                await_peer_result(&mut reader, &mut writer, &id).await?;
+            }
+            done_tx.send(()).map_err(|()| Error::State)?;
+            stop_rx.await.map_err(|_| Error::State)?;
+            Ok::<(), Error>(())
+        });
+        let config = BridgeConfig { socket: path, authorization: BridgeAuthorization::Full };
+        let mut engine = BridgeEngine::new(&config, "agent")?;
+        engine.attach_checkpoint(store)?;
+        engine.set_sender(json!({"principal_id":"human","device_id":"device","kind":"human","trust":"unverified","is_self":false}))?;
+        engine.submit(EngineInput { conversation: ConversationInput { conversation_id: "dm", message_id: "input", text: "question" }, sender_display_name: "Human", chat_kind: "direct", mentioned: false }, 1).await?;
+        done_rx.await?;
+        let events = engine.poll(2).await?;
+        assert!(matches!(events.as_slice(), [EngineEvent::Intents { intents, .. }] if intents.as_slice() == [crate::Intent::ReplyText("one answer".into())]), "ACK-only progress and mirror frames must never suppress or duplicate the final text");
+        for event in &events { engine.acknowledge(event)?; }
+        assert!(engine.poll(3).await?.is_empty(), "one result per frame must leave one retired user-visible answer");
+        engine.shutdown().await;
+        stop_tx.send(()).map_err(|()| "stop peer")?;
+        peer.await??;
+        Ok::<(), Box<dyn std::error::Error>>(())
+    }).await??;
+    Ok(())
+}
+
+#[test]
+fn bridge_object_names_are_anchored_and_verified_during_copy() -> TestResult {
+    const SAMPLE_BYTES: u64 = 11;
+    const SAMPLE_SHA: &str = "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9";
+    let (dir, _store) = store()?;
+    let objects = Objects::create(&dir.path().join("state.json"), "agent")?;
+    let other = Objects::create(&dir.path().join("state.json"), "other-agent")?;
+    assert_ne!(objects.path(), other.path(), "each account requires a distinct object namespace");
+    assert_eq!(
+        std::fs::metadata(objects.path())?.permissions().mode() & 0o777,
+        0o700,
+        "object directories must remain owner-only"
+    );
+    std::fs::write(objects.path().join("object"), b"hello world")?;
+    std::os::unix::fs::symlink(objects.path().join("object"), objects.path().join("link"))?;
+    std::fs::create_dir(objects.path().join("folder"))?;
+    let mut copied = Vec::new();
+    objects.copy_verified("object", SAMPLE_BYTES, SAMPLE_SHA, &mut copied)?;
+    assert_eq!(
+        copied, b"hello world",
+        "hash verification must cover the exact bytes written into staging"
+    );
+    for name in [
+        "",
+        ".",
+        "..",
+        "../object",
+        "dir/object",
+        "/object",
+        "bad\\object",
+        "bad\0object",
+        "link",
+        "folder",
+    ] {
+        assert!(
+            objects.copy_verified(name, SAMPLE_BYTES, SAMPLE_SHA, &mut std::io::sink()).is_err(),
+            "a peer name must never escape its directory or open a symlink/non-file"
+        );
+    }
+    assert!(
+        objects
+            .copy_verified(
+                "object",
+                SAMPLE_BYTES.saturating_add(1),
+                SAMPLE_SHA,
+                &mut std::io::sink()
+            )
+            .is_err(),
+        "size mismatch must fail before a caller commits staging"
+    );
+    assert!(
+        objects.copy_verified("object", SAMPLE_BYTES, "incorrect", &mut std::io::sink()).is_err(),
+        "digest mismatch must fail even when the file length matches"
+    );
+    Ok(())
+}
+
+#[test]
+fn bridge_object_directory_rejects_loose_permissions_and_symlink_roots() -> TestResult {
+    let (dir, _store) = store()?;
+    let path = dir.path().join("state.json");
+    let objects = Objects::create(&path, "agent")?;
+    assert_eq!(
+        Objects::create(&path, "agent")?.path(),
+        objects.path(),
+        "object namespace must remain stable across reconnects/restarts"
+    );
+    std::fs::set_permissions(objects.path(), std::fs::Permissions::from_mode(0o755))?;
+    assert!(
+        Objects::create(&path, "agent").is_err(),
+        "an existing loose object directory must be refused, not silently adopted"
+    );
+    std::fs::set_permissions(objects.path(), std::fs::Permissions::from_mode(0o700))?;
+    let (fresh, _fresh_store) = store()?;
+    std::os::unix::fs::symlink(dir.path(), fresh.path().join("bridge-objects"))?;
+    assert!(
+        Objects::create(&fresh.path().join("state.json"), "agent").is_err(),
+        "the shared object parent must not follow a symlink"
+    );
+    Ok(())
+}
+
+#[test]
+fn bridge_agent_update_cancellation_is_interruption_without_a_user_error() -> TestResult {
+    for code in ["cancelled", "turn_aborted"] {
+        let (_dir, store) = store()?;
+        let mut state = State::new("agent");
+        state.next_input = 1;
+        state.turns.insert(State::key("dm", "m.input"), turn());
+        let journal = Journal::new(state, store)?;
+        journal.receive("turn.status", &json!({"conversation_id":"dm","turn_id":"m.input","state":"failed","error":{"code":code}}))?;
+        assert!(
+            matches!(journal.snapshot()?.events().as_slice(), [EngineEvent::Intents { intents, .. }] if intents.is_empty()),
+            "agent-record socket restarts must retire interrupted work without an error message"
+        );
+        journal.complete("dm", "input")?;
+        assert!(
+            journal.snapshot()?.turns.is_empty(),
+            "an interrupted accepted turn must retire rather than become eligible for input resend"
+        );
+    }
     Ok(())
 }

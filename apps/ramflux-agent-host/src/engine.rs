@@ -18,6 +18,7 @@ use std::future::Future;
 /// Bounded failure classes safe to persist and show without provider diagnostics.
 pub enum EngineFailure {
     BridgeLost,
+    PrxRestarted,
     #[default]
     Rejected,
     Busy,
@@ -40,6 +41,9 @@ impl EngineFailure {
     #[must_use]
     pub fn reply(&self) -> Cow<'static, str> {
         match self {
+            Self::PrxRestarted => Cow::Borrowed(
+                "The agent engine restarted before the turn completed. [prx_restarted]",
+            ),
             Self::BridgeLost => Cow::Borrowed(
                 "The agent bridge disconnected before the turn completed. [bridge_lost]",
             ),
@@ -219,6 +223,10 @@ pub trait EngineProvider {
     fn attach_checkpoint(&mut self, _store: std::sync::Arc<crate::CheckpointStore>) -> Result<()> {
         Ok(())
     }
+    /// Whether this provider uses the independent bridge journal rather than HTTP job pacing.
+    fn is_bridge(&self) -> bool {
+        false
+    }
     /// Whether this provider accepts only authenticated direct text input.
     fn dm_text_only(&self) -> bool {
         false
@@ -232,7 +240,9 @@ pub trait EngineProvider {
     /// Stable output ordinal within one input turn.
     /// # Errors
     /// Returns a checkpoint error when the engine cannot read its output journal.
-    fn reply_index(&self, _conversation: &str, _message: &str) -> Result<usize> { Ok(0) }
+    fn reply_index(&self, _conversation: &str, _message: &str) -> Result<usize> {
+        Ok(0)
+    }
     /// Atomically transfer a durable engine event into the runner's exact write-ahead output.
     /// # Errors
     /// Returns a checkpoint failure; false requests the ordinary runner save path.

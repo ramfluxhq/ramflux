@@ -2,11 +2,14 @@
 // Copyright (c) 2026 Span Brain
 
 //! One supervised, account-scoped PRX dialogue connection and its durable reply journal.
+mod conn;
+mod diagnostics;
+mod engine;
+mod hash;
+mod objects;
+mod outbox;
 #[cfg(all(feature = "itest-bridge-tap", ramflux_itest, not(ramflux_production)))]
 mod tap;
-mod conn;
-mod engine;
-mod outbox;
 #[cfg(test)]
 mod tests;
 mod wire;
