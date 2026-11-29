@@ -29,6 +29,7 @@ enum PendingKind {
     Ping,
     Input(String),
     Cancel,
+    Lifecycle { key: String, deletes: bool },
 }
 struct Pending {
     kind: PendingKind,
@@ -198,6 +199,9 @@ async fn session(
                 if ready && pending.len() < 16 {
                     send_input(&mut writer, number, &mut pending, journal, diagnostics).await?;
                 }
+                if ready && pending.len() < 16 {
+                    send_lifecycle(&mut writer, number, &mut pending, journal).await?;
+                }
                 if ready && last_ping.elapsed() >= Duration::from_secs(10) && pending.len() < 16 {
                     request(&mut writer, number, &mut pending, "bridge.ping", json!({}), PendingKind::Ping).await?;
                     last_ping = Instant::now();
@@ -237,6 +241,29 @@ async fn send_input(
         )
         .await?;
         diagnostics.forwarded(id);
+    }
+    Ok(())
+}
+async fn send_lifecycle(
+    writer: &mut OwnedWriteHalf,
+    number: &mut u64,
+    pending: &mut BTreeMap<String, Pending>,
+    journal: &Journal,
+) -> Result<()> {
+    let next = journal.snapshot()?.lifecycle.into_iter().filter(|row| {
+        !row.accepted
+            && !pending.values().any(|item| matches!(&item.kind, PendingKind::Lifecycle { key, .. } if key == &row.key))
+    }).min_by_key(|row| row.ordinal);
+    if let Some(row) = next {
+        request(
+            writer,
+            number,
+            pending,
+            &row.method,
+            row.params,
+            PendingKind::Lifecycle { key: row.key, deletes: row.deletes },
+        )
+        .await?;
     }
     Ok(())
 }
@@ -377,7 +404,19 @@ async fn response(
             // P0 reports lost turns off the reader: a ping does not fence terminal statuses.
             return Ok(true);
         }
+        PendingKind::Lifecycle { key, deletes } => {
+            let done = if deletes {
+                body.get("erased") == Some(&Value::Bool(true))
+            } else {
+                body.get("ok") == Some(&Value::Bool(true))
+            };
+            if !done {
+                return Err(Error::EngineUnavailable);
+            }
+            journal.accept_lifecycle(&key)?;
+        }
         PendingKind::Input(turn) => {
+            // `{ok:true, duplicate:true}` is a stored receipt (PD-2): success, no second turn.
             if body.get("ok") != Some(&Value::Bool(true)) {
                 return Err(Error::EngineRejected);
             }

@@ -6,6 +6,7 @@ mod conn;
 mod diagnostics;
 mod engine;
 mod hash;
+pub(crate) mod map_in;
 mod objects;
 mod outbox;
 #[cfg(all(feature = "itest-bridge-tap", ramflux_itest, not(ramflux_production)))]

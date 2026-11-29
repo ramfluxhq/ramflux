@@ -89,11 +89,24 @@ pub(super) struct Retired {
 }
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub(super) struct Lifecycle {
+    pub key: String,
+    pub method: String,
+    pub params: Value,
+    pub ordinal: u64,
+    pub accepted: bool,
+    pub deletes: bool,
+    pub control_kind: String,
+}
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct State {
     pub schema: String,
     pub account: String,
     pub turns: BTreeMap<String, Turn>,
     pub next_input: u64,
+    pub lifecycle: VecDeque<Lifecycle>,
+    pub next_lifecycle: u64,
     receipts: VecDeque<Receipt>,
     terminal_requests: VecDeque<Receipt>,
     pub(super) retired: BTreeMap<String, Retired>,
@@ -111,6 +124,8 @@ impl State {
             account: account.into(),
             turns: BTreeMap::new(),
             next_input: 0,
+            lifecycle: VecDeque::new(),
+            next_lifecycle: 0,
             receipts: VecDeque::new(),
             terminal_requests: VecDeque::new(),
             retired: BTreeMap::new(),
@@ -118,10 +133,19 @@ impl State {
         }
     }
     pub(super) fn restore(value: &Value, account: &str) -> Result<Self> {
-        let state: Self = serde_json::from_value(value.clone()).map_err(|_| Error::State)?;
+        let mut state: Self = serde_json::from_value(value.clone()).map_err(|_| Error::State)?;
         if state.schema != SCHEMA || state.account != account {
             return Err(Error::State);
         }
+        if state.lifecycle.len() > 256 { return Err(Error::State); }
+        let mut highest = 0_u64;
+        for row in &state.lifecycle {
+            if row.key.is_empty() || row.key.len() > 256 || row.ordinal == 0
+                || !matches!(row.method.as_str(), "inbound.message_deleted" | "inbound.control")
+                || !row.params.is_object() { return Err(Error::State); }
+            highest = highest.max(row.ordinal);
+        }
+        state.next_lifecycle = state.next_lifecycle.max(highest);
         for (key, turn) in &state.turns {
             if *key != Self::key(&turn.conversation, &turn.id)
                 || turn.request.get("turn_id").and_then(Value::as_str) != Some(turn.id.as_str())
@@ -474,4 +498,66 @@ impl Journal {
             .and_then(|turn| turn.outputs.front())
             .map_or(0, |reply| reply.index))
     }
+    pub(super) fn enqueue_lifecycle(
+        &self,
+        method: &str,
+        params: Value,
+        key: String,
+        deletes: bool,
+        control_kind: &str,
+    ) -> Result<()> {
+        self.update(|state| {
+            if let Some(old) = state.lifecycle.iter().find(|row| row.key == key) {
+                return if old.method == method && old.params == params {
+                    Ok(())
+                } else {
+                    Err(Error::EngineRejected)
+                };
+            }
+            while state.lifecycle.len() >= 256 {
+                let Some(index) = state.lifecycle.iter().position(|row| row.accepted) else {
+                    return Err(Error::Limit);
+                };
+                state.lifecycle.remove(index);
+            }
+            state.next_lifecycle = state.next_lifecycle.checked_add(1).ok_or(Error::Limit)?;
+            state.lifecycle.push_back(Lifecycle {
+                key,
+                method: method.into(),
+                params,
+                ordinal: state.next_lifecycle,
+                accepted: false,
+                deletes,
+                control_kind: control_kind.into(),
+            });
+            Ok(())
+        })
+    }
+    pub(super) fn accept_lifecycle(&self, key: &str) -> Result<()> {
+        self.update(|state| {
+            let row = state.lifecycle.iter_mut().find(|row| row.key == key).ok_or(Error::State)?;
+            row.accepted = true;
+            Ok(())
+        })
+    }
+    pub(super) fn lifecycle_accepted(&self, key: &str) -> Result<bool> {
+        Ok(self.snapshot()?.lifecycle.iter().any(|row| row.key == key && row.accepted))
+    }
+    pub(super) fn needs_agent_online(&self) -> Result<bool> {
+        let state = self.snapshot()?;
+        let offline = state
+            .lifecycle
+            .iter()
+            .filter(|row| row.control_kind == "agent_offline")
+            .map(|row| row.ordinal)
+            .max();
+        let online = state
+            .lifecycle
+            .iter()
+            .filter(|row| row.control_kind == "agent_online")
+            .map(|row| row.ordinal)
+            .max();
+        Ok(offline.is_some_and(|off| online.is_none_or(|on| on < off)))
+    }
+
 }
