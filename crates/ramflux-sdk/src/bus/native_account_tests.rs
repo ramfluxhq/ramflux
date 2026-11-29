@@ -236,17 +236,40 @@ async fn next_networking_event(
     Ok(event)
 }
 
+async fn next_networking_frame(events: &mut LocalBusClient) -> Result<LocalBusFrame> {
+    // `account.session.changed` is delivered to every live connection, including one
+    // subscribed only to `account.networking.changed`.
+    for _ in 0..8 {
+        let event = tokio::time::timeout(Duration::from_secs(2), events.next_event()).await??;
+        if event.method == "account.session.changed" {
+            continue;
+        }
+        return Ok(event);
+    }
+    Err("account.networking.changed did not follow the session event".into())
+}
+
 async fn networking_batch(events: &mut LocalBusClient, count: usize) -> Result<Vec<LocalBusFrame>> {
     let mut batch = Vec::new();
     for _ in 0..count {
-        let event = tokio::time::timeout(Duration::from_secs(2), events.next_event()).await??;
+        let event = next_networking_frame(events).await?;
         assert_eq!(event.method, "account.networking.changed");
         batch.push(event);
     }
-    assert!(
-        tokio::time::timeout(Duration::from_millis(150), events.next_event()).await.is_err(),
-        "unexpected duplicate networking event"
-    );
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(150);
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(left, events.next_event()).await {
+            Err(_) => break,
+            Ok(Ok(event)) if event.method == "account.session.changed" => {}
+            Ok(other) => {
+                return Err(format!("unexpected duplicate networking event: {other:?}").into());
+            }
+        }
+    }
     Ok(batch)
 }
 
