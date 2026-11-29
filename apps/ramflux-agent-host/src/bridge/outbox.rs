@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Span Brain
 
 //! Shared checkpoint transactions: inbound receipts, ordered replies and exact output handoff.
-use super::wire;
+use super::{engine::attach, progress, surface, surface::StagedCard, wire};
 use crate::{Checkpoint, CheckpointStore, EngineEvent, EngineFailure, Error, Intent, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -22,6 +22,8 @@ pub(super) struct ReplyOutput {
     pub index: usize,
     pub text: String,
     pub failure: Option<EngineFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<StagedCard>,
 }
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -30,6 +32,7 @@ pub(super) enum TurnPhase {
     Running,
     Terminal,
 }
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Turn {
@@ -46,13 +49,45 @@ pub(super) struct Turn {
     pub saw_final: bool,
 }
 impl Turn {
+    pub(super) fn attachment_notice(&mut self, reason: EngineFailure) -> Result<()> {
+        self.output(String::new(), Some(reason))
+    }
+    pub(super) fn attachment_refusal(&mut self, index: usize, reason: EngineFailure) {
+        self.outputs.push_back(ReplyOutput {
+            index,
+            text: String::new(),
+            failure: Some(reason),
+            card: None,
+        });
+        self.outputs.make_contiguous().sort_by_key(|output| output.index);
+    }
+    pub(super) fn reject_attachment(&mut self, reason: Option<EngineFailure>) -> Result<()> {
+        self.phase = TurnPhase::Terminal;
+        self.text.clear();
+        if let Some(reason) = reason {
+            self.output(String::new(), Some(reason))?;
+        }
+        Ok(())
+    }
+
     pub(super) fn is_terminal(&self) -> bool {
         self.phase == TurnPhase::Terminal
     }
     fn output(&mut self, text: String, failure: Option<EngineFailure>) -> Result<()> {
         let index = self.next_output;
         self.next_output = index.checked_add(1).ok_or(Error::Limit)?;
-        self.outputs.push_back(ReplyOutput { index, text, failure });
+        self.outputs.push_back(ReplyOutput { index, text, failure, card: None });
+        Ok(())
+    }
+    fn output_card(&mut self, card: StagedCard) -> Result<()> {
+        let index = self.next_output;
+        self.next_output = index.checked_add(1).ok_or(Error::Limit)?;
+        self.outputs.push_back(ReplyOutput {
+            index,
+            text: String::new(),
+            failure: None,
+            card: Some(card),
+        });
         Ok(())
     }
     pub(super) fn approval_failure(
@@ -105,18 +140,46 @@ pub(super) struct Retired {
 }
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub(super) struct Lifecycle {
+    pub key: String,
+    pub method: String,
+    pub params: Value,
+    pub ordinal: u64,
+    pub accepted: bool,
+    pub deletes: bool,
+    pub control_kind: String,
+}
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct State {
     pub schema: String,
     pub account: String,
     pub turns: BTreeMap<String, Turn>,
+    pub files: BTreeMap<String, attach::TurnFiles>,
     pub next_input: u64,
     pub approvals: super::approval::State,
+    pub lifecycle: VecDeque<Lifecycle>,
+    pub next_lifecycle: u64,
     receipts: VecDeque<Receipt>,
     terminal_requests: VecDeque<Receipt>,
+    progress: VecDeque<Value>,
+    outbound: VecDeque<Outbound>,
+    next_progress: u64,
+    task_version: BTreeMap<String, u64>,
+    stop_notices: VecDeque<Value>,
+
     pub(super) retired: BTreeMap<String, Retired>,
     // A connection-local gate; turn phase and admission facts themselves remain durable.
     #[serde(skip)]
     recovery_armed: bool,
+}
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Outbound {
+    key: String,
+    method: String,
+    params: Value,
+    sent: bool,
 }
 impl State {
     pub(super) fn key(conversation: &str, turn: &str) -> String {
@@ -127,10 +190,18 @@ impl State {
             schema: SCHEMA.into(),
             account: account.into(),
             turns: BTreeMap::new(),
+            files: BTreeMap::new(),
             next_input: 0,
             approvals: super::approval::State::default(),
+            lifecycle: VecDeque::new(),
+            next_lifecycle: 0,
             receipts: VecDeque::new(),
             terminal_requests: VecDeque::new(),
+            progress: VecDeque::new(),
+            outbound: VecDeque::new(),
+            next_progress: 0,
+            task_version: BTreeMap::new(),
+            stop_notices: VecDeque::new(),
             retired: BTreeMap::new(),
             recovery_armed: false,
         }
@@ -140,6 +211,22 @@ impl State {
         if state.schema != SCHEMA || state.account != account {
             return Err(Error::State);
         }
+        if state.lifecycle.len() > 256 {
+            return Err(Error::State);
+        }
+        let mut highest = 0_u64;
+        for row in &state.lifecycle {
+            if row.key.is_empty()
+                || row.key.len() > 256
+                || row.ordinal == 0
+                || !matches!(row.method.as_str(), "inbound.message_deleted" | "inbound.control")
+                || !row.params.is_object()
+            {
+                return Err(Error::State);
+            }
+            highest = highest.max(row.ordinal);
+        }
+        state.next_lifecycle = state.next_lifecycle.max(highest);
         for (key, turn) in &state.turns {
             if *key != Self::key(&turn.conversation, &turn.id)
                 || turn.request.get("turn_id").and_then(Value::as_str) != Some(turn.id.as_str())
@@ -178,6 +265,9 @@ impl State {
         });
         let now = crate::bus::now_ms();
         self.retired.retain(|_, old| now.saturating_sub(old.at_ms) < RETENTION_MS);
+        self.files.retain(|id, files| {
+            files.retained() || self.turns.contains_key(id) || self.retired.contains_key(id)
+        });
         self.receipts.retain(|receipt| {
             self.turns.contains_key(&receipt.turn) || self.retired.contains_key(&receipt.turn)
         });
@@ -186,14 +276,26 @@ impl State {
         });
     }
     pub(super) fn events(&self) -> Vec<EngineEvent> {
-        let mut turns: Vec<_> = self.turns.values().collect();
-        turns.sort_by_key(|turn| turn.ordinal);
-        turns
+        let mut turns: Vec<_> = self.turns.iter().collect();
+        turns.sort_by_key(|(_, turn)| turn.ordinal);
+        let outputs = turns
             .into_iter()
-            .filter_map(|turn| {
+            .filter_map(|(id, turn)| {
                 if self.approvals.blocks_output(&turn.conversation, &turn.message, turn.outputs.front().map(|output| output.index)) { return None; }
+                let file_index = self.files.get(id).and_then(attach::TurnFiles::next_index);
+                if file_index.is_some_and(|index| {
+                    turn.outputs.front().is_none_or(|output| output.index > index)
+                }) {
+                    return None;
+                }
                 if let Some(output) = turn.outputs.front() {
-                    Some(if let Some(reason) = &output.failure {
+                    Some(if let Some(card) = &output.card {
+                        EngineEvent::Intents {
+                            conversation_id: turn.conversation.clone(),
+                            message_id: turn.message.clone(),
+                            intents: vec![card.intent()],
+                        }
+                    } else if let Some(reason) = &output.failure {
                         EngineEvent::VisibleFailure {
                             conversation_id: turn.conversation.clone(),
                             message_id: turn.message.clone(),
@@ -216,7 +318,10 @@ impl State {
                     None
                 }
             })
-            .collect()
+            .collect::<Vec<_>>();
+        let mut events = self.approvals.events(&self.account);
+        events.extend(outputs);
+        events
     }
     fn complete(&mut self, conversation: &str, message: &str) {
         let Some(id) = self
@@ -276,8 +381,21 @@ impl State {
             _ => Err(Error::Unauthorized),
         }
     }
+    pub(super) fn check_file_key(&self, id: &str, key: &str, hash: &str) -> Result<()> {
+        if self.receipts.iter().any(|receipt| receipt.key == key)
+            || self.files.iter().any(|(known, files)| {
+                files.reply_hash(key).is_some_and(|old| known != id || old != hash)
+            })
+        {
+            return Err(Error::EngineRejected);
+        }
+        Ok(())
+    }
     fn duplicate(&self, params: &Value) -> Result<bool> {
         let key = wire::field(params, "idempotency_key")?;
+        if self.files.values().any(|files| files.reply_hash(key).is_some()) {
+            return Err(Error::EngineRejected);
+        }
         let hash = wire::digest(params)?;
         match self.receipts.iter().find(|old| old.key == key) {
             Some(old) if old.hash == hash => Ok(true),
@@ -357,9 +475,68 @@ impl State {
         Ok(())
     }
 
+    fn note_activity(&mut self, method: &str, params: &Value) -> Result<()> {
+        if method == "reply.task_update" && !self.fresh_task(params) {
+            return Ok(());
+        }
+        let idx = self.next_progress;
+        self.next_progress = self.next_progress.saturating_add(1);
+        if let Some(body) = progress::observe(method, params, idx) {
+            if self.progress.len() >= 64 {
+                self.progress.pop_front();
+            }
+            self.progress.push_back(body);
+        }
+        if let Some(card) = surface::stage(method, params) {
+            let id =
+                Self::key(wire::field(params, "conversation_id")?, wire::field(params, "turn_id")?);
+            self.turns.get_mut(&id).ok_or(Error::State)?.output_card(card)?;
+        }
+        Ok(())
+    }
+    fn fresh_task(&mut self, params: &Value) -> bool {
+        let version = params.get("version").and_then(Value::as_u64).unwrap_or(0);
+        let task = params.get("task_id").and_then(Value::as_str).unwrap_or("");
+        let turn = params.get("turn_id").and_then(Value::as_str).unwrap_or("");
+        let conversation = params.get("conversation_id").and_then(Value::as_str).unwrap_or("");
+        let key = Self::key(&Self::key(conversation, turn), task);
+        if self.task_version.get(&key).is_some_and(|seen| *seen >= version) {
+            return false;
+        }
+        self.task_version.insert(key.clone(), version);
+        if self.task_version.len() > 256 {
+            let discard = self.task_version.keys().find(|item| item.as_str() != key).cloned();
+            if let Some(discard) = discard {
+                self.task_version.remove(&discard);
+            }
+        }
+        true
+    }
+    fn running_key(&self, conversation: &str, turn_id: Option<&str>) -> Option<String> {
+        self.turns
+            .iter()
+            .find(|(_, turn)| {
+                turn.conversation == conversation
+                    && turn.accepted
+                    && turn.phase == TurnPhase::Running
+                    && turn_id.is_none_or(|want| want == turn.id.as_str())
+            })
+            .map(|(id, _)| id.clone())
+    }
+    fn enqueue_outbound(&mut self, method: &str, key: String, params: Value) -> Result<()> {
+        if self.outbound.iter().any(|item| item.key == key) {
+            return Ok(());
+        }
+        if self.outbound.len() >= 32 {
+            return Err(Error::Limit);
+        }
+        self.outbound.push_back(Outbound { key, method: method.into(), params, sent: false });
+        Ok(())
+    }
+
     fn receive(&mut self, method: &str, params: &Value) -> Result<()> {
         if method == "approval.resolved" {
-            self.approvals.resolve(params, &mut self.turns)?;
+            self.approvals.resolve(params)?;
             return self.observe(params);
         }
         if method == "turn.status" && params.get("state").and_then(Value::as_str) == Some("failed") {
@@ -376,9 +553,12 @@ impl State {
         let id =
             Self::key(wire::field(params, "conversation_id")?, wire::field(params, "turn_id")?);
         if !turn.is_terminal() {
-            if method.starts_with("reply.") {
+            if method == "reply.typing" {
+                self.note_activity(method, params)?;
+            } else if method.starts_with("reply.") {
                 if !self.duplicate(params)? {
                     self.remember(params)?;
+                    self.note_activity(method, params)?;
                 }
             } else if method == "approval.request" {
                 let turn = self.turns.get(&id).ok_or(Error::State)?;
@@ -386,6 +566,7 @@ impl State {
                 let boundary = turn.next_output;
                 self.approvals.receive(&self.account, &message, boundary, super::approval::Request::parse(params)?)?;
             } else if method == "turn.status" {
+                self.note_activity(method, params)?;
                 let status = params.get("state").and_then(Value::as_str).unwrap_or("unknown");
                 let turn = self.turns.get_mut(&id).ok_or(Error::State)?;
                 match status {
@@ -398,6 +579,8 @@ impl State {
                     )?,
                     _ => turn.finish("unknown")?,
                 }
+            } else {
+                self.note_activity(method, params)?;
             }
         }
         self.observe(params)
@@ -419,11 +602,13 @@ pub(super) struct Journal {
     pub state: Mutex<State>,
     pub store: Arc<CheckpointStore>,
     fault: Mutex<Option<i64>>,
+    pub files: attach::Queue,
 }
 impl Journal {
     pub(super) fn new(state: State, store: Arc<CheckpointStore>) -> Result<Self> {
         store.save_engine(state.value()?)?;
-        Ok(Self { state: Mutex::new(state), store, fault: Mutex::new(None) })
+        let files = attach::Queue::new(attach::Objects::new(store.directory(), &state.account)?);
+        Ok(Self { state: Mutex::new(state), store, fault: Mutex::new(None), files })
     }
     pub(super) fn fail(&self, code: i64) {
         if let Ok(mut fault) = self.fault.lock() {
@@ -510,6 +695,7 @@ impl Journal {
     pub(super) fn begin_recovery(&self) -> Result<()> {
         self.update(|state| {
             state.recovery_armed = true;
+            for item in &mut state.outbound { item.sent = false; }
             // Stored observations from a dead session need no replay to reach the card.
             state.approvals.release_outcomes();
             Ok(())
@@ -546,5 +732,138 @@ impl Journal {
             .find(|turn| turn.conversation == conversation && turn.message == message)
             .and_then(|turn| turn.outputs.front())
             .map_or(0, |reply| reply.index))
+    }
+    pub(super) fn enqueue_lifecycle(
+        &self,
+        method: &str,
+        params: Value,
+        key: String,
+        deletes: bool,
+        control_kind: &str,
+    ) -> Result<()> {
+        self.update(|state| {
+            if let Some(old) = state.lifecycle.iter().find(|row| row.key == key) {
+                return if old.method == method && old.params == params {
+                    Ok(())
+                } else {
+                    Err(Error::EngineRejected)
+                };
+            }
+            while state.lifecycle.len() >= 256 {
+                let Some(index) = state.lifecycle.iter().position(|row| row.accepted) else {
+                    return Err(Error::Limit);
+                };
+                state.lifecycle.remove(index);
+            }
+            state.next_lifecycle = state.next_lifecycle.checked_add(1).ok_or(Error::Limit)?;
+            state.lifecycle.push_back(Lifecycle {
+                key,
+                method: method.into(),
+                params,
+                ordinal: state.next_lifecycle,
+                accepted: false,
+                deletes,
+                control_kind: control_kind.into(),
+            });
+            Ok(())
+        })
+    }
+    pub(super) fn accept_lifecycle(&self, key: &str) -> Result<()> {
+        self.update(|state| {
+            let row = state.lifecycle.iter_mut().find(|row| row.key == key).ok_or(Error::State)?;
+            row.accepted = true;
+            Ok(())
+        })
+    }
+    pub(super) fn lifecycle_accepted(&self, key: &str) -> Result<bool> {
+        Ok(self.snapshot()?.lifecycle.iter().any(|row| row.key == key && row.accepted))
+    }
+    pub(super) fn needs_agent_online(&self) -> Result<bool> {
+        let state = self.snapshot()?;
+        let offline = state
+            .lifecycle
+            .iter()
+            .filter(|row| row.control_kind == "agent_offline")
+            .map(|row| row.ordinal)
+            .max();
+        let online = state
+            .lifecycle
+            .iter()
+            .filter(|row| row.control_kind == "agent_online")
+            .map(|row| row.ordinal)
+            .max();
+        Ok(offline.is_some_and(|off| online.is_none_or(|on| on < off)))
+    }
+
+    pub(super) fn take_progress(&self) -> Result<Vec<Value>> {
+        self.update(|state| Ok(state.progress.drain(..).collect()))
+    }
+    pub(super) fn queue_cancel(&self, conversation: &str, turn_id: Option<&str>) -> Result<bool> {
+        self.update(|state| {
+            let Some(turn_key) = state.running_key(conversation, turn_id) else { return Ok(false) };
+            let key = format!(
+                "rf:stop:{}",
+                ramflux_protocol::hash_base64url(
+                    "ramflux.agent.bridge.stop.v1",
+                    turn_key.as_bytes()
+                )
+            );
+            let id = state.turns.get(&turn_key).ok_or(Error::State)?.id.clone();
+            let params = serde_json::json!({
+                "conversation_id": conversation,
+                "turn_id": id,
+                "reason": "user_stop",
+                "idempotency_key": key,
+            });
+            state.enqueue_outbound("turn.cancel", key, params)?;
+            Ok(true)
+        })
+    }
+    pub(super) fn queue_surface_action(&self, params: Value) -> Result<()> {
+        let key = wire::field(&params, "idempotency_key")?.to_owned();
+        self.update(|state| state.enqueue_outbound("inbound.surface_action", key, params))
+    }
+    pub(super) fn running_turn(&self, conversation: &str) -> Result<Option<String>> {
+        let state = self.snapshot()?;
+        Ok(state
+            .running_key(conversation, None)
+            .and_then(|key| state.turns.get(&key).map(|turn| turn.id.clone())))
+    }
+    pub(super) fn next_outbound(&self) -> Result<Option<(String, String, Value)>> {
+        self.update(|state| {
+            let Some(item) = state.outbound.iter_mut().find(|item| !item.sent) else {
+                return Ok(None);
+            };
+            item.sent = true;
+            Ok(Some((item.key.clone(), item.method.clone(), item.params.clone())))
+        })
+    }
+    pub(super) fn settle_outbound(&self, key: &str, stopped: Option<bool>) -> Result<()> {
+        self.update(|state| {
+            let notice = state.outbound.iter().find(|item| item.key == key).and_then(|item| {
+                if item.method != "turn.cancel" || stopped != Some(false) {
+                    return None;
+                }
+                let conversation = item.params.get("conversation_id")?.as_str()?.to_owned();
+                let turn_id = item.params.get("turn_id").and_then(Value::as_str).map(str::to_owned);
+                Some(serde_json::json!({
+                    "conversation_id": conversation,
+                    "turn_id": turn_id,
+                    "stopped": false,
+                    "reason": "no_running_turn",
+                }))
+            });
+            state.outbound.retain(|item| item.key != key);
+            if let Some(notice) = notice {
+                if state.stop_notices.len() >= 32 {
+                    state.stop_notices.pop_front();
+                }
+                state.stop_notices.push_back(notice);
+            }
+            Ok(())
+        })
+    }
+    pub(super) fn take_stop_notices(&self) -> Result<Vec<Value>> {
+        self.update(|state| Ok(state.stop_notices.drain(..).collect()))
     }
 }

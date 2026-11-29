@@ -45,7 +45,14 @@ async fn run() -> ramflux_agent_host::Result<()> {
     unlock_provisioned_account(&vault, &config.socket, &config.account_id).await?;
     if let Some(EngineConfig::Bridge { bridge }) = &config.engine {
         let provider = BridgeEngine::new(bridge, &config.account_id)?;
-        run_provider(config, provider).await
+        let sync = bridge.sync.as_ref().map(|sync| {
+            SyncTask::spawn(sync, &config.state_file, &config.socket, &config.account_id)
+        });
+        let result = run_provider(config, provider).await;
+        if let Some(sync) = sync {
+            sync.shutdown().await;
+        }
+        result
     } else if let Some(EngineConfig::Prx { prx }) = &config.engine {
         let provider = PrxEngine::new(prx, config.max_pending_turns)?;
         let sync = SyncTask::spawn(prx, &config.state_file, &config.socket, &config.account_id);

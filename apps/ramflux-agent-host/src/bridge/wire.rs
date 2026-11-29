@@ -118,6 +118,7 @@ impl Reader {
                     self.ended = true;
                 }
             } else {
+                self.bytes.try_reserve(part.len()).map_err(|_| Error::Limit)?;
                 self.bytes.extend_from_slice(part);
                 reader.consume(count);
                 if end.is_some() {

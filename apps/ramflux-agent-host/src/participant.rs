@@ -272,6 +272,15 @@ pub(crate) async fn mentions_self(
     Ok(false)
 }
 
+pub(crate) async fn self_anchor(bus: &mut impl AgentBus, state: &Checkpoint) -> Result<String> {
+    let own = directory_find(bus, "identity.directory", "identities", |row| {
+        row["is_self"] == true && row["principal_id"] == state.principal_id
+    })
+    .await?
+    .ok_or(Error::IdentityLost)?;
+    field(&own, "contact_identity_commitment").map(str::to_owned)
+}
+
 pub(crate) async fn reply_outputs(
     bus: &mut impl AgentBus,
     state: &Checkpoint,

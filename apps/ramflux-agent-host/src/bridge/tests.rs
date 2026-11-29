@@ -103,7 +103,7 @@ async fn hello(
         metadata.is_dir() && metadata.permissions().mode() & 0o777 == 0o700,
         "hello must advertise a real private directory, never a symlink"
     );
-    send(writer, json!({"jsonrpc":"2.0","id":frame.id,"result":{"ok":true,"prx_version":"fixture","effective_autonomy":"full","capabilities":["bridge_v1","bridge_object_ref_v1"]}})).await?;
+    send(writer, json!({"jsonrpc":"2.0","id":frame.id,"result":{"ok":true,"prx_version":"fixture","effective_autonomy":"full","capabilities":super::conn::REQUIRED_PEER_CAPABILITIES}})).await?;
     let ping = read(reader).await?;
     assert_eq!(
         ping.method.as_deref(),
@@ -250,7 +250,7 @@ async fn bridge_socket_round_trip_and_host_restart_replay() -> TestResult {
         let path = dir.path().join("bridge.sock");
         let listener = UnixListener::bind(&path)?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-        let config = BridgeConfig { socket: path, authorization: BridgeAuthorization::Full };
+        let config = BridgeConfig { sync: None, socket: path, authorization: BridgeAuthorization::Full };
         let (first_tx, first_rx) = tokio::sync::oneshot::channel();
         let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
         let (recovered_tx, recovered_rx) = tokio::sync::oneshot::channel();
@@ -277,7 +277,7 @@ async fn bridge_socket_round_trip_and_host_restart_replay() -> TestResult {
             let (reader, mut writer) = socket.into_split();
             let mut reader = BufReader::new(reader);
             let greeting = read(&mut reader).await?;
-            send(&mut writer, json!({"jsonrpc":"2.0","id":greeting.id,"result":{"ok":true,"prx_version":"fixture","effective_autonomy":"full","capabilities":["bridge_v1","bridge_object_ref_v1"]}})).await?;
+            send(&mut writer, json!({"jsonrpc":"2.0","id":greeting.id,"result":{"ok":true,"prx_version":"fixture","effective_autonomy":"full","capabilities":super::conn::REQUIRED_PEER_CAPABILITIES}})).await?;
             // Replay comes before the ping response: no accepted input may be resubmitted.
             send(&mut writer, wire::request(&Id::String("prx-1".into()), "reply.text", reply("run:1", "one ", false))).await?;
             let mut replay_acked = false;
@@ -382,7 +382,7 @@ async fn bridge_second_connection_is_a_fatal_typed_refusal() -> TestResult {
         let path = dir.path().join("bridge.sock");
         let listener = UnixListener::bind(&path)?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-        let config = BridgeConfig { socket: path, authorization: BridgeAuthorization::Full };
+        let config = BridgeConfig { sync: None, socket: path, authorization: BridgeAuthorization::Full };
         let peer = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.map_err(|_| Error::State)?;
             let (reader, mut writer) = socket.into_split();
@@ -437,6 +437,10 @@ fn bridge_multiple_final_messages_close_only_on_terminal_status() -> TestResult 
     assert!(
         !journal.snapshot()?.turns.get(&State::key("dm", "m.input")).ok_or("turn")?.is_terminal(),
         "final text is one message, not a terminal turn status"
+    );
+    assert!(
+        journal.take_progress()?.is_empty(),
+        "final surface/text flags and typing-off must not publish a premature turn-final activity"
     );
     let mut checkpoint = store.load()?;
     for (index, expected) in ["notice", "answer"].into_iter().enumerate() {
@@ -567,7 +571,7 @@ async fn bridge_unknown_input_ack_retries_exact_body_and_accepts_duplicate() -> 
         let path = dir.path().join("bridge.sock");
         let listener = UnixListener::bind(&path)?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-        let config = BridgeConfig { socket: path, authorization: BridgeAuthorization::Full };
+        let config = BridgeConfig { sync: None, socket: path, authorization: BridgeAuthorization::Full };
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
         let peer = tokio::spawn(async move {
@@ -659,7 +663,7 @@ async fn bridge_pending_approval_closes_cancelled_without_claiming_a_human_decis
         let path = dir.path().join("bridge.sock");
         let listener = UnixListener::bind(&path)?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-        let config = BridgeConfig { socket: path, authorization: BridgeAuthorization::Full };
+        let config = BridgeConfig { sync: None, socket: path, authorization: BridgeAuthorization::Full };
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let (asked_tx, asked_rx) = tokio::sync::oneshot::channel();
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
@@ -781,7 +785,7 @@ async fn bridge_restart_closes_only_started_known_admissions_after_later_turn_fr
             stop_rx.await.map_err(|_| Error::State)?;
             Ok::<(), Error>(())
         });
-        let config = BridgeConfig { socket: path, authorization: BridgeAuthorization::Full };
+        let config = BridgeConfig { sync: None, socket: path, authorization: BridgeAuthorization::Full };
         let mut engine = BridgeEngine::new(&config, "agent")?;
         engine.restore(Some(&state.value()?))?;
         engine.attach_checkpoint(Arc::clone(&store))?;
@@ -904,7 +908,7 @@ async fn bridge_every_progress_request_gets_one_result_in_arrival_order() -> Tes
             stop_rx.await.map_err(|_| Error::State)?;
             Ok::<(), Error>(())
         });
-        let config = BridgeConfig { socket: path, authorization: BridgeAuthorization::Full };
+        let config = BridgeConfig { sync: None, socket: path, authorization: BridgeAuthorization::Full };
         let mut engine = BridgeEngine::new(&config, "agent")?;
         engine.attach_checkpoint(store)?;
         engine.configure_authorization(&policy())?;
@@ -1049,6 +1053,22 @@ fn bridge_p9_terminal_request_ids_survive_restart_and_refuse_conflicts() -> Test
         matches!(restarted.snapshot()?.events().as_slice(), [EngineEvent::Intents { intents, .. }] if intents.is_empty()),
         "agent_updated must retire softly without an extra chat error"
     );
+    let notes = restarted.take_progress()?;
+    assert_eq!(
+        notes.len(),
+        1,
+        "live and replayed terminal ids must produce one durable progress effect"
+    );
+    assert_eq!(
+        notes.first().and_then(|note| note.get("state")),
+        Some(&json!("interrupted")),
+        "P9 uses the explicit interruption state"
+    );
+    assert_eq!(
+        notes.first().and_then(|note| note.get("reason")),
+        Some(&json!("agent_updated")),
+        "P9 cause comes from its code without a timing/user-stop inference"
+    );
     restarted.complete("dm", "input")?;
     restarted.receive_request(&id, "turn.status", &params)?;
     assert!(
@@ -1079,6 +1099,7 @@ fn bridge_socket_path_capacity_checks_full_encoded_path_before_startup() -> Test
     let capacity =
         if cfg!(target_os = "macos") { MACOS_SUN_PATH_BYTES } else { LINUX_SUN_PATH_BYTES };
     let valid = BridgeConfig {
+        sync: None,
         socket: format!("/{}", "s".repeat(capacity.saturating_sub(2))).into(),
         authorization: BridgeAuthorization::Full,
     };
@@ -1087,6 +1108,7 @@ fn bridge_socket_path_capacity_checks_full_encoded_path_before_startup() -> Test
         "a full path leaving room for the terminator must fit the native socket address"
     );
     let invalid = BridgeConfig {
+        sync: None,
         socket: format!("/{}", "s".repeat(capacity.saturating_sub(1))).into(),
         ..valid
     };
@@ -1118,7 +1140,11 @@ fn bridge_socket_path_capacity_checks_full_encoded_path_before_startup() -> Test
         "configuration must fail before credentials or RFD are touched"
     );
     for path in [format!("/{}", "é".repeat(capacity / 2)), "/private/bad\0socket".into()] {
-        let config = BridgeConfig { socket: path.into(), authorization: BridgeAuthorization::Full };
+        let config = BridgeConfig {
+            sync: None,
+            socket: path.into(),
+            authorization: BridgeAuthorization::Full,
+        };
         assert!(
             matches!(BridgeEngine::new(&config, "agent"), Err(Error::BridgeSocketPath { .. })),
             "path validation must count encoded bytes and refuse embedded NUL"

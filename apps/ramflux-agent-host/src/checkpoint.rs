@@ -106,6 +106,9 @@ struct Cached {
     engine_owned: bool,
 }
 impl CheckpointStore {
+    pub(crate) fn directory(&self) -> &std::path::Path {
+        self.path.parent().unwrap_or_else(|| std::path::Path::new("."))
+    }
     pub(crate) fn state_path(&self) -> &std::path::Path {
         &self.path
     }

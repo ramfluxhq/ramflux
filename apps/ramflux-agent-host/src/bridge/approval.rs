@@ -495,7 +495,7 @@ impl State {
         Ok(())
     }
 
-    pub(super) fn resolve(&mut self, params: &Value, turns: &mut BTreeMap<String, super::outbox::Turn>) -> Result<()> {
+    pub(super) fn resolve(&mut self, params: &Value) -> Result<()> {
         let frame = parse_resolution(params)?;
         let Some(card) = self.cards.get_mut(&frame.approval_id) else { return Ok(()); };
         if card.conversation != frame.conversation_id || card.turn != frame.turn_id { return Err(Error::Unauthorized); }
@@ -506,17 +506,7 @@ impl State {
             if frame.outcome == EngineApprovalOutcome::Approved {
                 // A peer outcome can confirm only the already verified, durably chosen grant.
                 if pending.phase == Phase::Ready { pending.phase = Phase::Matched; }
-            } else {
-                pending.phase = Phase::Unavailable;
-                let failure = match frame.outcome {
-                    EngineApprovalOutcome::Denied => Some(crate::EngineFailure::ApprovalDeclined),
-                    EngineApprovalOutcome::Expired => Some(crate::EngineFailure::ApprovalTimeout),
-                    EngineApprovalOutcome::Approved | EngineApprovalOutcome::Cancelled => None,
-                };
-                if let Some(failure) = failure && let Some(turn) = turns.get_mut(&super::outbox::State::key(&frame.conversation_id, &frame.turn_id)) {
-                    turn.approval_failure(pending.reply_boundary, failure)?;
-                }
-            }
+            } else { pending.phase = Phase::Unavailable; }
         }
         Ok(())
     }
@@ -698,46 +688,11 @@ impl super::outbox::Journal {
     }
 
     pub(super) fn refresh_approvals(&self, now_ms: u64) -> Result<()> {
-        let snapshot = self.snapshot()?;
-        let due = snapshot.approvals.pending.values().any(|pending| {
-            pending.waiting()
-                && (pending.request.expired(now_ms)
-                    || snapshot
-                        .turns
-                        .get(&super::outbox::State::key(&pending.request.conversation_id, &pending.request.turn_id))
-                        .is_some_and(|turn| turn.is_terminal()))
-        });
-        if !due {
-            return Ok(());
-        }
+        let due = self.state.lock().map_err(|_| Error::Storage)?.approvals.pending.values().any(|pending| pending.waiting() && pending.request.expired(now_ms));
+        if !due { return Ok(()); }
         self.update(|state| {
-            let ids: Vec<_> = state.approvals.pending.keys().cloned().collect();
-            for id in ids {
-                let Some(pending) = state.approvals.pending.get_mut(&id) else {
-                    continue;
-                };
-                if !pending.waiting() {
-                    continue;
-                }
-                let Some(turn) = state.turns.get_mut(&super::outbox::State::key(&pending.request.conversation_id, &pending.request.turn_id)) else {
-                    continue;
-                };
-                if turn.is_terminal() {
-                    pending.phase = Phase::Unavailable;
-                    turn.approval_failure(
-                        pending.reply_boundary,
-                        crate::EngineFailure::ApprovalUnavailable,
-                    )?;
-                    continue;
-                }
-                if pending.request.expired(now_ms) {
-                    pending.phase = Phase::Unavailable;
-                    turn.approval_failure(
-                        pending.reply_boundary,
-                        crate::EngineFailure::ApprovalTimeout,
-                    )?;
-                    // PRX owns the deadline outcome. A local cancel could change expired to cancelled.
-                }
+            for pending in state.approvals.pending.values_mut() {
+                if pending.waiting() && pending.request.expired(now_ms) { pending.phase = Phase::Unavailable; }
             }
             Ok(())
         })

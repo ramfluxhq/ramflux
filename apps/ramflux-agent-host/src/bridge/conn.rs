@@ -4,6 +4,7 @@
 //! Private Unix socket, independent reader/ack loop and stable inbound request retry.
 use super::{
     diagnostics::Diagnostics,
+    engine::attach,
     objects::Objects,
     outbox::Journal,
     wire::{self, Frame, Id},
@@ -22,6 +23,18 @@ use tokio::{
     net::{UnixStream, unix::OwnedWriteHalf},
 };
 
+/// Required peer contract; host request capabilities describe a different direction.
+pub(super) const REQUIRED_PEER_CAPABILITIES: [&str; 8] = [
+    "bridge_v1",
+    "bridge_multi_account_v1",
+    "bridge_reply_attachment_v1",
+    "bridge_attachment_verify_v1",
+    "bridge_named_agent_v1",
+    "bridge_object_ref_v1",
+    "bridge_approval_outcome_v1",
+    "bridge_agent_runtime_v1",
+];
+
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 enum PendingKind {
     Hello,
@@ -30,6 +43,8 @@ enum PendingKind {
     Input(String),
     Decision(String),
     Cancel(String),
+    Relay(String),
+    Lifecycle { key: String, deletes: bool },
 }
 struct Pending {
     kind: PendingKind,
@@ -134,7 +149,7 @@ async fn request(
 
 async fn answer(writer: &mut OwnedWriteHalf, id: &Id, diagnostics: &mut Diagnostics) -> Result<()> {
     write(writer, &wire::answer(id, None)).await?;
-    diagnostics.answered();
+    diagnostics.answered(id);
     Ok(())
 }
 
@@ -147,11 +162,14 @@ async fn session(
     diagnostics: &mut Diagnostics,
 ) -> Result<()> {
     objects.validate()?;
+    journal.files.peer_waiting();
     let object_dir = objects.path().to_str().ok_or(Error::Config)?;
     let stream = connect(&config.socket).await?;
+    diagnostics.connected();
     let (read, mut writer) = stream.into_split();
     let mut reader = BufReader::new(read);
     let mut partial = wire::Reader::default();
+    let (file_tx, mut file_rx) = tokio::sync::mpsc::channel::<attach::Completion>(2);
     let mut pending = BTreeMap::new();
     let mut ready = false;
     let mut last_ping = Instant::now();
@@ -164,22 +182,33 @@ async fn session(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
+            completion = file_rx.recv() => {
+                let completion = completion.ok_or(Error::State)?;
+                let result = match completion.result {
+                    Ok(result) => json!({"jsonrpc":"2.0","id":completion.id,"result":result}),
+                    Err(error) if attach::retryable(&error) || error.stops_host() => return Err(error),
+                    Err(_) => wire::answer(&completion.id, Some(-32602)),
+                };
+                write(&mut writer, &result).await?;
+                diagnostics.answered(&completion.id);
+            }
             bytes = partial.read(&mut reader) => {
                 let result = match bytes {
                     Ok(wire::ReadFrame::Normal(bytes)) => Frame::parse(&bytes),
                     Ok(wire::ReadFrame::Oversized(frame)) => {
                         let params = json!({"conversation_id":frame.params.conversation_id,"turn_id":frame.params.turn_id});
                         diagnostics.received(&frame.id, &params);
-                        journal.refuse_reply(&params)?;
-                        write(&mut writer, &wire::answer(&frame.id, None)).await?;
-                        diagnostics.answered();
+                        attach::refuse_oversized(journal, &frame)?;
+                        let code = (frame.method == "reply.attachment").then_some(-32602);
+                        write(&mut writer, &wire::answer(&frame.id, code)).await?;
+                        diagnostics.answered(&frame.id);
                         // Host request watchdogs exclude time spent draining an oversized frame.
                         for item in pending.values_mut() { item.began = Instant::now(); }
                         continue;
                     }
                     Err(error) => Err(error),
                 };
-                let frame = match result {
+                let mut frame = match result {
                     Ok(frame) => frame,
                     Err(error) => {
                         if let Error::BridgeRefused { code } = &error {
@@ -190,9 +219,10 @@ async fn session(
                 };
                 #[cfg(all(feature = "itest-bridge-tap", ramflux_itest, not(ramflux_production)))]
                 super::tap::record("prx_to_host", &frame.raw)?;
+                if frame.method.is_some() { diagnostics.received(&frame.id, frame.params.as_ref().ok_or(Error::EngineRejected)?); }
+                if attach::dispatch(journal, &mut frame, &file_tx)? { continue; }
                 if let Some(method) = frame.method.as_deref() {
-                    diagnostics.received(&frame.id, frame.params.as_ref().ok_or(Error::EngineRejected)?);
-                    incoming(&mut writer, number, &mut pending, journal, diagnostics, Call { id: &frame.id, method, params: frame.params.as_ref().ok_or(Error::EngineRejected)? }).await?;
+                    incoming(&mut writer, journal, diagnostics, Call { id: &frame.id, method, params: frame.params.as_ref().ok_or(Error::EngineRejected)? }).await?;
                 } else if response(frame, &mut writer, number, &mut pending, journal, config.authorization).await? { ready = true; }
             }
             _ = tick.tick() => {
@@ -201,6 +231,12 @@ async fn session(
                 if ready && pending.len() < 16 {
                     send_approvals(&mut writer, number, &mut pending, journal).await?;
                     if pending.len() < 16 { send_input(&mut writer, number, &mut pending, journal, diagnostics).await?; }
+                }
+                if ready && pending.len() < 16 {
+                    send_lifecycle(&mut writer, number, &mut pending, journal).await?;
+                }
+                if ready && pending.len() < 16 {
+                    send_outbound(&mut writer, number, &mut pending, journal).await?;
                 }
                 if ready && last_ping.elapsed() >= Duration::from_secs(10) && pending.len() < 16 {
                     request(&mut writer, number, &mut pending, "bridge.ping", json!({}), PendingKind::Ping).await?;
@@ -231,6 +267,9 @@ async fn send_input(
         })
         .min_by_key(|(_, turn)| turn.ordinal);
     if let Some((id, turn)) = next {
+        if !attach::input_ready(journal, &id, &turn.request)? {
+            return Ok(());
+        }
         request(
             writer,
             number,
@@ -243,6 +282,38 @@ async fn send_input(
         diagnostics.forwarded(id);
     }
     Ok(())
+}
+async fn send_lifecycle(
+    writer: &mut OwnedWriteHalf,
+    number: &mut u64,
+    pending: &mut BTreeMap<String, Pending>,
+    journal: &Journal,
+) -> Result<()> {
+    let next = journal.snapshot()?.lifecycle.into_iter().filter(|row| {
+        !row.accepted
+            && !pending.values().any(|item| matches!(&item.kind, PendingKind::Lifecycle { key, .. } if key == &row.key))
+    }).min_by_key(|row| row.ordinal);
+    if let Some(row) = next {
+        request(
+            writer,
+            number,
+            pending,
+            &row.method,
+            row.params,
+            PendingKind::Lifecycle { key: row.key, deletes: row.deletes },
+        )
+        .await?;
+    }
+    Ok(())
+}
+async fn send_outbound(
+    writer: &mut OwnedWriteHalf,
+    number: &mut u64,
+    pending: &mut BTreeMap<String, Pending>,
+    journal: &Journal,
+) -> Result<()> {
+    let Some((key, method, params)) = journal.next_outbound()? else { return Ok(()) };
+    request(writer, number, pending, &method, params, PendingKind::Relay(key)).await
 }
 fn reject_input(journal: &Journal, id: &str) -> Result<()> {
     journal.update(|state| {
@@ -260,8 +331,6 @@ struct Call<'a> {
 }
 async fn incoming(
     writer: &mut OwnedWriteHalf,
-    number: &mut u64,
-    pending: &mut BTreeMap<String, Pending>,
     journal: &Journal,
     diagnostics: &mut Diagnostics,
     call: Call<'_>,
@@ -322,8 +391,12 @@ async fn response(
     {
         return Err(Error::BridgeRefused { code: error.code });
     }
-    let Id::String(id) = frame.id else { return Err(Error::EngineRejected) };
-    let Some(item) = pending.remove(&id) else { return Err(Error::EngineRejected) };
+    let Id::String(id) = frame.id else {
+        return Err(Error::EngineRejected);
+    };
+    let Some(item) = pending.remove(&id) else {
+        return Err(Error::EngineRejected);
+    };
     if let Some(error) = frame.error {
         // Remote text is intentionally never emitted or persisted.
         drop(error.message);
@@ -337,6 +410,10 @@ async fn response(
             && error.code != -32001
         {
             reject_input(journal, turn)?;
+        }
+        if let PendingKind::Relay(key) = &item.kind {
+            journal.settle_outbound(key, None)?;
+            return Ok(false);
         }
         return Err(Error::EngineUnavailable);
     }
@@ -355,13 +432,14 @@ async fn response(
             if authorization == BridgeAuthorization::Supervised && body.get("authorization").and_then(Value::as_str) == Some("full") { return Err(Error::Unauthorized); }
             if body.get("capabilities").and_then(Value::as_array).is_none_or(|items| {
                 !items.iter().all(Value::is_string)
-                    || !["bridge_v1", "bridge_object_ref_v1"]
+                    || !REQUIRED_PEER_CAPABILITIES
                         .iter()
                         .all(|name| items.iter().any(|value| value.as_str() == Some(*name)))
             }) {
                 return Err(Error::EngineRejected);
             }
             eprintln!("agent bridge connected (protocol 1)");
+            journal.files.peer_hello(&body);
             journal.begin_recovery()?;
             request(writer, number, pending, "bridge.ping", json!({}), PendingKind::Barrier)
                 .await?;
@@ -370,7 +448,19 @@ async fn response(
             // P0 reports lost turns off the reader: a ping does not fence terminal statuses.
             return Ok(true);
         }
+        PendingKind::Lifecycle { key, deletes } => {
+            let done = if deletes {
+                body.get("erased") == Some(&Value::Bool(true))
+            } else {
+                body.get("ok") == Some(&Value::Bool(true))
+            };
+            if !done {
+                return Err(Error::EngineUnavailable);
+            }
+            journal.accept_lifecycle(&key)?;
+        }
         PendingKind::Input(turn) => {
+            // `{ok:true, duplicate:true}` is a stored receipt (PD-2): success, no second turn.
             if body.get("ok") != Some(&Value::Bool(true)) {
                 return Err(Error::EngineRejected);
             }
@@ -385,10 +475,19 @@ async fn response(
                 Ok(())
             })?;
         }
+        PendingKind::Relay(key) => {
+            let stopped = match body.get("ok") {
+                Some(Value::Bool(value)) => Some(*value),
+                Some(Value::String(text)) if text == "cancelled" => Some(true),
+                _ => None,
+            };
+            journal.settle_outbound(&key, stopped)?;
+        }
         PendingKind::Ping => {}
         PendingKind::Decision(id) => journal.approval_receipt(&id, &body)?,
         PendingKind::Cancel(key) => {
-            if body.get("ok").and_then(Value::as_bool) != Some(true) { return Err(Error::EngineRejected); }
+            if body.get("ok").and_then(Value::as_bool).is_none() { return Err(Error::EngineRejected); }
+            // False means the targeted turn already stopped; the negative cleanup is complete.
             journal.update(|state| { state.approvals.cancelled(&key); Ok(()) })?;
         }
     }
