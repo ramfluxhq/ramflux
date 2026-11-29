@@ -295,6 +295,7 @@ impl State {
                 && older.ordinal < ordinal
                 && older.accepted
                 && older.phase == TurnPhase::Running
+                && !older.saw_final
             {
                 older.finish("prx_restarted")?;
             }

@@ -462,6 +462,67 @@ fn bridge_multiple_final_messages_close_only_on_terminal_status() -> TestResult 
     Ok(())
 }
 
+#[test]
+fn bridge_p7_replay_keeps_final_reply_open_until_synthesized_done() -> TestResult {
+    let (_dir, store) = store()?;
+    let mut state = State::new("agent");
+    state.next_input = 2;
+    state.turns.insert(State::key("dm", "m.input"), turn());
+    let mut later = turn();
+    later.id = "m.later".into();
+    later.message = "later".into();
+    later.ordinal = 2;
+    later.request = json!({"conversation_id":"dm","message_id":"later","turn_id":"m.later"});
+    state.turns.insert(State::key("dm", "m.later"), later);
+    let journal = Journal::new(state, store)?;
+    journal.begin_recovery()?;
+
+    journal.receive("reply.text", &reply("run:final", "complete answer", true))?;
+    journal.receive(
+        "turn.status",
+        &json!({"conversation_id":"dm","turn_id":"m.later","state":"started"}),
+    )?;
+    let replayed = journal.snapshot()?;
+    let first = replayed.turns.get(&State::key("dm", "m.input")).ok_or("first turn")?;
+    assert!(
+        !first.is_terminal(),
+        "a replayed final must await P7 synthesized done even when a later turn's frame precedes it"
+    );
+    assert_eq!(
+        first.outputs.len(),
+        1,
+        "recovery must not append a restart failure to a complete answer"
+    );
+    assert!(
+        first.outputs.iter().all(|output| output.failure.is_none()),
+        "final text must survive replay without a fabricated error"
+    );
+
+    journal.receive(
+        "turn.status",
+        &json!({"conversation_id":"dm","turn_id":"m.input","state":"done"}),
+    )?;
+    let interrupted = json!({"conversation_id":"dm","turn_id":"m.later","state":"failed","error":{"code":"prx_restarted"}});
+    journal.receive("turn.status", &interrupted)?;
+    journal.receive("turn.status", &interrupted)?;
+    let recovered = journal.snapshot()?;
+    assert!(
+        recovered.turns.values().all(Turn::is_terminal),
+        "authoritative P7 terminal statuses must close both turns"
+    );
+    let events = recovered.events();
+    assert!(
+        matches!(events.first(), Some(EngineEvent::Intents { intents, .. }) if intents.as_slice() == [crate::Intent::ReplyText("complete answer".into())]),
+        "replay preserves the completed answer before the later turn's failure"
+    );
+    assert_eq!(events.len(), 2, "a replayed terminal failure must not duplicate its output");
+    assert!(
+        matches!(events.get(1), Some(EngineEvent::VisibleFailure { message_id, reason: crate::EngineFailure::PrxRestarted, .. }) if message_id == "later"),
+        "an unfinished later turn must honor explicit prx_restarted"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn bridge_oversized_reply_drains_without_losing_next_frame() -> TestResult {
     tokio::time::timeout(TEST_DEADLINE, async {
