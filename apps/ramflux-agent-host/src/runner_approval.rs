@@ -507,35 +507,88 @@ impl<E: EngineProvider> AgentHost<E> {
         }
     }
 
-    pub(crate) async fn apply_approval_outcome(&mut self, bus: &mut impl AgentBus, event: &EngineEvent) -> Result<()> {
-        let EngineEvent::ApprovalResolved { conversation_id, message_id, decision_id, tool, outcome, reason } = event else { return Err(Error::State); };
+    pub(crate) async fn apply_approval_outcome(
+        &mut self,
+        bus: &mut impl AgentBus,
+        event: &EngineEvent,
+    ) -> Result<()> {
+        let EngineEvent::ApprovalResolved {
+            conversation_id,
+            message_id,
+            decision_id,
+            tool,
+            outcome,
+            reason,
+        } = event
+        else {
+            return Err(Error::State);
+        };
         let summary = match outcome {
             crate::EngineApprovalOutcome::Approved => "Tool request approved.",
             crate::EngineApprovalOutcome::Denied => "Tool request denied.",
             crate::EngineApprovalOutcome::Expired => "Tool request expired.",
             crate::EngineApprovalOutcome::Cancelled => "Tool request cancelled.",
         };
-        let operation = ramflux_protocol::hash_base64url("ramflux.agent.bridge.approval.outcome.v1", &ramflux_protocol::canonical_json_bytes(&(conversation_id, decision_id, outcome, reason)).map_err(|_| Error::State)?);
-        let card_bytes = ramflux_protocol::canonical_json_bytes(&(&self.config.account_id, conversation_id, message_id, decision_id)).map_err(|_| Error::State)?;
-        let card_id = format!("bridge-{}", ramflux_protocol::hash_base64url("ramflux.agent.bridge.card.v1", &card_bytes));
+        let operation = ramflux_protocol::hash_base64url(
+            "ramflux.agent.bridge.approval.outcome.v1",
+            &ramflux_protocol::canonical_json_bytes(&(
+                conversation_id,
+                decision_id,
+                outcome,
+                reason,
+            ))
+            .map_err(|_| Error::State)?,
+        );
+        let card_bytes = ramflux_protocol::canonical_json_bytes(&(
+            &self.config.account_id,
+            conversation_id,
+            message_id,
+            decision_id,
+        ))
+        .map_err(|_| Error::State)?;
+        let card_id = format!(
+            "bridge-{}",
+            ramflux_protocol::hash_base64url("ramflux.agent.bridge.card.v1", &card_bytes)
+        );
         // This mirrors a peer observation. It must never be used as a signed grant.
-        bus.request("agent.approval.publish", json!({
-            "approval_id":card_id,"conversation_id":conversation_id,"session":conversation_id,
-            "source":"peer","status":"decided","decision":outcome,"cause":reason,
-            "tool":safe_tool_label(tool),"preview":summary
-        }), Some(&operation)).await?;
+        bus.request(
+            "agent.approval.publish",
+            json!({
+                "approval_id":card_id,"conversation_id":conversation_id,"session":conversation_id,
+                "source":"prx","status":"decided","decision":outcome,"cause":reason,
+                "tool":safe_tool_label(tool),"preview":summary
+            }),
+            Some(&operation),
+        )
+        .await?;
         if *outcome != crate::EngineApprovalOutcome::Approved {
-            if let Some(bridge) = self.state.approvals.get(conversation_id).filter(|bridge| bridge.message_id == *message_id && bridge.decision_id == *decision_id).cloned() {
+            if let Some(bridge) = self
+                .state
+                .approvals
+                .get(conversation_id)
+                .filter(|bridge| {
+                    bridge.message_id == *message_id && bridge.decision_id == *decision_id
+                })
+                .cloned()
+            {
                 let view = self.task_view(bus, &bridge).await?;
-                if !view.is_null() && validate_task(&view, &bridge, &self.state.principal_id).is_ok() {
+                if !view.is_null()
+                    && validate_task(&view, &bridge, &self.state.principal_id).is_ok()
+                {
                     let failure = match outcome {
                         crate::EngineApprovalOutcome::Denied => EngineFailure::ApprovalDeclined,
                         crate::EngineApprovalOutcome::Expired => EngineFailure::ApprovalTimeout,
-                        crate::EngineApprovalOutcome::Cancelled | crate::EngineApprovalOutcome::Approved => EngineFailure::ApprovalUnavailable,
+                        crate::EngineApprovalOutcome::Cancelled
+                        | crate::EngineApprovalOutcome::Approved => {
+                            EngineFailure::ApprovalUnavailable
+                        }
                     };
                     let mut ignored_notice = Vec::new();
                     self.fail_approval(bus, &bridge, &view, failure, &mut ignored_notice).await?;
-                } else { self.state.approvals.remove(conversation_id); self.save_state()?; }
+                } else {
+                    self.state.approvals.remove(conversation_id);
+                    self.save_state()?;
+                }
             }
         }
         Ok(())

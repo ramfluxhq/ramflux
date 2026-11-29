@@ -286,7 +286,11 @@ impl Pending {
             return Ok(());
         }
         if self.phase == Phase::Matched {
-            return if result.get("ok").and_then(Value::as_bool) == Some(true) { Ok(()) } else { Err(Error::EngineRejected) };
+            return if result.get("ok").and_then(Value::as_bool) == Some(true) {
+                Ok(())
+            } else {
+                Err(Error::EngineRejected)
+            };
         }
         if self.phase != Phase::Ready {
             return Err(Error::State);
@@ -311,9 +315,13 @@ struct ResolutionFrame {
 }
 
 fn parse_resolution(params: &Value) -> Result<ResolutionFrame> {
-    let frame: ResolutionFrame = serde_json::from_value(params.clone()).map_err(|_| Error::EngineRejected)?;
-    if !identifier(&frame.conversation_id) || !identifier(&frame.turn_id) || !identifier(&frame.approval_id)
-        || !matches!(frame.reason.as_str(), "host_decision" | "deadline" | "request_refused") {
+    let frame: ResolutionFrame =
+        serde_json::from_value(params.clone()).map_err(|_| Error::EngineRejected)?;
+    if !identifier(&frame.conversation_id)
+        || !identifier(&frame.turn_id)
+        || !identifier(&frame.approval_id)
+        || !matches!(frame.reason.as_str(), "host_decision" | "deadline" | "request_refused")
+    {
         return Err(Error::EngineRejected);
     }
     Ok(frame)
@@ -364,17 +372,28 @@ impl State {
         if !identifier(account) {
             return Err(Error::State);
         }
-        if self
-            .cancellations
-            .iter()
-            .any(|(key, scope)| !identifier(&scope.turn) || !identifier(&scope.conversation) || *key != super::outbox::State::key(&scope.conversation, &scope.turn))
-        {
+        if self.cancellations.iter().any(|(key, scope)| {
+            !identifier(&scope.turn)
+                || !identifier(&scope.conversation)
+                || *key != super::outbox::State::key(&scope.conversation, &scope.turn)
+        }) {
             return Err(Error::State);
         }
         for (id, card) in &self.cards {
-            if !identifier(id) || !identifier(&card.conversation) || !identifier(&card.turn) || !identifier(&card.message) || !identifier(&card.tool) || card.ordinal == 0 || card.ordinal > self.next
-                || card.announced && card.resolution.as_ref().is_none_or(|resolution| !resolution.ready)
-                || card.resolution.as_ref().is_some_and(|resolution| !identifier(&resolution.reason) || resolution.outcome == EngineApprovalOutcome::Approved && !card.chosen) {
+            if !identifier(id)
+                || !identifier(&card.conversation)
+                || !identifier(&card.turn)
+                || !identifier(&card.message)
+                || !identifier(&card.tool)
+                || card.ordinal == 0
+                || card.ordinal > self.next
+                || card.announced
+                    && card.resolution.as_ref().is_none_or(|resolution| !resolution.ready)
+                || card.resolution.as_ref().is_some_and(|resolution| {
+                    !identifier(&resolution.reason)
+                        || resolution.outcome == EngineApprovalOutcome::Approved && !card.chosen
+                })
+            {
                 return Err(Error::State);
             }
         }
@@ -382,7 +401,14 @@ impl State {
         for (id, pending) in &self.pending {
             pending.request.validate()?;
             let card = self.cards.get(id).ok_or(Error::State)?;
-            if card.conversation != pending.request.conversation_id || card.turn != pending.request.turn_id || card.message != pending.message_id || card.ordinal != pending.ordinal || card.chosen != pending.decision.is_some() { return Err(Error::State); }
+            if card.conversation != pending.request.conversation_id
+                || card.turn != pending.request.turn_id
+                || card.message != pending.message_id
+                || card.ordinal != pending.ordinal
+                || card.chosen != pending.decision.is_some()
+            {
+                return Err(Error::State);
+            }
             let fingerprint = wire::digest(&json!({
                 "account":account,"message":pending.message_id,"request":pending.request,
             }))?;
@@ -437,13 +463,23 @@ impl State {
         if let Some(old) = self.pending.get(&request.approval_id) {
             return if old.fingerprint == fingerprint { Ok(()) } else { Err(Error::Unauthorized) };
         }
-        if self.cards.contains_key(&request.approval_id) { return Err(Error::EngineRejected); }
+        if self.cards.contains_key(&request.approval_id) {
+            return Err(Error::EngineRejected);
+        }
         self.next = self.next.checked_add(1).ok_or(Error::Limit)?;
-        self.cards.insert(request.approval_id.clone(), Card {
-            conversation: request.conversation_id.clone(), turn: request.turn_id.clone(),
-            message: message.into(), tool: request.tool_name.clone(), ordinal: self.next,
-            chosen: false, resolution: None, announced: false,
-        });
+        self.cards.insert(
+            request.approval_id.clone(),
+            Card {
+                conversation: request.conversation_id.clone(),
+                turn: request.turn_id.clone(),
+                message: message.into(),
+                tool: request.tool_name.clone(),
+                ordinal: self.next,
+                chosen: false,
+                resolution: None,
+                announced: false,
+            },
+        );
         self.pending.insert(
             request.approval_id.clone(),
             Pending {
@@ -462,14 +498,24 @@ impl State {
     }
 
     pub(super) fn events(&self, account: &str) -> Vec<crate::EngineEvent> {
-        let mut cards: Vec<_> = self.cards.iter().filter(|(_, card)| card.resolution.as_ref().is_some_and(|resolution| resolution.ready) && !card.announced).collect();
+        let mut cards: Vec<_> = self
+            .cards
+            .iter()
+            .filter(|(_, card)| {
+                card.resolution.as_ref().is_some_and(|resolution| resolution.ready)
+                    && !card.announced
+            })
+            .collect();
         cards.sort_by_key(|(_, card)| card.ordinal);
         let mut events = Vec::new();
         for (id, card) in cards {
             if let Some(resolution) = &card.resolution {
                 events.push(crate::EngineEvent::ApprovalResolved {
-                    conversation_id: card.conversation.clone(), message_id: card.message.clone(),
-                    decision_id: id.clone(), tool: card.tool.clone(), outcome: resolution.outcome,
+                    conversation_id: card.conversation.clone(),
+                    message_id: card.message.clone(),
+                    decision_id: id.clone(),
+                    tool: card.tool.clone(),
+                    outcome: resolution.outcome,
                     reason: resolution.reason.clone(),
                 });
             }
@@ -479,47 +525,78 @@ impl State {
     }
 
     pub(super) fn has_unacked_outcomes(&self) -> bool {
-        self.cards.values().any(|card| card.resolution.as_ref().is_some_and(|resolution| !resolution.ready))
+        self.cards
+            .values()
+            .any(|card| card.resolution.as_ref().is_some_and(|resolution| !resolution.ready))
     }
 
     pub(super) fn release_outcomes(&mut self) {
         for card in self.cards.values_mut() {
-            if let Some(resolution) = &mut card.resolution { resolution.ready = true; }
+            if let Some(resolution) = &mut card.resolution {
+                resolution.ready = true;
+            }
         }
     }
 
     pub(super) fn acknowledge_resolution(&mut self, scope: (&str, &str, &str)) -> Result<()> {
-        let Some(card) = self.cards.get_mut(scope.2) else { return Ok(()); };
-        if card.conversation != scope.0 || card.message != scope.1 { return Err(Error::Unauthorized); }
+        let Some(card) = self.cards.get_mut(scope.2) else {
+            return Ok(());
+        };
+        if card.conversation != scope.0 || card.message != scope.1 {
+            return Err(Error::Unauthorized);
+        }
         card.announced = true;
         Ok(())
     }
 
     pub(super) fn resolve(&mut self, params: &Value) -> Result<()> {
         let frame = parse_resolution(params)?;
-        let Some(card) = self.cards.get_mut(&frame.approval_id) else { return Ok(()); };
-        if card.conversation != frame.conversation_id || card.turn != frame.turn_id { return Err(Error::Unauthorized); }
-        if card.resolution.is_some() { return Ok(()); }
-        if frame.outcome == EngineApprovalOutcome::Approved && !card.chosen { return Err(Error::Unauthorized); }
-        card.resolution = Some(Resolution { outcome: frame.outcome, reason: frame.reason, ready: false });
+        let Some(card) = self.cards.get_mut(&frame.approval_id) else {
+            return Ok(());
+        };
+        if card.conversation != frame.conversation_id || card.turn != frame.turn_id {
+            return Err(Error::Unauthorized);
+        }
+        if card.resolution.is_some() {
+            return Ok(());
+        }
+        if frame.outcome == EngineApprovalOutcome::Approved && !card.chosen {
+            return Err(Error::Unauthorized);
+        }
+        card.resolution =
+            Some(Resolution { outcome: frame.outcome, reason: frame.reason, ready: false });
         if let Some(pending) = self.pending.get_mut(&frame.approval_id) {
             if frame.outcome == EngineApprovalOutcome::Approved {
                 // A peer outcome can confirm only the already verified, durably chosen grant.
-                if pending.phase == Phase::Ready { pending.phase = Phase::Matched; }
-            } else { pending.phase = Phase::Unavailable; }
+                if pending.phase == Phase::Ready {
+                    pending.phase = Phase::Matched;
+                }
+            } else {
+                pending.phase = Phase::Unavailable;
+            }
         }
         Ok(())
     }
 
     pub(super) fn terminal(&mut self, conversation: &str, turn: &str, code: &str) -> Result<bool> {
-        if !identifier(code) { return Err(Error::EngineRejected); }
+        if !identifier(code) {
+            return Err(Error::EngineRejected);
+        }
         let mut known = false;
         for (id, card) in &mut self.cards {
-            if card.conversation != conversation || card.turn != turn { continue; }
+            if card.conversation != conversation || card.turn != turn {
+                continue;
+            }
             known = true;
             if card.resolution.is_none() {
-                card.resolution = Some(Resolution { outcome: EngineApprovalOutcome::Cancelled, reason: code.into(), ready: false });
-                if let Some(pending) = self.pending.get_mut(id) { pending.phase = Phase::Unavailable; }
+                card.resolution = Some(Resolution {
+                    outcome: EngineApprovalOutcome::Cancelled,
+                    reason: code.into(),
+                    ready: false,
+                });
+                if let Some(pending) = self.pending.get_mut(id) {
+                    pending.phase = Phase::Unavailable;
+                }
             }
         }
         Ok(known)
@@ -584,7 +661,10 @@ impl State {
         for pending in self.pending.values_mut() {
             if matches!(pending.phase, Phase::Pending | Phase::Ready) {
                 pending.phase = Phase::Unavailable;
-                if let Some(turn) = turns.get_mut(&super::outbox::State::key(&pending.request.conversation_id, &pending.request.turn_id)) {
+                if let Some(turn) = turns.get_mut(&super::outbox::State::key(
+                    &pending.request.conversation_id,
+                    &pending.request.turn_id,
+                )) {
                     turn.approval_failure(
                         pending.reply_boundary,
                         crate::EngineFailure::BridgeLost,
@@ -606,7 +686,10 @@ impl State {
     }
 
     fn schedule_cancel(&mut self, conversation: &str, turn: &str) {
-        self.cancellations.insert(super::outbox::State::key(conversation, turn), Cancellation { conversation: conversation.into(), turn: turn.into() });
+        self.cancellations.insert(
+            super::outbox::State::key(conversation, turn),
+            Cancellation { conversation: conversation.into(), turn: turn.into() },
+        );
     }
 
     pub(super) fn cancel_turn(&mut self, conversation: &str, turn: &str) {
@@ -615,7 +698,10 @@ impl State {
                 pending.phase = Phase::Unavailable;
             }
         }
-        self.cancellations.insert(super::outbox::State::key(conversation, turn), Cancellation { conversation: conversation.into(), turn: turn.into() });
+        self.cancellations.insert(
+            super::outbox::State::key(conversation, turn),
+            Cancellation { conversation: conversation.into(), turn: turn.into() },
+        );
     }
     pub(super) fn cancellations(&self) -> impl Iterator<Item = (&String, &Cancellation)> {
         self.cancellations.iter()
@@ -688,11 +774,22 @@ impl super::outbox::Journal {
     }
 
     pub(super) fn refresh_approvals(&self, now_ms: u64) -> Result<()> {
-        let due = self.state.lock().map_err(|_| Error::Storage)?.approvals.pending.values().any(|pending| pending.waiting() && pending.request.expired(now_ms));
-        if !due { return Ok(()); }
+        let due = self
+            .state
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .approvals
+            .pending
+            .values()
+            .any(|pending| pending.waiting() && pending.request.expired(now_ms));
+        if !due {
+            return Ok(());
+        }
         self.update(|state| {
             for pending in state.approvals.pending.values_mut() {
-                if pending.waiting() && pending.request.expired(now_ms) { pending.phase = Phase::Unavailable; }
+                if pending.waiting() && pending.request.expired(now_ms) {
+                    pending.phase = Phase::Unavailable;
+                }
             }
             Ok(())
         })
@@ -711,7 +808,10 @@ impl super::outbox::Journal {
                 } else {
                     crate::EngineFailure::ApprovalUnavailable
                 };
-                if let Some(turn) = state.turns.get_mut(&super::outbox::State::key(&pending.request.conversation_id, &pending.request.turn_id)) {
+                if let Some(turn) = state.turns.get_mut(&super::outbox::State::key(
+                    &pending.request.conversation_id,
+                    &pending.request.turn_id,
+                )) {
                     turn.approval_failure(pending.reply_boundary, reason)?;
                 }
                 let conversation = pending.request.conversation_id.clone();
@@ -745,7 +845,13 @@ impl super::outbox::Journal {
                     Phase::Unavailable | Phase::Pending => Err(Error::EngineRejected),
                 };
             }
-            let turn = state.turns.get(&super::outbox::State::key(&pending.request.conversation_id, &pending.request.turn_id)).ok_or(Error::EngineRejected)?;
+            let turn = state
+                .turns
+                .get(&super::outbox::State::key(
+                    &pending.request.conversation_id,
+                    &pending.request.turn_id,
+                ))
+                .ok_or(Error::EngineRejected)?;
             if turn.is_terminal() {
                 return Err(Error::EngineRejected);
             }

@@ -125,7 +125,9 @@ impl BridgeEngine {
         now_ms: u64,
         files: Option<attach::TurnFiles>,
     ) -> Result<Vec<EngineEvent>> {
-        if self.task.is_none() { return Err(Error::Config); }
+        if self.task.is_none() {
+            return Err(Error::Config);
+        }
         if input.conversation.text.len() > crate::config::MAX_TEXT_BYTES {
             return Err(Error::EngineRejected);
         }
@@ -421,7 +423,11 @@ impl EngineProvider for BridgeEngine {
         input: EngineInput<'_>,
         now_ms: u64,
     ) -> impl std::future::Future<Output = Result<Vec<EngineEvent>>> {
-        std::future::ready(if self.task.is_none() { Err(Error::Config) } else { self.stage_input(&input, now_ms, None) })
+        std::future::ready(if self.task.is_none() {
+            Err(Error::Config)
+        } else {
+            self.stage_input(&input, now_ms, None)
+        })
     }
     fn poll(&mut self, now_ms: u64) -> impl std::future::Future<Output = Result<Vec<EngineEvent>>> {
         std::future::ready(self.journal().and_then(|journal| {
@@ -471,7 +477,15 @@ impl EngineProvider for BridgeEngine {
                     self.journal()?.complete(conversation_id, message_id)
                 }
             }
-            EngineEvent::ApprovalResolved { conversation_id, message_id, decision_id, .. } => self.journal()?.update(|state| state.approvals.acknowledge_resolution((conversation_id, message_id, decision_id))),
+            EngineEvent::ApprovalResolved { conversation_id, message_id, decision_id, .. } => {
+                self.journal()?.update(|state| {
+                    state.approvals.acknowledge_resolution((
+                        conversation_id,
+                        message_id,
+                        decision_id,
+                    ))
+                })
+            }
             EngineEvent::ApprovalRequired { decision_id, .. } => self.journal()?.update(|state| {
                 state.approvals.acknowledge(decision_id);
                 Ok(())

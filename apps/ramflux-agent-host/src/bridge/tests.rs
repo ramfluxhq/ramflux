@@ -657,7 +657,8 @@ fn bridge_same_message_id_in_two_dms_keeps_reply_scope_separate() -> TestResult 
 }
 
 #[tokio::test]
-async fn bridge_pending_approval_closes_cancelled_without_claiming_a_human_decision() -> TestResult {
+async fn bridge_pending_approval_closes_cancelled_without_claiming_a_human_decision() -> TestResult
+{
     tokio::time::timeout(TEST_DEADLINE, async {
         let (dir, store) = store()?;
         let path = dir.path().join("bridge.sock");

@@ -281,7 +281,13 @@ impl State {
         let outputs = turns
             .into_iter()
             .filter_map(|(id, turn)| {
-                if self.approvals.blocks_output(&turn.conversation, &turn.message, turn.outputs.front().map(|output| output.index)) { return None; }
+                if self.approvals.blocks_output(
+                    &turn.conversation,
+                    &turn.message,
+                    turn.outputs.front().map(|output| output.index),
+                ) {
+                    return None;
+                }
                 let file_index = self.files.get(id).and_then(attach::TurnFiles::next_index);
                 if file_index.is_some_and(|index| {
                     turn.outputs.front().is_none_or(|output| output.index > index)
@@ -539,11 +545,18 @@ impl State {
             self.approvals.resolve(params)?;
             return self.observe(params);
         }
-        if method == "turn.status" && params.get("state").and_then(Value::as_str) == Some("failed") {
+        if method == "turn.status" && params.get("state").and_then(Value::as_str) == Some("failed")
+        {
             let conversation = wire::field(params, "conversation_id")?;
             let turn = wire::field(params, "turn_id")?;
-            let known = self.approvals.terminal(conversation, turn, params.pointer("/error/code").and_then(Value::as_str).unwrap_or("unknown"))?;
-            if known && !self.turns.contains_key(&Self::key(conversation, turn)) { return Ok(()); }
+            let code = params
+                .pointer("/error/code")
+                .and_then(Value::as_str)
+                .ok_or(Error::EngineRejected)?;
+            let known = self.approvals.terminal(conversation, turn, code)?;
+            if known && !self.turns.contains_key(&Self::key(conversation, turn)) {
+                return Ok(());
+            }
         }
         if method == "reply.text" {
             self.reply(params)?;
@@ -564,7 +577,12 @@ impl State {
                 let turn = self.turns.get(&id).ok_or(Error::State)?;
                 let message = turn.message.clone();
                 let boundary = turn.next_output;
-                self.approvals.receive(&self.account, &message, boundary, super::approval::Request::parse(params)?)?;
+                self.approvals.receive(
+                    &self.account,
+                    &message,
+                    boundary,
+                    super::approval::Request::parse(params)?,
+                )?;
             } else if method == "turn.status" {
                 self.note_activity(method, params)?;
                 let status = params.get("state").and_then(Value::as_str).unwrap_or("unknown");
@@ -688,14 +706,22 @@ impl Journal {
         self.update(|state| state.approvals.disconnect(&mut state.turns))
     }
     pub(super) fn release_approval_outcomes(&self) -> Result<()> {
-        let waiting = self.state.lock().map_err(|_| Error::Storage)?.approvals.has_unacked_outcomes();
-        if !waiting { return Ok(()); }
-        self.update(|state| { state.approvals.release_outcomes(); Ok(()) })
+        let waiting =
+            self.state.lock().map_err(|_| Error::Storage)?.approvals.has_unacked_outcomes();
+        if !waiting {
+            return Ok(());
+        }
+        self.update(|state| {
+            state.approvals.release_outcomes();
+            Ok(())
+        })
     }
     pub(super) fn begin_recovery(&self) -> Result<()> {
         self.update(|state| {
             state.recovery_armed = true;
-            for item in &mut state.outbound { item.sent = false; }
+            for item in &mut state.outbound {
+                item.sent = false;
+            }
             // Stored observations from a dead session need no replay to reach the card.
             state.approvals.release_outcomes();
             Ok(())

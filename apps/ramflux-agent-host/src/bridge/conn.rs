@@ -82,7 +82,10 @@ pub(super) async fn run(
             }
             _ => {}
         }
-        if journal.disconnected().is_err() { journal.fail(0); return; }
+        if journal.disconnected().is_err() {
+            journal.fail(0);
+            return;
+        }
         if began.elapsed() >= Duration::from_secs(60) {
             failures = 0;
         }
@@ -368,13 +371,41 @@ async fn incoming(
         }
         Err(Error::Storage) => return Err(Error::Storage),
         Err(_) => {
-            if method != "approval.resolved" { journal.refuse_reply(params)?; }
+            if method != "approval.resolved" {
+                journal.refuse_reply(params)?;
+            }
             return answer(writer, id, diagnostics).await;
         }
     }
 
     // Persist first, acknowledge transport, then expose the card update to the runner.
     journal.release_approval_outcomes()?;
+    Ok(())
+}
+
+fn validate_hello(body: &Value, authorization: BridgeAuthorization) -> Result<()> {
+    if body.get("ok") != Some(&Value::Bool(true))
+        || body.get("prx_version").and_then(Value::as_str).is_none()
+        || !matches!(
+            body.get("effective_autonomy").and_then(Value::as_str),
+            Some("full" | "supervised")
+        )
+    {
+        return Err(Error::EngineRejected);
+    }
+    if authorization == BridgeAuthorization::Supervised
+        && body.get("authorization").and_then(Value::as_str) == Some("full")
+    {
+        return Err(Error::Unauthorized);
+    }
+    if body.get("capabilities").and_then(Value::as_array).is_none_or(|items| {
+        !items.iter().all(Value::is_string)
+            || !REQUIRED_PEER_CAPABILITIES
+                .iter()
+                .all(|name| items.iter().any(|value| value.as_str() == Some(*name)))
+    }) {
+        return Err(Error::EngineRejected);
+    }
     Ok(())
 }
 
@@ -420,24 +451,7 @@ async fn response(
     let body = frame.result.ok_or(Error::EngineRejected)?;
     match item.kind {
         PendingKind::Hello => {
-            if body.get("ok") != Some(&Value::Bool(true))
-                || body.get("prx_version").and_then(Value::as_str).is_none()
-                || !matches!(
-                    body.get("effective_autonomy").and_then(Value::as_str),
-                    Some("full" | "supervised")
-                )
-            {
-                return Err(Error::EngineRejected);
-            }
-            if authorization == BridgeAuthorization::Supervised && body.get("authorization").and_then(Value::as_str) == Some("full") { return Err(Error::Unauthorized); }
-            if body.get("capabilities").and_then(Value::as_array).is_none_or(|items| {
-                !items.iter().all(Value::is_string)
-                    || !REQUIRED_PEER_CAPABILITIES
-                        .iter()
-                        .all(|name| items.iter().any(|value| value.as_str() == Some(*name)))
-            }) {
-                return Err(Error::EngineRejected);
-            }
+            validate_hello(&body, authorization)?;
             eprintln!("agent bridge connected (protocol 1)");
             journal.files.peer_hello(&body);
             journal.begin_recovery()?;
@@ -486,9 +500,14 @@ async fn response(
         PendingKind::Ping => {}
         PendingKind::Decision(id) => journal.approval_receipt(&id, &body)?,
         PendingKind::Cancel(key) => {
-            if body.get("ok").and_then(Value::as_bool).is_none() { return Err(Error::EngineRejected); }
+            if body.get("ok").and_then(Value::as_bool).is_none() {
+                return Err(Error::EngineRejected);
+            }
             // False means the targeted turn already stopped; the negative cleanup is complete.
-            journal.update(|state| { state.approvals.cancelled(&key); Ok(()) })?;
+            journal.update(|state| {
+                state.approvals.cancelled(&key);
+                Ok(())
+            })?;
         }
     }
     Ok(false)
@@ -516,9 +535,11 @@ async fn send_approvals(
         ) {
             continue;
         }
-        if state.turns.get(&super::outbox::State::key(&ask.conversation_id, &ask.turn_id)).is_none_or(|turn| {
-            turn.is_terminal() || turn.conversation != ask.conversation_id
-        }) {
+        if state
+            .turns
+            .get(&super::outbox::State::key(&ask.conversation_id, &ask.turn_id))
+            .is_none_or(|turn| turn.is_terminal() || turn.conversation != ask.conversation_id)
+        {
             journal.reject_unsent_approval(&decision.approval_id)?;
             continue;
         }
