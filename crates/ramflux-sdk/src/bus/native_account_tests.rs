@@ -256,20 +256,10 @@ async fn networking_batch(events: &mut LocalBusClient, count: usize) -> Result<V
         assert_eq!(event.method, "account.networking.changed");
         batch.push(event);
     }
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(150);
-    loop {
-        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if left.is_zero() {
-            break;
-        }
-        match tokio::time::timeout(left, events.next_event()).await {
-            Err(_) => break,
-            Ok(Ok(event)) if event.method == "account.session.changed" => {}
-            Ok(other) => {
-                return Err(format!("unexpected duplicate networking event: {other:?}").into());
-            }
-        }
-    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), events.next_event()).await.is_err(),
+        "unexpected duplicate networking event"
+    );
     Ok(batch)
 }
 
