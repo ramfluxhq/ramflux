@@ -124,8 +124,6 @@ fn caller_action(control: &CallControl) -> Option<CallIntentAction> {
         | CallAction::AnsweredElsewhere => Some(CallIntentAction::Cancel),
         CallAction::Ringing
         | CallAction::Answer { .. }
-        | CallAction::Ack { .. }
-        | CallAction::Ready { .. }
         | CallAction::Sdp { .. }
         | CallAction::Ice { .. }
         | CallAction::Restart { .. }
@@ -223,8 +221,6 @@ fn cancel_slot(action: &CallAction) -> Option<&'static str> {
         CallAction::Invite { .. }
         | CallAction::Ringing
         | CallAction::Answer { .. }
-        | CallAction::Ack { .. }
-        | CallAction::Ready { .. }
         | CallAction::Sdp { .. }
         | CallAction::Ice { .. }
         | CallAction::Restart { .. }

@@ -54,9 +54,6 @@ pub(crate) struct CallTransport {
 
 #[derive(Subcommand)]
 pub(crate) enum CallTransportAction {
-    Offer(CallTransportCall),
-    Answer(CallTransportSdp),
-    Complete(CallTransportSdp),
     PushPcm(CallTransportFile),
     TakePcm(CallTransportCall),
     PushFrame(CallTransportFile),
@@ -70,17 +67,6 @@ pub(crate) struct CallTransportCall {
     pub(crate) account: String,
     #[arg(long, allow_hyphen_values = true)]
     pub(crate) call: String,
-}
-
-#[derive(Args)]
-pub(crate) struct CallTransportSdp {
-    #[arg(allow_hyphen_values = true, long)]
-    pub(crate) account: String,
-    #[arg(long, allow_hyphen_values = true)]
-    pub(crate) call: String,
-    /// Offer or answer JSON from the other daemon, or a raw SDP file.
-    #[arg(long)]
-    pub(crate) sdp_file: PathBuf,
 }
 
 #[derive(Args)]

@@ -40,9 +40,9 @@ selected device, call generation, authorize/close operation or live-call book.
 `TurnCredentialFrame {signed_request,body}` is the client contract. The gateway verifies
 it against the current authenticated session, including signed method/path/body, replay
 and device revocation, using its existing signed-request validator, then forwards
-`TurnRelayRequest`. The SDK function `ice_servers` performs that call, caches until the
-TTL, and returns the ICE server list with `calls.always_relay`. This service does not
-expose a public socket.
+`TurnRelayRequest`. The SDK function `client::call::ice_servers` performs that call outside the account
+writer. It caches until 60 seconds before `expires_at` and returns the ICE server list
+with `calls.always_relay`. This service does not expose a public socket.
 
 The gateway forwards `TurnRelayRequest {authenticated_account,request:{}}` over the
 signaling mesh endpoint using its existing local gateway service certificate. It derives
@@ -62,13 +62,18 @@ Username is `{expiry}:{random_nonce}` and the password is standard base64 HMAC-S
 There are no account/call/device identifiers in it. Credentials are bearer secrets;
 coturn does not restrict them to Ramflux calls or revoke them on hangup.
 
-W-VOICE's single ICE-list fill point calls `ice_servers`. That function caches the DTO
-per authenticated account until request-start monotonic time + `ttl_seconds` (and rejects
-an already-expired `expires_at`), then refetches through the same frame. Lock and sign-out
-clear the cache. Map `urls`, `username`, `credential` to `RTCIceServer`, cloning fields
-because the returned list zeroizes them on Drop. `relay_only` is `calls.always_relay`
-(absent means false) and selects `RTCIceTransportPolicy::Relay`. Never send credentials
-to peers/events/pushes or log responses/errors.
+W-VOICE's call actor, outside the account writer, calls
+`client::call::ice_servers(&SessionContext, &IceAccount, restart)`. Read `IceAccount`
+with `ice_account` while the writer is held, then drop the writer before the await.
+The cache is per account until 60 seconds before `expires_at`. `restart` refetches
+only when that margin has passed. A failed fetch returns direct candidates, unless
+`calls.always_relay` is set, which returns `IceServersError::RelayUnavailable`.
+`ice_servers_from_turn(&TurnCredentials)` is the only `RTCIceServer` builder: STUN,
+then the three TURN URLs with username and credential. `relay_only` maps to
+`RTCIceTransportPolicy::Relay` on `IceServers::transport_policy`. Clone the servers
+into the peer connection before `IceServers` drops; drop zeroizes the username and
+credential. Lock and sign-out clear the cache. Never send credentials to
+peers/events/pushes or log responses/errors.
 The account setter is `set_calls_always_relay(bool)`, stored in the encrypted account DB
 under `calls.always_relay`; absent means false. Accepted-contact checks remain on call
 invite/answer authority; obtaining reusable relay credentials does not start a call.

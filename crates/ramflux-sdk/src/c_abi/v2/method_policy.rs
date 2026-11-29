@@ -128,12 +128,12 @@ policies! {
     "call.media.open" => ("call", true, true, false, false),
     "call.media.set_muted" => ("call", true, true, false, false),
     "call.media.status" => ("call", true, true, false, false),
-    "call.media.session" => ("call", true, true, false, false),
+
     "call.reject" => ("call", true, true, false, false),
-    "call.transport.answer" => ("call", true, true, false, false),
+
     "call.transport.close" => ("call", true, false, false, false),
-    "call.transport.complete" => ("call", true, true, false, false),
-    "call.transport.offer" => ("call", true, true, false, false),
+
+
     "call.transport.push_frame" => ("call", true, true, false, false),
     "call.transport.push_pcm" => ("call", true, true, false, false),
     "call.transport.status" => ("call", false, true, false, false),
@@ -321,8 +321,6 @@ policies! {
 // Search and daemon shutdown stay unavailable. Username methods and the
 // profile alias are executable. The master phrase is not a bus field.
 pub(super) const DENIED_METHODS: &[&str] = &[
-    // Generic media-key export is refused before admission, regardless of export permission.
-    "call.media.session",
     "daemon.stop",
     "search.cancel",
     "search.cursor.close",

@@ -7,7 +7,6 @@
 use super::state::invalid;
 use crate::SdkError;
 use ramflux_protocol::{VideoOffer, VideoSelection};
-use zeroize::Zeroizing;
 
 pub(crate) const VIDEO_VERSION: u32 = 1;
 pub(crate) const VIDEO_CODEC: &str = "h264";
@@ -77,11 +76,6 @@ pub(crate) fn check_selection(
     Ok(selected.accepted)
 }
 
-/// Public, non-reversible commitment to a video key for logs (never the key bytes).
-pub(crate) fn key_commit(key: &[u8; 32]) -> String {
-    blake3::hash(key).to_hex().as_str()[..16].to_owned()
-}
-
 /// The first track control of a call. Media keys stay off the wire.
 pub(crate) fn initial_track(max_rung: u32) -> ramflux_protocol::CallAction {
     ramflux_protocol::CallAction::VideoTrack { revision: 1, enabled: true, max_rung }
@@ -95,7 +89,6 @@ pub(crate) struct VideoTrackPeer {
     accept: bool,
     revision: u64,
     changes: u32,
-    key: Option<Zeroizing<[u8; 32]>>,
 }
 
 impl VideoTrackPeer {
@@ -119,12 +112,7 @@ impl VideoTrackPeer {
         self.negotiated
     }
 
-    /// Moves the admitted peer receive key out for the media session, once.
-    pub(crate) fn take_key(&mut self) -> Option<Zeroizing<[u8; 32]>> {
-        self.key.take()
-    }
-
-    /// Admits one peer track control. The first control carries the key; later
+    /// Admits one peer track control. Keys stay off the wire. Later
     /// controls must carry none. Every refusal happens before any state changes.
     pub(crate) fn admit(&mut self, revision: u64, max_rung: u32) -> Result<(), SdkError> {
         if !self.negotiated {

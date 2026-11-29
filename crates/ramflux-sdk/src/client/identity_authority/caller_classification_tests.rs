@@ -47,11 +47,6 @@ const SOURCES: &[(&str, &str, [usize; 4])] = &[
         [1, 0, 0, 0],
     ),
     (
-        "bus/dispatch/call_lease.rs",
-        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/bus/dispatch/call_lease.rs")),
-        [1, 0, 0, 0],
-    ),
-    (
         "bus/dispatch/surface_own_tests.rs",
         include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/bus/dispatch/surface_own_tests.rs")),
         [0, 1, 0, 0],

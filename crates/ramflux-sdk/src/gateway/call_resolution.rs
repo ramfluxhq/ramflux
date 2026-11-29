@@ -28,9 +28,7 @@ impl CallOperationAction {
             CallAction::Invite { .. } => Self::Invite,
             CallAction::Ringing => Self::Ringing,
             CallAction::Answer { .. } => Self::Answer,
-            CallAction::Ack { .. }
-            | CallAction::Ready { .. }
-            | CallAction::Sdp { .. }
+            CallAction::Sdp { .. }
             | CallAction::Ice { .. }
             | CallAction::Restart { .. }
             | CallAction::VideoTrack { .. } => Self::Continue,

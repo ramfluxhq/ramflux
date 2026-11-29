@@ -7,10 +7,7 @@ use super::super::*;
 
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CallAction {
-    #[prost(
-        oneof = "call_action::Value",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 14, 15, 16, 17"
-    )]
+    #[prost(oneof = "call_action::Value", tags = "1, 2, 3, 6, 7, 8, 9, 10, 11, 14, 15, 16, 17")]
     pub value: ::core::option::Option<call_action::Value>,
 }
 /// Nested message and enum types in `CallAction`.
@@ -23,10 +20,6 @@ pub mod call_action {
         Ringing(super::CallActionRinging),
         #[prost(message, tag = "3")]
         Answer(super::CallActionAnswer),
-        #[prost(message, tag = "4")]
-        Ack(super::CallActionAck),
-        #[prost(message, tag = "5")]
-        Ready(super::CallActionReady),
         #[prost(message, tag = "6")]
         Reject(super::CallActionReject),
         #[prost(message, tag = "7")]
@@ -73,12 +66,6 @@ impl serde::Serialize for CallAction {
                 call_action::Value::Answer(v) => {
                     struct_ser.serialize_field("answer", v)?;
                 }
-                call_action::Value::Ack(v) => {
-                    struct_ser.serialize_field("ack", v)?;
-                }
-                call_action::Value::Ready(v) => {
-                    struct_ser.serialize_field("ready", v)?;
-                }
                 call_action::Value::Reject(v) => {
                     struct_ser.serialize_field("reject", v)?;
                 }
@@ -124,8 +111,6 @@ impl<'de> serde::Deserialize<'de> for CallAction {
             "invite",
             "ringing",
             "answer",
-            "ack",
-            "ready",
             "reject",
             "busy",
             "hangup",
@@ -144,8 +129,6 @@ impl<'de> serde::Deserialize<'de> for CallAction {
             Invite,
             Ringing,
             Answer,
-            Ack,
-            Ready,
             Reject,
             Busy,
             Hangup,
@@ -180,8 +163,6 @@ impl<'de> serde::Deserialize<'de> for CallAction {
                             "invite" => Ok(GeneratedField::Invite),
                             "ringing" => Ok(GeneratedField::Ringing),
                             "answer" => Ok(GeneratedField::Answer),
-                            "ack" => Ok(GeneratedField::Ack),
-                            "ready" => Ok(GeneratedField::Ready),
                             "reject" => Ok(GeneratedField::Reject),
                             "busy" => Ok(GeneratedField::Busy),
                             "hangup" => Ok(GeneratedField::Hangup),
@@ -241,22 +222,6 @@ impl<'de> serde::Deserialize<'de> for CallAction {
                             value__ = map_
                                 .next_value::<::std::option::Option<_>>()?
                                 .map(call_action::Value::Answer);
-                        }
-                        GeneratedField::Ack => {
-                            if value__.is_some() {
-                                return Err(serde::de::Error::duplicate_field("ack"));
-                            }
-                            value__ = map_
-                                .next_value::<::std::option::Option<_>>()?
-                                .map(call_action::Value::Ack);
-                        }
-                        GeneratedField::Ready => {
-                            if value__.is_some() {
-                                return Err(serde::de::Error::duplicate_field("ready"));
-                            }
-                            value__ = map_
-                                .next_value::<::std::option::Option<_>>()?
-                                .map(call_action::Value::Ready);
                         }
                         GeneratedField::Reject => {
                             if value__.is_some() {

@@ -71,12 +71,6 @@ pub enum CallAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         video_selection: Option<VideoSelection>,
     },
-    Ack {
-        allocation: Box<VoicePeerAllocation>,
-    },
-    Ready {
-        consent: Box<VoiceLeaseConsent>,
-    },
     Reject,
     Busy,
     Hangup,
@@ -285,8 +279,17 @@ pub fn check_media_control(action: &CallAction) -> Result<(), &'static str> {
         CallAction::Ice { mid, mline_index, candidate, .. } => {
             check_ice(mid, *mline_index, candidate)
         }
-        CallAction::Restart { .. } => Ok(()),
-        _ => Ok(()),
+        CallAction::Restart { .. }
+        | CallAction::Invite { .. }
+        | CallAction::Answer { .. }
+        | CallAction::VideoTrack { .. }
+        | CallAction::Ringing
+        | CallAction::Reject
+        | CallAction::Busy
+        | CallAction::Hangup
+        | CallAction::Timeout
+        | CallAction::Failed
+        | CallAction::AnsweredElsewhere => Ok(()),
     }
 }
 

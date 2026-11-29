@@ -128,36 +128,22 @@ fn validate_call_control(control: &g::CallControl) -> Result<(), SdkError> {
 }
 
 fn validate_call_action(
-    call_id: &str,
+    _call_id: &str,
     action: Option<&g::call_action::Value>,
 ) -> Result<(), SdkError> {
     match action {
-        Some(g::call_action::Value::Invite(_)) | Some(g::call_action::Value::Answer(_)) => Ok(()),
-        Some(g::call_action::Value::VideoTrack(_)) => Ok(()),
-        Some(g::call_action::Value::Ready(ready)) => {
-            let Some(consent) = ready.consent.as_ref() else {
-                return Err(refused("call ready requires voice lease consent"));
-            };
-            validate_voice_lease(consent, call_id)
-        }
-        Some(g::call_action::Value::Ack(ack)) => {
-            let Some(allocation) = ack.allocation.as_ref() else {
-                return Err(refused("call ack requires a peer allocation"));
-            };
-            if allocation.lease_id.is_empty() || allocation.expires_at == 0 {
-                Err(refused("call ack allocation requires lease id and expiry"))
-            } else {
-                Ok(())
-            }
-        }
         Some(
-            g::call_action::Value::Ringing(_)
+            g::call_action::Value::Invite(_)
+            | g::call_action::Value::Answer(_)
+            | g::call_action::Value::VideoTrack(_)
+            | g::call_action::Value::Ringing(_)
             | g::call_action::Value::Reject(_)
             | g::call_action::Value::Busy(_)
             | g::call_action::Value::Hangup(_)
             | g::call_action::Value::Timeout(_)
             | g::call_action::Value::Failed(_)
-            | g::call_action::Value::AnsweredElsewhere(_),
+            | g::call_action::Value::AnsweredElsewhere(_)
+            | g::call_action::Value::Restart(_),
         ) => Ok(()),
         Some(g::call_action::Value::Sdp(sdp)) => {
             ramflux_protocol::check_media_control(&ramflux_protocol::CallAction::Sdp {
@@ -166,7 +152,7 @@ fn validate_call_action(
                 sdp: sdp.sdp.clone(),
                 fingerprint: sdp.fingerprint.clone(),
             })
-            .map_err(|reason| refused(reason))
+            .map_err(refused)
         }
         Some(g::call_action::Value::Ice(ice)) => {
             ramflux_protocol::check_media_control(&ramflux_protocol::CallAction::Ice {
@@ -175,9 +161,8 @@ fn validate_call_action(
                 mline_index: ice.mline_index,
                 candidate: ice.candidate.clone(),
             })
-            .map_err(|reason| refused(reason))
+            .map_err(refused)
         }
-        Some(g::call_action::Value::Restart(_)) => Ok(()),
         None => Err(refused("call control requires one typed action")),
     }
 }

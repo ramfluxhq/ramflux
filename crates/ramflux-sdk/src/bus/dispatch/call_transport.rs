@@ -36,14 +36,11 @@ pub(super) async fn dispatch(
     let call_id = required_id(&request.body, "call_id")?;
     let key = SessionKey { account: account_id, call_id: call_id.clone() };
     let value = match request.method.as_str() {
-        "call.transport.offer" | "call.transport.answer" | "call.transport.complete" => {
-            return Err(invalid("sdp is carried by the signed call control"));
-        }
         "call.transport.push_pcm" => push_pcm(account, &key, &request.body).await?,
         "call.transport.push_frame" => push_frame(account, &key, &request.body).await?,
         "call.transport.take_pcm" => take_pcm(account, &key)?,
         "call.transport.status" => status(account, &key)?,
-        "call.transport.close" => close(&key).await?,
+        "call.transport.close" => close(account, &call_id).await?,
         _ => return Err(invalid("unknown transport method")),
     };
     Ok(local_bus_ok(value))
@@ -57,7 +54,7 @@ async fn push_pcm(
     require_live(account, &key.call_id)?;
     let pcm = decode_exact(required_str(body, "pcm_b64")?, FRAME_BYTES, "pcm")?;
     let frame = pcm_from_bytes(&pcm).map_err(transport_error)?;
-    let transport = lookup(key)?;
+    let transport = lookup(account, &key.call_id)?;
     let _ = transport.push_pcm(&frame).await.map_err(transport_error)?;
     status_of(&transport, &key.call_id)
 }
@@ -72,35 +69,34 @@ async fn push_frame(
     if frame.is_empty() {
         return Err(invalid("sealed frame is empty"));
     }
-    let transport = lookup(key)?;
+    let transport = lookup(account, &key.call_id)?;
     let _ = transport.push_frame(&frame).await.map_err(transport_error)?;
     status_of(&transport, &key.call_id)
 }
 
 fn take_pcm(account: &LocalBusAccountState, key: &SessionKey) -> Result<Value, SdkError> {
     require_live(account, &key.call_id)?;
-    let transport = lookup(key)?;
+    let transport = lookup(account, &key.call_id)?;
     let frame = transport.take_pcm().map_err(transport_error)?;
     let mut value = status_of(&transport, &key.call_id)?;
     let pcm = frame.as_ref().map(pcm_to_bytes);
-    value["pcm_b64"] =
-        pcm.map_or(Value::Null, |bytes| Value::String(encode_base64url(bytes)));
+    value["pcm_b64"] = pcm.map_or(Value::Null, |bytes| Value::String(encode_base64url(bytes)));
     Ok(value)
 }
 
 fn status(account: &LocalBusAccountState, key: &SessionKey) -> Result<Value, SdkError> {
     require_live(account, &key.call_id)?;
-    status_of(&lookup(key)?, &key.call_id)
+    status_of(&lookup(account, &key.call_id)?, &key.call_id)
 }
 
-async fn close(key: &SessionKey) -> Result<Value, SdkError> {
-    let transport = crate::client::call::voice_link::take_transport(&key.account, &key.call_id)?;
+async fn close(account: &LocalBusAccountState, call_id: &str) -> Result<Value, SdkError> {
+    let transport = account.client.voice.take_transport(call_id)?;
     transport.close().await.map_err(transport_error)?;
-    Ok(json!({"call_id": key.call_id, "closed": true}))
+    Ok(json!({"call_id": call_id, "closed": true}))
 }
 
-fn lookup(key: &SessionKey) -> Result<VoiceTransport, SdkError> {
-    crate::client::call::voice_link::transport(&key.account, &key.call_id)
+fn lookup(account: &LocalBusAccountState, call_id: &str) -> Result<VoiceTransport, SdkError> {
+    account.client.voice.transport(call_id)
 }
 
 fn require_live(account: &LocalBusAccountState, call_id: &str) -> Result<(), SdkError> {

@@ -23,32 +23,6 @@ fn native_endpoint(value: Option<g::CallEndpoint>) -> Result<n::CallEndpoint, Sd
         device_id: value.device_id,
     })
 }
-fn consent(value: &n::VoiceLeaseConsent) -> g::VoiceLeaseConsent {
-    g::VoiceLeaseConsent {
-        scope: Some(g::VoiceAllocationRequest {
-            call_id: value.scope.call_id.clone(),
-            caller: Some(endpoint(&value.scope.caller)),
-            callee: Some(endpoint(&value.scope.callee)),
-        }),
-        lease_id: value.lease_id.clone(),
-        expires_at: value.expires_at,
-        signature: value.signature.clone(),
-    }
-}
-fn native_consent(value: g::VoiceLeaseConsent) -> Result<n::VoiceLeaseConsent, SdkError> {
-    let scope = value.scope.ok_or_else(|| refused("voice lease scope missing"))?;
-    Ok(n::VoiceLeaseConsent {
-        scope: n::VoiceAllocationRequest {
-            call_id: scope.call_id,
-            caller: native_endpoint(scope.caller)?,
-            callee: native_endpoint(scope.callee)?,
-        },
-        lease_id: value.lease_id,
-        expires_at: value.expires_at,
-        signature: value.signature,
-    })
-}
-
 pub(crate) fn from_native(value: &n::CallControl) -> Result<g::Call, SdkError> {
     let call_start = value
         .call_start
@@ -98,7 +72,7 @@ pub(crate) fn to_native(value: g::Call) -> Result<n::CallControl, SdkError> {
         sender: native_endpoint(control.sender)?,
         seq: control.seq,
         created_at: control.created_at,
-        body: native_action(action)?,
+        body: native_action(action),
         signature: control.signature,
         call_ref: control.call_ref,
         call_start: control.call_start.as_deref().map(decode_start).transpose()?,
@@ -171,17 +145,6 @@ fn action(value: &n::CallAction) -> g::call_action::Value {
             enabled: *enabled,
             max_rung: *max_rung,
         }),
-        N::Ack { allocation } => G::Ack(g::CallActionAck {
-            allocation: Some(g::VoicePeerAllocation {
-                lease_id: allocation.lease_id.clone(),
-                endpoint: allocation.endpoint.clone(),
-                expires_at: allocation.expires_at,
-                hard_expires_at: allocation.hard_expires_at,
-            }),
-        }),
-        N::Ready { consent: value } => {
-            G::Ready(g::CallActionReady { consent: Some(consent(value)) })
-        }
         N::Reject => G::Reject(g::CallActionReject {}),
         N::Busy => G::Busy(g::CallActionBusy {}),
         N::Hangup => G::Hangup(g::CallActionHangup {}),
@@ -204,13 +167,11 @@ fn action(value: &n::CallAction) -> g::call_action::Value {
     }
 }
 
-fn native_action(value: g::call_action::Value) -> Result<n::CallAction, SdkError> {
+fn native_action(value: g::call_action::Value) -> n::CallAction {
     use g::call_action::Value as G;
     use n::CallAction as N;
-    Ok(match value {
-        G::Invite(value) => {
-            N::Invite { video_offer: value.video_offer.map(native_offer) }
-        }
+    match value {
+        G::Invite(value) => N::Invite { video_offer: value.video_offer.map(native_offer) },
         G::Ringing(_) => N::Ringing,
         G::Answer(value) => {
             N::Answer { video_selection: value.video_selection.map(native_selection) }
@@ -219,22 +180,6 @@ fn native_action(value: g::call_action::Value) -> Result<n::CallAction, SdkError
             revision: value.revision,
             enabled: value.enabled,
             max_rung: value.max_rung,
-        },
-        G::Ack(value) => {
-            let allocation = value.allocation.ok_or_else(|| refused("voice allocation missing"))?;
-            N::Ack {
-                allocation: Box::new(n::VoicePeerAllocation {
-                    lease_id: allocation.lease_id,
-                    endpoint: allocation.endpoint,
-                    expires_at: allocation.expires_at,
-                    hard_expires_at: allocation.hard_expires_at,
-                }),
-            }
-        }
-        G::Ready(value) => N::Ready {
-            consent: Box::new(native_consent(
-                value.consent.ok_or_else(|| refused("voice consent missing"))?,
-            )?),
         },
         G::Reject(_) => N::Reject,
         G::Busy(_) => N::Busy,
@@ -255,7 +200,7 @@ fn native_action(value: g::call_action::Value) -> Result<n::CallAction, SdkError
             candidate: value.candidate,
         },
         G::Restart(value) => N::Restart { generation: value.generation },
-    })
+    }
 }
 
 #[cfg(test)]

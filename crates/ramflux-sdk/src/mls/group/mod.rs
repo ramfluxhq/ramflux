@@ -321,7 +321,7 @@ impl<'a> GroupEngine<'a> {
         commit::require_member(&group)?;
         if log_seq > group.read_log_seq {
             group.read_log_seq = log_seq;
-            store.put_group_merged(&group)?;
+            store.put_group_merged(self.runtime.mls(), &group)?;
         }
         let unread = group.log_seq.saturating_sub(group.read_log_seq);
         Ok(events::read_event(&group.group_id, group.read_log_seq, unread, 0))

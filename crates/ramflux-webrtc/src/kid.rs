@@ -1,14 +1,10 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Span Brain
 
-//! The `SFrame` KID of an MLS call (MLS-CALL card section 2).
+//! The only `SFrame` key id of an MLS call.
 //!
-//! `KID = (stream << (S + E)) | (leaf << E) | (epoch mod 2^E)` with the fixed widths `S = 16`
-//! (leaf bits) and `E = 4` (epoch bits), so both sides agree without knowing the tree size.
-//! `stream` is 0 audio, 1 video, 2 screen (reserved). The largest KID is below `2^22`, which
-//! `RFC 9605` section 4.3 encodes in at most 3 bytes.
-//!
-//! The KID is in the clear and unauthenticated until the AEAD opens; it carries no secret.
+//! `KID = (stream << (S + E)) | (leaf << E) | (epoch mod 2^E)` with `S = 16` and `E = 4`.
+//! Stream 0 is audio, 1 is video, and 2 is screen. The KID is in the clear until the AEAD opens.
 
 use thiserror::Error;
 
@@ -42,6 +38,7 @@ impl Stream {
             0 => Ok(Self::Audio),
             1 => Ok(Self::Video),
             2 => Ok(Self::Screen),
+            value if value > MAX_STREAM => Err(KidError::Stream),
             _ => Err(KidError::Stream),
         }
     }
@@ -97,7 +94,7 @@ pub fn encode(stream: Stream, leaf: u32, epoch_bits: u8) -> Result<u64, KidError
         | u64::from(epoch_bits))
 }
 
-/// Encodes the KID of `leaf` in `epoch` (reduced mod 16 here).
+/// Encodes the KID of `leaf` in `epoch`.
 ///
 /// # Errors
 /// [`KidError::Leaf`] for `leaf >= 2^16`.
@@ -119,10 +116,8 @@ pub fn decode(kid: u64) -> Result<KidParts, KidError> {
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used, reason = "test fixtures")]
 mod tests {
     use super::*;
-    use crate::sframe::{AES_256_GCM_SHA512_128, Header, Receiver, Sender, suite};
 
     #[test]
     fn layout_is_stream_leaf_epoch() {
@@ -139,7 +134,11 @@ mod tests {
             for leaf in [0, 1, 255, 256, 3000, 0xFFFF] {
                 for bits in 0..16 {
                     let kid = encode(stream, leaf, bits).unwrap_or(u64::MAX);
-                    assert_eq!(decode(kid), Ok(KidParts { stream, leaf, epoch_bits: bits }));
+                    assert_eq!(
+                        decode(kid),
+                        Ok(KidParts { stream, leaf, epoch_bits: bits }),
+                        "kid layout"
+                    );
                 }
             }
         }
@@ -154,45 +153,5 @@ mod tests {
         assert_eq!(decode(3 << 20), Err(KidError::Kid));
         assert_eq!(decode(1 << 22), Err(KidError::Kid));
         assert_eq!(decode(u64::MAX), Err(KidError::Kid));
-    }
-
-    #[test]
-    fn largest_kid_header_is_three_bytes() {
-        let kid = encode(Stream::Screen, 0xFFFF, 0xF).unwrap_or(0);
-        let header = Header { kid, ctr: 0 };
-        let encoded = header.encode();
-        assert_eq!(encoded.len(), 1 + 3);
-        assert_eq!(Header::decode(&encoded), Ok((header, encoded.len())));
-    }
-
-    /// RFC 9605 Appendix C.1 cases whose KID is a call KID decode to the same value and re-encode
-    /// to the same header.
-    #[test]
-    fn rfc_c1_header_vectors_in_range_round_trip() {
-        let vectors = include_str!("../tests/vectors/rfc9605_c1_headers.txt");
-        let mut seen = 0;
-        for line in vectors.lines().filter(|l| !l.starts_with('#') && !l.is_empty()) {
-            let Some(kid_text) = line.split(' ').next() else { continue };
-            let Ok(kid) = u64::from_str_radix(kid_text.trim_start_matches("0x"), 16) else {
-                continue;
-            };
-            let Ok(parts) = decode(kid) else { continue };
-            assert_eq!(encode(parts.stream, parts.leaf, parts.epoch_bits), Ok(kid), "{line}");
-            seen += 1;
-        }
-        assert!(seen > 0);
-    }
-
-    #[test]
-    fn kid_keys_a_sender_and_receiver() {
-        let suite = suite(AES_256_GCM_SHA512_128).expect("suite 5");
-        let base = [7_u8; 32];
-        let kid = encode_for_epoch(Stream::Video, 4, 21).unwrap_or(0);
-        let mut sender = Sender::new(suite, kid, &base).expect("sender");
-        let mut receiver = Receiver::new();
-        receiver.add_key(suite, kid, &base).expect("key");
-        let packet = sender.encrypt(b"aad", b"frame").expect("seal");
-        let opened = receiver.decrypt(b"aad", &packet).expect("open");
-        assert_eq!(opened.as_slice(), b"frame");
     }
 }

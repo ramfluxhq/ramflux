@@ -18,11 +18,6 @@ pub(super) async fn handle(
     command: CallTransport,
 ) -> Result<(), RfError> {
     match command.action {
-        CallTransportAction::Offer(_)
-        | CallTransportAction::Answer(_)
-        | CallTransportAction::Complete(_) => {
-            Err(RfError::Message("sdp is carried by the signed call control".into()))
-        }
         CallTransportAction::PushPcm(file) => {
             let pcm = read_exact(&file.file, PCM_BYTES)?;
             let body = serde_json::json!({"pcm_b64": base64(pcm)});

@@ -540,12 +540,6 @@ message CallActionAnswer {
   // Layer 6 (CALLS-VIDEO-V1): an explicit decline is a selection with accepted = false.
   CallVideoSelection video_selection = 2;
 }
-message CallActionAck {
-  VoicePeerAllocation allocation = 1;
-}
-message CallActionReady {
-  VoiceLeaseConsent consent = 1;
-}
 message CallActionReject {
 
 }
@@ -606,14 +600,12 @@ message CallActionVideoTrack {
   reserved 4;
 }
 message CallAction {
-  // 12 and 13 were per-call rekey actions. MLS exporter keys replace them.
-  reserved 12, 13;
+  // 4 and 5 were relay allocation ack and consent. 12 and 13 were per-call rekey.
+  reserved 4, 5, 12, 13;
   oneof value {
     CallActionInvite invite = 1;
     CallActionRinging ringing = 2;
     CallActionAnswer answer = 3;
-    CallActionAck ack = 4;
-    CallActionReady ready = 5;
     CallActionReject reject = 6;
     CallActionBusy busy = 7;
     CallActionHangup hangup = 8;

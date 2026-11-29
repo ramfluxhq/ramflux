@@ -498,7 +498,7 @@ pub(crate) async fn admit(
     }
     let _ = super::join::remember_roster(parts.store, &group.group_id, opened);
     let _ = assign_added_leaves(parts, &group.group_id, &[added_p], &before);
-    parts.store.put_group_merged(group)?;
+    parts.store.put_group_merged(parts.mls, group)?;
     Ok(receipt.log_seq)
 }
 
@@ -572,7 +572,7 @@ pub(crate) async fn elect(
         admit(parts, group, &row.key_package, &opened, now_ms).await?;
         return Ok(());
     }
-    parts.store.put_group_merged(group)?;
+    parts.store.put_group_merged(parts.mls, group)?;
     Ok(())
 }
 

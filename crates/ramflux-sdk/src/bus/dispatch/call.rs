@@ -2,9 +2,6 @@
 // Copyright (c) 2026 Span Brain
 
 //! Account-owned call RPCs and bounded pair-control delivery, without a parallel scheduler.
-#[cfg(feature = "test-support")]
-pub use driver::lease_outcome::VoiceAdmissionProbe;
-
 use crate::client::call::state::LiveCall;
 use crate::prelude::*;
 use ramflux_protocol::CallEndpoint;
@@ -39,10 +36,6 @@ pub(crate) async fn dispatch(
         return invite(account, request, now).await;
     }
     let id = required(&request.body, "call_id")?;
-    if request.method == "call.media.session" {
-        let _: LocalBusCallHangupRequest = serde_json::from_value(request.body.clone())?;
-        return media(account, id);
-    }
     let video_accept = if request.method == "call.answer" {
         let answer: LocalBusCallAnswerRequest = serde_json::from_value(request.body.clone())?;
         answer.video
@@ -144,13 +137,13 @@ async fn invite(
     let id = new_call_id()?;
     let operation = request.operation_id.as_deref().unwrap_or(request.request_id.as_str());
     if crate::client::trust_pins::terminal_stored(&account.client, operation)? {
-        return Err(crate::client::trust_pins::identity_pending(&root));
+        return Err(crate::client::trust_pins::identity_pending(root));
     }
-    if crate::client::trust_pins::load_pin(&account.client, &root)?
+    if crate::client::trust_pins::load_pin(&account.client, root)?
         .is_some_and(|pin| pin.pending_anchor.is_some())
     {
-        crate::client::trust_pins::store_terminal(&account.client, operation, &root, now)?;
-        return Err(crate::client::trust_pins::identity_pending(&root));
+        crate::client::trust_pins::store_terminal(&account.client, operation, root, now)?;
+        return Err(crate::client::trust_pins::identity_pending(root));
     }
     account.client.reserve_call_audio(&id)?;
     let mut call = LiveCall::outgoing(
@@ -207,11 +200,6 @@ pub(crate) fn recover(account: &mut LocalBusAccountState) -> Result<(), SdkError
         }
     }
     Ok(())
-}
-fn media(account: &mut LocalBusAccountState, id: &str) -> Result<LocalBusDispatchResult, SdkError> {
-    // Session and key JSON stay denied. The voice path owns the exporter in process.
-    let _ = (account, id);
-    Err(SdkError::LocalBusPermissionDenied)
 }
 #[path = "call_media.rs"]
 mod call_media;

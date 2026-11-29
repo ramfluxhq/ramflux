@@ -8,9 +8,6 @@ pub use call_types::*;
 #[path = "call_action.rs"]
 mod call_action_types;
 pub use call_action_types::*;
-#[path = "call_action_ack.rs"]
-mod call_action_ack_types;
-pub use call_action_ack_types::*;
 #[path = "call_action_answer.rs"]
 mod call_action_answer_types;
 pub use call_action_answer_types::*;
@@ -32,9 +29,6 @@ pub use call_action_ice_types::*;
 #[path = "call_action_invite.rs"]
 mod call_action_invite_types;
 pub use call_action_invite_types::*;
-#[path = "call_action_ready.rs"]
-mod call_action_ready_types;
-pub use call_action_ready_types::*;
 #[path = "call_action_reject.rs"]
 mod call_action_reject_types;
 pub use call_action_reject_types::*;

@@ -275,13 +275,10 @@ impl VoiceTransport {
     /// # Errors
     /// The new material was refused, or the crypto lock is poisoned.
     pub fn install_material(&self, material: &CallMaterial) -> Result<(), Error> {
-        let next = FrameCrypto::install(material)?;
-        let kid = next.send_kid();
-        let epoch = next.epoch();
         let mut crypto = lock(&self.inner.crypto)?;
-        self.inner.send_kid.store(kid, Ordering::Relaxed);
-        self.inner.epoch.store(epoch, Ordering::Relaxed);
-        *crypto = next;
+        crypto.install_epoch(material)?;
+        self.inner.send_kid.store(crypto.send_kid(), Ordering::Relaxed);
+        self.inner.epoch.store(crypto.epoch(), Ordering::Relaxed);
         Ok(())
     }
 
@@ -290,7 +287,8 @@ impl VoiceTransport {
     /// # Errors
     /// The peer connection could not be reached. A missing report leaves the last sample.
     pub async fn refresh_meters(&self) -> Result<(), Error> {
-        let report = self.inner.peer.get_stats(std::time::Instant::now(), StatsSelector::None).await;
+        let report =
+            self.inner.peer.get_stats(std::time::Instant::now(), StatsSelector::None).await;
         let meters = meters_of(&report);
         self.inner.rtt_ms.store(meters.ice_rtt_ms, Ordering::Relaxed);
         self.inner.lost.store(meters.packets_lost, Ordering::Relaxed);

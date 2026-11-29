@@ -13,11 +13,11 @@ use rtc::interceptor::{
     BandwidthEstimator, EstimatorStats, Gcc, JitterBufferBuilder, PacketReport, Slot,
 };
 use rtc::media_stream::MediaStreamTrack;
-use rtc::peer_connection::configuration::{RTCConfigurationBuilder, RTCIceTransportPolicy};
 use rtc::peer_connection::configuration::interceptor_registry::{
     CongestionFeedback, Registry, configure_congestion_control, register_default_interceptors,
 };
 use rtc::peer_connection::configuration::media_engine::MediaEngine;
+use rtc::peer_connection::configuration::{RTCConfigurationBuilder, RTCIceTransportPolicy};
 use rtc::rtp_transceiver::rtp_sender::{
     RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters,
     RtpCodecKind,
@@ -32,9 +32,11 @@ use webrtc::peer_connection::{
 use webrtc::rtp_transceiver::RtpSender;
 use webrtc::runtime::{Runtime, default_runtime};
 
+use zeroize::Zeroize;
+
 use crate::audio::INITIAL_BITRATE;
 use crate::error::Error;
-use crate::ice::{self, LocalCandidate, RelayCredentials};
+use crate::ice::LocalCandidate;
 
 /// Opus payload type both sides register before negotiation.
 pub const OPUS_PAYLOAD_TYPE: u8 = 111;
@@ -47,12 +49,9 @@ static RUNTIME: OnceLock<Arc<dyn Runtime>> = OnceLock::new();
 
 /// How to bind and which ICE servers to offer. Credentials are never logged.
 pub struct TransportConfig {
-    /// Mapped only by [`ice::ice_servers_from_relay_credentials`].
-    ///
-    /// The SDK fill sets this from W-ICE `ice_servers`. Empty means direct candidates.
-    pub relay: RelayCredentials,
-    /// Relay-only ICE policy. Set only from W-ICE `ice_servers`'s `relay_only`
-    /// (`calls.always_relay`). This crate does not read that setting.
+    /// Servers from `client::call::ice::ice_servers_from_turn`. Empty gathers direct candidates.
+    pub ice_servers: Vec<rtc::peer_connection::transport::RTCIceServer>,
+    /// Relay-only ICE policy. Set only from `calls.always_relay`. This crate does not read that setting.
     pub relay_only: bool,
     /// Local UDP addresses. Empty selects every interface plus loopback.
     pub bind: Vec<String>,
@@ -61,9 +60,18 @@ pub struct TransportConfig {
 impl Default for TransportConfig {
     fn default() -> Self {
         Self {
-            relay: RelayCredentials::none(),
+            ice_servers: Vec::new(),
             relay_only: false,
             bind: vec!["0.0.0.0:0".to_owned(), "127.0.0.1:0".to_owned()],
+        }
+    }
+}
+
+impl Drop for TransportConfig {
+    fn drop(&mut self) {
+        for server in &mut self.ice_servers {
+            server.username.zeroize();
+            server.credential.zeroize();
         }
     }
 }
@@ -130,10 +138,7 @@ struct Handler {
 
 #[async_trait]
 impl PeerConnectionEventHandler for Handler {
-    async fn on_ice_candidate(
-        &self,
-        event: webrtc::peer_connection::RTCPeerConnectionIceEvent,
-    ) {
+    async fn on_ice_candidate(&self, event: webrtc::peer_connection::RTCPeerConnectionIceEvent) {
         let Ok(init) = event.candidate.to_json() else { return };
         let candidate = init.candidate;
         if candidate.is_empty() || candidate.len() > 512 {
@@ -194,13 +199,11 @@ pub async fn build(config: &TransportConfig) -> Result<Built, Error> {
     let registry =
         configure_congestion_control(registry, estimator, CongestionFeedback::Twcc, &mut media)?;
     let registry = registry.with(Slot::JitterBuffer, JitterBufferBuilder::new().build());
-    let policy = if config.relay_only {
-        RTCIceTransportPolicy::Relay
-    } else {
-        RTCIceTransportPolicy::All
-    };
+    let policy =
+        if config.relay_only { RTCIceTransportPolicy::Relay } else { RTCIceTransportPolicy::All };
+    let servers = config.ice_servers.clone();
     let configuration = RTCConfigurationBuilder::new()
-        .with_ice_servers(ice::ice_servers_from_relay_credentials(&config.relay))
+        .with_ice_servers(servers)
         .with_ice_transport_policy(policy)
         .build();
     let (gather_tx, gather_rx) = tokio::sync::mpsc::channel(1);
@@ -217,8 +220,11 @@ pub async fn build(config: &TransportConfig) -> Result<Built, Error> {
         gathering: Arc::clone(&gathering),
         ice: Arc::clone(&ice_state),
     });
-    let binds =
-        if config.bind.is_empty() { TransportConfig::default().bind } else { config.bind.clone() };
+    let binds = if config.bind.is_empty() {
+        TransportConfig::default().bind.clone()
+    } else {
+        config.bind.clone()
+    };
     let peer = Box::pin(
         PeerConnectionBuilder::new()
             .with_configuration(configuration)

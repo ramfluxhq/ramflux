@@ -31,9 +31,10 @@ pub struct TurnRelayRequest {
     pub request: TurnCredentialRequest,
 }
 
-/// Maps to `RTCIceServer` (`credentialType=password`). Cache per account using a
-/// monotonic deadline of request-start + ttl_seconds, then refetch. Clear on logout.
-/// Never emit in peer control, call events, pushes or diagnostic fields.
+/// Maps to `RTCIceServer` (`credentialType=password`). Cache per account until 60
+/// seconds before `expires_at`. An ICE restart refetches only after that margin.
+/// Clear on lock and sign-out. Never emit in peer control, call events, pushes
+/// or diagnostic fields. `Debug` redacts `username` and `credential`.
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TurnCredentials {
@@ -46,7 +47,14 @@ pub struct TurnCredentials {
 
 impl std::fmt::Debug for TurnCredentials {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("TurnCredentials(<redacted>)")
+        formatter
+            .debug_struct("TurnCredentials")
+            .field("urls", &self.urls)
+            .field("username", &"<redacted>")
+            .field("credential", &"<redacted>")
+            .field("ttl_seconds", &self.ttl_seconds)
+            .field("expires_at", &self.expires_at)
+            .finish()
     }
 }
 

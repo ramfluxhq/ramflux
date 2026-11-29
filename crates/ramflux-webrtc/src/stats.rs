@@ -12,7 +12,7 @@ pub struct Counters {
     pub sent: u64,
     /// Received frames that authenticated.
     pub authenticated: u64,
-    /// Authenticated frames whose plaintext was recovered. SFrame authenticates
+    /// Authenticated frames whose plaintext was recovered. `SFrame` authenticates
     /// and decrypts in one step, so this matches `authenticated` on success.
     pub decrypted: u64,
     /// Authenticated frames that decoded to one Opus frame.

@@ -6,6 +6,7 @@
 mod authority;
 pub(crate) mod channel;
 mod device_identity;
+pub(crate) mod epoch_event;
 #[allow(dead_code)]
 pub(crate) mod group;
 pub(crate) mod key_packages;

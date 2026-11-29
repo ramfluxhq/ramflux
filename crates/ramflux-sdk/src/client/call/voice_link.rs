@@ -1,41 +1,35 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Span Brain
 
-//! Signed SDP, trickle ICE and the in-process voice peer connection.
+//! Signed SDP, trickle ICE and the account-owned voice peer connection.
 //!
-//! The operator-copied `call.transport` offer and answer are not this path.
 //! Descriptions and candidates travel as device-signed call controls. The ICE
-//! server list has one fill, [`ice_list`]. W-ICE
-//! `client::call::ice_servers::ice_servers` owns fetch, cache, and
-//! `calls.always_relay`. That function is not on this branch, so [`ice_list`]
-//! passes an empty list and does not fetch, cache, or read the setting.
+//! server list has one fill, [`super::ice::ice_servers`]. [`config_of`] copies
+//! that list into the peer connection. Fetch, cache and `calls.always_relay`
+//! stay in [`super::ice`].
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use ramflux_mls::CallKeying;
-use ramflux_webrtc::{CallMaterial, RelayCredentials, TransportConfig, VoiceTransport};
+use ramflux_webrtc::{CallMaterial, TransportConfig, VoiceTransport};
 use zeroize::Zeroizing;
 
 use crate::SdkError;
 use crate::client::RamfluxClient;
+use crate::client::call::ice::IceServers;
 use crate::client::call::state::LiveCall;
-use crate::mls::MlsRuntime;
+use crate::mls::epoch_event::{self, EpochListener};
 use crate::mls::order::{ConvStore, Scope};
+use crate::mls::{MlsRuntime, SqlMlsKv};
 use crate::prelude::*;
 use crate::time::now_unix_timestamp;
+use ramflux_mls::Mls;
 
 const SESSION_CAP: usize = 4;
 const INBOX_CAP: usize = 32;
 const CANDIDATE_CAP: usize = 32;
 const USED_CAP: usize = 4096;
-const MERGED_CAP: usize = 8;
-
-#[derive(Clone, Eq, Hash, PartialEq)]
-struct SessionKey {
-    account: String,
-    call_id: String,
-}
 
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
 struct UsedSend {
@@ -50,87 +44,162 @@ struct Session {
     transport: VoiceTransport,
     group_id: Vec<u8>,
     epoch: u64,
+    call_id: String,
+    bump: bool,
 }
 
-struct Tables {
-    sessions: HashMap<SessionKey, Session>,
+struct Inner {
+    sessions: HashMap<String, Session>,
     inbox: HashMap<String, VecDeque<ramflux_protocol::CallAction>>,
     used: BTreeSet<UsedSend>,
-    merged: VecDeque<Vec<u8>>,
 }
 
-fn tables() -> MutexGuard<'static, Tables> {
-    static TABLES: OnceLock<Mutex<Tables>> = OnceLock::new();
-    TABLES
-        .get_or_init(|| {
-            Mutex::new(Tables {
+/// Voice transports for one account. Not a process-wide table.
+pub(crate) struct VoiceHub {
+    inner: Mutex<Inner>,
+}
+
+impl VoiceHub {
+    pub(crate) fn new() -> Arc<Self> {
+        let hub = Arc::new(Self {
+            inner: Mutex::new(Inner {
                 sessions: HashMap::new(),
                 inbox: HashMap::new(),
                 used: BTreeSet::new(),
-                merged: VecDeque::new(),
-            })
-        })
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
+            }),
+        });
+        let listener: Arc<dyn EpochListener> = hub.clone();
+        epoch_event::register(&listener);
+        hub
+    }
 
-fn invalid(message: &str) -> SdkError {
-    SdkError::LocalBus(format!("voice call: {message}"))
-}
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 
-fn refused(code: &str) -> SdkError {
-    SdkError::LocalBusRefused {
-        code: code.to_owned(),
-        message: format!("voice call: {code}"),
-        body: Box::new(serde_json::json!({ "reason_code": code, "details": {} })),
+    /// Remember a validated media control until the driver applies it.
+    pub(crate) fn remember(&self, call_id: &str, action: &ramflux_protocol::CallAction) {
+        if !matches!(
+            action,
+            ramflux_protocol::CallAction::Sdp { .. }
+                | ramflux_protocol::CallAction::Ice { .. }
+                | ramflux_protocol::CallAction::Restart { .. }
+        ) {
+            return;
+        }
+        let mut guard = self.lock();
+        let queue = guard.inbox.entry(call_id.to_owned()).or_default();
+        if queue.len() >= INBOX_CAP {
+            return;
+        }
+        queue.push_back(action.clone());
+    }
+
+    pub(crate) fn transport(&self, call_id: &str) -> Result<VoiceTransport, SdkError> {
+        self.lock()
+            .sessions
+            .get(call_id)
+            .map(|session| session.transport.clone())
+            .ok_or_else(|| invalid("voice transport is not open"))
+    }
+
+    pub(crate) fn take_transport(&self, call_id: &str) -> Result<VoiceTransport, SdkError> {
+        self.lock()
+            .sessions
+            .remove(call_id)
+            .map(|session| session.transport)
+            .ok_or_else(|| invalid("voice transport is not open"))
+    }
+
+    pub(crate) fn take_bumps(&self) -> Vec<String> {
+        let mut guard = self.lock();
+        let mut ids = Vec::new();
+        for session in guard.sessions.values_mut() {
+            if session.bump {
+                session.bump = false;
+                ids.push(session.call_id.clone());
+            }
+        }
+        ids
+    }
+
+    fn calls_in(&self, group_id: &[u8]) -> Vec<(String, u64)> {
+        self.lock()
+            .sessions
+            .values()
+            .filter(|session| session.group_id.as_slice() == group_id)
+            .map(|session| (session.call_id.clone(), session.epoch))
+            .collect()
+    }
+
+    fn insert(
+        &self,
+        call_id: &str,
+        transport: VoiceTransport,
+        group_id: Vec<u8>,
+        epoch: u64,
+    ) -> Result<(), SdkError> {
+        let mut guard = self.lock();
+        if guard.sessions.len() >= SESSION_CAP && !guard.sessions.contains_key(call_id) {
+            return Err(invalid("voice transport session cap"));
+        }
+        let _ = guard.sessions.insert(
+            call_id.to_owned(),
+            Session { transport, group_id, epoch, call_id: call_id.to_owned(), bump: false },
+        );
+        Ok(())
+    }
+
+    fn install_key(&self, call_id: &str, material: &CallMaterial) {
+        let mut guard = self.lock();
+        let Some(session) = guard.sessions.get_mut(call_id) else { return };
+        if session.transport.install_material(material).is_err() {
+            return;
+        }
+        session.epoch = material.epoch;
+        session.bump = true;
     }
 }
 
-/// Remember a validated media control until the driver applies it.
-pub(crate) fn remember(call_id: &str, action: &ramflux_protocol::CallAction) {
-    if !matches!(
-        action,
-        ramflux_protocol::CallAction::Sdp { .. }
-            | ramflux_protocol::CallAction::Ice { .. }
-            | ramflux_protocol::CallAction::Restart { .. }
-    ) {
-        return;
+impl EpochListener for VoiceHub {
+    fn on_epoch(&self, group_id: &[u8], mls: &Mls<SqlMlsKv>) {
+        for (call_id, epoch) in self.calls_in(group_id) {
+            let Ok(keying) = mls.call_keying(group_id, &call_id) else { continue };
+            if keying.epoch == epoch {
+                continue;
+            }
+            if self.consume_send(&call_id, group_id, &keying).is_err() {
+                continue;
+            }
+            self.install_key(&call_id, &material_of(&keying));
+        }
     }
-    let mut guard = tables();
-    let queue = guard.inbox.entry(call_id.to_owned()).or_default();
-    if queue.len() >= INBOX_CAP {
-        return;
-    }
-    queue.push_back(action.clone());
 }
 
-/// A merged DM group may have a new call exporter. The next driver pass installs it.
-pub(crate) fn note_merged(group_id: &[u8]) {
-    let mut guard = tables();
-    if guard.merged.len() >= MERGED_CAP {
-        let _ = guard.merged.pop_front();
+impl VoiceHub {
+    fn consume_send(
+        &self,
+        call_id: &str,
+        group_id: &[u8],
+        keying: &CallKeying,
+    ) -> Result<(), SdkError> {
+        let tuple = UsedSend {
+            call_id: call_id.to_owned(),
+            group_id: group_id.to_vec(),
+            epoch: keying.epoch,
+            leaf: keying.own_leaf,
+            stream: 0,
+        };
+        let mut guard = self.lock();
+        if guard.used.contains(&tuple) {
+            return Err(refused("key_used"));
+        }
+        if guard.used.len() >= USED_CAP {
+            return Err(refused("rate_limited"));
+        }
+        let _ = guard.used.insert(tuple);
+        Ok(())
     }
-    guard.merged.push_back(group_id.to_vec());
-}
-
-/// Remove the open transport so the caller can close it.
-pub(crate) fn take_transport(account: &str, call_id: &str) -> Result<VoiceTransport, SdkError> {
-    let key = SessionKey { account: account.to_owned(), call_id: call_id.to_owned() };
-    tables()
-        .sessions
-        .remove(&key)
-        .map(|session| session.transport)
-        .ok_or_else(|| invalid("voice transport is not open"))
-}
-
-/// The open transport for `(account, call)`, if the driver has negotiated one.
-pub(crate) fn transport(account: &str, call_id: &str) -> Result<VoiceTransport, SdkError> {
-    let key = SessionKey { account: account.to_owned(), call_id: call_id.to_owned() };
-    tables()
-        .sessions
-        .get(&key)
-        .map(|session| session.transport.clone())
-        .ok_or_else(|| invalid("voice transport is not open"))
 }
 
 /// Work the driver runs outside the account lock.
@@ -140,9 +209,9 @@ pub(crate) enum Work {
     /// Accept the offer and build the answer.
     Answer(CallMaterial, Vec<u8>, String),
     /// Apply the remote answer.
-    Complete(String),
+    Complete(VoiceTransport, String),
     /// Apply trickle candidates and a restart.
-    Remote(Vec<ramflux_protocol::CallAction>, bool),
+    Remote(VoiceTransport, Vec<ramflux_protocol::CallAction>, bool),
     /// Nothing to do this pass.
     Idle,
 }
@@ -157,92 +226,103 @@ pub(crate) enum Done {
     Idle,
 }
 
+/// Whether [`run`] needs an ICE server list before it creates or restarts a peer connection.
+#[must_use]
+pub(crate) fn needs_ice(work: &Work) -> bool {
+    match work {
+        Work::Offer(_, _) | Work::Answer(_, _, _) => true,
+        Work::Remote(_, actions, _) => actions
+            .iter()
+            .any(|action| matches!(action, ramflux_protocol::CallAction::Restart { .. })),
+        Work::Complete(_, _) | Work::Idle => false,
+    }
+}
+
+/// Copies the fetched ICE list. An empty list gathers direct candidates.
+#[must_use]
+pub(crate) fn config_of(list: &IceServers) -> TransportConfig {
+    let mut config = TransportConfig::default();
+    config.ice_servers.clone_from(&list.servers);
+    config.relay_only = list.relay_only;
+    config
+}
+
+/// Direct candidates. Used when the relay fetch fails and `calls.always_relay` is off.
+#[must_use]
+pub(crate) fn direct_config() -> TransportConfig {
+    TransportConfig::default()
+}
+
+/// Apply epoch generation bumps recorded by the merge hook.
+pub(crate) fn apply_bumps(client: &mut RamfluxClient) {
+    for id in client.voice.take_bumps() {
+        if let Some(call) = client.voice_calls.get_mut(&id) {
+            call.row.media_generation = call.row.media_generation.saturating_add(1);
+        }
+    }
+}
+
 /// Read what the live call needs. Does not await.
 ///
 /// # Errors
 /// The exporter refused a new send tuple.
-pub(crate) fn prepare(
-    account: &LocalBusAccountState,
-    id: &str,
-) -> Result<Work, SdkError> {
+pub(crate) fn prepare(account: &LocalBusAccountState, id: &str) -> Result<Work, SdkError> {
     let Some(call) = account.client.voice_calls.get(id) else { return Ok(Work::Idle) };
     if call.media_held || call.row.state != "active" {
         return Ok(Work::Idle);
     }
-    let key = SessionKey {
-        account: account.gateway_config.principal_id.clone(),
-        call_id: id.to_owned(),
-    };
-    let open = tables().sessions.contains_key(&key);
+    let hub = &account.client.voice;
+    let open = hub.lock().sessions.contains_key(id);
     let caller = call.local == call.caller;
-    let mut inbox = tables().inbox.remove(id).unwrap_or_default();
+    let mut inbox = hub.lock().inbox.remove(id).unwrap_or_default();
     if !open && caller {
-        put_inbox(id, inbox);
-        return Ok(owned_work(&account.client, call, None)?);
+        put_inbox(hub, id, inbox);
+        return owned_work(&account.client, call, None);
     }
     if !open && !caller {
         if let Some(sdp) = take_sdp(&mut inbox, "offer") {
-            put_inbox(id, inbox);
-            return match owned_work(&account.client, call, Some(sdp))? {
-                Work::Answer(material, group_id, sdp) => Ok(Work::Answer(material, group_id, sdp)),
-                other => Ok(other),
-            };
+            put_inbox(hub, id, inbox);
+            return owned_work(&account.client, call, Some(sdp));
         }
-        put_inbox(id, inbox);
+        put_inbox(hub, id, inbox);
         return Ok(Work::Idle);
     }
-    if open && caller && let Some(sdp) = take_sdp(&mut inbox, "answer") {
-        put_inbox(id, inbox);
-        return Ok(Work::Complete(sdp));
+    if open
+        && caller
+        && let Some(sdp) = take_sdp(&mut inbox, "answer")
+    {
+        put_inbox(hub, id, inbox);
+        let transport = hub.transport(id)?;
+        return Ok(Work::Complete(transport, sdp));
     }
     let actions = inbox.drain(..).collect::<Vec<_>>();
-    if actions.is_empty() { Ok(Work::Idle) } else { Ok(Work::Remote(actions, caller)) }
-}
-
-fn take_sdp(inbox: &mut VecDeque<ramflux_protocol::CallAction>, kind: &str) -> Option<String> {
-    let index = inbox.iter().position(|action| {
-        matches!(action, ramflux_protocol::CallAction::Sdp { sdp_type, .. } if sdp_type == kind)
-    })?;
-    let sdp = match inbox.get(index)? {
-        ramflux_protocol::CallAction::Sdp { sdp, .. } => sdp.clone(),
-        _ => return None,
-    };
-    let _ = inbox.remove(index);
-    Some(sdp)
-}
-
-fn put_inbox(id: &str, inbox: VecDeque<ramflux_protocol::CallAction>) {
-    if !inbox.is_empty() {
-        let _ = tables().inbox.insert(id.to_owned(), inbox);
+    if actions.is_empty() {
+        return Ok(Work::Idle);
     }
+    Ok(Work::Remote(hub.transport(id)?, actions, caller))
 }
 
 /// Run the peer-connection step outside the account lock.
 ///
 /// # Errors
 /// The peer connection rejected the description or a candidate.
-pub(crate) async fn run(account: &str, call_id: &str, work: Work) -> Result<Done, SdkError> {
+pub(crate) async fn run(
+    hub: &VoiceHub,
+    call_id: &str,
+    work: Work,
+    config: &TransportConfig,
+) -> Result<Done, SdkError> {
     match work {
-        Work::Offer(material, group_id) => {
-            let epoch = material.epoch;
-            let (transport, description) =
-                VoiceTransport::offer(&material, &ice_list()).await.map_err(map_error)?;
-            insert(account, call_id, transport, group_id, epoch)?;
-            Ok(Done::Description(description))
-        }
+        Work::Offer(material, group_id) => offer(hub, call_id, material, group_id, config).await,
         Work::Answer(material, group_id, sdp) => {
-            let epoch = material.epoch;
-            let (transport, description) =
-                VoiceTransport::answer(&material, &ice_list(), &sdp).await.map_err(map_error)?;
-            insert(account, call_id, transport, group_id, epoch)?;
-            Ok(Done::Description(description))
+            answer(hub, call_id, material, group_id, &sdp, config).await
         }
-        Work::Complete(sdp) => {
-            transport(account, call_id)?.complete(&sdp).await.map_err(map_error)?;
+        Work::Complete(transport, sdp) => {
+            transport.complete(&sdp).await.map_err(map_error)?;
             Ok(Done::Idle)
         }
-        Work::Remote(actions, caller) => {
-            Ok(Done::Restarted(apply_remote(account, call_id, &actions, caller).await?))
+        Work::Remote(transport, actions, caller) => {
+            Ok(Done::Restarted(apply_remote(&transport, &actions, caller, config).await?))
         }
         Work::Idle => Ok(Done::Idle),
     }
@@ -257,6 +337,7 @@ pub(crate) fn commit(
     id: &str,
     done: Done,
 ) -> Result<(), SdkError> {
+    apply_bumps(&mut account.client);
     match done {
         Done::Description(description) | Done::Restarted(Some(description)) => {
             queue_description(account, id, &description)?;
@@ -264,46 +345,45 @@ pub(crate) fn commit(
         Done::Restarted(None) | Done::Idle => {}
     }
     queue_local_candidates(account, id)?;
-    let account_id = account.gateway_config.principal_id.clone();
-    refresh_epoch(account, &account_id, id)
-}
-
-/// The only ICE-list fill for a voice peer connection.
-///
-/// W-ICE `client::call::ice_servers::ice_servers` is the one function that
-/// fetches, caches, and applies `calls.always_relay`. It is not on this branch.
-/// This returns direct candidates and does not fetch, cache, or read that setting.
-fn ice_list() -> TransportConfig {
-    TransportConfig {
-        relay: RelayCredentials::none(),
-        relay_only: false,
-        ..TransportConfig::default()
-    }
-}
-
-fn insert(
-    account: &str,
-    call_id: &str,
-    transport: VoiceTransport,
-    group_id: Vec<u8>,
-    epoch: u64,
-) -> Result<(), SdkError> {
-    let mut guard = tables();
-    let key = SessionKey { account: account.to_owned(), call_id: call_id.to_owned() };
-    if guard.sessions.len() >= SESSION_CAP && !guard.sessions.contains_key(&key) {
-        return Err(invalid("voice transport session cap"));
-    }
-    let _ = guard.sessions.insert(key, Session { transport, group_id, epoch });
+    account.client.attach_voice_pump(id);
     Ok(())
 }
 
-async fn apply_remote(
-    account: &str,
+async fn offer(
+    hub: &VoiceHub,
     call_id: &str,
+    material: CallMaterial,
+    group_id: Vec<u8>,
+    config: &TransportConfig,
+) -> Result<Done, SdkError> {
+    let epoch = material.epoch;
+    let (transport, description) =
+        VoiceTransport::offer(&material, config).await.map_err(map_error)?;
+    hub.insert(call_id, transport, group_id, epoch)?;
+    Ok(Done::Description(description))
+}
+
+async fn answer(
+    hub: &VoiceHub,
+    call_id: &str,
+    material: CallMaterial,
+    group_id: Vec<u8>,
+    sdp: &str,
+    config: &TransportConfig,
+) -> Result<Done, SdkError> {
+    let epoch = material.epoch;
+    let (transport, description) =
+        VoiceTransport::answer(&material, config, sdp).await.map_err(map_error)?;
+    hub.insert(call_id, transport, group_id, epoch)?;
+    Ok(Done::Description(description))
+}
+
+async fn apply_remote(
+    transport: &VoiceTransport,
     actions: &[ramflux_protocol::CallAction],
     caller: bool,
+    config: &TransportConfig,
 ) -> Result<Option<ramflux_webrtc::SessionDescription>, SdkError> {
-    let transport = transport(account, call_id)?;
     let mut restarted = None;
     for action in actions {
         match action {
@@ -314,6 +394,7 @@ async fn apply_remote(
                     .map_err(map_error)?;
             }
             ramflux_protocol::CallAction::Restart { .. } if caller => {
+                let _ = config;
                 restarted = Some(transport.restart().await.map_err(map_error)?);
             }
             ramflux_protocol::CallAction::Sdp { sdp_type, sdp, .. }
@@ -349,18 +430,15 @@ fn queue_description(
     Ok(())
 }
 
-fn queue_local_candidates(
-    account: &mut LocalBusAccountState,
-    id: &str,
-) -> Result<(), SdkError> {
-    let account_id = account.gateway_config.principal_id.clone();
-    let transport = match transport(&account_id, id) {
-        Ok(transport) => transport,
-        Err(_) => return Ok(()),
+fn queue_local_candidates(account: &mut LocalBusAccountState, id: &str) -> Result<(), SdkError> {
+    let Ok(transport) = account.client.voice.transport(id) else {
+        return Ok(());
     };
     let mut queued = 0_usize;
     while queued < CANDIDATE_CAP {
-        let Some(candidate) = transport.take_local_candidate().map_err(map_error)? else { break };
+        let Some(candidate) = transport.take_local_candidate().map_err(map_error)? else {
+            break;
+        };
         let Some(call) = account.client.voice_calls.get_mut(id) else { break };
         let action = ramflux_protocol::CallAction::Ice {
             generation: call.row.media_generation,
@@ -378,43 +456,13 @@ fn queue_local_candidates(
     Ok(())
 }
 
-fn refresh_epoch(
-    account: &LocalBusAccountState,
-    account_id: &str,
-    id: &str,
-) -> Result<(), SdkError> {
-    let key = SessionKey { account: account_id.to_owned(), call_id: id.to_owned() };
-    let (group_id, epoch, transport) = {
-        let guard = tables();
-        let Some(session) = guard.sessions.get(&key) else { return Ok(()) };
-        (session.group_id.clone(), session.epoch, session.transport.clone())
-    };
-    let merged = tables().merged.iter().any(|item| item == &group_id);
-    if !merged {
-        return Ok(());
-    }
-    let Some(call) = account.client.voice_calls.get(id) else { return Ok(()) };
-    let (loaded_group, keying) = load_keying(&account.client, call)?;
-    if loaded_group != group_id || keying.epoch == epoch {
-        return Ok(());
-    }
-    consume_send(&call.row.call_id, &loaded_group, &keying)?;
-    let material = material_of(&keying);
-    transport.install_material(&material).map_err(map_error)?;
-    if let Some(session) = tables().sessions.get_mut(&key) {
-        session.epoch = material.epoch;
-    }
-    tables().merged.retain(|item| item != &group_id);
-    Ok(())
-}
-
 fn owned_work(
     client: &RamfluxClient,
     call: &LiveCall,
     answer_sdp: Option<String>,
 ) -> Result<Work, SdkError> {
     let (group_id, keying) = load_keying(client, call)?;
-    consume_send(&call.row.call_id, &group_id, &keying)?;
+    client.voice.consume_send(&call.row.call_id, &group_id, &keying)?;
     let material = material_of(&keying);
     Ok(match answer_sdp {
         Some(sdp) => Work::Answer(material, group_id, sdp),
@@ -435,7 +483,7 @@ fn load_keying(client: &RamfluxClient, call: &LiveCall) -> Result<(Vec<u8>, Call
         return Err(invalid("local device was removed from the call group"));
     }
     let keying = runtime.mls().call_keying(&state.group_id, &call.row.call_id)?;
-    Ok((state.group_id, keying))
+    Ok((state.group_id.clone(), keying))
 }
 
 fn material_of(keying: &CallKeying) -> CallMaterial {
@@ -449,23 +497,22 @@ fn material_of(keying: &CallKeying) -> CallMaterial {
     }
 }
 
-fn consume_send(call_id: &str, group_id: &[u8], keying: &CallKeying) -> Result<(), SdkError> {
-    let tuple = UsedSend {
-        call_id: call_id.to_owned(),
-        group_id: group_id.to_vec(),
-        epoch: keying.epoch,
-        leaf: keying.own_leaf,
-        stream: 0,
+fn take_sdp(inbox: &mut VecDeque<ramflux_protocol::CallAction>, kind: &str) -> Option<String> {
+    let index = inbox.iter().position(|action| {
+        matches!(action, ramflux_protocol::CallAction::Sdp { sdp_type, .. } if sdp_type == kind)
+    })?;
+    let sdp = match inbox.get(index)? {
+        ramflux_protocol::CallAction::Sdp { sdp, .. } => sdp.clone(),
+        _ => return None,
     };
-    let mut guard = tables();
-    if guard.used.contains(&tuple) {
-        return Err(refused("key_used"));
+    let _ = inbox.remove(index);
+    Some(sdp)
+}
+
+fn put_inbox(hub: &VoiceHub, id: &str, inbox: VecDeque<ramflux_protocol::CallAction>) {
+    if !inbox.is_empty() {
+        let _ = hub.lock().inbox.insert(id.to_owned(), inbox);
     }
-    if guard.used.len() >= USED_CAP {
-        return Err(refused("rate_limited"));
-    }
-    let _ = guard.used.insert(tuple);
-    Ok(())
 }
 
 fn fingerprint_of(sdp: &str) -> Result<String, SdkError> {
@@ -480,9 +527,24 @@ fn fingerprint_of(sdp: &str) -> Result<String, SdkError> {
     found.filter(|value| !value.is_empty()).ok_or_else(|| invalid("sdp fingerprint"))
 }
 
+fn invalid(message: &str) -> SdkError {
+    SdkError::LocalBus(format!("voice call: {message}"))
+}
+
+fn refused(code: &str) -> SdkError {
+    SdkError::LocalBusRefused {
+        code: code.to_owned(),
+        message: format!("voice call: {code}"),
+        body: Box::new(serde_json::json!({ "reason_code": code, "details": {} })),
+    }
+}
+
 fn map_error(error: ramflux_webrtc::Error) -> SdkError {
     match error {
         ramflux_webrtc::Error::Rejected(reason) => invalid(reason),
-        _ => invalid("voice transport failed"),
+        other => {
+            let _ = other;
+            invalid("voice transport failed")
+        }
     }
 }

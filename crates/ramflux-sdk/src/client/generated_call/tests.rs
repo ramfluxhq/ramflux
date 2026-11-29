@@ -3,12 +3,10 @@
 
 use super::*;
 use ramflux_protocol::message::{
-    Call, CallAction, CallActionAck, CallActionAnswer, CallActionAnsweredElsewhere, CallActionBusy,
-    CallActionFailed, CallActionHangup, CallActionIce, CallActionInvite, CallActionReady,
-    CallActionReject, CallActionRestart, CallActionRinging, CallActionSdp, CallActionTimeout,
-    CallControl,
-    CallEndpoint, QualifiedDevice, VoiceAllocationRequest, VoiceLeaseConsent, VoicePeerAllocation,
-    call_action, content,
+    Call, CallAction, CallActionAnswer, CallActionAnsweredElsewhere, CallActionBusy,
+    CallActionFailed, CallActionHangup, CallActionIce, CallActionInvite, CallActionReject,
+    CallActionRestart, CallActionRinging, CallActionSdp, CallActionTimeout, CallControl,
+    CallEndpoint, QualifiedDevice, VoiceAllocationRequest, VoiceLeaseConsent, call_action, content,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -81,15 +79,6 @@ fn call_actions_and_native_lease_fields_round_trip() -> TestResult {
         call_action::Value::Invite(CallActionInvite { video_offer: None }),
         call_action::Value::Ringing(CallActionRinging {}),
         call_action::Value::Answer(CallActionAnswer { video_selection: None }),
-        call_action::Value::Ack(CallActionAck {
-            allocation: Some(VoicePeerAllocation {
-                lease_id: "lease-1".into(),
-                endpoint: "ep".into(),
-                expires_at: 9,
-                hard_expires_at: 10,
-            }),
-        }),
-        call_action::Value::Ready(CallActionReady { consent: Some(lease()) }),
         call_action::Value::Reject(CallActionReject {}),
         call_action::Value::Busy(CallActionBusy {}),
         call_action::Value::Hangup(CallActionHangup {}),
@@ -99,8 +88,7 @@ fn call_actions_and_native_lease_fields_round_trip() -> TestResult {
         call_action::Value::Sdp(CallActionSdp {
             generation: 1,
             sdp_type: "offer".into(),
-            sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=fingerprint:sha-256 AA:BB\r\n"
-                .into(),
+            sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=fingerprint:sha-256 AA:BB\r\n".into(),
             fingerprint: "sha-256 AA:BB".into(),
         }),
         call_action::Value::Ice(CallActionIce {

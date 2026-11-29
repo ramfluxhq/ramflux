@@ -14,16 +14,18 @@ mod crypto;
 mod error;
 mod factory;
 mod ice;
+mod kid;
 mod stats;
 mod tracks;
 
 pub use connection::{
     DescriptionKind, MAX_SDP, SessionDescription, TransportStatus, VoiceTransport,
 };
-pub use crypto::{CallMaterial, MAX_FRAME, audio_kid};
+pub use crypto::{CallMaterial, MAX_FRAME};
 pub use error::Error;
 pub use factory::TransportConfig;
-pub use ice::{LocalCandidate, RelayCredentials, ice_servers_from_relay_credentials};
+pub use ice::LocalCandidate;
+pub use kid::{KidError, Stream, encode_for_epoch};
 pub use stats::Counters;
 pub use tracks::{pcm_from_bytes, pcm_to_bytes};
 

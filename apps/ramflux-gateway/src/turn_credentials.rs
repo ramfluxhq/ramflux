@@ -96,7 +96,7 @@ fn forward(
     )
     .map_err(|_| TurnCredentialRefusal::Unavailable)?;
     match status {
-        200 => decode_credentials(&body).map_err(|_| TurnCredentialRefusal::Unavailable),
+        200 => decode_credentials(&body).map_err(|()| TurnCredentialRefusal::Unavailable),
         429 => Err(TurnCredentialRefusal::RateLimited),
         403 => Err(TurnCredentialRefusal::AuthorityRefused),
         _ => Err(TurnCredentialRefusal::Unavailable),

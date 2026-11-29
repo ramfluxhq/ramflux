@@ -4,13 +4,14 @@
 //! RFC 9605 frames keyed from the MLS-CALL exporter.
 //!
 //! The base key is `MLS-Exporter("SFrame 1.0 Base Key", context, 32)` with the
-//! product context. This module does not call the crate's MLS helper: that helper
-//! uses an empty context and a different key-id layout. Per-sender keys are the
-//! RFC 9605 §4.4.2 derivation inside `sframe`. The audio key id is
-//! `(stream << 20) | (leaf << 4) | (epoch & 0x0f)` with stream 0.
+//! product context. Per-sender keys are the RFC 9605 §4.4.2 derivation inside
+//! `sframe`. The key id is [`crate::kid`] with stream 0 for audio. A new epoch
+//! replaces the send key at once and keeps the previous epoch's receive keys
+//! for 10 seconds, or until that sender's first authenticated new-epoch frame.
 
 use std::collections::HashMap;
 use std::fmt;
+use std::time::{Duration, Instant};
 
 use sframe::frame::validation::{
     ReplayAttackProtectionError, ReplayAttackProtectionStore, Tolerance,
@@ -21,13 +22,10 @@ use sframe::{CipherSuite, error::SframeError};
 use zeroize::Zeroizing;
 
 use crate::error::Error;
+use crate::kid::{self, Stream};
 
 /// AES-256-GCM-SHA-512, the suite the exporter length matches.
 const SUITE: CipherSuite = CipherSuite::AesGcm256Sha512;
-/// Leaf field width. Leaves at or above `2^16` do not fit.
-const LEAF_LIMIT: u32 = 1 << 16;
-/// Epoch bits in the key id.
-const EPOCH_MASK: u64 = 0x0f;
 /// How far behind the newest frame a counter may lag. The jitter buffer reorders
 /// inside this window.
 const REPLAY_TOLERANCE: usize = 128;
@@ -35,6 +33,8 @@ const REPLAY_TOLERANCE: usize = 128;
 const MAX_LEAVES: usize = 32;
 /// Largest `SFrame` ciphertext this transport will send or accept.
 pub const MAX_FRAME: usize = 2048;
+/// How long the previous epoch's receive keys stay available (MLS-CALL L4).
+const EPOCH_GRACE: Duration = Duration::from_secs(10);
 
 /// What opening one ciphertext produced.
 pub(crate) enum Opened {
@@ -71,15 +71,17 @@ impl fmt::Debug for CallMaterial {
     }
 }
 
-/// The audio key id of `leaf` in `epoch`.
-///
-/// # Errors
-/// The leaf does not fit the 16-bit field.
-pub fn audio_kid(leaf: u32, epoch: u64) -> Result<u64, Error> {
-    if leaf >= LEAF_LIMIT {
-        return Err(Error::rejected("leaf does not fit the call key id"));
-    }
-    Ok((u64::from(leaf) << 4) | (epoch & EPOCH_MASK))
+struct Derived {
+    send: EncryptionKey,
+    send_kid: u64,
+    epoch: u64,
+    receive: HashMap<u64, DecryptionKey>,
+}
+
+struct Prior {
+    keys: HashMap<u64, DecryptionKey>,
+    replay: ReplayAttackProtectionStore,
+    until: Instant,
 }
 
 pub(crate) struct FrameCrypto {
@@ -89,6 +91,7 @@ pub(crate) struct FrameCrypto {
     counter: MonotonicCounter,
     receive: HashMap<u64, DecryptionKey>,
     replay: ReplayAttackProtectionStore,
+    prior: Option<Prior>,
 }
 
 impl FrameCrypto {
@@ -98,38 +101,44 @@ impl FrameCrypto {
     /// A leaf does not fit, the member list is empty or over the cap, or `sframe`
     /// refused the base key.
     pub fn install(material: &CallMaterial) -> Result<Self, Error> {
-        let mut leaves = Vec::new();
-        for leaf in material.member_leaves.iter().copied().chain(std::iter::once(material.own_leaf))
-        {
-            if leaves.contains(&leaf) {
-                continue;
-            }
-            if leaves.len() >= MAX_LEAVES {
-                return Err(Error::rejected("call member list exceeds the voice bound"));
-            }
-            let _ = audio_kid(leaf, material.epoch)?;
-            leaves.push(leaf);
-        }
-        if leaves.is_empty() {
-            return Err(Error::rejected("call has no sender leaf"));
-        }
-        let send_kid = audio_kid(material.own_leaf, material.epoch)?;
-        let send = EncryptionKey::derive_from(SUITE, send_kid, material.base_key.as_ref())?;
-        let mut receive = HashMap::new();
-        for leaf in leaves {
-            let kid = audio_kid(leaf, material.epoch)?;
-            let key = DecryptionKey::derive_from(SUITE, kid, material.base_key.as_ref())?;
-            let _ = receive.insert(kid, key);
-        }
+        let derived = derive(material)?;
         let tolerance = Tolerance::try_new(REPLAY_TOLERANCE).map_err(Error::from)?;
         Ok(Self {
-            send,
-            send_kid,
-            epoch: material.epoch,
+            send: derived.send,
+            send_kid: derived.send_kid,
+            epoch: derived.epoch,
             counter: MonotonicCounter::default(),
-            receive,
+            receive: derived.receive,
             replay: ReplayAttackProtectionStore::new(tolerance),
+            prior: None,
         })
+    }
+
+    /// Switches the sender to `material` immediately. The previous epoch stays
+    /// valid for decrypt until 10 seconds pass or that sender authenticates a
+    /// frame under the new key id.
+    ///
+    /// # Errors
+    /// The new material was refused.
+    pub fn install_epoch(&mut self, material: &CallMaterial) -> Result<(), Error> {
+        if material.epoch == self.epoch {
+            return Ok(());
+        }
+        let derived = derive(material)?;
+        let tolerance = Tolerance::try_new(REPLAY_TOLERANCE).map_err(Error::from)?;
+        self.prior = Some(Prior {
+            keys: std::mem::take(&mut self.receive),
+            replay: ReplayAttackProtectionStore::new(tolerance),
+            until: Instant::now() + EPOCH_GRACE,
+        });
+        self.send = derived.send;
+        self.send_kid = derived.send_kid;
+        self.epoch = derived.epoch;
+        self.counter = MonotonicCounter::default();
+        self.receive = derived.receive;
+        let tolerance = Tolerance::try_new(REPLAY_TOLERANCE).map_err(Error::from)?;
+        self.replay = ReplayAttackProtectionStore::new(tolerance);
+        Ok(())
     }
 
     pub(crate) const fn send_kid(&self) -> u64 {
@@ -161,6 +170,7 @@ impl FrameCrypto {
     ///
     /// An unknown key id is counted by the caller and does not touch the replay window.
     pub fn open(&mut self, bytes: &[u8]) -> Opened {
+        self.expire_prior();
         if bytes.is_empty() || bytes.len() > MAX_FRAME {
             return Opened::Auth;
         }
@@ -168,20 +178,88 @@ impl FrameCrypto {
             return Opened::Auth;
         };
         let kid = frame.header().key_id();
-        if !self.receive.contains_key(&kid) {
+        if self.receive.contains_key(&kid) {
+            let opened = decrypt(&frame, &self.receive, &mut self.replay);
+            if matches!(opened, Opened::Audio(_)) {
+                self.drop_prior_leaf(kid);
+            }
+            return opened;
+        }
+        let Some(prior) = self.prior.as_mut() else {
+            return Opened::UnknownKid;
+        };
+        if !prior.keys.contains_key(&kid) {
             return Opened::UnknownKid;
         }
-        match frame.validated_decrypt(&self.receive, &mut self.replay) {
-            Ok(media) => {
-                let payload = media.payload();
-                if payload.is_empty() || payload.len() > MAX_FRAME {
-                    Opened::Auth
-                } else {
-                    Opened::Audio(payload.to_vec())
-                }
-            }
-            Err(error) => classify(&error),
+        decrypt(&frame, &prior.keys, &mut prior.replay)
+    }
+
+    fn expire_prior(&mut self) {
+        if self.prior.as_ref().is_some_and(|prior| Instant::now() >= prior.until) {
+            self.prior = None;
         }
+    }
+
+    fn drop_prior_leaf(&mut self, kid: u64) {
+        let Ok(parts) = kid::decode(kid) else {
+            return;
+        };
+        let Some(prior) = self.prior.as_mut() else {
+            return;
+        };
+        prior.keys.retain(|old, _| kid::decode(*old).map_or(true, |item| item.leaf != parts.leaf));
+        if prior.keys.is_empty() {
+            self.prior = None;
+        }
+    }
+}
+
+fn derive(material: &CallMaterial) -> Result<Derived, Error> {
+    let mut leaves = Vec::new();
+    for leaf in material.member_leaves.iter().copied().chain(std::iter::once(material.own_leaf)) {
+        if leaves.contains(&leaf) {
+            continue;
+        }
+        if leaves.len() >= MAX_LEAVES {
+            return Err(Error::rejected("call member list exceeds the voice bound"));
+        }
+        let _ = audio_id(leaf, material.epoch)?;
+        leaves.push(leaf);
+    }
+    if leaves.is_empty() {
+        return Err(Error::rejected("call has no sender leaf"));
+    }
+    let send_kid = audio_id(material.own_leaf, material.epoch)?;
+    let send = EncryptionKey::derive_from(SUITE, send_kid, material.base_key.as_ref())?;
+    let mut receive = HashMap::new();
+    for leaf in leaves {
+        let id = audio_id(leaf, material.epoch)?;
+        let key = DecryptionKey::derive_from(SUITE, id, material.base_key.as_ref())?;
+        let _ = receive.insert(id, key);
+    }
+    Ok(Derived { send, send_kid, epoch: material.epoch, receive })
+}
+
+fn audio_id(leaf: u32, epoch: u64) -> Result<u64, Error> {
+    kid::encode_for_epoch(Stream::Audio, leaf, epoch)
+        .map_err(|_| Error::rejected("leaf does not fit the call key id"))
+}
+
+fn decrypt(
+    frame: &EncryptedFrame,
+    keys: &HashMap<u64, DecryptionKey>,
+    replay: &mut ReplayAttackProtectionStore,
+) -> Opened {
+    match frame.validated_decrypt(keys, replay) {
+        Ok(media) => {
+            let payload = media.payload();
+            if payload.is_empty() || payload.len() > MAX_FRAME {
+                Opened::Auth
+            } else {
+                Opened::Audio(payload.to_vec())
+            }
+        }
+        Err(error) => classify(&error),
     }
 }
 

@@ -268,8 +268,12 @@ impl Store {
         self.note_index(&row.group_id)
     }
 
-    /// Write `row`, keeping a higher `open_spent` already stored by `open_frame`.
-    pub(crate) fn put_group_merged(&self, row: &GroupRow) -> Result<(), SdkError> {
+    /// Write `row`, then tell call subscribers about the group before returning.
+    pub(crate) fn put_group_merged(
+        &self,
+        mls: &ramflux_mls::Mls<crate::mls::SqlMlsKv>,
+        row: &GroupRow,
+    ) -> Result<(), SdkError> {
         let mut row = row.clone();
         if let Some(fresh) = self.group(&row.group_id)?
             && fresh.open_spent > row.open_spent
@@ -277,7 +281,7 @@ impl Store {
             row.open_spent = fresh.open_spent;
         }
         self.put_group(&row)?;
-        crate::client::call::voice_link::note_merged(&row.group_id);
+        crate::mls::epoch_event::emit(&row.group_id, mls);
         Ok(())
     }
 

@@ -57,16 +57,16 @@ pub(crate) async fn apply(
     if let Err(error) = resubmit(parts, &mut group, now_ms).await
         && !soft(&error)
     {
-        parts.store.put_group_merged(&group)?;
+        parts.store.put_group_merged(parts.mls, &group)?;
         return Err(error);
     }
     if let Err(error) = commit::elect(parts, &mut group, now_ms).await
         && !soft(&error)
     {
-        parts.store.put_group_merged(&group)?;
+        parts.store.put_group_merged(parts.mls, &group)?;
         return Err(error);
     }
-    parts.store.put_group_merged(&group)?;
+    parts.store.put_group_merged(parts.mls, &group)?;
     super::display::flush_pending(parts, group_id, now_ms).await;
     Ok(events)
 }
