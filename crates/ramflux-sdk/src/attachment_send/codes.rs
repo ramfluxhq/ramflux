@@ -16,6 +16,7 @@ pub(crate) const CODE_DISK_FULL: &str = "disk_full";
 pub(crate) const CODE_PEER_UPGRADE: &str = "peer_upgrade_required";
 pub(crate) const CODE_RECIPIENT_LIMIT: &str = "recipient_limit";
 pub(crate) const CODE_AUTHORITY_UNAVAILABLE: &str = "authority_unavailable";
+pub(crate) const REASON_HOME_UNPINNED: &str = "home_unpinned";
 pub(crate) const CODE_RECIPIENT_EMPTY: &str = "recipient_empty";
 pub(crate) const CODE_NOT_GRANTEE: &str = "not_grantee";
 pub(crate) const CODE_LAYOUT_INVALID: &str = "layout_invalid";
@@ -93,6 +94,19 @@ pub(crate) fn because(code: &'static str, why: &str) -> SdkError {
         code: code.to_owned(),
         message: format!("{code}: {why}"),
         body: Box::new(serde_json::json!({ "code": code })),
+    }
+}
+
+/// Missing home pin within the existing authority-unavailable error family.
+#[must_use]
+pub(crate) fn home_unpinned(why: &str) -> SdkError {
+    SdkError::LocalBusRefused {
+        code: CODE_AUTHORITY_UNAVAILABLE.to_owned(),
+        message: format!("{CODE_AUTHORITY_UNAVAILABLE}: {why}"),
+        body: Box::new(serde_json::json!({
+            "code": CODE_AUTHORITY_UNAVAILABLE,
+            "reason_code": REASON_HOME_UNPINNED,
+        })),
     }
 }
 
