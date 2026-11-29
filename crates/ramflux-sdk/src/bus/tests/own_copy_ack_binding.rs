@@ -142,7 +142,8 @@ async fn apply_native_copy(
                                 (body, admitted)
                             }
                             crate::client::routed::JoinedW1::Cover => (None, Vec::new()),
-                            crate::client::routed::JoinedW1::ContactBootstrap { .. } => {
+                            crate::client::routed::JoinedW1::Welcome { .. }
+                            | crate::client::routed::JoinedW1::ContactBootstrap { .. } => {
                                 return Err(SdkError::LocalBus(
                                     "test: unexpected contact bootstrap".into(),
                                 ));

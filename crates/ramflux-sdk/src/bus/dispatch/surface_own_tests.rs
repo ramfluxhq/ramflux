@@ -672,6 +672,7 @@ fn advance_stored_own_custody(
         ))?
         .ok_or("own manifest")?;
     let _ = advance_observed_custody(vault, &manifest, &[source, sibling])?;
+    crate::client::native_test_support::mls::update_self(source, sibling)?;
     Ok(())
 }
 

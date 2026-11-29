@@ -180,6 +180,7 @@ impl Fixture {
         let mut remote = Native::with_principal("peer", "peer-device", "peer").await?;
         authority.accept_peer(&remote)?;
         remote.accept_peer(&authority)?;
+        crate::client::native_test_support::mls::ensure_dm(&authority.client, &remote.client, 0)?;
         let root = authority.root.0.clone();
         let peer_root = remote.root.0.clone();
         let client = std::mem::take(&mut authority.client);

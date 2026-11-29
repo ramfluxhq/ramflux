@@ -26,6 +26,7 @@ async fn roundtrip_body(text: &[u8], probe_wrapper: bool) -> TestResult {
     let mut target = Fixture::with_principal("json-target", "bob", "bob").await?;
     source.accept_peer(&target)?;
     target.accept_peer(&source)?;
+    crate::client::native_test_support::mls::ensure_dm(&source.client, &target.client, 0)?;
     let friends = serde_json::to_value(target.client.friend_links()?)?;
     let conversation = g::dm_scope::derive(
         &source.client.own_account_anchor()?,
@@ -67,14 +68,17 @@ async fn roundtrip_body(text: &[u8], probe_wrapper: bool) -> TestResult {
         inbox_seq: 1,
         target_delivery_id: target.config.target_delivery_id.clone(),
     };
-    let opened = target.client.open_routed(&entry, &target.config.device_id)?;
+    let (route, opened_body) = target
+        .client
+        .preview_inbound_route(&entry, &target.config.device_id)?
+        .ok_or("test: opened Message")?;
     assert_eq!(
-        opened.routing.kind,
+        route.kind,
         crate::client::routed::Kind::Direct,
         "Message text cannot select a native control or attachment route"
     );
     assert_eq!(
-        opened.body.as_slice(),
+        opened_body.as_slice(),
         prepared.exact,
         "real decryption must retain the exact generated Inner"
     );

@@ -170,6 +170,9 @@ pub(super) fn seed_pair(local: &Fixture, remote: &Fixture) -> TestResult {
             .is_empty(),
         "test: recovery did not retain a private session to retire"
     );
+    local.client.persist_observed_identity_directory_now(&remote.manifest)?;
+    remote.client.persist_observed_identity_directory_now(&local.manifest)?;
+    crate::client::native_test_support::mls::ensure_dm(&local.client, &remote.client, 0)?;
     Ok(())
 }
 

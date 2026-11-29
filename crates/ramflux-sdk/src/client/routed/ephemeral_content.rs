@@ -97,6 +97,7 @@ impl RamfluxClient {
             routing,
             body,
             framed: decrypted.plaintext,
+            receive_writes: None,
             group_id: decrypted.group_id,
             local_device,
             remote_device,

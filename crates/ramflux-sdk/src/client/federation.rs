@@ -93,13 +93,16 @@ impl RamfluxClient {
             match crate::client::recipient_home::fetch_base(pinned, fingerprint.as_deref(), true)
                 .await?
             {
-                Some(base) => self.seal_routed_federated_as(
-                    engine,
-                    &message,
-                    plaintext,
-                    Some(&base),
-                    options.route.clone(),
-                )?,
+                Some(base) => {
+                    self.seal_routed_federated_as(
+                        engine,
+                        &message,
+                        plaintext,
+                        Some(&base),
+                        options.route.clone(),
+                    )
+                    .await?
+                }
                 None => {
                     self.seal_routed_as(engine, &message, plaintext, options.route.clone()).await?
                 }

@@ -5,6 +5,7 @@
 use super::*;
 use crate::client::identity_authority::HeadUse;
 use crate::prelude::*;
+use ramflux_protocol::SignedDeviceSetRecord;
 use ramflux_protocol::{DeviceSetStatus, PrincipalKind};
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 struct Actor {

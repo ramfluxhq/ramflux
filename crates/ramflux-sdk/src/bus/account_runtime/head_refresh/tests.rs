@@ -195,7 +195,7 @@ async fn queued_directory_and_pair_material_results_cannot_renew_a_later_command
             let material = crate::bus::couriers::pair_material::fetch(
                 &context,
                 &config,
-                SendMaterialRequest { root: Some(root.clone()), prekey: None },
+                SendMaterialRequest { root: Some(root.clone()), prekey: None, dm: None },
                 CallClass::Bulk,
             )
             .await?;

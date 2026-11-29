@@ -38,70 +38,111 @@ async fn contact_and_identity_warn_about_confusable_names_without_rejecting_non_
     }
     Ok(())
 }
-#[test]
-fn authenticated_public_rename_emits_one_contact_change_with_old_and_new_names() -> TestResult {
-    let owner = Actor::new("owner", "phone", 21, 22, 1)?;
-    let reader = Actor::new("reader", "phone", 23, 24, 1)?;
-    observe(&reader.client, &with_profile(&owner, owner.manifest()?, "Old Name", 1, 1)?)?;
-    let db = reader.client.account_db()?;
-    let before = db.journal_bounds()?.head_seq;
-    let renamed = with_profile(&owner, owner.manifest()?, "New Name", 2, 2)?;
-    observe(&reader.client, &renamed)?;
-    observe(&reader.client, &renamed)?;
-    let rows = db.journal_after(before, 100)?;
-    let events = rows
-        .iter()
-        .filter(|e| e.topic == "contact.changed" && e.body["reason"] == "public_profile_renamed")
-        .collect::<Vec<_>>();
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].body["old_display_name"], "Old Name");
-    assert_eq!(events[0].body["new_display_name"], "New Name");
-    assert_eq!(events[0].body["principal_id"], "owner");
-    Ok(())
-}
-#[test]
-fn profile_reads_verify_once_per_full_record_and_do_not_reuse_same_epoch_substitutions()
--> TestResult {
-    let owner = Actor::new("owner", "phone", 31, 32, 1)?;
-    let reader = Actor::new("reader", "phone", 33, 34, 1)?;
-    let signed = with_profile(&owner, owner.manifest()?, "Owner", 1, 1)?;
-    observe(&reader.client, &signed)?;
-    reader.client.with_profile_read_scope(|| -> TestResult {
-        // contact_entry on this reader is CustodyModeDowngrade. The profile cache
-        // is the live check, and kind_verified is exactly whether those facts exist.
-        assert!(reader.client.read_profile_facts("owner").is_some());
-        assert_eq!(reader.client.profile_read_verifications(), 1);
-        let mut forged = signed.signed_device_set.clone().ok_or("set")?;
-        forged.profile.as_mut().ok_or("profile")?.display_name = "Forged".into();
-        reader
-            .client
-            .account_db()?
-            .persist_actor_state(&record_key(&signed.principal_commitment), &forged)?;
-        assert!(reader.client.read_profile_facts("owner").is_none());
-        assert!(reader.client.read_profile_facts("owner").is_none());
-        assert_eq!(
-            reader.client.profile_read_verifications(),
-            2,
-            "invalid records are also cached by exact bytes"
-        );
+#[tokio::test(flavor = "current_thread")]
+async fn authenticated_public_rename_emits_one_contact_change_with_old_and_new_names() -> TestResult
+{
+    crate::client::native_test_support::watchdog::within(async {
+        let owner =
+            crate::client::native_test_support::Fixture::named("owner", "owner", "phone").await?;
+        let reader = crate::client::native_test_support::Fixture::new("reader").await?;
+        let old = native_profile(&owner, &owner.manifest, "Old Name")?;
+        reader.client.persist_observed_identity_directory_now(&old)?;
+        let db = reader.client.account_db()?;
+        let before = db.journal_bounds()?.head_seq;
+        let renamed = native_profile(&owner, &old, "New Name")?;
+        reader.client.persist_observed_identity_directory_now(&renamed)?;
+        reader.client.persist_observed_identity_directory_now(&renamed)?;
+        let rows = db.journal_after(before, 100)?;
+        let events = rows
+            .iter()
+            .filter(|event| {
+                event.topic == "contact.changed" && event.body["reason"] == "public_profile_renamed"
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(events.len(), 1, "one verified custody rename must emit one contact change");
+        let event = events.first().ok_or("test: rename event")?;
+        assert_eq!(event.body["old_display_name"], "Old Name");
+        assert_eq!(event.body["new_display_name"], "New Name");
+        assert_eq!(event.body["principal_id"], "owner");
         Ok(())
-    })?;
-    assert_eq!(reader.client.profile_read_verifications(), 0, "cache ends at request boundary");
+    })
+    .await?
+}
+
+fn native_profile(
+    owner: &crate::client::native_test_support::Fixture,
+    manifest: &crate::SdkDeviceManifestResponse,
+    name: &str,
+) -> Result<crate::SdkDeviceManifestResponse, Box<dyn std::error::Error>> {
+    let mut native = manifest.custody.as_deref().ok_or("test: custody manifest")?.clone();
+    let primary = owner.vault.primary_for_public_key(
+        &native.publication.record.body.master_certificate.body.self_signing_public_key,
+    )?;
+    let mut body = native.publication.record.body.clone();
+    body.previous_record_hash =
+        Some(ramflux_protocol::custody::object_hash(&native.publication.record)?);
+    body.device_set_epoch += 1;
+    body.profile.display_name = name.into();
+    native.publication.record = primary.sign_record(body)?;
+    Ok(crate::SdkDeviceManifestResponse::from_native(native)?)
+}
+
+fn corrupt_native_profile(reader: &RamfluxClient, root: &str) -> TestResult {
+    let key = format!("identity/custody/{root}");
+    let db = reader.account_db()?;
+    let mut record = db.load_actor_state::<Value>(&key)?.ok_or("test: retained custody record")?;
+    record["publication"]["record"]["body"]["profile"]["display_name"] = json!("Forged");
+    db.persist_actor_state(&key, &record)?;
     Ok(())
 }
-#[test]
-fn corrupt_profile_unverifies_only_that_actor_and_preserves_other_directory_and_task_rows()
+
+#[tokio::test(flavor = "current_thread")]
+async fn profile_reads_verify_once_per_full_record_and_do_not_reuse_same_epoch_substitutions()
 -> TestResult {
-    let owner = Actor::new("owner", "phone", 41, 42, 1)?;
-    let other = Actor::new("other", "phone", 43, 44, 1)?;
-    let reader = Actor::new("reader", "phone", 45, 46, 1)?;
-    let signed = with_profile(&owner, owner.manifest()?, "Owner", 1, 1)?;
-    observe(&reader.client, &signed)?;
-    observe(&reader.client, &with_profile(&other, other.manifest()?, "Agent", 1, 1)?)?;
+    crate::client::native_test_support::watchdog::within(async {
+        let owner =
+            crate::client::native_test_support::Fixture::named("owner", "owner", "phone").await?;
+        let reader = crate::client::native_test_support::Fixture::new("reader").await?;
+        reader.client.persist_observed_identity_directory_now(&owner.manifest)?;
+        reader.client.with_profile_read_scope(|| -> TestResult {
+            assert!(reader.client.read_profile_facts("owner").is_some());
+            assert_eq!(reader.client.profile_read_verifications(), 1);
+            corrupt_native_profile(&reader.client, &owner.manifest.principal_commitment)?;
+            assert!(
+                reader
+                    .client
+                    .current_custody_authority(
+                        &owner.manifest.principal_commitment,
+                        crate::custody::network_now()?
+                    )
+                    .is_err(),
+                "the current custody authority must reject the same-epoch substitution"
+            );
+            assert!(reader.client.read_profile_facts("owner").is_none());
+            assert!(reader.client.read_profile_facts("owner").is_none());
+            assert_eq!(
+                reader.client.profile_read_verifications(),
+                1,
+                "invalid custody must be refused before materializing or reusing profile facts"
+            );
+            Ok(())
+        })?;
+        assert_eq!(reader.client.profile_read_verifications(), 0, "cache ends at request boundary");
+        Ok(())
+    })
+    .await?
+}
+#[tokio::test(flavor = "current_thread")]
+async fn corrupt_profile_unverifies_only_that_actor_and_preserves_other_directory_and_task_rows()
+-> TestResult {
+    crate::client::native_test_support::watchdog::within(async {
+    let owner = crate::client::native_test_support::Fixture::named("owner", "owner", "phone").await?;
+    let other = crate::client::native_test_support::Fixture::named("other", "other", "phone").await?;
+    let reader = crate::client::native_test_support::Fixture::new("reader").await?;
+    reader.client.persist_observed_identity_directory_now(&owner.manifest)?;
+    reader.client.persist_observed_identity_directory_now(&other.manifest)?;
     let db = reader.client.account_db()?;
-    let mut forged = signed.signed_device_set.ok_or("set")?;
-    forged.profile.as_mut().ok_or("profile")?.signature.clear();
-    db.persist_actor_state(&record_key(&forged.principal_commitment), &forged)?;
+    corrupt_native_profile(&reader.client, &owner.manifest.principal_commitment)?;
     assert!(reader.client.read_profile_facts("owner").is_none());
     assert!(reader.client.read_profile_facts("other").is_some());
     db.persist_actor_state(&crate::client::task::scoped("view","thread","task")?,&json!({"task_id":"task","conversation_id":"thread","state":"active","actors":{"requester":{"principal_id":"owner","device_id":"phone","actor_kind_verified":true},"assignee":{"principal_id":"other","device_id":"phone","actor_kind_verified":false}}}))?;
@@ -114,6 +155,7 @@ fn corrupt_profile_unverifies_only_that_actor_and_preserves_other_directory_and_
         assert_eq!(view["actors"]["assignee"]["actor_kind"], "human");
     }
     Ok(())
+    }).await?
 }
 #[tokio::test]
 async fn confusable_name_lookup_includes_contacts_after_the_storage_page_limit() -> TestResult {

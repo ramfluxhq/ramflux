@@ -71,6 +71,9 @@ fn claimed_scope(
         created_at: crate::time::now_unix_timestamp(),
         ttl: source.client.content_ttl()?,
     };
+    source.client.persist_observed_identity_directory_now(&target.manifest)?;
+    target.client.persist_observed_identity_directory_now(&source.manifest)?;
+    crate::client::native_test_support::mls::ensure_dm(&source.client, &target.client, 0)?;
     let material: SendMaterial = source.material_for(target)?;
     let route = if matches!(content.value, Some(g::content::Value::Receipt(_))) {
         Route::receipt()

@@ -481,6 +481,7 @@ impl RamfluxClient {
     /// Forget held, displayed, deduplication and queued state when a live source ends.
     /// Reconnecting never replays a prior source's indicators.
     pub fn reset_transient_content(&self) {
+        self.pending_routed_opens.borrow_mut().clear();
         *self.typing_receiver.borrow_mut() = TypingReceiver::default();
         self.inbox_drain.set(crate::ephemeral::receiver::InboxDrainGate::default());
         self.ephemeral_seals.borrow_mut().clear();

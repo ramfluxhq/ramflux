@@ -65,6 +65,11 @@ type RoutedW1Persist = (Option<Vec<u8>>, Vec<usize>, bool);
 pub(crate) enum JoinedW1<'a> {
     Project(Commit<'a>),
     Cover,
+    Welcome {
+        bytes: &'a [u8],
+        from_own: bool,
+        peers: &'a [String],
+    },
     ContactBootstrap {
         entry: &'a GatewayInboxEntry,
         manifest: &'a crate::prekey::SdkDeviceManifestResponse,
@@ -114,7 +119,7 @@ impl RamfluxClient {
             self.require_pair_device_active(
                 &self.local_device_identity(&engine.config().device_id)?,
             )?;
-            self.open_routed(entry, &engine.config().device_id)?
+            self.open_routed_for_apply(entry, &engine.config().device_id)?
         } else {
             self.open_routed_with_recovery(engine, entry).await?
         };
@@ -255,7 +260,7 @@ impl RamfluxClient {
     ) -> Result<(Option<Vec<u8>>, Vec<usize>), SdkError> {
         match write {
             JoinedW1::Project(ctx) => self.commit_routed_projection(ctx),
-            JoinedW1::Cover | JoinedW1::ContactBootstrap { .. } => {
+            JoinedW1::Cover | JoinedW1::Welcome { .. } | JoinedW1::ContactBootstrap { .. } => {
                 Err(invalid("standalone receive requires a projection commit"))
             }
         }
@@ -312,6 +317,41 @@ impl RamfluxClient {
         let fault_entry = crate::itest_rfd_fault::tamper_received_binding(entry)?;
         #[cfg(feature = "itest-rfd-fault")]
         let entry = fault_entry.as_deref().unwrap_or(entry);
+        if let Some(welcome) =
+            crate::bus::dispatch::conversation_security::prepare_welcome(self, engine, entry)
+                .await?
+        {
+            if JOINING {
+                persist(
+                    self,
+                    JoinedW1::Welcome {
+                        bytes: &welcome.bytes,
+                        from_own: welcome.from_own,
+                        peers: &welcome.peers,
+                    },
+                )?;
+            } else {
+                self.account_db()?.write_transaction(|| {
+                    crate::bus::dispatch::conversation_security::commit_welcome(
+                        self,
+                        &welcome.bytes,
+                        welcome.from_own,
+                        &welcome.peers,
+                    )
+                })?;
+            }
+            if let Err(error) =
+                crate::bus::dispatch::conversation_security::reconcile_welcomes(self, engine).await
+            {
+                tracing::warn!(%error, "MLS Welcome reconciliation deferred");
+            }
+            return Ok(Delivery {
+                routing: None,
+                plaintext: None,
+                call_control: false,
+                pair_reply: None,
+            });
+        }
         let consume_erased = CONSUME_ERASED;
         let ApplyOpts { prepared } = opts;
         if let Some(delivery) = self.routed_duplicate_delivery(entry)? {
@@ -576,7 +616,7 @@ impl RamfluxClient {
             self.account_db()?.client_record("identity", &manifest.principal_id)?.is_none();
         self.remember_contact_request_cache(manifest)?;
         self.persist_root_verified_directory(manifest)?;
-        let opened = self.open_routed(entry, local)?;
+        let opened = self.open_routed_for_apply(entry, local)?;
         if first_seen {
             // A requester's root comes from the network, never from an imported card.
             self.mark_lookup_root(&manifest.principal_id)?;
@@ -685,6 +725,7 @@ impl RamfluxClient {
             consume_erased,
             contact_held: _,
         } = context;
+        self.commit_prepared_mls(entry, opened)?;
         if opened.routing.kind == Kind::Direct
             && self.account_db()?.message_is_deleted(&opened.routing.message_id)?
         {

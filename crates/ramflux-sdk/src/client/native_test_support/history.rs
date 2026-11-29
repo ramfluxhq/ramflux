@@ -50,6 +50,12 @@ impl Fixture {
             created_at: crate::time::now_unix_timestamp(),
             ttl: 300,
         };
+        self.client.persist_observed_identity_directory_now(&target.manifest)?;
+        target.client.stage_candidate_pins(
+            self.manifest.custody.as_ref().ok_or("native custody")?,
+            &self.manifest.principal_commitment,
+        )?;
+        super::mls::ensure_dm(&self.client, &target.client, 0)?;
         let material = self.material_for(target)?;
         Ok(self.client.account_db()?.write_transaction(|| {
             let sealed = self.client.seal_generated_routed_prepared(

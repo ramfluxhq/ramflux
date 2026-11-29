@@ -63,7 +63,7 @@ impl ClassifiedSubmit for GatewaySessionEngine {
 // The sealed `ClassifiedSubmit` supertrait is crate-private by design: every implementor is
 // already classified, so callers that need it add no bound of their own.
 #[allow(private_bounds, private_interfaces)]
-pub trait GatewaySessionAccess: Send + sealed::ClassifiedSubmit {
+pub trait GatewaySessionAccess: Send + sealed::ClassifiedSubmit + MlsFrameAccess {
     /// Returns the caller's immutable connection coordinates and signing context.
     fn config(&self) -> &GatewaySessionConfig;
     /// Complete config for sealing. A live session already carries the device branch
@@ -473,6 +473,33 @@ impl ClassifiedSubmit for CountingGateway {
     ) -> GatewayCallFuture<'_, Result<GatewayInboxEntry, crate::gateway::session_push::SubmitRefusal>>
     {
         unused("submit_classified_to")
+    }
+}
+
+#[cfg(test)]
+impl MlsFrameAccess for CountingGateway {
+    fn publish_key_packages(
+        &mut self,
+        _: crate::mls::key_packages::KeyPackagePublishRequest,
+    ) -> GatewayCallFuture<'_, crate::mls::key_packages::KeyPackagePublishOutcome> {
+        unused("publish_key_packages")
+    }
+    fn key_package_status(
+        &mut self,
+    ) -> GatewayCallFuture<'_, crate::mls::key_packages::KeyPackageStatusResponse> {
+        unused("key_package_status")
+    }
+    fn fetch_key_packages<'a>(
+        &'a mut self,
+        _: &'a str,
+    ) -> GatewayCallFuture<'a, crate::mls::key_packages::KeyPackageFetchResponse> {
+        unused("fetch_key_packages")
+    }
+    fn dm_order(
+        &mut self,
+        _: crate::mls::order::DmOrderOp,
+    ) -> GatewayCallFuture<'_, crate::mls::order::DmOrderReply> {
+        unused("dm_order")
     }
 }
 

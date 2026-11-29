@@ -298,6 +298,12 @@ impl AccountRuntime {
                     return Err(error);
                 }
             }
+            AccountWork::EnsureDm { generation, anchor, manifest, reply } => {
+                if generation == handle.generation() && !reply.is_closed() {
+                    let result = Self::apply_mls_prepare(account, anchor, manifest).await;
+                    let _ = reply.send(result);
+                }
+            }
             AccountWork::Courier(work) => {
                 if work.generation == handle.generation() {
                     work.apply(account);
@@ -361,6 +367,29 @@ impl AccountRuntime {
             }
         }
         Ok(publish_networking)
+    }
+
+    async fn apply_mls_prepare(
+        account: &mut LocalBusAccountState,
+        anchor: Option<(String, String)>,
+        manifest: Option<Box<crate::prekey::SdkDeviceManifestResponse>>,
+    ) -> Result<(), SdkError> {
+        let Some((anchor, operation)) = anchor else {
+            return crate::bus::dispatch::conversation_security::on_unlock(account).await;
+        };
+        if let Some(manifest) = manifest {
+            account.client.accept_fetched_device_manifest(*manifest, &anchor, "mls-prepare")?;
+        }
+        let mut engine = account.session_client().await?;
+        let result = crate::bus::dispatch::conversation_security::ensure_dm(
+            &account.client,
+            &mut engine,
+            &anchor,
+            &operation,
+        )
+        .await;
+        account.apply_session_metadata(engine);
+        result
     }
 
     /// The contact courier's production pass. Durable queue updates and the submit

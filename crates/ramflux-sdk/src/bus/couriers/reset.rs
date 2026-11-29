@@ -4,7 +4,7 @@
 //! Pair reset retry is independent of receive deadlines and owns no database.
 
 use super::writer::Writer;
-use crate::bus::connection_manager::{SessionClient, SessionContext};
+use crate::bus::connection_manager::SessionClient;
 use crate::client::routed::{PairControlDraft, SendMaterial, SendMaterialRequest};
 use crate::prelude::*;
 
@@ -35,28 +35,6 @@ pub(crate) async fn receive_failure(
     Ok(())
 }
 
-pub(crate) async fn pass(_: SessionContext, writer: Writer) -> Result<bool, SdkError> {
-    let prepared = writer
-        .apply(|account| {
-            let config = account.sealing_config()?;
-            let draft = account.client.prepare_due_pair_reset(&config, now_unix_timestamp())?;
-            plan(account, draft)
-        })
-        .await;
-    // A cold head is not a courier failure. An error skips the wake for the
-    // whole network wait, so the directory refresh could not restart this pass.
-    let prepared = match prepared {
-        Ok(prepared) => prepared,
-        Err(SdkError::FreshHeadRequired { .. }) => return Ok(false),
-        Err(error) => return Err(error),
-    };
-    if let Some(prepared) = prepared {
-        send(&writer, prepared).await?;
-        Ok(true)
-    } else {
-        Ok(false)
-    }
-}
 struct Plan {
     draft: PairControlDraft,
     request: SendMaterialRequest,

@@ -14,6 +14,7 @@ pub(crate) use auth::{PreparedInbound, verify_sender_record};
 pub(crate) mod bootstrap_sequence;
 mod committed;
 mod contact_preview;
+pub(crate) use contact_preview::PendingOpen;
 mod context;
 mod conversation;
 pub(crate) use conversation::ConversationEvent;
@@ -45,8 +46,6 @@ mod reset_policy;
 mod reset_prepare;
 mod reset_work;
 mod send_cache;
-#[cfg(test)]
-pub(crate) use reset_prepare::with_fixed_pair_control_id;
 pub(crate) use reset_prepare::{PairControlDraft, PairControlKind};
 mod ephemeral_content;
 mod generated_transport;
@@ -79,6 +78,7 @@ struct Plaintext {
     body_base64: zeroize::Zeroizing<String>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Opened {
     pub routing: Routing,
     pub body: zeroize::Zeroizing<Vec<u8>>,
@@ -86,6 +86,7 @@ pub(crate) struct Opened {
     pub framed: zeroize::Zeroizing<Vec<u8>>,
     /// The MLS group the message was opened in (empty on the typing path until D4b moves it).
     pub group_id: Vec<u8>,
+    pub receive_writes: Option<crate::mls::ReceiveCapture>,
     pub local_device: ramflux_crypto::RootQualifiedDeviceRef,
     pub remote_device: ramflux_crypto::RootQualifiedDeviceRef,
 }
@@ -452,14 +453,15 @@ impl RamfluxClient {
         })
     }
 
-    pub(crate) fn seal_routed_federated_as(
+    pub(crate) async fn seal_routed_federated_as(
         &self,
-        engine: &impl GatewaySessionAccess,
+        engine: &mut impl GatewaySessionAccess,
         message: &GatewayDirectMessage,
         body: &[u8],
         _url: Option<&str>,
         route: Route,
     ) -> Result<SealedRouted, SdkError> {
+        self.send_authority_gate(engine, message, route.kind == Kind::Direct).await?;
         let recipient = Self::qualified_recipient(message)?;
         let local = self.local_device_identity(&engine.config().device_id)?;
         self.require_pair_device_active(&local)?;
@@ -564,6 +566,21 @@ impl RamfluxClient {
         local: &str,
     ) -> Result<Opened, SdkError> {
         self.authenticated_envelope_sender(HeadUse::NewAuthorization, entry)?;
+        if let Some(mut opened) = self.prepared_routed_open(entry, local)? {
+            self.account_db()?.write_transaction(|| self.commit_prepared_mls(entry, &opened))?;
+            opened.receive_writes = None;
+            return Ok(opened);
+        }
+        self.account_db()?.write_transaction(|| self.open_routed_captured(entry, local, None))
+    }
+
+    fn open_routed_captured(
+        &self,
+        entry: &GatewayInboxEntry,
+        local: &str,
+        capture: Option<crate::mls::ReceiveCapture>,
+    ) -> Result<Opened, SdkError> {
+        self.authenticated_envelope_sender(HeadUse::NewAuthorization, entry)?;
         refuse_received_outer_fields(&entry.envelope)?;
         let envelope = decode(&entry.envelope)?;
         report::refuse_payload_outer_mismatch(&entry.envelope, &envelope)?;
@@ -573,7 +590,7 @@ impl RamfluxClient {
             return Err(invalid("a bootstrap header is not part of the MLS channel"));
         }
         let opened = self
-            .open_shared(&remote_device, &envelope.ciphertext.ciphertext)
+            .open_shared_captured(&remote_device, &envelope.ciphertext.ciphertext, capture)
             .inspect_err(|error| {
                 tracing::warn!(
                     decrypt_site = "routed_mls",
@@ -614,6 +631,7 @@ impl RamfluxClient {
             body: zeroize::Zeroizing::new(body),
             framed,
             group_id: opened.group_id,
+            receive_writes: None,
             local_device,
             remote_device,
         })

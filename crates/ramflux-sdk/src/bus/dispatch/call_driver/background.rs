@@ -298,8 +298,10 @@ async fn deliver_control(
     input_root: &str,
     mut control: Control,
 ) -> Result<Delivered, SdkError> {
-    let request =
-        std::mem::replace(&mut control.request, SendMaterialRequest { root: None, prekey: None });
+    let request = std::mem::replace(
+        &mut control.request,
+        SendMaterialRequest { root: None, prekey: None, dm: None },
+    );
     let material = federation::material_for_route(
         context,
         &control.plan.config,

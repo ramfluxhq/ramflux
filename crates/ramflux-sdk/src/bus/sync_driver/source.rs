@@ -122,6 +122,13 @@ fn request(
         if crate::client::routed::decode(&entry.envelope).is_err() {
             return Ok(None);
         }
+        if crate::bus::dispatch::conversation_security::stranger_welcome_bytes(
+            &entry.envelope.encrypted_payload,
+        )
+        .is_some()
+        {
+            return Ok(None);
+        }
         if account.client.contact_bootstrap_required(entry)? {
             let root = account.client.contact_candidate_manifest_request(entry)?;
             let origin = account.client.sender_manifest_origin(&entry.envelope, &root)?;

@@ -521,13 +521,6 @@ pub(super) fn adopt_installed(
     index.set_account_unlocked(account_id, true)?;
     index.set_active_account(account_id)?;
     account.client.bind_process_media_ownership(state.config.media_ownership())?;
-    if let Err(error) = crate::bus::dispatch::conversation_security::schedule_new_device(
-        &account.client,
-        &device_id,
-        &anchor,
-    ) {
-        tracing::warn!(%error, "mls new device");
-    }
     state.accounts.insert(account_id.into(), account);
     state.active_account_id = Some(account_id.into());
     Ok(true)
@@ -550,7 +543,15 @@ pub(super) fn refresh_source_role(
     {
         // Refresh public authority without resetting the installed transport credentials.
         account.gateway_config.principal_id.clone_from(&current.record().body.principal_id);
+        let verified = current.verified().clone();
         account.client.born_v3_account = Some(Box::new(current));
+        crate::bus::dispatch::conversation_security::schedule_observed_devices(
+            &account.client,
+            &verified,
+            true,
+        )?;
+        // MLS-G7 hook: for each newly enrolled active device in this confirmed record,
+        // crate::mls::group::schedule_own_device_add(&account.client, &id, new_device)?;
     }
     // A pairing generation restart stores a config with no branch and no source.
     // Put back the same fields `sealing_config` reads, so the stored copy is not

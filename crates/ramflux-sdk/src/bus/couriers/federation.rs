@@ -52,22 +52,14 @@ pub(crate) async fn material(
     } else {
         None
     };
-    let bundle = if let Some(lookup) = request.prekey {
-        Some(
-            crate::prekey::http_async::get::<crate::prekey::SdkPrekeyResponse>(
-                base,
-                &format!("/mvp1/prekey/{lookup}"),
-                context.network_wait(),
-            )
-            .await?
-            .bundle
-            .ok_or_else(|| SdkError::InboundPending("recipient prekey unavailable".into()))?,
-        )
-    } else {
-        None
-    };
-    Ok(SendMaterial { manifest, bundle })
+    if let Some((anchor, operation)) = request.dm {
+        context
+            .ensure_dm(anchor, operation, manifest.as_ref().map(|(_, value)| value.clone()))
+            .await?;
+    }
+    Ok(SendMaterial { manifest, bundle: None })
 }
+
 /// Maps a certain gateway refusal back to the error the unclassified callers always saw.
 fn unclassified(outcome: Result<Result<(), SubmitRefusal>, SdkError>) -> Result<(), SdkError> {
     match outcome? {
