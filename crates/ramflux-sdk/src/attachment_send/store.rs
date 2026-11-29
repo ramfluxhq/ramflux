@@ -614,6 +614,9 @@ impl Store {
             .map_err(|_| Refusal::new(CODE_SEAL_FAILED))?
         {
             let current = self.load(&row.prepare_id)?;
+            if row.generation < current.generation {
+                return Err(Refusal::new(CODE_STALE_GENERATION));
+            }
             if matches!(current.phase, Phase::Cleaning | Phase::Fenced)
                 && !matches!(row.phase, Phase::Cleaning | Phase::Fenced)
             {
@@ -625,6 +628,8 @@ impl Store {
     }
 
     /// Serializes local metadata and grant planning only. Never hold this across network I/O.
+    /// # Errors
+    /// Returns `seal_failed` when the lock file cannot be opened or locked.
     pub(super) fn lock_row(&self, prepare_id: &str) -> Result<File, Refusal> {
         let file =
             crate::platform::fs::open_owner_only_no_follow(&self.dir(prepare_id).join("row.lock"))

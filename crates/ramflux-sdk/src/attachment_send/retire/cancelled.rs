@@ -44,12 +44,14 @@ pub(crate) fn queue(
     now: u64,
 ) -> Result<(), SdkError> {
     let row = ctx.store.load(prepare_id)?;
+    // Recovery can see an intent whose caller crashed before saving Cleaning. Fence
+    // under the same row lock as planning before taking the final grant snapshot.
+    let row = ctx.store.cancel(prepare_id, row.generation)?;
     let grants = grant_wrap::load(ctx.store, prepare_id)?;
     for stored in grants {
         queue_grant(ctx, &row, &stored, source, now)?;
     }
     // A crash before this removal replays the same reference/outbox work, never new grant IDs.
-    ctx.store.cancel(prepare_id, row.generation)?;
     ctx.db.remove_actor_state(&format!("{PENDING}{prepare_id}"))?;
     Ok(())
 }
