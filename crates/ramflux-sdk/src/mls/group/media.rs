@@ -148,22 +148,14 @@ pub(super) fn caption(
 
 pub(super) fn pending(store: &Store, group: &[u8; 32]) -> Result<Vec<PendingMedia>, SdkError> {
     require_member(&load_group(store, group)?)?;
-    let mut out = Vec::new();
-    for id in wanted(store, group)? {
-        if let Some(row) = pending_post(store, group, &id)? {
-            out.push(row);
-        }
-        if out.len() == 16 {
-            return Ok(out);
-        }
-    }
-    for post in store.history(group)?.iter().rev().take(16) {
-        if post.kind != "attachment" || post.log_seq.is_none() || post.state == "deleted" {
-            continue;
-        }
-        let id = b64_fixed(&post.post_id)?;
-        if !out.iter().any(|row| row.post_id == id)
-            && let Some(row) = pending_post(store, group, &id)?
+    let mut out: Vec<PendingMedia> = Vec::new();
+    let recent: Vec<[u8; 16]> = store.history(group)?.iter().rev()
+        .filter(|post| post.kind == "attachment" && post.log_seq.is_some() && post.state != "deleted")
+        .take(16).map(|post| b64_fixed(&post.post_id)).collect::<Result<_, _>>()?;
+    let requested = wanted(store, group)?;
+    for id in recent.iter().take(8).chain(&requested).chain(recent.iter().skip(8)) {
+        if !out.iter().any(|row| row.post_id == *id)
+            && let Some(row) = pending_post(store, group, id)?
         {
             out.push(row);
         }
@@ -172,6 +164,16 @@ pub(super) fn pending(store: &Store, group: &[u8; 32]) -> Result<Vec<PendingMedi
         }
     }
     Ok(out)
+}
+
+pub(super) fn note_attempt(store: &Store, group: &[u8; 32], post: &[u8; 16]) -> Result<(), SdkError> {
+    let mut ids = wanted(store, group)?;
+    if ids.contains(post) {
+        ids.retain(|id| id != post);
+        ids.push(*post);
+        store.write(WANTED, group, &ids)?;
+    }
+    Ok(())
 }
 
 pub(super) fn has_pending(store: &Store, group: &[u8; 32]) -> Result<bool, SdkError> {
@@ -429,7 +431,7 @@ fn public_refs(
                 .map_err(|_| fail("layout_invalid", "manifest"))?,
         )
         .map_err(|_| fail("layout_invalid", "manifest"))?;
-        let mut identity = key(group, post).to_vec();
+        let mut identity = key(group, post);
         identity.extend_from_slice(
             &u64::try_from(index).map_err(|_| fail("layout_invalid", "index"))?.to_be_bytes(),
         );

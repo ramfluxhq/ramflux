@@ -112,9 +112,8 @@ async fn serve(
         return refused(id, CODE_UNAVAILABLE);
     };
     if requester.is_none() {
-        let source = match ramflux_node_core::attachment_reader_source(&request.call) {
-            Ok(source) => source,
-            Err(_) => return refused(id, CODE_LAYOUT),
+        let Ok(source) = ramflux_node_core::attachment_reader_source(&request.call) else {
+            return refused(id, CODE_LAYOUT);
         };
         if source != context.node_id {
             return foreign_reader(context, request).await;

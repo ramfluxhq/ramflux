@@ -550,7 +550,7 @@ fn as_send(error: SdkError) -> Result<SendState, SdkError> {
 pub(crate) enum Outbound {
     Text(String),
     Card(String),
-    Native(super::media::NativePost),
+    Native(Box<super::media::NativePost>),
 }
 
 pub(crate) struct TrackedSend {

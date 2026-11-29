@@ -72,92 +72,7 @@ async fn drive(
     let mut runtime_slot = None;
     let runtime = account.client.mls_runtime(&mut runtime_slot)?;
     let engine = GroupEngine::new(&account.client, runtime);
-    let body = &request.body;
-    let method = request.method.as_str();
-    let result = async {
-        Ok(match method {
-            "group.create" => create(&engine, body, now_ms).await?,
-            "group.list" => {
-                engine.list_json(opt_str(body, "cursor"), opt_u32(body, "limit"), now_ms)?
-            }
-            "group.info" => engine.info_json(&gid(body)?, now_ms)?,
-            "group.members" => {
-                engine.members_json(&gid(body)?, opt_str(body, "cursor"), opt_u32(body, "limit"))?
-            }
-            "group.invite.create" => invite_create(&engine, body, now_ms).await?,
-            "group.invite.revoke" => {
-                engine.invite_revoke(&gid(body)?, &id16(body, "invite_id")?, now_ms).await?;
-                json!({ "state": "revoked" })
-            }
-            "group.invite.list" => engine.invites_json(&gid(body)?)?,
-            "group.join" => join_json(&engine, body, now_ms).await?,
-            "group.join.pending" => engine.pending_json()?,
-            "group.requests.list" => {
-                engine
-                    .requests_json(
-                        &gid(body)?,
-                        opt_str(body, "cursor"),
-                        opt_u32(body, "limit"),
-                        now_ms,
-                    )
-                    .await?
-            }
-            "group.requests.approve" => {
-                let seq = engine.approve(&gid(body)?, req_id(body)?, now_ms).await?;
-                json!({ "state": "committed", "log_seq": seq })
-            }
-            "group.requests.decline" => {
-                engine.decline(&gid(body)?, req_id(body)?).await?;
-                json!({ "state": "declined" })
-            }
-            "group.send" => engine.send_json(&gid(body)?, body, now_ms).await?,
-            "group.history" => engine.history_json(
-                &gid(body)?,
-                opt_u64(body, "after_log_seq"),
-                opt_u64(body, "before_log_seq"),
-                opt_u32(body, "limit"),
-            )?,
-            "group.refresh" => engine.refresh_json(opt_gid(body)?, now_ms).await?,
-            "group.mark_read" => engine.mark_read_json(&gid(body)?, req_u64(body, "log_seq")?)?,
-            "group.message.delete" => {
-                engine.delete_json(&gid(body)?, req_str(body, "post_id")?, now_ms).await?
-            }
-            "group.leave" => {
-                engine.leave(&gid(body)?, now_ms).await?;
-                json!({ "state": "left" })
-            }
-            "group.member.remove" => committed(
-                engine.remove(&gid(body)?, req_str(body, "anchor")?, false, now_ms).await?,
-            ),
-            "group.member.ban" => {
-                committed(engine.remove(&gid(body)?, req_str(body, "anchor")?, true, now_ms).await?)
-            }
-            "group.role.set" => {
-                let seq = engine
-                    .set_role(&gid(body)?, req_str(body, "anchor")?, req_str(body, "role")?, now_ms)
-                    .await?;
-                committed(seq)
-            }
-            "group.settings.set" => {
-                engine.settings_json(&gid(body)?, body, &config, now_ms).await?
-            }
-            "group.catch_up" => {
-                engine
-                    .catch_up_json(
-                        &gid(body)?,
-                        body.get("skip").and_then(Value::as_bool).unwrap_or(false),
-                        now_ms,
-                    )
-                    .await?
-            }
-            "group.void" => {
-                let epoch = engine.void_head(&gid(body)?, req_u64(body, "log_seq")?).await?;
-                json!({ "state": "voided", "epoch": epoch })
-            }
-            _ => return Err(SdkError::LocalBus(format!("unsupported local bus method: {method}"))),
-        })
-    }
-    .await;
+    let result = invoke(&engine, request, &config, now_ms).await;
     crate::mls::group::journal_events(&account.client, &engine.take_events())?;
     if let Some(group) = opt_gid(&request.body)?
         && engine.media_group_gate(&group).is_err()
@@ -180,6 +95,94 @@ async fn drive(
         }
     }
     result
+}
+
+async fn invoke(engine: &GroupEngine<'_>, request: &LocalBusFrame,
+    config: &crate::gateway::GatewaySessionConfig, now_ms: u64,
+) -> Result<Value, SdkError> {
+    let body = &request.body;
+    let method = request.method.as_str();
+    Ok(match method {
+        "group.create" => create(engine, body, now_ms).await?,
+        "group.list" => {
+            engine.list_json(opt_str(body, "cursor"), opt_u32(body, "limit"), now_ms)?
+        }
+        "group.info" => engine.info_json(&gid(body)?, now_ms)?,
+        "group.members" => {
+            engine.members_json(&gid(body)?, opt_str(body, "cursor"), opt_u32(body, "limit"))?
+        }
+        "group.invite.create" => invite_create(engine, body, now_ms).await?,
+        "group.invite.revoke" => {
+            engine.invite_revoke(&gid(body)?, &id16(body, "invite_id")?, now_ms).await?;
+            json!({ "state": "revoked" })
+        }
+        "group.invite.list" => engine.invites_json(&gid(body)?)?,
+        "group.join" => join_json(engine, body, now_ms).await?,
+        "group.join.pending" => engine.pending_json()?,
+        "group.requests.list" => {
+            engine
+                .requests_json(
+                    &gid(body)?,
+                    opt_str(body, "cursor"),
+                    opt_u32(body, "limit"),
+                    now_ms,
+                )
+                .await?
+        }
+        "group.requests.approve" => {
+            let seq = engine.approve(&gid(body)?, req_id(body)?, now_ms).await?;
+            json!({ "state": "committed", "log_seq": seq })
+        }
+        "group.requests.decline" => {
+            engine.decline(&gid(body)?, req_id(body)?).await?;
+            json!({ "state": "declined" })
+        }
+        "group.send" => engine.send_json(&gid(body)?, body, now_ms).await?,
+        "group.history" => engine.history_json(
+            &gid(body)?,
+            opt_u64(body, "after_log_seq"),
+            opt_u64(body, "before_log_seq"),
+            opt_u32(body, "limit"),
+        )?,
+        "group.refresh" => engine.refresh_json(opt_gid(body)?, now_ms).await?,
+        "group.mark_read" => engine.mark_read_json(&gid(body)?, req_u64(body, "log_seq")?)?,
+        "group.message.delete" => {
+            engine.delete_json(&gid(body)?, req_str(body, "post_id")?, now_ms).await?
+        }
+        "group.leave" => {
+            engine.leave(&gid(body)?, now_ms).await?;
+            json!({ "state": "left" })
+        }
+        "group.member.remove" => committed(
+            engine.remove(&gid(body)?, req_str(body, "anchor")?, false, now_ms).await?,
+        ),
+        "group.member.ban" => {
+            committed(engine.remove(&gid(body)?, req_str(body, "anchor")?, true, now_ms).await?)
+        }
+        "group.role.set" => {
+            let seq = engine
+                .set_role(&gid(body)?, req_str(body, "anchor")?, req_str(body, "role")?, now_ms)
+                .await?;
+            committed(seq)
+        }
+        "group.settings.set" => {
+            engine.settings_json(&gid(body)?, body, config, now_ms).await?
+        }
+        "group.catch_up" => {
+            engine
+                .catch_up_json(
+                    &gid(body)?,
+                    body.get("skip").and_then(Value::as_bool).unwrap_or(false),
+                    now_ms,
+                )
+                .await?
+        }
+        "group.void" => {
+            let epoch = engine.void_head(&gid(body)?, req_u64(body, "log_seq")?).await?;
+            json!({ "state": "voided", "epoch": epoch })
+        }
+        _ => return Err(SdkError::LocalBus(format!("unsupported local bus method: {method}"))),
+    })
 }
 
 fn committed(log_seq: u64) -> Value {

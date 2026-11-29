@@ -512,14 +512,14 @@ fn bind_inputs(
     for sent in files {
         let object_hex = &sent.object_hex;
         let relay_hex = &sent.relay_hex;
-        let reference_hash = reference_hash(message_id, &object_hex, &relay_hex)?;
+        let reference_hash = reference_hash(message_id, object_hex, relay_hex)?;
         ctx.db.register_object_reference(
             ObjectReferenceAdmission::FreshMessage,
             &ObjectReferenceOwner {
                 reference_hash: &reference_hash,
-                wire_id: &object_hex,
-                manifest_hash: &relay_hex,
-                selector: &object_hex,
+                wire_id: object_hex,
+                manifest_hash: relay_hex,
+                selector: object_hex,
                 message_id,
                 reference: &json!({}),
                 metadata: &json!({}),

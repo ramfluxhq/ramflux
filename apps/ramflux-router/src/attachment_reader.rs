@@ -46,5 +46,8 @@ pub(crate) fn route(
 }
 
 fn refused(code: &str) -> AttachmentMeshReply {
-    AttachmentMeshReply { code: Some(code.to_owned()), body: Default::default() }
+    AttachmentMeshReply {
+        code: Some(code.to_owned()),
+        body: ramflux_node_core::WireBytes::default(),
+    }
 }

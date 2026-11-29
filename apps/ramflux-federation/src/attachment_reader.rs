@@ -159,8 +159,7 @@ fn peer_checked(
     bound: &dyn Fn(Instant) -> bool,
 ) -> Result<AttachmentMeshReply, Failure> {
     check(body.len() <= ATTACHMENT_READER_REQUEST_MAX && advertised(context))?;
-    let identity =
-        ramflux_node_core::parse_mesh_spiffe_uri(peer_uri.ok_or_else(|| Failure::Unavailable)?)?;
+    let identity = ramflux_node_core::parse_mesh_spiffe_uri(peer_uri.ok_or(Failure::Unavailable)?)?;
     check(identity.service_id == "ramflux-federation")?;
     let request: AttachmentReaderPeerEnvelope = ramflux_protocol::parse_i_json(body)?;
     check(request.sender_node == identity.node_id)?;
@@ -191,7 +190,7 @@ fn peer_checked(
     let reply = crate::attachment_renewal::router_post(
         context.router,
         ATTACHMENT_READER_SOURCE_PATH,
-        body,
+        &body,
         deadline,
         ATTACHMENT_READER_REPLY_MAX,
     )

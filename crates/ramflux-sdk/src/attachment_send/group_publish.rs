@@ -204,7 +204,7 @@ pub(crate) fn descriptor(
         thumbnail: row.thumbnail.clone(),
         signed_manifest: b64(&native),
         plaintext_digest: b64(row.plaintext_digest.ok_or(layout())?),
-        key: b64(&*key),
+        key: b64(*key),
         relay_origin: pin.source.clone(),
         read_capability: b64(capability),
         expires_at: receipt.expires_at.min(row.hard_deadline),

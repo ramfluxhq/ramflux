@@ -21,6 +21,10 @@ const PENDING: &str = "attachment-group-pending/";
 const POSTS: &str = "attachment-group-post/";
 pub(super) const CLEANUP: &str = "attachment-group-cleanup/";
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CleanupState { Open, Pending, Settled }
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct PostRecord {
     pub group_id: String,
@@ -38,8 +42,7 @@ pub(crate) struct PostRecord {
     pub attempt: u32,
     pub submitted: bool,
     pub log_seq: Option<u64>,
-    pub fenced: bool,
-    pub cleaned: bool,
+    cleanup: CleanupState,
     pub delete_requested: bool,
     pub failure: Option<String>,
 }
@@ -52,6 +55,11 @@ struct OwnedReference {
 }
 
 impl PostRecord {
+    #[must_use]
+    pub(crate) fn is_fenced(&self) -> bool { self.cleanup != CleanupState::Open }
+    pub(crate) fn fence(&mut self) { self.cleanup = CleanupState::Pending; }
+    pub(crate) fn settle(&mut self) { self.cleanup = CleanupState::Settled; }
+
     pub(crate) fn existing(db: &AccountDb, operation: &str) -> Result<Option<Self>, SdkError> {
         Ok(db.load_actor_state(&key(operation))?)
     }
@@ -102,8 +110,7 @@ impl PostRecord {
             attempt: 1,
             submitted: false,
             log_seq: None,
-            fenced: false,
-            cleaned: false,
+            cleanup: CleanupState::Open,
             delete_requested: false,
             failure: None,
         };
@@ -115,7 +122,7 @@ impl PostRecord {
         let key = key(&self.operation_id);
         db.write_transaction(|| {
             if let Some(current) = db.load_actor_state::<Self>(&key)?
-                && ((current.fenced && !self.fenced)
+                && ((current.is_fenced() && !self.is_fenced())
                     || current.attempt > self.attempt
                     || (current.log_seq.is_some() && self.log_seq.is_none()))
             {
@@ -132,13 +139,13 @@ impl PostRecord {
             )?;
             let hash = blake3::hash(self.operation_id.as_bytes()).to_hex();
             let pending = format!("{PENDING}{}/{hash}", self.group_id);
-            if self.fenced || self.log_seq.is_some() {
+            if self.is_fenced() || self.log_seq.is_some() {
                 db.remove_actor_state(&pending)?;
             } else {
                 db.persist_actor_state(&pending, &true)?;
             }
             let cleanup = format!("{CLEANUP}{hash}");
-            if self.fenced && !self.cleaned {
+            if self.cleanup == CleanupState::Pending {
                 db.persist_actor_state(&cleanup, &true)?;
             } else {
                 db.remove_actor_state(&cleanup)?;
@@ -273,8 +280,7 @@ pub(crate) fn request_delete(
             db.load_actor_state(&key(&operation))?.ok_or(SdkError::ReplayMismatch)?;
         if !record.delete_requested {
             record.delete_requested = true;
-            record.fenced = true;
-            record.cleaned = false;
+            record.fence();
             record.read_seed.fill(0);
             record.locator = None;
             record.save(db)?;
@@ -324,7 +330,7 @@ pub(crate) fn fence_group(client: &crate::RamfluxClient, group: &[u8; 32]) -> Re
         let mut record: PostRecord =
             db.load_actor_state(&format!("{PREFIX}{hash}"))?.ok_or(SdkError::ReplayMismatch)?;
         if record.log_seq.is_none() {
-            record.fenced = true;
+            record.fence();
             if !record.submitted {
                 record.read_seed.fill(0);
                 record.locator = None;

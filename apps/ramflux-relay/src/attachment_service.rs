@@ -287,7 +287,6 @@ impl AttachmentService {
         };
         match call {
             AttachmentCall::Authority => self.authority(),
-            AttachmentCall::ReaderAuthority { .. } => refuse(CODE_LAYOUT),
             AttachmentCall::AccountStatus => status::account(&registry, requester),
             AttachmentCall::UploadStatus {
                 upload_id,
@@ -314,7 +313,9 @@ impl AttachmentService {
             AttachmentCall::Register { upload_id, manifest, grant } => {
                 self.register(&registry, requester, [&upload_id.0, &manifest.0, &grant.0], now)
             }
-            AttachmentCall::Read { .. } => refuse(CODE_LAYOUT),
+            AttachmentCall::ReaderAuthority { .. } | AttachmentCall::Read { .. } => {
+                refuse(CODE_LAYOUT)
+            }
             AttachmentCall::Retire { retirement, signature } => {
                 self.retire(&registry, requester, &retirement.0, &signature.0, now)
             }

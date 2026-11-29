@@ -41,7 +41,7 @@ pub(super) async fn send(
         return Err(error);
     }
     record.failure = Some(reason.to_owned());
-    record.fenced = true;
+    record.fence();
     record.save(account.client.account_db()?)?;
     let group = crate::mls::group::parse_id(&record.group_id)?;
     let mut slot = None;
@@ -97,7 +97,7 @@ async fn drive(
     if let Some(seq) = current.accepted_log_seq.or(record.log_seq) {
         record.log_seq = Some(seq);
         if !record.delete_requested {
-            record.cleaned = true;
+            record.settle();
         }
         record.save(account.client.account_db()?)?;
         admit(&job, &record)?;
@@ -106,7 +106,7 @@ async fn drive(
     if let Some(reason) = &record.failure {
         return state(account, &group, &post, &SendState::Failed { reason: reason.clone() }, now);
     }
-    if record.fenced {
+    if record.is_fenced() {
         return Err(Refusal::new(attachment_send::CODE_CANCELLED).into());
     }
     let rows = record.rows(&job.store)?;
@@ -124,13 +124,28 @@ async fn drive(
     }
     let rows = upload(account, &job, rows, &mut calls).await?;
 
+    publish(account, request, &job, &mut record, &rows, &mut calls).await
+}
+
+async fn publish(
+    account: &LocalBusAccountState,
+    request: &LocalBusFrame,
+    job: &Arc<Job>,
+    record: &mut PostRecord,
+    rows: &[Row],
+    calls: &mut tokio::sync::mpsc::Receiver<JournalCall>,
+) -> Result<Value, SdkError> {
+    let group_text = record.group_id.clone();
+    let group = crate::mls::group::parse_id(&group_text)?;
+    let post = crate::mls::group::b64_id(&record.post_id);
+    let caption = request.body.get("text").and_then(Value::as_str).unwrap_or_default();
     for _ in 0..2 {
         let now = now_ms()?;
         let fresh = policy(account, &group, Some(&post), now).await?;
         if let Some(seq) = fresh.accepted_log_seq {
             record.log_seq = Some(seq);
             record.save(account.client.account_db()?)?;
-            admit(&job, &record)?;
+            admit(job, record)?;
             return state(account, &group, &post, &SendState::Sent { log_seq: seq }, now);
         }
         if let Some(held) = fresh.held {
@@ -143,7 +158,7 @@ async fn drive(
                     detail: "post acceptance unknown".into(),
                 });
             }
-            if !replace_metadata(account, &job, &mut record, fresh.epoch).await? {
+            if !replace_metadata(account, job, record, fresh.epoch).await? {
                 return state(
                     account,
                     &group,
@@ -154,8 +169,8 @@ async fn drive(
             }
         }
         let _metadata_budget = group_publish::metadata_budget()?;
-        ensure_file_grants(account, &job, &rows, &mut record).await?;
-        let files = descriptors(&job, &rows, &record)?;
+        ensure_file_grants(account, job, rows, record).await?;
+        let files = descriptors(job, rows, record)?;
         let bundle = GroupMediaBundle {
             group_id: group_text.clone(),
             post_id: post.clone(),
@@ -165,51 +180,15 @@ async fn drive(
         };
         group_publish::remember_owned(
             account.client.account_db()?,
-            &job,
-            &rows,
+            job,
+            rows,
             &bundle,
             &record.read_seed,
         )?;
-        let body = bundle.encode()?;
-        let metadata = match &record.metadata_prepare {
-            Some(id) => job.store.load(id)?,
-            None => {
-                let operation = format!(
-                    "group-metadata/{}/{}/{}",
-                    blake3::hash(operation.as_bytes()).to_hex(),
-                    record.attempt,
-                    record.post_epoch
-                );
-                let row = group_publish::begin_metadata(
-                    &job.store,
-                    &group_text,
-                    &operation,
-                    &body,
-                    attachment_send::unix_now()?,
-                )?;
-                record.metadata_prepare = Some(row.prepare_id.clone());
-                record.save(account.client.account_db()?)?;
-                row
-            }
-        };
-        let metadata = upload_inline(account, &job, vec![metadata], &mut calls)
-            .await?
-            .pop()
-            .ok_or_else(layout)?;
-        ensure_metadata_grant(account, &job, &metadata, &mut record).await?;
-        let grant = record.metadata_grant.as_ref().ok_or_else(layout)?;
-        let descriptor = group_publish::descriptor(
-            &job.input()?,
-            &metadata,
-            grant,
-            &record.read_seed,
-            &job.pin,
-        )?;
-        let locator =
-            group_publish::locator(&descriptor, &metadata, &record.read_seed, rows.len())?;
+        let locator = prepare_metadata(account, job, record, &bundle, calls).await?;
         record.locator = Some(locator.clone());
         record.save(account.client.account_db()?)?;
-        bind(account, &job, &record)?;
+        bind(account, job, record)?;
 
         let fresh = policy(account, &group, Some(&post), now_ms()?).await?;
         if let Some(held) = fresh.held {
@@ -219,37 +198,88 @@ async fn drive(
             continue;
         }
         // The metadata upload and policy refresh may outlast an earlier file lease.
-        descriptors(&job, &rows, &record)?;
+        descriptors(job, rows, record)?;
         record.base_seq = fresh.log_seq;
         record.submitted = true;
         record.save(account.client.account_db()?)?;
-        let mut slot = None;
-        let runtime = account.client.mls_runtime(&mut slot)?;
-        let engine = GroupEngine::new(&account.client, runtime);
-        let result = engine
-            .send_native_media_json(
-                &group,
-                NativePost {
-                    post_id: record.post_id,
-                    epoch: record.post_epoch,
-                    locator,
-                    bundle,
-                    base_seq: record.base_seq,
-                },
-                &request.body,
-                now_ms()?,
-            )
-            .await;
-        crate::mls::group::journal_events(&account.client, &engine.take_events())?;
-        let result = result?;
-        if result.get("state").and_then(Value::as_str) == Some("sent") {
-            record.log_seq = result.pointer("/params/log_seq").and_then(Value::as_u64);
-            record.save(account.client.account_db()?)?;
-            admit(&job, &record)?;
-        }
-        return Ok(result);
+        return submit(account, request, job, record, bundle, locator).await;
     }
     state(account, &group, &post, &SendState::Queued { reason: "catching_up".into() }, now_ms()?)
+}
+
+async fn prepare_metadata(
+    account: &LocalBusAccountState,
+    job: &Arc<Job>,
+    record: &mut PostRecord,
+    bundle: &GroupMediaBundle,
+    calls: &mut tokio::sync::mpsc::Receiver<JournalCall>,
+) -> Result<attachment_send::group_bundle::Locator, SdkError> {
+    let body = bundle.encode()?;
+    let metadata = if let Some(id) = &record.metadata_prepare {
+        job.store.load(id)?
+    } else {
+        let operation = format!(
+            "group-metadata/{}/{}/{}",
+            blake3::hash(record.operation_id.as_bytes()).to_hex(),
+            record.attempt,
+            record.post_epoch
+        );
+        let row = group_publish::begin_metadata(
+            &job.store,
+            &record.group_id,
+            &operation,
+            &body,
+            attachment_send::unix_now()?,
+        )?;
+        record.metadata_prepare = Some(row.prepare_id.clone());
+        record.save(account.client.account_db()?)?;
+        row
+    };
+    let metadata =
+        upload_inline(account, job, vec![metadata], calls).await?.pop().ok_or_else(layout)?;
+    ensure_metadata_grant(account, job, &metadata, record).await?;
+    let grant = record.metadata_grant.as_ref().ok_or_else(layout)?;
+    let descriptor =
+        group_publish::descriptor(&job.input()?, &metadata, grant, &record.read_seed, &job.pin)?;
+    let locator =
+        group_publish::locator(&descriptor, &metadata, &record.read_seed, bundle.files.len())?;
+    Ok(locator)
+}
+
+async fn submit(
+    account: &LocalBusAccountState,
+    request: &LocalBusFrame,
+    job: &Job,
+    record: &mut PostRecord,
+    bundle: GroupMediaBundle,
+    locator: attachment_send::group_bundle::Locator,
+) -> Result<Value, SdkError> {
+    let group = crate::mls::group::parse_id(&record.group_id)?;
+    let mut slot = None;
+    let runtime = account.client.mls_runtime(&mut slot)?;
+    let engine = GroupEngine::new(&account.client, runtime);
+    let result = engine
+        .send_native_media_json(
+            &group,
+            NativePost {
+                post_id: record.post_id,
+                epoch: record.post_epoch,
+                locator,
+                bundle,
+                base_seq: record.base_seq,
+            },
+            &request.body,
+            now_ms()?,
+        )
+        .await;
+    crate::mls::group::journal_events(&account.client, &engine.take_events())?;
+    let result = result?;
+    if result.get("state").and_then(Value::as_str) == Some("sent") {
+        record.log_seq = result.pointer("/params/log_seq").and_then(Value::as_u64);
+        record.save(account.client.account_db()?)?;
+        admit(job, record)?;
+    }
+    Ok(result)
 }
 
 async fn upload(

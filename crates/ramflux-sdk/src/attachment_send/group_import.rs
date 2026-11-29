@@ -38,6 +38,7 @@ impl Drop for DecodePermit {
 struct Decoded {
     bundle: GroupMediaBundle,
     _held: MetadataBudget,
+    _decoder: std::sync::Arc<DecodePermit>,
 }
 
 pub(crate) async fn hydrate(
@@ -63,52 +64,73 @@ async fn hydrate_pending(
         return Ok(());
     }
     let id = account.client.account_db()?.local_account_id.clone();
-    let _decoder = DecodePermit::acquire(&id)?;
+    let decoder = std::sync::Arc::new(DecodePermit::acquire(&id)?);
     let plane = super::plane_for(account)?;
+    let mut first = None;
     for expected in pending {
-        let worker = std::sync::Arc::clone(&plane);
-        let captured = expected.clone();
-        let decoded = tokio::task::spawn_blocking(move || {
-            let held = metadata_budget()?;
-            let capability =
-                ramflux_protocol::decode_base64url(&captured.locator.bundle.read_capability)
-                    .map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?;
-            let pin = pin_for(worker.as_ref(), &capability)?;
-            let source = source_pin(&pin)?;
-            let opened = captured.locator.open(&source)?;
-            let mut body = zeroize::Zeroizing::new(Vec::new());
-            super::import_job::stream_remote(
-                worker.as_ref(),
-                &opened,
-                &mut *body,
-                &|| false,
-                &super::budget::Meter::default(),
-            )?;
-            let bundle = GroupMediaBundle::decode(
-                &body,
-                &crate::mls::group::b64_id(&captured.group_id),
-                &crate::mls::group::b64_id(&captured.post_id),
-                captured.epoch,
-                captured.locator.count,
-            )?;
-            let seed = zeroize::Zeroizing::new(array(&captured.locator.bundle.read_secret)?);
-            for file in &bundle.files {
-                let capability = ramflux_protocol::decode_base64url(&file.read_capability)
-                    .map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?;
-                let pin = pin_for(worker.as_ref(), &capability)?;
-                file.bind(&seed, &source_pin(&pin)?)?;
+        if let Err(error) = hydrate_one(account, group, &plane, &expected, &decoder).await {
+            if matches!(&error, SdkError::Mls { code: "not_member" | "group_dissolved" | "rejoin_needed", .. }) {
+                return Err(error);
             }
-            Ok::<_, Refusal>(Decoded { bundle, _held: held })
-        })
-        .await
-        .map_err(|_| Refusal::new(CODE_AUTHORITY_UNAVAILABLE))??;
-        require_reader(account, group, now_ms()?).await?;
+            first.get_or_insert(error);
+        }
+    }
+    first.map_or(Ok(()), Err)
+}
+
+async fn hydrate_one(account: &LocalBusAccountState, group: &[u8; 32],
+    plane: &std::sync::Arc<dyn Plane>, expected: &PendingMedia, decoder: &std::sync::Arc<DecodePermit>,
+) -> Result<(), SdkError> {
+    require_reader(account, group, now_ms()?).await?;
+    {
         let mut slot = None;
         let runtime = account.client.mls_runtime(&mut slot)?;
-        let engine = GroupEngine::new(&account.client, runtime);
-        engine.install_media(&expected, decoded.bundle)?;
-        crate::mls::group::journal_events(&account.client, &engine.take_events())?;
+        GroupEngine::new(&account.client, runtime).note_media_attempt(group, &expected.post_id)?;
     }
+    let worker = std::sync::Arc::clone(plane);
+    let decoder = std::sync::Arc::clone(decoder);
+    let captured = expected.clone();
+    let decoded = tokio::task::spawn_blocking(move || {
+        let held = metadata_budget()?;
+        let capability =
+            ramflux_protocol::decode_base64url(&captured.locator.bundle.read_capability)
+                .map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?;
+        let pin = pin_for(worker.as_ref(), &capability)?;
+        let source = source_pin(&pin)?;
+        let opened = captured.locator.open(&source)?;
+        let mut body = zeroize::Zeroizing::new(Vec::new());
+        super::import_job::stream_remote(
+            worker.as_ref(),
+            &opened,
+            &mut *body,
+            &|| false,
+            &super::budget::Meter::default(),
+        )?;
+        let bundle = GroupMediaBundle::decode(
+            &body,
+            &crate::mls::group::b64_id(&captured.group_id),
+            &crate::mls::group::b64_id(&captured.post_id),
+            captured.epoch,
+            captured.locator.count,
+        )?;
+        let seed = zeroize::Zeroizing::new(array(&captured.locator.bundle.read_secret)?);
+        for file in &bundle.files {
+            let capability = ramflux_protocol::decode_base64url(&file.read_capability)
+                .map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?;
+            let pin = pin_for(worker.as_ref(), &capability)?;
+            file.bind(&seed, &source_pin(&pin)?)?;
+        }
+        Ok::<_, Refusal>(Decoded { bundle, _held: held, _decoder: decoder })
+    })
+    .await
+    .map_err(|_| Refusal::new(CODE_AUTHORITY_UNAVAILABLE))??;
+    require_reader(account, group, now_ms()?).await?;
+    let mut slot = None;
+    let runtime = account.client.mls_runtime(&mut slot)?;
+    let engine = GroupEngine::new(&account.client, runtime);
+    engine.install_media(expected, decoded.bundle)?;
+    crate::mls::group::journal_events(&account.client, &engine.take_events())?;
+
     Ok(())
 }
 

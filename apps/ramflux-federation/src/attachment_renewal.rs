@@ -236,7 +236,7 @@ impl Forwarder for LocalRouter<'_> {
         body: Vec<u8>,
         deadline: Instant,
     ) -> Result<Vec<u8>, RenewalRefusal> {
-        router_post(self.0, path, body, deadline, MAX_BODY)
+        router_post(self.0, path, &body, deadline, MAX_BODY)
     }
 }
 
@@ -321,7 +321,7 @@ pub(super) fn peer_post(
 pub(super) fn router_post(
     router: &crate::RouterMeshClient,
     path: &str,
-    body: Vec<u8>,
+    body: &[u8],
     deadline: Instant,
     reply_max: usize,
 ) -> Result<Vec<u8>, RenewalRefusal> {
@@ -330,7 +330,7 @@ pub(super) fn router_post(
     ramflux_transport::bounded_http_post(ramflux_transport::BoundedHttpPost {
         endpoint: &router.endpoint,
         path,
-        body: &body,
+        body,
         tls: Some(&tls),
         deadline,
         max_bytes: reply_max,

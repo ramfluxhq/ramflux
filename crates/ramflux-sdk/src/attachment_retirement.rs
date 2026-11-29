@@ -30,6 +30,7 @@ pub struct AttachmentRetirementOutbox<'a> {
     account: &'a BornAccount,
 }
 
+#[derive(Clone, Copy)]
 enum EvidenceTime {
     Publication(u64),
     OpaqueRetirement(u64),

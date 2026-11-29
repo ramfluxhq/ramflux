@@ -18,7 +18,7 @@ pub(crate) async fn sweep(account: &LocalBusAccountState) -> Result<(), SdkError
     }
     let job = Arc::new(Job::capture_cleanup(account, &db.local_account_id)?);
     for mut record in records {
-        if !record.fenced {
+        if !record.is_fenced() {
             return Err(SdkError::ReplayMismatch);
         }
         if expired(&record, super::unix_now()?)? {
@@ -45,7 +45,12 @@ pub(crate) async fn sweep(account: &LocalBusAccountState) -> Result<(), SdkError
             record.grants.get_mut(index).ok_or_else(layout)?.capability = Some(capability);
             record.save(db)?;
         }
-        if !record.grants.is_empty() {
+        if record.grants.is_empty() {
+            for row in &rows {
+                let (worker, row) = (Arc::clone(&job), row.clone());
+                blocking(move || group_publish::abandon_upload(&worker, &row)).await?;
+            }
+        } else {
             group_publish::bind_before_post(
                 account,
                 &job.pin,
@@ -62,11 +67,6 @@ pub(crate) async fn sweep(account: &LocalBusAccountState) -> Result<(), SdkError
             .await?
             {
                 continue;
-            }
-        } else {
-            for row in &rows {
-                let (worker, row) = (Arc::clone(&job), row.clone());
-                blocking(move || group_publish::abandon_upload(&worker, &row)).await?;
             }
         }
         if let Some(id) = &record.metadata_prepare {
@@ -142,7 +142,7 @@ fn finish(
     if let Some(id) = &record.metadata_prepare {
         store.retire_and_wipe(id)?;
     }
-    record.cleaned = true;
+    record.settle();
     record.read_seed.fill(0);
     record.locator = None;
     record.grants.clear();
