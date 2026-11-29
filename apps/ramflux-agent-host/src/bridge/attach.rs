@@ -245,6 +245,7 @@ pub struct Prepared {
     pub body: Value,
     pub prepare_id: String,
     pub generation: u64,
+    binding: Binding,
 }
 
 async fn prepare_reply(
@@ -296,6 +297,7 @@ async fn prepare_reply(
             "prepares":[{"prepare_id":prepare_id}]}),
         prepare_id,
         generation,
+        binding: Binding::new(scope),
     })
 }
 
@@ -386,6 +388,41 @@ pub struct Description {
     pub source: Source,
     pub sha256: String,
     import: Import,
+    binding: Binding,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Binding {
+    account: String,
+    conversation: String,
+    turn: String,
+    message: String,
+    revision: u64,
+}
+
+impl Binding {
+    fn new(scope: &Scope<'_>) -> Self {
+        Self {
+            account: scope.identity.account_id.clone(),
+            conversation: scope.conversation.into(),
+            turn: scope.turn.into(),
+            message: scope.message.into(),
+            revision: scope.revision,
+        }
+    }
+
+    fn check(&self, scope: &Scope<'_>) -> Result<()> {
+        if self.account != scope.identity.account_id
+            || self.conversation != scope.conversation
+            || self.turn != scope.turn
+            || self.message != scope.message
+            || self.revision != scope.revision
+        {
+            return Err(Error::Unauthorized);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -432,6 +469,7 @@ impl Service {
         prepared: &Prepared,
     ) -> Result<Value> {
         self.authorize(scope)?;
+        prepared.binding.check(scope)?;
         if prepared.body.get("conversation_id").and_then(Value::as_str) != Some(scope.conversation)
         {
             return Err(Error::Unauthorized);
@@ -455,6 +493,7 @@ impl Service {
         prepared: &Prepared,
     ) -> Result<()> {
         self.authorize(scope)?;
+        prepared.binding.check(scope)?;
         let operation = scope.operation(&prepared.prepare_id, "attachment.prepare.cancel")?;
         bus.request(
             "attachment.prepare.cancel",
@@ -552,6 +591,7 @@ impl Service {
                     source,
                     sha256,
                     import,
+                    binding: Binding::new(scope),
                 }),
                 Err(error) => {
                     if !retryable(&error) {
@@ -561,7 +601,12 @@ impl Service {
                 }
             }
         }
-        scope.revalidate(bus).await?;
+        if let Err(error) = scope.revalidate(bus).await {
+            if !retryable(&error) {
+                let _ = self.release(bus, scope, &descriptions, true).await;
+            }
+            return Err(error);
+        }
         Ok(descriptions)
     }
 
@@ -597,6 +642,7 @@ impl Service {
             .iter()
             .find(|entry| entry.source.object_id == object)
             .ok_or(Error::Unauthorized)?;
+        description.binding.check(scope)?;
         let maximum = request
             .get("max_bytes")
             .and_then(Value::as_u64)
@@ -647,6 +693,12 @@ impl Service {
         };
         let mut failure = None;
         for description in descriptions {
+            if let Err(error) = description.binding.check(scope) {
+                if failure.is_none() {
+                    failure = Some(error);
+                }
+                continue;
+            }
             let operation = scope.operation(&description.import.id, method)?;
             if let Err(error) = bus
                 .request(
