@@ -339,19 +339,8 @@ impl<E: EngineProvider> AgentHost<E> {
             self.set_bridge_sender(bus, &conversation, &message).await?;
         }
         if self.engine.bridge_lifecycle() {
-            let count = self.member_count(bus, &conversation).await?;
-            let title = conversation["title"].as_str().filter(|title| !title.is_empty());
-            let wire_kind = if chat_kind == "group" { "group" } else { "dm" };
-            let wire_mentioned = if wire_kind == "group" { true } else { mentioned };
-            let chat = crate::bridge::map_in::chat_body(
-                wire_kind,
-                conversation_id,
-                title,
-                count,
-                wire_mentioned,
-            )?;
-            self.engine
-                .set_inbound_facts(chat, crate::bridge::map_in::reply_message_id(&message))?;
+            self.set_bridge_inbound_facts(bus, &conversation, &message, conversation_id, mentioned)
+                .await?;
         }
         let events = self
             .engine
@@ -370,6 +359,28 @@ impl<E: EngineProvider> AgentHost<E> {
         self.engine.bind_submission_seq(conversation_id, message_id, seq);
         self.save_state()?;
         self.handle_engine_events(bus, events, seq, now_ms).await
+    }
+
+    async fn set_bridge_inbound_facts(
+        &mut self,
+        bus: &mut impl AgentBus,
+        conversation: &serde_json::Value,
+        message: &serde_json::Value,
+        conversation_id: &str,
+        mentioned: bool,
+    ) -> Result<()> {
+        let count = self.member_count(bus, conversation).await?;
+        let title = conversation["title"].as_str().filter(|title| !title.is_empty());
+        let wire_kind = if conversation["group_id"].is_string() { "group" } else { "dm" };
+        let wire_mentioned = if wire_kind == "group" { true } else { mentioned };
+        let chat = crate::bridge::map_in::chat_body(
+            wire_kind,
+            conversation_id,
+            title,
+            count,
+            wire_mentioned,
+        )?;
+        self.engine.set_inbound_facts(chat, crate::bridge::map_in::reply_message_id(message))
     }
 
     async fn set_bridge_sender(
