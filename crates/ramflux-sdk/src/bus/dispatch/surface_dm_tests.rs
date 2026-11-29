@@ -38,10 +38,24 @@ async fn conversation_send_derives_routes_and_seals_for_every_verified_peer_devi
         let now = now_unix_timestamp();
         source.client.account_db()?.write_transaction(|| {
             for n in 0..super::conversation_journal::LIMIT {
+                let mut record = crate::attachment_send::send_journal::SendRecord::admitted(
+                    n.to_string(),
+                    now + 3600,
+                );
+                crate::attachment_send::send_reconcile::initialize(
+                    &source.client,
+                    &format!("seed-{n:04}"),
+                    &request.body,
+                    &mut record,
+                )?;
+                record.completed = n != 1023;
+                if record.completed {
+                    record.completed_at = Some(now - 1024 + i64::from(n));
+                    record.phase = crate::attachment_send::send_journal::SendPhase::Sent;
+                }
                 source.client.account_db()?.persist_actor_state(
                     &format!("conversation-send/seed-{n:04}"),
-                    &json!({"fingerprint":n.to_string(),"expires_at":now+3600,
-                        "completed":n != 1023,"completed_at":now-1024+i64::from(n)}),
+                    &record,
                 )?;
             }
             Ok::<_, SdkError>(())

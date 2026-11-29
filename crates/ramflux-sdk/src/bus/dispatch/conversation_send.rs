@@ -616,6 +616,11 @@ mod retention_tests {
                 completed: false,
                 completed_at: None,
                 phase: send_journal::SendPhase::default(),
+                client_message_id: send_reconcile::client_message_id(
+                    &db.local_account_id,
+                    "expired",
+                )?,
+                conversation_id: "retention-conversation".into(),
                 ..send_journal::SendRecord::admitted(String::new(), 0)
             },
         )?;
@@ -634,13 +639,19 @@ mod retention_tests {
                         completed: false,
                         completed_at: None,
                         phase: send_journal::SendPhase::default(),
+                        client_message_id: send_reconcile::client_message_id(
+                            &db.local_account_id,
+                            &format!("{n:04}"),
+                        )?,
+                        conversation_id: "retention-conversation".into(),
                         ..send_journal::SendRecord::admitted(String::new(), 0)
                     },
                 )?;
             }
             Ok::<_, SdkError>(())
         })?;
-        let error = reserve_intent(&account.client, "new-operation", &json!({"text":"new"}))
+        let body = json!({"conversation_id":"retention-conversation","text":"new"});
+        let error = reserve_intent(&account.client, "new-operation", &body)
             .expect_err("test: full live retention window");
         assert_eq!(
             crate::bindings::AdapterError::from_sdk(&error).code,
@@ -663,11 +674,16 @@ mod retention_tests {
                     completed: true,
                     completed_at: Some(completed_at),
                     phase: send_journal::SendPhase::default(),
+                    client_message_id: send_reconcile::client_message_id(
+                        &db.local_account_id,
+                        key,
+                    )?,
+                    conversation_id: "retention-conversation".into(),
                     ..send_journal::SendRecord::admitted(String::new(), 0)
                 },
             )?;
         }
-        reserve_intent(&account.client, "new-operation", &json!({"text":"new"}))?;
+        reserve_intent(&account.client, "new-operation", &body)?;
         assert!(!db.actor_state_exists("conversation-send/0001")?, "oldest terminal evicted first");
         assert!(db.actor_state_exists("conversation-send/0002")?, "newer terminal retained");
         assert!(db.actor_state_exists("conversation-send/0000")?, "pending receipt retained");
