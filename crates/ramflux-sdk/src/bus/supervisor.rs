@@ -21,6 +21,8 @@ mod app_lifecycle;
 mod app_lock;
 #[path = "supervisor_device_unlock.rs"]
 mod device_unlock;
+#[path = "supervisor_session.rs"]
+mod session;
 #[path = "supervisor_shutdown.rs"]
 mod shutdown;
 
@@ -38,6 +40,7 @@ pub(super) struct Supervisor {
     pub(crate) app_fences: Arc<super::app_lock_fence::Fences>,
     pub(super) controls: RefCell<BTreeMap<u64, super::outbound::LocalBusOutbound>>,
     pub(super) control_accounts: RefCell<BTreeMap<u64, BTreeSet<String>>>,
+    session_generations: RefCell<BTreeMap<String, u64>>,
     pub(super) app_control: tokio::sync::Mutex<()>,
     app_timer: RefCell<Option<tokio::task::JoinHandle<()>>>,
     app_timer_wake: Arc<tokio::sync::Notify>,
@@ -123,6 +126,7 @@ impl Supervisor {
             app_fences,
             controls: RefCell::new(BTreeMap::new()),
             control_accounts: RefCell::new(BTreeMap::new()),
+            session_generations: RefCell::new(BTreeMap::new()),
             app_control: tokio::sync::Mutex::new(()),
             app_timer: RefCell::new(None),
             app_timer_wake: Arc::new(tokio::sync::Notify::new()),
@@ -436,6 +440,11 @@ impl Supervisor {
             let result = self.unlock_native_silently(&id).await?;
             self.restore_states.borrow_mut().remove(&id);
             self.set_active(&id).await?;
+            self.emit_session_changed(
+                &id,
+                super::session_event::SessionState::Unlocked,
+                super::session_event::SessionReason::Unlock,
+            );
             return Ok(reply(serde_json::to_value(result)?));
         }
         // Without a registered callback the in-process carrier cannot answer
@@ -498,6 +507,11 @@ impl Supervisor {
         self.set_unlocked(id, true).await?;
         self.advance_after_unlock(id).await;
         self.app_unlocked(id)?;
+        self.emit_session_changed(
+            id,
+            super::session_event::SessionState::Unlocked,
+            super::session_event::SessionReason::Unlock,
+        );
         Ok(reply(serde_json::to_value(result)?))
     }
 
@@ -594,20 +608,7 @@ impl Supervisor {
             "account.list" => {
                 return self.account_list(request.account_id.as_deref()).await;
             }
-            "account.switch" => {
-                let id = request_account_id(&request)?.to_owned();
-                self.require_restore_ready(&id, false)?;
-                if !self.accounts.borrow().contains_key(&id) {
-                    // Switching never asks for the code: an account that was not explicitly
-                    // locked opens through its device wrap first.
-                    if !self.silently_unlockable(&id)? {
-                        return Err(self.account_unavailable(&id));
-                    }
-                    self.unlock_native_silently(&id).await?;
-                }
-                self.set_active(&id).await?;
-                return Ok(reply(serde_json::json!({"active_account_id": id})));
-            }
+            "account.switch" => return self.switch_account(request).await,
             "diag.export" => {
                 let since_ms = match request.body.get("since_ms") {
                     None | Some(serde_json::Value::Null) => None,
@@ -710,7 +711,8 @@ impl Supervisor {
         } else {
             return Err(self.account_unavailable(&id));
         };
-        let locking = matches!(request.method.as_str(), "account.lock" | "account.sign_out");
+        let method = request.method.clone();
+        let locking = matches!(method.as_str(), "account.lock" | "account.sign_out");
         if locking && self.index.app_lock_policy(&id)?.enabled {
             if actor.is_open() {
                 self.app_fences.note_opened(&id)?;
@@ -719,7 +721,6 @@ impl Supervisor {
             self.close_app_subscriptions(&id);
             self.backup_jobs.app_lock_account(&id).await?;
         }
-        let unlocking = request.method == "account.unlock";
         if locking {
             self.stop_agent_hosts_for(&id).await?;
         }
@@ -740,7 +741,52 @@ impl Supervisor {
         } else {
             actor.request(request).await
         };
-        let response = match requested {
+        self.settle_account_route(
+            AccountRoute {
+                method: &method,
+                id: &id,
+                actor: &actor,
+                started,
+                pairing: creating_pairing,
+            },
+            requested,
+        )
+        .await
+    }
+
+    async fn switch_account(&self, request: LocalBusFrame) -> Result<ActorResponse, SdkError> {
+        let id = request_account_id(&request)?.to_owned();
+        self.require_restore_ready(&id, false)?;
+        let opened = !self.accounts.borrow().contains_key(&id);
+        if opened {
+            // Switching never asks for the code: an account that was not explicitly
+            // locked opens through its device wrap first.
+            if !self.silently_unlockable(&id)? {
+                return Err(self.account_unavailable(&id));
+            }
+            self.unlock_native_silently(&id).await?;
+        }
+        self.set_active(&id).await?;
+        if opened {
+            self.emit_session_changed(
+                &id,
+                super::session_event::SessionState::Unlocked,
+                super::session_event::SessionReason::Switch,
+            );
+        }
+        Ok(reply(serde_json::json!({"active_account_id": id})))
+    }
+
+    async fn settle_account_route(
+        &self,
+        route: AccountRoute<'_>,
+        response: Result<ActorResponse, SdkError>,
+    ) -> Result<ActorResponse, SdkError> {
+        let AccountRoute { method, id, actor, started, pairing } = route;
+        let creating = opens_account(method);
+        let unlocking = method == "account.unlock";
+        let locking = matches!(method, "account.lock" | "account.sign_out");
+        let response = match response {
             Ok(mut response) => {
                 if let Some(activity) = response.owner_copy.take() {
                     self.deliver_owner_copy(*activity).await?;
@@ -749,26 +795,27 @@ impl Supervisor {
             }
             Err(error) => {
                 if unlocking {
-                    self.discard_started_actor(&id, &actor, started).await;
+                    self.discard_started_actor(id, actor, started).await;
                 }
                 Err(error)
             }
         };
         if creating && response.is_ok() {
-            self.restore_states.borrow_mut().remove(&id);
-            self.set_active(&id).await?;
-            self.set_unlocked(&id, true).await?;
+            self.restore_states.borrow_mut().remove(id);
+            self.set_active(id).await?;
+            self.set_unlocked(id, true).await?;
         }
         if unlocking && response.is_ok() {
-            self.advance_after_unlock(&id).await;
-            self.app_unlocked(&id)?;
+            self.advance_after_unlock(id).await;
+            self.app_unlocked(id)?;
         }
         if locking && response.is_ok() {
-            self.finish_account_lock(&id, &actor).await?;
+            self.finish_account_lock(id, actor).await?;
         }
         if locking && response.is_err() {
-            self.allow_agent_hosts_for(&id);
+            self.allow_agent_hosts_for(id);
         }
+        self.announce_settled_session(method, id, pairing, response.is_ok());
         response
     }
 
@@ -784,6 +831,38 @@ impl Supervisor {
             self.finish_hard_app_lock(id).await?;
         }
         Ok(())
+    }
+
+    fn announce_settled_session(&self, method: &str, id: &str, pairing: bool, succeeded: bool) {
+        if !succeeded {
+            return;
+        }
+        let open = self.accounts.borrow().get(id).is_some_and(AccountActor::is_open);
+        if opens_account(method) && open {
+            let reason = if method == "account.create" {
+                super::session_event::SessionReason::Created
+            } else {
+                super::session_event::SessionReason::Unlock
+            };
+            self.emit_session_changed(id, super::session_event::SessionState::Unlocked, reason);
+            return;
+        }
+        if matches!(method, "account.lock" | "account.sign_out") && !open {
+            let reason = if method == "account.sign_out" {
+                super::session_event::SessionReason::SignOut
+            } else {
+                super::session_event::SessionReason::Lock
+            };
+            self.emit_session_changed(id, super::session_event::SessionState::Locked, reason);
+            return;
+        }
+        if pairing && open {
+            self.emit_session_changed(
+                id,
+                super::session_event::SessionState::Unlocked,
+                super::session_event::SessionReason::Created,
+            );
+        }
     }
 
     async fn locked_native_status(
@@ -868,6 +947,22 @@ impl Supervisor {
         passphrase: zeroize::Zeroizing<String>,
         home_node_id: Option<String>,
     ) -> Result<crate::LocalBusCreatedAccount, SdkError> {
+        self.activate_opened(
+            id,
+            passphrase,
+            home_node_id,
+            super::session_event::SessionReason::Created,
+        )
+        .await
+    }
+
+    pub(in crate::bus) async fn activate_opened(
+        &self,
+        id: &str,
+        passphrase: zeroize::Zeroizing<String>,
+        home_node_id: Option<String>,
+        reason: super::session_event::SessionReason,
+    ) -> Result<crate::LocalBusCreatedAccount, SdkError> {
         // Stage E0 (decision r20): an agent whose rebind is pending or committed is never
         // activated or unlocked; the rebind publication owns its connection.
         self.refuse_unusable_agent(id)?;
@@ -882,6 +977,7 @@ impl Supervisor {
         let result = self.discard_on_failure(id, &actor, started, result).await?;
         self.set_active(id).await?;
         self.set_unlocked(id, true).await?;
+        self.emit_session_changed(id, super::session_event::SessionState::Unlocked, reason);
         Ok(result)
     }
 
@@ -927,6 +1023,11 @@ impl Supervisor {
         self.control_accounts.borrow_mut().values_mut().for_each(|accounts| {
             accounts.remove(&id);
         });
+        self.emit_session_changed(
+            &id,
+            super::session_event::SessionState::Removed,
+            super::session_event::SessionReason::Removed,
+        );
         Ok(reply(serde_json::json!({"local_account_id": id, "removed": true})))
     }
 
@@ -1080,6 +1181,15 @@ impl Supervisor {
     /// stop, the index unlock flag, and the removal from the account, subscriber and attended maps.
     /// Does nothing when the account is not open. Stage D3 pauses an agent through it.
     pub(super) async fn lock_account_session(&self, id: &str) -> Result<(), SdkError> {
+        self.end_account_session(id, true).await
+    }
+
+    /// `announce` reports `locked`/`lock` when an open session actually closed.
+    pub(super) async fn end_account_session(
+        &self,
+        id: &str,
+        announce: bool,
+    ) -> Result<(), SdkError> {
         self.stop_agent_hosts_for(id).await?;
         let Some(actor) = self.accounts.borrow().get(id).cloned() else {
             self.allow_agent_hosts_for(id);
@@ -1107,6 +1217,13 @@ impl Supervisor {
         self.accounts.borrow_mut().remove(id);
         self.subscribers.borrow_mut().retain(|_, subscriber| subscriber.account_id.as_str() != id);
         self.attended.borrow_mut().retain(|_, account| account.as_str() != id);
+        if announce && !was_closed {
+            self.emit_session_changed(
+                id,
+                super::session_event::SessionState::Locked,
+                super::session_event::SessionReason::Lock,
+            );
+        }
         Ok(())
     }
 
@@ -1507,6 +1624,14 @@ impl Supervisor {
 }
 fn reply(body: serde_json::Value) -> ActorResponse {
     ActorResponse { body, events: Vec::new(), nodes: None, owner_copy: None }
+}
+
+struct AccountRoute<'a> {
+    method: &'a str,
+    id: &'a str,
+    actor: &'a AccountActor,
+    started: bool,
+    pairing: bool,
 }
 
 fn opens_account(method: &str) -> bool {

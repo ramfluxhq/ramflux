@@ -15,6 +15,11 @@ use std::time::Duration;
 /// Unlocked account state, including the database key, stays in memory.
 /// Pending operations complete as `RAMFLUX_V2_STATUS_SUSPENDED` (30).
 /// A second call while already suspended returns 0.
+/// The call waits 10 seconds. The actor may drain for 30. A `Timeout`
+/// (`lifecycle_timed_out`) leaves the lifecycle `suspending` until that drain
+/// publishes `suspended` or rolls back to `active` (`account.suspend` carries
+/// `lifecycle`). A new call during `suspending` returns `AccountBusy` (18),
+/// reason `suspending`. A new call during `suspended` returns 30.
 /// A release failure rolls back parked files and returns `StorageFailed` (8).
 /// Diagnostics contain `SuspendFailed` and `suspend_release_failed` or `suspend_rollback_failed`.
 /// Call resume after any failure, then reopen the event subscription from its cursor.
@@ -34,35 +39,18 @@ pub extern "C" fn ramflux_v2_client_suspend(handle: u64) -> i32 {
             .lifecycle_gate
             .try_lock()
             .map_err(|_| CAbiError::new(RamfluxErrorCode::AccountBusy, "lifecycle_in_progress"))?;
-        let was_suspended = client.shared.suspended.load(Ordering::Acquire);
-        if !was_suspended {
+        let previous = client.shared.lifecycle_phase();
+        if previous != super::state::LIFECYCLE_SUSPENDED {
             probe(&client)?;
+            client.shared.begin_suspend();
         }
-        client.shared.cancel_for_suspend();
         let result = drive(&client, false);
         if let Err(error) = &result {
-            // Submission failure never reached the lifecycle owner.
             if error.code == RamfluxErrorCode::TransportUnavailable {
-                client.shared.suspended.store(was_suspended, Ordering::Release);
+                // Submission failure never reached the lifecycle owner.
+                client.shared.restore_lifecycle(previous);
             }
-            if let Some(diag) = &client.diagnostics {
-                diag.record(
-                    "E",
-                    "sdk.lifecycle",
-                    "client.suspend.failed",
-                    serde_json::json!({"suspended": client.shared.suspended.load(Ordering::Acquire)}),
-                    Some(serde_json::json!({
-                        "code": error.status.unwrap_or(error.code as i32),
-                        "name": "SuspendFailed",
-                        "reason": error.message,
-                        "effect": "unknown",
-                        "variant": "SuspendFailed"
-                    })),
-                );
-            }
-        }
-        if result.is_ok() {
-            crate::diag::events::account_event("account.suspend", serde_json::json!({}));
+            record_suspend_failure(&client, error);
         }
         if let Some(diag) = &client.diagnostics {
             diag.flush();
@@ -74,6 +62,7 @@ pub extern "C" fn ramflux_v2_client_suspend(handle: u64) -> i32 {
 /// Reopen files and reconnect. Does not ask for the unlock code.
 /// Returns 0 when the client was not suspended.
 /// A data-root conflict leaves the client suspended.
+/// A timeout leaves the published lifecycle unchanged until the worker finishes.
 /// Call off the UI thread.
 #[unsafe(no_mangle)]
 #[must_use]
@@ -85,11 +74,27 @@ pub extern "C" fn ramflux_v2_client_resume(handle: u64) -> i32 {
             .lifecycle_gate
             .try_lock()
             .map_err(|_| CAbiError::new(RamfluxErrorCode::AccountBusy, "lifecycle_in_progress"))?;
+        // The worker publishes `active` on success, including after this wait times out.
         drive(&client, true)?;
-        client.shared.suspended.store(false, Ordering::Release);
-        crate::diag::events::account_event("account.resume", serde_json::json!({}));
         Ok(())
     }))
+}
+
+fn record_suspend_failure(client: &Client, error: &CAbiError) {
+    let Some(diag) = &client.diagnostics else { return };
+    diag.record(
+        "E",
+        "sdk.lifecycle",
+        "client.suspend.failed",
+        serde_json::json!({"lifecycle": client.shared.lifecycle_label()}),
+        Some(serde_json::json!({
+            "code": error.status.unwrap_or(error.code as i32),
+            "name": "SuspendFailed",
+            "reason": error.message,
+            "effect": "unknown",
+            "variant": "SuspendFailed"
+        })),
+    );
 }
 
 fn finish(code: i32) -> i32 {

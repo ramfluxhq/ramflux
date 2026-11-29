@@ -32,6 +32,7 @@ mod projection;
 #[cfg(test)]
 mod review_tests;
 mod runtime;
+mod session_events;
 mod snapshot;
 mod state;
 mod suspend;

@@ -69,6 +69,7 @@ pub(crate) mod read_model;
 mod readers;
 mod requests;
 pub(crate) mod secrets;
+pub(crate) mod session_event;
 mod session_lease;
 mod shared_group_sync;
 pub use session_lease::SessionLeasePriority;
