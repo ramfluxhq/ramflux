@@ -219,7 +219,9 @@ fn open_routed_refuses_missing_delivery_mode() -> Result<(), SdkError> {
     assert!(
         matches!(
             b.client.open_routed(&changed, "bob"),
-            Err(SdkError::Protocol(ramflux_protocol::ProtocolError::SenderTranscriptProfile))
+            Err(SdkError::Protocol(ramflux_protocol::ProtocolError::SenderTranscriptProfile(
+                "delivery_mode"
+            )))
         ),
         "missing mode must be refused before any pair state change"
     );
@@ -243,7 +245,9 @@ fn open_routed_refuses_31_byte_collapse_tag() -> Result<(), SdkError> {
     assert!(
         matches!(
             b.client.open_routed(&changed, "bob"),
-            Err(SdkError::Protocol(ramflux_protocol::ProtocolError::SenderTranscriptProfile))
+            Err(SdkError::Protocol(ramflux_protocol::ProtocolError::SenderTranscriptProfile(
+                "collapse_tag"
+            )))
         ),
         "invalid tag length must be refused before any pair state change"
     );
