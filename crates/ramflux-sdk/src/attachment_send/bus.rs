@@ -136,6 +136,13 @@ async fn cancel(
     let store = open_store(&account.client, request_account_id(request)?)?;
     let before = store.load(&body.prepare_id)?;
     let row = store.cancel(&body.prepare_id, body.generation)?;
+    let operation = row.operation_id.clone();
+    super::send_journal::retire_intent(&account.client, &operation, |prepare| {
+        match store.load(prepare) {
+            Ok(row) => Ok(row.retired || matches!(row.phase, Phase::Fenced | Phase::Cleaning)),
+            Err(error) => Err(error.into()),
+        }
+    })?;
     // A cancel after commit retires every grant it registered, off the actor.
     if matches!(before.phase, Phase::Committed | Phase::Granted)
         && let Ok(pin) = authority(&account.client)

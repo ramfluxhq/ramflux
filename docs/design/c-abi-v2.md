@@ -483,6 +483,20 @@ operation id select its durable retry record, so retries retain that identity. E
 a failed fan-out can have partial effects and is not a no-effects cancellation.
 Before a verified route is available the operation can return the usual SDK error.
 
+`conversation.send.pending` reads unfinished sends that still name prepares.
+The body is `{limit?, cursor?}`. `limit` is 1–64 and defaults to 64. The
+reply is `{sends, next_cursor}`. Each send has `operation_id`,
+`client_message_id` (the same id `conversation.send` allocates), `phase`
+(`reserved`, `preparing`, `uploading`, `wrapping`, or `delivering`),
+`drain_paused`, `live`, `expires_at`, and `intent`
+`{conversation_id, text, prepares:[{prepare_id}], group_id?}`. Output is
+private. The call is local, bridgeable, and uses the same account app-lock
+fence as `conversation.send`. It does not start or resume an upload. A parked
+send stays parked after the app connection closes; the client replays
+`conversation.send` with the same operation id and the same intent. The
+private intent is deleted on completion, when cancel retires every prepare,
+or at expiry, which is not earlier than the prepare 24 hour hard limit.
+
 `message.submit` is disabled in v2 by default (PermissionDenied=12 before admission).
 Trusted diagnostic hosts can open with `allow_raw_messages:true`; its generated
 capability is `raw_message`. Native product clients use `conversation.send`.

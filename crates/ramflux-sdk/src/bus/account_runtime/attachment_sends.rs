@@ -74,6 +74,8 @@ pub(crate) struct Slot {
     pub(crate) parking: bool,
     /// Set by the send path when it parks; the actor takes it right after dispatch returns.
     pub(crate) upload: Option<ParkedUpload>,
+    /// Operations whose upload worker is running. The actor refreshes this before each command.
+    pub(crate) live: BTreeSet<String>,
     /// Set by a download admission; the actor parks it right after dispatch returns.
     pub(crate) import: Option<ParkedImport>,
 }
@@ -131,6 +133,11 @@ impl AttachmentSends {
 
     pub(super) fn active(&self) -> bool {
         !self.parked.is_empty() || !self.imports.is_empty()
+    }
+
+    /// Operation ids whose upload workers are still running.
+    pub(super) fn operation_ids(&self) -> BTreeSet<String> {
+        self.parked.keys().cloned().collect()
     }
 
     /// Records a download worker. Its journal calls are served from the loop until it stops.
