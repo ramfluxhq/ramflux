@@ -255,18 +255,6 @@ impl RamfluxClient {
             })
             .transpose()
     }
-
-    #[cfg(test)]
-    pub(crate) fn open_typing_delivery(
-        &self,
-        envelope: &ramflux_protocol::Envelope,
-        local: &str,
-    ) -> Result<(g::EventIdentity, g::Typing), SdkError> {
-        match self.open_ephemeral_delivery(envelope, local)? {
-            super::EphemeralContent::Typing(identity, typing) => Ok((identity, typing)),
-            _ => Err(invalid("ephemeral content is not known Typing")),
-        }
-    }
 }
 
 fn typing_unavailable(reason: &str) -> SdkError {

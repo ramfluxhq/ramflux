@@ -156,11 +156,12 @@ impl RamfluxClient {
     pub(crate) fn trusted_recipient_root(&self, device: &str) -> Result<String, SdkError> {
         let mut roots = std::collections::BTreeSet::new();
         let own = self.owned_device_identity()?;
-        if self.observed_device_set(own.root_commitment())?.is_some_and(|r| {
-            r.devices.iter().any(|d| {
-                d.device_id == device && d.status == ramflux_protocol::DeviceSetStatus::Active
-            })
-        }) {
+        let principal =
+            &self.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?.principal_id;
+        if self
+            .custody_message_roster(own.root_commitment(), principal)?
+            .is_some_and(|roster| roster.devices.contains(device))
+        {
             roots.insert(own.root_commitment().to_owned());
         }
         let db = self.account_db()?;
@@ -182,12 +183,9 @@ impl RamfluxClient {
                 {
                     continue;
                 }
-                if let Some(record) = self.observed_device_set(root)?
-                    && record.principal_id == *principal
-                    && record.devices.iter().any(|d| {
-                        d.device_id == device
-                            && d.status == ramflux_protocol::DeviceSetStatus::Active
-                    })
+                if self
+                    .custody_message_roster(root, principal)?
+                    .is_some_and(|roster| roster.devices.contains(device))
                 {
                     roots.insert(root.to_owned());
                 }

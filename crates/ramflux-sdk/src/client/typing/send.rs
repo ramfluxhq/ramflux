@@ -298,7 +298,18 @@ impl RamfluxClient {
                     "native peer authority unavailable",
                 )
             })?;
-        let local = self.owned_device_identity()?;
+        let own = self.own_account_anchor()?;
+        let scope = crate::mls::order::Scope::dm(&own, &peer)?;
+        let runtime = crate::mls::MlsRuntime::open_for(self, &[&peer])?;
+        let Some(state) =
+            crate::mls::order::ConvStore::new(runtime.mls().kv()).get(&scope.conversation_id)?
+        else {
+            return Ok(Vec::new());
+        };
+        if state.removed {
+            return Ok(Vec::new());
+        }
+        let members = runtime.mls().status(&state.group_id)?.members;
         let mut targets = Vec::new();
         for device in &authority.envelope().body.devices {
             let Ok(target) = ramflux_crypto::RootQualifiedDeviceRef::from_custody_record(
@@ -308,7 +319,10 @@ impl RamfluxClient {
                 continue;
             };
             if self.require_cached_root_authority(HeadUse::NewAuthorization, &target).is_ok()
-                && self.sendable_pair(&local, &target)?.is_some()
+                && members.iter().any(|member| {
+                    member.root_commitment.as_deref() == Some(target.root_commitment())
+                        && member.device_id.as_deref() == Some(target.device_id())
+                })
             {
                 targets.push(target);
             }

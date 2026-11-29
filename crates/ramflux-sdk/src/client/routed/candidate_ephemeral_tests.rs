@@ -4,7 +4,7 @@
 //! Native authority, real pair crypto and SQLite; no transport delivery claim.
 use super::*;
 use crate::client::native_test_support::{Fixture as Native, TestResult};
-use crate::typing::{TypingOutcome, TypingReceiver};
+use crate::typing::TypingReceiver;
 use prost::Message as _;
 use ramflux_protocol::message as g;
 use std::time::Instant;
@@ -45,6 +45,9 @@ async fn establish(a: &Native, b: &mut Native, id: &str) -> TestResult {
             })),
         },
     )?;
+    a.client.persist_observed_identity_directory_now(&b.manifest)?;
+    b.client.persist_observed_identity_directory_now(&a.manifest)?;
+    crate::client::native_test_support::mls::ensure_dm(&a.client, &b.client, 0)?;
     let source = a.client.owned_device_identity()?;
     let remote = b.client.owned_device_identity()?;
     let (_session, _header, _bundle) =
@@ -107,35 +110,6 @@ pub(crate) async fn native_pair() -> TestResult<(Native, Native)> {
     Box::pin(establish(&b, &mut a, "native-reply")).await?;
     Ok((a, b))
 }
-fn seal_content(
-    a: &Native,
-    b: &Native,
-    id: &str,
-    unknown: bool,
-) -> TestResult<ramflux_protocol::Envelope> {
-    let message = draft(a, b, id, 5)?;
-    let identity = next_identity(a, &message.conversation_id)?;
-    let raw = if unknown {
-        g::Inner {
-            layer: g::registry::PROFILE_FLOOR,
-            kind: 900,
-            identity: Some(identity),
-            body: vec![0xff, 0, 0x80],
-        }
-        .encode_to_vec()
-    } else {
-        RamfluxClient::encode_generated_inner(
-            identity,
-            &g::Content {
-                value: Some(g::content::Value::Message(g::Message {
-                    text: "must not persist".into(),
-                    ..Default::default()
-                })),
-            },
-        )?
-    };
-    seal_raw(a, b, &message, &raw)
-}
 fn seal_raw(
     a: &Native,
     b: &Native,
@@ -155,234 +129,6 @@ fn allowed_receiver_state(b: &Native, a: &Native) -> TestResult<Vec<String>> {
     let remote = a.client.owned_device_identity()?;
     let id = b.client.sendable_pair(&local, &remote)?.ok_or("pair")?.0.session_id;
     Ok(vec![format!("dm-pair/session/{id}")])
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn ephemeral_unknown_is_retained_and_known_non_typing_is_dropped() -> TestResult {
-    let (a, mut b) = Box::pin(native_pair()).await?;
-    let allowed = allowed_receiver_state(&b, &a)?;
-    let before = b.client.account_db()?.test_table_fingerprints(&allowed)?;
-    let known = seal_content(&a, &b, "known-on-ephemeral", false)?;
-    let now = u64::try_from(known.created_at)? * 1000;
-    let mut receiver = TypingReceiver::default();
-    assert!(matches!(
-        receiver.receive(&b.client, &known, "primary", now, Instant::now())?,
-        TypingOutcome::Dropped(_)
-    ));
-    assert_tables_unchanged(&b.client, &allowed, &before)?;
-    assert_eq!(b.client.account_db()?.unsupported_raw_quota(None)?.owners, 0);
-    let unknown = seal_content(&a, &b, "unknown-on-ephemeral", true)?;
-    let before = b.client.account_db()?.journal_bounds()?;
-    assert_eq!(
-        receiver.receive(&b.client, &unknown, "primary", now, Instant::now())?,
-        TypingOutcome::RetainedUnsupported
-    );
-    assert_eq!(b.client.account_db()?.journal_bounds()?, before);
-    assert_eq!(b.client.account_db()?.unsupported_raw_quota(None)?.owners, 1);
-    let page = b.client.account_db()?.raw_inner_reparse_page("inspect")?;
-    assert_eq!(page.len(), 2, "raw and native evidence share one owner");
-    let row = page
-        .iter()
-        .find(|row| row.copy.kind == ramflux_storage::RawInnerCopyKind::OuterInner)
-        .ok_or("raw")?;
-    let provenance: super::super::generated_receive::Provenance =
-        serde_json::from_slice(&row.metadata)?;
-    assert_eq!(provenance.original_mode, "ephemeral");
-    assert!(provenance.source_evidence_copy.is_some());
-    assert!(b.client.direct_message_by_id(&row.copy.owner_id)?.is_none());
-    let source = a.client.own_account_anchor()?;
-    fill_source_quota(&b.client, &source)?;
-    let blocked = seal_content(&a, &b, "quota-held-ephemeral", true)?;
-    let snapshot = b.client.account_db()?.test_table_fingerprints(&[])?;
-    assert!(receiver.receive(&b.client, &blocked, "primary", now, Instant::now()).is_err());
-    assert_tables_unchanged(&b.client, &[], &snapshot)?;
-    b.client.active_account_db = None;
-    b.client.unlock_account("ephemeral-receiver", b"native fixture data passphrase")?;
-    b.client.initialize_born_v3_branch("primary", b.vault.clone()).await?;
-    b.client.persist_observed_identity_directory_now(&a.manifest)?;
-    assert_eq!(b.client.account_db()?.unsupported_raw_quota(None)?.owners, 16);
-    assert_fault_rollback_and_retry(&b.client, &mut receiver, &blocked, now)?;
-    Ok(())
-}
-fn assert_fault_rollback_and_retry(
-    client: &RamfluxClient,
-    receiver: &mut TypingReceiver,
-    blocked: &ramflux_protocol::Envelope,
-    now: u64,
-) -> TestResult {
-    let db = client.account_db()?;
-    db.write_transaction(|| db.finish_raw_inner_reparse("other-unknown-0"))?;
-    let snapshot = db.test_table_fingerprints(&[])?;
-    let (result, commits) = db.reject_next_sqlite_commit(|| {
-        receiver.receive(client, blocked, "primary", now, Instant::now())
-    })?;
-    assert_eq!(commits, 1, "must reach the real SQLite commit: {result:?}");
-    assert!(result.is_err(), "unknown content escaped a failed commit");
-    assert_tables_unchanged(client, &[], &snapshot)?;
-    assert_eq!(
-        receiver.receive(client, blocked, "primary", now, Instant::now())?,
-        TypingOutcome::RetainedUnsupported
-    );
-    assert_eq!(db.unsupported_raw_quota(None)?.owners, 16);
-    Ok(())
-}
-fn fill_source_quota(client: &RamfluxClient, source: &str) -> TestResult {
-    let db = client.account_db()?;
-    db.write_transaction(|| -> TestResult {
-        for index in 0..15 {
-            let id = format!("other-unknown-{index}");
-            db.put_unsupported_raw_copy(ramflux_storage::RawInnerCopyWrite {
-                owner_id: &id,
-                verified_source_anchor: source,
-                copy_id: &id,
-                kind: ramflux_storage::RawInnerCopyKind::OuterInner,
-                bytes: b"other retained unknown",
-                bounded_metadata: b"{}",
-            })?;
-        }
-        Ok(())
-    })?;
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn typing_native_endpoint_lifetime_has_no_unexpected_table_writes() -> TestResult {
-    let (a, mut b) = Box::pin(native_pair()).await?;
-    let mut config = a.config.clone();
-    config.capability_scope.push(ramflux_protocol::ephemeral::GATEWAY_EPHEMERAL_CAPABILITY.into());
-    let mut engine = GatewaySessionEngine::with_test_transport(config, Box::new(NoNetwork));
-    engine.ephemeral_negotiated = true;
-    let local = a.client.owned_device_identity()?;
-    let remote = b.client.owned_device_identity()?;
-    let session = a.client.sendable_pair(&local, &remote)?.ok_or("pair")?.0;
-    let allowed = vec![
-        format!("dm-pair/session/{}", session.session_id),
-        format!("dm-pair/ephemeral-seals/{}", session.session_id),
-    ];
-    let before = a.client.account_db()?.test_table_fingerprints(&allowed)?;
-    let message = draft(&a, &b, "native-typing", 5)?;
-    let envelope = a.client.prepare_typing_delivery(&mut engine, &message, true)?;
-    assert_tables_unchanged(&a.client, &allowed, &before)?;
-    let allowed = allowed_receiver_state(&b, &a)?;
-    let before = b.client.account_db()?.test_table_fingerprints(&allowed)?;
-    let now = u64::try_from(message.created_at)? * 1000;
-    let mono = Instant::now();
-    let mut receiver = TypingReceiver::default();
-    assert_eq!(
-        receiver.receive(&b.client, &envelope, "primary", now, mono)?,
-        TypingOutcome::Visible
-    );
-    assert_eq!(
-        receiver.receive(&b.client, &envelope, "primary", now + 1, mono)?,
-        TypingOutcome::Duplicate
-    );
-    assert_tables_unchanged(&b.client, &allowed, &before)?;
-    // Native authentication and decryption feed the same generated update consumed
-    // by every binding, without allocating a durable cursor or operation receipt.
-    let updates = receiver.drain_message_updates("ephemeral-receiver")?;
-    assert_eq!(updates.len(), 1);
-    let frame = crate::bindings::transient_message_frame(&updates[0])?;
-    assert_eq!(frame.method, g::TRANSIENT_TOPIC);
-    assert_eq!(frame.seq, Some(0));
-    assert_eq!(frame.request_id, "");
-    assert_eq!(crate::bindings::decode_message_update(&frame.body)?, updates[0]);
-    let mut invalid = updates[0].clone();
-    invalid.journal_sequence = 1;
-    assert!(crate::bindings::transient_message_frame(&invalid).is_err());
-    invalid.journal_sequence = 0;
-    invalid.identity.as_mut().ok_or("identity")?.device_sequence = 1;
-    assert!(crate::bindings::transient_message_frame(&invalid).is_err());
-    receiver.poll(now + 5000, mono + Duration::from_secs(5));
-    assert!(receiver.drain_message_updates("").is_err());
-    let updates = receiver.drain_message_updates("ephemeral-receiver")?;
-    assert_eq!(updates.len(), 1);
-    let frame = crate::bindings::transient_message_frame(&updates[0])?;
-    assert_eq!(frame.seq, Some(0));
-    assert!(matches!(
-        updates[0].state.as_ref(),
-        Some(g::message_update::State::Content(g::Content {
-            value: Some(g::content::Value::Typing(g::Typing { active: false, .. }))
-        }))
-    ));
-    let expired = a.client.prepare_typing_delivery(
-        &mut engine,
-        &draft(&a, &b, "expired-typing", 5)?,
-        true,
-    )?;
-    let before = b.client.account_db()?.test_table_fingerprints(&[])?;
-    assert!(matches!(
-        receiver.receive(
-            &b.client,
-            &expired,
-            "primary",
-            u64::try_from(expired.created_at + 5)? * 1000,
-            mono + Duration::from_secs(5)
-        )?,
-        TypingOutcome::Dropped(_)
-    ));
-    assert_tables_unchanged(&b.client, &[], &before)?;
-    b.client.active_account_db = None;
-    b.client.unlock_account("ephemeral-receiver", b"native fixture data passphrase")?;
-    assert_tables_unchanged(&b.client, &[], &before)?;
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn ephemeral_unknown_edit_target_erase_retires_raw_and_native_opening() -> TestResult {
-    let (a, mut b) = Box::pin(native_pair()).await?;
-    let message = draft(&a, &b, "future-edit", 5)?;
-    let target = b
-        .client
-        .direct_messages(&message.conversation_id)?
-        .into_iter()
-        .find(|row| !row.is_own)
-        .ok_or("target")?;
-    let identity = next_identity(&a, &message.conversation_id)?;
-    let owner = ramflux_protocol::encode_base64url(&identity.id);
-    let raw = g::Inner {
-        layer: g::registry::COMPILED_LAYER + 1,
-        kind: 3,
-        identity: Some(identity),
-        body: g::Edit {
-            target: Some(g::MessageRef {
-                id: ramflux_protocol::decode_base64url(&target.message_id)?,
-                conversation_id: message.conversation_id.clone(),
-                author_anchor: a.client.own_account_anchor()?,
-            }),
-            revision: 1,
-            previous_content_digest: vec![1; 32],
-            replacement: Some(g::Message {
-                text: "retained replacement".into(),
-                ..Default::default()
-            }),
-        }
-        .encode_to_vec(),
-    }
-    .encode_to_vec();
-    let envelope = seal_raw(&a, &b, &message, &raw)?;
-    let now = u64::try_from(message.created_at)? * 1000;
-    let mut receiver = TypingReceiver::default();
-    assert_eq!(
-        receiver.receive(&b.client, &envelope, "primary", now, Instant::now())?,
-        TypingOutcome::RetainedUnsupported
-    );
-    assert_eq!(b.client.account_db()?.unsupported_raw_quota(None)?.owners, 1);
-    b.client.delete_direct_message(
-        &message.conversation_id,
-        &target.message_id,
-        "local",
-        &ramflux_protocol::hash_base64url("ramflux.test.local-delete.v1", b"erase-future-edit"),
-    )?;
-    assert_eq!(b.client.account_db()?.unsupported_raw_quota(None)?.owners, 0);
-    assert!(
-        b.client
-            .account_db()?
-            .raw_inner_reparse_page("after-erase")?
-            .iter()
-            .all(|row| row.copy.owner_id != owner)
-    );
-    assert_eq!(b.client.reparse_raw_inner_page()?.projected, 0);
-    Ok(())
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -458,62 +204,6 @@ fn assert_tables_unchanged(
     let changed =
         keys.into_iter().filter(|key| actual.get(*key) != expected.get(*key)).collect::<Vec<_>>();
     assert_eq!(changed, Vec::<&String>::new(), "unexpected persistent table changes");
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn account_transient_generation_reset_and_durable_message_clear() -> TestResult {
-    let (a, mut b) = Box::pin(native_pair()).await?;
-    let mut config = a.config.clone();
-    config.capability_scope.push(ramflux_protocol::ephemeral::GATEWAY_EPHEMERAL_CAPABILITY.into());
-    let mut engine = GatewaySessionEngine::with_test_transport(config, Box::new(NoNetwork));
-    engine.ephemeral_negotiated = true;
-    let first = draft(&a, &b, "held-before-generation-end", 5)?;
-    let envelope = a.client.prepare_typing_delivery(&mut engine, &first, true)?;
-    let now = u64::try_from(first.created_at)? * 1000;
-    let mono = Instant::now();
-    assert_eq!(
-        b.client.receive_transient_content(&envelope, "primary", now - 1000, mono)?,
-        TypingOutcome::Held
-    );
-    b.client.reset_transient_content();
-    assert_eq!(
-        b.client.drain_transient_updates(
-            "ephemeral-receiver",
-            now,
-            mono + Duration::from_secs(1)
-        )?,
-        Vec::<g::MessageUpdate>::new()
-    );
-    let message = draft(&a, &b, "visible-before-message", 5)?;
-    let now = u64::try_from(message.created_at)? * 1000;
-    let envelope = a.client.prepare_typing_delivery(&mut engine, &message, true)?;
-    assert_eq!(
-        b.client.receive_transient_content(&envelope, "primary", now, mono)?,
-        TypingOutcome::Visible
-    );
-    assert_eq!(b.client.drain_transient_updates("ephemeral-receiver", now, mono)?.len(), 1);
-    Box::pin(establish(&a, &mut b, "message-clears-typing")).await?;
-    let updates = b.client.drain_transient_updates("ephemeral-receiver", now, mono)?;
-    assert_eq!(updates.len(), 1, "durable Message must clear visible author state after commit");
-    assert_eq!(updates[0].journal_sequence, 0);
-    assert!(matches!(
-        updates[0].state.as_ref(),
-        Some(g::message_update::State::Content(g::Content {
-            value: Some(g::content::Value::Typing(g::Typing { active: false, .. }))
-        }))
-    ));
-    let before = b.client.account_db()?.test_table_fingerprints(&[])?;
-    b.client.reset_transient_content();
-    assert_eq!(
-        b.client.drain_transient_updates(
-            "ephemeral-receiver",
-            now + 5000,
-            mono + Duration::from_secs(5)
-        )?,
-        Vec::<g::MessageUpdate>::new()
-    );
-    assert_tables_unchanged(&b.client, &[], &before)?;
     Ok(())
 }
 

@@ -124,11 +124,27 @@ pub(super) async fn transient_lookup() -> TestResult {
         &native_pair_tests::text(&alice, &bob, "later good message")?,
     )?;
     good.inbox_seq = 2;
+    // Sealing stores the sender directory so the MLS group exists. Carol's acceptance is
+    // the friend link only, so the publication is not a local cache and receive must look it up.
+    let db = bob.client.account_db()?;
+    db.remove_actor_state(&format!("identity/custody/{carol_root}"))?;
+    db.remove_actor_state(&format!("identity/manifest-root/{carol_root}"))?;
+    db.remove_actor_state("identity/manifest/carol")?;
+    db.remove_actor_state("directory/identity/carol")?;
+    db.remove_actor_state(&format!("directory/commitment/{carol_root}"))?;
+    // The lookup is the production directory fetch. Carol is absent, so it fails closed
+    // and the inbox session is left for resume and Alice's ack.
+    let directory =
+        crate::client::native_test_support::directory::Directory::new(vec![alice.manifest.clone()])
+            .await?;
+    directory.configure_session(&mut bob.config);
     let scope = g::dm_scope::derive(
         &alice.client.own_account_anchor()?,
         &bob.client.own_account_anchor()?,
     )?;
-    let (engine, _) = Inbox::engine(bob.config.clone(), vec![pending.clone(), good])?;
+    // Carol is held for lookup and is not acknowledged. One ack is Alice's.
+    let (engine, _) =
+        Inbox::engine_with_acknowledgements(bob.config.clone(), vec![pending.clone(), good], 1)?;
     let target = bob.config.target_delivery_id.clone();
     let mut account = crate::bus::state::LocalBusAccountState::new(
         std::mem::take(&mut bob.client),
@@ -149,7 +165,8 @@ pub(super) async fn transient_lookup() -> TestResult {
     assert!(!db.journal_after(0, 100)?.iter().any(|event| event.topic == "message.undeliverable"));
     let key = account.client.inbox_admission_key(&pending)?;
     assert_eq!(db.defer_inbox_entry(&key, &serde_json::to_vec(&pending)?, now + 3)?, 2);
-    let (engine, _) = Inbox::engine(account.gateway_config.clone(), vec![pending])?;
+    let (engine, _) =
+        Inbox::engine_with_acknowledgements(account.gateway_config.clone(), vec![pending], 0)?;
     account.install_test_session(engine);
     crate::bus::sync_driver::run_at(&mut account, now + 3).await?;
     assert_eq!(account.client.account_db()?.due_inbox_retries(now + 6)?.len(), 0);

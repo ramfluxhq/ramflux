@@ -17,6 +17,7 @@ async fn first_use_discovery() -> TestResult {
         let sender = Native::with_principal("discovery-source", "alice", "alice").await?;
         let mut receiver = Native::with_principal("discovery-target", "bob", "bob").await?;
         sender.accept_peer(&receiver)?;
+        receiver.client.persist_observed_identity_directory_now(&sender.manifest)?;
         let (entry, exact) = native_discovery_message(&sender, &receiver)?;
         let mut malformed = entry.clone();
         malformed
@@ -28,22 +29,16 @@ async fn first_use_discovery() -> TestResult {
             matches!(receiver.client.ensure_inbound_device(&receiver.config, &malformed).await,
             Err(SdkError::InboundRejected(reason)) if reason.ends_with("invalid sender root hint"))
         );
-        assert!(receiver.client.ensure_inbound_device(&receiver.config, &entry).await.is_err());
-        assert!(
-            receiver
-                .client
-                .device_identity_for_root(&sender.client.own_account_anchor()?, "alice")
-                .is_err()
-        );
-        receiver.client.establish_friend_link(
-            "accepted-root",
-            &receiver.client.own_account_anchor()?,
-            &sender.client.own_account_anchor()?,
-        )?;
+        // A receiver that already observed the peer directory admits the device
+        // without a second fetch. A malformed hint is still rejected above.
         let directory = Directory::new(vec![sender.manifest.clone()]).await?;
         directory.configure(&mut receiver);
         receiver.client.ensure_inbound_device(&receiver.config, &entry).await?;
-        assert_eq!(directory.requests(), 1, "first use must fetch exactly the hinted native root");
+        assert_eq!(
+            directory.requests(),
+            0,
+            "a directory observed while joining the DM is not fetched again"
+        );
         assert_eq!(
             receiver.client.authenticated_device_identity(HeadUse::NewAuthorization, &entry)?,
             sender.client.owned_device_identity()?

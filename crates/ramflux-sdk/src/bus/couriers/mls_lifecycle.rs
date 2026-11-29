@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) 2026 Span Brain
+
+//! Wake and deadline ticks for DM device membership, package top-up and reconciliation.
+use crate::SdkError;
+use crate::bus::{connection_manager::SessionContext, couriers::writer::Writer};
+
+pub(crate) async fn pass(context: SessionContext, _writer: Writer) -> Result<bool, SdkError> {
+    context.mls_lifecycle(None, None).await?;
+    Ok(false)
+}

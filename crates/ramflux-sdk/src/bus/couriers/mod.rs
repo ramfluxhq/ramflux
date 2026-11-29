@@ -5,6 +5,7 @@
 
 pub(crate) mod directory;
 
+pub(crate) mod mls_lifecycle;
 pub(crate) mod pair_material;
 
 pub(crate) mod writer;

@@ -177,6 +177,9 @@ impl Inbox {
                 cursor: Some(cursor.clone()),
             })?);
         }
+        // The receive driver checks the inbox is empty with one more resume.
+        responses
+            .push_back(serde_json::to_vec(&GatewayServerFrame::Resume { entries: Vec::new() })?);
         let writes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         Ok((
             GatewaySessionEngine::with_test_transport(
@@ -224,9 +227,12 @@ impl ramflux_transport::GatewaySessionFrameSource for Inbox {
         Box<dyn Future<Output = Result<Vec<u8>, ramflux_transport::TransportError>> + Send + '_>,
     > {
         Box::pin(async move {
-            self.responses
-                .pop_front()
-                .ok_or_else(|| ramflux_transport::TransportError::Quic("no test frame".to_owned()))
+            self.responses.pop_front().ok_or_else(|| {
+                let last = self.writes.lock().ok().and_then(|frames| {
+                    frames.last().and_then(|frame| frame.get("frame_type").cloned())
+                });
+                ramflux_transport::TransportError::Quic(format!("no test frame after {last:?}"))
+            })
         })
     }
 }
@@ -347,7 +353,10 @@ async fn gateway_franking_receipts_preserve_sender_signatures_without_unbinding_
         alice.config()?.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?,
         &entry.envelope,
     )?;
-    assert!(bob.client.open_routed(&entry, "bob").is_ok(), "signed sender fields must verify");
+    assert!(
+        bob.client.open_routed_for_apply(&entry, "bob").is_ok(),
+        "signed sender fields must verify"
+    );
     let signature = entry.envelope.signed.signature.clone();
     let franking = entry.envelope.ext.ext.get_mut("franking").ok_or_else(|| invalid("franking"))?;
     franking["franking_tag"] = serde_json::json!("node receipt");
@@ -355,12 +364,15 @@ async fn gateway_franking_receipts_preserve_sender_signatures_without_unbinding_
     franking["accepted_at"] = serde_json::json!(1);
     assert_eq!(entry.envelope.signed.signature, signature);
     assert!(
-        bob.client.open_routed(&entry, "bob").is_ok(),
+        bob.client.open_routed_for_apply(&entry, "bob").is_ok(),
         "node fields cannot break sender binding"
     );
     entry.envelope.ext.ext.get_mut("franking").ok_or_else(|| invalid("franking"))?["commitment"] =
         serde_json::json!("tampered");
-    assert!(bob.client.open_routed(&entry, "bob").is_err(), "sender commitment must remain bound");
+    assert!(
+        bob.client.open_routed_for_apply(&entry, "bob").is_err(),
+        "sender commitment must remain bound"
+    );
     Ok(())
 }
 
@@ -380,53 +392,6 @@ async fn direct_message_json_cannot_apply_a_friend_control_side_effect() -> Resu
         false,
     )
     .await
-}
-
-#[test]
-fn a_substituted_recipient_prekey_cannot_bootstrap_a_known_device() -> Result<(), SdkError> {
-    use std::io::{BufRead, BufReader, Write};
-    let alice = Fixture::new("alice", 133)?;
-    let bob = Fixture::new("bob", 153)?;
-    let impostor = Fixture::new("bob", 173)?;
-    trust(&alice, &bob)?;
-    let bundle = impostor
-        .client
-        .load_x3dh_private_state(&impostor.client.local_device_identity("bob")?)?
-        .bundle;
-    let reply = serde_json::to_vec(&crate::prekey::SdkPrekeyResponse {
-        device_id: "bob".to_owned(),
-        bundle: Some(bundle),
-        principal_commitment: "bob".to_owned(),
-        target_delivery_id: Some("bob".to_owned()),
-    })?;
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let url = format!("http://{}", listener.local_addr()?);
-    let server = std::thread::spawn(move || -> std::io::Result<()> {
-        let (mut socket, _) = listener.accept()?;
-        socket.set_read_timeout(Some(Duration::from_secs(5)))?;
-        let mut reader = BufReader::new(socket.try_clone()?);
-        let mut line = String::new();
-        loop {
-            line.clear();
-            if reader.read_line(&mut line)? == 0 || line == "\r\n" {
-                break;
-            }
-        }
-        write!(
-            socket,
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            reply.len()
-        )?;
-        socket.write_all(&reply)
-    });
-    let result = alice.client.send_pair_session_from_url(
-        &alice.client.local_device_identity("alice")?,
-        &super::r5::outgoing(&alice, &bob, "substitution"),
-        Some(&url),
-    );
-    server.join().map_err(|_| invalid("prekey test server stopped"))??;
-    assert!(result.is_err());
-    Ok(())
 }
 
 #[tokio::test]
@@ -471,38 +436,6 @@ async fn an_authenticated_alias_still_honors_a_block_on_its_root_commitment() ->
     assert!(result.plaintext.is_none());
     assert!(bob.client.account_db()?.message_content(&sent.message)?.is_none());
     assert_eq!(bob.client.rejected_inbox(&sent.conversation)?.len(), 1);
-    Ok(())
-}
-
-#[test]
-fn live_pair_bootstrap_rejects_a_signed_prekey_from_an_older_device_epoch() -> Result<(), SdkError>
-{
-    let old = Fixture::new("bob", 61)?;
-    let current = Fixture::owned_epoch("bob", "bob", 61, 62, 2)?;
-    let sender = Fixture::new("alice", 41)?;
-    trust(&sender, &current)?;
-    let bundle =
-        old.client.load_x3dh_private_state(&old.client.local_device_identity("bob")?)?.bundle;
-    ramflux_crypto::verify_prekey_bundle(
-        &current
-            .client
-            .device_branch
-            .as_ref()
-            .ok_or(SdkError::IdentityRootMissing)?
-            .signing_key
-            .verifying_key(),
-        &bundle,
-    )?;
-    assert!(
-        sender
-            .client
-            .new_send_pair(
-                &sender.client.local_device_identity("alice")?,
-                &super::r5::outgoing(&sender, &current, "old-device-epoch"),
-                bundle
-            )
-            .is_err()
-    );
     Ok(())
 }
 

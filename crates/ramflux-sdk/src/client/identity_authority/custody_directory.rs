@@ -167,6 +167,9 @@ impl RamfluxClient {
         db.persist_actor_state(&state_key, &state)?;
         if !matches!(outcome, PinOutcome::Fenced(_)) {
             self.apply_custody_retirements(verified, &previous_devices)?;
+            crate::bus::dispatch::conversation_security::schedule_observed_devices(
+                self, verified, false,
+            )?;
         }
         Ok(outcome)
     }
@@ -266,6 +269,7 @@ impl RamfluxClient {
             let manifest_key = format!("identity/manifest-root/{expected}");
             if !manifest.devices.is_empty() || !db.actor_state_exists(&manifest_key)? {
                 let sdk = crate::prekey::SdkDeviceManifestResponse::from_native(manifest.clone())?;
+                self.record_contact_directory_change(&sdk)?;
                 db.persist_actor_state(&manifest_key, &sdk)?;
             }
             for device in &manifest.devices {
