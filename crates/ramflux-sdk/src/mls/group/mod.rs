@@ -276,6 +276,16 @@ pub(crate) fn rate_limited_state(detail: &str) -> SendState {
     SendState::RateLimited { bucket }
 }
 
+fn queued_reason(error: &SdkError) -> &'static str {
+    if session::is_host_unreachable(error) {
+        "host_unreachable"
+    } else if matches!(error, SdkError::Mls { code: "token_epoch_stale", .. }) {
+        "fetching_tokens"
+    } else {
+        "catching_up"
+    }
+}
+
 pub(crate) fn send_state_of(result: Result<u64, SdkError>) -> SendState {
     match result {
         Ok(log_seq) => SendState::Sent { log_seq },
@@ -284,9 +294,9 @@ pub(crate) fn send_state_of(result: Result<u64, SdkError>) -> SendState {
             SdkError::Mls { code, .. }
                 if *code == "not_member" || *code == "bad_request" || *code == "unauthorized" =>
             {
-                SendState::Failed { reason: error.to_string() }
+                SendState::Failed { reason: (*code).to_owned() }
             }
-            _ => SendState::Queued { reason: error.to_string() },
+            _ => SendState::Queued { reason: queued_reason(&error).to_owned() },
         },
     }
 }

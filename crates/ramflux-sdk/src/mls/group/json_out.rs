@@ -781,12 +781,10 @@ fn state_value(state: &SendState, quota: &QuotaView) -> (String, Value) {
 }
 
 fn queue_reason(raw: &str) -> &'static str {
-    if raw.contains("token") {
-        "fetching_tokens"
-    } else if raw.contains("unreachable") || raw.contains("connect") {
-        "host_unreachable"
-    } else {
-        "catching_up"
+    match raw {
+        "fetching_tokens" => "fetching_tokens",
+        "host_unreachable" => "host_unreachable",
+        _ => "catching_up",
     }
 }
 

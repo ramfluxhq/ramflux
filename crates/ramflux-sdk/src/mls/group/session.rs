@@ -52,7 +52,7 @@ async fn open(
     let opened =
         tokio::time::timeout(std::time::Duration::from_secs(60), read_opened(&mut *stream))
             .await
-            .map_err(|_| fail("internal", "group open timed out"))??;
+            .map_err(|_| fail("host_unreachable", "group open timed out"))??;
     if opened != "ok" {
         return Err(fail(status_code(&opened), opened));
     }
@@ -87,7 +87,7 @@ impl GroupSocket {
     async fn call(&mut self, op: &str, body: &[u8]) -> Result<GroupHostReply, SdkError> {
         tokio::time::timeout(std::time::Duration::from_secs(60), self.exchange(op, body))
             .await
-            .map_err(|_| fail("internal", "group operation timed out"))?
+            .map_err(|_| fail("host_unreachable", "group operation timed out"))?
     }
     async fn exchange(&mut self, op: &str, body: &[u8]) -> Result<GroupHostReply, SdkError> {
         self.seq = self
@@ -118,6 +118,28 @@ impl GroupSocket {
             }
         }
         Err(fail("bad_request", "too many unrelated group frames"))
+    }
+}
+
+/// Deadline and connection failures. Protocol, verify, and storage errors are not included.
+/// `Io` stays out: local files use the same variant.
+pub(crate) fn is_host_unreachable(error: &SdkError) -> bool {
+    matches!(
+        error,
+        SdkError::Transport(_)
+            | SdkError::NodeTimeout { .. }
+            | SdkError::NodeUnreachable { .. }
+            | SdkError::GatewaySessionRejected(_)
+            | SdkError::GatewaySessionNotEstablished
+            | SdkError::Mls { code: "host_unreachable", .. }
+    )
+}
+
+pub(crate) fn unreachable_retry_s(error: &SdkError) -> Option<u64> {
+    match error {
+        SdkError::NodeTimeout { retry_after_ms }
+        | SdkError::NodeUnreachable { retry_after_ms, .. } => Some(retry_after_ms.div_ceil(1000)),
+        _ => None,
     }
 }
 

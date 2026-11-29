@@ -11,7 +11,7 @@ Tier is always 1000. `group_id` is 32 bytes, hex or base64url as the rest of the
 | `group.create` | `{name, tier: 1000, approval: bool}` | `{group_id, invite: {invite_id, link, max_uses, uses_left, expires_at}}` | `tier_unavailable{allowed:[1000]}`, `host_unreachable` |
 | `group.list` | `{cursor?, limit?}` | `{groups[info row], cursor?}` order `last_activity_at` desc, then `group_id` | — |
 | `group.info` | `{group_id}` | one info row | `not_member{group_id}` |
-| `group.members` | `{group_id, cursor?, limit?}` | `{rows[{anchor, display, display_source, role, ai_flag, devices, is_me}], cursor?}` | `not_member` |
+| `group.members` | `{group_id, cursor?, limit?}` | `{rows[{anchor, display, display_source, role, ai_flag, devices: string[], is_me}], cursor?}` | `not_member` |
 | `group.invite.create` | `{group_id, max_uses?: 100, ttl_s?: 604800}` | `{invite_id, link, max_uses, uses_left, expires_at}` | `not_member`, `rate_limited`, `host_unreachable` |
 | `group.invite.revoke` | `{group_id, invite_id}` | `{state: revoked}` | `unknown_invite`, `not_member` |
 | `group.invite.list` | `{group_id}` | `{invites[{invite_id, link, max_uses, uses_left: null, expires_at, revoked}]}` | `not_member` |
@@ -29,14 +29,14 @@ Tier is always 1000. `group_id` is 32 bytes, hex or base64url as the rest of the
 | `group.leave` | `{group_id}` | `{state: left}` | `owner_protected`, `not_member` |
 | `group.member.remove` | `{group_id, anchor}` | `{state: committed, log_seq}` | `not_admin`, `owner_protected`, `paced`, `rate_limited` |
 | `group.member.ban` | `{group_id, anchor}` | `{state: committed, log_seq}` | same as remove |
-| `group.role.set` | `{group_id, anchor, role: admin \| member}` | `{state: committed, log_seq}` | `not_admin`, `owner_protected`, `paced` |
+| `group.role.set` | `{group_id, anchor, role: admin \| member}` | `{state: committed, log_seq}` | `not_admin{required: owner}` for promotion, `not_admin{required: admin}` for demotion, `owner_protected`, `paced` |
 | `group.settings.set` | `{group_id, name?, approval?, push?}` | name/approval: `{state: applied, log_seq}`; push only: `{state: applied}` | `not_admin` (name/approval only), `paced`, `not_member` |
 | `group.catch_up` | `{group_id, skip?: bool}` | `{state: running \| idle, done, total}` or `{state: rejoining}` | `not_member`, `rate_limited` |
 | `group.void` | `{group_id, log_seq}` | `{state: voided, epoch}` | `not_admin`, `void_not_head{head_log_seq}` |
 
 `group.read` is removed. Call `group.refresh`. `group.sender_key.export`, `group.sender_key.import`, `group.invitations.list`, `group.invitation.accept`, `group.invitation.decline`, `group.owner.transfer`, `group.member.add`, `group.member.kick`, and `group.name.set` stay removed.
 
-`media` and `card_json` are the `conversation.send` inputs of those names. Exactly one of `text`, `media`, `card_json`. `mentions` is at most 50 anchors; an anchor that is not in the roster is dropped. `push` is `mentions_replies` (default) | `all` | `none`. Any member may set `push`. It is this device only: no commit and no `settings` row. `name` and `approval` need an admin and do commit.
+`media` is an array of `{data: base64url, name?: string, mime?: string}`. A missing `name` or `mime` is an empty string. `card_json` is a string. Exactly one of `text`, `media`, `card_json`. This is the group post, not a `conversation.send` media reference. A native frame is at most 1 MiB, so this inline form does not upload 16 MiB. Download a stored attachment with segmented `group.attachment.get`. `devices` on a member row is `string[]` (device ids); the count is the array length. `mentions` is at most 50 anchors; an anchor that is not in the roster is dropped. `push` is `mentions_replies` (default) | `all` | `none`. Any member may set `push`. It is this device only: no commit and no `settings` row. `name` and `approval` need an admin and do commit.
 
 Invite create: any member. A member spends one commit token. An admin or the owner signs on an ident session and spends none. List and revoke show only invites this account created. `uses_left` on a stored invite is null. Records are device-local.
 
@@ -85,16 +85,18 @@ Own unsent posts sit after the appended rows on the newest page, and on an `afte
 | `uploading` | `{}` |
 | `queued` | `{reason: catching_up \| host_unreachable \| fetching_tokens}` |
 | `delayed_privacy` | `{send_after, delay_s}` |
-| `rate_limited` | `{bucket: post\|commit\|attach, limit, remaining: 0, first_day, resets_at?}` |
-| `failed` | `{reason}` |
+| `rate_limited` | `{bucket: post\|commit\|attach\|open, limit, remaining: 0, first_day, resets_at?}` |
+| `failed` | `{reason: not_member\|bad_request\|unauthorized}` |
 
-`post_state` carries `log_seq` on the envelope only when `state` is `sent`. Groups under 50 leaves never return `delayed_privacy`. A `rate_limited` send is not stored and not retried.
+`post_state` carries `log_seq` on the envelope only when `state` is `sent`. Groups under 50 leaves never return `delayed_privacy`. A `rate_limited` send is not stored and not retried. `open` is its own bucket and is not reported as `post`. `resets_at` stays optional: when it is absent the GUI shows no countdown. `failed.reason` is only those three codes. Any other send failure stays `queued` and keeps the existing retry behavior. `queued.reason` is `catching_up`, `host_unreachable`, or `fetching_tokens`. `fetching_tokens` is the token-epoch refresh (`token_epoch_stale`). Connection failures are chosen by error type. The SDK does not classify them by matching error text.
 
 ## 6. Join refusals
 
 `link_invalid` · `invite_expired{expired_at}` · `invite_invalid` · `group_full{leaf_cap: 3000}` · `queue_full` · `request_expired{expired_at}` · `already_member{group_id}` · `rate_limited{retry_after_s}`.
 
-`join_key_stale` is not a GUI value. The SDK re-seals by itself, at most three times, then `rate_limited{retry_after_s: 10}`. `invite_unknown`, `invite_used_up`, and `invite_revoked` are not returned; the host's single `invite_invalid` covers them. Pending reason is `awaiting_admin` or `awaiting_member_online`. `group_id` is always present on a join result. At most 100 local pending joins.
+`join_key_stale` is not a GUI value. The SDK re-seals by itself, at most three times, then `rate_limited{retry_after_s: 10}`. That 10 seconds is the reseal cap. A host `retry_at_ms` is reported as `retry_after_s` when the reply has one. A host rate limit with no `retry_at_ms`, and a full local pending list, omit the countdown. `invite_unknown`, `invite_used_up`, and `invite_revoked` are not returned; the host's single `invite_invalid` covers them. Revoke of an invite this device does not have is `unknown_invite`, not `invite_invalid`. Pending reason is only `awaiting_member_online`. That means any eligible online member, and that member may be an admin. `awaiting_admin` is not produced. The GUI must not treat the pending reason as proof that the group is waiting on an admin. `group_id` is always present on a join result. At most 100 local pending joins.
+
+`group.requests.decline` is stored on this device only. There is no cross-host decline receipt. The joiner stays pending until `request_expired`. `group.requests.approve` returns `banned` when that request's P is already in this device's ban list. The joiner is not told `banned`. This beta does not ban a stable anchor: the ban list stores P, and a new join mints a new P. A `banned` membership change is not part of this contract.
 
 ## 7. Warnings
 
@@ -124,7 +126,13 @@ Removed event names: `group.changed`, `group.invitation`, `group.message.receive
 
 ## 9. Error codes
 
-`not_member{group_id}` · `not_admin{required}` · `owner_protected` · `tier_unavailable{allowed}` · `group_full{leaf_cap}` · `paced{retry_at}` · `rate_limited{…}` · `rejoin_needed{reason}` · `too_large{max_bytes}` · `attachment_too_large{max_bytes}` · `too_many_attachments{max}` · `host_unreachable{retry_after_s?}` · `unknown_invite` · `request_not_found` · `message_not_found` · `not_author` · `void_not_head{head_log_seq}`. Field checks stay `ValidationFailed` / `InvalidArgument`. `group.invite.revoke` has no `not_admin`.
+A group business refusal keeps `frame.error.code` and uses one body, `{reason_code, details}`. The code-specific fields live only under `details`. The old top-level parameter object is not also written. Field checks stay `ValidationFailed` / `InvalidArgument`. Protocol, verify, and storage failures stay their own errors. A deadline or a connection failure (`Transport`, node timeout, node unreachable, or a gateway session that was rejected or not established) is `host_unreachable`. The SDK does not decide that by matching error text. `group.join` keeps the same classification on `{state: refused}` and does not replace it with `internal`.
+
+`not_member{group_id}` · `not_admin{required: admin|owner}` · `banned{}` · `owner_protected` · `tier_unavailable{allowed}` · `group_full{leaf_cap}` · `paced{retry_at}` · `rate_limited{bucket, retry_after_s?}` · `rejoin_needed{reason}` · `too_large{max_bytes}` · `attachment_too_large{max_bytes}` · `too_many_attachments{max}` · `host_unreachable{retry_after_s?}` · `unknown_invite{}` · `request_not_found` · `message_not_found` · `not_author` · `void_not_head{head_log_seq}`. `group.invite.revoke` has no `not_admin`. `paced.retry_at` and `rate_limited.retry_after_s` are omitted when the host reply or the call has no real time. A missing numeric field is omitted rather than sent as 0. `not_admin.required` is `owner` for promotion and `admin` for demotion and the other admin checks. It is not the host status word.
+
+Promotion to `admin` requires the owner. Demotion to `member` still allows an admin. The owner cannot leave, transfer, or dissolve the group (`owner_protected`). A member leaving is not the owner dissolving the group. The GUI disables the owner actions.
+
+`contact.trust` fires only when a username resolve sees the same name on a new anchor. Recovery and pairing do not fire it. `contact.verify` still requires the expected CAS. There is no safety-number advanced fallback that drops that input. Native capabilities: `conversation.security` is `conversation`, `contact.trust.accept_change` is `contact`, and `contact.verify` stays `contact.verify.cas`.
 
 ## Group lifecycle integration
 

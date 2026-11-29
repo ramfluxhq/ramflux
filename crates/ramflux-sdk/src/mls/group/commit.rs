@@ -45,7 +45,7 @@ pub(crate) struct SealedCommit {
 }
 
 pub(crate) fn load_group(store: &Store, id: &[u8; 32]) -> Result<GroupRow, SdkError> {
-    store.group(id)?.ok_or_else(|| fail("not_found", b64(id)))
+    store.group(id)?.ok_or_else(|| fail("not_member", b64(id)))
 }
 
 pub(crate) fn require_member(group: &GroupRow) -> Result<(), SdkError> {
@@ -287,7 +287,7 @@ pub(crate) async fn invite_revoke(
     require_member(&group)?;
     let mut rows = parts.store.invites(group_id)?;
     let Some(index) = rows.iter().position(|row| row.invite_id == *invite_id) else {
-        return Err(fail("invite_invalid", "unknown invite"));
+        return Err(fail("unknown_invite", String::new()));
     };
     if rows.get(index).is_some_and(|row| row.revoked) {
         return Ok(());
@@ -929,8 +929,9 @@ pub(super) async fn publish_state(
     plaintext: &[u8],
     now_ms: u64,
 ) -> Result<u64, SdkError> {
-    if plaintext.len() > 15 * 1024 * 1024 {
-        return Err(fail("too_large", "group state"));
+    const STATE_PLAIN_MAX: usize = 15 * 1024 * 1024;
+    if plaintext.len() > STATE_PLAIN_MAX {
+        return Err(fail("too_large", STATE_PLAIN_MAX.to_string()));
     }
     let mut one =
         take(parts.store, group, &parts.root, TokenBucket::Commit, 1, now_ms, &group.owner_seed)

@@ -49,16 +49,54 @@ pub(crate) fn pending_outcome(row: &PendingRow) -> super::JoinOutcome {
     }
 }
 
-fn map_host(status: &str, leaf_cap: u32) -> super::JoinOutcome {
+fn map_host(status: &str, leaf_cap: u32, retry_after_s: Option<u64>) -> super::JoinOutcome {
     let code = status_code(status);
     let params = match code {
         "group_full" => json!({ "leaf_cap": leaf_cap }),
-        "rate_limited" => json!({ "retry_after_s": RETRY_AFTER_S }),
+        "rate_limited" => retry_params(retry_after_s),
         "internal" => json!({ "host_code": status }),
         _ => Value::Null,
     };
     let reason = if code == "join_key_stale" { "join_key_stale" } else { code };
     refused(reason, params)
+}
+
+fn host_retry_after_s(retry_at_ms: Option<u64>, now_ms: u64) -> Option<u64> {
+    retry_at_ms.map(|at| at.saturating_sub(now_ms).div_ceil(1000))
+}
+
+fn host_refusal(status: &str, retry_at_ms: Option<u64>, now_ms: u64) -> super::JoinOutcome {
+    map_host(status, ramflux_crypto::large_group::LEAF_CAP, host_retry_after_s(retry_at_ms, now_ms))
+}
+
+fn retry_params(secs: Option<u64>) -> Value {
+    secs.map_or(Value::Null, |retry| json!({ "retry_after_s": retry }))
+}
+
+fn reseal_cap(mapped: super::JoinOutcome) -> super::JoinOutcome {
+    if let super::JoinOutcome::Refused { reason, .. } = &mapped
+        && reason == "join_key_stale"
+    {
+        return refused("rate_limited", json!({ "retry_after_s": RETRY_AFTER_S }));
+    }
+    mapped
+}
+
+fn welcome_status(
+    reply: &crate::gateway::GroupHostReply,
+    row: &PendingRow,
+    now_ms: u64,
+) -> Option<super::JoinOutcome> {
+    if reply.status == "ok" {
+        return None;
+    }
+    if reply.status == "not_found" {
+        if row.expires_at <= now_ms {
+            return Some(refused("request_expired", json!({"expired_at": row.expires_at})));
+        }
+        return Some(pending_outcome(row));
+    }
+    Some(host_refusal(&reply.status, reply.retry_at_ms, now_ms))
 }
 
 struct IdentityMaterial {
@@ -364,8 +402,14 @@ async fn send_attempts(
             continue;
         }
         if reply.status == "join_rate_limited" || reply.status == "quota" {
-            tokio::time::sleep(std::time::Duration::from_secs(RETRY_AFTER_S)).await;
-            return Err(fail("rate_limited", format!("commit:{RETRY_AFTER_S}")));
+            let detail = match reply.retry_at_ms {
+                Some(at) => {
+                    let secs = at.saturating_sub(now_ms).div_ceil(1000);
+                    format!("commit:{secs}")
+                }
+                None => "commit".to_owned(),
+            };
+            return Err(fail("rate_limited", detail));
         }
         return Ok(reply);
     }
@@ -375,7 +419,7 @@ fn save_pending(store: &Store, row: PendingRow) -> Result<super::JoinOutcome, Sd
     let mut rows = store.pending()?;
     rows.retain(|item| item.group_id != row.group_id);
     if rows.len() >= PENDING_CAP {
-        return Ok(refused("rate_limited", json!({ "retry_after_s": RETRY_AFTER_S })));
+        return Ok(refused("rate_limited", Value::Null));
     }
     let outcome = pending_outcome(&row);
     rows.push(row);
@@ -392,7 +436,7 @@ pub(crate) async fn join_invite(
 ) -> Result<super::JoinOutcome, SdkError> {
     let parts = match super::host::parse_invite_link(link) {
         Ok(parts) => parts,
-        Err(error) => return Ok(outcome_err(error, "link_invalid")),
+        Err(error) => return Ok(outcome_err(&error, "link_invalid")),
     };
     if parts.expires_at <= now_ms {
         return Ok(refused("invite_expired", json!({ "expired_at": parts.expires_at })));
@@ -412,7 +456,7 @@ pub(crate) async fn join_invite(
         return Ok(pending_outcome(&row));
     }
     if store.pending()?.len() >= PENDING_CAP {
-        return Ok(refused("rate_limited", json!({ "retry_after_s": RETRY_AFTER_S })));
+        return Ok(refused("rate_limited", Value::Null));
     }
     let root = data_root(client)?;
     let minted = mint_with_store(mls, store)?;
@@ -459,16 +503,10 @@ pub(crate) async fn join_invite(
     .await
     {
         Ok(reply) => reply,
-        Err(error) => return Ok(outcome_err(error, "internal")),
+        Err(error) => return Ok(outcome_err(&error, "internal")),
     };
     if reply.status != "ok" {
-        let mapped = map_host(&reply.status, ramflux_crypto::large_group::LEAF_CAP);
-        if let super::JoinOutcome::Refused { reason, .. } = &mapped
-            && reason == "join_key_stale"
-        {
-            return Ok(refused("rate_limited", json!({ "retry_after_s": RETRY_AFTER_S })));
-        }
-        return Ok(mapped);
+        return Ok(reseal_cap(host_refusal(&reply.status, reply.retry_at_ms, now_ms)));
     }
     let request_id = format!("{:016x}", u128::from_be_bytes(super::host::random_bytes::<16>()?));
     save_pending(
@@ -509,18 +547,18 @@ pub(crate) fn data_root(client: &crate::RamfluxClient) -> Result<std::path::Path
     Ok(account.data_root()?.to_path_buf())
 }
 
-fn outcome_err(error: SdkError, fallback: &str) -> super::JoinOutcome {
+fn outcome_err(error: &SdkError, fallback: &str) -> super::JoinOutcome {
     match error {
         SdkError::Mls { code: "rate_limited", detail } => {
-            let retry = detail
-                .split(':')
-                .nth(1)
-                .and_then(|text| text.parse().ok())
-                .unwrap_or(RETRY_AFTER_S);
-            refused("rate_limited", json!({ "retry_after_s": retry }))
+            let secs = detail.split(':').nth(1).and_then(|text| text.parse().ok());
+            refused("rate_limited", retry_params(secs))
         }
-        SdkError::Mls { code, .. } if code == "link_invalid" || code == "invite_expired" => {
+        SdkError::Mls { code, .. } if *code == "link_invalid" || *code == "invite_expired" => {
             refused(code, Value::Null)
+        }
+        SdkError::Mls { code, .. } => refused(code, Value::Null),
+        other if super::session::is_host_unreachable(other) => {
+            refused("host_unreachable", retry_params(super::session::unreachable_retry_s(other)))
         }
         _ => refused(fallback, json!({ "host_code": error.to_string() })),
     }
@@ -590,10 +628,10 @@ pub(crate) async fn join_member_kind(
     .await
     {
         Ok(reply) => reply,
-        Err(error) => return Ok(outcome_err(error, "internal")),
+        Err(error) => return Ok(outcome_err(&error, "internal")),
     };
     if reply.status != "ok" {
-        return Ok(map_host(&reply.status, ramflux_crypto::large_group::LEAF_CAP));
+        return Ok(host_refusal(&reply.status, reply.retry_at_ms, now_ms));
     }
     save_pending(
         store,
@@ -635,14 +673,8 @@ pub(crate) async fn welcome_poll(
     );
     let reply =
         ident_call(&row.host_node_id, &root, *group_id, "welcome.get", &signed.encode()).await?;
-    if reply.status == "not_found" || reply.status != "ok" {
-        if reply.status == "not_found" {
-            if row.expires_at <= now_ms {
-                return Ok(refused("request_expired", json!({"expired_at": row.expires_at})));
-            }
-            return Ok(pending_outcome(&row));
-        }
-        return Ok(map_host(&reply.status, ramflux_crypto::large_group::LEAF_CAP));
+    if let Some(outcome) = welcome_status(&reply, &row, now_ms) {
+        return Ok(outcome);
     }
     let bytes = reply_bytes(&reply)?;
     let (mut group, commit_seq, blob_ref, total, size) =
@@ -660,7 +692,7 @@ pub(crate) async fn welcome_poll(
     )
     .await?;
     if read.status != "ok" {
-        return Ok(map_host(&read.status, ramflux_crypto::large_group::LEAF_CAP));
+        return Ok(host_refusal(&read.status, read.retry_at_ms, now_ms));
     }
     let page = ramflux_crypto::large_group::ReadReply::decode(&reply_bytes(&read)?)
         .map_err(|error| fail("bad_request", error.to_string()))?;
