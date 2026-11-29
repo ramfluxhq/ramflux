@@ -71,6 +71,12 @@ impl ReceiveTurn {
 }
 
 pub(crate) enum AccountWork {
+    GroupPoll {
+        generation: u64,
+        notices: Vec<[u8; 32]>,
+        foreground: bool,
+        reply: oneshot::Sender<()>,
+    },
     Fatal {
         generation: u64,
         error: SdkError,

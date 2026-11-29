@@ -253,6 +253,15 @@ fn journal_entry(
         projected.push((topic.to_owned(), body.clone(), None));
         live_mls = Some((topic.to_owned(), body));
     }
+    if entry.table_name == "runtime_actor_state"
+        && let Some(key) = entry.keys.get("state_kind").and_then(serde_json::Value::as_str)
+        && key.starts_with("mls-group-event/")
+        && let Some(event) = crate::mls::group::load_event(client, key)?
+    {
+        let body = event;
+        projected.push(("group.event".to_owned(), body.clone(), None));
+        live_mls = Some(("group.event".to_owned(), body));
+    }
     db.journal_outbox(entry.sequence, &projected, now_unix_timestamp())?;
     // Expiry retries keep runtime correlation without changing command acknowledgements.
     let attribution = if let Some((_, expiry)) =
@@ -262,6 +271,13 @@ fn journal_entry(
     } else {
         request
     };
+    if let Some((topic, body)) = &live_mls
+        && topic == "group.event"
+        && let Some(stored) = db.latest_journal_event(topic)?
+        && &stored.body == body
+    {
+        return Ok(super::journal::frame(attribution, account_id, stored));
+    }
     let mut frame = local_bus_event(
         attribution,
         account_id,

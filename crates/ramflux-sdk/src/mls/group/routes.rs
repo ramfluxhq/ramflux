@@ -149,7 +149,7 @@ async fn register_route(
     body.fixed(&group.mention_key).u8(mode).fixed(blake3::hash(&del_secret).as_bytes());
     let reply = super::session::member_op(
         &group.host_node_id,
-        &parts.root,
+        super::session::MemberContext { root: &parts.root, store: parts.store },
         group.group_id,
         "route.register",
         &body.finish(),

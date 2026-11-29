@@ -21,6 +21,7 @@ Tier is always 1000. `group_id` is 32 bytes, hex or base64url as the rest of the
 | `group.requests.approve` | `{group_id, request_id}` | `{state: committed, log_seq}` | `not_admin`, `request_not_found`, `group_full{leaf_cap}`, `paced{retry_at}`, `rate_limited` |
 | `group.requests.decline` | `{group_id, request_id}` | `{state: declined}` | `not_admin`, `request_not_found` |
 | `group.send` | `{group_id, text? \| media? \| card_json?, reply_to?, mentions?}` | `{post_id, state, params}` | `not_member`, `too_large{max_bytes}`, `attachment_too_large{max_bytes: 16777216}`, `too_many_attachments{max: 10}`, `rejoin_needed{reason}`, `rate_limited` |
+| `group.attachment.get` | `{group_id, attachment_id, offset?:0, limit?:524288}` | `{attachment_id, data, offset, size, next_offset}` (`data`: base64url range; `limit`: 1..524288) | `not_member`, `not_found`, `expired`, `host_unreachable` |
 | `group.history` | `{group_id, after_log_seq? \| before_log_seq?, limit?}` | `{posts[history row], floor_log_seq, last_log_seq, more}` | `not_member` |
 | `group.refresh` | `{group_id?}` | `{groups[{group_id, last_log_seq, new_posts}]}` | `host_unreachable`, `not_member` |
 | `group.mark_read` | `{group_id, log_seq}` | `{read_log_seq, unread, unread_mentions}` | `not_member` |
@@ -124,3 +125,21 @@ Removed event names: `group.changed`, `group.invitation`, `group.message.receive
 ## 9. Error codes
 
 `not_member{group_id}` · `not_admin{required}` · `owner_protected` · `tier_unavailable{allowed}` · `group_full{leaf_cap}` · `paced{retry_at}` · `rate_limited{…}` · `rejoin_needed{reason}` · `too_large{max_bytes}` · `attachment_too_large{max_bytes}` · `too_many_attachments{max}` · `host_unreachable{retry_after_s?}` · `unknown_invite` · `request_not_found` · `message_not_found` · `not_author` · `void_not_head{head_log_seq}`. Field checks stay `ValidationFailed` / `InvalidArgument`. `group.invite.revoke` has no `not_admin`.
+
+## Group lifecycle integration
+
+Call `group.refresh` on foreground and on a positively identified group wake. The SDK also polls pending Welcomes and receives growth notices on its existing anonymous member sockets. DM wakes do not open group sessions. `group.catch_up` replays retained entries without producing commits; `skip: true` reports `rejoining` only after a rejoin request was accepted. `join_result` events name the local request and group.
+
+Attachment keys and object ids are carried inside the encrypted group post, alongside attachment metadata. `group.attachment.get` fetches through the group's host attachment bucket, authenticates every requested segment before returning at most 512 KiB of plaintext. Whole-ciphertext fetches also verify the content address. Continue at `next_offset` until null; ranges keep local-bus frames below 1 MiB. A host `not_found` maps to `expired`.
+
+The host `welcome.get` reply is `commit_seq u64, blob_ref[32], total u32, bytes u64, var genesis, te u32`. Genesis is verified against the invited group id before the joiner obtains its first anonymous-session token. Replay starts strictly after `commit_seq`.
+
+Pairing schedules `mls::group::schedule_own_device_add(client, account, new_device)` on the approving device. Lost-state recovery schedules `schedule_own_sibling_replacement`. The target must mint and retain its own group KeyPackage private state; the sponsor submits its public package and the same-anchor member proof. The pairing lane owns that cross-device handoff. Until its caller lands, debug builds expose the group-side exchange driver through local-bus methods `debug.mls.group.device_schedule`, `debug.mls.group.device_prepare`, and `debug.mls.group.device_submit`; ordinary builds return `debug_disabled`. These driver methods are absent from the native method manifest.
+
+A stale-token refusal includes current `te`; the SDK drops obsolete unspent tokens and retries issuance once. This lets a retained member reach the read/pruned/rejoin path after a long offline interval without using a DM session.
+
+Group events are committed to the account journal and sent to every live connection bound to that account, independent of its topic list. Socket connections bind through an admitted account call; native connections use their active account subscription generation. App-lock fences still apply. Live fan-out and journal replay share bounded per-connection duplicate suppression; a full queue reports `stream.lagged` so the client can resume from the journal.
+
+For account subscriptions, `group.event` always follows the account journal in order, even if omitted from the topic list. Live group fan-out is used only for account-bound connections without an active journal follower. This keeps new live events from overtaking replay.
+
+In-log roster credentials carry the required v2 device certificate, signed with the existing MLS leaf-certificate signer over the group pseudonym. Both admission and snapshot display verify this binding and the pure device chain; a copied public chain cannot be rebound to a different pseudonym.

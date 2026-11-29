@@ -57,7 +57,16 @@ pub fn dispatch(
 ) -> GroupHostReply {
     match run(host, store, now_ms, call) {
         Ok(body) => GroupHostReply::ok(&body),
-        Err(refusal) => refusal_reply(&refusal),
+        Err(refusal) => {
+            let mut reply = refusal_reply(&refusal);
+            if matches!(refusal, LgRefusal::TokenEpochStale)
+                && let Some(gid) = decode_b64(&call.group_id)
+                && let Ok(status) = host.status(store, &gid)
+            {
+                reply.te = Some(status.te);
+            }
+            reply
+        }
     }
 }
 
@@ -199,7 +208,12 @@ fn ident(
         "welcome.get" => {
             let info = host.welcome_get(store, now, &scoped(gid, body)?)?;
             let mut enc = Enc::default();
-            enc.u64(info.commit_seq).fixed(&info.blob_ref).u32(info.total).u64(info.bytes);
+            enc.u64(info.commit_seq)
+                .fixed(&info.blob_ref)
+                .u32(info.total)
+                .u64(info.bytes)
+                .var(&info.genesis)
+                .u32(info.te);
             Ok(enc.finish())
         }
         "submit" | "leave" | "void" => {

@@ -7,7 +7,6 @@ mod authority;
 pub(crate) mod channel;
 mod device_identity;
 pub(crate) mod epoch_event;
-#[allow(dead_code)]
 pub(crate) mod group;
 pub(crate) mod key_packages;
 mod kv_adapter;
@@ -125,6 +124,11 @@ impl MlsRuntime {
         {
             mls = mls.with_pinned_roster();
         }
+        mls = mls
+            .with_roster(Box::new(group::roster::GroupPolicy::new(client.account_db()?.mls_kv())))
+            .with_commit_policy(Box::new(group::roster::GroupPolicy::new(
+                client.account_db()?.mls_kv(),
+            )));
         Ok(Self { mls, kv, custody: custody_stamp(client) })
     }
 

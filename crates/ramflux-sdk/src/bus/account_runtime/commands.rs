@@ -64,6 +64,9 @@ impl AccountRuntime {
     }
 
     async fn preempt_network_tasks(&mut self) -> Result<(), SdkError> {
+        if let Some(groups) = self.groups.take() {
+            groups.stop().await;
+        }
         if let Some(account) = self.state.accounts.get(&self.id) {
             account
                 .client
@@ -121,6 +124,9 @@ impl AccountRuntime {
             Err(error) => Err(error),
         };
         self.start_connection_or_defer();
+        if let Some(groups) = &self.groups {
+            groups.request_read();
+        }
         self.start_courier();
         let result = result.and_then(|_| {
             super::super::native_account::response(local_bus_account(&self.state, &self.id)?)
@@ -333,7 +339,8 @@ impl AccountRuntime {
             let _ = reply.send(Err(SdkError::PairingCode("Busy")));
             return Ok(false);
         }
-        let Some((command, mut reply)) = self.prepare_dispatch(command, reply, lifecycle).await
+        let Some((command, mut reply)) =
+            Box::pin(self.prepare_dispatch(command, reply, lifecycle)).await
         else {
             return Ok(false);
         };
@@ -576,6 +583,12 @@ impl AccountRuntime {
             Err(error) => Err(error),
         };
         self.start_connection_or_defer();
+        if (command.request.method == "account.unlock"
+            || command.request.method.starts_with("group."))
+            && let Some(groups) = &self.groups
+        {
+            groups.request_read();
+        }
         self.start_courier();
         if let Some(courier) = &self.courier {
             courier.signal();

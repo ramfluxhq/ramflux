@@ -161,19 +161,6 @@ pub(crate) fn split_key_ack(plain: &[u8]) -> Option<(&[u8], &[u8; 64])> {
     Some((body, ack))
 }
 
-pub(crate) struct ParsedRoster {
-    pub p: [u8; 32],
-    pub join_pk_id_ack: [u8; 64],
-}
-
-pub(crate) fn parse_roster_p(plain: &[u8]) -> Result<ParsedRoster, SdkError> {
-    let (body, ack) =
-        split_key_ack(plain).ok_or_else(|| fail("bad_request", "roster truncated"))?;
-    let mut dec = LgReader::new(body);
-    let p = read_fixed::<32>(&mut dec)?;
-    Ok(ParsedRoster { p, join_pk_id_ack: *ack })
-}
-
 pub(crate) fn invite_link_bytes(
     host_node_id: &str,
     group_id: &[u8; 32],
@@ -295,9 +282,10 @@ mod tests {
         let tail = plain.get(plain.len().saturating_sub(64)..).expect("test: roster has a suffix");
         assert_eq!(tail.len(), 64, "test: key_ack is 64 raw bytes, not a length-prefixed field");
         assert_eq!(tail, ack.as_slice(), "test: key_ack is the roster suffix");
-        let parsed = parse_roster_p(&plain).expect("test: roster plaintext parses");
+        let parsed =
+            super::super::join::parse_opened(&plain).expect("test: roster plaintext parses");
         assert_eq!(parsed.p, [1; 32], "test: roster plaintext starts with the member key");
-        assert_eq!(parsed.join_pk_id_ack, ack, "test: parsed key_ack matches the suffix");
+        assert_eq!(parsed.key_ack, ack, "test: parsed key_ack matches the suffix");
     }
 
     #[test]

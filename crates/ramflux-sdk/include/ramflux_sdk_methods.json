@@ -1205,7 +1205,7 @@
       "key_export": false,
       "message_descriptor_blake3": "9da14bcf02083ee3ae3689f8798a5d16dc1301e67c5cab54e9e78ec0b44956e2",
       "name": "contact.verify",
-      "product_pin": "5b1175bde2e7bd57b8057515267a7bf05463761f",
+      "product_pin": "f03dd9cc5111902581aec13caf617e3c270a892a",
       "request_type": "ramflux.message.v1.ContactSafetyVerifyRequest",
       "response_type": "ramflux.message.v1.ContactSafetyVerifyResult",
       "secret_input": true,
@@ -1587,6 +1587,15 @@
       "key_export": false,
       "name": "grant.revoke_standing_approval",
       "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "group",
+      "key_export": false,
+      "name": "group.attachment.get",
+      "secret_input": false,
       "secret_output": true,
       "show_once": false
     },

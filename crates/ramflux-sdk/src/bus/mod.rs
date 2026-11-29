@@ -45,9 +45,11 @@ pub(crate) mod data_root_lock;
 pub(crate) mod delivery_receipts;
 pub mod dispatch;
 mod events;
+pub(crate) use events::stamp_group_event;
 #[expect(dead_code, reason = "resume fence port follows in the next integration round")]
 mod gateway_resume;
 mod generated_typing;
+mod group_events;
 mod host_branch;
 mod host_manage;
 pub mod io;

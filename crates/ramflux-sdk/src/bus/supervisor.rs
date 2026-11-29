@@ -286,6 +286,9 @@ impl Supervisor {
         let attachment = (!super::app_lock_fence::redacted_view(&request.method))
             .then(|| request.account_id.clone())
             .flatten();
+        if let Some(account) = &attachment {
+            self.attach_app_control(connection.connection_id, account);
+        }
         let mut result = Box::pin(self.request_inner(request, connection)).await;
         if let Some(access) = access
             && access.check().is_err()
@@ -1251,6 +1254,10 @@ impl Supervisor {
                 );
             }
             self.streams.borrow_mut().insert(connection.connection_id, task);
+            self.controls.borrow_mut().insert(
+                connection.connection_id,
+                connection.outbound.clone().with_group_journal(true),
+            );
         }
         Ok(())
     }
@@ -1311,7 +1318,14 @@ impl Supervisor {
             connection.connection_id,
             LocalBusSubscriber {
                 account_id,
-                topics: connection.topics.clone(),
+                topics: connection
+                    .topics
+                    .iter()
+                    .filter(|topic| {
+                        topic.as_str() != "group.event" || !connection.outbound.has_group_journal()
+                    })
+                    .cloned()
+                    .collect(),
                 outbound: connection.outbound.clone(),
             },
         );
@@ -1367,9 +1381,17 @@ impl Supervisor {
         }
         if let Some(mut receiver) = self.event_receiver.borrow_mut().take() {
             let subscribers = Rc::clone(&self.subscribers);
+            let owner = self.owner.borrow().clone();
             *self.event_task.borrow_mut() = Some(tokio::task::spawn_local(async move {
                 while let Some(mut batch) = receiver.recv().await {
                     if batch.access.as_ref().is_none_or(|access| access.check().is_ok()) {
+                        if let Some(supervisor) = owner.upgrade() {
+                            for event in &batch.events {
+                                if event.method == "group.event" {
+                                    supervisor.broadcast_group(event);
+                                }
+                            }
+                        }
                         super::events::broadcast(&mut subscribers.borrow_mut(), &batch.events);
                     }
                     for event in &mut batch.events {

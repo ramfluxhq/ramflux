@@ -23,10 +23,6 @@ use super::session::{ident_call, reply_bytes};
 use super::store::{GroupRow, RosterEntry};
 use crate::SdkError;
 
-pub(crate) struct SettingsApplied {
-    pub log_seq: Option<u64>,
-}
-
 pub(crate) async fn leave(
     parts: &Parts<'_>,
     group_id: &[u8; 32],
@@ -179,7 +175,7 @@ pub(crate) async fn requests(
             continue;
         }
         let opened = open_row(parts, &group, &row, now_ms)?;
-        let anchor = anchor_of(&opened.credential).unwrap_or_default();
+        let anchor = join::credential_anchor(&opened.credential)?;
         out.push(json!({
             "request_id": id,
             "anchor": anchor,
@@ -218,7 +214,16 @@ pub(crate) async fn approve(
     if added != opened.p {
         return Err(fail("host_unusual", "key package"));
     }
-    let seq = commit::admit(parts, &mut group, &row.key_package, &opened, now_ms).await?;
+    let seq = commit::admit(
+        parts,
+        &mut group,
+        &row.key_package,
+        &opened,
+        row.kind,
+        row.join_pk_id,
+        now_ms,
+    )
+    .await?;
     remember_opened(parts, group_id, &opened)?;
     Ok(seq)
 }
@@ -313,11 +318,42 @@ async fn admin_remove(
     leaf: u32,
     now_ms: u64,
 ) -> Result<u64, SdkError> {
-    let rotated = join::fresh_join_key()?;
+    remove_leaf(parts, group, target, leaf, RemoveGround::Admin, now_ms).await
+}
+
+pub(super) async fn remove_leaf(
+    parts: &Parts<'_>,
+    group: &mut GroupRow,
+    target: [u8; 32],
+    leaf: u32,
+    ground: RemoveGround,
+    now_ms: u64,
+) -> Result<u64, SdkError> {
+    if parts.store.outbox(&group.group_id)?.is_some() {
+        return Err(fail("queued", "pending group submission"));
+    }
+    let secrets = if group.admin {
+        None
+    } else {
+        Some(
+            super::tokens::take(
+                parts.store,
+                group,
+                &parts.root,
+                TokenBucket::Commit,
+                4,
+                now_ms,
+                &group.owner_seed,
+            )
+            .await?,
+        )
+    };
+    let rotated = super::rotation::prepare(parts, group, now_ms)?;
     let mut header = blank_header(group, EnvKind::Commit, random_bytes()?);
-    header.removed = vec![Removal { p: target, ground: RemoveGround::Admin }];
-    header.join_pk_new = Some(rotated.0);
+    header.removed = vec![Removal { p: target, ground }];
+    header.join_pk_new = Some(rotated);
     let aad = header.aad_bytes();
+    super::roster::prepare(parts.store, &header)?;
     let output = parts
         .mls
         .remove_with(&group.group_id, leaf, CommitMeta { aad: &aad })
@@ -328,42 +364,37 @@ async fn admin_remove(
         commit::discard_quiet(parts, &group.group_id);
         return Err(fail("internal", "commit epoch"));
     }
-    let sig = sign_envelope(&group.owner_seed, &header, &output.message);
-    header.auth = EnvAuth::AdminSig(sig);
+    header.auth = if group.admin {
+        EnvAuth::AdminSig(sign_envelope(&group.owner_seed, &header, &output.message))
+    } else {
+        let secrets = secrets.ok_or_else(|| fail("internal", "removal tokens"))?;
+        let hash = header.bind_hash(&output.message);
+        let tokens: Vec<_> = secrets.iter().map(|secret| secret.bind(&hash)).collect();
+        EnvAuth::CommitTokens(
+            tokens.try_into().map_err(|_| fail("internal", "four removal tokens"))?,
+        )
+    };
     if let Err(error) = header.check() {
         commit::discard_quiet(parts, &group.group_id);
         return Err(fail("internal", error.to_string()));
     }
     let bytes = Envelope { header, payload: output.message }.encode();
-    commit::remember_outbox(parts.store, group, bytes.clone(), "commit")?;
-    let reply =
-        ident_call(&group.host_node_id, &parts.root, group.group_id, "submit", &bytes).await?;
-    if reply.status != "ok" {
-        commit::discard_quiet(parts, &group.group_id);
-        parts.store.clear_outbox(&group.group_id)?;
-        return Err(host_error(&reply.status, reply.retry_at_ms, group.log_seq));
-    }
-    let seq = receipt_seq(&reply_bytes(&reply)?)?;
+    commit::remember_outbox(parts.store, group, bytes.clone(), "commit", now_ms)?;
+    let receipt = commit::submit(parts, group, &bytes, "commit", now_ms).await?;
+    let seq = receipt.log_seq;
     commit::merge_own(parts, group, now_ms)?;
     parts.store.clear_outbox(&group.group_id)?;
-    let prior_public = group.join_pk;
-    let prior_secret = group.join_sk;
-    group.join_pk = rotated.0;
-    group.join_sk = rotated.1;
+    super::rotation::note_public(parts.store, group, rotated, receipt.appended_at_ms)?;
     group.last_commit_ms = now_ms;
     group.log_seq = group.log_seq.max(seq);
-    let mut retired = parts.store.retired(&group.group_id)?;
-    retired.push(super::store::RetiredJoinSk {
-        join_pk: prior_public,
-        join_sk: prior_secret,
-        retired_at_ms: now_ms,
-    });
-    parts.store.put_retired(&group.group_id, &retired)?;
+    drop_roster(parts, &group.group_id, &target)?;
+    super::roster::prune(parts.store, &group.group_id, &[Removal { p: target, ground }])?;
     parts.store.put_group_merged(parts.mls, group)?;
+    super::rotation::publish(parts, group, now_ms).await?;
     Ok(seq)
 }
 
-async fn admin_state(
+pub(super) async fn admin_state(
     parts: &Parts<'_>,
     group: &mut GroupRow,
     plaintext: &[u8],
@@ -385,7 +416,7 @@ async fn admin_state(
     header.auth = EnvAuth::AdminSig(sig);
     header.check().map_err(|error| fail("internal", error.to_string()))?;
     let bytes = Envelope { header, payload: output.message }.encode();
-    commit::remember_outbox(parts.store, group, bytes.clone(), "state")?;
+    commit::remember_outbox(parts.store, group, bytes.clone(), "state", now_ms)?;
     let reply =
         ident_call(&group.host_node_id, &parts.root, group.group_id, "submit", &bytes).await?;
     if reply.status != "ok" {
@@ -393,6 +424,7 @@ async fn admin_state(
         return Err(host_error(&reply.status, reply.retry_at_ms, group.log_seq));
     }
     let seq = receipt_seq(&reply_bytes(&reply)?)?;
+    parts.store.note_accepted(&group.group_id, seq, &bytes)?;
     parts.store.clear_outbox(&group.group_id)?;
     let _ = now_ms;
     Ok(seq)
@@ -426,7 +458,7 @@ async fn stage_leave_proposal(
     let envelope = Envelope { header, payload: output.message }.encode();
     let reply = super::session::member_op(
         &group.host_node_id,
-        &parts.root,
+        super::session::MemberContext { root: &parts.root, store: parts.store },
         group.group_id,
         "submit",
         &envelope,
@@ -462,12 +494,6 @@ fn drop_roster(parts: &Parts<'_>, group_id: &[u8; 32], p: &[u8; 32]) -> Result<(
     let rows = parts.store.roster(group_id)?;
     let kept = rows.into_iter().filter(|row| row.p != *p).collect::<Vec<_>>();
     parts.store.put_roster(group_id, &kept)
-}
-
-fn anchor_of(credential: &[u8]) -> Result<String, SdkError> {
-    let mut dec = ramflux_crypto::large_group::LgReader::new(credential);
-    let raw = super::host::read_var(&mut dec, 256)?;
-    String::from_utf8(raw.to_vec()).map_err(|_| fail("bad_request", "anchor"))
 }
 
 fn receipt_seq(bytes: &[u8]) -> Result<u64, SdkError> {

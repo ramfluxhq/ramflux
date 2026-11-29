@@ -123,6 +123,8 @@ pub struct AddOutput {
 pub struct MemberSummary {
     /// Leaf index.
     pub leaf: u32,
+    /// Group pseudonym, absent for device credentials.
+    pub pseudonym_pk: Option<[u8; 32]>,
     /// Root commitment (device credentials).
     pub root_commitment: Option<String>,
     /// Device id (device credentials).
@@ -142,7 +144,7 @@ pub struct JoinOutput {
     pub epoch: u64,
     /// Number of leaves.
     pub leaves: usize,
-    /// Members, truncated to [`STATUS_MEMBER_LIMIT`].
+    /// Members, bounded by the group leaf cap (DM/self use [`STATUS_MEMBER_LIMIT`]).
     pub members: Vec<MemberSummary>,
 }
 
@@ -189,7 +191,7 @@ pub struct StatusOutput {
     pub own_sig_pk: Vec<u8>,
     /// Number of leaves.
     pub leaves: usize,
-    /// Members, truncated to [`STATUS_MEMBER_LIMIT`].
+    /// Members, bounded by the group leaf cap (DM/self use [`STATUS_MEMBER_LIMIT`]).
     pub members: Vec<MemberSummary>,
     /// Row statistics of the whole account store.
     pub rows: RowStats,
@@ -465,7 +467,8 @@ impl<K: MlsKv> Mls<K> {
         group: &MlsGroup,
     ) -> Result<Vec<MemberSummary>, MlsError> {
         let mut members = Vec::new();
-        for member in group.members().take(STATUS_MEMBER_LIMIT) {
+        let limit = if kind == GroupKind::Group { LEAF_CAP } else { STATUS_MEMBER_LIMIT };
+        for member in group.members().take(limit) {
             let identity = credential::describe(kind, &member.credential, &member.signature_key)?;
             let (root_commitment, device_id, revoked) = match &identity {
                 MemberIdentity::Device(device) => (
@@ -480,6 +483,10 @@ impl<K: MlsKv> Mls<K> {
             };
             members.push(MemberSummary {
                 leaf: member.index.u32(),
+                pseudonym_pk: match identity {
+                    MemberIdentity::Pseudonym { pseudonym_pk } => Some(pseudonym_pk),
+                    _ => None,
+                },
                 root_commitment,
                 device_id,
                 revoked,
@@ -649,6 +656,37 @@ impl<K: MlsKv> Mls<K> {
             &signer,
             key_packages,
             loaded.leaf_cap,
+            meta,
+        )?;
+        let output = AddOutput {
+            epoch: loaded.group.epoch().as_u64(),
+            commit: commit.to_bytes().map_err(MlsError::mls)?,
+            welcome: welcome.to_bytes().map_err(MlsError::mls)?,
+        };
+        op.finish(output)
+    }
+
+    /// Replace another leaf in one staged commit and return its Welcome.
+    /// The caller submits the commit before calling [`Self::merge_own`].
+    ///
+    /// # Errors
+    /// As [`Self::add_with`], or `policy_rejected` for an absent or own target leaf.
+    pub fn replace_with(
+        &self,
+        group_id: &[u8],
+        removed_leaf: u32,
+        key_package: &[u8],
+        meta: CommitMeta<'_>,
+    ) -> Result<Staged<'_, K, AddOutput>, MlsError> {
+        let op = self.begin()?;
+        let package = parse_key_package(key_package, &self.crypto)?;
+        let mut loaded = Self::load(&op, group_id)?;
+        let signer = Self::load_signer(&op, &loaded.group)?;
+        let (commit, welcome) = op.gate(loaded.kind).stage_replace(
+            &mut loaded.group,
+            &signer,
+            package,
+            LeafNodeIndex::new(removed_leaf),
             meta,
         )?;
         let output = AddOutput {

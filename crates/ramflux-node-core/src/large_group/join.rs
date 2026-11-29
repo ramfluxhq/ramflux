@@ -45,7 +45,7 @@ pub struct PendingJoin {
 }
 
 /// What `welcome.get` returns: where to pull the Welcome from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WelcomeInfo {
     /// `log_seq` of the commit that added the joiner.
     pub commit_seq: u64,
@@ -55,6 +55,10 @@ pub struct WelcomeInfo {
     pub total: u32,
     /// Bytes of the blob.
     pub bytes: u64,
+    /// Canonical genesis, bound to the group id, for the first member-token issuance.
+    pub genesis: Vec<u8>,
+    /// Current token epoch for the joiner's first anonymous session.
+    pub te: u32,
 }
 
 /// The request names the group's current join key, else `join_key_stale` carrying the current key.
@@ -109,7 +113,11 @@ impl LargeGroupHost {
             if cx.pset(gid, &p)?.is_some() || cx.pending_queue(gid, &p)?.is_some() {
                 return Err(LgRefusal::AlreadyJoined);
             }
-            if head.pset_count >= ramflux_crypto::large_group::LEAF_CAP {
+            // Member-queue requests may replace an existing leaf at the cap. The accepted
+            // commit still enforces the exact net leaf count in entries::commit.
+            if head.pset_count >= ramflux_crypto::large_group::LEAF_CAP
+                && req.kind == JoinKind::Invite
+            {
                 return Err(LgRefusal::LeafCap);
             }
             if !matches!(req.kind, JoinKind::Invite) {
@@ -166,11 +174,12 @@ impl LargeGroupHost {
             let leaf = cx.pset(&gid, &req.p)?.filter(|row| !row.leaving);
             leaf.ok_or(LgRefusal::Unauthorized)?;
             let genesis = ramflux_crypto::large_group::Genesis::decode(&head.genesis)?;
-            if genesis.approval && cx.admin_role(&gid, &req.p)?.is_none() {
-                return Err(LgRefusal::Forbidden);
-            }
+            let outsider_allowed = !genesis.approval || cx.admin_role(&gid, &req.p)?.is_some();
             let mut found = Vec::new();
             for queue in [QUEUE_MEMBER, QUEUE_OUTSIDER] {
+                if queue == QUEUE_OUTSIDER && !outsider_allowed {
+                    continue;
+                }
                 let prefix = key(&gid, &[&[queue]]);
                 for (row_key, value) in cx.tx.scan(LgTable::Join, &prefix, &prefix, PENDING_PAGE)? {
                     let row = JoinRow::decode(&value)?;
@@ -244,6 +253,8 @@ impl LargeGroupHost {
                 blob_ref: row.blob_ref,
                 total: meta.total,
                 bytes: meta.bytes,
+                genesis: cx.head(&gid)?.genesis,
+                te: cx.head(&gid)?.te,
             })
         })
     }

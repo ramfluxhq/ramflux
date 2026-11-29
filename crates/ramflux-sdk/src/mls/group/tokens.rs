@@ -8,7 +8,7 @@
 use std::path::Path;
 
 use ramflux_crypto::large_group::{
-    LgReader, LgWriter, SignedReq, Token, TokenBucket, TokenSecret, begin_token_batch_sized,
+    LgReader, LgWriter, SignedReq, TokenBucket, TokenSecret, begin_token_batch_sized,
     finish_token_batch,
 };
 
@@ -71,7 +71,7 @@ fn add_spent(wallet: &mut Wallet, bucket: TokenBucket, n: u32) {
 
 fn limit_of(bucket: TokenBucket, group: &GroupRow, now_ms: u64) -> u32 {
     let quota = bucket.quota(OPEN_PER_DAY_PLACEHOLDER);
-    if first_day(group.created_at_ms, now_ms) { quota.first_day } else { quota.per_day }
+    if first_day(group.joined_at_ms, now_ms) { quota.first_day } else { quota.per_day }
 }
 
 fn roll_day(wallet: &mut Wallet, now_ms: u64) {
@@ -120,7 +120,18 @@ pub(crate) async fn take(
             return Err(limited(bucket, None));
         }
     }
-    ensure(store, group, data_root, &mut wallet, bucket, count, now_ms, seed).await?;
+    match ensure(store, group, data_root, &mut wallet, bucket, count, now_ms, seed).await {
+        Err(SdkError::Mls { code: "token_epoch_stale", .. }) => {
+            let current = super::commit::load_group(store, &group.group_id)?;
+            wallet.te = current.te;
+            wallet.post.clear();
+            wallet.commit.clear();
+            wallet.open.clear();
+            wallet.attach.clear();
+            ensure(store, &current, data_root, &mut wallet, bucket, count, now_ms, seed).await?;
+        }
+        result => result?,
+    }
     let mut out = Vec::with_capacity(count);
     let pool = list(&mut wallet, bucket);
     for _ in 0..count {
@@ -162,16 +173,17 @@ async fn ensure(
         if room == 0 {
             return Ok(());
         }
-        issue(group, data_root, wallet, bucket, need.min(room), now_ms, seed).await?;
+        issue(store, group, data_root, wallet, bucket, need.min(room), now_ms, seed).await?;
         store.put_wallet(&group.group_id, wallet)?;
         return Ok(());
     }
-    issue(group, data_root, wallet, bucket, need, now_ms, seed).await?;
+    issue(store, group, data_root, wallet, bucket, need, now_ms, seed).await?;
     store.put_wallet(&group.group_id, wallet)?;
     Ok(())
 }
 
 async fn issue(
+    store: &Store,
     group: &GroupRow,
     data_root: &Path,
     wallet: &mut Wallet,
@@ -196,6 +208,16 @@ async fn issue(
     let reply =
         ident_call(&group.host_node_id, data_root, group.group_id, "tokens", &signed.encode())
             .await?;
+    if reply.status == "token_epoch_stale" {
+        let te = reply.te.ok_or_else(|| fail("bad_request", "missing current token epoch"))?;
+        if te <= group.te {
+            return Err(fail("policy_rejected", "token epoch rollback"));
+        }
+        let mut current = super::commit::load_group(store, &group.group_id)?;
+        current.te = te;
+        store.put_group_progress(&current)?;
+        return Err(fail("token_epoch_stale", "token epoch refreshed"));
+    }
     if reply.status != "ok" {
         let code = status_code(&reply.status);
         if code == "rate_limited" {
@@ -240,10 +262,6 @@ async fn issue(
     Ok(())
 }
 
-pub(crate) fn bind_one(secret: &TokenSecret, hash: &[u8; 32]) -> Token {
-    secret.bind(hash)
-}
-
 pub(crate) fn quota_view(group: &GroupRow, wallet: &Wallet, now_ms: u64) -> QuotaView {
     QuotaView {
         post_limit: limit_of(TokenBucket::Post, group, now_ms),
@@ -251,9 +269,7 @@ pub(crate) fn quota_view(group: &GroupRow, wallet: &Wallet, now_ms: u64) -> Quot
         commit_limit: limit_of(TokenBucket::Commit, group, now_ms),
         commit_spent: wallet.spent_commit,
         attach_limit: limit_of(TokenBucket::Attach, group, now_ms),
-        attach_spent: wallet.spent_attach,
         open_per_day: group.open_per_day,
-        open_spent: group.open_spent,
         open_first_day: OPEN_PER_DAY_PLACEHOLDER.div_ceil(3),
     }
 }
@@ -264,8 +280,6 @@ pub(crate) struct QuotaView {
     pub commit_limit: u32,
     pub commit_spent: u32,
     pub attach_limit: u32,
-    pub attach_spent: u32,
     pub open_per_day: u32,
-    pub open_spent: u32,
     pub open_first_day: u32,
 }

@@ -86,6 +86,7 @@ struct AccountRuntime {
     events: mpsc::Sender<EventBatch>,
     shutdown: watch::Receiver<bool>,
     courier: Option<super::task_courier::TaskCourier>,
+    groups: Option<crate::mls::group::Background>,
     networking_expiry_pending: Option<i64>,
     networking_expiry_warned: bool,
     networking_observation_warned: bool,
@@ -182,6 +183,7 @@ pub(super) async fn run_async(bootstrap: Bootstrap) -> Result<(), SdkError> {
         events,
         shutdown,
         courier: None,
+        groups: None,
         networking_expiry_pending: None,
         networking_expiry_warned: false,
         networking_observation_warned: false,
@@ -227,6 +229,9 @@ impl AccountRuntime {
         self.transfers.stop().await;
         if let Some(state) = self.state.accounts.get(&self.id) {
             let _ = state.client.recover_received_attachment_fetches();
+        }
+        if let Some(groups) = self.groups.take() {
+            groups.stop().await;
         }
         self.stop_courier().await;
         self.stop_connection().await;

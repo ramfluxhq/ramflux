@@ -183,6 +183,9 @@ async fn dispatch_routed_request(
         "itest.agent.approve_once" => {
             crate::bus::dispatch::itest_agent::approve_once(request, state)
         }
+        method if method.starts_with("debug.mls.group.") => {
+            crate::mls::group::debug_dispatch(request, state).await
+        }
         method if method.starts_with("debug.mls.") => {
             crate::bus::dispatch::debug_mls::dispatch(request, state).await
         }

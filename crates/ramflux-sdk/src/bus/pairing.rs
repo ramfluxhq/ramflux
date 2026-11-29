@@ -544,14 +544,34 @@ pub(super) fn refresh_source_role(
         // Refresh public authority without resetting the installed transport credentials.
         account.gateway_config.principal_id.clone_from(&current.record().body.principal_id);
         let verified = current.verified().clone();
+        if let Some(previous) = account.client.born_v3_account.as_ref() {
+            for device in &verified.envelope().body.devices {
+                if device.status == ramflux_protocol::DeviceSetStatus::Active
+                    && !verified.revoked_ids().contains(&device.device_id)
+                    && device.branch_certificate.as_ref().is_some_and(|certificate| {
+                        certificate.body.capabilities.iter().any(|scope| scope == "message")
+                    })
+                    && !previous
+                        .record()
+                        .body
+                        .devices
+                        .iter()
+                        .any(|old| old.device_id == device.device_id)
+                {
+                    crate::mls::group::schedule_own_device_add(
+                        &account.client,
+                        &id,
+                        &device.device_id,
+                    )?;
+                }
+            }
+        }
         account.client.born_v3_account = Some(Box::new(current));
         crate::bus::dispatch::conversation_security::schedule_observed_devices(
             &account.client,
             &verified,
             true,
         )?;
-        // MLS-G7 hook: for each newly enrolled active device in this confirmed record,
-        // crate::mls::group::schedule_own_device_add(&account.client, &id, new_device)?;
     }
     // A pairing generation restart stores a config with no branch and no source.
     // Put back the same fields `sealing_config` reads, so the stored copy is not

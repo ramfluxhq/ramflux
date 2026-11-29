@@ -9,10 +9,14 @@ use tokio::sync::mpsc;
 
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(0);
 
+const GROUP_DELIVERY_KEYS: usize = 256;
+type GroupDeliveries = std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<[u8; 32]>>>;
+
 #[derive(Clone)]
 struct Scope {
     account: Option<String>,
     generation: u64,
+    group_journal: bool,
 }
 
 #[derive(Clone)]
@@ -29,6 +33,7 @@ pub(crate) struct LocalBusOutbound {
     access: Option<super::app_lock_fence::Token>,
     generations: bool,
     control: tokio::sync::watch::Sender<Option<Message>>,
+    groups: GroupDeliveries,
 }
 
 #[derive(Clone)]
@@ -64,6 +69,7 @@ impl From<mpsc::Sender<LocalBusFrame>> for LocalBusOutbound {
             access: None,
             generations: false,
             control: tokio::sync::watch::channel(None).0,
+            groups: std::sync::Arc::default(),
         }
     }
 }
@@ -110,6 +116,7 @@ impl LocalBusOutbound {
                 access: None,
                 generations: tagged,
                 control,
+                groups: std::sync::Arc::default(),
             },
             Receiver::Tagged(receiver, changes),
         )
@@ -129,11 +136,12 @@ impl LocalBusOutbound {
             self.fences.as_ref().map(|fences| fences.token(account.as_deref())).transpose()?;
         Ok(Self {
             channel: self.channel.clone(),
-            scope: Some(Scope { account, generation }),
+            scope: Some(Scope { account, generation, group_journal: false }),
             fences: self.fences.clone(),
             access,
             generations: self.generations,
             control: self.control.clone(),
+            groups: self.groups.clone(),
         })
     }
 
@@ -147,6 +155,7 @@ impl LocalBusOutbound {
             access: self.access.clone(),
             generations: self.generations,
             control: self.control.clone(),
+            groups: self.groups.clone(),
         }
     }
 
@@ -194,6 +203,39 @@ impl LocalBusOutbound {
 
     pub fn try_send(
         &self,
+        mut frame: LocalBusFrame,
+    ) -> Result<(), Box<mpsc::error::TrySendError<LocalBusFrame>>> {
+        let Some(seq) = frame.seq.filter(|_| frame.method == "group.event") else {
+            return self.try_send_inner(frame);
+        };
+        let generation = self
+            .scope
+            .as_ref()
+            .filter(|scope| scope.account == frame.account_id)
+            .map_or(0, |scope| scope.generation);
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&generation.to_be_bytes());
+        hasher.update(frame.account_id.as_deref().unwrap_or_default().as_bytes());
+        hasher.update(&[0]);
+        hasher.update(&seq.to_be_bytes());
+        let key = *hasher.finalize().as_bytes();
+        let Ok(mut seen) = self.groups.lock() else {
+            return Err(Box::new(mpsc::error::TrySendError::Closed(frame)));
+        };
+        if seen.contains(&key) {
+            super::secrets::wipe(&mut frame.body);
+            return Ok(());
+        }
+        self.try_send_inner(frame)?;
+        if seen.len() >= GROUP_DELIVERY_KEYS {
+            seen.pop_front();
+        }
+        seen.push_back(key);
+        Ok(())
+    }
+
+    fn try_send_inner(
+        &self,
         frame: LocalBusFrame,
     ) -> Result<(), Box<mpsc::error::TrySendError<LocalBusFrame>>> {
         if frame.method == "account.app_lock.changed" {
@@ -221,6 +263,21 @@ impl LocalBusOutbound {
                     .map_err(Box::new)
             }
         }
+    }
+
+    pub(super) fn with_group_journal(mut self, active: bool) -> Self {
+        if let Some(scope) = &mut self.scope {
+            scope.group_journal = active;
+        }
+        self
+    }
+
+    pub(super) fn has_group_journal(&self) -> bool {
+        self.scope.as_ref().is_some_and(|scope| scope.group_journal)
+    }
+
+    pub(super) fn requires_account_stream(&self) -> bool {
+        self.generations || self.scope.is_some()
     }
 
     pub fn capacity(&self) -> usize {

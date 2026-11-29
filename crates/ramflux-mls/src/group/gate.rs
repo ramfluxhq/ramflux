@@ -378,9 +378,57 @@ impl<K: MlsKv> Gate<'_, '_, K> {
             }
         }
         group.set_aad(meta.aad.to_vec());
-        let (commit, welcome, _group_info) =
-            group.add_members(self.provider, signer, key_packages).map_err(MlsError::mls)?;
+        let (commit, welcome) = if self.kind == GroupKind::Group {
+            let bundle = group
+                .commit_builder()
+                .consume_proposal_store(false)
+                .propose_adds(key_packages.iter().cloned())
+                .load_psks(self.provider.storage())
+                .map_err(MlsError::mls)?
+                .build(self.provider.rand(), self.provider.crypto(), signer, |_| true)
+                .map_err(MlsError::mls)?
+                .stage_commit(self.provider)
+                .map_err(MlsError::mls)?;
+            let (commit, welcome, _) = bundle.into_messages();
+            (commit, welcome.ok_or_else(|| MlsError::internal("Add has no Welcome"))?)
+        } else {
+            let (commit, welcome, _) =
+                group.add_members(self.provider, signer, key_packages).map_err(MlsError::mls)?;
+            (commit, welcome)
+        };
         self.check_own(group, own_leaf_cap, meta)?;
+        Ok((commit, welcome))
+    }
+
+    /// Remove one member. The commit is staged and checked, not merged.
+    pub(crate) fn stage_replace(
+        &self,
+        group: &mut MlsGroup,
+        signer: &LeafSigner,
+        key_package: KeyPackage,
+        removed: LeafNodeIndex,
+        meta: CommitMeta<'_>,
+    ) -> Result<(MlsMessageOut, MlsMessageOut), MlsError> {
+        Self::refuse_if_staged(group)?;
+        if removed == group.own_leaf_index() || group.member_at(removed).is_none() {
+            return Err(policy("replacement requires another existing leaf"));
+        }
+        self.check_key_package(&key_package, true)?;
+        group.set_aad(meta.aad.to_vec());
+        let bundle = group
+            .commit_builder()
+            .consume_proposal_store(false)
+            .propose_removals([removed])
+            .propose_adds([key_package])
+            .load_psks(self.provider.storage())
+            .map_err(MlsError::mls)?
+            .build(self.provider.rand(), self.provider.crypto(), signer, |_| true)
+            .map_err(MlsError::mls)?
+            .stage_commit(self.provider)
+            .map_err(MlsError::mls)?;
+        let (commit, welcome, _) = bundle.into_messages();
+        let welcome = welcome.ok_or_else(|| MlsError::internal("replacement has no Welcome"))?;
+        self.check_own(group, leaf_count(group), meta)?;
         Ok((commit, welcome))
     }
 
@@ -394,8 +442,21 @@ impl<K: MlsKv> Gate<'_, '_, K> {
     ) -> Result<MlsMessageOut, MlsError> {
         Self::refuse_if_staged(group)?;
         group.set_aad(meta.aad.to_vec());
-        let (commit, _welcome, _group_info) =
-            group.remove_members(self.provider, signer, &[leaf]).map_err(MlsError::mls)?;
+        let commit = if self.kind == GroupKind::Group {
+            let bundle = group
+                .commit_builder()
+                .consume_proposal_store(false)
+                .propose_removals([leaf])
+                .load_psks(self.provider.storage())
+                .map_err(MlsError::mls)?
+                .build(self.provider.rand(), self.provider.crypto(), signer, |_| true)
+                .map_err(MlsError::mls)?
+                .stage_commit(self.provider)
+                .map_err(MlsError::mls)?;
+            bundle.into_messages().0
+        } else {
+            group.remove_members(self.provider, signer, &[leaf]).map_err(MlsError::mls)?.0
+        };
         self.check_own(group, LEAF_CAP, meta)?;
         Ok(commit)
     }

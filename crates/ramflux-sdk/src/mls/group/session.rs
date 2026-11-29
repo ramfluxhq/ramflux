@@ -3,9 +3,9 @@
 
 //! Anonymous group socket. The first frame is `GroupOpen` or `GroupIdent`. No `Open`, no `Auth`.
 
-use std::collections::BTreeSet;
+use super::store::Store;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::Arc;
 
 use crate::SdkError;
 use crate::gateway::{
@@ -14,69 +14,17 @@ use crate::gateway::{
 
 use super::host::{b64, b64_bytes, fail};
 
-static LIVE: Mutex<BTreeSet<[u8; 32]>> = Mutex::new(BTreeSet::new());
-
-pub(crate) struct GroupSocket {
+struct GroupSocket {
     _transport: crate::gateway::engine::GatewaySessionClientTransport,
     stream: Box<dyn ramflux_transport::GatewaySessionTransport + Send>,
-    group_id: [u8; 32],
-    member: bool,
     seq: u64,
-    pub(crate) last_log_seq: Option<u64>,
+    last_log_seq: Option<u64>,
 }
 
-pub(crate) fn member_live(group_id: &[u8; 32]) -> bool {
-    LIVE.lock().is_ok_and(|live| live.contains(group_id))
-}
-
-fn reserve(group_id: &[u8; 32]) -> Result<(), SdkError> {
-    let mut live = LIVE.lock().map_err(|_| fail("internal", "member session set"))?;
-    if !live.insert(*group_id) {
-        return Err(fail("already_open", "a member session is already live"));
-    }
-    Ok(())
-}
-
-fn release(group_id: &[u8; 32]) {
-    if let Ok(mut live) = LIVE.lock() {
-        live.remove(group_id);
-    }
-}
-
-impl Drop for GroupSocket {
-    fn drop(&mut self) {
-        if self.member {
-            release(&self.group_id);
-        }
-    }
-}
-
-pub(crate) async fn open(
+async fn open(
     endpoint: &str,
     data_root: &Path,
     first: GatewayClientFrame,
-    group_id: [u8; 32],
-    member: bool,
-) -> Result<GroupSocket, SdkError> {
-    if member {
-        reserve(&group_id)?;
-    }
-    match open_inner(endpoint, data_root, first, group_id, member).await {
-        Ok(socket) => Ok(socket),
-        Err(error) => {
-            if member {
-                release(&group_id);
-            }
-            Err(error)
-        }
-    }
-}
-
-async fn open_inner(
-    endpoint: &str,
-    data_root: &Path,
-    first: GatewayClientFrame,
-    group_id: [u8; 32],
     member: bool,
 ) -> Result<GroupSocket, SdkError> {
     let record = crate::node::fetch_client_record(endpoint).await?;
@@ -101,12 +49,14 @@ async fn open_inner(
     let (transport, mut stream, _kind) =
         crate::gateway::engine::open_gateway_session_transport(&config).await?;
     crate::gateway::engine::write_gateway_client_frame(&mut *stream, &first).await?;
-    let opened = read_opened(&mut *stream).await?;
+    let opened =
+        tokio::time::timeout(std::time::Duration::from_secs(60), read_opened(&mut *stream))
+            .await
+            .map_err(|_| fail("internal", "group open timed out"))??;
     if opened != "ok" {
         return Err(fail(status_code(&opened), opened));
     }
-    let mut socket =
-        GroupSocket { _transport: transport, stream, group_id, member, seq: 0, last_log_seq: None };
+    let mut socket = GroupSocket { _transport: transport, stream, seq: 0, last_log_seq: None };
     if member {
         let reply = socket.call("subscribe", &[]).await?;
         if reply.status != "ok" {
@@ -119,7 +69,7 @@ async fn open_inner(
 async fn read_opened(
     stream: &mut (dyn ramflux_transport::GatewaySessionTransport + Send),
 ) -> Result<String, SdkError> {
-    loop {
+    for _ in 0..128 {
         let (frame, _bytes) =
             crate::gateway::engine::read_gateway_server_frame_bytes(&mut *stream).await?;
         match frame {
@@ -130,11 +80,20 @@ async fn read_opened(
             _ => {}
         }
     }
+    Err(fail("bad_request", "too many frames before group open"))
 }
 
 impl GroupSocket {
-    pub(crate) async fn call(&mut self, op: &str, body: &[u8]) -> Result<GroupHostReply, SdkError> {
-        self.seq = self.seq.saturating_add(1);
+    async fn call(&mut self, op: &str, body: &[u8]) -> Result<GroupHostReply, SdkError> {
+        tokio::time::timeout(std::time::Duration::from_secs(60), self.exchange(op, body))
+            .await
+            .map_err(|_| fail("internal", "group operation timed out"))?
+    }
+    async fn exchange(&mut self, op: &str, body: &[u8]) -> Result<GroupHostReply, SdkError> {
+        self.seq = self
+            .seq
+            .checked_add(1)
+            .ok_or_else(|| fail("internal", "group request sequence exhausted"))?;
         let request_id = format!("{:016x}", self.seq);
         let frame = GatewayClientFrame::Group {
             request_id: request_id.clone(),
@@ -142,7 +101,7 @@ impl GroupSocket {
             body: if body.is_empty() { String::new() } else { b64(body) },
         };
         crate::gateway::engine::write_gateway_client_frame(&mut *self.stream, &frame).await?;
-        loop {
+        for _ in 0..128 {
             let (frame, _bytes) =
                 crate::gateway::engine::read_gateway_server_frame_bytes(&mut *self.stream).await?;
             match frame {
@@ -158,10 +117,7 @@ impl GroupSocket {
                 _ => {}
             }
         }
-    }
-
-    pub(crate) fn group_id(&self) -> &[u8; 32] {
-        &self.group_id
+        Err(fail("bad_request", "too many unrelated group frames"))
     }
 }
 
@@ -169,6 +125,7 @@ pub(crate) fn status_code(status: &str) -> &'static str {
     match status {
         "ok" => "ok",
         "not_found" => "not_found",
+        "pruned" => "pruned",
         "invite_invalid" => "invite_invalid",
         "join_key_stale" => "join_key_stale",
         "join_rate_limited" => "join_rate_limited",
@@ -186,18 +143,21 @@ pub(crate) fn reply_bytes(reply: &GroupHostReply) -> Result<Vec<u8>, SdkError> {
     if reply.body.is_empty() { Ok(Vec::new()) } else { b64_bytes(&reply.body) }
 }
 
-static HELD: tokio::sync::Mutex<std::collections::BTreeMap<[u8; 32], GroupSocket>> =
+type PoolKey = (std::path::PathBuf, String, [u8; 32]);
+type SocketSlot = Arc<tokio::sync::Mutex<Option<GroupSocket>>>;
+static HELD: tokio::sync::Mutex<std::collections::BTreeMap<PoolKey, SocketSlot>> =
     tokio::sync::Mutex::const_new(std::collections::BTreeMap::new());
 
-/// One member-session operation. Reuses the live socket, so a second read does not spend an open
-/// token. `open_frame` runs only when no socket is held.
-///
-/// `HELD` is a `tokio::sync::Mutex` and stays locked across the socket `.await`. That lock is the
-/// critical section: two member operations must not use the socket at once. It is not a
-/// `std::sync::Mutex`.
+#[derive(Clone, Copy)]
+pub(crate) struct MemberContext<'a> {
+    pub root: &'a Path,
+    pub store: &'a Store,
+}
+
+/// Serializes one account/group socket without holding the pool lock during network I/O.
 pub(crate) async fn member_op<F, Fut>(
     endpoint: &str,
-    data_root: &Path,
+    context: MemberContext<'_>,
     group_id: [u8; 32],
     op: &str,
     body: &[u8],
@@ -207,19 +167,30 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<GatewayClientFrame, SdkError>>,
 {
-    let mut held = HELD.lock().await;
-    if let Some(socket) = held.get_mut(&group_id) {
-        match socket.call(op, body).await {
+    let MemberContext { root: data_root, store: owner } = context;
+    let key = (data_root.to_path_buf(), owner.session_owner()?.to_owned(), group_id);
+    let slot = HELD
+        .lock()
+        .await
+        .entry(key)
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None)))
+        .clone();
+    let mut socket = slot.lock().await;
+    if let Some(live) = socket.as_mut() {
+        match live.call(op, body).await {
             Ok(reply) => return Ok(reply),
-            Err(_error) => {
-                held.remove(&group_id);
+            Err(_) => {
+                *socket = None;
             }
         }
     }
     let first = open_frame().await?;
-    let socket = open(endpoint, data_root, first, group_id, true).await?;
-    let socket = held.entry(group_id).or_insert(socket);
-    socket.call(op, body).await
+    let mut fresh = open(endpoint, data_root, first, true).await?;
+    let result = fresh.call(op, body).await;
+    if result.is_ok() {
+        *socket = Some(fresh);
+    }
+    result
 }
 
 pub(crate) async fn ident_call(
@@ -233,9 +204,73 @@ pub(crate) async fn ident_call(
         endpoint,
         data_root,
         GatewayClientFrame::GroupIdent { group_id: b64(&group_id) },
-        group_id,
         false,
     )
     .await?;
     socket.call(op, body).await
+}
+
+/// Only already-held sockets are observed; an idle read retains partial frames on cancellation.
+pub(crate) async fn notices(root: &Path, account: &str) -> Vec<[u8; 32]> {
+    let slots: Vec<_> = HELD
+        .lock()
+        .await
+        .iter()
+        .filter(|((owner, id, _), _)| owner == root && id == account)
+        .map(|((_, _, group), slot)| (*group, Arc::clone(slot)))
+        .collect();
+    let mut ready = Vec::new();
+    for (id, slot) in slots {
+        let Ok(mut held) = slot.try_lock() else { continue };
+        let Some(socket) = held.as_mut() else { continue };
+        if socket.last_log_seq.take().is_some() {
+            ready.push(id);
+        }
+        let incoming = tokio::time::timeout(
+            std::time::Duration::from_millis(1),
+            socket.stream.recv_idle_frame(),
+        )
+        .await;
+        match incoming {
+            Ok(Ok(bytes)) => match crate::gateway::engine::decode_gateway_server_frame_bytes(bytes)
+            {
+                Ok((GatewayServerFrame::GroupLogGrew { .. }, _)) => ready.push(id),
+                Ok((GatewayServerFrame::Close { .. } | GatewayServerFrame::Nack { .. }, _))
+                | Err(_) => {
+                    *held = None;
+                    ready.push(id);
+                }
+                _ => {}
+            },
+            Ok(Err(_)) => {
+                *held = None;
+                ready.push(id);
+            }
+            Err(_) => {}
+        }
+    }
+    ready.sort_unstable();
+    ready.dedup();
+    ready
+}
+
+pub(super) async fn held_groups(root: &Path, account: &str) -> Vec<[u8; 32]> {
+    HELD.lock()
+        .await
+        .keys()
+        .filter(|(owner, id, _)| owner == root && id == account)
+        .map(|(_, _, group)| *group)
+        .collect()
+}
+
+pub(crate) async fn close(root: &Path, account: &str) {
+    let sockets = {
+        let mut held = HELD.lock().await;
+        let keys: Vec<_> =
+            held.keys().filter(|(owner, id, _)| owner == root && id == account).cloned().collect();
+        keys.into_iter().filter_map(|key| held.remove(&key)).collect::<Vec<_>>()
+    };
+    for socket in sockets {
+        socket.lock().await.take();
+    }
 }

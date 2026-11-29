@@ -304,6 +304,7 @@ fn ack_runtime(mut account: LocalBusAccountState) -> (super::super::AccountRunti
         publications: std::collections::VecDeque::new(),
         ready_commands: crate::bus::account_runtime::ready_commands::Queue::default(),
         resume_receive_until: None,
+        groups: None,
         transient: crate::bus::account_runtime::TransientHost::default(),
         pairing: crate::bus::account_runtime::pairing_calls::Calls::default(),
         username: crate::bus::account_runtime::username_calls::Calls::default(),
@@ -466,7 +467,7 @@ async fn ack_step(
         Box::default(),
         Duration::from_secs(5),
     );
-    Ok(drive(runtime, step).await?.map(|(acked, _)| acked))
+    Ok(Box::pin(drive(runtime, step)).await?.map(|(acked, _)| acked))
 }
 
 /// Cursor failure keeps C; Recorded honours `state.accepted`.

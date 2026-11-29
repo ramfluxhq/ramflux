@@ -187,6 +187,7 @@ fn runtime_with_pending(
             publications: std::collections::VecDeque::new(),
             ready_commands: crate::bus::account_runtime::ready_commands::Queue::default(),
             resume_receive_until: None,
+            groups: None,
             transient: crate::bus::account_runtime::TransientHost::default(),
             pairing: crate::bus::account_runtime::pairing_calls::Calls::default(),
             username: crate::bus::account_runtime::username_calls::Calls::default(),
