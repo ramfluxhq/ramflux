@@ -29,6 +29,7 @@ mod owner;
 mod purge;
 mod revision;
 mod run;
+mod run_readback;
 mod session;
 mod sync;
 mod targeted;
@@ -49,8 +50,8 @@ pub use capabilities::{
     AGENT_MEMORY_PURGE_V1, BuildCommit, CAPABILITIES_V1, Capabilities, HISTORY_ERASE_V1,
     HOST_BOOTSTRAP_V1, LimitsFacts, MESSAGE_CONTEXT_DELIVERY_V1, MESSAGE_DELETE_V1,
     MESSAGE_FORGET_WRITES_V1, MESSAGE_IDEMPOTENCY_V1, MESSAGE_TARGET_V1, OWNER_ID_STABLE_V1,
-    RUN_APPROVALS_V1, SESSION_KEY_V1, STREAM_FRAMES_V1, SYNC_SNAPSHOT_V1, SYNC_WS_V1,
-    TARGETED_AGENTS_V1, require,
+    RUN_APPROVALS_V1, RUN_READBACK_V1, SESSION_KEY_V1, STREAM_FRAMES_V1, SYNC_SNAPSHOT_V1,
+    SYNC_WS_V1, TARGETED_AGENTS_V1, require,
 };
 pub use catalog::{Catalog, CatalogModel, CatalogTool};
 pub use client::PrxClient;
@@ -70,6 +71,7 @@ pub use owner::OwnerId;
 pub use purge::{PURGE_STORES, PurgeReceipt};
 pub use revision::{CatalogRevision, ConfigRevision};
 pub use run::{JobCancel, RunCancel, RunCode, RunState};
+pub use run_readback::RunReadback;
 pub use session::SessionCreated;
 pub use sync::{
     ApprovalCopy, EraseCopy, JournalEvent, LiveBody, LiveNotice, MirrorOp, PONG_FRAME,
