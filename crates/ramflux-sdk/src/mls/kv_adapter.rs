@@ -10,9 +10,11 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+type ReceiveReadSet = BTreeMap<(String, Vec<u8>), Option<Zeroizing<Vec<u8>>>>;
+
 #[derive(Default)]
 pub(crate) struct ReceiveWrites {
-    reads: BTreeMap<(String, Vec<u8>), Option<Zeroizing<Vec<u8>>>>,
+    reads: ReceiveReadSet,
     writes: WriteBatch,
 }
 pub(crate) type ReceiveCapture = Arc<Mutex<ReceiveWrites>>;

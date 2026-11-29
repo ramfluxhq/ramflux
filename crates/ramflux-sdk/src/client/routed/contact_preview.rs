@@ -7,6 +7,8 @@ use crate::client::identity_authority::HeadUse;
 use crate::prekey::SdkDeviceManifestResponse;
 use zeroize::Zeroizing;
 
+const MAX_PENDING_OPENS: usize = 16;
+
 #[derive(Clone)]
 pub(crate) struct PendingOpen {
     opened: Opened,
@@ -62,7 +64,6 @@ impl RamfluxClient {
         let Some(pending) = pending else { return Ok(None) };
         let preview = (pending.opened.routing.clone(), pending.opened.body.clone());
         let mut held = self.pending_routed_opens.borrow_mut();
-        const MAX_PENDING_OPENS: usize = 16;
         if held.len() >= MAX_PENDING_OPENS {
             held.clear();
         }

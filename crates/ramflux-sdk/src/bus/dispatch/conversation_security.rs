@@ -663,7 +663,7 @@ pub(crate) struct PreparedWelcome {
 }
 
 /// Discover at most two DM/self authorities through the MLS verifier's typed refresh request.
-/// Dropping a staged join consumes no KeyPackage or group state.
+/// Dropping a staged join consumes no `KeyPackage` or group state.
 async fn welcome_peers(
     client: &RamfluxClient,
     engine: &impl crate::gateway::access::GatewaySessionAccess,
@@ -1000,9 +1000,7 @@ struct HeldOrReady {
 
 async fn establish_dm(
     client: &RamfluxClient,
-    engine: &mut (
-             impl crate::gateway::access::MlsFrameAccess + crate::gateway::access::GatewaySessionAccess
-         ),
+    engine: &mut impl crate::gateway::access::GatewaySessionAccess,
     scope: &Scope,
     anchor: &str,
     conversation: &str,
@@ -1130,8 +1128,9 @@ pub(crate) async fn ensure_dm(
             remember_scope(client, &scope, now_u64())?;
             return Ok(());
         }
-        ReconcileOutcome::WaitingForWelcome { .. } => return Err(SdkError::NetworkingPending),
-        ReconcileOutcome::NotYetAvailable => return Err(SdkError::NetworkingPending),
+        ReconcileOutcome::WaitingForWelcome { .. } | ReconcileOutcome::NotYetAvailable => {
+            return Err(SdkError::NetworkingPending);
+        }
         ReconcileOutcome::UnknownScope => {}
     }
     let held = establish_dm(client, engine, &scope, anchor, &conversation, operation).await?;
@@ -1328,9 +1327,7 @@ async fn ensure_self_group(
 
 async fn tick_scopes(
     account: &mut LocalBusAccountState,
-    engine: &mut (
-             impl crate::gateway::access::MlsFrameAccess + crate::gateway::access::GatewaySessionAccess
-         ),
+    engine: &mut impl crate::gateway::access::GatewaySessionAccess,
     daily: bool,
 ) -> Result<(), SdkError> {
     let now = now_u64();
