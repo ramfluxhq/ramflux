@@ -61,7 +61,7 @@ pub(crate) async fn dispatch_message_bus_request(
         "conversation.list" => {
             let account_id = request_account_id(request)?;
             let account = local_bus_account(state, account_id)?;
-            let conversations = account.client.conversation_list()?;
+            let conversations = account.client.conversation_list_rows()?;
             Ok(local_bus_ok(serde_json::json!({ "conversations": conversations })))
         }
         "conversation.disappearing.set" => {

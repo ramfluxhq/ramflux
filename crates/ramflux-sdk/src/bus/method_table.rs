@@ -198,6 +198,7 @@ methods! {
         "contact.requests.policy.get",
         "contact.verification.status",
         "conversation.directory",
+        "conversation.dm.id",
         "conversation.list",
         "device.list",
         "grant.list",
