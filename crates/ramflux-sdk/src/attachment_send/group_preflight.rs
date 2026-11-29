@@ -9,6 +9,8 @@ use ramflux_protocol::large_attachment::{QualifiedOwner, SegmentLayout};
 
 pub(super) const BUNDLE_MAX: usize = 1 << 20;
 pub(super) const LOCATOR_MAX: usize = 32 << 10;
+// RFC2 framing, RFG2 opaque fields and signed receipt; owner/source bytes follow separately.
+const OPAQUE_CAPABILITY_FIXED_BYTES: usize = 425;
 
 pub(super) fn measure(
     rows: &[Row],
@@ -29,7 +31,7 @@ pub(super) fn measure(
         &owner.device_id,
         &owner.home_node_id,
     )?;
-    let capability = 417 + owner_len + source.len();
+    let capability = OPAQUE_CAPABILITY_FIXED_BYTES + owner_len + source.len();
     let caption_size =
         serde_json::to_vec(caption).map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?.len();
     let mut size = 1024_usize.saturating_add(caption_size);
