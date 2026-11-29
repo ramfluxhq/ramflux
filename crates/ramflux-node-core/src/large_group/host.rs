@@ -465,7 +465,7 @@ impl InviteSpec {
     }
 }
 
-fn log_view(row_key: &[u8], value: &[u8]) -> LgResult<LogView> {
+pub(super) fn log_view(row_key: &[u8], value: &[u8]) -> LgResult<LogView> {
     let seq_bytes: [u8; 8] =
         row_key.get(32..40).and_then(|bytes| bytes.try_into().ok()).ok_or(LgRefusal::Internal)?;
     let row = LogRow::decode(value)?;

@@ -52,3 +52,5 @@ pub use authority::{
     AUTHORITY_LIMIT, AdminReceipt, AuthorityChange, AuthorityLink, AuthorityState, Lifecycle,
     RoleRequest, TransferBody, TransferRecord, empty_ban_set_hash,
 };
+
+pub mod join_decision;

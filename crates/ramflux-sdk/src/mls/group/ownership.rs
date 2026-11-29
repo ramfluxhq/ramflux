@@ -119,6 +119,7 @@ fn header(group: &GroupRow, kind: EnvKind, nonce: [u8; 16], lifecycle: Lifecycle
         blob_ref: None,
         welcome_ref: None,
         added_p: Vec::new(),
+        added_nonces: Vec::new(),
         removed: Vec::new(),
         join_pk_new: None,
         auth: EnvAuth::AdminSig([0; 64]),

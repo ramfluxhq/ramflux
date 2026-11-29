@@ -157,9 +157,7 @@ impl Cx<'_> {
                     head.dissolved_seq = head.log_seq;
                     head.closure = row.encode();
                     LargeGroupHost::invalidate_void(&mut head);
-                    self.tx.delete_prefix(LgTable::Join, &gid, 2_000)?;
-                    head.pending_member = 0;
-                    head.pending_outsider = 0;
+                    self.close_joins(&gid, head.log_seq, env.header.post_id)?;
                     self.save_lifecycle(env, &head, &row, p)?;
                 }
                 row
@@ -255,6 +253,7 @@ impl Cx<'_> {
     pub(super) fn pending_queue(&self, gid: &[u8; 32], p: &[u8; 32]) -> LgResult<Option<u8>> {
         for queue in [QUEUE_MEMBER, QUEUE_OUTSIDER] {
             if let Some(bytes) = self.tx.get(LgTable::Join, &key(gid, &[&[queue], p]))?
+                && JoinRow::decode(&bytes)?.receipt.is_none()
                 && join_row_live(JoinRow::decode(&bytes)?.created_ms, self.now)
             {
                 return Ok(Some(queue));
@@ -287,16 +286,7 @@ impl Cx<'_> {
         let cap = self.host.config.commit_cap_24h.min(u32::try_from(RING_MAX).unwrap_or(u32::MAX));
         check_pacing(self.now, head.last_commit_at_ms, gap, &head.commits_24h, cap)?;
         // 5c: the join tie.
-        let genesis = Genesis::decode(&head.genesis)?;
-        let mut found = Vec::with_capacity(header.added_p.len());
-        for (index, p) in header.added_p.iter().enumerate() {
-            let duplicate = header.added_p.get(..index).is_some_and(|before| before.contains(p));
-            if duplicate || self.pset(gid, p)?.is_some() {
-                return Err(LgRefusal::CommitBadAdds);
-            }
-            found.push(self.pending_queue(gid, p)?);
-        }
-        let (from_member, from_outsider) = join_tie(&found, genesis.approval, by_admin)?;
+        let found = self.check_pending_adds(gid, head, header, by_admin)?;
         // Removals: leaves of the set only, never the owner; the admin ground needs an admin
         // commit, the leave ground a stored `leave`.
         let mut undo = Vec::with_capacity(header.removed.len());
@@ -338,21 +328,7 @@ impl Cx<'_> {
         if let Some(welcome_ref) = header.welcome_ref {
             self.welcome_store(gid, seq, &welcome_ref, &header.added_p)?;
         }
-        for (p, queue) in header.added_p.iter().zip(&found) {
-            if let Some(queue) = queue {
-                self.tx.del(LgTable::Join, &key(gid, &[&[*queue], p]))?;
-            }
-            let member = PsetRow { role: ROLE_MEMBER, joined_ms: row.appended_ms, leaving: false };
-            self.pset_insert(gid, head, p, &member)?;
-        }
-        head.pending_member = head.pending_member.saturating_sub(from_member);
-        head.pending_outsider = head.pending_outsider.saturating_sub(from_outsider);
-        let mut admin_removal = false;
-        for removal in &header.removed {
-            self.pset_remove(gid, head, &removal.p)?;
-            self.set_role(gid, &removal.p, ROLE_MEMBER)?;
-            admin_removal |= removal.ground == RemoveGround::Admin;
-        }
+        let admin_removal = self.apply_commit_roster(gid, head, header, &found, row.appended_ms)?;
         if let Some(join_pk) = header.join_pk_new {
             head.join_pk = join_pk;
         }
@@ -386,6 +362,71 @@ impl Cx<'_> {
             self.maybe_roll(gid, head)?;
         }
         Ok(row)
+    }
+
+    fn apply_commit_roster(
+        &self,
+        gid: &[u8; 32],
+        head: &mut HeadRow,
+        header: &ramflux_crypto::large_group::EnvHeader,
+        found: &[Option<u8>],
+        appended_ms: u64,
+    ) -> LgResult<bool> {
+        for (p, queue) in header.added_p.iter().zip(found) {
+            if let Some(queue) = queue {
+                let row_key = key(gid, &[&[*queue], p]);
+                let mut pending = JoinRow::decode(
+                    &self.tx.get(LgTable::Join, &row_key)?.ok_or(LgRefusal::Internal)?,
+                )?;
+                let welcome_ref = header.welcome_ref.ok_or(LgRefusal::BlobMissing)?;
+                self.set_join_decision(
+                    gid,
+                    p,
+                    &mut pending,
+                    ramflux_crypto::large_group::join_decision::JoinDecision::Joined {
+                        commit_seq: head.log_seq,
+                        welcome_ref,
+                        epoch: head.epoch.checked_add(1).ok_or(LgRefusal::Internal)?,
+                    },
+                    header.post_id,
+                )?;
+                self.tx.put(LgTable::Join, &row_key, &pending.encode())?;
+            }
+            let member = PsetRow { role: ROLE_MEMBER, joined_ms: appended_ms, leaving: false };
+            self.pset_insert(gid, head, p, &member)?;
+        }
+        let mut admin_removal = false;
+        for removal in &header.removed {
+            self.pset_remove(gid, head, &removal.p)?;
+            self.set_role(gid, &removal.p, ROLE_MEMBER)?;
+            admin_removal |= removal.ground == RemoveGround::Admin;
+        }
+        Ok(admin_removal)
+    }
+
+    fn check_pending_adds(
+        &self,
+        gid: &[u8; 32],
+        head: &HeadRow,
+        header: &ramflux_crypto::large_group::EnvHeader,
+        by_admin: bool,
+    ) -> LgResult<Vec<Option<u8>>> {
+        let genesis = Genesis::decode(&head.genesis)?;
+        let mut found = Vec::with_capacity(header.added_p.len());
+        for (index, p) in header.added_p.iter().enumerate() {
+            let duplicate = header.added_p.get(..index).is_some_and(|before| before.contains(p));
+            if duplicate || self.pset(gid, p)?.is_some() {
+                return Err(LgRefusal::CommitBadAdds);
+            }
+            let nonce = header.added_nonces.get(index).ok_or(LgRefusal::CommitBadAdds)?;
+            let (_, pending) = self.find_join(gid, p)?.ok_or(LgRefusal::CommitBadAdds)?;
+            if pending.request_nonce != *nonce || pending.receipt.is_some() {
+                return Err(LgRefusal::CommitBadAdds);
+            }
+            found.push(self.pending_queue(gid, p)?);
+        }
+        join_tie(&found, genesis.approval, by_admin)?;
+        Ok(found)
     }
 
     /// `leave{P}`: the leaver gets no more tokens at once; its leaf goes with the next commit that
@@ -446,7 +487,7 @@ impl Cx<'_> {
         Ok(entry)
     }
 
-    /// Delete pending join rows of `queue` older than 24 h and recount the queue.
+    /// Sign expired requests after 24 h; retain bounded outcomes for seven days and recount.
     pub(super) fn expire_joins(
         &self,
         gid: &[u8; 32],
@@ -462,11 +503,29 @@ impl Cx<'_> {
         )?;
         let mut left = 0_u32;
         for (row_key, value) in rows {
-            if super::check::join_expired(JoinRow::decode(&value)?.created_ms, self.now) {
+            let mut row = JoinRow::decode(&value)?;
+            if self.now.saturating_sub(row.created_ms) >= 7 * super::check::DAY_MS {
                 self.tx.del(LgTable::Join, &row_key)?;
-            } else {
-                left = left.saturating_add(1);
+                continue;
             }
+            if row.receipt.is_none() && super::check::join_expired(row.created_ms, self.now) {
+                let p: [u8; 32] = row_key
+                    .get(prefix.len()..)
+                    .and_then(|v| v.try_into().ok())
+                    .ok_or(LgRefusal::Internal)?;
+                let expired_at = row.created_ms.saturating_add(super::check::JOIN_TTL_MS);
+                self.set_join_decision(
+                    gid,
+                    &p,
+                    &mut row,
+                    ramflux_crypto::large_group::join_decision::JoinDecision::Expired {
+                        expired_at,
+                    },
+                    [0; 16],
+                )?;
+                self.tx.put(LgTable::Join, &row_key, &row.encode())?;
+            }
+            left = left.saturating_add(1);
         }
         if queue == QUEUE_MEMBER {
             head.pending_member = left;

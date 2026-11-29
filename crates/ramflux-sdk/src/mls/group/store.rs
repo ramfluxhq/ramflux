@@ -26,7 +26,6 @@ pub(crate) const BAN: &str = "rf/lg/ban";
 pub(crate) const ROUTE: &str = "rf/lg/route";
 pub(crate) const PUSH: &str = "rf/lg/push";
 pub(crate) const FAN: &str = "rf/lg/fan";
-pub(crate) const DECLINED: &str = "rf/lg/declined";
 
 const UPSERT: &str = "INSERT INTO mls_kv(label,key,value) VALUES(?1,?2,?3) \
     ON CONFLICT(label,key) DO UPDATE SET value=excluded.value";
@@ -123,6 +122,8 @@ pub(crate) struct AttachRef {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct PendingRow {
     pub request_id: String,
+    pub join_operations: Vec<String>,
+    pub cancel_operations: Vec<String>,
     pub group_id: [u8; 32],
     pub host_node_id: String,
     pub reason: String,
@@ -133,6 +134,25 @@ pub(crate) struct PendingRow {
     pub key_package: Vec<u8>,
     pub link: String,
     pub mention_key: [u8; 32],
+    pub request_nonce: [u8; 16],
+    pub reply_hpke_sk: [u8; 32],
+    pub request_hash: [u8; 32],
+    pub submission: Vec<u8>,
+    pub last_submit_ms: u64,
+    pub phase: JoinPhase,
+    pub cancel_id: Option<[u8; 16]>,
+    pub cancel_bytes: Vec<u8>,
+    pub desired_reason: Option<String>,
+    pub verified_note_hash: Option<[u8; 32]>,
+    pub verified_set_hash: Option<[u8; 32]>,
+    pub verified_head_seq: Option<u64>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) enum JoinPhase {
+    AwaitingResult,
+    NoteVerified,
+    CancelRequested,
+    Reconciling,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -281,6 +301,20 @@ impl Store {
             overlay: Some(RefCell::new(Vec::new())),
             owner: self.owner.clone(),
         }
+    }
+
+    /// Join an existing projection overlay, or commit these writes as one projection.
+    pub(super) fn project<T>(
+        &self,
+        write: impl FnOnce(&Self) -> Result<T, SdkError>,
+    ) -> Result<T, SdkError> {
+        if self.overlay.is_some() {
+            return write(self);
+        }
+        let pending = self.staging();
+        let output = write(&pending)?;
+        pending.commit_projection()?;
+        Ok(output)
     }
 
     pub(super) fn commit_projection(&self) -> Result<(), SdkError> {
@@ -617,14 +651,6 @@ impl Store {
 
     pub(crate) fn put_fan(&self, group: &[u8; 32], row: &FanStamp) -> Result<(), SdkError> {
         self.write(FAN, group, row)
-    }
-
-    pub(crate) fn declined(&self, group: &[u8; 32]) -> Result<Vec<String>, SdkError> {
-        Ok(self.read(DECLINED, group)?.unwrap_or_default())
-    }
-
-    pub(crate) fn put_declined(&self, group: &[u8; 32], rows: &[String]) -> Result<(), SdkError> {
-        self.write(DECLINED, group, &rows)
     }
 
     pub(super) fn remove(&self, label: &str, key: &[u8]) -> Result<(), crate::SdkError> {

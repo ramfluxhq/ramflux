@@ -219,6 +219,7 @@ policies! {
     "group.invite.revoke" => ("group", true, true, false, false),
     "group.join" => ("group", true, true, false, false),
     "group.join.pending" => ("group", false, true, false, false),
+    "group.join.cancel" => ("group", true, true, false, false),
     "group.leave" => ("group", true, true, false, false),
     "group.list" => ("group", false, true, false, false),
     "group.mark_read" => ("group", true, true, false, false),

@@ -259,9 +259,7 @@ pub(super) fn dissolve(
         parts.store.read(super::lifecycle::DEVICE_JOBS, b"all")?.unwrap_or_default();
     jobs.retain(|job| job.group_id != group.group_id);
     parts.store.write(super::lifecycle::DEVICE_JOBS, b"all", &jobs)?;
-    let mut pending_joins = parts.store.pending()?;
-    pending_joins.retain(|pending| pending.group_id != group.group_id);
-    parts.store.put_pending(&pending_joins)?;
+    // Pending joins reconcile the signed dissolution outcome; local closure is not its receipt.
     for code in ["admission_needs_online", "head_commit_rejected", "rejoin_needed"] {
         presentation::clear_warning(group, code);
     }

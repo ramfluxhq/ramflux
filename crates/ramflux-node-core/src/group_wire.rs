@@ -28,10 +28,13 @@
 //! | `create.prepare` | ident (zero group) | empty | `prep_id[16], host_head_pk[32], token_root_pk[32]` |
 //! | `create` | ident (zero group) | `prep_id[16], var genesis, owner_sig[64]` | `group_id[32]` |
 //! | `tokens` | ident | `SignedReq` | `TokenReply` |
-//! | `welcome.get` | ident | `SignedReq` (empty inner body) | `commit_seq u64, blob_ref[32], total u32, bytes u64, var genesis, te u32` |
+//! | `welcome.get` | ident | `SignedReq` (inner `request_nonce[16], poll_nonce[16]`) | `JoinPollReply` (uniform complete active set and signed outcome) |
 //! | `submit`, `leave`, `void` | ident | `Envelope` (admin or P signature) | as member `submit` |
 //! | `admin` | ident | `Envelope` (Admin=9, signed request payload) | signed `AdminReceipt` |
-//! | `join.pending` | ident | `SignedReq` | `count u32` then per row `p[32], queue u8, kind u8, join_pk_id[32], var key_package, var sealed, requested_at u64, expires_at u64` |
+//! | `join.pending` | ident | `SignedReq` (inner empty or target `p[32]`) | count, bounded request rows with nonce/reply key/signature/hash and optional signed outcome |
+//! | `join.decide` | ident | `SignedReq` over target, nonce, authority hash, decision id and opaque reply | signed immutable outcome |
+//! | `join.cancel` | ident | `SignedReq` over nonce, cancel id and original request hash | signed immutable outcome |
+//! | `join.note` | member | target, nonce, note id, fixed 65536-byte ciphertext and bound commit token | empty |
 //! | `invite.put` | ident | `SignedReq` (body = invite spec) | empty |
 //! | `invite.revoke` | ident | `SignedReq` (body = invite id) | empty |
 
@@ -63,6 +66,7 @@ const MEMBER_OPS: &[&str] = &[
     "attach.get",
     "attach.delete",
     "route.register",
+    "join.note",
     "join",
 ];
 const IDENT_OPS: &[&str] = &[
@@ -77,6 +81,8 @@ const IDENT_OPS: &[&str] = &[
     "admin",
     "join",
     "join.pending",
+    "join.decide",
+    "join.cancel",
     "invite.put",
     "invite.revoke",
 ];

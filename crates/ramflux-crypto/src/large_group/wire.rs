@@ -196,6 +196,8 @@ pub struct EnvHeader {
     /// hash, not part of the AAD (the Welcome exists only after the commit is framed).
     pub welcome_ref: Option<[u8; 32]>,
     pub added_p: Vec<[u8; 32]>,
+    /// One exact pending-request nonce per added pseudonym, in the same order.
+    pub added_nonces: Vec<[u8; 16]>,
     pub removed: Vec<Removal>,
     pub join_pk_new: Option<[u8; 32]>,
     pub auth: EnvAuth,
@@ -310,6 +312,9 @@ impl EnvHeader {
         if self.welcome_ref.is_some() && self.added_p.is_empty() {
             return Err(LgError::Format("welcome without adds"));
         }
+        if self.added_nonces.len() != self.added_p.len() {
+            return Err(LgError::Format("Add request nonce count"));
+        }
         if self.added_p.len() > MAX_ADDS_PER_COMMIT || self.removed.len() > MAX_REMOVED {
             return Err(LgError::Format("commit list too long"));
         }
@@ -348,8 +353,8 @@ impl EnvHeader {
             put_opt32(enc, self.welcome_ref.as_ref());
         }
         put_count(enc, self.added_p.len());
-        for p in &self.added_p {
-            enc.fixed(p);
+        for (p, nonce) in self.added_p.iter().zip(&self.added_nonces) {
+            enc.fixed(p).fixed(nonce);
         }
         put_count(enc, self.removed.len());
         for removal in &self.removed {
@@ -448,8 +453,10 @@ impl EnvHeader {
         let welcome_ref = get_opt32(dec)?;
         let adds = get_count(dec, MAX_ADDS_PER_COMMIT, "added count")?;
         let mut added_p = Vec::with_capacity(adds);
+        let mut added_nonces = Vec::with_capacity(adds);
         for _ in 0..adds {
             added_p.push(dec.fixed()?);
+            added_nonces.push(dec.fixed()?);
         }
         let removals = get_count(dec, MAX_REMOVED, "removed count")?;
         let mut removed = Vec::with_capacity(removals);
@@ -483,6 +490,7 @@ impl EnvHeader {
             blob_ref,
             welcome_ref,
             added_p,
+            added_nonces,
             removed,
             join_pk_new,
             auth,
@@ -768,7 +776,7 @@ impl ReadReply {
             entries.push(LogView::decode_from(&mut dec)?);
         }
         dec.finish()?;
-        Ok(Self { genesis, te, epoch, last_seq, now_ms, floor_seq, admin_chain, closure, entries })
+        Ok(Self { genesis, te, epoch, last_seq, floor_seq, now_ms, admin_chain, closure, entries })
     }
 }
 
@@ -852,17 +860,54 @@ pub struct JoinRequest {
     pub auth: Vec<u8>,
     pub join_pk_id: [u8; 32],
     pub sealed: Vec<u8>,
+    pub request_nonce: [u8; 16],
+    pub reply_hpke_pk: [u8; 32],
+    pub request_signature: [u8; 64],
 }
 
 impl JoinRequest {
     #[must_use]
+    pub fn signing_bytes(&self, group: &[u8; 32]) -> Vec<u8> {
+        let mut out = Enc::new(b"rf-lg-join-request-signature-v1");
+        out.fixed(group)
+            .u8(self.kind.code())
+            .fixed(blake3::hash(&self.key_package).as_bytes())
+            .fixed(&self.join_pk_id)
+            .fixed(blake3::hash(&self.sealed).as_bytes())
+            .fixed(&self.request_nonce)
+            .fixed(&self.reply_hpke_pk);
+        out.finish()
+    }
+    #[must_use]
+    pub fn request_hash(&self, group: &[u8; 32]) -> [u8; 32] {
+        *blake3::hash(&self.signing_bytes(group)).as_bytes()
+    }
+    pub fn sign(&mut self, group: &[u8; 32], seed: &[u8; 32]) {
+        self.request_signature =
+            SigningKey::from_bytes(seed).sign(&self.signing_bytes(group)).to_bytes();
+    }
+    /// # Errors
+    /// Rejects a request not signed by its actual `KeyPackage` pseudonym.
+    pub fn verify(&self, group: &[u8; 32], p: &[u8; 32]) -> Result<(), LgError> {
+        VerifyingKey::from_bytes(p)
+            .map_err(|_| LgError::Verify("join signer"))?
+            .verify(
+                &self.signing_bytes(group),
+                &ed25519_dalek::Signature::from_bytes(&self.request_signature),
+            )
+            .map_err(|_| LgError::Verify("join request signature"))
+    }
+    #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mut enc = Enc::new(LG_JOIN_V1.as_bytes());
+        let mut enc = Enc::new(b"rf-lg-join-request-v2");
         enc.u8(self.kind.code())
             .var(&self.key_package)
             .var(&self.auth)
             .fixed(&self.join_pk_id)
-            .var(&self.sealed);
+            .var(&self.sealed)
+            .fixed(&self.request_nonce)
+            .fixed(&self.reply_hpke_pk)
+            .fixed(&self.request_signature);
         enc.finish()
     }
 
@@ -870,7 +915,7 @@ impl JoinRequest {
     /// Returns an error for a malformed request, or a token kind without a well-formed token.
     pub fn decode(bytes: &[u8]) -> Result<Self, LgError> {
         let mut dec = Dec::new(bytes);
-        if dec.var(LG_JOIN_V1.len())? != LG_JOIN_V1.as_bytes() {
+        if dec.var(64)? != b"rf-lg-join-request-v2" {
             return Err(LgError::Format("join domain"));
         }
         let req = Self {
@@ -879,6 +924,9 @@ impl JoinRequest {
             auth: dec.var(MAX_JOIN_AUTH)?.to_vec(),
             join_pk_id: dec.fixed()?,
             sealed: dec.var(MAX_JOIN_SEALED)?.to_vec(),
+            request_nonce: dec.fixed()?,
+            reply_hpke_pk: dec.fixed()?,
+            request_signature: dec.fixed()?,
         };
         dec.finish()?;
         if req.kind.token_bucket().is_some() {
@@ -921,7 +969,10 @@ pub fn join_bind(req: &JoinRequest) -> [u8; 32] {
     enc.u8(req.kind.code())
         .fixed(blake3::hash(&req.key_package).as_bytes())
         .fixed(&req.join_pk_id)
-        .fixed(blake3::hash(&req.sealed).as_bytes());
+        .fixed(blake3::hash(&req.sealed).as_bytes())
+        .fixed(&req.request_nonce)
+        .fixed(&req.reply_hpke_pk)
+        .fixed(&req.request_signature);
     *blake3::hash(&enc.finish()).as_bytes()
 }
 
@@ -1065,6 +1116,7 @@ mod tests {
             blob_ref: None,
             welcome_ref: None,
             added_p: Vec::new(),
+            added_nonces: Vec::new(),
             removed: Vec::new(),
             join_pk_new: None,
             auth: EnvAuth::Token(token),
@@ -1094,6 +1146,7 @@ mod tests {
             blob_ref: None,
             welcome_ref: Some([9; 32]),
             added_p: vec![[7; 32]],
+            added_nonces: vec![[0; 16]],
             removed: Vec::new(),
             join_pk_new: None,
             auth,
@@ -1193,6 +1246,7 @@ mod tests {
         let mut leave = commit_header(EnvAuth::PSig([0; 64]), None);
         leave.kind = EnvKind::Leave;
         leave.added_p.clear();
+        leave.added_nonces.clear();
         leave.welcome_ref = None;
         assert!(leave.check().is_ok(), "leave keeps the P signature");
     }
@@ -1202,6 +1256,7 @@ mod tests {
         let mut commit =
             commit_header(EnvAuth::CommitTokens(four_tokens(1)), Some(TokenBucket::Commit));
         commit.added_p.clear();
+        commit.added_nonces.clear();
         assert!(commit.check().is_err(), "a welcome without adds must be refused");
         let mut post = post_header(Token { te: 1, input: [5; 32], tag: [6; 32] });
         post.welcome_ref = Some([1; 32]);
@@ -1221,6 +1276,9 @@ mod tests {
             auth: vec![2; 20],
             join_pk_id: [3; 32],
             sealed: vec![4; 30],
+            request_nonce: [1; 16],
+            reply_hpke_pk: [2; 32],
+            request_signature: [3; 64],
         };
         let decoded = JoinRequest::decode(&request.encode()).expect("test: join decodes");
         assert_eq!(decoded, request, "join request must round trip");

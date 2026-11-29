@@ -156,13 +156,9 @@ pub(crate) async fn requests(
     super::ownership::require_active(&group)?;
     require_admin(&group)?;
     let queued = commit::fetch_pending(parts, &group).await?;
-    let declined = parts.store.declined(group_id)?;
     let mut out = Vec::new();
     for row in queued {
         let id = b64(&row.p);
-        if declined.iter().any(|item| item == &id) {
-            continue;
-        }
         let opened = open_row(parts, &group, &row, now_ms)?;
         let anchor = join::credential_anchor(&opened.credential)?;
         out.push(json!({
@@ -186,11 +182,7 @@ pub(crate) async fn approve(
     let mut group = commit::load_group(parts.store, group_id)?;
     super::ownership::require_active(&group)?;
     require_admin(&group)?;
-    let queued = commit::fetch_pending(parts, &group).await?;
-    let row = queued
-        .into_iter()
-        .find(|row| b64(&row.p) == request_id)
-        .ok_or_else(|| fail("request_not_found", request_id))?;
+    let row = commit::fetch_request(parts, &group, request_id).await?;
     if parts.store.bans(group_id)?.contains(&row.p) {
         return Err(fail("banned", String::new()));
     }
@@ -211,32 +203,14 @@ pub(crate) async fn approve(
         row.kind,
         row.join_pk_id,
         now_ms,
+        row.request_nonce,
     )
     .await?;
     remember_opened(parts, group_id, &opened)?;
     Ok(seq)
 }
 
-pub(crate) async fn decline(
-    parts: &Parts<'_>,
-    group_id: &[u8; 32],
-    request_id: &str,
-) -> Result<(), SdkError> {
-    let group = commit::load_group(parts.store, group_id)?;
-    super::ownership::require_active(&group)?;
-    require_admin(&group)?;
-    let queued = commit::fetch_pending(parts, &group).await?;
-    if !queued.iter().any(|row| b64(&row.p) == request_id) {
-        return Err(fail("request_not_found", request_id));
-    }
-    let mut rows = parts.store.declined(group_id)?;
-    if !rows.iter().any(|item| item == request_id) {
-        rows.push(request_id.to_owned());
-    }
-    parts.store.put_declined(group_id, &rows)
-}
-
-fn require_admin(group: &GroupRow) -> Result<(), SdkError> {
+pub(super) fn require_admin(group: &GroupRow) -> Result<(), SdkError> {
     if group.admin || our_p(&group.owner_seed) == group.owner_p {
         Ok(())
     } else {
@@ -316,6 +290,7 @@ fn blank_header(group: &GroupRow, kind: EnvKind, post_id: [u8; 16]) -> EnvHeader
         blob_ref: None,
         welcome_ref: None,
         added_p: Vec::new(),
+        added_nonces: Vec::new(),
         removed: Vec::new(),
         join_pk_new: None,
         auth: EnvAuth::AdminSig([0; 64]),

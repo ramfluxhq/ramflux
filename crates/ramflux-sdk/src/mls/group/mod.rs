@@ -14,6 +14,9 @@ pub(crate) use device::debug_dispatch;
 mod events;
 mod host;
 mod join;
+mod join_moderation;
+mod join_operation;
+mod join_result;
 mod json_out;
 mod lifecycle;
 mod members;
@@ -71,6 +74,7 @@ pub(crate) struct CreateResult {
     pub group_id: [u8; 32],
 }
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) enum JoinOutcome {
     Joined { group_id: [u8; 32] },
     Pending { request_id: String, reason: String, expires_at: u64 },
