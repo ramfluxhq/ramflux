@@ -4,7 +4,6 @@
 //! The `rfc-push-1` session: one persistent QUIC connection to the centre edge, `sync` frames, and
 //! wake batches for the handoff socket (at most four streams in flight).
 use std::net::SocketAddr;
-use std::os::unix::fs::DirBuilderExt;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -389,11 +388,14 @@ fn prepare_state_dir(state_path: &std::path::Path) -> Result<(), String> {
         return Ok(());
     };
     if !parent.exists() {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent)
-            .map_err(|error| format!("push state directory: {error}"))?;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(parent).map_err(|error| format!("push state directory: {error}"))?;
     }
     Ok(())
 }
