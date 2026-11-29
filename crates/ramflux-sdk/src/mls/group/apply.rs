@@ -12,7 +12,7 @@ use super::Parts;
 use super::commit::{self, require_member};
 use super::display;
 use super::events::{self, GroupEvent};
-use super::host::{b64, b64_fixed, fail};
+use super::host::{b64, fail};
 use super::post::{self, draw_u};
 use super::presentation::{self, ServiceRow};
 use super::session::{member_op, reply_bytes};

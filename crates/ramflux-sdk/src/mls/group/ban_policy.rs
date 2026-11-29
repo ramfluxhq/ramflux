@@ -334,9 +334,7 @@ pub(super) fn check_prefix(
     } else if intermediate(header) {
         let candidate: Option<Candidate> = store.read(CANDIDATE, &group.group_id)?;
         if candidate.is_some_and(|c| {
-            group.applied_seq >= c.seq
-                && c.previous_hash == group.ban_set_hash
-                && header.ban_set_hash == c.after_hash
+            group.applied_seq >= c.seq && c.applies(group) && header.ban_set_hash == c.after_hash
         }) {
             return Ok(());
         }
@@ -424,6 +422,15 @@ struct Candidate {
     epoch_after: u64,
     previous_hash: [u8; 32],
     after_hash: [u8; 32],
+    authority_hash: [u8; 32],
+}
+
+impl Candidate {
+    fn applies(&self, group: &GroupRow) -> bool {
+        self.previous_hash == group.ban_set_hash
+            && self.authority_hash == group.authority_hash
+            && group.epoch.checked_add(1) == Some(self.epoch_after)
+    }
 }
 
 pub(super) fn remember_candidate(
@@ -466,6 +473,7 @@ pub(super) fn remember_candidate(
                 .checked_add(1)
                 .ok_or_else(|| reject("corrective epoch overflow"))?,
             previous_hash: group.ban_set_hash,
+            authority_hash: group.authority_hash,
             after_hash: active_ban_set_hash(&group.group_id, &ids).map_err(reject)?,
         },
     )
@@ -478,7 +486,7 @@ pub(super) fn corrective_void_prefix(
 ) -> Result<Option<([u8; 32], u64)>, SdkError> {
     let candidate: Option<Candidate> = store.read(CANDIDATE, &group.group_id)?;
     Ok(candidate
-        .filter(|c| c.seq == target && c.previous_hash == group.ban_set_hash)
+        .filter(|c| c.seq == target && c.applies(group))
         .map(|c| (c.after_hash, c.epoch_after)))
 }
 
@@ -504,7 +512,7 @@ pub(super) fn corrective_target(
     let candidate: Option<Candidate> = store.read(CANDIDATE, &group.group_id)?;
     Ok(candidate
         .filter(|c| {
-            c.previous_hash == group.ban_set_hash
+            c.applies(group)
                 && (entry.seq == c.seq
                     || (group.applied_seq >= c.seq
                         && entry.envelope.header.epoch == c.epoch_after
