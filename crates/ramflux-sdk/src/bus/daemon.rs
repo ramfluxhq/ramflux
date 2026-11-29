@@ -259,6 +259,7 @@ async fn dispatch_local_bus_remainder(
             crate::bus::dispatch::residue::dispatch_residue(request, state)
         }
         method if method.starts_with("agent.") => dispatch_agent_methods(request, state).await,
+        "notification.items" => crate::bus::dispatch::notification_class::dispatch(request, state),
         other => Err(SdkError::LocalBus(format!("unsupported local bus method: {other}"))),
     }
 }

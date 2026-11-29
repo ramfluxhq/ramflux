@@ -67,9 +67,10 @@ methods! {
     LocalFirst(Always) => Actor: ["object.get", "object.get.begin", "username.mutate", "profile.update", "account.reach.set"];
     LocalRead(Always) => Actor: ["profile.avatar.get", "contact.avatar.get"];
     LocalMutation(Always) => Actor: ["profile.avatar.set", "profile.avatar.remove"];
-    LocalRead(Always) => Actor: ["a2i.list_pending", "agent.approval.list", "agent.catalog", "agent.job.list", "agent.job.sessions", "device.pair.status", "device.transfer.status", "push.keyset.get"];
+    LocalRead(Always) => Actor: ["a2i.list_pending", "agent.approval.list", "agent.catalog", "agent.job.list", "agent.job.sessions", "device.pair.status", "device.transfer.status", "notification.items", "push.keyset.get"];
     LocalMutation(Always) => Actor: [
         "account.config.set",
+        "account.presence.note",
         "device.rename",
         "a2i.acknowledge",
         "agent.approval.decide",

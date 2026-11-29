@@ -246,7 +246,9 @@ async fn promote(
     if *disconnected.borrow() {
         return Err(SdkError::CustodySetupInvalid);
     }
-    supervisor.activate_native(&id, secret, None).await
+    supervisor
+        .activate_opened(&id, secret, None, crate::bus::session_event::SessionReason::Restored)
+        .await
 }
 
 async fn refresh_checkpoints(config: &crate::LocalBusConfig, id: &str) -> Result<(), SdkError> {
