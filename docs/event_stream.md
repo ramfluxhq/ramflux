@@ -11,7 +11,22 @@ Events carry `seq` and `at`.
 attended-frontend marker (an empty topic list). The ephemeral topics are
 `state.changed`, `account.restore.finished`, `mcp.approval.request`, and
 `message.transient`. That opener acknowledges `{"subscribed": true}` and
-delivers those live events. A journal topic, including `*`, is refused with
+delivers those live events.
+
+`account.session.changed` is not one of those topics and is not read from the
+journal. After the daemon commits a session change, it pushes the event to
+every live connection (local socket and C ABI), including connections that
+never touched the account. A reader of `account.list` after the event sees
+the new state. The body is
+`{local_account_id, state, reason, generation}` and carries no secrets.
+`state` is `unlocked`, `locked`, or `removed`. `reason` is `lock`,
+`sign_out`, `unlock`, `switch`, `created`, `restored`, `removed`, or
+`app_lock`. `generation` increases by one per account for each event in this
+daemon process. Each connection keeps a bounded queue of these frames: a
+newer frame for one account replaces only that account's pending frame.
+`account.app_lock.changed` stays on its own last-frame slot. App-lock engage
+uses reason `app_lock`. An unlock that also releases the fence uses reason
+`unlock` and still sends `account.app_lock.changed`. A journal topic, including `*`, is refused with
 `unsupported reader request` when the account reader is open, and `*` is refused
 the same way before the reader exists. `bus.subscribe` is the supported
 live-update method for phones.

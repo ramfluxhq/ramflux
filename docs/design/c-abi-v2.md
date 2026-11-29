@@ -314,6 +314,45 @@ shutdown is unfinished. It never interrupts the supervisor or grants ownership
 to a replacement. Stop submissions and event pumps before closing; a lost reply
 still has unknown business effects.
 
+## Account session events
+
+`account.session.changed` is pushed to every live connection after the daemon
+commits the change, including this in-process connection and connections that
+never called a method on that account. It is not a journal topic. `event_poll`
+returns it before subscription frames, including when no subscription is open.
+The host does not need `bus.subscribe`.
+
+Each connection has a bounded queue of these frames, separate from the
+`account.app_lock.changed` slot. The queue holds at most one pending frame per
+account: a newer event for that account replaces the older one and leaves
+other accounts in place. When the queue is full of distinct accounts, the
+oldest account's pending frame is dropped.
+
+The body has no secrets:
+
+```json
+{
+  "local_account_id": "<id>",
+  "state": "unlocked",
+  "reason": "unlock",
+  "generation": 1
+}
+```
+
+`state` is `unlocked`, `locked`, or `removed` (the id is gone from
+`account.list`). `reason` is `lock` (`account.lock`, or a daemon close of an
+open session), `sign_out`, `unlock` (code or silent), `switch` (the silent
+open inside `account.switch`), `created` (create, or a pairing join that
+leaves the account open), `restored` (startup reopen or recovery), `removed`
+(`account.remove_local`), or `app_lock` (app-lock engage). A release that is
+part of an unlock is reported as `unlock`; `account.app_lock.changed` is
+still sent. `generation` is a decimal integer that increases by one per
+account inside this daemon process.
+
+`event_poll` returns the frame with status 0. It is not tagged as a
+subscription event, so hosts must not drop it for a subscription-generation
+mismatch.
+
 ## Events and errors
 
 The cbindgen header declares `int32_t ramflux_v2_event_reset(uint64_t handle, uint64_t subscription_generation)`.

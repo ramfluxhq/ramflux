@@ -713,6 +713,10 @@ pub extern "C" fn ramflux_v2_event_poll(handle: u64, out: *mut *mut RamfluxBuffe
                 super::buffer::write_buffer(out, bytes.to_vec())?;
                 return Ok(());
             }
+            if let Some(bytes) = client.shared.pop_session() {
+                super::buffer::write_buffer(out, bytes.to_vec())?;
+                return Ok(());
+            }
             let mut events = client.shared.events.lock().map_err(|_| internal())?;
             while events.queue.front().is_some_and(|event| {
                 !events.active || event.generation == 0 || event.generation != events.generation
