@@ -125,7 +125,25 @@ fn status(
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let body: IdBody = serde_json::from_value(request.body.clone())?;
     let store = open_store(&account.client, request_account_id(request)?)?;
-    Ok(local_bus_ok(progress(&store.status(&body.prepare_id)?)))
+    let row = store.status(&body.prepare_id)?;
+    let mut response = progress(&row);
+    response["message_id"] = json!(
+        super::send_reconcile::message_for_prepare(&account.client, &body.prepare_id,)?
+            .or(row.message_id)
+    );
+    response["retirement_state"] = if matches!(row.phase, Phase::Cleaning | Phase::Fenced) {
+        let now = unix_now()?;
+        match super::retire::with_ctx(account, |ctx| {
+            super::retire::cancelled::state(ctx, &body.prepare_id, now)
+        }) {
+            Ok(state) => json!(state),
+            Err(SdkError::NetworkingPending) => json!("retirement_pending"),
+            Err(error) => return Err(error),
+        }
+    } else {
+        Value::Null
+    };
+    Ok(local_bus_ok(response))
 }
 
 async fn cancel(
@@ -135,6 +153,7 @@ async fn cancel(
     let body: GenerationBody = serde_json::from_value(request.body.clone())?;
     let store = open_store(&account.client, request_account_id(request)?)?;
     let before = store.load(&body.prepare_id)?;
+    super::retire::cancelled::request(&account.client, &before, body.generation)?;
     let row = store.cancel(&body.prepare_id, body.generation)?;
     let operation = row.operation_id.clone();
     super::send_journal::retire_intent(&account.client, &operation, |prepare| {
@@ -143,10 +162,10 @@ async fn cancel(
             Err(error) => Err(error.into()),
         }
     })?;
-    // A cancel after commit retires every grant it registered, off the actor.
-    if matches!(before.phase, Phase::Committed | Phase::Granted)
-        && let Ok(pin) = authority(&account.client)
-    {
+    let mut retirement_state = "retirement_pending";
+    // Every phase, including Admitted and a repeated Cleaning cancellation, resumes the
+    // durable intent. A missing authority never loses that intent or implies remote erasure.
+    if let Ok(pin) = authority(&account.client) {
         {
             let source = super::retire::Source {
                 authority: &pin.source,
@@ -160,9 +179,18 @@ async fn cancel(
             if let Ok(plane) = plane_for(account) {
                 let _ = super::hooks::deliver_pending(account, plane, &pin).await;
             }
+            retirement_state = super::retire::with_ctx(account, |ctx| {
+                super::retire::cancelled::state(ctx, &body.prepare_id, now)
+            })?;
         }
     }
-    Ok(local_bus_ok(progress(&row)))
+    let mut response = progress(&row);
+    response["retirement_state"] = json!(retirement_state);
+    response["message_id"] = json!(
+        super::send_reconcile::message_for_prepare(&account.client, &body.prepare_id)?
+            .or(row.message_id)
+    );
+    Ok(local_bus_ok(response))
 }
 
 async fn revoke(

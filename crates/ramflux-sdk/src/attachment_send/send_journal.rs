@@ -53,6 +53,20 @@ pub(crate) struct SendRecord {
     /// Canonical request body that was fingerprinted. Present only for an unfinished prepare send.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) intent: Option<StoredIntent>,
+    #[serde(default)]
+    pub(crate) client_message_id: String,
+    #[serde(default)]
+    pub(crate) conversation_id: String,
+    #[serde(default)]
+    pub(crate) prepare_ids: Vec<String>,
+    #[serde(default)]
+    pub(crate) message_id: Option<String>,
+    #[serde(default)]
+    pub(crate) deliveries: Vec<SendDelivery>,
+    #[serde(default)]
+    pub(crate) cancelled: bool,
+    #[serde(default)]
+    pub(crate) response: Option<serde_json::Value>,
 }
 
 /// The fingerprinted `conversation.send` body. The text is wiped when this value is dropped.
@@ -67,6 +81,15 @@ impl Drop for StoredIntent {
     }
 }
 
+/// A target's last durable submission attempt. Failed attempts may have remote effects.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct SendDelivery {
+    pub(crate) target: String,
+    pub(crate) recipient_principal_commitment: Option<String>,
+    pub(crate) state: String,
+    pub(crate) error_code: Option<String>,
+}
+
 impl SendRecord {
     /// A newly admitted record, before any prepare is claimed.
     pub(crate) fn admitted(fingerprint: String, expires_at: i64) -> Self {
@@ -79,6 +102,13 @@ impl SendRecord {
             paused: false,
             operation_id: None,
             intent: None,
+            client_message_id: String::new(),
+            conversation_id: String::new(),
+            prepare_ids: Vec::new(),
+            message_id: None,
+            deliveries: Vec::new(),
+            cancelled: false,
+            response: None,
         }
     }
 }
