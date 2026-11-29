@@ -43,7 +43,7 @@ mod enabled {
     use serde_json::{Value, json};
 
     use super::{
-        LocalBusDaemonState, LocalBusDispatchResult, LocalBusFrame, SdkError,
+        LocalBusAccountState, LocalBusDaemonState, LocalBusDispatchResult, LocalBusFrame, SdkError,
         local_bus_account_mut, local_bus_ok, request_account_id,
     };
 
@@ -335,7 +335,7 @@ mod enabled {
     fn stage_then_merge(
         mls: &Facade,
         gid: &[u8],
-        staged: ramflux_mls::CommitOutput,
+        staged: &ramflux_mls::CommitOutput,
         out: &Path,
     ) -> Result<Value, MlsError> {
         let merged = mls.merge_own(gid)?.commit_plain()?;
@@ -351,7 +351,7 @@ mod enabled {
         let gid = group_id(body)?;
         let out = out_path(body, "out_path")?;
         match body.get("tamper").and_then(Value::as_str) {
-            None => stage_then_merge(mls, &gid, mls.update(&gid)?.commit_plain()?, &out),
+            None => stage_then_merge(mls, &gid, &mls.update(&gid)?.commit_plain()?, &out),
             Some("credential") => commit_reply(&mls.tampered_update(&gid)?, &out),
             Some(other) => Err(bad(&format!("unknown tamper {other}"))),
         }
@@ -368,14 +368,14 @@ mod enabled {
     fn commit_pending(mls: &Facade, body: &Value) -> Result<Value, MlsError> {
         let gid = group_id(body)?;
         let out = out_path(body, "out_path")?;
-        stage_then_merge(mls, &gid, mls.commit_pending(&gid)?.commit_plain()?, &out)
+        stage_then_merge(mls, &gid, &mls.commit_pending(&gid)?.commit_plain()?, &out)
     }
 
     fn remove(mls: &Facade, body: &Value) -> Result<Value, MlsError> {
         let gid = group_id(body)?;
         let out = out_path(body, "out_path")?;
         let leaf = u32::try_from(number(body, "leaf")?).map_err(|_| bad("leaf"))?;
-        stage_then_merge(mls, &gid, mls.remove(&gid, leaf)?.commit_plain()?, &out)
+        stage_then_merge(mls, &gid, &mls.remove(&gid, leaf)?.commit_plain()?, &out)
     }
 
     fn status(mls: &Facade, body: &Value) -> Result<Value, MlsError> {
@@ -441,7 +441,7 @@ mod enabled {
     }
 
     mod d5 {
-        use ramflux_mls::{GroupKind, MlsError, WriteBatch, WriteOp};
+        use ramflux_mls::{GroupKind, MlsError, MlsKv, WriteBatch, WriteOp};
         use ramflux_protocol::custody::DeviceRef;
         use serde_json::{Value, json};
 
@@ -466,11 +466,11 @@ mod enabled {
             body: &Value,
         ) -> Result<Option<Value>, SdkError> {
             let value = match method {
-                "debug.mls.welcome" => welcome(account, body).map_err(sdk_mls)?,
+                "debug.mls.welcome" => welcome(account, body).map_err(|error| sdk_mls(&error))?,
                 "debug.mls.check_leaf" => check_leaf(account, body)?,
                 "debug.mls.refresh_heads" => refresh_heads(account)?,
                 "debug.mls.self_update" => self_update(account, body).await?,
-                "debug.mls.drop_state" => drop_state(account, body).await?,
+                "debug.mls.drop_state" => drop_state(account, body)?,
                 "debug.mls.submit_at" => submit_at(account, body).await?,
                 "debug.mls.create_as" => create_as(account, body).await?,
                 "debug.mls.submit_garbage" => submit_garbage(account, body).await?,
@@ -490,7 +490,7 @@ mod enabled {
             let Some(hex_id) = body.get("group_id_hex").and_then(Value::as_str) else {
                 return Ok(());
             };
-            let gid = from_hex(hex_id).map_err(sdk_mls)?;
+            let gid = from_hex(hex_id).map_err(|error| sdk_mls(&error))?;
             let kv = open_kv(client)?;
             let store = ConvStore::new(&kv);
             let Some(scope_id) = store.scope_of(&gid)? else {
@@ -524,7 +524,7 @@ mod enabled {
             }
         }
 
-        fn sdk_mls(error: MlsError) -> SdkError {
+        fn sdk_mls(error: &MlsError) -> SdkError {
             let code = error.code();
             SdkError::LocalBusRefused {
                 code: code.to_owned(),
@@ -533,7 +533,7 @@ mod enabled {
             }
         }
 
-        fn mls_err(error: SdkError) -> MlsError {
+        fn mls_err(error: &SdkError) -> MlsError {
             MlsError::PolicyRejected(error.to_string())
         }
 
@@ -547,11 +547,12 @@ mod enabled {
 
         fn welcome(account: &LocalBusAccountState, body: &Value) -> Result<Value, MlsError> {
             let mut slot = None;
-            let runtime = account.client.mls_runtime(&mut slot).map_err(mls_err)?;
+            let runtime = account.client.mls_runtime(&mut slot).map_err(|error| mls_err(&error))?;
             let mls = runtime.mls();
             match text(body, "tamper")? {
                 "self_as_dm" => {
-                    let anchor = account.client.own_account_anchor().map_err(mls_err)?;
+                    let anchor =
+                        account.client.own_account_anchor().map_err(|error| mls_err(&error))?;
                     let binding = ramflux_mls::RfConversation::own(&anchor);
                     let _created = mls
                         .create_with(GroupKind::Dm, None, Some(&binding), None)?
@@ -568,7 +569,7 @@ mod enabled {
             client: &RamfluxClient,
             body: &Value,
         ) -> Result<Value, MlsError> {
-            let own = client.own_account_anchor().map_err(mls_err)?;
+            let own = client.own_account_anchor().map_err(|error| mls_err(&error))?;
             let peer = text(body, "peer")?;
             let other = text(body, "other")?;
             let binding = ramflux_mls::RfConversation::dm(&own, peer)?;
@@ -578,7 +579,9 @@ mod enabled {
             let added = mls.add(&created.group_id, &[package.bytes])?.commit_plain()?;
             let expected = ramflux_mls::ExpectedPrincipals::dm(&own, other)?;
             let joined = mls.join_expecting(&added.welcome, &expected);
-            let _ = mls.delete_group(&created.group_id).and_then(|staged| staged.commit_plain());
+            let _ = mls
+                .delete_group(&created.group_id)
+                .and_then(|staged| staged.commit_plain().map_err(MlsError::from));
             match joined {
                 Err(error) => Err(error),
                 Ok(_staged) => Err(bad("welcome binding was accepted")),
@@ -586,7 +589,7 @@ mod enabled {
         }
 
         fn check_leaf(account: &LocalBusAccountState, body: &Value) -> Result<Value, SdkError> {
-            let at = number(body, "at").map_err(sdk_mls)?;
+            let at = number(body, "at").map_err(|error| sdk_mls(&error))?;
             let anchor = account.client.own_account_anchor()?;
             let Some(branch) = account.client.device_branch.as_ref() else {
                 return Ok(json!({ "state": "credential_expired" }));
@@ -609,7 +612,8 @@ mod enabled {
 
         fn refresh_heads(account: &mut LocalBusAccountState) -> Result<Value, SdkError> {
             account.mls = None;
-            *account.client.verified_durable_authority.borrow_mut() = Default::default();
+            *account.client.verified_durable_authority.borrow_mut() =
+                crate::custody::PublicAuthorityCache::default();
             let keys = account.client.account_db()?.actor_state_keys("identity/custody/")?;
             for key in &keys {
                 account.client.account_db()?.remove_actor_state(key)?;
@@ -622,9 +626,9 @@ mod enabled {
             account: &mut LocalBusAccountState,
             body: &Value,
         ) -> Result<Value, SdkError> {
-            let count = number(body, "count").map_err(sdk_mls)?;
+            let count = number(body, "count").map_err(|error| sdk_mls(&error))?;
             if count > SELF_UPDATE_CAP {
-                return Err(sdk_mls(bad("count is above 128")));
+                return Err(sdk_mls(&bad("count is above 128")));
             }
             let mut engine = account.session_client().await?;
             let (done, stopped) = {
@@ -633,7 +637,7 @@ mod enabled {
                 let runtime = account.client.mls_runtime(&mut account.mls)?;
                 let mls = runtime.mls();
                 let gid = match body.get("group_id_hex").and_then(Value::as_str) {
-                    Some(hex_id) => from_hex(hex_id).map_err(sdk_mls)?,
+                    Some(hex_id) => from_hex(hex_id).map_err(|error| sdk_mls(&error))?,
                     None => self_group_id(mls, &account.client)?,
                 };
                 let scope = scope_for(&store, mls, &gid)?;
@@ -667,7 +671,7 @@ mod enabled {
                 code: "not_found",
                 detail: "the self group is absent".to_owned(),
             })?;
-            let _ = mls.status(&state.group_id).map_err(sdk_mls)?;
+            let _ = mls.status(&state.group_id).map_err(|error| sdk_mls(&error))?;
             Ok(state.group_id)
         }
 
@@ -680,7 +684,7 @@ mod enabled {
                 code: "not_found",
                 detail: "the group has no conversation".to_owned(),
             })?;
-            let kind = match mls.status(gid).map_err(sdk_mls)?.kind {
+            let kind = match mls.status(gid).map_err(|error| sdk_mls(&error))?.kind {
                 GroupKind::Dm => DmGroupKind::Dm,
                 GroupKind::Own => DmGroupKind::SelfGroup,
                 GroupKind::Group => {
@@ -705,20 +709,18 @@ mod enabled {
             }
         }
 
-        async fn drop_state(
-            account: &mut LocalBusAccountState,
-            body: &Value,
-        ) -> Result<Value, SdkError> {
-            let gid = gid_of(body).map_err(sdk_mls)?;
+        fn drop_state(account: &mut LocalBusAccountState, body: &Value) -> Result<Value, SdkError> {
+            let gid = gid_of(body).map_err(|error| sdk_mls(&error))?;
             {
                 let mut slot = None;
                 let runtime = account.client.mls_runtime(&mut slot)?;
-                if let Err(error) =
-                    runtime.mls().delete_group(&gid).and_then(|staged| staged.commit_plain())
+                if let Err(error) = runtime
+                    .mls()
+                    .delete_group(&gid)
+                    .and_then(|staged| staged.commit_plain().map_err(MlsError::from))
+                    && error.code() != "not_found"
                 {
-                    if error.code() != "not_found" {
-                        return Err(sdk_mls(error));
-                    }
+                    return Err(sdk_mls(&error));
                 }
             }
             delete_conv_row(&account.client, &gid)?;
@@ -755,15 +757,15 @@ mod enabled {
             account: &mut LocalBusAccountState,
             body: &Value,
         ) -> Result<Value, SdkError> {
-            let gid = gid_of(body).map_err(sdk_mls)?;
+            let gid = gid_of(body).map_err(|error| sdk_mls(&error))?;
             let offset = body.get("epoch_offset").and_then(Value::as_i64).unwrap_or(0);
             let tamper = body.get("header_tamper").and_then(Value::as_str);
             let (kind, scope_id, epoch) = head_of(account, &gid)?;
-            let submit_epoch = apply_offset(epoch, offset).map_err(sdk_mls)?;
+            let submit_epoch = apply_offset(epoch, offset).map_err(|error| sdk_mls(&error))?;
             let header_group = if tamper == Some("group_id") { flipped(&gid) } else { gid.clone() };
             let content_type = if tamper == Some("content_type") { 1 } else { 3 };
-            let commit =
-                private_commit(&header_group, submit_epoch, content_type).map_err(sdk_mls)?;
+            let commit = private_commit(&header_group, submit_epoch, content_type)
+                .map_err(|error| sdk_mls(&error))?;
             let request = DmSubmit {
                 group_id: gid,
                 kind,
@@ -781,9 +783,9 @@ mod enabled {
             account: &mut LocalBusAccountState,
             body: &Value,
         ) -> Result<Value, SdkError> {
-            let gid = gid_of(body).map_err(sdk_mls)?;
+            let gid = gid_of(body).map_err(|error| sdk_mls(&error))?;
             let (kind, scope_id, epoch) = head_of(account, &gid)?;
-            let mut commit = private_commit(&gid, epoch, 3).map_err(sdk_mls)?;
+            let mut commit = private_commit(&gid, epoch, 3).map_err(|error| sdk_mls(&error))?;
             commit.extend_from_slice(b"mls-debug-garbage");
             let request = DmSubmit {
                 group_id: gid,
@@ -802,13 +804,14 @@ mod enabled {
             account: &mut LocalBusAccountState,
             body: &Value,
         ) -> Result<Value, SdkError> {
-            let scope_text = text(body, "scope").map_err(sdk_mls)?;
-            let gid = gid_of(body).map_err(sdk_mls)?;
-            let nonce = from_hex(text(body, "nonce").map_err(sdk_mls)?).map_err(sdk_mls)?;
+            let scope_text = text(body, "scope").map_err(|error| sdk_mls(&error))?;
+            let gid = gid_of(body).map_err(|error| sdk_mls(&error))?;
+            let nonce = from_hex(text(body, "nonce").map_err(|error| sdk_mls(&error))?)
+                .map_err(|error| sdk_mls(&error))?;
             let kind = match body.get("kind").and_then(Value::as_str).unwrap_or("dm") {
                 "dm" => DmGroupKind::Dm,
                 "self" => DmGroupKind::SelfGroup,
-                _ => return Err(sdk_mls(bad("kind must be dm or self"))),
+                _ => return Err(sdk_mls(&bad("kind must be dm or self"))),
             };
             let anchors = body
                 .get("anchors")
@@ -817,7 +820,7 @@ mod enabled {
                     rows.iter().filter_map(Value::as_str).map(str::to_owned).take(8).collect()
                 })
                 .unwrap_or_default();
-            let commit = private_commit(&gid, 0, 3).map_err(sdk_mls)?;
+            let commit = private_commit(&gid, 0, 3).map_err(|error| sdk_mls(&error))?;
             let request = DmSubmit {
                 group_id: gid,
                 kind,
@@ -840,7 +843,7 @@ mod enabled {
             let mut slot = None;
             let runtime = account.client.mls_runtime(&mut slot)?;
             let scope = scope_for(&store, runtime.mls(), gid)?;
-            let epoch = runtime.mls().status(gid).map_err(sdk_mls)?.epoch;
+            let epoch = runtime.mls().status(gid).map_err(|error| sdk_mls(&error))?.epoch;
             Ok((scope.kind, scope.conversation_id, epoch))
         }
 
@@ -903,8 +906,8 @@ mod enabled {
         }
 
         fn leaf_age(account: &mut LocalBusAccountState, body: &Value) -> Result<Value, SdkError> {
-            let gid = gid_of(body).map_err(sdk_mls)?;
-            let set_s = number(body, "set_s").map_err(sdk_mls)?;
+            let gid = gid_of(body).map_err(|error| sdk_mls(&error))?;
+            let set_s = number(body, "set_s").map_err(|error| sdk_mls(&error))?;
             let kv = open_kv(&account.client)?;
             let store = ConvStore::new(&kv);
             let mut slot = None;
@@ -920,7 +923,7 @@ mod enabled {
         }
 
         fn seal_count(account: &LocalBusAccountState, body: &Value) -> Result<Value, SdkError> {
-            let gid = gid_of(body).map_err(sdk_mls)?;
+            let gid = gid_of(body).map_err(|error| sdk_mls(&error))?;
             let kv = open_kv(&account.client)?;
             let store = ConvStore::new(&kv);
             let scope_id = store.scope_of(&gid)?.ok_or_else(|| SdkError::Mls {
@@ -938,11 +941,13 @@ mod enabled {
             account: &LocalBusAccountState,
             body: &Value,
         ) -> Result<Value, SdkError> {
-            let conversation = text(body, "conversation").map_err(sdk_mls)?;
+            let conversation = text(body, "conversation").map_err(|error| sdk_mls(&error))?;
             let swap =
-                body.get("swap").and_then(Value::as_array).ok_or_else(|| sdk_mls(bad("swap")))?;
-            let first = swap.first().and_then(Value::as_u64).ok_or_else(|| sdk_mls(bad("swap")))?;
-            let second = swap.get(1).and_then(Value::as_u64).ok_or_else(|| sdk_mls(bad("swap")))?;
+                body.get("swap").and_then(Value::as_array).ok_or_else(|| sdk_mls(&bad("swap")))?;
+            let first =
+                swap.first().and_then(Value::as_u64).ok_or_else(|| sdk_mls(&bad("swap")))?;
+            let second =
+                swap.get(1).and_then(Value::as_u64).ok_or_else(|| sdk_mls(&bad("swap")))?;
             let key = format!("{DELIVER_PREFIX}{conversation}");
             let mut ids = if let Some(seed) = body.get("ids").and_then(Value::as_array) {
                 seed.iter().filter_map(Value::as_str).map(str::to_owned).take(DELIVER_CAP).collect()
@@ -957,7 +962,7 @@ mod enabled {
             if ids.len() > DELIVER_CAP {
                 ids.truncate(DELIVER_CAP);
             }
-            swap_ids(&mut ids, first, second).map_err(sdk_mls)?;
+            swap_ids(&mut ids, first, second).map_err(|error| sdk_mls(&error))?;
             let expires_at = crate::time::now_unix_timestamp().saturating_add(86_400);
             account
                 .client
