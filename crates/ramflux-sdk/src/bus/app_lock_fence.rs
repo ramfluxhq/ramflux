@@ -345,6 +345,7 @@ pub(crate) fn control(method: &str) -> bool {
             | "daemon.stop"
             | "subscription.close"
             | "account.app_lock.changed"
+            | "account.session.changed"
     )
 }
 

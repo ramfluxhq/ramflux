@@ -75,8 +75,12 @@ impl Supervisor {
                 let job = row.clone();
                 self.backup_jobs.task(tokio::task::spawn_local(async move {
                     let result=async {
+                        let was_open = supervisor.account_actor(&account).is_some_and(|actor| actor.is_open());
                         if let Some(actor)=supervisor.account_actor(&account){actor.stop().await?;}
                         supervisor.remove_backup_actor(&account);
+                        if was_open {
+                            supervisor.emit_session_changed(&account, crate::bus::session_event::SessionState::Locked, crate::bus::session_event::SessionReason::Lock);
+                        }
                         let service=supervisor.backup_jobs.clone();let work=job.clone();
                         tokio::task::spawn_blocking(move||service.install_generation(&work,stage,key,setup)).await.map_err(|_|refused("interrupted"))?
                     }.await;

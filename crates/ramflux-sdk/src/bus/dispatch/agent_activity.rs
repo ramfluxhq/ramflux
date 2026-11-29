@@ -133,6 +133,14 @@ fn decide(
             Some("expired"),
         ));
     }
+    if decision == "approved" {
+        super::notification_class::require_approved_proof(
+            &local_bus_account(state, &account_id)?.client,
+            &account_id,
+            id,
+            &request.body,
+        )?;
+    }
     let mut record = existing;
     record["status"] = json!("decided");
     record["decision"] = json!(decision);

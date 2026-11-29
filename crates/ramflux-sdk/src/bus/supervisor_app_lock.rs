@@ -182,11 +182,17 @@ impl Supervisor {
             }
             self.attended.borrow_mut().retain(|_, account| account != id);
         } else {
-            self.lock_account_session(id).await?;
+            self.end_account_session(id, false).await?;
         }
         // Every transport write admitted before the epoch change must finish before acknowledgement.
         let _drained = Arc::clone(&self.app_fences.delivery).write_owned().await;
-        self.emit_app_lock_change(request, id)
+        self.emit_app_lock_change(request, id)?;
+        self.emit_session_changed(
+            id,
+            crate::bus::session_event::SessionState::Locked,
+            crate::bus::session_event::SessionReason::AppLock,
+        );
+        Ok(())
     }
     pub(super) fn close_app_subscriptions(&self, id: &str) {
         let ids = self
