@@ -206,6 +206,31 @@ pub(crate) async fn approve(
     Ok(seq)
 }
 
+fn own_removal(
+    parts: &Parts<'_>,
+    group: &GroupRow,
+    target: [u8; 32],
+    log_seq: u64,
+    appended_at: u64,
+) -> Result<(), SdkError> {
+    let roster = parts.store.roster(&group.group_id)?;
+    let Some(subject) = roster.iter().find(|row| row.p == target) else {
+        return Ok(());
+    };
+    let ours = our_p(&group.owner_seed);
+    let by =
+        roster.iter().find(|row| row.p == ours).map(|row| super::presentation::member(row, group));
+    let change = super::presentation::change(subject, group, "removed");
+    super::presentation::own_membership(
+        parts.store,
+        group,
+        log_seq,
+        appended_at,
+        &[change],
+        by.as_ref(),
+    )
+}
+
 pub(super) fn require_admin(group: &GroupRow) -> Result<(), SdkError> {
     if group.admin || our_p(&group.owner_seed) == group.owner_p {
         Ok(())
@@ -367,6 +392,7 @@ pub(super) async fn remove_leaf(
     let seq = receipt.log_seq;
     commit::merge_own(parts, group, now_ms)?;
     parts.store.clear_outbox(&group.group_id)?;
+    own_removal(parts, group, target, seq, receipt.appended_at_ms)?;
     super::rotation::note_public(parts.store, group, rotated, receipt.appended_at_ms)?;
     group.last_commit_ms = now_ms;
     group.log_seq = group.log_seq.max(seq);

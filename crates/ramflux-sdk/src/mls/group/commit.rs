@@ -689,11 +689,45 @@ pub(crate) async fn admit(
         super::rotation::note_public(parts.store, group, public, receipt.appended_at_ms)?;
     }
     super::roster::activate(parts.store, &group.group_id, &[added_p])?;
+    own_admit(parts, group, added_p, kind, receipt.log_seq, receipt.appended_at_ms)?;
     assign_added_leaves(parts, &group.group_id, &[added_p])?;
     parts.store.put_group_merged(parts.mls, group)?;
     super::rotation::publish(parts, group, now_ms).await?;
     super::roster::publish_snapshot(parts, group, now_ms).await?;
     Ok(receipt.log_seq)
+}
+
+fn own_admit(
+    parts: &Parts<'_>,
+    group: &GroupRow,
+    added: [u8; 32],
+    kind: ramflux_crypto::large_group::JoinKind,
+    log_seq: u64,
+    appended_at: u64,
+) -> Result<(), SdkError> {
+    let roster = parts.store.roster(&group.group_id)?;
+    let Some(subject) = roster.iter().find(|row| row.p == added) else {
+        return Ok(());
+    };
+    let shares_anchor = roster.iter().any(|old| old.p != added && old.anchor == subject.anchor);
+    let label = super::presentation::admit_label(
+        kind == ramflux_crypto::large_group::JoinKind::OwnDevice,
+        shares_anchor,
+    );
+    let change = super::presentation::change(subject, group, label);
+    let ours = super::display::our_p(&group.owner_seed);
+    let by = (group.approval && kind == ramflux_crypto::large_group::JoinKind::Invite)
+        .then(|| roster.iter().find(|row| row.p == ours))
+        .flatten()
+        .map(|row| super::presentation::member(row, group));
+    super::presentation::own_membership(
+        parts.store,
+        group,
+        log_seq,
+        appended_at,
+        &[change],
+        by.as_ref(),
+    )
 }
 
 pub(crate) async fn elect(
