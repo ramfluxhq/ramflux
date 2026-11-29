@@ -12,11 +12,26 @@ use super::supervisor::Supervisor;
 #[cfg(feature = "c-abi")]
 use std::sync::atomic::Ordering;
 
-pub(crate) fn client_suspended() -> SdkError {
+/// `suspending` is the drain (files still open). `suspended` is after they are released.
+/// The C ABI publishes these same words.
+pub(crate) fn reported_lifecycle(background: bool, files_released: bool) -> &'static str {
+    if !background {
+        "active"
+    } else if files_released {
+        "suspended"
+    } else {
+        "suspending"
+    }
+}
+
+/// Refusal for a command that arrives while suspend owns the actor.
+/// `files_released` selects `suspended`; otherwise the body says `suspending`.
+pub(crate) fn client_suspended_while(files_released: bool) -> SdkError {
+    let lifecycle = reported_lifecycle(true, files_released);
     SdkError::LocalBusRefused {
         code: "ClientSuspended".into(),
         message: "client is suspended".into(),
-        body: Box::new(serde_json::Value::Null),
+        body: Box::new(serde_json::json!({"lifecycle": lifecycle})),
     }
 }
 
