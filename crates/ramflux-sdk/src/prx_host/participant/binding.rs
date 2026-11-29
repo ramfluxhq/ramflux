@@ -7,8 +7,8 @@ use super::{Launch, Settings, files};
 use crate::SdkError;
 use ramflux_prx_client::{AgentName, AgentStatus};
 use std::io::Read;
-use std::path::Path;
 use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 use std::time::Duration;
 use tokio::sync::oneshot;
 
@@ -60,7 +60,10 @@ async fn provision(settings: &Settings, root: &Path, launch: &Launch) -> Result<
         tracing::warn!(account_id = %launch.account, path_bytes = socket.as_os_str().as_bytes().len(),
             max_socket_bytes_including_nul = limit, reason_code = "host_socket_path_refused",
             "invalid bridge socket path; shorten the PRX workspace path");
-        return Err(super::super::refused("host_socket_path_refused", "shorten the PRX workspace socket path"));
+        return Err(super::super::refused(
+            "host_socket_path_refused",
+            "shorten the PRX workspace socket path",
+        ));
     }
     let directory = files::directory(root, &launch.account)?;
     files::private_dir(&directory.join("objects"))?;

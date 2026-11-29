@@ -6,8 +6,8 @@
 use crate::SdkError;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::process::{Child, Command};
 
@@ -60,20 +60,29 @@ impl Settings {
 
     fn bridge_socket(&self, account: &str) -> PathBuf {
         use sha2::{Digest, Sha256};
+        use std::fmt::Write as _;
         self.bridge_sockets.get(account).cloned().unwrap_or_else(|| {
             let hash = Sha256::digest(account.as_bytes());
-            let name = format!("{hash:x}").chars().take(16).collect::<String>();
+            let mut name = String::with_capacity(16);
+            for byte in hash.iter().take(8) {
+                let _ = write!(name, "{byte:02x}");
+            }
             self.bridge_root.join(format!("{name}.sock"))
         })
     }
 
     fn config(&self, launch: &Launch, socket: &Path, state_file: &Path) -> Result<Value, SdkError> {
         let bridge = self.bridge_socket(&launch.account);
-        let object_dir = state_file.parent().ok_or_else(|| super::refused("host_path_invalid", "state directory"))?.join("objects");
-        Ok(json!({"socket": path_text(socket)?, "state_file": path_text(state_file)?, "account_id": launch.account,
+        let object_dir = state_file
+            .parent()
+            .ok_or_else(|| super::refused("host_path_invalid", "state directory"))?
+            .join("objects");
+        Ok(
+            json!({"socket": path_text(socket)?, "state_file": path_text(state_file)?, "account_id": launch.account,
             "engine": {"bridge": {"socket": path_text(&bridge)?, "authorization": "full",
                 "object_dir": path_text(&object_dir)?}},
-            "poll_interval_ms": 250}))
+            "poll_interval_ms": 250}),
+        )
     }
 }
 
@@ -210,7 +219,11 @@ impl Host {
             self.probe = None;
             let (ready, error) = match result {
                 Ok(true) => (true, None),
-                Err(SdkError::LocalBusRefused { code, .. }) if code == "host_socket_path_refused" => (false, Some("host_socket_path_refused")),
+                Err(SdkError::LocalBusRefused { code, .. })
+                    if code == "host_socket_path_refused" =>
+                {
+                    (false, Some("host_socket_path_refused"))
+                }
                 _ => (false, Some("host_binding_unavailable")),
             };
             self.binding_ready = ready;

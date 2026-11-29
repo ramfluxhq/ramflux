@@ -32,7 +32,13 @@ pub(crate) async fn bootstrap(socket: PathBuf, opts: Options) -> Result<(), RfEr
         prx_host::manage(request(Action::Install, opts, true), sdk_key).await.map_err(from_sdk)?;
     if attach {
         let bus = ramflux_sdk::LocalBusClient::connect(socket).await?;
-        let frame = ramflux_sdk::LocalBusFrame::request("rf-prx-attach", None, "agent", "agent.host.manage", json!({"action":"status"}));
+        let frame = ramflux_sdk::LocalBusFrame::request(
+            "rf-prx-attach",
+            None,
+            "agent",
+            "agent.host.manage",
+            json!({"action":"status"}),
+        );
         let response = bus.request_frame_response(frame).await?;
         return crate::handlers::conversation_ops::commit_write("agent.host.manage", &response);
     }
