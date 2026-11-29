@@ -7,37 +7,18 @@ use super::actor::{AccountActor, PrivateCommand};
 use crate::SdkError;
 use crate::client::call::InProcessMediaStatus;
 use crate::client::call::media_owner::TakeOutcome;
-use ramflux_media::video::packet::AccessUnit;
-use ramflux_media::{Capture, Playback};
+use ramflux_media::video::access_unit::AccessUnit;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
 
 pub(crate) enum MediaCommand {
-    Open {
-        call_id: String,
-        expected_seq: u64,
-        capture: Box<dyn Capture>,
-        playback: Box<dyn Playback>,
-    },
-    Status {
-        call_id: String,
-    },
-    AudioActive {
-        call_id: String,
-        active: bool,
-    },
-    Close {
-        call_id: String,
-    },
-    SubmitVideo {
-        call_id: String,
-        au: Box<AccessUnit>,
-    },
-    TakeVideo {
-        call_id: String,
-        capacity: usize,
-    },
+    Open { call_id: String, expected_seq: u64 },
+    Status { call_id: String },
+    AudioActive { call_id: String, active: bool },
+    Close { call_id: String },
+    SubmitVideo { call_id: String, au: Box<AccessUnit> },
+    TakeVideo { call_id: String, capacity: usize },
 }
 
 pub(crate) enum MediaResult {
@@ -68,12 +49,10 @@ impl InProcessMediaControl {
         account: &str,
         call_id: &str,
         expected_seq: u64,
-        capture: Box<dyn Capture>,
-        playback: Box<dyn Playback>,
     ) -> Result<InProcessMediaStatus, SdkError> {
         self.status_request(
             account,
-            MediaCommand::Open { call_id: call_id.to_owned(), expected_seq, capture, playback },
+            MediaCommand::Open { call_id: call_id.to_owned(), expected_seq },
         )
         .await
     }
@@ -196,8 +175,8 @@ pub(super) fn apply(
     reconcile(account);
     let client = &mut account.client;
     match command {
-        MediaCommand::Open { call_id, expected_seq, capture, playback } => client
-            .start_in_process_media(&call_id, expected_seq, capture, playback)
+        MediaCommand::Open { call_id, expected_seq } => client
+            .start_in_process_media(&call_id, expected_seq)
             .map(|status| MediaResult::Status(Box::new(status))),
         MediaCommand::Status { call_id } => client
             .in_process_media_status(&call_id)
@@ -225,7 +204,7 @@ pub(crate) fn reconcile(account: &super::state::LocalBusAccountState) {
         if matches!(snapshot.last_reason.as_deref(), Some("renewal_refused" | "branch_revoked")) {
             account
                 .client
-                .stop_in_process_media(ramflux_media::authorization::GateReason::Terminal);
+                .stop_in_process_media(crate::client::call::media_gate::GateReason::Terminal);
             return None;
         }
         handle

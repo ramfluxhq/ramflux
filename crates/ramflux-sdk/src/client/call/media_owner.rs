@@ -1,21 +1,24 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Span Brain
 
-//! One process-wide audio reservation and the account writer's engine lifetime.
+//! One account's in-process voice session. The peer connection lives here, not in a process table.
 
-use super::handoff::InProcessMediaReceipt;
 use super::media_contract::{HostAudio, issue_media_token, media_view};
+use super::media_gate::{GateReason, GateSnapshot, MediaStats};
 use super::pcm_bridge::{self, DRAIN_DEADLINE};
+use crate::bus::protocol::MediaOwnership;
 use crate::{SdkError, client::RamfluxClient};
-use ramflux_media::authorization::{GateReason, GateSnapshot};
-use ramflux_media::video::packet::{self, AccessUnit, MAX_AU_BYTES};
-use ramflux_media::{Capture, Engine, EngineStats, MediaSession, Playback};
+use ramflux_media::video::access_unit::{self, AccessUnit, MAX_AU_BYTES};
+use ramflux_webrtc::VoiceTransport;
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
 
 static AUDIO_RESERVED: AtomicBool = AtomicBool::new(false);
+const VIDEO_CAP: usize = 4;
 
 pub(crate) struct Reservation(String);
 impl Drop for Reservation {
@@ -34,30 +37,42 @@ pub(crate) enum TakeOutcome {
     Unit(AccessUnit),
 }
 
-/// Credential-free view of the private engine owner. No key-export path.
+/// Non-secret result of opening the in-process session.
+#[derive(Clone, Debug)]
+#[must_use]
+pub struct InProcessMediaReceipt {
+    /// Call the session belongs to.
+    pub call_id: String,
+    /// Local device id.
+    pub device_id: String,
+    /// Gateway resolution generation at open.
+    pub resolution_generation: String,
+    /// Unused. Relay leases are not part of this session.
+    pub lease_expires_at: u64,
+}
+
+/// Credential-free view of the session.
 #[derive(Clone, Debug)]
 pub struct InProcessMediaStatus {
+    /// Binding copied at open.
     pub receipt: InProcessMediaReceipt,
+    /// Admission fence.
     pub gate: GateSnapshot,
-    pub stats: EngineStats,
+    /// Frame counters.
+    pub stats: MediaStats,
+    /// The PCM bridge finished draining.
     pub drained: bool,
 }
 
 pub(crate) struct OwnedMedia {
     pub receipt: InProcessMediaReceipt,
-    /// Opaque public handle; process-lifetime, never reused.
     token: u64,
-    pub session: Mutex<Option<MediaSession>>,
     binding: Binding,
     running: Mutex<Running>,
-    /// Last journaled `M` row: its journal time, control part and content (stats coalescing).
     journal: Mutex<Option<JournalMark>>,
-    /// The call selected a video track (its keys reached the session). Video
-    /// authority follows the SDK grant, never the host audio readiness.
-    video_selected: bool,
+    pump: Mutex<Option<Pump>>,
 }
 
-/// What the last journaled `M` row said. Control means everything but counters and revision.
 struct JournalMark {
     at: Instant,
     control: serde_json::Value,
@@ -72,10 +87,16 @@ struct Binding {
 }
 
 struct Running {
-    lease_expires_at: u64,
-    engine: Option<Engine>,
-    last: InProcessMediaStatus,
+    gate: GateSnapshot,
     host: HostAudio,
+    last: InProcessMediaStatus,
+    transport: Option<VoiceTransport>,
+    video: VecDeque<AccessUnit>,
+}
+
+struct Pump {
+    cancel: watch::Sender<bool>,
+    task: tokio::task::JoinHandle<()>,
 }
 
 fn audio_busy() -> SdkError {
@@ -85,25 +106,19 @@ fn audio_busy() -> SdkError {
         body: Box::new(serde_json::Value::Null),
     }
 }
+
 fn unavailable() -> SdkError {
     SdkError::LocalBus("voice call: media engine unavailable".into())
 }
-fn remaining(expires: u64) -> Duration {
-    UNIX_EPOCH
-        .checked_add(Duration::from_secs(expires))
-        .and_then(|expiry| expiry.duration_since(SystemTime::now()).ok())
-        .unwrap_or(Duration::ZERO)
-}
 
-/// Minimum spacing of stats-only `call.media.changed` rows per session (at most 4 per second).
+/// Minimum spacing of stats-only `call.media.changed` rows per session.
 pub(crate) const STATS_INTERVAL: Duration = Duration::from_millis(250);
 
-/// How often the account writer reconciles media and journals a due stats row. A trailing stats
-/// change is therefore published at most this long after its coalescing window closes.
+/// How often the account writer reconciles media.
 #[cfg(feature = "c-abi")]
 pub(crate) const MEDIA_TICK: Duration = Duration::from_millis(125);
 
-/// The `M` row without its counters and revision: a change here is a control or terminal change.
+/// The `M` row without its counters and revision.
 pub(crate) fn control_part(value: &serde_json::Value) -> serde_json::Value {
     let mut control = value.clone();
     if let Some(object) = control.as_object_mut() {
@@ -113,7 +128,7 @@ pub(crate) fn control_part(value: &serde_json::Value) -> serde_json::Value {
     control
 }
 
-/// The `M` row without its revision: any change here is a row worth journaling.
+/// The `M` row without its revision.
 pub(crate) fn content_part(value: &serde_json::Value) -> serde_json::Value {
     let mut content = value.clone();
     if let Some(object) = content.as_object_mut() {
@@ -122,7 +137,6 @@ pub(crate) fn content_part(value: &serde_json::Value) -> serde_json::Value {
     content
 }
 
-/// Copy bridge counters `(captured, capture_drops, render_underruns)` into a host state.
 fn fill_counters(
     host: &mut HostAudio,
     (captured, capture_drops, render_underruns): (u64, u64, u64),
@@ -132,8 +146,6 @@ fn fill_counters(
     host.render_underruns = render_underruns;
 }
 
-/// Dropping the owner (account close, lock, revoke or client release) stops it: admission
-/// closes, workers join and callbacks drain before the storage is released.
 impl Drop for OwnedMedia {
     fn drop(&mut self) {
         self.stop(GateReason::Terminal);
@@ -141,15 +153,26 @@ impl Drop for OwnedMedia {
 }
 
 impl OwnedMedia {
-    pub(crate) fn new(
-        session: MediaSession,
+    pub(crate) fn open(
         receipt: InProcessMediaReceipt,
         call: &super::state::LiveCall,
     ) -> Result<Self, SdkError> {
-        let video_selected = session.video_receive_key().is_some();
+        let token = issue_media_token()?;
+        let gate = GateSnapshot {
+            reason: Some(GateReason::AudioInactive),
+            generation: 1,
+            audio_active: false,
+            retired: false,
+        };
+        let status = InProcessMediaStatus {
+            receipt: receipt.clone(),
+            gate,
+            stats: MediaStats::default(),
+            drained: false,
+        };
+        pcm_bridge::publish(token, gate.generation)?;
         Ok(Self {
-            token: issue_media_token()?,
-            video_selected,
+            token,
             binding: Binding {
                 call_ref: call.call_ref.clone(),
                 caller: call.caller.clone(),
@@ -157,50 +180,36 @@ impl OwnedMedia {
                 generation: call.gateway_generation.clone(),
             },
             running: Mutex::new(Running {
-                lease_expires_at: receipt.lease_expires_at,
-                engine: None,
-                last: InProcessMediaStatus {
-                    receipt: receipt.clone(),
-                    gate: GateSnapshot {
-                        reason: Some(GateReason::AudioInactive),
-                        generation: 1,
-                        audio_active: false,
-                        retired: false,
-                    },
-                    stats: EngineStats::default(),
-                    drained: false,
-                },
+                gate,
                 host: HostAudio::default(),
+                last: status,
+                transport: None,
+                video: VecDeque::new(),
             }),
             journal: Mutex::new(None),
+            pump: Mutex::new(None),
             receipt,
-            session: Mutex::new(Some(session)),
         })
     }
 
-    /// Apply a host-state change under the owner lock and advance the public revision.
     pub(crate) fn update_host(&self, change: impl FnOnce(&mut HostAudio)) {
-        let mut running = self.running.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
         change(&mut running.host);
         running.host.status_revision = running.host.status_revision.saturating_add(1);
     }
 
-    /// Mute or unmute the engine's capture path (checkpoint 3 adds the completion fence).
     pub(crate) fn set_engine_muted(&self, muted: bool) -> Result<(), SdkError> {
         let running = self.running.lock().map_err(|_| unavailable())?;
-        let engine = running.engine.as_ref().ok_or_else(unavailable)?;
-        engine.set_muted(muted);
+        if let Some(transport) = &running.transport {
+            transport.set_muted(muted);
+        }
         Ok(())
     }
 
-    /// Opaque public handle of this session.
     pub(crate) fn token(&self) -> u64 {
         self.token
     }
 
-    /// Whether a row with this control and content may be journaled now. Nothing changed since
-    /// the last row means nothing is due. A control change is due at once; a stats-only change
-    /// is due once `interval` has passed since the last row (the media tick journals it then).
     pub(crate) fn journal_due(
         &self,
         control: &serde_json::Value,
@@ -213,125 +222,176 @@ impl OwnedMedia {
         })
     }
 
-    /// Remember the control and content of the row just journaled.
     pub(crate) fn record_journal(&self, control: serde_json::Value, content: serde_json::Value) {
         let mut journal = self.journal.lock().unwrap_or_else(PoisonError::into_inner);
         *journal = Some(JournalMark { at: Instant::now(), control, content });
     }
 
-    /// Copy of the host-reported state with this session's PCM counters filled in: live while
-    /// the bridge holds the token, the values frozen at stop afterwards.
     pub(crate) fn host_state(&self) -> HostAudio {
-        let mut host = self.running.lock().unwrap_or_else(std::sync::PoisonError::into_inner).host;
+        let mut host = self.running.lock().unwrap_or_else(PoisonError::into_inner).host;
         if let Some(counters) = pcm_bridge::counters(self.token) {
             fill_counters(&mut host, counters);
         }
         host
     }
 
-    fn start(
-        &mut self,
-        capture: Box<dyn Capture>,
-        playback: Box<dyn Playback>,
-    ) -> Result<(), SdkError> {
-        let session =
-            self.session.lock().map_err(|_| unavailable())?.take().ok_or_else(unavailable)?;
-        let result = Engine::start_authorized(
-            session,
-            capture,
-            playback,
-            remaining(self.receipt.lease_expires_at),
-        );
-        let mut running = self.running.lock().map_err(|_| unavailable())?;
-        if let Ok(engine) = result {
-            let generation = engine.gate().generation;
-            if pcm_bridge::publish(self.token, generation).is_err() {
-                // Same bookkeeping as an engine start failure: the engine never became callable,
-                // so it is stopped (workers joined) here and no half-open owner is left behind.
-                running.last.stats = engine.stop_with_stats();
-                running.last.gate.reason = Some(GateReason::Terminal);
-                running.last.gate.audio_active = false;
-                running.last.gate.retired = true;
-                running.last.drained = true;
-                return Err(unavailable());
-            }
-            running.engine = Some(engine);
-            Ok(())
-        } else {
-            running.last.gate.reason = Some(GateReason::Terminal);
-            running.last.gate.retired = true;
-            running.last.drained = true;
-            Err(unavailable())
+    /// Attach the negotiated peer connection and start the PCM pump.
+    pub(crate) fn attach_transport(&self, transport: VoiceTransport) {
+        let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        transport.set_muted(running.host.muted);
+        running.transport = Some(transport.clone());
+        drop(running);
+        self.ensure_pump(transport);
+    }
+
+    pub(crate) fn rotate_io(&self) {
+        let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        running.gate.generation = running.gate.generation.saturating_add(1);
+        running.gate.audio_active = false;
+        let generation = running.gate.generation;
+        let open = running.gate.reason.is_none();
+        drop(running);
+        let _ = pcm_bridge::set_generation(self.token, generation, open);
+    }
+
+    fn ensure_pump(&self, transport: VoiceTransport) {
+        let mut slot = self.pump.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot.is_some() {
+            return;
         }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else { return };
+        let (cancel, watch_rx) = watch::channel(false);
+        let token = self.token;
+        let task = handle.spawn(async move { pump(token, transport, watch_rx).await });
+        *slot = Some(Pump { cancel, task });
     }
 
     fn stop(&self, reason: GateReason) {
-        self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-        // Unpublish first so no new callback passes; then join the engine workers; then drain.
         pcm_bridge::retire(self.token);
-        let mut running = self.running.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        // No callback passes after retire: freeze this session's counters for later status reads.
+        if let Some(pump) = self.pump.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            let _ = pump.cancel.send(true);
+            pump.task.abort();
+        }
+        let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(counters) = pcm_bridge::counters(self.token) {
             fill_counters(&mut running.host, counters);
         }
-        if let Some(engine) = running.engine.take() {
-            let mut gate = engine.fence(reason);
-            running.last.stats = engine.stats();
-            // stop joins every worker before releasing the process slot.
-            running.last.stats = engine.stop_with_stats();
-            gate.reason = Some(reason);
-            gate.audio_active = false;
-            gate.retired = true;
-            running.last.gate = gate;
-        }
-        running.last.gate.reason = Some(reason);
-        running.last.gate.retired = true;
+        running.transport = None;
+        running.gate.reason = Some(reason);
+        running.gate.audio_active = false;
+        running.gate.retired = true;
+        running.last.gate = running.gate;
         running.last.drained = pcm_bridge::drain(self.token, DRAIN_DEADLINE);
     }
 
-    /// Mirror the engine's I/O generation into the callbacks and set the callback gate in the
-    /// same bridge call: open only while the SDK authority and the OS audio gate both allow audio.
     fn sync_pcm(&self, running: &Running) {
-        let Some(engine) = running.engine.as_ref() else {
-            pcm_bridge::set_open(self.token, false);
-            return;
-        };
-        let gate = engine.gate();
-        pcm_bridge::set_generation(
-            self.token,
-            gate.generation,
-            gate.reason.is_none() && gate.audio_active,
-        );
+        let open = running.gate.reason.is_none() && running.gate.audio_active;
+        let _ = pcm_bridge::set_generation(self.token, running.gate.generation, open);
     }
 
-    /// Accepted route change: rotate the I/O generation so no old-generation audio survives.
-    pub(crate) fn rotate_io(&self) {
-        let running = self.running.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(engine) = &running.engine {
-            engine.rotate_io();
+    fn refresh_stats(running: &mut Running) {
+        if let Some(transport) = &running.transport
+            && let Ok(status) = transport.status()
+        {
+            running.last.stats = MediaStats {
+                sent: status.counters.sent,
+                authenticated: status.counters.authenticated,
+                played: status.counters.decoded,
+                concealed: status.counters.concealed,
+                ..MediaStats::default()
+            };
         }
-        self.sync_pcm(&running);
-    }
-
-    fn engine_running(&self) -> bool {
-        self.running.lock().unwrap_or_else(std::sync::PoisonError::into_inner).engine.is_some()
+        running.last.gate = running.gate;
     }
 
     fn snapshot(&self) -> InProcessMediaStatus {
-        let mut running = self.running.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(engine) = &running.engine {
-            let gate = engine.gate();
-            let stats = engine.stats();
-            running.last.gate = gate;
-            running.last.stats = stats;
-        }
+        let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        Self::refresh_stats(&mut running);
         running.last.clone()
+    }
+
+    fn submit_video(&self, au: &AccessUnit) -> Result<(), SdkError> {
+        let mut running = self.running.lock().map_err(|_| unavailable())?;
+        if running.gate.retired {
+            return Err(unavailable());
+        }
+        if running.video.len() >= VIDEO_CAP {
+            return Err(SdkError::LocalBus("voice call: video frame not admitted".into()));
+        }
+        running.video.push_back(au.clone());
+        Ok(())
+    }
+
+    fn take_video(&self, capacity: usize) -> TakeOutcome {
+        let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(next) = running.video.front() else { return TakeOutcome::Empty };
+        if next.data.len() > capacity || next.data.len() > MAX_AU_BYTES {
+            return TakeOutcome::TooLarge;
+        }
+        running.video.pop_front().map_or(TakeOutcome::Empty, TakeOutcome::Unit)
     }
 }
 
+async fn pump(token: u64, transport: VoiceTransport, mut cancel: watch::Receiver<bool>) {
+    let mut tick = tokio::time::interval(Duration::from_millis(5));
+    loop {
+        if *cancel.borrow() {
+            break;
+        }
+        tokio::select! {
+            _ = cancel.changed() => break,
+            _ = tick.tick() => {}
+        }
+        if pcm_bridge::is_open(token) {
+            while let Some(frame) = pcm_bridge::pop_capture(token) {
+                let _ = transport.push_pcm(&frame).await;
+            }
+            while let Ok(Some(frame)) = transport.take_pcm() {
+                let _ = pcm_bridge::push_render(token, &frame);
+            }
+        } else {
+            while let Ok(Some(_)) = transport.take_pcm() {}
+        }
+    }
+}
+
+pub(crate) type AudioReservation = RefCell<Option<Reservation>>;
+
 impl RamfluxClient {
+    /// Fix this process to in-process media ownership before any account is open.
+    ///
+    /// # Errors
+    /// Returns [`SdkError::LocalBusPermissionDenied`] when an account is already open
+    /// or ownership was already fixed to external.
+    pub fn fix_in_process_media_ownership(&mut self) -> Result<(), SdkError> {
+        if self.active_account_db.is_some()
+            || self.born_v3_account.is_some()
+            || self.identity_root.is_some()
+        {
+            return Err(SdkError::LocalBusPermissionDenied);
+        }
+        if self.media_ownership_bound && self.media_ownership != MediaOwnership::InProcess {
+            return Err(SdkError::LocalBusPermissionDenied);
+        }
+        self.media_ownership = MediaOwnership::InProcess;
+        self.media_ownership_bound = true;
+        Ok(())
+    }
+
+    pub(crate) fn bind_process_media_ownership(
+        &mut self,
+        ownership: MediaOwnership,
+    ) -> Result<(), SdkError> {
+        if self.media_ownership_bound && self.media_ownership != ownership {
+            return Err(SdkError::LocalBusPermissionDenied);
+        }
+        self.media_ownership = ownership;
+        self.media_ownership_bound = true;
+        Ok(())
+    }
+
     pub(crate) fn reserve_call_audio(&self, call_id: &str) -> Result<(), SdkError> {
-        if self.media_ownership != crate::bus::protocol::MediaOwnership::InProcess {
+        if self.media_ownership != MediaOwnership::InProcess {
             return Ok(());
         }
         let mut slot = self.media_reservation.borrow_mut();
@@ -345,15 +405,14 @@ impl RamfluxClient {
         Ok(())
     }
 
-    /// Start the private one-shot engine on the account writer. Host adapters carry PCM only.
+    /// Open the in-process session for `call_id`. PCM flows through the bridge once a transport exists.
+    ///
     /// # Errors
-    /// Refuses stale call sequence, wrong ownership, a second sender or invalid authority/lease.
+    /// Refuses a stale sequence, the wrong ownership, or a second live session.
     pub fn start_in_process_media(
         &mut self,
         call_id: &str,
         expected_seq: u64,
-        capture: Box<dyn Capture>,
-        playback: Box<dyn Playback>,
     ) -> Result<InProcessMediaStatus, SdkError> {
         let call = self.voice_calls.get(call_id).ok_or_else(unavailable)?;
         if call.row.seq != expected_seq {
@@ -363,19 +422,40 @@ impl RamfluxClient {
                 received: call.row.seq,
             });
         }
-        let _receipt = self.handoff_in_process_media(call_id, crate::time::now_unix_timestamp())?;
-        let result =
-            self.in_process_media.as_mut().ok_or_else(unavailable)?.start(capture, playback);
-        if let Err(error) = result {
-            self.media_reservation.borrow_mut().take();
-            return Err(error);
+        if self.media_ownership != MediaOwnership::InProcess {
+            return Err(SdkError::LocalBusPermissionDenied);
         }
+        self.reserve_call_audio(call_id)?;
+        let receipt = InProcessMediaReceipt {
+            call_id: call_id.to_owned(),
+            device_id: call.local.device_id.clone(),
+            resolution_generation: call.gateway_generation.clone().unwrap_or_default(),
+            lease_expires_at: 0,
+        };
+        let owned = match OwnedMedia::open(receipt, call) {
+            Ok(owned) => owned,
+            Err(error) => {
+                self.media_reservation.borrow_mut().take();
+                return Err(error);
+            }
+        };
+        self.in_process_media = Some(Box::new(owned));
+        self.attach_voice_pump(call_id);
         self.in_process_media_status(call_id)
     }
 
-    /// Reconcile an engine snapshot with current SDK truth, independent of host subscriptions.
+    pub(crate) fn attach_voice_pump(&self, call_id: &str) {
+        let Ok(transport) = self.voice.transport(call_id) else { return };
+        let Some(owned) = self.in_process_media.as_ref() else { return };
+        if owned.receipt.call_id == call_id {
+            owned.attach_transport(transport);
+        }
+    }
+
+    /// Current in-process voice status for one call.
+    ///
     /// # Errors
-    /// Refuses another call's binding or a missing engine.
+    /// The call has no owned session, or the media gate cannot be read.
     pub fn in_process_media_status(&self, call_id: &str) -> Result<InProcessMediaStatus, SdkError> {
         self.reconcile_in_process_media()?;
         let owned = self
@@ -386,34 +466,10 @@ impl RamfluxClient {
         Ok(owned.snapshot())
     }
 
-    /// Start the private engine on the first frame, if this call has not taken one yet.
-    fn ensure_in_process_engine(&mut self, call_id: &str) -> Result<(), SdkError> {
-        if let Some(owned) = &self.in_process_media {
-            if owned.receipt.call_id != call_id {
-                return Err(SdkError::LocalBusPermissionDenied);
-            }
-            if owned.engine_running() {
-                // A failed journal append leaves the mark, so the next reconcile retries it.
-                let _ = self.reconcile_in_process_media();
-                return Ok(());
-            }
-            return Err(unavailable());
-        }
-        let seq = self.voice_calls.get(call_id).map(|call| call.row.seq).ok_or_else(unavailable)?;
-        self.start_in_process_media(
-            call_id,
-            seq,
-            Box::new(SilentCapture),
-            Box::new(SilentPlayback),
-        )?;
-        Ok(())
-    }
-
-    /// Queue one encoded access unit on the live in-process engine.
+    /// Queue one validated access unit. Video is not sent on the voice peer connection.
     ///
     /// # Errors
-    ///
-    /// Refuses a missing call, a closed video gate, or a malformed access unit.
+    /// The unit fails AVCC checks, or the call has no owned session.
     pub fn submit_in_process_video(
         &mut self,
         call_id: &str,
@@ -422,59 +478,34 @@ impl RamfluxClient {
         if au.rotation >= 4 || au.data.len() > MAX_AU_BYTES {
             return Err(SdkError::LocalBus("voice call: video frame refused".into()));
         }
-        packet::validate_avcc(&au.data)
+        access_unit::validate_avcc(&au.data)
             .map_err(|_| SdkError::LocalBus("voice call: video frame refused".into()))?;
-        self.ensure_in_process_engine(call_id)?;
         let owned = self
             .in_process_media
             .as_ref()
             .filter(|owned| owned.receipt.call_id == call_id)
             .ok_or_else(unavailable)?;
-        {
-            let running = owned.running.lock().map_err(|_| unavailable())?;
-            let engine = running.engine.as_ref().ok_or_else(unavailable)?;
-            let submitted = engine
-                .submit_video(au)
-                .map_err(|error| SdkError::LocalBus(format!("voice call: {error}")))?;
-            if !submitted.queued {
-                return Err(SdkError::LocalBus("voice call: video frame not admitted".into()));
-            }
-        }
-        self.in_process_media_status(call_id)
+        owned.submit_video(au)?;
+        Ok(owned.snapshot())
     }
 
-    /// Take one complete access unit when it fits in `capacity`.
-    ///
-    /// # Errors
-    ///
-    /// Refuses a missing call or an engine that is not running.
     pub(crate) fn take_in_process_video(
         &mut self,
         call_id: &str,
         capacity: usize,
     ) -> Result<TakeOutcome, SdkError> {
-        self.ensure_in_process_engine(call_id)?;
         let owned = self
             .in_process_media
             .as_ref()
             .filter(|owned| owned.receipt.call_id == call_id)
             .ok_or_else(unavailable)?;
-        let running = owned.running.lock().map_err(|_| unavailable())?;
-        let engine = running.engine.as_ref().ok_or_else(unavailable)?;
-        let outcome = match engine.next_video_access_unit_len() {
-            None => TakeOutcome::Empty,
-            Some(len) if len > capacity || len > MAX_AU_BYTES => TakeOutcome::TooLarge,
-            Some(_) => match engine.take_video_access_unit() {
-                Some(unit) => TakeOutcome::Unit(unit),
-                None => TakeOutcome::Empty,
-            },
-        };
-        Ok(outcome)
+        Ok(owned.take_video(capacity))
     }
 
-    /// Report OS audio readiness; this can never grant SDK authority.
+    /// Open or close the PCM bridge for one owned call.
+    ///
     /// # Errors
-    /// Refuses a missing call, a closed SDK gate or a retired engine.
+    /// The call is not owned, the session is retired, or another gate reason is set.
     pub fn set_in_process_audio_active(
         &self,
         call_id: &str,
@@ -487,19 +518,30 @@ impl RamfluxClient {
             .filter(|owned| owned.receipt.call_id == call_id)
             .ok_or_else(unavailable)?;
         {
-            let running = owned.running.lock().map_err(|_| unavailable())?;
-            let engine = running.engine.as_ref().ok_or_else(unavailable)?;
-            if !engine.audio_active(active) {
+            let mut running = owned.running.lock().map_err(|_| unavailable())?;
+            if running.gate.retired {
                 return Err(SdkError::LocalBusPermissionDenied);
+            }
+            if active
+                && running.gate.reason.is_some_and(|reason| reason != GateReason::AudioInactive)
+            {
+                return Err(SdkError::LocalBusPermissionDenied);
+            }
+            running.gate.audio_active = active;
+            if active {
+                running.gate.reason = None;
+            } else if running.gate.reason.is_none() {
+                running.gate.reason = Some(GateReason::AudioInactive);
             }
             owned.sync_pcm(&running);
         }
         Ok(owned.snapshot())
     }
 
-    /// Close and drain the private engine, without signalling hangup or permitting key reuse.
+    /// Stop the owned session and release the process audio reservation.
+    ///
     /// # Errors
-    /// Refuses a missing or foreign call binding.
+    /// The call has no owned session.
     pub fn close_in_process_media(&self, call_id: &str) -> Result<InProcessMediaStatus, SdkError> {
         let owned = self
             .in_process_media
@@ -511,7 +553,6 @@ impl RamfluxClient {
         Ok(owned.snapshot())
     }
 
-    /// Owned session bound to this public media token, if it is still held by this writer.
     pub(crate) fn media_by_token(&self, token: u64) -> Option<&OwnedMedia> {
         self.in_process_media.as_deref().filter(|owned| owned.token == token)
     }
@@ -523,11 +564,6 @@ impl RamfluxClient {
         self.media_reservation.borrow_mut().take();
     }
 
-    /// Journal the owned session's `M` row when it is due (see `OwnedMedia::journal_due`) and
-    /// return it. `force` journals regardless, for controls and close. Reads the engine snapshot
-    /// directly, so it never re-enters reconciliation.
-    /// # Errors
-    /// Returns the account database error when the row cannot be appended.
     pub(crate) fn flush_media_journal(
         &self,
         force: bool,
@@ -554,10 +590,6 @@ impl RamfluxClient {
         Ok(Some(value))
     }
 
-    /// Reconcile the owned session with SDK truth, then journal any row it changed (terminal
-    /// changes at once, pending stats once their window has closed).
-    /// # Errors
-    /// Returns the journal error when a changed row cannot be written.
     pub(crate) fn reconcile_in_process_media(&self) -> Result<(), SdkError> {
         if let Some(owned) = &self.in_process_media {
             self.reconcile_owned_media(owned);
@@ -612,16 +644,6 @@ impl RamfluxClient {
                 return;
             }
         };
-        if call.media_lost() || call.allocation.is_none() {
-            owned.stop(GateReason::LeaseUnavailable);
-            return;
-        }
-        let Some(allocation) = &call.allocation else { return };
-        let lease = remaining(allocation.expires_at.min(allocation.hard_expires_at));
-        if lease.is_zero() {
-            owned.stop(GateReason::LeaseUnavailable);
-            return;
-        }
         let changed_peer = owned.binding.caller != call.caller
             || owned.binding.callee != call.callee
             || owned.binding.call_ref != call.call_ref;
@@ -629,8 +651,8 @@ impl RamfluxClient {
             owned.stop(GateReason::ResyncRequired);
             return;
         }
-        let reason = if authority_hold.is_some() {
-            authority_hold
+        let reason = if let Some(reason) = authority_hold {
+            Some(reason)
         } else if call.gateway_generation.is_none()
             || *self.media_connection_generation.borrow() != call.gateway_generation
         {
@@ -646,41 +668,21 @@ impl RamfluxClient {
         } else {
             None
         };
-        let mut running = owned.running.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(engine) = &running.engine {
-            engine.authorize(reason, lease, allocation.expires_at > running.lease_expires_at);
-            if owned.video_selected {
-                // Independent of audio_active: refused by the engine while the gate is closed.
-                let _ = engine.video_active(true);
+        let mut running = owned.running.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(reason) = reason {
+            if running.gate.reason != Some(reason) {
+                running.gate.audio_active = false;
             }
+            running.gate.reason = Some(reason);
+        } else if running.gate.reason != Some(GateReason::AudioInactive)
+            || running.gate.audio_active
+        {
+            running.gate.reason =
+                if running.gate.audio_active { None } else { Some(GateReason::AudioInactive) };
         }
-        running.lease_expires_at = allocation.expires_at;
-        running.last.receipt.lease_expires_at = allocation.expires_at;
         if let Some(generation) = &call.gateway_generation {
             running.last.receipt.resolution_generation.clone_from(generation);
         }
         owned.sync_pcm(&running);
     }
-}
-
-pub(crate) type AudioReservation = RefCell<Option<Reservation>>;
-
-/// No microphone. Blocks for one audio frame so the send thread does not spin.
-struct SilentCapture;
-
-impl Capture for SilentCapture {
-    fn next_frame(&mut self, timeout: Duration) -> Option<ramflux_media::codec::Frame> {
-        let pause = timeout.min(Duration::from_millis(20));
-        if !pause.is_zero() {
-            std::thread::sleep(pause);
-        }
-        None
-    }
-}
-
-/// Discards decoded audio. Video frames leave through [`RamfluxClient::take_in_process_video`].
-struct SilentPlayback;
-
-impl Playback for SilentPlayback {
-    fn play(&mut self, _frame: &ramflux_media::codec::Frame) {}
 }

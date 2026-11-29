@@ -65,7 +65,9 @@ impl AccountRuntime {
 
     async fn preempt_network_tasks(&mut self) -> Result<(), SdkError> {
         if let Some(account) = self.state.accounts.get(&self.id) {
-            account.client.stop_in_process_media(ramflux_media::authorization::GateReason::Locked);
+            account
+                .client
+                .stop_in_process_media(crate::client::call::media_gate::GateReason::Locked);
         }
         super::command_park::cancel(&self.id, || self.preemption_error())?;
         let account = self.state.accounts.get(&self.id);

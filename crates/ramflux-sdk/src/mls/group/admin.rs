@@ -47,7 +47,7 @@ pub(crate) async fn leave(
     }
     let _ = stage_leave_proposal(parts, &group, now_ms).await;
     group.member = false;
-    parts.store.put_group_merged(&group)?;
+    parts.store.put_group_merged(parts.mls, &group)?;
     Ok(())
 }
 
@@ -140,7 +140,7 @@ pub(crate) async fn set_named(
         group.approval = approval;
     }
     group.log_seq = group.log_seq.max(seq);
-    parts.store.put_group_merged(&group)?;
+    parts.store.put_group_merged(parts.mls, &group)?;
     Ok(seq)
 }
 
@@ -359,7 +359,7 @@ async fn admin_remove(
         retired_at_ms: now_ms,
     });
     parts.store.put_retired(&group.group_id, &retired)?;
-    parts.store.put_group_merged(group)?;
+    parts.store.put_group_merged(parts.mls, group)?;
     Ok(seq)
 }
 

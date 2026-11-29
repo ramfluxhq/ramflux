@@ -10,7 +10,7 @@ use crate::client::call::media_contract::{
     ActiveBody, MutedBody, OpenBody, RouteBody, TokenBody, media_view,
 };
 use crate::client::call::media_owner::OwnedMedia;
-use crate::client::call::pcm_bridge::{self, PcmCapture, PcmPlayback};
+use crate::client::call::pcm_bridge;
 use crate::client::identity_authority::NativeOperation;
 use crate::prelude::*;
 use serde::de::DeserializeOwned;
@@ -71,12 +71,7 @@ fn open(account: &mut LocalBusAccountState, body: &OpenBody) -> Result<Value, Sd
     }
     apply(
         account,
-        MediaCommand::Open {
-            call_id: body.call_id.clone(),
-            expected_seq: body.expected_seq,
-            capture: Box::new(PcmCapture),
-            playback: Box::new(PcmPlayback),
-        },
+        MediaCommand::Open { call_id: body.call_id.clone(), expected_seq: body.expected_seq },
     )?;
     let token = owned_by_call(account, &body.call_id)?.token();
     view(account, token, &body.call_id)

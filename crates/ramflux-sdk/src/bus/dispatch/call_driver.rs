@@ -2,26 +2,12 @@
 // Copyright (c) 2026 Span Brain
 
 //! Bounded account-owned signaling retries, ring timers and authenticated relay lease maintenance.
-#[path = "call_lease_outcome.rs"]
-pub(crate) mod lease_outcome;
-
 use super::{invalid, recover};
 #[cfg(test)]
 use crate::client::call;
-use crate::client::call::state::LiveCall;
 #[cfg(test)]
 use crate::client::identity_authority::NativeOperation;
 use crate::prelude::*;
-use ramflux_protocol::VoiceAllocationRequest;
-#[cfg(test)]
-use ramflux_protocol::VoiceLeaseRequest;
-fn scope(c: &LiveCall) -> VoiceAllocationRequest {
-    VoiceAllocationRequest {
-        call_id: c.row.call_id.clone(),
-        caller: c.caller.clone(),
-        callee: c.callee.clone(),
-    }
-}
 #[cfg(test)]
 pub(crate) async fn drive(account: &mut LocalBusAccountState) -> Result<usize, SdkError> {
     recover(account)?;
@@ -33,7 +19,6 @@ pub(crate) async fn drive(account: &mut LocalBusAccountState) -> Result<usize, S
         let now = now_unix_timestamp();
         next.expire(now)?;
         next.expire_media(now)?;
-        maintain_lease(account, &mut next, now).await?;
         let old = &account.client.voice_calls[&id].row;
         if next.row != *old {
             account
@@ -56,15 +41,16 @@ pub(crate) async fn drive(account: &mut LocalBusAccountState) -> Result<usize, S
 #[cfg(test)]
 trait ControlDriver {
     async fn deliver(&mut self, id: &str, now: i64) -> Result<usize, SdkError>;
-    async fn release(&mut self, id: &str, now: i64) -> Result<(), SdkError>;
+    fn release(&mut self, id: &str, now: i64) -> Result<(), SdkError>;
 }
 #[cfg(test)]
 impl ControlDriver for LocalBusAccountState {
     async fn deliver(&mut self, id: &str, now: i64) -> Result<usize, SdkError> {
         deliver_pending(self, id, now).await
     }
-    async fn release(&mut self, id: &str, now: i64) -> Result<(), SdkError> {
-        release_lease(self, id, now).await
+    fn release(&mut self, id: &str, now: i64) -> Result<(), SdkError> {
+        release_lease(self, id, now);
+        Ok(())
     }
 }
 #[cfg(test)]
@@ -75,7 +61,7 @@ async fn drive_controls(
 ) -> Result<usize, SdkError> {
     // Even an offline peer must get a completed delivery attempt before lease release.
     let delivered = driver.deliver(id, now).await;
-    driver.release(id, now).await?;
+    driver.release(id, now)?;
     delivered
 }
 
@@ -253,35 +239,8 @@ pub(crate) fn expire_due(account: &mut LocalBusAccountState) -> Result<(), SdkEr
 }
 
 #[cfg(test)]
-#[path = "call_lease.rs"]
-mod leases;
-#[cfg(test)]
-use leases::maintain_lease;
-#[cfg(test)]
-async fn release_lease(
-    account: &mut LocalBusAccountState,
-    id: &str,
-    now: i64,
-) -> Result<(), SdkError> {
-    if account.client.voice_calls[id].release_until > now.unsigned_abs()
-        && account.client.voice_calls[id].next_lease_refresh <= now
-    {
-        let mut engine = account.session_client().await?;
-        let result = engine
-            .voice_lease(VoiceLeaseRequest::Release {
-                scope: scope(&account.client.voice_calls[id]),
-            })
-            .await;
-        account.apply_session_metadata(engine);
-        let call =
-            account.client.voice_calls.get_mut(id).ok_or_else(|| invalid("call vanished"))?;
-        if result.is_ok() {
-            call.release_until = 0;
-        } else {
-            call.next_lease_refresh = now.saturating_add(5);
-        }
-    }
-    Ok(())
+fn release_lease(_account: &mut LocalBusAccountState, _id: &str, _now: i64) {
+    // The production pass no longer allocates a relay lease.
 }
 #[cfg(test)]
 async fn deliver_pending(

@@ -650,7 +650,7 @@ pub(crate) async fn welcome_poll(
         group.created_at_ms = genesis.created_at;
         group.join_pk = genesis.join_pk_0;
     }
-    store.put_group_merged(&group)?;
+    store.put_group_merged(mls, &group)?;
     let mut pending = store.pending()?;
     pending.retain(|item| &item.group_id != group_id);
     store.put_pending(&pending)?;

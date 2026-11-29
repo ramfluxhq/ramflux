@@ -6,8 +6,8 @@
 //! Nothing in this module grants authority: the account writer and engine decide every gate.
 
 use crate::SdkError;
+use crate::client::call::media_gate::GateReason;
 use crate::client::call::media_owner::InProcessMediaStatus;
-use ramflux_media::authorization::GateReason;
 use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
