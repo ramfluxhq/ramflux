@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Span Brain
 
 //! Engine integration; socket acknowledgements and RFD output have independent lifecycles.
+use super::surface;
 use super::{
     conn,
     outbox::{Journal, State, Turn},
@@ -11,7 +12,9 @@ use crate::{
     BridgeConfig, Checkpoint, CheckpointStore, ConversationInput, EngineEvent, EngineInput,
     EngineProvider, Error, Intent, Result,
 };
+use ramflux_protocol::SurfaceAction;
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 pub struct BridgeEngine {
@@ -31,7 +34,6 @@ impl BridgeEngine {
             || account.is_empty()
             || account.len() > 256
             || wire::inert_text(account) != account
-           
         {
             return Err(Error::Config);
         }
@@ -56,7 +58,10 @@ impl BridgeEngine {
         {
             return format!("m.{message}");
         }
-        format!("m.{}", ramflux_protocol::hash_base64url("ramflux.agent.bridge.turn.v1", message.as_bytes()))
+        format!(
+            "m.{}",
+            ramflux_protocol::hash_base64url("ramflux.agent.bridge.turn.v1", message.as_bytes())
+        )
     }
     /// Stop the owned socket task and release its checkpoint reference.
     pub async fn shutdown(&mut self) {
@@ -100,7 +105,55 @@ impl EngineProvider for BridgeEngine {
     fn intents(&mut self, _input: &ConversationInput<'_>) -> Result<Vec<Intent>> {
         Err(Error::State)
     }
+    fn action(&mut self, _input: &crate::ActionInput<'_>) -> Result<Vec<Intent>> {
+        Ok(Vec::new())
+    }
+    fn take_progress(&mut self) -> Result<Vec<serde_json::Value>> {
+        self.journal()?.take_progress()
+    }
+    fn take_stop_notices(&mut self) -> Result<Vec<serde_json::Value>> {
+        self.journal()?.take_stop_notices()
+    }
+    fn forward_surface_action(
+        &mut self,
+        action: &SurfaceAction,
+        principal: &str,
+        device: &str,
+        prx_surface_id: &str,
+    ) -> Result<()> {
+        if principal.is_empty() || device.is_empty() || prx_surface_id.is_empty() {
+            return Err(Error::Unauthorized);
+        }
+        let turn = self.journal()?.running_turn(action.conversation_id())?;
+        let message = format!(
+            "a.{}",
+            ramflux_protocol::hash_base64url(
+                "ramflux.agent.bridge.action.v1",
+                format!("{}:{}:{}", action.conversation_id(), prx_surface_id, action.action_id())
+                    .as_bytes(),
+            )
+        );
+        let params = surface::action_params(
+            action,
+            principal,
+            device,
+            prx_surface_id,
+            turn.as_deref(),
+            &message,
+        );
+        self.journal()?.queue_surface_action(params)
+    }
+    fn stop_turn<'a>(
+        &'a mut self,
+        conversation: &'a str,
+        turn_id: Option<&'a str>,
+    ) -> impl std::future::Future<Output = Result<bool>> + 'a {
+        std::future::ready(
+            self.journal().and_then(|journal| journal.queue_cancel(conversation, turn_id)),
+        )
+    }
     async fn submit(&mut self, input: EngineInput<'_>, now_ms: u64) -> Result<Vec<EngineEvent>> {
+        std::future::ready(()).await;
         if input.chat_kind == "group"
             || input.conversation.text.len() > crate::config::MAX_TEXT_BYTES
         {
@@ -122,36 +175,47 @@ impl EngineProvider for BridgeEngine {
             "idempotency_key":idempotency,
         }));
         self.journal()?.healthy()?;
-        self.journal()?
-            .update(|state| {
-                if let Some(old) = state.turns.get(&id) {
-                    return if old.conversation == conversation && old.message == message { Ok(()) } else { Err(Error::EngineRejected) };
-                }
-                if let Some(old) = state.retired.get(&id) {
-                    return if old.conversation == conversation { Ok(()) } else { Err(Error::EngineRejected) };
-                }
-                state.next_input = state.next_input.checked_add(1).ok_or(Error::Limit)?;
-                state.turns.insert(
-                    id,
-                    Turn {
-                        ordinal: state.next_input,
-                        conversation: conversation.into(),
-                        message: message.into(),
-                        request,
-                        accepted: false,
-                        started: false,
-                        lost: false,
-                        text: String::new(),
-                        outputs: Default::default(), next_output: 0, terminal: false, saw_final: false,
-                    },
-                );
-                Ok(())
-            })
-            ?;
+        self.journal()?.update(|state| {
+            if let Some(old) = state.turns.get(&id) {
+                return if old.conversation == conversation && old.message == message {
+                    Ok(())
+                } else {
+                    Err(Error::EngineRejected)
+                };
+            }
+            if let Some(old) = state.retired.get(&id) {
+                return if old.conversation == conversation {
+                    Ok(())
+                } else {
+                    Err(Error::EngineRejected)
+                };
+            }
+            state.next_input = state.next_input.checked_add(1).ok_or(Error::Limit)?;
+            state.turns.insert(
+                id,
+                Turn {
+                    ordinal: state.next_input,
+                    conversation: conversation.into(),
+                    message: message.into(),
+                    request,
+                    accepted: false,
+                    started: false,
+                    lost: false,
+                    text: String::new(),
+                    outputs: VecDeque::default(),
+                    next_output: 0,
+                    terminal: false,
+                    saw_final: false,
+                },
+            );
+            Ok(())
+        })?;
         Ok(Vec::new())
     }
     async fn poll(&mut self, _now_ms: u64) -> Result<Vec<EngineEvent>> {
-        Ok(self.journal()?.snapshot()?.events())
+        let events = self.journal()?.snapshot()?.events();
+        std::future::ready(()).await;
+        Ok(events)
     }
     fn restore(&mut self, state: Option<&Value>) -> Result<()> {
         if self.journal.is_some() {
@@ -186,12 +250,14 @@ impl EngineProvider for BridgeEngine {
         match event {
             EngineEvent::Intents { conversation_id, message_id, .. }
             | EngineEvent::VisibleFailure { conversation_id, message_id, .. } => {
-                {
-                if self.handed.as_ref().is_some_and(|(conversation, message)| conversation == conversation_id && message == message_id) {
+                if self.handed.as_ref().is_some_and(|(conversation, message)| {
+                    conversation == conversation_id && message == message_id
+                }) {
                     self.handed = None;
                     Ok(())
-                } else { self.journal()?.complete(conversation_id, message_id) }
-            }
+                } else {
+                    self.journal()?.complete(conversation_id, message_id)
+                }
             }
             EngineEvent::ApprovalRequired { .. } => Err(Error::State),
         }
@@ -200,6 +266,7 @@ impl EngineProvider for BridgeEngine {
         self.journal.as_ref().and_then(|journal| journal.conversations().ok()).unwrap_or_default()
     }
     async fn cancel(&mut self, conversation: &str) -> Result<()> {
+        std::future::ready(()).await;
         self.journal()?.update(|state| {
             state.turns.retain(|_, turn| turn.conversation != conversation);
             Ok(())

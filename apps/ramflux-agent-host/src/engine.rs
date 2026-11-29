@@ -232,7 +232,9 @@ pub trait EngineProvider {
     /// Stable output ordinal within one input turn.
     /// # Errors
     /// Returns a checkpoint error when the engine cannot read its output journal.
-    fn reply_index(&self, _conversation: &str, _message: &str) -> Result<usize> { Ok(0) }
+    fn reply_index(&self, _conversation: &str, _message: &str) -> Result<usize> {
+        Ok(0)
+    }
     /// Atomically transfer a durable engine event into the runner's exact write-ahead output.
     /// # Errors
     /// Returns a checkpoint failure; false requests the ordinary runner save path.
@@ -313,6 +315,45 @@ pub trait EngineProvider {
         _conversation_id: &'a str,
     ) -> impl Future<Output = Result<()>> + 'a {
         async { Ok(()) }
+    }
+    /// Queue a bridge `turn.cancel` for the one running turn in `conversation_id`.
+    /// `turn_id` limits the stop to that turn. A turn that has not started is left queued.
+    ///
+    /// # Errors
+    /// Rejects corrupt provider state. `Ok(false)` means nothing was running.
+    fn stop_turn<'a>(
+        &'a mut self,
+        _conversation_id: &'a str,
+        _turn_id: Option<&'a str>,
+    ) -> impl Future<Output = Result<bool>> + 'a {
+        async { Ok(false) }
+    }
+    /// Drain `agent.progress` bodies produced since the last poll.
+    ///
+    /// # Errors
+    /// Rejects corrupt provider state.
+    fn take_progress(&mut self) -> Result<Vec<serde_json::Value>> {
+        Ok(Vec::new())
+    }
+    /// `{stopped:false, reason:"no_running_turn"}` notices from `turn.cancel`.
+    ///
+    /// # Errors
+    /// Rejects corrupt provider state.
+    fn take_stop_notices(&mut self) -> Result<Vec<serde_json::Value>> {
+        Ok(Vec::new())
+    }
+    /// Forward one accepted surface action to the bridge. The default provider keeps it local.
+    ///
+    /// # Errors
+    /// Rejects an action the provider cannot address.
+    fn forward_surface_action(
+        &mut self,
+        _action: &SurfaceAction,
+        _principal: &str,
+        _device: &str,
+        _prx_surface_id: &str,
+    ) -> Result<()> {
+        Ok(())
     }
     /// Restore provider-owned durable state from the agent-host checkpoint.
     ///

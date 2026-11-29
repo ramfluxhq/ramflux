@@ -27,6 +27,7 @@ enum PendingKind {
     Ping,
     Input(String),
     Denial,
+    Relay(String),
 }
 struct Pending {
     kind: PendingKind,
@@ -113,7 +114,7 @@ async fn request(
 ) -> Result<()> {
     *number = number.checked_add(1).ok_or(Error::Limit)?;
     let id = format!("rf-{number}");
-    write(writer, &wire::request(&Id::String(id.clone()), method, params)).await?;
+    write(writer, &wire::request(&Id::String(id.clone()), method, &params)).await?;
     pending.insert(id, Pending { kind, began: Instant::now() });
     Ok(())
 }
@@ -153,14 +154,17 @@ async fn session(
                 super::tap::record("prx_to_host", &ramflux_protocol::parse_i_json::<Value>(&bytes).map_err(|_| Error::EngineRejected)?)?;
                 if let Some(method) = frame.method.as_deref() {
                     incoming(&mut writer, number, &mut pending, journal, Call { account, id: &frame.id, method, params: frame.params.as_ref().ok_or(Error::EngineRejected)? }).await?;
-                } else {
-                    if response(frame, &mut writer, number, &mut pending, journal).await? { ready = true; }
+                } else if response(frame, &mut writer, number, &mut pending, journal).await? {
+                    ready = true;
                 }
             }
             _ = tick.tick() => {
                 if pending.values().any(|item| item.began.elapsed() >= REQUEST_TIMEOUT) { return Err(Error::EngineTimeout); }
                 if ready && pending.len() < 16 {
                     send_input(&mut writer, number, &mut pending, journal).await?;
+                }
+                if ready && pending.len() < 16 {
+                    send_outbound(&mut writer, number, &mut pending, journal).await?;
                 }
                 if ready && last_ping.elapsed() >= Duration::from_secs(10) && pending.len() < 16 {
                     request(&mut writer, number, &mut pending, "bridge.ping", json!({}), PendingKind::Ping).await?;
@@ -195,6 +199,15 @@ async fn send_input(
     }
     Ok(())
 }
+async fn send_outbound(
+    writer: &mut OwnedWriteHalf,
+    number: &mut u64,
+    pending: &mut BTreeMap<String, Pending>,
+    journal: &Journal,
+) -> Result<()> {
+    let Some((key, method, params)) = journal.next_outbound()? else { return Ok(()) };
+    request(writer, number, pending, &method, params, PendingKind::Relay(key)).await
+}
 fn reject_input(journal: &Journal, id: &str) -> Result<()> {
     journal.update(|state| {
         if let Some(turn) = state.turns.get_mut(id) {
@@ -204,7 +217,12 @@ fn reject_input(journal: &Journal, id: &str) -> Result<()> {
     })
 }
 
-struct Call<'a> { account: &'a str, id: &'a Id, method: &'a str, params: &'a Value }
+struct Call<'a> {
+    account: &'a str,
+    id: &'a Id,
+    method: &'a str,
+    params: &'a Value,
+}
 async fn incoming(
     writer: &mut OwnedWriteHalf,
     number: &mut u64,
@@ -213,13 +231,23 @@ async fn incoming(
     call: Call<'_>,
 ) -> Result<()> {
     let Call { account, id, method, params } = call;
-    if !method.starts_with("reply.") && !matches!(
-        method,
-        "reply.text" | "reply.surface" | "reply.task_update" | "turn.status" | "reply.typing" | "tool.event" | "approval.request"
-    ) {
+    if !method.starts_with("reply.")
+        && !matches!(
+            method,
+            "reply.text"
+                | "reply.surface"
+                | "reply.task_update"
+                | "turn.status"
+                | "reply.typing"
+                | "tool.event"
+                | "approval.request"
+        )
+    {
         return write(writer, &wire::answer(id, Some(-32601))).await;
     }
-    if method.starts_with("reply.") && !matches!(method, "reply.text" | "reply.surface" | "reply.typing" | "reply.task_update") {
+    if method.starts_with("reply.")
+        && !matches!(method, "reply.text" | "reply.surface" | "reply.typing" | "reply.task_update")
+    {
         journal.refuse_reply(params)?;
         return write(writer, &wire::answer(id, None)).await;
     }
@@ -268,10 +296,14 @@ async fn response(
         if matches!(error.code, -32003 | -32004 | -32006) {
             return Err(Error::BridgeRefused { code: error.code });
         }
-        if let PendingKind::Input(turn) = &item.kind {
-            if error.code != -32001 {
-                reject_input(journal, turn)?;
-            }
+        if let PendingKind::Input(turn) = &item.kind
+            && error.code != -32001
+        {
+            reject_input(journal, turn)?;
+        }
+        if let PendingKind::Relay(key) = &item.kind {
+            journal.settle_outbound(key, None)?;
+            return Ok(false);
         }
         return Err(Error::EngineUnavailable);
     }
@@ -310,6 +342,15 @@ async fn response(
             })?;
         }
         PendingKind::Ping | PendingKind::Denial => {}
+        PendingKind::Relay(key) => {
+            let stopped = match body.get("ok") {
+                Some(Value::Bool(true)) => Some(true),
+                Some(Value::String(text)) if text == "cancelled" => Some(true),
+                Some(Value::Bool(false)) => Some(false),
+                _ => None,
+            };
+            journal.settle_outbound(&key, stopped)?;
+        }
     }
     Ok(false)
 }

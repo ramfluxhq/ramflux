@@ -83,6 +83,7 @@ policies! {
     "agent.job.session" => ("agent", false, false, false, false),
     "agent.job.sessions" => ("agent", false, false, false, false),
     "agent.progress" => ("agent", false, false, false, false),
+    "agent.turn.stop" => ("agent", false, false, false, false),
     "agent.create" => ("agent", false, false, false, true),
     "agent.creation.decide" => ("agent", false, false, false, true),
     "agent.get" => ("agent", false, false, false, false),

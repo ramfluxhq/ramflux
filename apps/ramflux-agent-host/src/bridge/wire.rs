@@ -54,7 +54,10 @@ impl Frame {
     }
 }
 
-pub(super) enum ReadFrame { Normal(Vec<u8>), Oversized(super::wire_drain::Envelope) }
+pub(super) enum ReadFrame {
+    Normal(Vec<u8>),
+    Oversized(super::wire_drain::Envelope),
+}
 #[derive(Default)]
 pub(super) struct Reader {
     bytes: Vec<u8>,
@@ -62,7 +65,10 @@ pub(super) struct Reader {
     ended: bool,
 }
 impl Reader {
-    pub(super) async fn read(&mut self, reader: &mut (impl AsyncBufRead + Unpin)) -> Result<ReadFrame> {
+    pub(super) async fn read(
+        &mut self,
+        reader: &mut (impl AsyncBufRead + Unpin),
+    ) -> Result<ReadFrame> {
         loop {
             if self.ended {
                 let frame = self.drain.as_mut().ok_or(Error::State)?.finish().await?;
@@ -71,27 +77,40 @@ impl Reader {
                 return Ok(ReadFrame::Oversized(frame));
             }
             let chunk = reader.fill_buf().await.map_err(|_| Error::EngineUnavailable)?;
-            if chunk.is_empty() { return Err(if self.bytes.is_empty() && self.drain.is_none() { Error::EngineUnavailable } else { Error::EngineRejected }); }
+            if chunk.is_empty() {
+                return Err(if self.bytes.is_empty() && self.drain.is_none() {
+                    Error::EngineUnavailable
+                } else {
+                    Error::EngineRejected
+                });
+            }
             let end = chunk.iter().position(|byte| *byte == b'\n');
             let count = end.map_or(chunk.len(), |index| index.saturating_add(1));
             let part = chunk.get(..count).ok_or(Error::EngineRejected)?;
-            if self.drain.is_none() && self.bytes.len().checked_add(count).is_none_or(|total| total > MAX_FRAME) {
+            if self.drain.is_none()
+                && self.bytes.len().checked_add(count).is_none_or(|total| total > MAX_FRAME)
+            {
                 self.drain = Some(super::wire_drain::Drain::start(std::mem::take(&mut self.bytes)));
             }
             if let Some(drain) = &mut self.drain {
                 drain.feed(part).await?;
                 reader.consume(count);
-                if end.is_some() { drain.end(); self.ended = true; }
+                if end.is_some() {
+                    drain.end();
+                    self.ended = true;
+                }
             } else {
                 self.bytes.extend_from_slice(part);
                 reader.consume(count);
-                if end.is_some() { return Ok(ReadFrame::Normal(std::mem::take(&mut self.bytes))); }
+                if end.is_some() {
+                    return Ok(ReadFrame::Normal(std::mem::take(&mut self.bytes)));
+                }
             }
         }
     }
 }
 
-pub(super) fn request(id: &Id, method: &str, params: Value) -> Value {
+pub(super) fn request(id: &Id, method: &str, params: &Value) -> Value {
     neutralize(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
 }
 pub(super) fn answer(id: &Id, code: Option<i64>) -> Value {
@@ -125,12 +144,20 @@ pub(super) fn inert_text(text: &str) -> String {
         out.push(ch);
         if ch == '['
             && text.get(at.saturating_add(1)..).is_some_and(|tail| {
-                ["IMAGE:", "FILE:", "AUDIO:", "VIDEO:", "DOCUMENT:", "ATTACHMENT:", "VOICE:", "PHOTO:"].iter().any(
-                    |prefix| {
-                        tail.get(..prefix.len())
-                            .is_some_and(|part| part.eq_ignore_ascii_case(prefix))
-                    },
-                )
+                [
+                    "IMAGE:",
+                    "FILE:",
+                    "AUDIO:",
+                    "VIDEO:",
+                    "DOCUMENT:",
+                    "ATTACHMENT:",
+                    "VOICE:",
+                    "PHOTO:",
+                ]
+                .iter()
+                .any(|prefix| {
+                    tail.get(..prefix.len()).is_some_and(|part| part.eq_ignore_ascii_case(prefix))
+                })
             })
         {
             out.push('\u{200b}');

@@ -2,13 +2,22 @@
 // Copyright (c) 2026 Span Brain
 
 //! One supervised, account-scoped PRX dialogue connection and its durable reply journal.
-#[cfg(all(feature = "itest-bridge-tap", ramflux_itest, not(ramflux_production)))]
-mod tap;
 mod conn;
 mod engine;
 mod outbox;
+mod progress;
+mod surface;
+#[cfg(all(feature = "itest-bridge-tap", ramflux_itest, not(ramflux_production)))]
+mod tap;
 #[cfg(test)]
 mod tests;
 mod wire;
 mod wire_drain;
 pub use engine::BridgeEngine;
+
+pub(crate) fn bridge_surface_id(
+    snapshot: &ramflux_protocol::SurfaceSnapshot,
+    fallback: &str,
+) -> String {
+    surface::prx_surface_id(snapshot, fallback)
+}

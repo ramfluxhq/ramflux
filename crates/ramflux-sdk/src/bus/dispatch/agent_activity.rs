@@ -41,8 +41,10 @@ fn progress(
     if kind == "delta" && body.get("child_run_id").and_then(Value::as_str).is_some() {
         return Ok(local_bus_ok(json!({"ignored": true})));
     }
+    let cancelled = body.get("state").and_then(Value::as_str) == Some("cancelled");
     if kind == "typing"
         && body.get("state").and_then(Value::as_str).is_some_and(|state| state != "thinking")
+        && !cancelled
     {
         return Ok(local_bus_ok(json!({"ignored": true})));
     }
@@ -67,8 +69,11 @@ fn progress(
     copy_label(&mut record, body, "phase");
     copy_label(&mut record, body, "cause");
     copy_label(&mut record, body, "child_run_id");
-    if kind == "typing" {
+    if kind == "typing" && !cancelled {
         record["state"] = json!("thinking");
+    }
+    if cancelled {
+        record["state"] = json!("cancelled");
     }
     let slot = idx % u64::from(MAX_SLOTS);
     let state_kind = format!("agent-progress/{run_id}/{kind}/{slot}");

@@ -78,6 +78,7 @@ methods! {
         "agent.job.session",
         "agent.pause",
         "agent.progress",
+        "agent.turn.stop",
         "agent.resume",
         "agent.update",
         "attachment.import.begin",
