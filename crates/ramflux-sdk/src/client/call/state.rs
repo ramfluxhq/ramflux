@@ -324,7 +324,7 @@ impl LiveCall {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub(crate) fn allow_media(&mut self) {
         let peers = if self.local == self.caller {
             self.invited.clone()
