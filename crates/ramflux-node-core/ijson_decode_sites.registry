@@ -172,3 +172,4 @@ crates/ramflux-node-core/src/username_directory/home/reach.rs | authorize_reply 
 crates/ramflux-node-core/src/username_directory/home/reach.rs | decode | 1 | E | excluded=account reach policy or local message intent metadata; no message Envelope/Ack/Nack admission
 crates/ramflux-node-core/src/push_handoff.rs | exchange_handoff | 1 | A | strict=parse_i_json; admission=local push handoff socket reply, bounded frame
 crates/ramflux-node-core/src/push_handoff.rs | read_push_central_state | 1 | E | excluded=node-owned push central state file written by this node, not signed-envelope ingress
+crates/ramflux-node-core/src/router_store/custody_accounts.rs | custody_account_state | 1 | D | admitted-before-persist: bounded custody state was verified before durable expected-state publication; no ingress decoder
