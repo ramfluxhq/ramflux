@@ -251,7 +251,9 @@ async fn send_input(
         })
         .min_by_key(|(_, turn)| turn.ordinal);
     if let Some((id, turn)) = next {
-        if !attach::input_ready(journal, id, &turn.request)? { return Ok(()); }
+        if !attach::input_ready(journal, &id, &turn.request)? {
+            return Ok(());
+        }
         request(
             writer,
             number,
@@ -407,7 +409,10 @@ async fn response(
         {
             reject_input(journal, turn)?;
         }
-        if let PendingKind::Relay(key) = &item.kind { journal.settle_outbound(key, None)?; return Ok(false); }
+        if let PendingKind::Relay(key) = &item.kind {
+            journal.settle_outbound(key, None)?;
+            return Ok(false);
+        }
         return Err(Error::EngineUnavailable);
     }
     let body = frame.result.ok_or(Error::EngineRejected)?;
@@ -468,7 +473,11 @@ async fn response(
             })?;
         }
         PendingKind::Relay(key) => {
-            let stopped = match body.get("ok") { Some(Value::Bool(value)) => Some(*value), Some(Value::String(text)) if text == "cancelled" => Some(true), _ => None };
+            let stopped = match body.get("ok") {
+                Some(Value::Bool(value)) => Some(*value),
+                Some(Value::String(text)) if text == "cancelled" => Some(true),
+                _ => None,
+            };
             journal.settle_outbound(&key, stopped)?;
         }
         PendingKind::Ping | PendingKind::Cancel => {}

@@ -424,7 +424,10 @@ fn bridge_multiple_final_messages_close_only_on_terminal_status() -> TestResult 
         !journal.snapshot()?.turns.get(&State::key("dm", "m.input")).ok_or("turn")?.is_terminal(),
         "final text is one message, not a terminal turn status"
     );
-    assert!(journal.take_progress()?.is_empty(), "final surface/text flags and typing-off must not publish a premature turn-final activity");
+    assert!(
+        journal.take_progress()?.is_empty(),
+        "final surface/text flags and typing-off must not publish a premature turn-final activity"
+    );
     let mut checkpoint = store.load()?;
     for (index, expected) in ["notice", "answer"].into_iter().enumerate() {
         let events = journal.snapshot()?.events();
@@ -1022,9 +1025,21 @@ fn bridge_p9_terminal_request_ids_survive_restart_and_refuse_conflicts() -> Test
         "agent_updated must retire softly without an extra chat error"
     );
     let notes = restarted.take_progress()?;
-    assert_eq!(notes.len(), 1, "live and replayed terminal ids must produce one durable progress effect");
-    assert_eq!(notes.first().and_then(|note| note.get("state")), Some(&json!("interrupted")), "P9 uses the explicit interruption state");
-    assert_eq!(notes.first().and_then(|note| note.get("reason")), Some(&json!("agent_updated")), "P9 cause comes from its code without a timing/user-stop inference");
+    assert_eq!(
+        notes.len(),
+        1,
+        "live and replayed terminal ids must produce one durable progress effect"
+    );
+    assert_eq!(
+        notes.first().and_then(|note| note.get("state")),
+        Some(&json!("interrupted")),
+        "P9 uses the explicit interruption state"
+    );
+    assert_eq!(
+        notes.first().and_then(|note| note.get("reason")),
+        Some(&json!("agent_updated")),
+        "P9 cause comes from its code without a timing/user-stop inference"
+    );
     restarted.complete("dm", "input")?;
     restarted.receive_request(&id, "turn.status", &params)?;
     assert!(
@@ -1054,7 +1069,8 @@ fn bridge_socket_path_capacity_checks_full_encoded_path_before_startup() -> Test
     const LINUX_SUN_PATH_BYTES: usize = 108;
     let capacity =
         if cfg!(target_os = "macos") { MACOS_SUN_PATH_BYTES } else { LINUX_SUN_PATH_BYTES };
-    let valid = BridgeConfig { sync: None,
+    let valid = BridgeConfig {
+        sync: None,
         socket: format!("/{}", "s".repeat(capacity.saturating_sub(2))).into(),
         authorization: BridgeAuthorization::Full,
     };
@@ -1062,7 +1078,8 @@ fn bridge_socket_path_capacity_checks_full_encoded_path_before_startup() -> Test
         BridgeEngine::new(&valid, "agent").is_ok(),
         "a full path leaving room for the terminator must fit the native socket address"
     );
-    let invalid = BridgeConfig { sync: None,
+    let invalid = BridgeConfig {
+        sync: None,
         socket: format!("/{}", "s".repeat(capacity.saturating_sub(1))).into(),
         ..valid
     };
@@ -1094,7 +1111,11 @@ fn bridge_socket_path_capacity_checks_full_encoded_path_before_startup() -> Test
         "configuration must fail before credentials or RFD are touched"
     );
     for path in [format!("/{}", "é".repeat(capacity / 2)), "/private/bad\0socket".into()] {
-        let config = BridgeConfig { sync: None, socket: path.into(), authorization: BridgeAuthorization::Full };
+        let config = BridgeConfig {
+            sync: None,
+            socket: path.into(),
+            authorization: BridgeAuthorization::Full,
+        };
         assert!(
             matches!(BridgeEngine::new(&config, "agent"), Err(Error::BridgeSocketPath { .. })),
             "path validation must count encoded bytes and refuse embedded NUL"

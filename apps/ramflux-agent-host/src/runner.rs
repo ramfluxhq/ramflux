@@ -285,10 +285,11 @@ impl<E: EngineProvider> AgentHost<E> {
             }
         }
         if self.engine.is_bridge() {
-            if !self.engine.accepts_attachments() && message
-                .pointer("/content/message/media")
-                .and_then(serde_json::Value::as_array)
-                .is_some_and(|media| !media.is_empty())
+            if !self.engine.accepts_attachments()
+                && message
+                    .pointer("/content/message/media")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|media| !media.is_empty())
             {
                 return self
                     .handle_engine_events(

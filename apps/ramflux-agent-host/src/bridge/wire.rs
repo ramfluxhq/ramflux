@@ -78,7 +78,6 @@ pub(super) struct Reader {
     bytes: Vec<u8>,
     drain: Option<super::wire_drain::Drain>,
     ended: bool,
-    limit: Option<usize>,
 }
 impl Reader {
     pub(super) fn is_draining(&self) -> bool {

@@ -339,21 +339,23 @@ The host sends protocol version 1 and `authorization: full`; PRX operator policy
 still constrain effective autonomy. Configuration credentials and RF identity stay
 on their existing provisioning paths.
 
-This bridge unit supports direct text and file messages with one account per process.
-It sends authenticated sender identifiers and leaves media marker prefixes as inert
-text. Groups, files, rich surfaces, progress projection and approval grants are not
-supported by this engine yet. Unexpected approval requests cancel their turn with a typed refusal; the host does not fabricate a human decision. Management
-continues to use the existing HTTP APIs; this engine does not launch another HTTP
-conversation path or mirror bridge conversations through the HTTP sync task.
+The bridge supports direct and group text, file exchange, progress, task updates
+and card intents with one account per process. It forwards group messages only
+when the agent is mentioned or replied to, and sends authenticated sender facts.
+Media marker prefixes stay inert text. Human approval grants are a separate unit;
+unexpected approval requests cancel their turn with a typed refusal. The host does
+not fabricate a human decision. Management uses the existing HTTP APIs. Optional
+beta HTTP journal sync excludes bridge turns and starts no HTTP dialogue engine.
 
 PRX owns the per-conversation queue and its turn clock. The host has no model-turn
 timer, per-conversation busy rejection or `max_pending_turns` count cap for bridge
 turns. The physical 8 MiB engine-journal quota stops the host before ACK on exhaustion;
 it never silently evicts active work or dedupe receipts. Input/reply
 text is bounded by the SDK message limit (256 KiB), not the HTTP engine's former
-16 KiB limit. The transport frame ceiling is 72 MiB, allowing base64 plus metadata for a
-file of at most 50 MiB. Attachment decoding and size/hash verification belong
-to the attachment unit; this text engine still refuses attachment replies. The entire
+16 KiB limit. The transport control-frame ceiling is 72 MiB. Files use object references,
+streamed size/hash verification and the SDK attachment pipeline. The reference
+transport adds no file-size or per-message file-count limit; SDK file admission
+limits and PRX tool read limits still apply. The entire
 private checkpoint is capped at 64 MiB including exact device-delivery bodies.
 
 The independent socket task journals reply segments before ACK, even while RFD
@@ -361,8 +363,9 @@ requests are blocked. Final replies transfer atomically from the engine journal 
 the existing exact write-ahead RF output; restarts preserve operation IDs and bytes.
 Each `final:true` completes one message, with a separate stable output ordinal;
 `turn.status done/failed` ends the turn. Nonfinal segments join the next final message.
-Only `reply.text` enters the timeline; stream/final mirror surfaces are acknowledged
-without duplicate messages. A final text wins over a later `bridge_lost` status.
+`reply.text` supplies timeline text; mirrored stream/final text surfaces are
+acknowledged without duplicate messages. Card intents use the existing card path,
+while progress and task frames publish activity without ending the turn. A final text wins over a later `bridge_lost` status.
 Dedupe receipts remain through terminal retirement plus 24 hours.
 Accepted inputs are not resubmitted; uncertain input acknowledgements reuse the same
 message/turn/idempotency identity. Reconnect uses 1, 2, 4, 8, 16, 32, then 60 seconds.
@@ -377,7 +380,10 @@ owner and declared length, then hashes the bytes as it copies them in bounded
 chunks to the attachment pipeline's staging destination. Callers discard staging
 on any error and commit only after verification. The reference helper adds no
 file-size cap. The attachment unit owns SDK import, inbound object creation and
-post-ACK cleanup; these helpers do not enable file delivery in the text unit.
+post-ACK cleanup. Completed file turns release SDK handles and remove journalled
+exports and pending files. Account directories are stable across reconnects;
+removing old directories after a state-root change or account deletion requires
+account-lifecycle coordination and is not an automatic directory sweep.
 The host answers every valid PRX request after committing its journal, including
 started, thinking, typing and tool events it does not render. A quiet forwarded
 turn logs a diagnostic after 240 seconds, including the last unanswered request
@@ -385,7 +391,8 @@ ID; this never cancels or expires the turn.
 
 PRX now replays stored frames after a process restart with their original IDs
 and idempotency keys. A stored final without a terminal status gets a synthesized
-done status. A turn running without a stored final gets no status. The host honours an explicit failed `prx_restarted` status. After hello, a
+done status. At the pinned P7/P9 peer, an interrupted running turn without a
+stored final receives failed `prx_restarted`; the host honours that status. After hello, a
 frame for a later input in the same conversation closes an older observed-running
 turn whose admission is known at that point as `prx_restarted` if its terminal status is missing.
 The host never infers this from ping alone and preserves queued-not-started
@@ -414,8 +421,12 @@ ramflux-agent-host --config /private/agent-host/bridge.json
 
 For first import, append `--provisioning-bundle /private/agent-host/bundle.json`;
 use the existing protected credential vault. Keep one host connection per socket.
-The bridge config does not accept a second `prx` dialogue engine. HTTP journal sync
-requires the separate sync wiring; it is not implicitly enabled by this selector.
+The bridge config does not accept a second `prx` dialogue engine. For beta HTTP
+journal sync, set `engine.bridge.sync` to the existing complete HTTP configuration
+(`base_url`, `token_file`, `session_scope`, `request_timeout_s`,
+`max_in_flight_per_conversation`, and optional existing PRX settings). This starts
+only `/api/sync/ws` journal sync; its conversation timeout and concurrency settings
+do not control bridge turns. Without `sync`, no HTTP sync task starts.
 
 Test-account recordings require all of `itest-bridge-tap`,
 `RAMFLUX_ITEST_BUILD=1` at compile time, and `RAMFLUX_BRIDGE_TEST_ACCOUNT=1` plus

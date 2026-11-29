@@ -33,7 +33,6 @@ pub(super) enum TurnPhase {
     Terminal,
 }
 
-
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Turn {
@@ -54,7 +53,12 @@ impl Turn {
         self.output(String::new(), Some(reason))
     }
     pub(super) fn attachment_refusal(&mut self, index: usize, reason: EngineFailure) {
-        self.outputs.push_back(ReplyOutput { index, text: String::new(), failure: Some(reason), card: None });
+        self.outputs.push_back(ReplyOutput {
+            index,
+            text: String::new(),
+            failure: Some(reason),
+            card: None,
+        });
         self.outputs.make_contiguous().sort_by_key(|output| output.index);
     }
     pub(super) fn reject_attachment(&mut self, reason: Option<EngineFailure>) -> Result<()> {
@@ -154,7 +158,12 @@ pub(super) struct State {
 }
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Outbound { key: String, method: String, params: Value, sent: bool }
+struct Outbound {
+    key: String,
+    method: String,
+    params: Value,
+    sent: bool,
+}
 impl State {
     pub(super) fn key(conversation: &str, turn: &str) -> String {
         format!("{}:{conversation}{turn}", conversation.len())
@@ -163,14 +172,18 @@ impl State {
         Self {
             schema: SCHEMA.into(),
             account: account.into(),
-            turns: BTreeMap::new(), files: BTreeMap::new(),
+            turns: BTreeMap::new(),
+            files: BTreeMap::new(),
             next_input: 0,
             lifecycle: VecDeque::new(),
             next_lifecycle: 0,
             receipts: VecDeque::new(),
             terminal_requests: VecDeque::new(),
-            progress: VecDeque::new(), outbound: VecDeque::new(), next_progress: 0,
-            task_version: BTreeMap::new(), stop_notices: VecDeque::new(),
+            progress: VecDeque::new(),
+            outbound: VecDeque::new(),
+            next_progress: 0,
+            task_version: BTreeMap::new(),
+            stop_notices: VecDeque::new(),
             retired: BTreeMap::new(),
             recovery_armed: false,
         }
@@ -180,12 +193,19 @@ impl State {
         if state.schema != SCHEMA || state.account != account {
             return Err(Error::State);
         }
-        if state.lifecycle.len() > 256 { return Err(Error::State); }
+        if state.lifecycle.len() > 256 {
+            return Err(Error::State);
+        }
         let mut highest = 0_u64;
         for row in &state.lifecycle {
-            if row.key.is_empty() || row.key.len() > 256 || row.ordinal == 0
+            if row.key.is_empty()
+                || row.key.len() > 256
+                || row.ordinal == 0
                 || !matches!(row.method.as_str(), "inbound.message_deleted" | "inbound.control")
-                || !row.params.is_object() { return Err(Error::State); }
+                || !row.params.is_object()
+            {
+                return Err(Error::State);
+            }
             highest = highest.max(row.ordinal);
         }
         state.next_lifecycle = state.next_lifecycle.max(highest);
@@ -221,7 +241,9 @@ impl State {
     fn prune(&mut self) {
         let now = crate::bus::now_ms();
         self.retired.retain(|_, old| now.saturating_sub(old.at_ms) < RETENTION_MS);
-        self.files.retain(|id, files| files.retained() || self.turns.contains_key(id) || self.retired.contains_key(id));
+        self.files.retain(|id, files| {
+            files.retained() || self.turns.contains_key(id) || self.retired.contains_key(id)
+        });
         self.receipts.retain(|receipt| {
             self.turns.contains_key(&receipt.turn) || self.retired.contains_key(&receipt.turn)
         });
@@ -236,10 +258,18 @@ impl State {
             .into_iter()
             .filter_map(|(id, turn)| {
                 let file_index = self.files.get(id).and_then(attach::TurnFiles::next_index);
-                if file_index.is_some_and(|index| turn.outputs.front().is_none_or(|output| output.index > index)) { return None; }
+                if file_index.is_some_and(|index| {
+                    turn.outputs.front().is_none_or(|output| output.index > index)
+                }) {
+                    return None;
+                }
                 if let Some(output) = turn.outputs.front() {
                     Some(if let Some(card) = &output.card {
-                        EngineEvent::Intents { conversation_id: turn.conversation.clone(), message_id: turn.message.clone(), intents: vec![card.intent()] }
+                        EngineEvent::Intents {
+                            conversation_id: turn.conversation.clone(),
+                            message_id: turn.message.clone(),
+                            intents: vec![card.intent()],
+                        }
                     } else if let Some(reason) = &output.failure {
                         EngineEvent::VisibleFailure {
                             conversation_id: turn.conversation.clone(),
@@ -406,7 +436,8 @@ impl State {
             self.progress.push_back(body);
         }
         if let Some(card) = surface::stage(method, params) {
-            let id = Self::key(wire::field(params, "conversation_id")?, wire::field(params, "turn_id")?);
+            let id =
+                Self::key(wire::field(params, "conversation_id")?, wire::field(params, "turn_id")?);
             self.turns.get_mut(&id).ok_or(Error::State)?.output_card(card)?;
         }
         Ok(())
@@ -483,7 +514,9 @@ impl State {
                     )?,
                     _ => turn.finish("unknown")?,
                 }
-            } else { self.note_activity(method, params)?; }
+            } else {
+                self.note_activity(method, params)?;
+            }
         }
         self.observe(params)
     }
@@ -511,11 +544,6 @@ impl Journal {
         store.save_engine(state.value()?)?;
         let files = attach::Queue::new(attach::Objects::new(store.directory(), &state.account)?);
         Ok(Self { state: Mutex::new(state), store, fault: Mutex::new(None), files })
-    }
-    pub(super) fn fail(&self, code: i64) {
-        if let Ok(mut fault) = self.fault.lock() {
-            *fault = Some(code);
-        }
     }
     pub(super) fn fail(&self, code: i64) {
         if let Ok(mut fault) = self.fault.lock() {
@@ -594,7 +622,9 @@ impl Journal {
     pub(super) fn begin_recovery(&self) -> Result<()> {
         let mut state = self.state.lock().map_err(|_| Error::Storage)?;
         state.recovery_armed = true;
-        for item in &mut state.outbound { item.sent = false; }
+        for item in &mut state.outbound {
+            item.sent = false;
+        }
         Ok(())
     }
     // JSON-RPC errors consume PRX's replay entry too. Persist a typed refusal then ACK {}.
@@ -699,7 +729,10 @@ impl Journal {
             let Some(turn_key) = state.running_key(conversation, turn_id) else { return Ok(false) };
             let key = format!(
                 "rf:stop:{}",
-                ramflux_protocol::hash_base64url("ramflux.agent.bridge.stop.v1", turn_key.as_bytes())
+                ramflux_protocol::hash_base64url(
+                    "ramflux.agent.bridge.stop.v1",
+                    turn_key.as_bytes()
+                )
             );
             let id = state.turns.get(&turn_key).ok_or(Error::State)?.id.clone();
             let params = serde_json::json!({
@@ -718,7 +751,9 @@ impl Journal {
     }
     pub(super) fn running_turn(&self, conversation: &str) -> Result<Option<String>> {
         let state = self.snapshot()?;
-        Ok(state.running_key(conversation, None).and_then(|key| state.turns.get(&key).map(|turn| turn.id.clone())))
+        Ok(state
+            .running_key(conversation, None)
+            .and_then(|key| state.turns.get(&key).map(|turn| turn.id.clone())))
     }
     pub(super) fn next_outbound(&self) -> Result<Option<(String, String, Value)>> {
         self.update(|state| {
@@ -757,5 +792,4 @@ impl Journal {
     pub(super) fn take_stop_notices(&self) -> Result<Vec<Value>> {
         self.update(|state| Ok(state.stop_notices.drain(..).collect()))
     }
-
 }

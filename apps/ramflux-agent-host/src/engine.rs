@@ -43,8 +43,12 @@ impl EngineFailure {
     #[must_use]
     pub fn reply(&self) -> Cow<'static, str> {
         match self {
-            Self::AttachmentTooLarge => Cow::Borrowed("Attachment not delivered. [attachment_too_large]"),
-            Self::AttachmentInvalid => Cow::Borrowed("Attachment not delivered. [attachment_invalid]"),
+            Self::AttachmentTooLarge => {
+                Cow::Borrowed("Attachment not delivered. [attachment_too_large]")
+            }
+            Self::AttachmentInvalid => {
+                Cow::Borrowed("Attachment not delivered. [attachment_invalid]")
+            }
             Self::PrxRestarted => Cow::Borrowed(
                 "The agent engine restarted before the turn completed. [prx_restarted]",
             ),

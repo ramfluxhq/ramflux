@@ -35,7 +35,9 @@ impl Diagnostics {
     pub(super) fn received(&mut self, id: &Id, params: &Value) {
         let key = request_key(id);
         self.unanswered.retain(|(known, _)| known != &key);
-        if self.unanswered.len() >= MAX_UNANSWERED { self.unanswered.pop_front(); }
+        if self.unanswered.len() >= MAX_UNANSWERED {
+            self.unanswered.pop_front();
+        }
         let display = match id {
             Id::String(value) => value.chars().take(MAX_LOG_ID_CHARS).collect(),
             Id::Number(value) => value.to_string(),
@@ -52,7 +54,9 @@ impl Diagnostics {
             activity.reported = now;
         }
     }
-    pub(super) fn connected(&mut self) { self.unanswered.clear(); }
+    pub(super) fn connected(&mut self) {
+        self.unanswered.clear();
+    }
     pub(super) fn answered(&mut self, id: &Id) {
         let key = request_key(id);
         self.unanswered.retain(|(known, _)| known != &key);
@@ -90,7 +94,13 @@ impl Diagnostics {
 
 fn request_key(id: &Id) -> String {
     match id {
-        Id::String(value) => format!("s:{}", ramflux_protocol::hash_base64url("ramflux.agent.bridge.diagnostic-id.v1", value.as_bytes())),
+        Id::String(value) => format!(
+            "s:{}",
+            ramflux_protocol::hash_base64url(
+                "ramflux.agent.bridge.diagnostic-id.v1",
+                value.as_bytes()
+            )
+        ),
         Id::Number(value) => format!("n:{value}"),
         Id::Null => "null".into(),
     }

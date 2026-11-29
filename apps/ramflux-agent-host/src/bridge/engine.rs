@@ -4,18 +4,18 @@
 //! Engine integration; socket acknowledgements and RFD output have independent lifecycles.
 #[path = "attach.rs"]
 pub(super) mod attach;
+use super::surface;
 use super::{
     conn, map_in,
     objects::Objects,
     outbox::{Journal, State, Turn, TurnPhase},
     wire,
 };
-use super::surface;
-use ramflux_protocol::SurfaceAction;
 use crate::{
     BridgeConfig, Checkpoint, CheckpointStore, ConversationInput, EngineEvent, EngineInput,
     EngineProvider, Error, Intent, Result,
 };
+use ramflux_protocol::SurfaceAction;
 use serde_json::{Value, json};
 use std::{collections::VecDeque, sync::Arc};
 
@@ -50,7 +50,7 @@ impl BridgeEngine {
         }
         crate::config::validate_bridge_socket(&config.socket)?;
         Ok(Self {
-            config,
+            config: config.clone(),
             account: account.into(),
             handed: None,
             restored: State::new(account),
@@ -119,12 +119,19 @@ impl BridgeEngine {
     ) -> Result<()> {
         self.objects.as_ref().ok_or(Error::State)?.copy_verified(object_name, size, sha256, writer)
     }
-    fn stage_input(&mut self, input: &EngineInput<'_>, now_ms: u64, files: Option<attach::TurnFiles>) -> Result<Vec<EngineEvent>> {
+    fn stage_input(
+        &mut self,
+        input: &EngineInput<'_>,
+        now_ms: u64,
+        files: Option<attach::TurnFiles>,
+    ) -> Result<Vec<EngineEvent>> {
         if input.conversation.text.len() > crate::config::MAX_TEXT_BYTES {
             return Err(Error::EngineRejected);
         }
         let facts = self.facts.take();
-        if facts.is_none() && input.chat_kind == "group" { return Err(Error::EngineRejected); }
+        if facts.is_none() && input.chat_kind == "group" {
+            return Err(Error::EngineRejected);
+        }
         let mut sender = self.sender.take().ok_or(Error::Unauthorized)?;
         let fields = sender.as_object_mut().ok_or(Error::State)?;
         let timestamp =
@@ -142,8 +149,12 @@ impl BridgeEngine {
             "chat":chat,"text":input.conversation.text,"timestamp_ms":timestamp,"turn_id":id,
             "idempotency_key":idempotency,
         });
-        if let Some(reply_to) = reply_to { request["reply_to"] = json!(reply_to); }
-        if let Some(files) = &files { request["attachments"] = json!(files.wire()); }
+        if let Some(reply_to) = reply_to {
+            request["reply_to"] = json!(reply_to);
+        }
+        if let Some(files) = &files {
+            request["attachments"] = json!(files.wire());
+        }
         let request = wire::neutralize(request);
         let key = State::key(conversation, &id);
         self.journal()?.healthy()?;
@@ -163,7 +174,9 @@ impl BridgeEngine {
                 };
             }
             state.next_input = state.next_input.checked_add(1).ok_or(Error::Storage)?;
-            if let Some(files) = files { state.files.insert(key.clone(), files); }
+            if let Some(files) = files {
+                state.files.insert(key.clone(), files);
+            }
             state.turns.insert(
                 key,
                 Turn {
@@ -394,27 +407,40 @@ impl EngineProvider for BridgeEngine {
         self.journal.as_ref().and_then(|journal| journal.conversations().ok()).unwrap_or_default()
     }
     fn delete_message<'a>(
-        &'a mut self, conversation_id: &'a str, message_id: &'a str,
-        deleted_by: &'a Value, now_ms: u64,
+        &'a mut self,
+        conversation_id: &'a str,
+        message_id: &'a str,
+        deleted_by: &'a Value,
+        now_ms: u64,
     ) -> impl std::future::Future<Output = Result<()>> + 'a {
         std::future::ready((|| {
             let key = map_in::delete_key(&self.account, conversation_id, message_id)?;
-            let params = map_in::delete_params(conversation_id, message_id, deleted_by, now_ms, &key)?;
+            let params =
+                map_in::delete_params(conversation_id, message_id, deleted_by, now_ms, &key)?;
             self.queue_lifecycle("inbound.message_deleted", params, key, true, "")
         })())
     }
     fn bridge_control<'a>(
-        &'a mut self, conversation_id: &'a str, kind: &'a str, now_ms: u64, seq: u64,
+        &'a mut self,
+        conversation_id: &'a str,
+        kind: &'a str,
+        now_ms: u64,
+        seq: u64,
     ) -> impl std::future::Future<Output = Result<()>> + 'a {
         async move {
             let key = map_in::control_key(&self.account, conversation_id, kind, seq)?;
             let params = map_in::control_params(conversation_id, kind, now_ms, &key)?;
             self.queue_lifecycle("inbound.control", params, key.clone(), false, kind)?;
-            if kind == "agent_offline" { self.wait_lifecycle(&key).await?; }
+            if kind == "agent_offline" {
+                self.wait_lifecycle(&key).await?;
+            }
             Ok(())
         }
     }
-    fn bridge_online_after_unlock(&mut self, now_ms: u64) -> impl std::future::Future<Output = Result<()>> + '_ {
+    fn bridge_online_after_unlock(
+        &mut self,
+        now_ms: u64,
+    ) -> impl std::future::Future<Output = Result<()>> + '_ {
         async move {
             if self.journal()?.needs_agent_online()? {
                 let account = self.account.clone();
@@ -426,8 +452,17 @@ impl EngineProvider for BridgeEngine {
     fn cancel(&mut self, conversation: &str) -> impl std::future::Future<Output = Result<()>> {
         std::future::ready(self.journal().and_then(|journal| {
             journal.update(|state| {
-                let keys: Vec<_> = state.turns.iter().filter(|(_, turn)| turn.conversation == conversation).map(|(key, _)| key.clone()).collect();
-                for key in keys { if let Some(files) = state.files.get_mut(&key) { files.abort(); } }
+                let keys: Vec<_> = state
+                    .turns
+                    .iter()
+                    .filter(|(_, turn)| turn.conversation == conversation)
+                    .map(|(key, _)| key.clone())
+                    .collect();
+                for key in keys {
+                    if let Some(files) = state.files.get_mut(&key) {
+                        files.abort();
+                    }
+                }
                 state.turns.retain(|_, turn| turn.conversation != conversation);
                 Ok(())
             })

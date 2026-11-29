@@ -1046,7 +1046,8 @@ pub(in crate::bridge) async fn admit(
         .await?;
     Ok(TurnFiles {
         identity,
-        conversation: input.conversation_id.into(), turn: turn.into(),
+        conversation: input.conversation_id.into(),
+        turn: turn.into(),
         message: input.message_id.into(),
         revision,
         policy,
