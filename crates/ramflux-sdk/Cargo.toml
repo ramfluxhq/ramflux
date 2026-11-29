@@ -80,6 +80,7 @@ ramflux-transport = { workspace = true }
 # path dep for local dev; switch to git tag dep when GitHub repos exist
 ramflux-sync = { workspace = true }
 reqwest = { workspace = true }
+rtc = { workspace = true }
 rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

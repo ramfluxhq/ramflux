@@ -92,7 +92,7 @@ fn serve(
     let response = apply(state, &request.body);
     match response {
         Ok(response) => {
-            ramflux_transport::write_mesh_json_response(&mut stream, "200 OK", &response)?
+            ramflux_transport::write_mesh_json_response(&mut stream, "200 OK", &response)?;
         }
         Err(error)
             if matches!(
