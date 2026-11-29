@@ -36,7 +36,7 @@ pub use config::{
     Rule, SurfaceRule,
 };
 pub use engine::{
-    ActionInput, ConversationInput, EngineApproval, EngineEvent, EngineFailure, EngineInput,
+    ActionInput, ConversationInput, EngineApproval, EngineApprovalOutcome, EngineEvent, EngineFailure, EngineInput,
     EngineProvider, Intent, RuleEngine,
 };
 pub use provisioning::{CredentialVault, import_provisioning_bundle, unlock_provisioned_account};
@@ -64,6 +64,10 @@ pub enum Error {
     MalformedField(&'static str),
     #[error("invalid host configuration")]
     Config,
+    #[error(
+        "invalid bridge socket path ({bytes} bytes): remove any NUL and shorten the full path to fit sun_path (104 bytes on macOS, 108 bytes on Linux, including the terminator)"
+    )]
+    BridgeSocketPath { bytes: usize },
     #[error("host state could not be read or persisted")]
     State,
     #[error("rfd request or connection failed")]

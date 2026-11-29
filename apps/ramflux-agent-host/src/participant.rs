@@ -210,13 +210,17 @@ pub(crate) async fn bridge_sender(bus: &mut impl AgentBus, message: &Value) -> R
     .await?
     .ok_or(Error::Unauthorized)?;
     let principal = field(&identity, "principal_id")?;
-    let kind = match identity["kind"].as_str().or_else(|| identity["principal_kind"].as_str()) {
-        Some("headless_ai" | "agent" | "bot" | "workflow") => "headless_ai",
-        Some("human" | "person") => "human",
+    let kind = match identity["kind"].as_str() {
+        Some("headless_ai" | "bot" | "workflow") => "headless_ai",
+        Some("human") => "human",
         _ => return Err(Error::Unauthorized),
     };
+    let timestamp = message
+        .get("hlc_ms")
+        .and_then(Value::as_u64)
+        .ok_or(Error::MalformedField("message timestamp"))?;
     Ok(
-        serde_json::json!({"principal_id":principal,"device_id":device,"kind":kind,"trust":if identity["verified"] == true { "verified" } else { "unverified" },"is_self":false,"timestamp_ms":message.get("hlc_ms").and_then(Value::as_u64).unwrap_or(0)}),
+        serde_json::json!({"principal_id":principal,"device_id":device,"kind":kind,"trust":match identity["safety_state"].as_str() { Some("verified") => "verified", Some("verification_stale") => "stale", _ => "unverified" },"is_self":false,"timestamp_ms":timestamp}),
     )
 }
 

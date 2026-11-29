@@ -852,6 +852,7 @@ impl PrxCompleted {
                     approval: approval.clone(),
                 }
             }
+            EngineEvent::ApprovalResolved { .. } => return Err(Error::State),
             EngineEvent::VisibleFailure { message_id, reason, .. } => {
                 Self::Failure { message_id: message_id.clone(), reason: reason.clone() }
             }
@@ -908,6 +909,7 @@ fn event_conversation(event: &EngineEvent) -> &str {
     match event {
         EngineEvent::Intents { conversation_id, .. }
         | EngineEvent::ApprovalRequired { conversation_id, .. }
+        | EngineEvent::ApprovalResolved { conversation_id, .. }
         | EngineEvent::VisibleFailure { conversation_id, .. } => conversation_id,
     }
 }

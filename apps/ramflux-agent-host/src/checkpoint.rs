@@ -106,6 +106,9 @@ struct Cached {
     engine_owned: bool,
 }
 impl CheckpointStore {
+    pub(crate) fn state_path(&self) -> &std::path::Path {
+        &self.path
+    }
     /// # Errors
     /// Requires an existing private parent directory and exclusive ownership of this checkpoint.
     pub fn new(path: PathBuf) -> Result<Self> {

@@ -18,6 +18,7 @@ use std::future::Future;
 /// Bounded failure classes safe to persist and show without provider diagnostics.
 pub enum EngineFailure {
     BridgeLost,
+    PrxRestarted,
     #[default]
     Rejected,
     Busy,
@@ -40,6 +41,9 @@ impl EngineFailure {
     #[must_use]
     pub fn reply(&self) -> Cow<'static, str> {
         match self {
+            Self::PrxRestarted => Cow::Borrowed(
+                "The agent engine restarted before the turn completed. [prx_restarted]",
+            ),
             Self::BridgeLost => Cow::Borrowed(
                 "The agent bridge disconnected before the turn completed. [bridge_lost]",
             ),
@@ -182,6 +186,16 @@ impl Intent {
         })
     }
 }
+/// Reported tool-approval outcome; it does not itself grant execution authority.
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum EngineApprovalOutcome {
+    Approved,
+    Denied,
+    Expired,
+    Cancelled,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum EngineEvent {
@@ -195,6 +209,14 @@ pub enum EngineEvent {
         message_id: String,
         decision_id: String,
         approval: EngineApproval,
+    },
+    ApprovalResolved {
+        conversation_id: String,
+        message_id: String,
+        decision_id: String,
+        tool: String,
+        outcome: EngineApprovalOutcome,
+        reason: String,
     },
     VisibleFailure {
         conversation_id: String,
@@ -218,6 +240,10 @@ pub trait EngineProvider {
     /// Returns a durable-state or engine startup refusal.
     fn attach_checkpoint(&mut self, _store: std::sync::Arc<crate::CheckpointStore>) -> Result<()> {
         Ok(())
+    }
+    /// Whether this provider uses the independent bridge journal rather than HTTP job pacing.
+    fn is_bridge(&self) -> bool {
+        false
     }
     /// Whether this provider accepts only authenticated direct text input.
     fn dm_text_only(&self) -> bool {

@@ -6,7 +6,7 @@ consume the daemon-generated one-use provisioning bundle; it never receives a re
 phrase, master key, branch key, human credential, or grant confirmation. Rules match
 trimmed whole messages exactly and return one text reply or one bounded
 surface batch.
-The host can use either deterministic rules or a local PRX console API.
+The host supports deterministic rules and PRX dialogue through a private bridge or the console API.
 
 The live native human owner creates the `headless_ai` account through the local-bus
 ceremony in an unlocked owner session documented in `docs/local_bus_account_creation.md`, saves the service phrase,
@@ -314,15 +314,24 @@ providers; checkpoints are provider/account bound and are not migrated.
   "account_id": "agent-account",
   "engine": {
     "bridge": {
-      "socket": "/private/prx/ramflux/run/ramflux.sock",
+      "socket": "/private/prx-workspace/ramflux/run/<account-sha256-prefix16>.sock",
       "authorization": "full"
     }
   },
-  "poll_interval_ms": 250,
-  "max_pending_turns": 128
+  "poll_interval_ms": 250
 }
 ```
 
+Bind an enabled named agent record through the authenticated agent-management
+API (`rf_account_id`, revision-checked PUT). This binding is the complete bridge
+setup; no Ramflux-specific init flag or TOML account list is required.
+The PRX daemon creates `<workspace>/ramflux/run/<prefix>.sock`, where `prefix`
+is the first 16 lowercase hex characters of SHA-256 over the account ID's UTF-8
+bytes. Give the complete path to `engine.bridge.socket`. The host checks the
+full encoded path against the native Unix address capacity: 104 bytes on macOS
+and 108 on Linux, including the terminator. An overlong path produces a clear
+startup error. The daemon opens no socket without an enabled bound agent;
+`socket_path` only selects unbound library/test sockets.
 PRX listens; the host connects as the same Unix user. The bridge socket must be
 owner-only and its immediate parent must be an owner-only directory; symlinks are
 rejected. A second-connection refusal stops the host instead of taking over a slot.
@@ -333,27 +342,87 @@ on their existing provisioning paths.
 This first bridge unit supports direct text messages and one account per process.
 It sends authenticated sender identifiers and leaves media marker prefixes as inert
 text. Groups, files, rich surfaces, progress projection and approval grants are not
-supported by this engine yet. Unexpected approval requests are denied. Management
+supported by this engine yet. Unexpected approval requests cancel their turn with a typed refusal; the host does not fabricate a human decision. Management
 continues to use the existing HTTP APIs; this engine does not launch another HTTP
 conversation path or mirror bridge conversations through the HTTP sync task.
 
 PRX owns the per-conversation queue and its turn clock. The host has no model-turn
-timer or per-conversation busy rejection for bridge turns; local admission can apply
-backpressure at `max_pending_turns` or the 8 MiB engine-journal quota. Input/reply
+timer, per-conversation busy rejection or `max_pending_turns` count cap for bridge
+turns. The physical 8 MiB engine-journal quota stops the host before ACK on exhaustion;
+it never silently evicts active work or dedupe receipts. Input/reply
 text is bounded by the SDK message limit (256 KiB), not the HTTP engine's former
-16 KiB limit. JSON escaping is budgeted separately for text-only frames. The entire
+16 KiB limit. The transport frame ceiling is 72 MiB, allowing base64 plus metadata for a
+file of at most 50 MiB. Attachment decoding and size/hash verification belong
+to the attachment unit; this text engine still refuses attachment replies. The entire
 private checkpoint is capped at 64 MiB including exact device-delivery bodies.
 
 The independent socket task journals reply segments before ACK, even while RFD
 requests are blocked. Final replies transfer atomically from the engine journal to
 the existing exact write-ahead RF output; restarts preserve operation IDs and bytes.
+Each `final:true` completes one message, with a separate stable output ordinal;
+`turn.status done/failed` ends the turn. Nonfinal segments join the next final message.
+Only `reply.text` enters the timeline; stream/final mirror surfaces are acknowledged
+without duplicate messages. A final text wins over a later `bridge_lost` status.
+Dedupe receipts remain through terminal retirement plus 24 hours.
 Accepted inputs are not resubmitted; uncertain input acknowledgements reuse the same
 message/turn/idempotency identity. Reconnect uses 1, 2, 4, 8, 16, 32, then 60 seconds.
 
-The current PRX protocol keeps only 128 unacknowledged reply frames and loses them
-on a PRX restart. Bytes already received are durable in the host checkpoint; bytes
-lost by PRX cannot be reconstructed by the host. A disconnected started turn without
-a replayed final result produces a typed `bridge_lost` failure, without rerunning an
-acknowledged input. The host retains the existing 10-second peer ACK requirement
-until PRX changes it. Real-provider and client acceptance must be measured separately
-from the fake-peer unit fixtures.
+The host creates a private per-account object directory under its state parent,
+sends `object_dir` in hello, and requires `bridge_v1` and `bridge_object_ref_v1`.
+This default requires a P6-capable PRX peer; earlier hello schemas are refused,
+without an inline fallback. Object frames name a single `object_name`, never
+an absolute path. `copy_bridge_object` opens that name relative to the pinned
+directory fd without following symlinks, verifies a regular file with the same
+owner and declared length, then hashes the bytes as it copies them in bounded
+chunks to the attachment pipeline's staging destination. Callers discard staging
+on any error and commit only after verification. The reference helper adds no
+file-size cap. The attachment unit owns SDK import, inbound object creation and
+post-ACK cleanup; these helpers do not enable file delivery in the text unit.
+The host answers every valid PRX request after committing its journal, including
+started, thinking, typing and tool events it does not render. A quiet forwarded
+turn logs a diagnostic after 240 seconds, including the last unanswered request
+ID; this never cancels or expires the turn.
+
+PRX now replays stored frames after a process restart with their original IDs
+and idempotency keys. A stored final without a terminal status gets a synthesized
+done status. A turn running without a stored final gets no status. The host honours an explicit failed `prx_restarted` status. After hello, a
+frame for a later input in the same conversation closes an older observed-running
+turn whose admission is known at that point as `prx_restarted` if its terminal status is missing.
+The host never infers this from ping alone and preserves queued-not-started
+inputs and exact retries of unknown admission acknowledgements.
+A received `bridge_lost` without a completed final text gives one typed failure;
+a completed text suppresses a late `bridge_lost` notice. Accepted input is never
+rerun to manufacture missing state. Real-provider and client acceptance must be
+measured separately from the fake-peer unit fixtures.
+
+An agent-record write restarts only the account whose bridge inputs changed.
+Its running turns receive `agent_updated` before disconnect. The socket returns
+at the same configured path with a new inode; the host reconnects and repeats
+hello with backoff, preserving accepted input receipts. Terminal JSON-RPC request
+IDs and fingerprints are durable, so a live event and its replay have one effect
+and both receive results. A changed body under the same ID is refused.
+`agent_updated` retires as an interruption without an extra user error. The host
+does not infer update causes from a timing window. First binding and last
+unbinding do not require a PRX daemon restart.
+A missing socket can mean a disabled or unbound agent.
+
+Start the same provisioned host with the bridge configuration:
+
+```sh
+ramflux-agent-host --config /private/agent-host/bridge.json
+```
+
+For first import, append `--provisioning-bundle /private/agent-host/bundle.json`;
+use the existing protected credential vault. Keep one host connection per socket.
+The bridge config does not accept a second `prx` dialogue engine. HTTP journal sync
+requires the separate sync wiring; it is not implicitly enabled by this selector.
+
+Test-account recordings require all of `itest-bridge-tap`,
+`RAMFLUX_ITEST_BUILD=1` at compile time, and `RAMFLUX_BRIDGE_TEST_ACCOUNT=1` plus
+`RAMFLUX_BRIDGE_FRAME_TAP=/private/test/frames.ndjson` at runtime. The private output
+file must not exist; recording is bounded to 256 MiB (three maximum transport frames plus metadata) and redacts token/key fields.
+The feature is refused when `RAMFLUX_PRODUCTION_BUILD=1`; production builds do not
+include the recorder. Record only explicit test accounts: message text is evidence.
+The test-only `RAMFLUX_BRIDGE_CRASH_AT` accepts `before_reply_ack` (after final
+text is fsynced) or `after_input_write` (before the admission response). Each exits
+with code 91; unset it on restart and preserve the same host checkpoint.

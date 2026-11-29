@@ -11,11 +11,11 @@ use tokio::sync::mpsc;
 
 #[derive(Deserialize)]
 pub(super) struct Scope {
-    pub conversation_id: String,
-    pub turn_id: String,
+    pub conversation_id: Option<String>,
+    pub turn_id: Option<String>,
 }
 #[derive(Deserialize)]
-pub(super) struct Envelope {
+pub(super) struct OversizedRequest {
     pub jsonrpc: String,
     pub id: Id,
     pub method: String,
@@ -29,7 +29,9 @@ impl Read for Chunks {
     fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
         loop {
             let count = self.current.read(output)?;
-            if count != 0 || output.is_empty() { return Ok(count); }
+            if count != 0 || output.is_empty() {
+                return Ok(count);
+            }
             let Some(chunk) = self.receiver.blocking_recv() else { return Ok(0) };
             self.current = Cursor::new(chunk);
         }
@@ -37,18 +39,25 @@ impl Read for Chunks {
 }
 pub(super) struct Drain {
     sender: Option<mpsc::Sender<Vec<u8>>>,
-    parser: tokio::task::JoinHandle<Result<Envelope>>,
+    parser: tokio::task::JoinHandle<Result<OversizedRequest>>,
 }
 impl Drain {
     pub(super) fn start(prefix: Vec<u8>) -> Self {
         let (sender, receiver) = mpsc::channel(2);
         let parser = tokio::task::spawn_blocking(move || {
-            let input = Cursor::new(prefix).chain(Chunks { receiver, current: Cursor::new(Vec::new()) });
+            let input =
+                Cursor::new(prefix).chain(Chunks { receiver, current: Cursor::new(Vec::new()) });
             // Deliberate transport-only escape: ignored oversized payloads cannot fit I-JSON's
             // in-memory Value budget. No payload is authorized or delivered from this decoder.
-            let frame: Envelope = serde_json::from_reader(input).map_err(|_| Error::EngineRejected)?;
-            if frame.jsonrpc != "2.0" || matches!(frame.id, Id::Null) || !frame.method.starts_with("reply.")
-                || frame.params.conversation_id.len() > 1024 || frame.params.turn_id.len() > 128 {
+            let frame: OversizedRequest =
+                serde_json::from_reader(input).map_err(|_| Error::EngineRejected)?;
+            if frame.jsonrpc != "2.0"
+                || matches!(frame.id, Id::Null)
+                || frame.method.is_empty()
+                || frame.method.len() > 1024
+                || frame.params.conversation_id.as_ref().is_some_and(|value| value.len() > 1024)
+                || frame.params.turn_id.as_ref().is_some_and(|value| value.len() > 128)
+            {
                 return Err(Error::EngineRejected);
             }
             Ok(frame)
@@ -62,8 +71,10 @@ impl Drain {
         permit.send(chunk.to_vec());
         Ok(())
     }
-    pub(super) fn end(&mut self) { self.sender = None; }
-    pub(super) async fn finish(&mut self) -> Result<Envelope> {
+    pub(super) fn end(&mut self) {
+        self.sender = None;
+    }
+    pub(super) async fn finish(&mut self) -> Result<OversizedRequest> {
         (&mut self.parser).await.map_err(|_| Error::State)?
     }
 }

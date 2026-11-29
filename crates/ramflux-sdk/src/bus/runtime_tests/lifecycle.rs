@@ -154,9 +154,16 @@ async fn claimed_lifecycle_outlives_actor_response_deadline() -> Case {
 async fn stop_daemon(socket: PathBuf) -> Result<(), SdkError> {
     let mut client = UnixStream::connect(socket).await?;
     write_local_bus_frame(&mut client, &request("stop", "alice", "daemon.stop", json!({}))).await?;
-    let response = read_local_bus_frame(&mut client).await?;
-    assert_eq!(response.ok, Some(true));
-    Ok(())
+    // Shutdown publishes `account.session.changed` on this socket before the stop reply.
+    for _ in 0..8 {
+        let response = read_local_bus_frame(&mut client).await?;
+        if response.method == "account.session.changed" {
+            continue;
+        }
+        assert_eq!(response.ok, Some(true), "daemon.stop reply");
+        return Ok(());
+    }
+    Err(SdkError::LocalBus("daemon.stop reply was not written".to_owned()))
 }
 
 #[tokio::test(flavor = "current_thread")]

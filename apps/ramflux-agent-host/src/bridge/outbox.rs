@@ -23,23 +23,32 @@ pub(super) struct ReplyOutput {
     pub text: String,
     pub failure: Option<EngineFailure>,
 }
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum TurnPhase {
+    Queued,
+    Running,
+    Terminal,
+}
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Turn {
+    pub id: String,
     pub ordinal: u64,
     pub conversation: String,
     pub message: String,
     pub request: Value,
     pub accepted: bool,
-    pub started: bool,
-    pub lost: bool,
     pub text: String,
     pub outputs: VecDeque<ReplyOutput>,
     pub next_output: usize,
-    pub terminal: bool,
+    pub phase: TurnPhase,
     pub saw_final: bool,
 }
 impl Turn {
+    pub(super) fn is_terminal(&self) -> bool {
+        self.phase == TurnPhase::Terminal
+    }
     fn output(&mut self, text: String, failure: Option<EngineFailure>) -> Result<()> {
         let index = self.next_output;
         self.next_output = index.checked_add(1).ok_or(Error::Limit)?;
@@ -59,22 +68,25 @@ impl Turn {
             .unwrap_or(reason);
         self.outputs.retain(|output| output.index < boundary);
         self.text.clear();
-        self.terminal = true;
+        self.phase = TurnPhase::Terminal;
         self.output(String::new(), Some(reason))
     }
     pub(super) fn finish(&mut self, code: &str) -> Result<()> {
-        if self.terminal {
+        if self.is_terminal() {
             return Ok(());
         }
-        self.terminal = true;
+        self.phase = TurnPhase::Terminal;
         self.text.clear();
-        if matches!(code, "done" | "cancelled" | "turn_aborted")
+        if matches!(code, "done" | "cancelled" | "turn_aborted" | "agent_updated")
             || code == "bridge_lost" && self.saw_final
         {
             return Ok(());
         }
-        let failure =
-            if code == "bridge_lost" { EngineFailure::BridgeLost } else { EngineFailure::Rejected };
+        let failure = match code {
+            "bridge_lost" => EngineFailure::BridgeLost,
+            "prx_restarted" => EngineFailure::PrxRestarted,
+            _ => EngineFailure::Rejected,
+        };
         self.output(String::new(), Some(failure))
     }
 }
@@ -100,9 +112,16 @@ pub(super) struct State {
     pub next_input: u64,
     pub approvals: super::approval::State,
     receipts: VecDeque<Receipt>,
+    terminal_requests: VecDeque<Receipt>,
     pub(super) retired: BTreeMap<String, Retired>,
+    // A connection-local gate; turn phase and admission facts themselves remain durable.
+    #[serde(skip)]
+    recovery_armed: bool,
 }
 impl State {
+    pub(super) fn key(conversation: &str, turn: &str) -> String {
+        format!("{}:{conversation}{turn}", conversation.len())
+    }
     pub(super) fn new(account: &str) -> Self {
         Self {
             schema: SCHEMA.into(),
@@ -111,7 +130,9 @@ impl State {
             next_input: 0,
             approvals: super::approval::State::default(),
             receipts: VecDeque::new(),
+            terminal_requests: VecDeque::new(),
             retired: BTreeMap::new(),
+            recovery_armed: false,
         }
     }
     pub(super) fn restore(value: &Value, account: &str) -> Result<Self> {
@@ -119,8 +140,14 @@ impl State {
         if state.schema != SCHEMA || state.account != account {
             return Err(Error::State);
         }
-        for turn in state.turns.values_mut() {
-            if turn.text.len() > crate::config::MAX_TEXT_BYTES
+        for (key, turn) in &state.turns {
+            if *key != Self::key(&turn.conversation, &turn.id)
+                || turn.request.get("turn_id").and_then(Value::as_str) != Some(turn.id.as_str())
+                || turn.request.get("conversation_id").and_then(Value::as_str)
+                    != Some(turn.conversation.as_str())
+                || turn.request.get("message_id").and_then(Value::as_str)
+                    != Some(turn.message.as_str())
+                || turn.text.len() > crate::config::MAX_TEXT_BYTES
                 || turn.conversation.is_empty()
                 || turn.message.is_empty()
                 || turn.ordinal > state.next_input
@@ -131,7 +158,6 @@ impl State {
             {
                 return Err(Error::State);
             }
-            turn.lost |= turn.accepted && turn.started && !turn.terminal;
         }
         state.approvals.validate(account)?;
         state.approvals.disconnect(&mut state.turns)?;
@@ -147,11 +173,15 @@ impl State {
     }
     fn prune(&mut self) {
         self.approvals.retain_turns(|conversation, id| {
-            self.turns.get(id).is_some_and(|turn| turn.conversation == conversation)
+            let key = Self::key(conversation, id);
+            self.turns.contains_key(&key)
         });
         let now = crate::bus::now_ms();
         self.retired.retain(|_, old| now.saturating_sub(old.at_ms) < RETENTION_MS);
         self.receipts.retain(|receipt| {
+            self.turns.contains_key(&receipt.turn) || self.retired.contains_key(&receipt.turn)
+        });
+        self.terminal_requests.retain(|receipt| {
             self.turns.contains_key(&receipt.turn) || self.retired.contains_key(&receipt.turn)
         });
     }
@@ -161,13 +191,7 @@ impl State {
         turns
             .into_iter()
             .filter_map(|turn| {
-                if self.approvals.blocks_output(
-                    &turn.conversation,
-                    &turn.message,
-                    turn.outputs.front().map(|output| output.index),
-                ) {
-                    return None;
-                }
+                if self.approvals.blocks_output(&turn.conversation, &turn.message, turn.outputs.front().map(|output| output.index)) { return None; }
                 if let Some(output) = turn.outputs.front() {
                     Some(if let Some(reason) = &output.failure {
                         EngineEvent::VisibleFailure {
@@ -182,7 +206,7 @@ impl State {
                             intents: vec![Intent::ReplyText(output.text.clone())],
                         }
                     })
-                } else if turn.terminal {
+                } else if turn.is_terminal() {
                     Some(EngineEvent::Intents {
                         conversation_id: turn.conversation.clone(),
                         message_id: turn.message.clone(),
@@ -205,7 +229,7 @@ impl State {
         };
         if let Some(turn) = self.turns.get_mut(&id) {
             turn.outputs.pop_front();
-            if !turn.terminal || !turn.outputs.is_empty() {
+            if !turn.is_terminal() || !turn.outputs.is_empty() {
                 return;
             }
         }
@@ -227,8 +251,8 @@ impl State {
     }
     pub(super) fn cancel_one(&mut self, id: &str) {
         if let Some(turn) = self.turns.remove(id) {
-            if !turn.terminal {
-                self.approvals.cancel_turn(&turn.conversation, id);
+            if !turn.is_terminal() {
+                self.approvals.cancel_turn(&turn.conversation, &turn.id);
             }
             self.retired.insert(
                 id.into(),
@@ -239,11 +263,12 @@ impl State {
     fn scope(&self, params: &Value) -> Result<Option<&Turn>> {
         let conversation = wire::field(params, "conversation_id")?;
         let id = wire::field(params, "turn_id")?;
-        match self.turns.get(id) {
+        let key = Self::key(conversation, id);
+        match self.turns.get(&key) {
             Some(turn) if turn.conversation == conversation => Ok(Some(turn)),
             None if self
                 .retired
-                .get(id)
+                .get(&key)
                 .is_some_and(|known| known.conversation == conversation) =>
             {
                 Ok(None)
@@ -264,22 +289,26 @@ impl State {
         self.receipts.push_back(Receipt {
             key: wire::field(params, "idempotency_key")?.into(),
             hash: wire::digest(params)?,
-            turn: wire::field(params, "turn_id")?.into(),
+            turn: Self::key(
+                wire::field(params, "conversation_id")?,
+                wire::field(params, "turn_id")?,
+            ),
         });
         Ok(())
     }
     fn reply(&mut self, params: &Value) -> Result<()> {
-        let reply: Reply =
+        let reply: TextSegment =
             serde_json::from_value(params.clone()).map_err(|_| Error::EngineRejected)?;
         if self.duplicate(params)? {
             return Ok(());
         }
         self.scope(params)?;
-        let turn = self.turns.get_mut(&reply.turn_id).ok_or(Error::Unauthorized)?;
-        if turn.terminal
+        let key = Self::key(&reply.conversation_id, &reply.turn_id);
+        let turn = self.turns.get_mut(&key).ok_or(Error::Unauthorized)?;
+        if turn.is_terminal()
             || turn.conversation != reply.conversation_id
             || reply.idempotency_key.len() > 256
-            || reply.target.as_ref().is_some_and(|target| target != &turn.message)
+            || reply.reply_to.as_ref().is_some_and(|target| target != &turn.message)
         {
             return Err(Error::EngineRejected);
         }
@@ -293,7 +322,7 @@ impl State {
             return Err(Error::Limit);
         }
         turn.text.push_str(&text);
-        turn.started = true;
+        turn.phase = TurnPhase::Running;
         if reply.final_ {
             turn.saw_final = true;
             let text = std::mem::take(&mut turn.text);
@@ -303,17 +332,86 @@ impl State {
         }
         self.remember(params)
     }
+
+    fn observe(&mut self, params: &Value) -> Result<()> {
+        let conversation = wire::field(params, "conversation_id")?;
+        let id = wire::field(params, "turn_id")?;
+        let key = Self::key(conversation, id);
+        let Some(current) = self.turns.get_mut(&key) else { return Ok(()) };
+        if !current.is_terminal() {
+            current.phase = TurnPhase::Running;
+        }
+        let ordinal = current.ordinal;
+        for older in self.turns.values_mut() {
+            if self.recovery_armed
+                && older.conversation == conversation
+                && older.ordinal < ordinal
+                && older.accepted
+                && older.phase == TurnPhase::Running
+                && !older.saw_final
+            {
+                older.finish("prx_restarted")?;
+                self.approvals.terminal(&older.conversation, &older.id, "prx_restarted")?;
+            }
+        }
+        Ok(())
+    }
+
+    fn receive(&mut self, method: &str, params: &Value) -> Result<()> {
+        if method == "approval.resolved" {
+            self.approvals.resolve(params, &mut self.turns)?;
+            return self.observe(params);
+        }
+        if method == "turn.status" && params.get("state").and_then(Value::as_str) == Some("failed") {
+            let conversation = wire::field(params, "conversation_id")?;
+            let turn = wire::field(params, "turn_id")?;
+            let known = self.approvals.terminal(conversation, turn, params.pointer("/error/code").and_then(Value::as_str).unwrap_or("unknown"))?;
+            if known && !self.turns.contains_key(&Self::key(conversation, turn)) { return Ok(()); }
+        }
+        if method == "reply.text" {
+            self.reply(params)?;
+            return self.observe(params);
+        }
+        let Some(turn) = self.scope(params)? else { return Ok(()) };
+        let id =
+            Self::key(wire::field(params, "conversation_id")?, wire::field(params, "turn_id")?);
+        if !turn.is_terminal() {
+            if method.starts_with("reply.") {
+                if !self.duplicate(params)? {
+                    self.remember(params)?;
+                }
+            } else if method == "approval.request" {
+                let turn = self.turns.get(&id).ok_or(Error::State)?;
+                let message = turn.message.clone();
+                let boundary = turn.next_output;
+                self.approvals.receive(&self.account, &message, boundary, super::approval::Request::parse(params)?)?;
+            } else if method == "turn.status" {
+                let status = params.get("state").and_then(Value::as_str).unwrap_or("unknown");
+                let turn = self.turns.get_mut(&id).ok_or(Error::State)?;
+                match status {
+                    "started" | "thinking" | "tool_running" | "awaiting_approval" => {
+                        turn.phase = TurnPhase::Running;
+                    }
+                    "done" => turn.finish("done")?,
+                    "failed" => turn.finish(
+                        params.pointer("/error/code").and_then(Value::as_str).unwrap_or("unknown"),
+                    )?,
+                    _ => turn.finish("unknown")?,
+                }
+            }
+        }
+        self.observe(params)
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Reply {
+struct TextSegment {
     conversation_id: String,
     turn_id: String,
     text: String,
     #[serde(rename = "final")]
     final_: bool,
-    #[serde(rename = "reply_to")]
-    target: Option<String>,
+    reply_to: Option<String>,
     idempotency_key: String,
 }
 
@@ -371,45 +469,49 @@ impl Journal {
         })
     }
     pub(super) fn receive(&self, method: &str, params: &Value) -> Result<()> {
+        self.update(|state| state.receive(method, params))
+    }
+    pub(super) fn receive_request(
+        &self,
+        id: &wire::Id,
+        method: &str,
+        params: &Value,
+    ) -> Result<()> {
+        if method != "turn.status"
+            || !matches!(params.get("state").and_then(Value::as_str), Some("done" | "failed"))
+        {
+            return self.receive(method, params);
+        }
+        let key = serde_json::to_string(id).map_err(|_| Error::State)?;
+        let hash = wire::digest(params)?;
+        let turn =
+            State::key(wire::field(params, "conversation_id")?, wire::field(params, "turn_id")?);
         self.update(|state| {
-            if method == "reply.text" {
-                return state.reply(params);
+            if let Some(old) = state.terminal_requests.iter().find(|old| old.key == key) {
+                return if old.hash == hash && old.turn == turn {
+                    Ok(())
+                } else {
+                    Err(Error::EngineRejected)
+                };
             }
-            let Some(turn) = state.scope(params)? else { return Ok(()) };
-            let id = wire::field(params, "turn_id")?.to_owned();
-            if turn.terminal {
-                return Ok(());
-            }
-            if method.starts_with("reply.") {
-                if !state.duplicate(params)? {
-                    state.remember(params)?;
-                }
-                return Ok(()); // Text is the only R1 timeline representation; surfaces are mirrors.
-            }
-            if method == "approval.request" {
-                let message = turn.message.clone();
-                let boundary = turn.next_output;
-                return state.approvals.receive(
-                    &state.account,
-                    &message,
-                    boundary,
-                    super::approval::Request::parse(params)?,
-                );
-            }
-            if method == "turn.status" {
-                let status = wire::field(params, "state")?;
-                let turn = state.turns.get_mut(&id).ok_or(Error::State)?;
-                match status {
-                    "started" | "thinking" | "tool_running" | "awaiting_approval" => {
-                        turn.started = true;
-                    }
-                    "done" => turn.finish("done")?,
-                    "failed" => turn.finish(
-                        params.pointer("/error/code").and_then(Value::as_str).unwrap_or("unknown"),
-                    )?,
-                    _ => turn.finish("unknown")?,
-                }
-            }
+            state.receive(method, params)?;
+            state.terminal_requests.push_back(Receipt { key, hash, turn });
+            Ok(())
+        })
+    }
+    pub(super) fn disconnected(&self) -> Result<()> {
+        self.update(|state| state.approvals.disconnect(&mut state.turns))
+    }
+    pub(super) fn release_approval_outcomes(&self) -> Result<()> {
+        let waiting = self.state.lock().map_err(|_| Error::Storage)?.approvals.has_unacked_outcomes();
+        if !waiting { return Ok(()); }
+        self.update(|state| { state.approvals.release_outcomes(); Ok(()) })
+    }
+    pub(super) fn begin_recovery(&self) -> Result<()> {
+        self.update(|state| {
+            state.recovery_armed = true;
+            // Stored observations from a dead session need no replay to reach the card.
+            state.approvals.release_outcomes();
             Ok(())
         })
     }
@@ -418,27 +520,10 @@ impl Journal {
         self.update(|state| {
             if let (Ok(conversation), Ok(id)) =
                 (wire::field(params, "conversation_id"), wire::field(params, "turn_id"))
-                && let Some(turn) = state.turns.get_mut(id)
+                && let Some(turn) = state.turns.get_mut(&State::key(conversation, id))
                 && turn.conversation == conversation
             {
                 turn.finish("invalid_reply")?;
-            }
-            Ok(())
-        })
-    }
-    pub(super) fn disconnected(&self) -> Result<()> {
-        self.update(|state| {
-            state.approvals.disconnect(&mut state.turns)?;
-            for turn in state.turns.values_mut() {
-                turn.lost |= turn.accepted && turn.started && !turn.terminal;
-            }
-            Ok(())
-        })
-    }
-    pub(super) fn replay_barrier(&self) -> Result<()> {
-        self.update(|state| {
-            for turn in state.turns.values_mut().filter(|turn| turn.lost && !turn.terminal) {
-                turn.finish("bridge_lost")?;
             }
             Ok(())
         })

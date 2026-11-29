@@ -253,10 +253,10 @@ impl<E: EngineProvider> AgentHost<E> {
             eprintln!("agent host skipped a message older than the PRX dedup window");
             return Ok(());
         }
-        if self.engine.dm_text_only() {
-            if conversation["group_id"].is_string() {
-                return Ok(());
-            }
+        if self.engine.dm_text_only() && conversation["group_id"].is_string() {
+            return Ok(());
+        }
+        if self.engine.is_bridge() {
             if message
                 .pointer("/content/message/media")
                 .and_then(serde_json::Value::as_array)
@@ -275,7 +275,17 @@ impl<E: EngineProvider> AgentHost<E> {
                     )
                     .await;
             }
-            self.engine.set_sender(participant::bridge_sender(bus, &message).await?)?;
+            let sender = participant::bridge_sender(bus, &message).await?;
+            let principal = participant::field(&sender, "principal_id")?;
+            if !conversation["group_id"].is_string()
+                && (conversation["participants"]
+                    .as_array()
+                    .is_none_or(|members| members.len() != 2)
+                    || !participant::array_has(&conversation["participants"], principal))
+            {
+                return Err(Error::Unauthorized);
+            }
+            self.engine.set_sender(sender)?;
         }
         let text = message["text"].as_str().ok_or(Error::MalformedField("text"))?;
         let sender_display_name = participant::sender_display_name(bus, &message).await?;
@@ -328,6 +338,9 @@ impl<E: EngineProvider> AgentHost<E> {
                         now_ms,
                     )
                     .await?;
+                }
+                EngineEvent::ApprovalResolved { .. } => {
+                    self.apply_approval_outcome(bus, &acknowledged).await?;
                 }
                 EngineEvent::VisibleFailure { .. } => {
                     self.emit_engine_failure(bus, &acknowledged, seq, now_ms).await?;
@@ -548,7 +561,7 @@ impl<E: EngineProvider> AgentHost<E> {
             )?
         };
         if serde_json::to_vec(&outputs).map_err(|_| Error::State)?.len()
-            > if self.engine.dm_text_only() { 48 * 1024 * 1024 } else { 262_144 }
+            > if self.engine.is_bridge() { 48 * 1024 * 1024 } else { 262_144 }
         {
             return Err(Error::Limit);
         }

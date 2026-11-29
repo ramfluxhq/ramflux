@@ -4,7 +4,10 @@
 //! One supervised, account-scoped PRX dialogue connection and its durable reply journal.
 mod approval;
 mod conn;
+mod diagnostics;
 mod engine;
+mod hash;
+mod objects;
 mod outbox;
 #[cfg(all(feature = "itest-bridge-tap", ramflux_itest, not(ramflux_production)))]
 mod tap;

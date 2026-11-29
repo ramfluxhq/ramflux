@@ -3,6 +3,8 @@
 
 //! Private Unix socket, independent reader/ack loop and stable inbound request retry.
 use super::{
+    diagnostics::Diagnostics,
+    objects::Objects,
     outbox::Journal,
     wire::{self, Frame, Id},
 };
@@ -20,7 +22,7 @@ use tokio::{
     net::{UnixStream, unix::OwnedWriteHalf},
 };
 
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(9);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 enum PendingKind {
     Hello,
     Barrier,
@@ -34,12 +36,22 @@ struct Pending {
     began: Instant,
 }
 
-pub(super) async fn run(config: BridgeConfig, account: String, journal: Arc<Journal>) {
+pub(super) async fn run(
+    config: BridgeConfig,
+    account: String,
+    journal: Arc<Journal>,
+    objects: Arc<Objects>,
+) {
+    // A previous host may have just exited; PRX retains its connection slot for up to 1s.
+    tokio::time::sleep(Duration::from_secs(1)).await;
     let mut failures = 0_u32;
     let mut number = 0_u64;
+    let mut diagnostics = Diagnostics::default();
     loop {
+        diagnostics.tick(&journal);
         let began = Instant::now();
-        let result = session(&config, &account, &journal, &mut number).await;
+        let result =
+            session(&config, &account, &journal, &objects, &mut number, &mut diagnostics).await;
         match result {
             Err(Error::Storage) => {
                 journal.fail(0);
@@ -55,10 +67,7 @@ pub(super) async fn run(config: BridgeConfig, account: String, journal: Arc<Jour
             }
             _ => {}
         }
-        if journal.disconnected().is_err() {
-            journal.fail(0);
-            return;
-        }
+        if journal.disconnected().is_err() { journal.fail(0); return; }
         if began.elapsed() >= Duration::from_secs(60) {
             failures = 0;
         }
@@ -76,10 +85,10 @@ async fn connect(path: &Path) -> Result<UnixStream> {
     let uid = rustix::process::geteuid().as_raw();
     if !directory.is_dir()
         || directory.uid() != uid
-        || directory.mode() & 0o077 != 0
+        || directory.mode() & 0o777 != 0o700
         || !socket.file_type().is_socket()
         || socket.uid() != uid
-        || socket.mode() & 0o077 != 0
+        || socket.mode() & 0o777 != 0o600
     {
         return Err(Error::BridgeRefused { code: -32006 });
     }
@@ -104,13 +113,6 @@ async fn write(writer: &mut OwnedWriteHalf, value: &Value) -> Result<()> {
         .map_err(|_| Error::EngineTimeout)?
         .map_err(|_| Error::EngineUnavailable)
 }
-#[cfg(all(feature = "itest-bridge-tap", ramflux_itest, not(ramflux_production)))]
-fn record_incoming(bytes: &[u8]) -> Result<()> {
-    let frame =
-        ramflux_protocol::parse_i_json::<Value>(bytes).map_err(|_| Error::EngineRejected)?;
-    super::tap::record("prx_to_host", &frame)
-}
-
 async fn request(
     writer: &mut OwnedWriteHalf,
     number: &mut u64,
@@ -122,7 +124,17 @@ async fn request(
     *number = number.checked_add(1).ok_or(Error::Limit)?;
     let id = format!("rf-{number}");
     write(writer, &wire::request(&Id::String(id.clone()), method, params)).await?;
+    #[cfg(all(feature = "itest-bridge-tap", ramflux_itest, not(ramflux_production)))]
+    if method == "inbound.message" {
+        super::tap::crash("after_input_write");
+    }
     pending.insert(id, Pending { kind, began: Instant::now() });
+    Ok(())
+}
+
+async fn answer(writer: &mut OwnedWriteHalf, id: &Id, diagnostics: &mut Diagnostics) -> Result<()> {
+    write(writer, &wire::answer(id, None)).await?;
+    diagnostics.answered();
     Ok(())
 }
 
@@ -130,8 +142,12 @@ async fn session(
     config: &BridgeConfig,
     account: &str,
     journal: &Journal,
+    objects: &Objects,
     number: &mut u64,
+    diagnostics: &mut Diagnostics,
 ) -> Result<()> {
+    objects.validate()?;
+    let object_dir = objects.path().to_str().ok_or(Error::Config)?;
     let stream = connect(&config.socket).await?;
     let (read, mut writer) = stream.into_split();
     let mut reader = BufReader::new(read);
@@ -143,34 +159,48 @@ async fn session(
         BridgeAuthorization::Full => "full",
         BridgeAuthorization::Supervised => "supervised",
     };
-    request(&mut writer, number, &mut pending, "bridge.hello", json!({"protocol_version":"1","agent_account_id":account,"capabilities":["bridge_v1"],"authorization":authorization}), PendingKind::Hello).await?;
+    request(&mut writer, number, &mut pending, "bridge.hello", json!({"protocol_version":"1","agent_account_id":account,"capabilities":["bridge_v1","bridge_object_ref_v1"],"authorization":authorization,"object_dir":object_dir}), PendingKind::Hello).await?;
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             bytes = partial.read(&mut reader) => {
-                let bytes = match bytes? {
-                    wire::ReadFrame::Normal(bytes) => bytes,
-                    wire::ReadFrame::Oversized(frame) => {
-                        journal.refuse_reply(&json!({"conversation_id":frame.params.conversation_id,"turn_id":frame.params.turn_id}))?;
+                let result = match bytes {
+                    Ok(wire::ReadFrame::Normal(bytes)) => Frame::parse(&bytes),
+                    Ok(wire::ReadFrame::Oversized(frame)) => {
+                        let params = json!({"conversation_id":frame.params.conversation_id,"turn_id":frame.params.turn_id});
+                        diagnostics.received(&frame.id, &params);
+                        journal.refuse_reply(&params)?;
                         write(&mut writer, &wire::answer(&frame.id, None)).await?;
+                        diagnostics.answered();
+                        // Host request watchdogs exclude time spent draining an oversized frame.
+                        for item in pending.values_mut() { item.began = Instant::now(); }
                         continue;
                     }
+                    Err(error) => Err(error),
                 };
-                let frame = Frame::parse(&bytes)?;
+                let frame = match result {
+                    Ok(frame) => frame,
+                    Err(error) => {
+                        if let Error::BridgeRefused { code } = &error {
+                            let _ = write(&mut writer, &wire::answer(&Id::Null, Some(*code))).await;
+                        }
+                        return Err(error);
+                    }
+                };
                 #[cfg(all(feature = "itest-bridge-tap", ramflux_itest, not(ramflux_production)))]
-                record_incoming(&bytes)?;
+                super::tap::record("prx_to_host", &frame.raw)?;
                 if let Some(method) = frame.method.as_deref() {
-                    incoming(&mut writer, journal, Call { id: &frame.id, method, params: frame.params.as_ref().ok_or(Error::EngineRejected)? }).await?;
-                } else if response(frame, &mut writer, number, &mut pending, journal, config.authorization).await? {
-                    ready = true;
-                }
+                    diagnostics.received(&frame.id, frame.params.as_ref().ok_or(Error::EngineRejected)?);
+                    incoming(&mut writer, number, &mut pending, journal, diagnostics, Call { id: &frame.id, method, params: frame.params.as_ref().ok_or(Error::EngineRejected)? }).await?;
+                } else if response(frame, &mut writer, number, &mut pending, journal, config.authorization).await? { ready = true; }
             }
             _ = tick.tick() => {
-                if pending.values().any(|item| item.began.elapsed() >= REQUEST_TIMEOUT) { return Err(Error::EngineTimeout); }
+                diagnostics.tick(journal);
+                if !partial.is_draining() && pending.values().any(|item| item.began.elapsed() >= REQUEST_TIMEOUT) { return Err(Error::EngineTimeout); }
                 if ready && pending.len() < 16 {
                     send_approvals(&mut writer, number, &mut pending, journal).await?;
-                    if pending.len() < 16 { send_input(&mut writer, number, &mut pending, journal).await?; }
+                    if pending.len() < 16 { send_input(&mut writer, number, &mut pending, journal, diagnostics).await?; }
                 }
                 if ready && last_ping.elapsed() >= Duration::from_secs(10) && pending.len() < 16 {
                     request(&mut writer, number, &mut pending, "bridge.ping", json!({}), PendingKind::Ping).await?;
@@ -186,6 +216,7 @@ async fn send_input(
     number: &mut u64,
     pending: &mut BTreeMap<String, Pending>,
     journal: &Journal,
+    diagnostics: &mut Diagnostics,
 ) -> Result<()> {
     let next = journal
         .snapshot()?
@@ -193,15 +224,23 @@ async fn send_input(
         .into_iter()
         .filter(|(id, turn)| {
             !turn.accepted
-                && !turn.terminal
+                && !turn.is_terminal()
                 && !pending
                     .values()
                     .any(|item| matches!(&item.kind, PendingKind::Input(known) if known == id))
         })
         .min_by_key(|(_, turn)| turn.ordinal);
     if let Some((id, turn)) = next {
-        request(writer, number, pending, "inbound.message", turn.request, PendingKind::Input(id))
-            .await?;
+        request(
+            writer,
+            number,
+            pending,
+            "inbound.message",
+            turn.request,
+            PendingKind::Input(id.clone()),
+        )
+        .await?;
+        diagnostics.forwarded(id);
     }
     Ok(())
 }
@@ -219,7 +258,14 @@ struct Call<'a> {
     method: &'a str,
     params: &'a Value,
 }
-async fn incoming(writer: &mut OwnedWriteHalf, journal: &Journal, call: Call<'_>) -> Result<()> {
+async fn incoming(
+    writer: &mut OwnedWriteHalf,
+    number: &mut u64,
+    pending: &mut BTreeMap<String, Pending>,
+    journal: &Journal,
+    diagnostics: &mut Diagnostics,
+    call: Call<'_>,
+) -> Result<()> {
     let Call { id, method, params } = call;
     if !method.starts_with("reply.")
         && !matches!(
@@ -231,27 +277,35 @@ async fn incoming(writer: &mut OwnedWriteHalf, journal: &Journal, call: Call<'_>
                 | "reply.typing"
                 | "tool.event"
                 | "approval.request"
+                | "approval.resolved"
         )
     {
-        return write(writer, &wire::answer(id, Some(-32601))).await;
+        journal.refuse_reply(params)?;
+        return answer(writer, id, diagnostics).await;
     }
     if method.starts_with("reply.")
         && !matches!(method, "reply.text" | "reply.surface" | "reply.typing" | "reply.task_update")
     {
         journal.refuse_reply(params)?;
-        return write(writer, &wire::answer(id, None)).await;
+        return answer(writer, id, diagnostics).await;
     }
-    match journal.receive(method, params) {
-        Ok(()) => write(writer, &wire::answer(id, None)).await?,
+    match journal.receive_request(id, method, params) {
+        Ok(()) => {
+            #[cfg(all(feature = "itest-bridge-tap", ramflux_itest, not(ramflux_production)))]
+            if method == "reply.text" && params.get("final") == Some(&Value::Bool(true)) {
+                super::tap::crash("before_reply_ack");
+            }
+            answer(writer, id, diagnostics).await?;
+        }
         Err(Error::Storage) => return Err(Error::Storage),
         Err(_) => {
-            if method.starts_with("reply.") {
-                journal.refuse_reply(params)?;
-                return write(writer, &wire::answer(id, None)).await;
-            }
-            return write(writer, &wire::answer(id, Some(-32602))).await;
+            if method != "approval.resolved" { journal.refuse_reply(params)?; }
+            return answer(writer, id, diagnostics).await;
         }
     }
+
+    // Persist first, acknowledge transport, then expose the card update to the runner.
+    journal.release_approval_outcomes()?;
     Ok(())
 }
 
@@ -273,6 +327,9 @@ async fn response(
     if let Some(error) = frame.error {
         // Remote text is intentionally never emitted or persisted.
         drop(error.message);
+        if matches!(&item.kind, PendingKind::Hello) && matches!(error.code, -32601 | -32602) {
+            return Err(Error::BridgeRefused { code: error.code });
+        }
         if matches!(error.code, -32003 | -32004 | -32006) {
             return Err(Error::BridgeRefused { code: error.code });
         }
@@ -288,8 +345,6 @@ async fn response(
         PendingKind::Hello => {
             if body.get("ok") != Some(&Value::Bool(true))
                 || body.get("prx_version").and_then(Value::as_str).is_none()
-                || authorization == BridgeAuthorization::Supervised
-                    && body.get("effective_autonomy").and_then(Value::as_str) != Some("supervised")
                 || !matches!(
                     body.get("effective_autonomy").and_then(Value::as_str),
                     Some("full" | "supervised")
@@ -297,11 +352,22 @@ async fn response(
             {
                 return Err(Error::EngineRejected);
             }
+            if authorization == BridgeAuthorization::Supervised && body.get("authorization").and_then(Value::as_str) == Some("full") { return Err(Error::Unauthorized); }
+            if body.get("capabilities").and_then(Value::as_array).is_none_or(|items| {
+                !items.iter().all(Value::is_string)
+                    || !["bridge_v1", "bridge_object_ref_v1"]
+                        .iter()
+                        .all(|name| items.iter().any(|value| value.as_str() == Some(*name)))
+            }) {
+                return Err(Error::EngineRejected);
+            }
+            eprintln!("agent bridge connected (protocol 1)");
+            journal.begin_recovery()?;
             request(writer, number, pending, "bridge.ping", json!({}), PendingKind::Barrier)
                 .await?;
         }
         PendingKind::Barrier => {
-            journal.replay_barrier()?;
+            // P0 reports lost turns off the reader: a ping does not fence terminal statuses.
             return Ok(true);
         }
         PendingKind::Input(turn) => {
@@ -312,24 +378,19 @@ async fn response(
                 if let Some(input) = state.turns.get_mut(&turn) {
                     input.accepted = true;
                     if body.get("deleted") == Some(&Value::Bool(true)) {
-                        input.terminal = true;
+                        input.finish("done")?;
                         input.text.clear();
                     }
                 }
                 Ok(())
             })?;
         }
-        PendingKind::Decision(id) => journal.approval_receipt(&id, &body)?,
-        PendingKind::Cancel(turn) => {
-            if body.get("ok").and_then(Value::as_bool) != Some(true) {
-                return Err(Error::EngineRejected);
-            }
-            journal.update(|state| {
-                state.approvals.cancelled(&turn);
-                Ok(())
-            })?;
-        }
         PendingKind::Ping => {}
+        PendingKind::Decision(id) => journal.approval_receipt(&id, &body)?,
+        PendingKind::Cancel(key) => {
+            if body.get("ok").and_then(Value::as_bool) != Some(true) { return Err(Error::EngineRejected); }
+            journal.update(|state| { state.approvals.cancelled(&key); Ok(()) })?;
+        }
     }
     Ok(false)
 }
@@ -341,13 +402,13 @@ async fn send_approvals(
     journal: &Journal,
 ) -> Result<()> {
     let state = journal.snapshot()?;
-    for (turn, conversation) in state.approvals.cancellations() {
+    for (key, scope) in state.approvals.cancellations() {
         if pending.len() >= 16 {
             return Ok(());
         }
-        if !pending.values().any(|item| matches!(&item.kind, PendingKind::Cancel(id) if id == turn))
+        if !pending.values().any(|item| matches!(&item.kind, PendingKind::Cancel(id) if id == key))
         {
-            request(writer, number, pending, "turn.cancel", json!({"conversation_id":conversation,"turn_id":turn,"reason":"approval_unavailable"}), PendingKind::Cancel(turn.clone())).await?;
+            request(writer, number, pending, "turn.cancel", json!({"conversation_id":scope.conversation,"turn_id":scope.turn,"reason":"approval_unavailable"}), PendingKind::Cancel(key.clone())).await?;
         }
     }
     for (ask, decision) in state.approvals.outgoing() {
@@ -356,8 +417,8 @@ async fn send_approvals(
         ) {
             continue;
         }
-        if state.turns.get(&ask.turn_id).is_none_or(|turn| {
-            turn.terminal || turn.lost || turn.conversation != ask.conversation_id
+        if state.turns.get(&super::outbox::State::key(&ask.conversation_id, &ask.turn_id)).is_none_or(|turn| {
+            turn.is_terminal() || turn.conversation != ask.conversation_id
         }) {
             journal.reject_unsent_approval(&decision.approval_id)?;
             continue;
