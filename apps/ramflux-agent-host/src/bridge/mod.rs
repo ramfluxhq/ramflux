@@ -6,6 +6,7 @@ mod conn;
 mod engine;
 mod outbox;
 mod progress;
+mod socket_name;
 mod surface;
 #[cfg(all(feature = "itest-bridge-tap", ramflux_itest, not(ramflux_production)))]
 mod tap;

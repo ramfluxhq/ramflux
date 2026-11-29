@@ -9,7 +9,7 @@ const TEXT_CAP: usize = 4096;
 
 /// One bus body, or nothing when this frame is not activity.
 #[must_use]
-pub(super) fn observe(method: &str, params: &Value, idx: u64) -> Option<Value> {
+pub(super) fn observe(method: &str, params: &Value, idx: u64, user_stop: bool) -> Option<Value> {
     let conversation = wire::field(params, "conversation_id").ok()?;
     if !conversation_ok(conversation) {
         return None;
@@ -22,7 +22,7 @@ pub(super) fn observe(method: &str, params: &Value, idx: u64) -> Option<Value> {
         "idx": idx & ramflux_protocol::MAX_SAFE_JSON_INTEGER,
     });
     match method {
-        "turn.status" => status_body(&mut body, params)?,
+        "turn.status" => status_body(&mut body, params, user_stop)?,
         "reply.typing" => typing_body(&mut body, params)?,
         "tool.event" => tool_body(&mut body, params)?,
         "reply.task_update" => task_body(&mut body, params)?,
@@ -32,7 +32,7 @@ pub(super) fn observe(method: &str, params: &Value, idx: u64) -> Option<Value> {
     Some(body)
 }
 
-fn status_body(body: &mut Value, params: &Value) -> Option<()> {
+fn status_body(body: &mut Value, params: &Value, user_stop: bool) -> Option<()> {
     let state = wire::field(params, "state").ok()?;
     let code = params.pointer("/error/code").and_then(Value::as_str).unwrap_or("unknown");
     match state {
@@ -40,13 +40,30 @@ fn status_body(body: &mut Value, params: &Value) -> Option<()> {
             body["kind"] = json!("typing");
             body["state"] = json!("thinking");
         }
-        "failed" if code == "cancelled" => {
-            body["kind"] = json!("final");
-            body["state"] = json!("cancelled");
-        }
+        "failed" => failure_body(body, code, user_stop),
         _ => body["kind"] = json!("final"),
     }
     Some(())
+}
+
+fn failure_body(body: &mut Value, code: &str, user_stop: bool) {
+    body["kind"] = json!("final");
+    match code {
+        "cancelled" if user_stop => body["state"] = json!("cancelled"),
+        "cancelled" | "turn_aborted" => {
+            body["state"] = json!("interrupted");
+            body["reason"] = json!("agent_updated");
+        }
+        "prx_restarted" => {
+            body["state"] = json!("interrupted");
+            body["reason"] = json!("prx_restarted");
+        }
+        "bridge_lost" => {
+            body["state"] = json!("interrupted");
+            body["reason"] = json!("bridge_lost");
+        }
+        _ => {}
+    }
 }
 
 fn typing_body(body: &mut Value, params: &Value) -> Option<()> {

@@ -41,11 +41,9 @@ fn progress(
     if kind == "delta" && body.get("child_run_id").and_then(Value::as_str).is_some() {
         return Ok(local_bus_ok(json!({"ignored": true})));
     }
-    let cancelled = body.get("state").and_then(Value::as_str) == Some("cancelled");
-    if kind == "typing"
-        && body.get("state").and_then(Value::as_str).is_some_and(|state| state != "thinking")
-        && !cancelled
-    {
+    let activity = body.get("state").and_then(Value::as_str);
+    let terminal = matches!(activity, Some("cancelled" | "interrupted"));
+    if kind == "typing" && activity.is_some_and(|state| state != "thinking") && !terminal {
         return Ok(local_bus_ok(json!({"ignored": true})));
     }
     let run_id = required(body, "run_id")?;
@@ -69,11 +67,12 @@ fn progress(
     copy_label(&mut record, body, "phase");
     copy_label(&mut record, body, "cause");
     copy_label(&mut record, body, "child_run_id");
-    if kind == "typing" && !cancelled {
+    copy_label(&mut record, body, "reason");
+    if kind == "typing" && !terminal {
         record["state"] = json!("thinking");
     }
-    if cancelled {
-        record["state"] = json!("cancelled");
+    if let Some(activity) = activity.filter(|state| matches!(*state, "cancelled" | "interrupted")) {
+        record["state"] = json!(activity);
     }
     let slot = idx % u64::from(MAX_SLOTS);
     let state_kind = format!("agent-progress/{run_id}/{kind}/{slot}");

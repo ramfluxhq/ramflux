@@ -108,6 +108,8 @@ pub(super) struct State {
     task_version: BTreeMap<String, u64>,
     #[serde(default)]
     stop_notices: VecDeque<Value>,
+    #[serde(default)]
+    user_stops: BTreeSet<String>,
 }
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -131,6 +133,7 @@ impl State {
             next_progress: 0,
             task_version: BTreeMap::new(),
             stop_notices: VecDeque::new(),
+            user_stops: BTreeSet::new(),
         }
     }
     pub(super) fn restore(value: &Value, account: &str) -> Result<Self> {
@@ -297,9 +300,10 @@ impl State {
         if method == "reply.task_update" && !self.fresh_task(params) {
             return Ok(());
         }
+        let user_stop = method == "turn.status" && self.take_user_stop(params);
         let idx = self.next_progress;
         self.next_progress = self.next_progress.saturating_add(1);
-        if let Some(body) = progress::observe(method, params, idx) {
+        if let Some(body) = progress::observe(method, params, idx, user_stop) {
             if self.progress.len() >= 64 {
                 self.progress.pop_front();
             }
@@ -310,6 +314,12 @@ impl State {
             self.turns.get_mut(&id).ok_or(Error::State)?.output_card(card)?;
         }
         Ok(())
+    }
+    fn take_user_stop(&mut self, params: &Value) -> bool {
+        let Ok(id) = wire::field(params, "turn_id") else { return false };
+        let code = params.pointer("/error/code").and_then(Value::as_str);
+        let state = params.get("state").and_then(Value::as_str);
+        state == Some("failed") && code == Some("cancelled") && self.user_stops.remove(id)
     }
     /// Later `reply.task_update` versions win. An older version is ignored.
     fn fresh_task(&mut self, params: &Value) -> bool {
@@ -473,10 +483,11 @@ impl Journal {
             let params = serde_json::json!({
                 "conversation_id": conversation,
                 "turn_id": id,
-                "reason": "user",
+                "reason": "user_stop",
                 "idempotency_key": key,
             });
             state.enqueue_outbound("turn.cancel", key, params)?;
+            state.user_stops.insert(id);
             Ok(true)
         })
     }

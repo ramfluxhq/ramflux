@@ -2,12 +2,12 @@
 // Copyright (c) 2026 Span Brain
 
 //! Engine integration; socket acknowledgements and RFD output have independent lifecycles.
-use super::surface;
 use super::{
     conn,
     outbox::{Journal, State, Turn},
     wire,
 };
+use super::{socket_name, surface};
 use crate::{
     BridgeConfig, Checkpoint, CheckpointStore, ConversationInput, EngineEvent, EngineInput,
     EngineProvider, Error, Intent, Result,
@@ -37,8 +37,10 @@ impl BridgeEngine {
         {
             return Err(Error::Config);
         }
+        let mut config = config.clone();
+        config.socket = socket_name::resolve(&config.socket, account)?;
         Ok(Self {
-            config: config.clone(),
+            config,
             account: account.into(),
             handed: None,
             restored: State::new(account),

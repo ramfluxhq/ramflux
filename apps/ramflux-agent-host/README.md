@@ -323,7 +323,12 @@ providers; checkpoints are provider/account bound and are not migrated.
 }
 ```
 
-PRX listens; the host connects as the same Unix user. The bridge socket must be
+PRX listens; the host connects as the same Unix user. The per-account socket
+file name is the first 16 lowercase hex characters of SHA-256 of the UTF-8
+account id, plus `.sock` (`a1` is `f55ff16f66f43360.sock`). A 64-hex file name
+for that account is rewritten to the 16-hex name. The full path must fit the
+platform socket limit (macOS 104 bytes, Linux 108); a longer path is refused
+and logged. The bridge socket must be
 owner-only and its immediate parent must be an owner-only directory; symlinks are
 rejected. A second-connection refusal stops the host instead of taking over a slot.
 The host sends protocol version 1 and `authorization: full`; PRX operator policy can
