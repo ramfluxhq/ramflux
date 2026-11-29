@@ -1235,6 +1235,41 @@ impl GatewaySessionEngine {
         decode_voice_reply(self.read_reply(super::frame_dispatch::ExpectedReply::VoiceLease).await?)
     }
 
+    /// Fetches reusable TURN REST credentials over the authenticated live session.
+    ///
+    /// The signed body is empty. The gateway names the account from the session.
+    ///
+    /// # Errors
+    /// Rejects transport loss, a signature refusal, a rate limit, or an unusable reply.
+    pub async fn turn_credentials(
+        &mut self,
+    ) -> Result<ramflux_protocol::TurnCredentials, SdkError> {
+        let body = ramflux_protocol::TurnCredentialRequest::default();
+        let request = ramflux_protocol::TurnCredentialFrame {
+            signed_request: self.signed_request(
+                "POST",
+                ramflux_protocol::TURN_CREDENTIAL_PATH,
+                "already_authed",
+                &body,
+            )?,
+            body,
+        };
+        self.write_frame(&GatewayClientFrame::TurnCredential { request: Box::new(request) })
+            .await?;
+        match self.read_reply(super::frame_dispatch::ExpectedReply::TurnCredentials).await? {
+            GatewayServerFrame::TurnCredentials { response } => match *response {
+                ramflux_protocol::TurnCredentialResponse::Issued { credentials } => Ok(credentials),
+                ramflux_protocol::TurnCredentialResponse::Refused { reason } => {
+                    Err(SdkError::GatewaySessionRejected(format!(
+                        "turn credentials refused: {reason:?}"
+                    )))
+                }
+            },
+            GatewayServerFrame::Nack { reason } => Err(SdkError::gateway_nack(reason)),
+            _ => Err(SdkError::GatewaySessionRejected("expected turn credentials".into())),
+        }
+    }
+
     /// One call to the home relay's attachment plane over the authenticated live session. The
     /// gateway names the requester from this session; the frame carries no identity.
     /// # Errors

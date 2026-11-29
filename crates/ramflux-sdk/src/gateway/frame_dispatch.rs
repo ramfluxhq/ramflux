@@ -12,6 +12,7 @@ pub(crate) enum FrameKind {
     PushRouteDeregistered,
     PushRouteTested,
     VoiceLease,
+    TurnCredentials,
     Attachment,
     SessionEstablished,
     Deliver,
@@ -65,6 +66,7 @@ impl FrameKind {
             GatewayServerFrame::PushRouteDeregistered { .. } => Self::PushRouteDeregistered,
             GatewayServerFrame::PushRouteTested { .. } => Self::PushRouteTested,
             GatewayServerFrame::VoiceLease { .. } => Self::VoiceLease,
+            GatewayServerFrame::TurnCredentials { .. } => Self::TurnCredentials,
             GatewayServerFrame::Attachment { .. } => Self::Attachment,
             GatewayServerFrame::SessionEstablished { .. } => Self::SessionEstablished,
             GatewayServerFrame::Deliver { .. } => Self::Deliver,
@@ -127,6 +129,7 @@ impl FrameKind {
             Self::Drain | Self::Close => FrameClass::Terminal,
             Self::SessionEstablished => FrameClass::Unexpected,
             Self::VoiceLease
+            | Self::TurnCredentials
             | Self::Attachment
             | Self::ForwardAck
             | Self::OwnDeviceFanout
@@ -172,6 +175,7 @@ pub(crate) enum ExpectedReply {
     DmOrder,
     RelayTokenV3,
     VoiceLease,
+    TurnCredentials,
     Attachment,
     PushRoute,
     GrantRenew,
@@ -203,6 +207,7 @@ impl ExpectedReply {
             Self::DmOrder => matches!(kind, FrameKind::DmOrder),
             Self::RelayTokenV3 => matches!(kind, FrameKind::RelayTokenV3Issued),
             Self::VoiceLease => matches!(kind, FrameKind::VoiceLease),
+            Self::TurnCredentials => matches!(kind, FrameKind::TurnCredentials),
             Self::Attachment => matches!(kind, FrameKind::Attachment),
             Self::PushRoute => matches!(
                 kind,

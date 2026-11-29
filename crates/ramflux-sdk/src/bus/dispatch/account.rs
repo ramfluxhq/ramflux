@@ -176,6 +176,8 @@ async fn local_bus_account_lock(
     account_id: &str,
 ) -> Result<(), SdkError> {
     if let Some(account) = state.accounts.get(account_id) {
+        crate::client::call::ice::clear_account(&account.principal_commitment);
+        crate::client::call::ice::clear_account(&account.gateway_config.principal_id);
         let db = account.client.account_db()?;
         let tick = db.journal_bounds()?.head_seq;
         db.append_journal(
