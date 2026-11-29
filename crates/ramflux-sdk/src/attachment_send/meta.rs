@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub(crate) const MAX_PLAINTEXT: u64 = 4 << 30;
+pub(crate) const MAX_PLAINTEXT: u64 = ramflux_protocol::large_attachment::MAX_FILE_BYTES;
 pub(crate) const CHUNK: u64 = 524_288;
 pub(crate) const LEASE: u64 = 3600;
 pub(crate) const HARD: u64 = 86_400;

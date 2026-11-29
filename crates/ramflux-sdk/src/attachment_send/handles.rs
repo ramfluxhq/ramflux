@@ -70,6 +70,8 @@ struct Job {
     cancelled: AtomicBool,
     /// Set by `attachment.transfer.pause`; the worker holds before its next relay read.
     paused: AtomicBool,
+    /// Journal sender installed before `begin` returns, so pause can publish a snapshot.
+    journal: std::sync::OnceLock<JournalSink>,
     /// Set at shutdown: the worker stops, the cache and the Pending record are kept.
     stop: Arc<AtomicBool>,
     finished: AtomicBool,
@@ -160,6 +162,7 @@ fn begin_with_pause(
         account: &id,
         message_id: &body.message_id,
         import_id: &import_id,
+        operation_id: &body.operation_id,
         index: body.index,
         generation,
         expires_at,
@@ -185,6 +188,7 @@ fn begin_with_pause(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(import_id.clone(), Arc::clone(&job));
     let (journal, calls) = JournalSink::channel();
+    let _ = job.journal.set(journal.clone());
     let (done, done_rx) = tokio::sync::oneshot::channel::<()>();
     let stop = Arc::clone(&job.stop);
     let task = Task {
@@ -467,7 +471,13 @@ struct Ledger {
 impl Ledger {
     /// Writes the record, with a snapshot when one is due. Progress (`force` false) is published
     /// at most once per interval; a phase change always is.
-    fn write(&self, phase: ImportPhase, reason: Option<&str>, force: bool) -> Result<(), Refusal> {
+    fn write(
+        &self,
+        phase: ImportPhase,
+        reason: Option<&str>,
+        force: bool,
+        paused: bool,
+    ) -> Result<(), Refusal> {
         let now = Instant::now();
         let due = force
             || self.last_emit.get().is_none_or(|last| now.duration_since(last) >= EMIT_INTERVAL);
@@ -482,6 +492,7 @@ impl Ledger {
                     phase,
                     reason,
                     reason == Some(INTEGRITY_FAILED),
+                    paused,
                 ),
             )
         });
@@ -501,7 +512,7 @@ impl Ledger {
             current.phase = phase;
             current.failure = failure.map(str::to_owned);
         }
-        self.write(phase, failure, true)
+        self.write(phase, failure, true, false)
     }
 }
 
@@ -543,6 +554,7 @@ struct OpenHandle<'a> {
     account: &'a str,
     message_id: &'a str,
     import_id: &'a str,
+    operation_id: &'a str,
     index: u64,
     generation: u64,
     expires_at: u64,
@@ -579,6 +591,7 @@ fn open_handle(parts: &OpenHandle<'_>) -> Result<(Arc<Job>, ImportRecord), SdkEr
         failed: Mutex::new(None),
         cancelled: AtomicBool::new(false),
         paused: AtomicBool::new(false),
+        journal: std::sync::OnceLock::new(),
         finished: AtomicBool::new(false),
         meter: budget::Meter::default(),
         privacy: Mutex::new(None),
@@ -592,6 +605,7 @@ fn open_handle(parts: &OpenHandle<'_>) -> Result<(Arc<Job>, ImportRecord), SdkEr
         generation: parts.generation,
         message_id: parts.message_id.to_owned(),
         index: parts.index,
+        operation_id: parts.operation_id.to_owned(),
         plaintext_length: parts.length,
         expires_at: parts.expires_at,
         phase: ImportPhase::Pending,
@@ -639,8 +653,14 @@ fn stream(
         Source::Remote { opened, .. } => {
             let verified = ledger.record.borrow().verified.clone();
             let checkpoint = |bits: &[bool]| checkpoint_record(job, ledger, bits);
-            let integrity =
-                |_index: u32| ledger.write(ImportPhase::Pending, Some(INTEGRITY_FAILED), true);
+            let integrity = |_index: u32| {
+                ledger.write(
+                    ImportPhase::Pending,
+                    Some(INTEGRITY_FAILED),
+                    true,
+                    job.paused.load(Ordering::Acquire),
+                )
+            };
             let paused = || job.paused.load(Ordering::Acquire);
             let mut cache = import_job::SegmentCache {
                 dir: job.dir.as_path(),
@@ -693,7 +713,7 @@ fn checkpoint_record(job: &Job, ledger: &Ledger, bits: &[bool]) -> Result<(), Re
         }
     };
     ledger.record.borrow_mut().verified = merged;
-    ledger.write(ImportPhase::Pending, None, false)
+    ledger.write(ImportPhase::Pending, None, false, job.paused.load(Ordering::Acquire))
 }
 
 /// Pauses or resumes a download (`attachment.transfer.pause` / `resume` with `{import_id,
@@ -718,6 +738,9 @@ pub(crate) fn set_download_paused(
         return Err(Refusal::new(CODE_NOT_READY).into());
     }
     job.paused.store(paused, Ordering::Release);
+    if let Some(journal) = job.journal.get() {
+        journal.try_pause(import_id, paused)?;
+    }
     Ok(json!({ "import_id": import_id, "generation": generation, "paused": paused }))
 }
 
@@ -889,6 +912,7 @@ pub(crate) fn cancel(
             &terminal,
             ImportPhase::Cancelled,
             Some(CODE_CANCELLED),
+            false,
             false,
         );
         db.append_journal(
@@ -1217,6 +1241,7 @@ pub(crate) fn test_register_job(import_id: &str, account: &str, message_id: &str
         failed: Mutex::new(None),
         cancelled: AtomicBool::new(false),
         paused: AtomicBool::new(false),
+        journal: std::sync::OnceLock::new(),
         finished: AtomicBool::new(false),
         meter: budget::Meter::default(),
         privacy: Mutex::new(None),

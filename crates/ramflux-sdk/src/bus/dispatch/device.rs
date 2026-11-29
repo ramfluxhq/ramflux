@@ -37,6 +37,7 @@ pub(crate) async fn dispatch_device_bus_request(
                 serde_json::from_value(request.body.clone())?;
             dispatch_device_sync_export(request, state, &body)
         }
+        "device.pair.compare" => dispatch_sas_compare(request, state).await,
         "device.pair.begin"
         | "device.pair.join"
         | "device.pair.confirm"
@@ -311,6 +312,21 @@ fn dispatch_push_keyset_get(
     })))
 }
 
+async fn dispatch_sas_compare(
+    request: &LocalBusFrame,
+    state: &mut LocalBusDaemonState,
+) -> Result<LocalBusDispatchResult, SdkError> {
+    let account_id = request_account_id(request)?;
+    Box::pin(crate::bus::pairing::ensure_actor(state, account_id, request)).await?;
+    let body = crate::custody::pairing::compare_bus(
+        &state.config.data_root,
+        account_id,
+        request.body.clone(),
+    )
+    .await?;
+    Ok(local_bus_ok(body))
+}
+
 async fn dispatch_device_pair(
     request: &LocalBusFrame,
     state: &mut LocalBusDaemonState,
@@ -423,14 +439,19 @@ pub(crate) fn account_known_devices(
         return Err(SdkError::IdentityRootMissing);
     };
     let local = native.local_device_id()?;
-    native
-        .record()
+    let record = native.record();
+    let primary = &record.body.master_certificate.body.primary_device_ref;
+    let anchor = record.body.account_anchor.as_str();
+    record
         .body
         .devices
         .iter()
         .filter(|device| device.status == ramflux_protocol::DeviceSetStatus::Active)
         .map(|device| {
             let is_local = device.device_id == local;
+            let is_primary = primary.account_anchor == anchor
+                && primary.device_id == device.device_id
+                && primary.device_epoch == device.device_epoch;
             let face = account.client.list_face(
                 &device.device_id,
                 is_local,
@@ -440,7 +461,7 @@ pub(crate) fn account_known_devices(
                 device_id: device.device_id.clone(),
                 device_epoch: device.device_epoch,
                 target_delivery_id: ramflux_protocol::qualified_device_id(
-                    &native.record().body.account_anchor,
+                    anchor,
                     &device.device_id,
                 )?,
                 capability_scope: device
@@ -448,6 +469,7 @@ pub(crate) fn account_known_devices(
                     .as_ref()
                     .map_or_else(Vec::new, |certificate| certificate.body.capabilities.clone()),
                 is_local,
+                is_primary,
                 label: face.label,
                 platform: face.platform,
                 linked_at: face.linked_at,
