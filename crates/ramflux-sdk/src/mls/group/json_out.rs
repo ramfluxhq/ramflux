@@ -262,8 +262,13 @@ impl GroupEngine<'_> {
         let group = super::commit::load_group(&store, group_id)?;
         let mine = display::our_p(&group.owner_seed);
         let roster = store.roster(group_id)?;
-        let posts: Vec<Value> =
-            rows.iter().map(|row| history_value(self, &roster, row, mine)).collect();
+        let posts: Vec<Value> = rows
+            .iter()
+            .map(|row| match row {
+                members::TimelineRow::Post(row) => Ok(history_value(self, &roster, row, mine)),
+                members::TimelineRow::Service(row) => enrich_service(self, row.json()?),
+            })
+            .collect::<Result<_, SdkError>>()?;
         Ok(json!({
             "posts": posts,
             "floor_log_seq": floor,
@@ -519,6 +524,21 @@ fn info_value(
     let quota = super::tokens::quota_view(group, &wallet, now_ms);
     let (unread, mentions) = unread_counts(engine, parts, group)?;
     let agents = roster.iter().filter(|row| row.ai_flag != 0).count();
+    let view = parts.store.view(&group.group_id)?;
+    let pending_requests = if group.admin {
+        view.pending.as_ref().map(|rows| {
+            rows.iter()
+                .filter(|row| {
+                    row.get("expires_at")
+                        .and_then(Value::as_u64)
+                        .is_some_and(|expiry| expiry > now_ms)
+                })
+                .count()
+        })
+    } else {
+        None
+    };
+    let head_commit_log_seq = view.head_commit_log_seq.filter(|seq| *seq == group.log_seq);
     Ok(json!({
         "group_id": b64(&group.group_id),
         "name": group.name,
@@ -537,6 +557,8 @@ fn info_value(
             "commit": bucket_json(quota.commit_limit, quota.commit_spent, quota.open_first_day),
         },
         "last_log_seq": group.log_seq,
+        "pending_requests": pending_requests,
+        "head_commit_log_seq": head_commit_log_seq,
         "last_activity_at": activity,
         "unread": unread,
         "unread_mentions": mentions,
@@ -582,11 +604,8 @@ fn privacy_view(parts: &Parts<'_>, group: &GroupRow, now_ms: u64) -> Result<Valu
     }
 }
 
-fn warning_rows(raw: &[String]) -> Vec<Value> {
-    raw.iter()
-        .filter(|code| !code.starts_with("fork_alarm"))
-        .map(|code| json!({ "code": code, "params": {} }))
-        .collect()
+fn warning_rows(raw: &[super::presentation::WarningRow]) -> Vec<Value> {
+    raw.iter().map(|row| json!({"code":row.code,"params":row.params})).collect()
 }
 
 fn activity_of(parts: &Parts<'_>, group: &GroupRow) -> Result<u64, SdkError> {
@@ -597,7 +616,9 @@ fn activity_of(parts: &Parts<'_>, group: &GroupRow) -> Result<u64, SdkError> {
         .filter_map(|row| row.appended_at)
         .max()
         .unwrap_or(0);
-    Ok(group.last_commit_ms.max(group.created_at_ms).max(hist))
+    let service =
+        parts.store.services(&group.group_id)?.iter().map(|row| row.appended_at).max().unwrap_or(0);
+    Ok(group.last_commit_ms.max(group.created_at_ms).max(hist).max(service))
 }
 
 fn member_row(
@@ -651,7 +672,7 @@ fn contact_name(client: &crate::RamfluxClient, anchor: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn enrich_request(engine: &GroupEngine<'_>, row: &Value) -> Value {
+pub(super) fn enrich_request(engine: &GroupEngine<'_>, row: &Value) -> Value {
     let anchor = row.get("anchor").and_then(Value::as_str).unwrap_or("");
     let self_name = row.get("self_name").and_then(Value::as_str);
     let contact = contact_name(engine.client, anchor);
@@ -786,6 +807,34 @@ fn queue_reason(raw: &str) -> &'static str {
         "host_unreachable" => "host_unreachable",
         _ => "catching_up",
     }
+}
+
+pub(super) fn enrich_service(
+    engine: &GroupEngine<'_>,
+    mut value: Value,
+) -> Result<Value, SdkError> {
+    fn enrich(engine: &GroupEngine<'_>, author: &mut Value) -> Result<(), SdkError> {
+        let is_me = author.get("is_me").and_then(Value::as_bool).unwrap_or(false);
+        let anchor = author.get("anchor").and_then(Value::as_str).unwrap_or("");
+        let contact = if is_me { None } else { contact_name(engine.client, anchor) };
+        let local = is_me.then(|| local_name(engine.client)).flatten();
+        let name = local.as_deref().or_else(|| author.get("display").and_then(Value::as_str));
+        let resolved = resolve_display(contact.as_deref(), name, is_me);
+        let object =
+            author.as_object_mut().ok_or_else(|| fail("internal", "service author object"))?;
+        object.insert("display".to_owned(), json!(resolved.display));
+        object.insert("display_source".to_owned(), json!(resolved.display_source));
+        Ok(())
+    }
+    if let Some(rows) = value.get_mut("changes").and_then(Value::as_array_mut) {
+        for row in rows {
+            enrich(engine, row)?;
+        }
+    }
+    if let Some(by) = value.get_mut("by") {
+        enrich(engine, by)?;
+    }
+    Ok(value)
 }
 
 fn history_value(

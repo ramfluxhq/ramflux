@@ -37,6 +37,8 @@ pub(crate) struct QueuedJoin {
     pub key_package: Vec<u8>,
     pub sealed: Vec<u8>,
     pub kind: ramflux_crypto::large_group::JoinKind,
+    pub requested_at: u64,
+    pub expires_at: u64,
 }
 
 pub(crate) struct SealedCommit {
@@ -53,12 +55,6 @@ pub(crate) fn require_member(group: &GroupRow) -> Result<(), SdkError> {
         Err(fail("not_member", b64(&group.group_id)))
     } else {
         Ok(())
-    }
-}
-
-pub(crate) fn push_warning(group: &mut GroupRow, text: &str) {
-    if !group.warnings.iter().any(|item| item == text) {
-        group.warnings.push(text.to_owned());
     }
 }
 
@@ -94,12 +90,30 @@ pub(crate) async fn open_frame(
     let mut row = store.group(&group.group_id)?.unwrap_or_else(|| group.clone());
     let nonce = random_bytes::<32>()?;
     let bind = super::host::open_bind(&row.group_id, &nonce);
+    let wallet = store.wallet(&row.group_id)?;
+    let issued = wallet.te != row.te || wallet.open.is_empty();
+    let started = std::time::Instant::now();
     let mut secrets = take(store, &row, data_root, TokenBucket::Open, 1, now_ms, seed).await?;
     let secret = secrets.pop().ok_or_else(|| fail("rate_limited", "open"))?;
     let token = secret.bind(&bind);
     row.te = token.te;
     row.open_spent = row.open_spent.saturating_add(1);
-    store.put_group(&row)?;
+    let privacy = store.privacy(&row.group_id)?;
+    if issued && privacy.te == token.te && privacy.roll_appended_at_ms != 0 {
+        let elapsed = u64::try_from(started.elapsed().as_millis())
+            .map_err(|_| fail("internal", "token response elapsed time"))?;
+        if ramflux_crypto::large_group::late_reply(
+            privacy.roll_appended_at_ms,
+            now_ms.saturating_add(elapsed),
+        ) {
+            super::presentation::warning(
+                &mut row,
+                "host_unusual",
+                serde_json::json!({"kind":"late_reply"}),
+            );
+        }
+    }
+    store.put_group_progress(&row)?;
     Ok(GatewayClientFrame::GroupOpen {
         group_id: b64(&row.group_id),
         open_token: b64(&token.to_bytes()),
@@ -363,7 +377,7 @@ pub(crate) async fn submit(
     Ok(receipt)
 }
 
-fn parse_receipt(bytes: &[u8]) -> Result<Receipt, SdkError> {
+pub(super) fn parse_receipt(bytes: &[u8]) -> Result<Receipt, SdkError> {
     let mut dec = LgReader::new(bytes);
     let log_seq = dec.u64().map_err(|error| fail("bad_request", error.to_string()))?;
     let appended_at_ms = dec.u64().map_err(|error| fail("bad_request", error.to_string()))?;
@@ -629,27 +643,27 @@ pub(crate) async fn elect(
     let retired = parts.store.retired(&group.group_id)?;
     for row in queued {
         if !join_key_known(group, &retired, &row.join_pk_id, now_ms) {
-            push_warning(group, "host_unusual");
+            tracing::warn!("invalid queued group admission rejected");
             continue;
         }
         let Ok(plain) = open_with_keys(group, &retired, &row.sealed, now_ms) else {
-            push_warning(group, "host_unusual");
+            tracing::warn!("invalid queued group admission rejected");
             continue;
         };
         let Ok(opened) = parse_opened(&plain) else {
-            push_warning(group, "host_unusual");
+            tracing::warn!("invalid queued group admission rejected");
             continue;
         };
         if opened.p != row.p || roster_checks(&group.group_id, &opened, &row.join_pk_id).is_err() {
-            push_warning(group, "host_unusual");
+            tracing::warn!("invalid queued group admission rejected");
             continue;
         }
         let Ok(added) = key_package_signature_key(&row.key_package) else {
-            push_warning(group, "host_unusual");
+            tracing::warn!("invalid queued group admission rejected");
             continue;
         };
         if added != opened.p {
-            push_warning(group, "host_unusual");
+            tracing::warn!("invalid queued group admission rejected");
             continue;
         }
         if parts.store.bans(&group.group_id)?.contains(&opened.p) {
@@ -897,7 +911,20 @@ pub(crate) fn parse_pending(bytes: &[u8]) -> Result<Vec<QueuedJoin>, SdkError> {
         let join_pk_id = read_fixed::<32>(&mut dec)?;
         let key_package = read_var(&mut dec, 16 * 1024)?.to_vec();
         let sealed = read_var(&mut dec, 16 * 1024)?.to_vec();
-        rows.push(QueuedJoin { p, join_pk_id, key_package, sealed, kind });
+        let requested_at = dec.u64().map_err(|error| fail("bad_request", error.to_string()))?;
+        let expires_at = dec.u64().map_err(|error| fail("bad_request", error.to_string()))?;
+        if expires_at < requested_at {
+            return Err(fail("bad_request", "pending request lifetime"));
+        }
+        rows.push(QueuedJoin {
+            p,
+            join_pk_id,
+            key_package,
+            sealed,
+            kind,
+            requested_at,
+            expires_at,
+        });
     }
     finish_dec(&dec)?;
     Ok(rows)

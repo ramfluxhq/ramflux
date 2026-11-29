@@ -14,6 +14,7 @@ use super::display;
 use super::events::{self, GroupEvent};
 use super::host::{b64, b64_fixed, fail};
 use super::post::{self, draw_u};
+use super::presentation::{self, ServiceRow};
 use super::session::{member_op, reply_bytes};
 use super::store::{GroupRow, HistoryRow};
 use crate::SdkError;
@@ -25,6 +26,9 @@ pub(crate) async fn apply(
 ) -> Result<Vec<GroupEvent>, SdkError> {
     let mut group = commit::load_group(parts.store, group_id)?;
     require_member(&group)?;
+    if matches!(parts.mls.status(group_id), Err(ramflux_mls::MlsError::NotFound(_))) {
+        return Err(fail("state_lost", "group MLS state is missing"));
+    }
     let mut events = Vec::new();
     for _ in 0..8 {
         let page = read_page(parts, &mut group, now_ms).await?;
@@ -118,7 +122,15 @@ async fn retry_entry(
         }
         parts.store.write("rf/lg/rejected-commit", &group.group_id, &rejected)?;
         group.log_seq = retry_head;
-        commit::push_warning(group, "head_commit_rejected");
+        if entry.envelope.header.kind == EnvKind::Commit {
+            presentation::warning(group, "head_commit_rejected", json!({"log_seq":entry.seq}));
+        } else if entry.envelope.header.kind == EnvKind::Post {
+            presentation::warning(
+                group,
+                "undecryptable",
+                json!({"count":1,"from_log_seq":entry.seq}),
+            );
+        }
         parts.store.put_group_progress(group)?;
         if gate
             && rejected.is_some_and(|(_, since)| now_ms.saturating_sub(since) < 24 * 60 * 60 * 1000)
@@ -138,6 +150,9 @@ pub(crate) async fn maintain(
 ) -> Result<(), SdkError> {
     let mut group = commit::load_group(parts.store, group_id)?;
     require_member(&group)?;
+    if group.warnings.iter().any(|row| row.code == "fork_alarm") {
+        return Err(fail("host_unusual", "verified host equivocation"));
+    }
     super::rotation::prune(parts.store, &mut group, now_ms)?;
     if group.applied_seq != group.log_seq {
         return Ok(());
@@ -269,8 +284,13 @@ fn apply_one(
     }
     match header.kind {
         EnvKind::Leave | EnvKind::Void | EnvKind::Roll => {
-            record_plain(parts, group, entry, now_ms, events)?;
-            Ok(())
+            let pending = parts.store.staging();
+            let projected = Parts { mls: parts.mls, store: &pending, root: parts.root.clone() };
+            record_plain(&projected, group, entry, now_ms, events)?;
+            group.applied_seq = entry.seq;
+            note_head(&pending, group, entry)?;
+            pending.put_group_progress(group)?;
+            pending.commit_projection()
         }
         EnvKind::Commit
         | EnvKind::Proposal
@@ -313,7 +333,7 @@ fn apply_one(
                                 group.removed = true;
                                 group.member = false;
                             }
-                            project_commit(&projected, group, entry, now_ms, events)?;
+                            project_commit(&projected, group, entry, now_ms)?;
                         }
                         ramflux_mls::ReceivedMessage::Proposal { .. }
                         | ramflux_mls::ReceivedMessage::Own { .. } => {
@@ -328,6 +348,7 @@ fn apply_one(
                     }
                     group.applied_seq = entry.seq;
                     group.log_seq = group.log_seq.max(entry.seq);
+                    note_head(&pending, group, entry)?;
                     pending.put_group_progress(group)?;
                     pending.commit_staged(parts.mls, &group.group_id, staged)?;
                     if header.kind == EnvKind::Commit && !group.removed {
@@ -354,14 +375,21 @@ fn apply_own(
         && (header.kind != EnvKind::Commit
             || parts.mls.status(&group.group_id)?.epoch > header.epoch)
     {
+        let pending = parts.store.staging();
+        let projected = Parts { mls: parts.mls, store: &pending, root: parts.root.clone() };
         if header.kind == EnvKind::Commit {
-            project_commit(parts, group, entry, now_ms, events)?;
-            commit::assign_added_leaves(parts, &group.group_id, &header.added_p)?;
+            project_commit(&projected, group, entry, now_ms)?;
+        } else if header.kind == EnvKind::State {
+            project_own_state(&projected, group, entry, events)?;
+        } else if matches!(header.kind, EnvKind::Leave | EnvKind::Void | EnvKind::Roll) {
+            record_plain(&projected, group, entry, now_ms, events)?;
         }
         group.applied_seq = entry.seq;
         group.log_seq = group.log_seq.max(entry.seq);
-        note_sent(parts, group, header.post_id, entry.seq, entry.appended_at_ms)?;
-        parts.store.put_group_progress(group)?;
+        note_sent(&projected, group, header.post_id, entry.seq, entry.appended_at_ms)?;
+        note_head(&pending, group, entry)?;
+        pending.put_group_progress(group)?;
+        pending.commit_projection()?;
         return Ok(true);
     }
     if let Some(out) = parts.store.outbox(&group.group_id)? {
@@ -376,15 +404,17 @@ fn apply_own(
                 let staged = parts.mls.merge_own(&group.group_id)?;
                 group.epoch = staged.output().epoch;
                 group.last_commit_ms = now_ms;
-                project_commit(&projected, group, entry, now_ms, events)?;
+                project_commit(&projected, group, entry, now_ms)?;
+                note_head(&pending, group, entry)?;
                 pending.put_group_progress(group)?;
                 pending.commit_staged(parts.mls, &group.group_id, staged)?;
             } else {
+                if header.kind == EnvKind::State {
+                    project_own_state(&projected, group, entry, events)?;
+                }
+                note_head(&pending, group, entry)?;
                 pending.put_group_progress(group)?;
-                // No MLS receive state changes for already sealed own applications.
-                parts.store.clear_outbox(&group.group_id)?;
-                note_sent(parts, group, header.post_id, entry.seq, entry.appended_at_ms)?;
-                parts.store.put_group_progress(group)?;
+                pending.commit_projection()?;
             }
             return Ok(true);
         }
@@ -396,34 +426,122 @@ fn apply_own(
     Ok(false)
 }
 
+fn note_head(
+    store: &super::store::Store,
+    group: &mut GroupRow,
+    entry: &ramflux_crypto::large_group::LogView,
+) -> Result<(), SdkError> {
+    if store
+        .read::<(u64, u64)>("rf/lg/rejected-commit", &group.group_id)?
+        .is_some_and(|(seq, _)| seq <= entry.seq)
+    {
+        store.remove("rf/lg/rejected-commit", &group.group_id)?;
+        presentation::clear_warning(group, "head_commit_rejected");
+        presentation::clear_warning(group, "undecryptable");
+    }
+    let mut view = store.view(&group.group_id)?;
+    view.head_commit_log_seq = (entry.envelope.header.kind == EnvKind::Commit).then_some(entry.seq);
+    store.put_view(&group.group_id, &view)
+}
+
+fn project_own_state(
+    parts: &Parts<'_>,
+    group: &mut GroupRow,
+    entry: &ramflux_crypto::large_group::LogView,
+    events: &mut Vec<GroupEvent>,
+) -> Result<(), SdkError> {
+    let mut key = group.group_id.to_vec();
+    key.extend_from_slice(&entry.envelope.header.post_id);
+    if let Some(plaintext) = parts.store.read::<Vec<u8>>("rf/lg/own-state", &key)? {
+        super::roster::cache_tree(parts, &group.group_id)?;
+        apply_state(parts, group, &plaintext, group.own_leaf, entry, events)?;
+        parts.store.remove("rf/lg/own-state", &key)?;
+    }
+    Ok(())
+}
+
 fn project_commit(
     parts: &Parts<'_>,
     group: &mut GroupRow,
     entry: &ramflux_crypto::large_group::LogView,
     now_ms: u64,
-    events: &mut Vec<GroupEvent>,
 ) -> Result<(), SdkError> {
     let header = &entry.envelope.header;
+    let mut key = group.group_id.to_vec();
+    key.extend_from_slice(&entry.seq.to_be_bytes());
+    let before = parts
+        .store
+        .read::<Vec<super::store::RosterEntry>>("rf/lg/accepted-roster", &key)?
+        .map_or_else(|| parts.store.roster(&group.group_id), Ok)?;
     if let Some(public) = header.join_pk_new {
         super::rotation::note_public(parts.store, group, public, entry.appended_at_ms)?;
     }
     group.last_commit_ms = now_ms;
+    let mut retired: Vec<super::store::RosterEntry> =
+        parts.store.read("rf/lg/retired-roster", &group.group_id)?.unwrap_or_default();
+    for row in before.iter().filter(|row| header.removed.iter().any(|removal| removal.p == row.p)) {
+        retired.retain(|old| old.p != row.p);
+        if retired.len() >= 3000 {
+            retired = retired.into_iter().skip(1).collect();
+        }
+        retired.push(row.clone());
+    }
+    parts.store.write("rf/lg/retired-roster", &group.group_id, &retired)?;
     let mut roster = parts.store.roster(&group.group_id)?;
     roster.retain(|row| !header.removed.iter().any(|removal| removal.p == row.p));
     parts.store.put_roster(&group.group_id, &roster)?;
     super::roster::prune(parts.store, &group.group_id, &header.removed)?;
     super::roster::activate(parts.store, &group.group_id, &header.added_p)?;
+    presentation::commit_membership(parts.store, group, entry, &before)?;
+    parts.store.remove("rf/lg/accepted-roster", &key)?;
     let snapshot_seq: u64 = parts.store.read("rf/lg/snapshot-seq", &group.group_id)?.unwrap_or(0);
     if !header.added_p.is_empty() && snapshot_seq < entry.seq && !group.removed {
         parts.store.write("rf/lg/snapshot-due", &group.group_id, &true)?;
     }
-    let mut changes =
-        header.added_p.iter().map(|p| json!({ "change":"joined", "p":b64(p) })).collect::<Vec<_>>();
-    changes.extend(header.removed.iter().map(|row| json!({"change":"removed", "p":b64(&row.p)})));
-    let mut event = events::membership_event(&group.group_id, &json!(changes), None);
-    event.log_seq = Some(entry.seq);
-    events.push(event);
     Ok(())
+}
+
+fn service_event(
+    parts: &Parts<'_>,
+    group: &GroupRow,
+    entry: &ramflux_crypto::large_group::LogView,
+    event: GroupEvent,
+) -> Result<(), SdkError> {
+    parts.store.service(
+        group,
+        ServiceRow {
+            log_seq: entry.seq,
+            appended_at: entry.appended_at_ms,
+            kind: event.kind,
+            body: event.body.ok_or_else(|| fail("internal", "service event body"))?,
+        },
+    )
+}
+
+pub(super) fn signed_admin(
+    group: &GroupRow,
+    entry: &ramflux_crypto::large_group::LogView,
+    roster: &[super::store::RosterEntry],
+) -> Result<Value, SdkError> {
+    let ramflux_crypto::large_group::EnvAuth::AdminSig(signature) = &entry.envelope.header.auth
+    else {
+        return Err(fail("policy_rejected", "service requires admin signature"));
+    };
+    for row in
+        roster.iter().filter(|row| row.p == group.owner_p || row.role == super::host::ROLE_ADMIN)
+    {
+        if ramflux_crypto::large_group::verify_envelope_sig(
+            &row.p,
+            &entry.envelope.header,
+            &entry.envelope.payload,
+            signature,
+        )
+        .is_ok()
+        {
+            return Ok(presentation::member(row, group));
+        }
+    }
+    Err(fail("policy_rejected", "service signer"))
 }
 
 fn record_plain(
@@ -431,22 +549,26 @@ fn record_plain(
     group: &mut GroupRow,
     entry: &ramflux_crypto::large_group::LogView,
     now_ms: u64,
-    events: &mut Vec<GroupEvent>,
+    _events: &mut Vec<GroupEvent>,
 ) -> Result<(), SdkError> {
     match entry.envelope.header.kind {
         EnvKind::Void => {
             super::roster::verify_void(parts.store, group, &entry.envelope)?;
             let voided = parse_void_payload(&entry.envelope.payload).unwrap_or(entry.seq);
-            events.push(events::void_event(
-                &group.group_id,
-                voided,
-                entry.envelope.header.epoch,
-                None,
-            ));
+            let by = signed_admin(group, entry, &parts.store.roster(&group.group_id)?)?;
+            service_event(
+                parts,
+                group,
+                entry,
+                events::void_event(&group.group_id, voided, entry.envelope.header.epoch, Some(&by)),
+            )?;
+            presentation::clear_warning(group, "head_commit_rejected");
         }
         EnvKind::Roll => {
             if late_roll(entry.appended_at_ms, now_ms) {
-                commit::push_warning(group, "host_unusual");
+                presentation::warning(group, "host_unusual", json!({"kind":"late_roll"}));
+            } else {
+                presentation::clear_warning(group, "host_unusual");
             }
             let mut privacy = parts.store.privacy(&group.group_id)?;
             if privacy.roll_appended_at_ms != entry.appended_at_ms {
@@ -456,6 +578,20 @@ fn record_plain(
         }
         EnvKind::Leave => {
             super::roster::record_leave(parts.store, group, &entry.envelope)?;
+            let p: [u8; 32] = entry
+                .envelope
+                .payload
+                .as_slice()
+                .try_into()
+                .map_err(|_| fail("policy_rejected", "leave subject"))?;
+            let row = presentation::subject(parts.store, group, &p)?;
+            presentation::membership(
+                parts.store,
+                group,
+                entry,
+                &[presentation::change(&row, group, "left")],
+                None,
+            )?;
         }
         _ => {}
     }
@@ -534,14 +670,19 @@ async fn read_page(
     if reply.status != "ok" {
         return Err(fail(super::session::status_code(&reply.status), reply.status));
     }
+    presentation::warning(group, "host_ip_visible", json!({"host_node":group.host_node_id}));
     let page = ReadReply::decode(&reply_bytes(&reply)?)
         .map_err(|error| fail("bad_request", error.to_string()))?;
     if page.genesis != group.genesis || page.last_seq < group.applied_seq {
         return Err(fail("policy_rejected", "host log binding or cursor rollback"));
     }
+    presentation::observe_heads(parts.store, group, &page.entries)?;
+    group.log_seq = page.last_seq;
     let admins = super::roster::verify_admin_chain(group, &page.admin_chain)?;
+    let pending = parts.store.staging();
+    presentation::role_events(&pending, group, &page.admin_chain)?;
     group.admin = admins.contains(&super::display::our_p(&group.owner_seed));
-    let mut roster = parts.store.roster(&group.group_id)?;
+    let mut roster = pending.roster(&group.group_id)?;
     for row in &mut roster {
         row.role = if row.p == group.owner_p {
             super::host::ROLE_OWNER
@@ -551,8 +692,9 @@ async fn read_page(
             super::host::ROLE_MEMBER
         };
     }
-    parts.store.put_roster(&group.group_id, &roster)?;
-    parts.store.write("rf/lg/admin-chain", &group.group_id, &page.admin_chain)?;
+    pending.put_roster(&group.group_id, &roster)?;
+    pending.write("rf/lg/admin-chain", &group.group_id, &page.admin_chain)?;
+    pending.commit_projection()?;
     Ok(page)
 }
 
@@ -687,7 +829,7 @@ fn apply_state(
     bytes: &[u8],
     sender_leaf: u32,
     entry: &ramflux_crypto::large_group::LogView,
-    events: &mut Vec<GroupEvent>,
+    _events: &mut Vec<GroupEvent>,
 ) -> Result<(), SdkError> {
     let now_ms = entry.appended_at_ms;
     let log_seq = entry.seq;
@@ -705,12 +847,36 @@ fn apply_state(
             if let Some(approval) = approval {
                 group.approval = approval;
             }
-            let by = leaf_author(parts, group, sender_leaf);
-            events.push(events::settings_event(&group.group_id, name, approval, Some(&by)));
+            let roster = parts.store.roster(&group.group_id)?;
+            let author = roster
+                .iter()
+                .find(|row| row.leaf == Some(sender_leaf))
+                .ok_or_else(|| fail("policy_rejected", "settings service author"))?;
+            let by = presentation::member(author, group);
+            service_event(
+                parts,
+                group,
+                entry,
+                events::settings_event(&group.group_id, name, approval, Some(&by)),
+            )?;
         }
         Some("ban") => {
             require_state_admin(parts, group, sender_leaf)?;
-            apply_ban(parts, group, value.get("p").and_then(Value::as_str))?;
+            let text = value.get("p").and_then(Value::as_str);
+            apply_ban(parts, group, text)?;
+            if let Some(p) = text.and_then(|text| b64_fixed::<32>(text).ok()) {
+                let retired: Vec<super::store::RosterEntry> =
+                    parts.store.read("rf/lg/retired-roster", &group.group_id)?.unwrap_or_default();
+                if let Some(subject) = retired.iter().find(|row| row.p == p) {
+                    presentation::membership(
+                        parts.store,
+                        group,
+                        entry,
+                        &[presentation::change(subject, group, "banned")],
+                        Some(&leaf_author(parts, group, sender_leaf)),
+                    )?;
+                }
+            }
         }
         Some("roster") => super::roster::apply_state(parts.store, group, &value)?,
         Some("snapshot") => {

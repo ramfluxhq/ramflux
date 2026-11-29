@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use super::host::b64;
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub(crate) struct GroupEvent {
     pub kind: String,
     pub group_id: String,
@@ -74,7 +74,12 @@ pub(crate) fn membership_event(
     changes: &Value,
     by: Option<&Value>,
 ) -> GroupEvent {
-    body_event("membership", group_id, json!({ "changes": changes, "by": by }))
+    let mut body = serde_json::Map::new();
+    body.insert("changes".to_owned(), changes.clone());
+    if let Some(by) = by {
+        body.insert("by".to_owned(), by.clone());
+    }
+    body_event("membership", group_id, Value::Object(body))
 }
 
 pub(crate) fn settings_event(
@@ -83,7 +88,15 @@ pub(crate) fn settings_event(
     approval: Option<bool>,
     by: Option<&Value>,
 ) -> GroupEvent {
-    body_event("settings", group_id, json!({ "name": name, "approval": approval, "by": by }))
+    let mut body = serde_json::Map::new();
+    body.insert("by".to_owned(), json!(by));
+    if let Some(name) = name {
+        body.insert("name".to_owned(), json!(name));
+    }
+    if let Some(approval) = approval {
+        body.insert("approval".to_owned(), json!(approval));
+    }
+    body_event("settings", group_id, Value::Object(body))
 }
 
 pub(crate) fn void_event(

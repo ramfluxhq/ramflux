@@ -56,7 +56,7 @@ pub(crate) struct GroupRow {
     pub read_log_seq: u64,
     pub genesis: Vec<u8>,
     pub token_root_pk: [u8; 32],
-    pub warnings: Vec<String>,
+    pub warnings: Vec<super::presentation::WarningRow>,
     pub open_per_day: u32,
     pub open_spent: u32,
     pub member: bool,
@@ -281,6 +281,15 @@ impl Store {
         }
     }
 
+    pub(super) fn commit_projection(&self) -> Result<(), SdkError> {
+        self.kv
+            .commit_batch(self.take_writes(), false, |_| Ok::<(), ramflux_mls::MlsKvError>(()))
+            .map_err(|error| match error {
+                ramflux_storage::MlsKvCommitError::Storage(error) => storage_err(error),
+                ramflux_storage::MlsKvCommitError::Caller(error) => super::host::kv_err(error),
+            })
+    }
+
     pub(crate) fn take_writes(&self) -> Vec<MlsKvWrite> {
         self.overlay.as_ref().map_or_else(Vec::new, |rows| rows.borrow_mut().drain(..).collect())
     }
@@ -327,6 +336,11 @@ impl Store {
     ) -> Result<(), SdkError> {
         let mut key = group.to_vec();
         key.extend_from_slice(&seq.to_be_bytes());
+        let envelope = ramflux_crypto::large_group::Envelope::decode(bytes)
+            .map_err(|error| fail("bad_request", error.to_string()))?;
+        if envelope.header.kind == ramflux_crypto::large_group::EnvKind::Commit {
+            self.write("rf/lg/accepted-roster", &key, &self.roster(group)?)?;
+        }
         self.write("rf/lg/accepted", &key, blake3::hash(bytes).as_bytes())
     }
 
@@ -362,12 +376,22 @@ impl Store {
 
     /// Persist projections while preserving token spending. Staged writes notify after commit.
     pub(crate) fn put_group_progress(&self, row: &GroupRow) -> Result<(), SdkError> {
-        let mut row = row.clone();
-        if let Some(fresh) = self.group(&row.group_id)?
-            && fresh.open_spent > row.open_spent
-        {
-            row.open_spent = fresh.open_spent;
+        if self.overlay.is_none() {
+            let staged = self.staging();
+            staged.put_group_progress(row)?;
+            return staged.commit_projection();
         }
+        let mut row = row.clone();
+        if row.removed || !row.member {
+            row.warnings.retain(|warning| {
+                !matches!(warning.code.as_str(), "host_ip_visible" | "admission_needs_online")
+            });
+        }
+        if let Some(fresh) = self.group(&row.group_id)? {
+            row.open_spent = row.open_spent.max(fresh.open_spent);
+            super::presentation::warning_changes(self, &fresh, &row)?;
+        }
+        super::presentation::catch_up(self, &row)?;
         self.put_group(&row)
     }
 
