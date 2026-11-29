@@ -240,7 +240,6 @@ NativeHomeAuthorization	canonical	1	1
 CallEndpoint	principal_id	1	1
 CallEndpoint	root_public_key	2	1
 CallEndpoint	device_id	3	1
-
 CallActionSdp	generation	1	1
 CallActionSdp	sdp_type	2	1
 CallActionSdp	sdp	3	1
