@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 
-// Bridge transport ceiling includes base64 for a file of at most 50 MiB plus JSON metadata.
+// Bound control-frame memory independently of object-reference file sizes.
 // Text admission retains the separate SDK text bound; attachment verification belongs to R5.
 pub(super) const MAX_FRAME: usize = 72 * 1024 * 1024;
 
