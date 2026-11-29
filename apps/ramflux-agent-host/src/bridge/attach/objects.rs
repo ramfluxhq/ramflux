@@ -51,6 +51,8 @@ impl Objects {
     pub(in crate::bridge) fn new(parent: &Path, account: &str) -> Result<Self> {
         use sha2::{Digest as _, Sha256};
         let parent = std::fs::canonicalize(parent).map_err(|_| Error::Storage)?;
+        ramflux_sdk::prx_host::validate_directory_ancestors(&parent)
+            .map_err(|_| Error::BridgeObjectDirectory)?;
         let account = super::hex_digest(Sha256::digest(account.as_bytes()).into())?;
         let exchange_base = parent.join("bridge-objects");
         let pending_base = parent.join("bridge-pending");
@@ -66,6 +68,12 @@ impl Objects {
     pub(in crate::bridge) fn path(&self) -> Result<&str> {
         self.check()?;
         self.path.to_str().ok_or(Error::Config)
+    }
+    pub(in crate::bridge) fn sweep(&self, retained: &std::collections::BTreeSet<&str>) -> Result<()> {
+        self.check()?;
+        super::super::object_lifecycle::sweep(&self.exchange, retained)?;
+        super::super::object_lifecycle::sweep(&self.pending, retained)?;
+        self.check()
     }
     fn check(&self) -> Result<()> {
         directory_matches(&self.path, &self.exchange)?;

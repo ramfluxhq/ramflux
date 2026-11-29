@@ -57,6 +57,15 @@ beside the PRX state directory. Overlong or invalid full socket paths are refuse
 `host_socket_path_refused` and a workspace-shortening diagnostic. It waits for a same-user mode 0600 socket before spawning.
 The host creates `agent_host/bridge-objects/<sha256(account_id)>` at mode 0700
 beside the checkpoint and passes it to PRX in `bridge.hello.object_dir`.
+Its ancestors follow the PRX runtime ownership policy: no group/other-writable
+ancestors, except root-owned sticky system temporary directories. Before connecting,
+the host sweeps unreferenced exchange and pending files; durable attachment references
+survive restart. Cleanup uses directory-relative operations, never follows links, and
+refuses startup if it cannot complete within its bounded cleanup budget.
+Managed agent/account removal stops and reaps the child, then erases the enclosing
+native account tree, including both object directories. PRX never removes them.
+`engine.bridge.workspace_dir` names PRX's actual workspace. Startup refuses either
+workspace/object-directory containment direction with `BridgeWorkspaceOverlap`.
 There is exactly one selected engine per host; managed hosts use the bridge.
 
 Binding probes run asynchronously with a 15-second deadline, at most one per hosted
@@ -363,6 +372,7 @@ providers; checkpoints are provider/account bound and are not migrated.
   "engine": {
     "bridge": {
       "socket": "/private/prx-workspace/ramflux/run/<account-sha256-prefix16>.sock",
+      "workspace_dir": "/private/prx-workspace",
       "authorization": "full"
     }
   },

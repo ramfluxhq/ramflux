@@ -106,6 +106,23 @@ pub async fn adopt(dir: &Path) -> Result<(String, PathBuf), SdkError> {
     }
 }
 
+/// Check a directory and its ancestors with the PRX runtime ownership policy.
+///
+/// # Errors
+/// Refuses non-directories, foreign ownership or group/other-writable ancestors, except
+/// root-owned sticky directories such as the system temporary directory.
+pub fn validate_directory_ancestors(dir: &Path) -> Result<(), SdkError> {
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+    {
+        runtime::check_dir(dir, false)
+    }
+    #[cfg(not(all(unix, not(any(target_os = "android", target_os = "ios")))))]
+    {
+        let _ = dir;
+        Err(platform_refusal())
+    }
+}
+
 /// Reject a request before any prompt or process spawn.
 ///
 /// # Errors

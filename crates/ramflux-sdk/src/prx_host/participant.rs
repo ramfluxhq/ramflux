@@ -73,9 +73,11 @@ impl Settings {
 
     fn config(&self, launch: &Launch, socket: &Path, state_file: &Path) -> Result<Value, SdkError> {
         let bridge = self.bridge_socket(&launch.account);
+        let workspace = self.bridge_root.parent().and_then(Path::parent)
+            .ok_or_else(|| super::refused("host_path_invalid", "PRX workspace"))?;
         Ok(
             json!({"socket": path_text(socket)?, "state_file": path_text(state_file)?, "account_id": launch.account,
-            "engine": {"bridge": {"socket": path_text(&bridge)?, "authorization": "full"}},
+            "engine": {"bridge": {"socket": path_text(&bridge)?, "workspace_dir": path_text(workspace)?, "authorization": "full"}},
             "poll_interval_ms": 250}),
         )
     }

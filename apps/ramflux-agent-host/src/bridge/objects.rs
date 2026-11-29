@@ -44,6 +44,21 @@ fn child(parent: &File, name: &str) -> Result<File> {
     parent.sync_all().map_err(|_| Error::Storage)?;
     Ok(file)
 }
+
+pub(crate) fn validate_location(state_path: &Path, account: &str, workspace: &Path) -> Result<()> {
+    if !workspace.is_absolute() {
+        return Err(Error::Config);
+    }
+    let parent = state_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let parent = std::fs::canonicalize(parent).map_err(|_| Error::BridgeObjectDirectory)?;
+    let workspace = std::fs::canonicalize(workspace).map_err(|_| Error::Config)?;
+    let objects = parent.join("bridge-objects").join(hash::sha256_hex(account.as_bytes())?);
+    if objects.starts_with(&workspace) || workspace.starts_with(&objects) {
+        return Err(Error::BridgeWorkspaceOverlap);
+    }
+    Ok(())
+}
+
 impl Objects {
     pub(super) fn create(state_path: &Path, account: &str) -> Result<Self> {
         let parent = state_path
@@ -51,6 +66,8 @@ impl Objects {
             .filter(|path| !path.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         let parent = std::fs::canonicalize(parent).map_err(|_| Error::Storage)?;
+        ramflux_sdk::prx_host::validate_directory_ancestors(&parent)
+            .map_err(|_| Error::BridgeObjectDirectory)?;
         let root = File::from(
             fs::open(
                 &parent,

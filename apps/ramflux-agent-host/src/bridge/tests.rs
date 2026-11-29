@@ -32,6 +32,7 @@ fn store()
 -> std::result::Result<(tempfile::TempDir, Arc<CheckpointStore>), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+    std::fs::create_dir(dir.path().join("prx-workspace"))?;
     let store = Arc::new(CheckpointStore::new(dir.path().join("state.json"))?);
     store.save(&Checkpoint { account_id: "agent".into(), ..Checkpoint::default() })?;
     Ok((dir, store))
@@ -239,7 +240,7 @@ async fn bridge_socket_round_trip_and_host_restart_replay() -> TestResult {
         let path = dir.path().join("bridge.sock");
         let listener = UnixListener::bind(&path)?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-        let config = BridgeConfig { sync: None, socket: path, authorization: BridgeAuthorization::Full };
+        let config = BridgeConfig { sync: None, socket: path, workspace_dir: dir.path().join("prx-workspace"), authorization: BridgeAuthorization::Full };
         let (first_tx, first_rx) = tokio::sync::oneshot::channel();
         let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
         let (recovered_tx, recovered_rx) = tokio::sync::oneshot::channel();
@@ -346,7 +347,7 @@ async fn bridge_framing_survives_cancelled_read_and_refuses_truncation() -> Test
 
 #[test]
 fn bridge_configuration_excludes_dual_dialogue_engines() {
-    let bridge = json!({"socket":"/private/run/bridge.sock","authorization":"full"});
+    let bridge = json!({"socket":"/private/run/bridge.sock","workspace_dir":"/private/prx-workspace","authorization":"full"});
     assert!(
         serde_json::from_value::<crate::EngineConfig>(json!({"bridge":bridge})).is_ok(),
         "the bridge configuration must be selectable"
@@ -369,7 +370,7 @@ async fn bridge_second_connection_is_a_fatal_typed_refusal() -> TestResult {
         let path = dir.path().join("bridge.sock");
         let listener = UnixListener::bind(&path)?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-        let config = BridgeConfig { sync: None, socket: path, authorization: BridgeAuthorization::Full };
+        let config = BridgeConfig { sync: None, socket: path, workspace_dir: dir.path().join("prx-workspace"), authorization: BridgeAuthorization::Full };
         let peer = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.map_err(|_| Error::State)?;
             let (reader, mut writer) = socket.into_split();
@@ -557,7 +558,7 @@ async fn bridge_unknown_input_ack_retries_exact_body_and_accepts_duplicate() -> 
         let path = dir.path().join("bridge.sock");
         let listener = UnixListener::bind(&path)?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-        let config = BridgeConfig { sync: None, socket: path, authorization: BridgeAuthorization::Full };
+        let config = BridgeConfig { sync: None, socket: path, workspace_dir: dir.path().join("prx-workspace"), authorization: BridgeAuthorization::Full };
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
         let peer = tokio::spawn(async move {
@@ -648,7 +649,7 @@ async fn bridge_unsupported_approval_cancels_without_claiming_a_human_decision()
         let path = dir.path().join("bridge.sock");
         let listener = UnixListener::bind(&path)?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-        let config = BridgeConfig { sync: None, socket: path, authorization: BridgeAuthorization::Full };
+        let config = BridgeConfig { sync: None, socket: path, workspace_dir: dir.path().join("prx-workspace"), authorization: BridgeAuthorization::Full };
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
         let peer = tokio::spawn(async move {
@@ -758,7 +759,7 @@ async fn bridge_restart_closes_only_started_known_admissions_after_later_turn_fr
             stop_rx.await.map_err(|_| Error::State)?;
             Ok::<(), Error>(())
         });
-        let config = BridgeConfig { sync: None, socket: path, authorization: BridgeAuthorization::Full };
+        let config = BridgeConfig { sync: None, socket: path, workspace_dir: dir.path().join("prx-workspace"), authorization: BridgeAuthorization::Full };
         let mut engine = BridgeEngine::new(&config, "agent")?;
         engine.restore(Some(&state.value()?))?;
         engine.attach_checkpoint(Arc::clone(&store))?;
@@ -880,7 +881,7 @@ async fn bridge_every_progress_request_gets_one_result_in_arrival_order() -> Tes
             stop_rx.await.map_err(|_| Error::State)?;
             Ok::<(), Error>(())
         });
-        let config = BridgeConfig { sync: None, socket: path, authorization: BridgeAuthorization::Full };
+        let config = BridgeConfig { sync: None, socket: path, workspace_dir: dir.path().join("prx-workspace"), authorization: BridgeAuthorization::Full };
         let mut engine = BridgeEngine::new(&config, "agent")?;
         engine.attach_checkpoint(store)?;
         engine.set_sender(json!({"principal_id":"human","device_id":"device","kind":"human","trust":"unverified","is_self":false}))?;
@@ -1070,6 +1071,7 @@ fn bridge_socket_path_capacity_checks_full_encoded_path_before_startup() -> Test
     let capacity =
         if cfg!(target_os = "macos") { MACOS_SUN_PATH_BYTES } else { LINUX_SUN_PATH_BYTES };
     let valid = BridgeConfig {
+        workspace_dir: "/private/prx-workspace".into(),
         sync: None,
         socket: format!("/{}", "s".repeat(capacity.saturating_sub(2))).into(),
         authorization: BridgeAuthorization::Full,
@@ -1112,6 +1114,7 @@ fn bridge_socket_path_capacity_checks_full_encoded_path_before_startup() -> Test
     );
     for path in [format!("/{}", "é".repeat(capacity / 2)), "/private/bad\0socket".into()] {
         let config = BridgeConfig {
+            workspace_dir: "/private/prx-workspace".into(),
             sync: None,
             socket: path.into(),
             authorization: BridgeAuthorization::Full,
