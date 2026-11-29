@@ -833,6 +833,7 @@ pub(super) fn error_code(name: &str) -> i32 {
         | "recipient_limit"
         | "expired"
         | "cancelled"
+        | "OperationReconciliationRequired"
         | "retirement_pending"
         | "large_attachments" => E::InvalidArgument as i32,
         name if is_card_code(name) => E::InvalidArgument as i32,

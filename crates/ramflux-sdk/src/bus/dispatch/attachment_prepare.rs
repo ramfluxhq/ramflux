@@ -265,7 +265,8 @@ pub(in crate::bus) fn answer(account: &LocalBusAccountState, call: JournalCall) 
         (
             JournalCall::Import { reply, .. }
             | JournalCall::Save { reply, .. }
-            | JournalCall::Emit { reply, .. },
+            | JournalCall::Emit { reply, .. }
+            | JournalCall::Pause { reply, .. },
             Err(refusal),
         ) => {
             let _ = reply.send(Err(refusal));
@@ -303,6 +304,11 @@ pub(in crate::bus) fn answer(account: &LocalBusAccountState, call: JournalCall) 
             let saved = db
                 .persist_actor_state(&key, &AckRecord { acks })
                 .map_err(|_| Refusal::new(CODE_SEAL_FAILED));
+            let _ = reply.send(saved);
+        }
+        (JournalCall::Pause { import_id, paused, reply }, Ok(db)) => {
+            let saved =
+                crate::attachment_send::import_journal::publish_pause(db, &import_id, paused);
             let _ = reply.send(saved);
         }
     }

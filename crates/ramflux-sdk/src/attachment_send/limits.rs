@@ -32,6 +32,7 @@ pub(crate) fn limits(request: &LocalBusFrame) -> Result<Value, SdkError> {
     let encoded_ceiling = fit(encoded_ceiling_bytes())?;
     Ok(json!({
         "max_devices": max_devices,
+        "max_file_bytes": super::meta::MAX_PLAINTEXT,
         "encoded_ceiling": encoded_ceiling,
         "max_file_bytes": super::meta::MAX_PLAINTEXT,
         "max_files": fit(super::meta::MAX_ATTACHMENTS)?,

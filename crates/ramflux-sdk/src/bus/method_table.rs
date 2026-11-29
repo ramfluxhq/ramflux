@@ -65,7 +65,7 @@ methods! {
     NeedsNetwork(RelaySelected) => Actor: ["object.put", "object.put.finish", "object.delete"];
     NeedsNetwork(AuthorityFromNode) => Actor: ["attachment.enable"];
     LocalFirst(Always) => Actor: ["object.get", "object.get.begin", "username.mutate", "profile.update", "account.reach.set"];
-    LocalRead(Always) => Actor: ["a2i.list_pending", "agent.approval.list", "agent.catalog", "agent.job.list", "agent.job.sessions", "device.pair.status", "device.transfer.status", "notification.items", "push.keyset.get"];
+    LocalRead(Always) => Actor: ["a2i.list_pending", "agent.approval.list", "agent.catalog", "agent.job.list", "agent.job.sessions", "device.pair.compare", "device.pair.status", "device.transfer.status", "notification.items", "push.keyset.get"];
     LocalMutation(Always) => Actor: [
         "account.config.set",
         "account.presence.note",
@@ -379,7 +379,7 @@ mod pairing_tests {
     use super::*;
     #[test]
     fn pairing_status_uses_coordinator_without_ordinary_network() -> Result<(), &'static str> {
-        for name in ["device.pair.status", "device.transfer.status"] {
+        for name in ["device.pair.compare", "device.pair.status", "device.transfer.status"] {
             let method = classify(name).ok_or("missing pairing status route")?;
             assert_eq!(
                 method.route,

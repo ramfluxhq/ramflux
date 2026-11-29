@@ -242,6 +242,26 @@ impl Fences {
         }
         Ok(result)
     }
+    /// Sign-out keeps the locked epoch and its generation fence, and clears this run's engagement.
+    pub(crate) fn sign_out(&self, account: &str) -> Result<Epoch, SdkError> {
+        let mut state = self.state.lock().map_err(|_| locked())?;
+        let epoch = state.accounts.entry(account.into()).or_default();
+        epoch.generation = epoch.generation.checked_add(1).ok_or_else(locked)?;
+        epoch.locked = true;
+        epoch.reason = "sign_out";
+        epoch.deadline = None;
+        epoch.opened = false;
+        let result = epoch.clone();
+        state.observers.retain(|observer| {
+            if let Some(observer) = observer.upgrade() {
+                observer.locked(account);
+                true
+            } else {
+                false
+            }
+        });
+        Ok(result)
+    }
     /// Records that this daemon run authenticated `account`. Absent epochs stay absent:
     /// creating an unlocked epoch here would open a fence that startup never installed.
     pub(crate) fn note_opened(&self, account: &str) -> Result<(), SdkError> {
