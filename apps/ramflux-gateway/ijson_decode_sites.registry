@@ -59,3 +59,4 @@ apps/ramflux-gateway/src/session_push/test_support.rs | serve | 1 | E | excluded
 apps/ramflux-gateway/src/submit_fixtures.rs | signed_submit | 1 | E | excluded=signed submit test fixture decoding; not a received production ingress
 apps/ramflux-gateway/src/session/submission.rs | handle_gateway_own_device_fanout | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 apps/ramflux-gateway/src/session/submission.rs | handle_gateway_submit | 1 | E | excluded=router response decoding; not a received signed-envelope ingress
+apps/ramflux-gateway/src/turn_credentials.rs | decode_credentials | 1 | E | excluded=authenticated mesh TURN credential response outside Envelope/Ack/Nack containment

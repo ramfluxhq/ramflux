@@ -449,7 +449,7 @@ pub(crate) async fn validate_native_frame(
     crate::session_grant::require_live_native(&key, grant, &runtime.branch_public_key, now)?;
     let capability = match frame {
         Frame::OwnDeviceFanout { .. } => "sync",
-        Frame::VoiceLease { .. } => "call",
+        Frame::VoiceLease { .. } | Frame::TurnCredential { .. } => "call",
         Frame::PrekeyPublish { .. }
         | Frame::IdentityRegister { .. }
         | Frame::KeyPackagePublish { .. }
@@ -1074,6 +1074,9 @@ pub(crate) async fn run_gateway_session_loop_until_closed(
                 }
                 ramflux_node_core::GatewayClientFrame::VoiceLease { request } => {
                     crate::voice::handle(&send, &context, &runtime, &request).await?;
+                }
+                ramflux_node_core::GatewayClientFrame::TurnCredential { request } => {
+                    crate::turn_credentials::handle(&send, &context, &runtime, &request).await?;
                 }
                 ramflux_node_core::GatewayClientFrame::Attachment { request } => {
                     crate::attachment::handle(&send, &context, &runtime, &request).await?;

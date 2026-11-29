@@ -602,6 +602,10 @@ pub enum GatewayClientFrame {
     VoiceLease {
         request: Box<ramflux_protocol::VoiceLeaseFrame>,
     },
+    /// Signed empty relay-credential request on the live session.
+    TurnCredential {
+        request: Box<ramflux_protocol::TurnCredentialFrame>,
+    },
     Attachment {
         request: Box<ramflux_protocol::attachment_wire::AttachmentFrame>,
     },
@@ -733,6 +737,10 @@ pub enum GatewayServerFrame {
     },
     VoiceLease {
         response: Box<ramflux_protocol::VoiceLeaseResponse>,
+    },
+    /// TURN REST credentials, or a typed refusal that carries no secret.
+    TurnCredentials {
+        response: Box<ramflux_protocol::TurnCredentialResponse>,
     },
     Attachment {
         response: Box<ramflux_protocol::attachment_wire::AttachmentReplyFrame>,

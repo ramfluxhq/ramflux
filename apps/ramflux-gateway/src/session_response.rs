@@ -33,6 +33,7 @@ pub(crate) fn request_kind(frame: &ramflux_node_core::GatewayClientFrame) -> &'s
         Frame::PushRouteDeregister { .. } => "push_route_deregister",
         Frame::PushRouteTest { .. } => "push_route_test",
         Frame::VoiceLease { .. } => "voice_lease",
+        Frame::TurnCredential { .. } => "turn_credential",
         Frame::Attachment { .. } => "attachment",
         Frame::Open { .. } => "open",
         Frame::Auth { .. } => "auth",
