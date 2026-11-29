@@ -257,14 +257,14 @@ impl Forwarder for AdmittedPeer<'_> {
             self.state,
             self.tls,
             ForwardRequest {
-            node,
-            path,
-            body,
-            deadline,
-            limits: ForwardLimits {
-                reply_bytes: MAX_BODY,
-                capability: ramflux_node_core::ATTACHMENT_RENEWAL_CAPABILITY,
-            },
+                node,
+                path,
+                body,
+                deadline,
+                limits: ForwardLimits {
+                    reply_bytes: MAX_BODY,
+                    capability: ramflux_node_core::ATTACHMENT_RENEWAL_CAPABILITY,
+                },
             },
         )
     }

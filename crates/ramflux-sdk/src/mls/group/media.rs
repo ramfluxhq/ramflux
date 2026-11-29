@@ -150,25 +150,35 @@ pub(super) fn pending(store: &Store, group: &[u8; 32]) -> Result<Vec<PendingMedi
     require_member(&load_group(store, group)?)?;
     let mut out = Vec::new();
     for id in wanted(store, group)? {
-        if let Some(row) = pending_post(store, group, &id)? { out.push(row); }
-        if out.len() == 16 { return Ok(out); }
+        if let Some(row) = pending_post(store, group, &id)? {
+            out.push(row);
+        }
+        if out.len() == 16 {
+            return Ok(out);
+        }
     }
     for post in store.history(group)?.iter().rev().take(16) {
         if post.kind != "attachment" || post.log_seq.is_none() || post.state == "deleted" {
             continue;
         }
         let id = b64_fixed(&post.post_id)?;
-        if !out.iter().any(|row| row.post_id == id) && let Some(row) = pending_post(store, group, &id)? {
+        if !out.iter().any(|row| row.post_id == id)
+            && let Some(row) = pending_post(store, group, &id)?
+        {
             out.push(row);
         }
-        if out.len() == 16 { break; }
+        if out.len() == 16 {
+            break;
+        }
     }
     Ok(out)
 }
 
 pub(super) fn has_pending(store: &Store, group: &[u8; 32]) -> Result<bool, SdkError> {
     for id in wanted(store, group)? {
-        if needs_metadata(store, group, &id)? { return Ok(true); }
+        if needs_metadata(store, group, &id)? {
+            return Ok(true);
+        }
     }
     for post in store.history(group)?.iter().rev().take(16) {
         if post.kind == "attachment"
@@ -196,7 +206,11 @@ pub(super) fn pending_post(
         .map(|row| row.pending))
 }
 
-pub(super) fn needs_metadata(store: &Store, group: &[u8; 32], post: &[u8; 16]) -> Result<bool, SdkError> {
+pub(super) fn needs_metadata(
+    store: &Store,
+    group: &[u8; 32],
+    post: &[u8; 16],
+) -> Result<bool, SdkError> {
     Ok(store.read::<bool>(GUARD, &key(group, post))?.unwrap_or(false)
         && !store.read::<bool>(READY, &key(group, post))?.unwrap_or(false)
         && !store.read::<bool>(FENCED, &key(group, post))?.unwrap_or(false))
@@ -206,7 +220,9 @@ pub(super) fn needs_metadata(store: &Store, group: &[u8; 32], post: &[u8; 16]) -
 pub(super) fn queue(store: &Store, group: &[u8; 32], posts: &[[u8; 16]]) -> Result<(), SdkError> {
     let mut ids = wanted(store, group)?;
     for post in posts.iter().take(200) {
-        if !ids.contains(post) { ids.push(*post); }
+        if !ids.contains(post) {
+            ids.push(*post);
+        }
     }
     let excess = ids.len().saturating_sub(200);
     let ids: Vec<_> = ids.into_iter().skip(excess).collect();
@@ -215,7 +231,9 @@ pub(super) fn queue(store: &Store, group: &[u8; 32], posts: &[[u8; 16]]) -> Resu
 
 fn wanted(store: &Store, group: &[u8; 32]) -> Result<Vec<[u8; 16]>, SdkError> {
     let ids: Vec<[u8; 16]> = store.read(WANTED, group)?.unwrap_or_default();
-    if ids.len() > 200 { return Err(fail("layout_invalid", "metadata queue")); }
+    if ids.len() > 200 {
+        return Err(fail("layout_invalid", "metadata queue"));
+    }
     Ok(ids)
 }
 
@@ -356,9 +374,16 @@ pub(super) fn fence_unpublished(store: &Store, group: &[u8; 32]) -> Result<(), S
     store.put_history(group, &rows)
 }
 
-pub(super) fn fail_post(store: &Store, group: &[u8; 32], post: &[u8; 16], reason: &str) -> Result<(), SdkError> {
+pub(super) fn fail_post(
+    store: &Store,
+    group: &[u8; 32],
+    post: &[u8; 16],
+    reason: &str,
+) -> Result<(), SdkError> {
     let mut rows = store.history(group)?;
-    if let Some(row) = rows.iter_mut().find(|row| row.is_me && row.post_id == b64(post) && row.log_seq.is_none()) {
+    if let Some(row) =
+        rows.iter_mut().find(|row| row.is_me && row.post_id == b64(post) && row.log_seq.is_none())
+    {
         row.state = "failed".into();
         row.send = Some(serde_json::json!({"state":"failed","reason":reason}));
         row.attachments.clear();

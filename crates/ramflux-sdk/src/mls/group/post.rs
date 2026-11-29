@@ -116,9 +116,18 @@ pub(crate) async fn flush_delayed(
             match super::media::payload(parts.store, &group.group_id, &id, group.epoch) {
                 Ok(content) => content,
                 Err(SdkError::Mls { code: "epoch_changed", .. }) => continue,
-                Err(SdkError::Mls { code: code @ ("attachment_expired" | "attachment_revoked" | "layout_invalid"), .. }) => {
+                Err(SdkError::Mls {
+                    code: code @ ("attachment_expired" | "attachment_revoked" | "layout_invalid"),
+                    ..
+                }) => {
                     super::media::fail_post(parts.store, &group.group_id, &id, code)?;
-                    events.push(super::events::post_state_event(&group.group_id, &row.post_id, "failed", json!({"reason":code}), None));
+                    events.push(super::events::post_state_event(
+                        &group.group_id,
+                        &row.post_id,
+                        "failed",
+                        json!({"reason":code}),
+                        None,
+                    ));
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -147,8 +156,16 @@ pub(crate) async fn flush_delayed(
         .await?;
         let quota = super::tokens::quota_view(group, &parts.store.wallet(&group.group_id)?, now_ms);
         let (name, params) = super::json_out::state_value(&state, &quota);
-        events.push(super::events::post_state_event(&group.group_id, &row.post_id, &name, params,
-            match state { SendState::Sent { log_seq } => Some(log_seq), _ => None }));
+        events.push(super::events::post_state_event(
+            &group.group_id,
+            &row.post_id,
+            &name,
+            params,
+            match state {
+                SendState::Sent { log_seq } => Some(log_seq),
+                _ => None,
+            },
+        ));
     }
     Ok(())
 }
@@ -574,7 +591,8 @@ pub(crate) async fn send_tracked(
                 return Err(fail("epoch_changed", "metadata must be resealed"));
             }
             let stored = super::media::remember_outgoing(parts.store, group_id, &draft)?;
-            let content = super::media::payload(parts.store, group_id, &draft.post_id, group.epoch)?;
+            let content =
+                super::media::payload(parts.store, group_id, &draft.post_id, group.epoch)?;
             (KIND_ATTACH, "attachment", content, Vec::new(), stored, None)
         }
     };

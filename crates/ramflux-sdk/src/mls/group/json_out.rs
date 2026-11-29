@@ -548,7 +548,9 @@ impl GroupEngine<'_> {
             {
                 let now = crate::attachment_send::unix_now()?;
                 for file in &mut row.attachments {
-                    if now >= file.expires_at { file.state = "expired".into(); }
+                    if now >= file.expires_at {
+                        file.state = "expired".into();
+                    }
                 }
             }
         }

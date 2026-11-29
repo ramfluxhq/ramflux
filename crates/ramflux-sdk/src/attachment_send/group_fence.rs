@@ -53,7 +53,9 @@ pub(super) fn fence(account: &str, group: &[u8; 32]) {
 pub(super) fn fence_account(account: &str) -> Result<(), Refusal> {
     let mut table = signals().lock().map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
     table.retain(|(owner, _), values| {
-        if owner != account { return true; }
+        if owner != account {
+            return true;
+        }
         for signal in values.iter().filter_map(|value| value.stop.upgrade()) {
             signal.store(true, Ordering::Release);
         }

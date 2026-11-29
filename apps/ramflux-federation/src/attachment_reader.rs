@@ -125,14 +125,14 @@ fn forward_checked(
         context.state,
         &context.router.tls,
         crate::attachment_renewal::ForwardRequest {
-        node: &source,
-        path: ATTACHMENT_READER_PEER_PATH,
-        body: bytes,
-        deadline,
-        limits: crate::attachment_renewal::ForwardLimits {
-            reply_bytes: ATTACHMENT_READER_REPLY_MAX,
-            capability: ATTACHMENT_READER_CAPABILITY,
-        },
+            node: &source,
+            path: ATTACHMENT_READER_PEER_PATH,
+            body: bytes,
+            deadline,
+            limits: crate::attachment_renewal::ForwardLimits {
+                reply_bytes: ATTACHMENT_READER_REPLY_MAX,
+                capability: ATTACHMENT_READER_CAPABILITY,
+            },
         },
     )
     .map_err(|_| Failure::Unavailable)?;

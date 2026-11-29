@@ -30,7 +30,10 @@ pub struct AttachmentRetirementOutbox<'a> {
     account: &'a BornAccount,
 }
 
-enum EvidenceTime { Publication(u64), OpaqueRetirement(u64) }
+enum EvidenceTime {
+    Publication(u64),
+    OpaqueRetirement(u64),
+}
 impl<'a> AttachmentRetirementOutbox<'a> {
     /// # Errors
     /// Refuses mismatched account/database authority or an unbound database path.
@@ -60,7 +63,13 @@ impl<'a> AttachmentRetirementOutbox<'a> {
         source: &RetirementSource<'_>,
         now: u64,
     ) -> Result<(), SdkError> {
-        self.bind_registered_at(message, reference_hash, capability, source, EvidenceTime::Publication(now))
+        self.bind_registered_at(
+            message,
+            reference_hash,
+            capability,
+            source,
+            EvidenceTime::Publication(now),
+        )
     }
 
     /// Bind opaque grant evidence for retirement even after its read lifetime ended.
@@ -72,7 +81,13 @@ impl<'a> AttachmentRetirementOutbox<'a> {
         source: &RetirementSource<'_>,
         now: u64,
     ) -> Result<(), SdkError> {
-        self.bind_registered_at(message, reference_hash, capability, source, EvidenceTime::OpaqueRetirement(now))
+        self.bind_registered_at(
+            message,
+            reference_hash,
+            capability,
+            source,
+            EvidenceTime::OpaqueRetirement(now),
+        )
     }
 
     fn bind_registered_at(
@@ -83,7 +98,9 @@ impl<'a> AttachmentRetirementOutbox<'a> {
         source: &RetirementSource<'_>,
         time: EvidenceTime,
     ) -> Result<(), SdkError> {
-        let now = match time { EvidenceTime::Publication(now) | EvidenceTime::OpaqueRetirement(now) => now };
+        let now = match time {
+            EvidenceTime::Publication(now) | EvidenceTime::OpaqueRetirement(now) => now,
+        };
         self.db.gc_attachment_retirements(now, 64)?;
         let verify_at = if matches!(time, EvidenceTime::OpaqueRetirement(_)) {
             let grant = AttachmentRegistrationReceipt::signed_grant(capability).map_err(refused)?;

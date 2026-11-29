@@ -124,11 +124,21 @@ pub(super) fn bind_native_message(
         for sent in files {
             let signed = AttachmentRegistrationReceipt::signed_grant(sent.capability)
                 .map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?;
-            if signed.grant().object_id != sent.object_id || signed.grant().manifest_hash != sent.manifest_hash
-                || !matches!(signed.grant().audience, ramflux_protocol::large_attachment::AttachmentAudience::OpaqueKey(_))
-            { return Err(SdkError::ReplayMismatch); }
+            if signed.grant().object_id != sent.object_id
+                || signed.grant().manifest_hash != sent.manifest_hash
+                || !matches!(
+                    signed.grant().audience,
+                    ramflux_protocol::large_attachment::AttachmentAudience::OpaqueKey(_)
+                )
+            {
+                return Err(SdkError::ReplayMismatch);
+            }
             let id = encode_hex(&signed.grant().grant_id);
-            let expected_reference = reference_hash(message_id, &encode_hex(&sent.object_id), &encode_hex(&sent.manifest_hash))?;
+            let expected_reference = reference_hash(
+                message_id,
+                &encode_hex(&sent.object_id),
+                &encode_hex(&sent.manifest_hash),
+            )?;
             if !record.files.iter().any(|file| {
                 file.preserve_payload
                     && file.prepare_id == sent.prepare_id

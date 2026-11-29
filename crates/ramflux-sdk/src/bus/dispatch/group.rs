@@ -28,8 +28,9 @@ async fn drive(
     now_ms: u64,
 ) -> Result<Value, SdkError> {
     let account = local_bus_account_mut(state, account_id)?;
-    let network = super::super::method_table::classify(&request.method)
-        .is_some_and(|method| method.class == super::super::method_table::MethodClass::NeedsNetwork);
+    let network = super::super::method_table::classify(&request.method).is_some_and(|method| {
+        method.class == super::super::method_table::MethodClass::NeedsNetwork
+    });
     if request.method == "group.message.delete" {
         let mut slot = None;
         let runtime = account.client.mls_runtime(&mut slot)?;
