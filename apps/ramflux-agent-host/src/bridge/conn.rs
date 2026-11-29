@@ -125,6 +125,7 @@ async fn session(
     journal: &Journal,
     number: &mut u64,
 ) -> Result<()> {
+    journal.files.peer_waiting();
     let stream = connect(&config.socket).await?;
     let (read, mut writer) = stream.into_split();
     let mut reader = BufReader::new(read);
@@ -136,11 +137,11 @@ async fn session(
     let authorization = match config.authorization {
         BridgeAuthorization::Full => "full",
     };
-    request(&mut writer, number, &mut pending, "bridge.hello", json!({"protocol_version":"1","agent_account_id":account,"capabilities":["bridge_v1"],"authorization":authorization}), PendingKind::Hello).await?;
+    request(&mut writer, number, &mut pending, "bridge.hello", json!({"protocol_version":"1","agent_account_id":account,"capabilities":["bridge_v1"],"authorization":authorization,"object_dir":journal.files.objects.path()?}), PendingKind::Hello).await?;
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        partial.set_limit(journal.files.frame_limit());
+        partial.set_limit(attach::Queue::frame_limit());
         tokio::select! {
             completion = file_rx.recv() => {
                 let completion = completion.ok_or(Error::State)?;
@@ -202,6 +203,9 @@ async fn send_input(
         })
         .min_by_key(|(_, turn)| turn.ordinal);
     if let Some((id, turn)) = next {
+        if !attach::input_ready(journal, &id, &turn.request)? {
+            return Ok(());
+        }
         request(writer, number, pending, "inbound.message", turn.request, PendingKind::Input(id))
             .await?;
     }
@@ -318,6 +322,7 @@ async fn response(
             {
                 return Err(Error::EngineRejected);
             }
+            journal.files.peer_hello(&body);
             request(writer, number, pending, "bridge.ping", json!({}), PendingKind::Barrier)
                 .await?;
         }

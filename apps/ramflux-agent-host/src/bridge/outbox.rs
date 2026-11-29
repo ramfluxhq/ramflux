@@ -65,11 +65,7 @@ impl Turn {
     fn output(&mut self, text: String, failure: Option<EngineFailure>) -> Result<()> {
         let index = self.next_output;
         self.next_output = index.checked_add(1).ok_or(Error::Limit)?;
-        self.outputs.push_back(ReplyOutput {
-            index,
-            text,
-            failure,
-        });
+        self.outputs.push_back(ReplyOutput { index, text, failure });
         Ok(())
     }
     pub(super) fn finish(&mut self, code: &str) -> Result<()> {
@@ -83,11 +79,8 @@ impl Turn {
         {
             return Ok(());
         }
-        let failure = if code == "bridge_lost" {
-            EngineFailure::BridgeLost
-        } else {
-            EngineFailure::Rejected
-        };
+        let failure =
+            if code == "bridge_lost" { EngineFailure::BridgeLost } else { EngineFailure::Rejected };
         self.output(String::new(), Some(failure))
     }
 }
@@ -160,8 +153,7 @@ impl State {
     }
     fn prune(&mut self) {
         let now = crate::bus::now_ms();
-        self.retired
-            .retain(|_, old| now.saturating_sub(old.at_ms) < RETENTION_MS);
+        self.retired.retain(|_, old| now.saturating_sub(old.at_ms) < RETENTION_MS);
         self.files.retain(|id, files| {
             files.retained() || self.turns.contains_key(id) || self.retired.contains_key(id)
         });
@@ -177,9 +169,7 @@ impl State {
             .filter_map(|(id, turn)| {
                 let file_index = self.files.get(id).and_then(attach::TurnFiles::next_index);
                 if file_index.is_some_and(|index| {
-                    turn.outputs
-                        .front()
-                        .is_none_or(|output| output.index > index)
+                    turn.outputs.front().is_none_or(|output| output.index > index)
                 }) {
                     return None;
                 }
@@ -225,13 +215,8 @@ impl State {
             }
         }
         self.turns.remove(&id);
-        self.retired.insert(
-            id,
-            Retired {
-                conversation: conversation.into(),
-                at_ms: crate::bus::now_ms(),
-            },
-        );
+        self.retired
+            .insert(id, Retired { conversation: conversation.into(), at_ms: crate::bus::now_ms() });
     }
     fn scope(&self, params: &Value) -> Result<Option<&Turn>> {
         let conversation = wire::field(params, "conversation_id")?;
@@ -251,9 +236,7 @@ impl State {
     pub(super) fn check_file_key(&self, id: &str, key: &str, hash: &str) -> Result<()> {
         if self.receipts.iter().any(|receipt| receipt.key == key)
             || self.files.iter().any(|(known, files)| {
-                files
-                    .reply_hash(key)
-                    .is_some_and(|old| known != id || old != hash)
+                files.reply_hash(key).is_some_and(|old| known != id || old != hash)
             })
         {
             return Err(Error::EngineRejected);
@@ -262,11 +245,7 @@ impl State {
     }
     fn duplicate(&self, params: &Value) -> Result<bool> {
         let key = wire::field(params, "idempotency_key")?;
-        if self
-            .files
-            .values()
-            .any(|files| files.reply_hash(key).is_some())
-        {
+        if self.files.values().any(|files| files.reply_hash(key).is_some()) {
             return Err(Error::EngineRejected);
         }
         let hash = wire::digest(params)?;
@@ -291,17 +270,11 @@ impl State {
             return Ok(());
         }
         self.scope(params)?;
-        let turn = self
-            .turns
-            .get_mut(&reply.turn_id)
-            .ok_or(Error::Unauthorized)?;
+        let turn = self.turns.get_mut(&reply.turn_id).ok_or(Error::Unauthorized)?;
         if turn.terminal
             || turn.conversation != reply.conversation_id
             || reply.idempotency_key.len() > 256
-            || reply
-                .in_reply_to
-                .as_ref()
-                .is_some_and(|target| target != &turn.message)
+            || reply.in_reply_to.as_ref().is_some_and(|target| target != &turn.message)
         {
             return Err(Error::EngineRejected);
         }
@@ -348,16 +321,8 @@ pub(super) struct Journal {
 impl Journal {
     pub(super) fn new(state: State, store: Arc<CheckpointStore>) -> Result<Self> {
         store.save_engine(state.value()?)?;
-        let files = attach::Queue::default();
-        for turn in state.files.values() {
-            files.set_policy(turn.policy)?;
-        }
-        Ok(Self {
-            state: Mutex::new(state),
-            store,
-            fault: Mutex::new(None),
-            files,
-        })
+        let files = attach::Queue::new(attach::Objects::new(store.directory(), &state.account)?);
+        Ok(Self { state: Mutex::new(state), store, fault: Mutex::new(None), files })
     }
     pub(super) fn fail(&self, code: i64) {
         if let Ok(mut fault) = self.fault.lock() {
@@ -366,11 +331,7 @@ impl Journal {
     }
     pub(super) fn healthy(&self) -> Result<()> {
         if let Some(code) = *self.fault.lock().map_err(|_| Error::Storage)? {
-            return Err(if code == 0 {
-                Error::Storage
-            } else {
-                Error::BridgeRefused { code }
-            });
+            return Err(if code == 0 { Error::Storage } else { Error::BridgeRefused { code } });
         }
         Ok(())
     }
@@ -383,9 +344,7 @@ impl Journal {
         let mut next = state.clone();
         next.prune();
         let result = change(&mut next)?;
-        self.store
-            .save_engine(next.value()?)
-            .inspect_err(|_| self.fail(0))?;
+        self.store.save_engine(next.value()?).inspect_err(|_| self.fail(0))?;
         *state = next;
         Ok(result)
     }
@@ -418,6 +377,12 @@ impl Journal {
             };
             let id = wire::field(params, "turn_id")?.to_owned();
             if turn.terminal {
+                return Ok(());
+            }
+            if method == "reply.typing" {
+                if params.get("on").and_then(Value::as_bool).is_none() {
+                    return Err(Error::EngineRejected);
+                }
                 return Ok(());
             }
             if method.starts_with("reply.") {
@@ -455,10 +420,9 @@ impl Journal {
     // text replies consume their replay entry with an empty success result.
     pub(super) fn refuse_reply(&self, params: &Value) -> Result<()> {
         self.update(|state| {
-            if let (Ok(conversation), Ok(id)) = (
-                wire::field(params, "conversation_id"),
-                wire::field(params, "turn_id"),
-            ) && let Some(turn) = state.turns.get_mut(id)
+            if let (Ok(conversation), Ok(id)) =
+                (wire::field(params, "conversation_id"), wire::field(params, "turn_id"))
+                && let Some(turn) = state.turns.get_mut(id)
                 && turn.conversation == conversation
             {
                 if let Some(files) = state.files.get_mut(id) {

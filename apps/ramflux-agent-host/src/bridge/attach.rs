@@ -3,19 +3,21 @@
 
 //! Validated bridge file conversion through the account's existing SDK handles.
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
+#[path = "objects.rs"]
+mod objects;
+pub(in crate::bridge) use objects::Objects;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fmt::Write as _;
 use std::time::Duration;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use zeroize::Zeroizing;
 
 use crate::{AgentBus, Checkpoint, Error, Result, participant};
 
 const CONVERSION_CHUNK: usize = 65_536;
 const NAME_BYTES: usize = 255;
-// Explicit P-4 bridge limits; the SDK may impose a smaller plaintext bound.
-const BRIDGE_FILE_BYTES: u64 = 50 * 1024 * 1024;
+// Control-frame ceiling; object contents never travel inside bridge frames.
 const BRIDGE_FRAME_BYTES: usize = 72 * 1024 * 1024;
 
 /// Effective plaintext limits supplied by the authoritative RF/PRX policy.
@@ -80,10 +82,7 @@ impl Scope<'_> {
             ..Checkpoint::default()
         };
         participant::identity(bus, &mut identity, &self.identity.account_id).await?;
-        if participant::conversation(bus, &identity, self.conversation)
-            .await?
-            .is_none()
-        {
+        if participant::conversation(bus, &identity, self.conversation).await?.is_none() {
             return Err(Error::Unauthorized);
         }
         let message = crate::message_input::read(bus, self.conversation, self.message)
@@ -105,10 +104,7 @@ impl Scope<'_> {
             stage,
         ))
         .map_err(|_| Error::State)?;
-        Ok(ramflux_protocol::hash_base64url(
-            "ramflux.agent.bridge.file.v1",
-            &bytes,
-        ))
+        Ok(ramflux_protocol::hash_base64url("ramflux.agent.bridge.file.v1", &bytes))
     }
 }
 
@@ -118,23 +114,22 @@ pub struct Reply {
     key: String,
     mime: String,
     name: String,
-    bytes: Zeroizing<Vec<u8>>,
+    object_name: String,
+    size: u64,
+    sha256: String,
 }
 
 impl Reply {
-    /// Inspect decoded dimensions before accepting the complete allocation.
-    /// # Errors
-    /// Rejects invalid base64, metadata, content signatures or effective plaintext limits.
     fn decode(params: &Value, policy: Policy) -> Result<Self> {
         const FIELDS: &[&str] = &[
             "conversation_id",
             "turn_id",
-            "bytes_b64",
             "attachment_id",
+            "name",
+            "mime",
             "size",
             "sha256",
-            "mime",
-            "name",
+            "object_name",
             "idempotency_key",
         ];
         let object = params.as_object().ok_or(Error::EngineRejected)?;
@@ -147,81 +142,33 @@ impl Reply {
         if key.len() > 256 {
             return Err(Error::EngineRejected);
         }
-        let attachment = text(params, "attachment_id")?;
-        if attachment.len() > 256 || attachment.chars().any(char::is_control) {
+        let object_name = text(params, "object_name")?;
+        objects::plain_name(object_name)?;
+        if object_name != text(params, "attachment_id")? || object_name.starts_with("rf-") {
             return Err(Error::EngineRejected);
         }
-        let declared = params
-            .get("size")
-            .and_then(Value::as_u64)
-            .ok_or(Error::EngineRejected)?;
-        policy.check([declared])?;
-        let expected = text(params, "sha256")?;
-        if expected.len() != 64
-            || !expected
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        let size = params.get("size").and_then(Value::as_u64).ok_or(Error::EngineRejected)?;
+        policy.check([size])?;
+        let sha256 = text(params, "sha256")?;
+        if sha256.len() != 64
+            || !sha256.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
         {
             return Err(Error::EngineRejected);
         }
         let mime = text(params, "mime")?;
         let name = text(params, "name")?;
         validate_metadata(name, mime)?;
-        let encoded = params
-            .get("bytes_b64")
-            .and_then(Value::as_str)
-            .ok_or(Error::EngineRejected)?;
-        let length = decoded_length(encoded)?;
-        let length_u64 = u64::try_from(length).map_err(|_| Error::Limit)?;
-        policy.check([length_u64])?;
-        if length_u64 != declared {
-            return Err(Error::EngineRejected);
-        }
-        let bytes = Zeroizing::new(
-            STANDARD
-                .decode(encoded)
-                .map_err(|_| Error::EngineRejected)?,
-        );
-        if bytes.len() != length {
-            return Err(Error::EngineRejected);
-        }
-        let mut hasher = Sha256::new();
-        hasher.update(&bytes);
-        if hex_digest(hasher.finish())? != expected {
-            return Err(Error::EngineRejected);
-        }
-        validate_content(mime, &bytes)?;
         Ok(Self {
-            conversation: conversation.to_owned(),
-            turn: turn.to_owned(),
-            key: key.to_owned(),
-            mime: mime.to_owned(),
-            name: name.to_owned(),
-            bytes,
+            conversation: conversation.into(),
+            turn: turn.into(),
+            key: key.into(),
+            mime: mime.into(),
+            name: name.into(),
+            object_name: object_name.into(),
+            size,
+            sha256: sha256.into(),
         })
     }
-}
-
-fn decoded_length(encoded: &str) -> Result<usize> {
-    // Standard padded base64 has no whitespace and at most two trailing '=' bytes.
-    if !encoded.len().is_multiple_of(4) {
-        return Err(Error::EngineRejected);
-    }
-    let padding = encoded
-        .as_bytes()
-        .iter()
-        .rev()
-        .take_while(|byte| **byte == b'=')
-        .count();
-    if padding > 2 {
-        return Err(Error::EngineRejected);
-    }
-    encoded
-        .len()
-        .checked_div(4)
-        .and_then(|n| n.checked_mul(3))
-        .and_then(|n| n.checked_sub(padding))
-        .ok_or(Error::Limit)
 }
 
 fn text<'a>(value: &'a Value, field: &str) -> Result<&'a str> {
@@ -236,9 +183,7 @@ fn validate_metadata(name: &str, mime: &str) -> Result<()> {
     if name.is_empty()
         || name.len() > NAME_BYTES
         || matches!(name, "." | "..")
-        || name
-            .chars()
-            .any(|ch| ch.is_control() || matches!(ch, '/' | '\\'))
+        || name.chars().any(|ch| ch.is_control() || matches!(ch, '/' | '\\'))
         || !matches!(
             mime,
             "image/png"
@@ -262,11 +207,7 @@ fn validate_content(mime: &str, bytes: &[u8]) -> Result<()> {
         "application/octet-stream" => true,
         _ => false,
     };
-    if valid {
-        Ok(())
-    } else {
-        Err(Error::EngineRejected)
-    }
+    if valid { Ok(()) } else { Err(Error::EngineRejected) }
 }
 
 /// A completed SDK prepare; its send must be durably staged before submission.
@@ -280,65 +221,73 @@ pub struct Prepared {
     binding: Binding,
 }
 
+/// A durable SDK handle recorded before the first plaintext chunk is staged.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Preparing {
+    id: String,
+    generation: u64,
+    binding: Binding,
+}
+
+async fn cancel_preparing(
+    bus: &mut impl AgentBus,
+    scope: &Scope<'_>,
+    handle: &Preparing,
+) -> Result<()> {
+    handle.binding.check(scope)?;
+    let operation = scope.operation(&handle.id, "attachment.prepare.cancel")?;
+    bus.request(
+        "attachment.prepare.cancel",
+        json!({"prepare_id":handle.id,"generation":handle.generation}),
+        Some(&operation),
+    )
+    .await?;
+    Ok(())
+}
+
 async fn prepare_reply(
     bus: &mut impl AgentBus,
     scope: &Scope<'_>,
     reply: &Reply,
     policy: Policy,
+    objects: &Objects,
+    on_begin: impl FnOnce(&Preparing) -> Result<()>,
 ) -> Result<Prepared> {
-    policy.check([u64::try_from(reply.bytes.len()).map_err(|_| Error::Limit)?])?;
+    policy.check([reply.size])?;
     if reply.conversation != scope.conversation || reply.turn != scope.turn {
         return Err(Error::Unauthorized);
     }
     scope.revalidate(bus).await?;
-    let operation = scope.operation(&reply.key, "prepare")?;
-    let recipient = participant::conversation(bus, scope.identity, scope.conversation)
-        .await?.ok_or(Error::Unauthorized)?;
-    let mut body = json!({"operation_id":operation,"file_name":reply.name,"mime":reply.mime});
-    let fields = body.as_object_mut().ok_or(Error::State)?;
-    if let Some(group) = recipient.get("group_id").and_then(Value::as_str) {
-        fields.insert("kind".into(), json!("group"));
-        fields.insert("group_id".into(), json!(group));
-    } else {
-        fields.insert("kind".into(), json!("dm"));
-        fields.insert("peer".into(), json!(scope.conversation));
+    let mut input = objects.claim(&reply.object_name, reply.size)?;
+    let result = async {
+        let operation = scope.operation(&reply.key, "prepare")?;
+        let recipient = participant::conversation(bus, scope.identity, scope.conversation).await?.ok_or(Error::Unauthorized)?;
+        let mut body = json!({"operation_id":operation,"file_name":reply.name,"mime":reply.mime});
+        let fields = body.as_object_mut().ok_or(Error::State)?;
+        if let Some(group) = recipient.get("group_id").and_then(Value::as_str) {
+            fields.insert("kind".into(), json!("group")); fields.insert("group_id".into(), json!(group));
+        } else { fields.insert("kind".into(), json!("dm")); fields.insert("peer".into(), json!(scope.conversation)); }
+        let view = bus.request("attachment.prepare.begin", body, Some(&operation)).await?;
+        let prepare_id = text(&view, "prepare_id")?.to_owned();
+        let generation = view.get("generation").and_then(Value::as_u64).ok_or(Error::State)?;
+        let handle = Preparing { id: prepare_id.clone(), generation, binding: Binding::new(scope) };
+        let converted = async {
+            on_begin(&handle)?;
+            fill_prepare(bus, scope, reply, &view, &prepare_id, &mut input.file).await
+        }.await;
+        if converted.as_ref().is_err_and(|error| !retryable(error)) {
+            let _ = cancel_preparing(bus, scope, &handle).await;
+        }
+        converted?;
+        Ok(Prepared { operation: scope.operation(&reply.key, "send")?,
+            body: json!({"conversation_id":scope.conversation,"text":"","prepares":[{"prepare_id":prepare_id}]}),
+            prepare_id, generation, binding: Binding::new(scope) })
+    }.await;
+    if result.as_ref().is_err_and(|error| !retryable(error)) {
+        let _ = objects.remove_pending(&reply.object_name);
     }
-    let result = bus
-        .request(
-            "attachment.prepare.begin",
-            body,
-            Some(&operation),
-        )
-        .await?;
-    let prepare_id = text(&result, "prepare_id")?.to_owned();
-    let generation = result
-        .get("generation")
-        .and_then(Value::as_u64)
-        .ok_or(Error::State)?;
-    let converted = async {
-        fill_prepare(bus, scope, reply, &result, &prepare_id).await?;
-        scope.revalidate(bus).await
-    }
-    .await;
-    if converted.as_ref().is_err_and(|error| !retryable(error)) {
-        let cancel = scope.operation(&reply.key, "cancel")?;
-        let _ = bus
-            .request(
-                "attachment.prepare.cancel",
-                json!({"prepare_id":prepare_id,"generation":generation}),
-                Some(&cancel),
-            )
-            .await;
-    }
-    converted?;
-    Ok(Prepared {
-        operation: scope.operation(&reply.key, "send")?,
-        body: json!({"conversation_id":scope.conversation,"text":"",
-            "prepares":[{"prepare_id":prepare_id}]}),
-        prepare_id,
-        generation,
-        binding: Binding::new(scope),
-    })
+    result
 }
 
 async fn fill_prepare(
@@ -347,48 +296,54 @@ async fn fill_prepare(
     reply: &Reply,
     view: &Value,
     prepare_id: &str,
+    input: &mut tokio::fs::File,
 ) -> Result<()> {
-    let generation = view
-        .get("generation")
-        .and_then(Value::as_u64)
-        .ok_or(Error::State)?;
-    let max_chunk = view
-        .get("max_chunk")
-        .and_then(Value::as_u64)
-        .ok_or(Error::State)?;
-    let chunk_size =
-        usize::try_from(max_chunk.min(CONVERSION_CHUNK as u64)).map_err(|_| Error::Limit)?;
+    let generation = view.get("generation").and_then(Value::as_u64).ok_or(Error::State)?;
+    let max_chunk = view.get("max_chunk").and_then(Value::as_u64).ok_or(Error::State)?;
+    let chunk_size = max_chunk.min(CONVERSION_CHUNK as u64);
     if chunk_size == 0 {
         return Err(Error::State);
     }
+    let mut buffer = Zeroizing::new(vec![0_u8; CONVERSION_CHUNK]);
     let mut digest = ramflux_sdk::PlaintextDigester::new();
+    let mut sha256 = Sha256::new();
+    let mut content = ContentCheck::new(&reply.mime);
     let mut offset = 0_u64;
-    for chunk in reply.bytes.chunks(chunk_size) {
+    while offset < reply.size {
+        let count =
+            usize::try_from((reply.size - offset).min(chunk_size)).map_err(|_| Error::Limit)?;
+        let chunk = buffer.get_mut(..count).ok_or(Error::State)?;
+        input.read_exact(chunk).await.map_err(|_| Error::EngineRejected)?;
+        content.chunk(chunk)?;
+        sha256.update(chunk);
+        digest.update(chunk);
         scope.revalidate(bus).await?;
         let operation = scope.operation(&reply.key, &format!("chunk:{offset}"))?;
         bus.request(
             "attachment.prepare.chunk",
-            json!({
-                "prepare_id":prepare_id,"generation":generation,"offset":offset,
-                "data_base64":ramflux_protocol::encode_base64url(chunk),
-            }),
+            json!({"prepare_id":prepare_id,"generation":generation,
+            "offset":offset,"data_base64":ramflux_protocol::encode_base64url(chunk)}),
             Some(&operation),
         )
         .await?;
-        digest.update(chunk);
         offset = offset
-            .checked_add(u64::try_from(chunk.len()).map_err(|_| Error::Limit)?)
+            .checked_add(u64::try_from(count).map_err(|_| Error::Limit)?)
             .ok_or(Error::Limit)?;
     }
-    let digest = hex_digest(digest.finalize())?;
+    let mut extra = [0_u8; 1];
+    if input.read(&mut extra).await.map_err(|_| Error::EngineRejected)? != 0 {
+        return Err(Error::EngineRejected);
+    }
+    content.finish()?;
+    if hex_digest(sha256.finish())? != reply.sha256 {
+        return Err(Error::EngineRejected);
+    }
     let operation = scope.operation(&reply.key, "finish")?;
     scope.revalidate(bus).await?;
     bus.request(
         "attachment.prepare.finish",
-        json!({
-            "prepare_id":prepare_id,"generation":generation,"plaintext_length":offset,
-            "plaintext_digest":digest,
-        }),
+        json!({"prepare_id":prepare_id,"generation":generation,
+        "plaintext_length":offset,"plaintext_digest":hex_digest(digest.finalize())?}),
         Some(&operation),
     )
     .await?;
@@ -485,18 +440,18 @@ pub struct FetchRequest<'a> {
     pub policy: Policy,
     pub descriptions: &'a [Description],
     pub params: &'a Value,
+    pub object_name: &'a str,
 }
 
 /// File conversion methods use the caller's authenticated account bus.
 pub struct Service {
     account: String,
+    objects: std::sync::Arc<Objects>,
 }
 
 impl Service {
-    pub(in crate::bridge) fn new(account: &str) -> Self {
-        Self {
-            account: account.into(),
-        }
+    pub(in crate::bridge) fn new(account: &str, objects: &std::sync::Arc<Objects>) -> Self {
+        Self { account: account.into(), objects: std::sync::Arc::clone(objects) }
     }
 
     fn authorize(&self, scope: &Scope<'_>) -> Result<()> {
@@ -523,11 +478,7 @@ impl Service {
         }
         scope.revalidate(bus).await?;
         let result = bus
-            .request(
-                "conversation.send",
-                prepared.body.clone(),
-                Some(&prepared.operation),
-            )
+            .request("conversation.send", prepared.body.clone(), Some(&prepared.operation))
             .await?;
         if result.get("delivery_state").and_then(Value::as_str) != Some("submitted") {
             return Err(Error::EngineRejected);
@@ -558,9 +509,9 @@ impl Service {
         Ok(())
     }
 
-    /// Decode one inline reply after complete plaintext admission checks.
+    /// Decode object-reference metadata before claiming or streaming the file.
     /// # Errors
-    /// Rejects reserved fields, malformed base64, unsupported content or effective limits.
+    /// Rejects reserved fields, unsafe object names, unsupported metadata or effective limits.
     pub async fn decode_reply(
         &self,
         bus: &mut impl AgentBus,
@@ -587,9 +538,10 @@ impl Service {
         scope: &Scope<'_>,
         reply: &Reply,
         policy: Policy,
+        on_begin: impl FnOnce(&Preparing) -> Result<()>,
     ) -> Result<Prepared> {
         self.authorize(scope)?;
-        prepare_reply(bus, scope, reply, policy).await
+        prepare_reply(bus, scope, reply, policy, &self.objects, on_begin).await
     }
 
     /// Preflight every source before importing any of the message's files.
@@ -613,10 +565,7 @@ impl Service {
         let mut sources: Vec<Source> = Vec::new();
         for (index, item) in media.iter().enumerate() {
             let source = Source::from_media(item, index)?;
-            if sources
-                .iter()
-                .any(|prior| prior.object_id == source.object_id)
-            {
+            if sources.iter().any(|prior| prior.object_id == source.object_id) {
                 return Err(Error::EngineRejected);
             }
             sources.push(source);
@@ -674,11 +623,7 @@ impl Service {
     ) -> Result<Value> {
         const FIELDS: &[&str] = &["conversation_id", "turn_id", "object_id", "max_bytes"];
         self.authorize(scope)?;
-        let FetchRequest {
-            policy,
-            descriptions,
-            params: request,
-        } = fetch;
+        let FetchRequest { policy, descriptions, params: request, object_name } = fetch;
         if request
             .as_object()
             .is_none_or(|fields| fields.keys().any(|field| !FIELDS.contains(&field.as_str())))
@@ -687,21 +632,15 @@ impl Service {
         {
             return Err(Error::Unauthorized);
         }
-        policy.check(
-            descriptions
-                .iter()
-                .map(|description| description.source.size),
-        )?;
+        policy.check(descriptions.iter().map(|description| description.source.size))?;
         let object = text(request, "object_id")?;
         let description = descriptions
             .iter()
             .find(|entry| entry.source.object_id == object)
             .ok_or(Error::Unauthorized)?;
         description.binding.check(scope)?;
-        let maximum = request
-            .get("max_bytes")
-            .and_then(Value::as_u64)
-            .ok_or(Error::EngineRejected)?;
+        let maximum =
+            request.get("max_bytes").and_then(Value::as_u64).ok_or(Error::EngineRejected)?;
         if description.source.size > maximum {
             return Err(Error::Limit);
         }
@@ -713,24 +652,35 @@ impl Service {
             description.source.size,
         )
         .await?;
-        let (sha256, bytes) = read_ranges(
-            bus,
-            scope,
-            ReadRange {
-                size: description.source.size,
-                import_id: &description.import.id,
-                generation: description.import.generation,
-                mime: &description.source.mime,
-                collect: true,
-            },
-            hasher,
-        )
-        .await?;
-        if sha256 != description.sha256 {
-            return Err(Error::EngineRejected);
+        let mut output = self.objects.create_export(object_name)?;
+        let result = async {
+            let sha256 = read_ranges(
+                bus,
+                scope,
+                ReadRange {
+                    size: description.source.size,
+                    import_id: &description.import.id,
+                    generation: description.import.generation,
+                    mime: &description.source.mime,
+                    destination: Some(&mut output.file),
+                },
+                hasher,
+            )
+            .await?;
+            if sha256 != description.sha256 {
+                return Err(Error::EngineRejected);
+            }
+            output.file.flush().await.map_err(|_| Error::Storage)?;
+            output.file.sync_all().await.map_err(|_| Error::Storage)?;
+            scope.revalidate(bus).await?;
+            self.objects.path()?;
+            Ok(json!({"object_name":object_name}))
         }
-        scope.revalidate(bus).await?;
-        Ok(json!({"bytes_b64":STANDARD.encode(bytes.as_slice()),"mime":description.source.mime}))
+        .await;
+        if result.is_err() {
+            let _ = self.objects.remove_export(object_name, Some(&output.identity));
+        }
+        result
     }
 
     /// Release every retained import when its admitted turn is terminal.
@@ -744,11 +694,8 @@ impl Service {
         cancelled: bool,
     ) -> Result<()> {
         self.authorize(scope)?;
-        let method = if cancelled {
-            "attachment.import.cancel"
-        } else {
-            "attachment.import.finish"
-        };
+        let method =
+            if cancelled { "attachment.import.cancel" } else { "attachment.import.finish" };
         let mut failure = None;
         for description in descriptions {
             if let Err(error) = description.binding.check(scope) {
@@ -759,11 +706,7 @@ impl Service {
             }
             let operation = scope.operation(&description.import.id, method)?;
             if let Err(error) = bus
-                .request(
-                    method,
-                    json!({"import_id":description.import.id}),
-                    Some(&operation),
-                )
+                .request(method, json!({"import_id":description.import.id}), Some(&operation))
                 .await
                 && failure.is_none()
             {
@@ -825,12 +768,9 @@ async fn read_source<H: PlaintextSha256>(
         if view.get("plaintext_length").and_then(Value::as_u64) != Some(source.size) {
             return Err(Error::EngineRejected);
         }
-        let generation = view
-            .get("generation")
-            .and_then(Value::as_u64)
-            .ok_or(Error::State)?;
+        let generation = view.get("generation").and_then(Value::as_u64).ok_or(Error::State)?;
         wait_ready(bus, scope, &import_id, generation, source.size).await?;
-        let (sha256, _) = read_ranges(
+        let sha256 = read_ranges(
             bus,
             scope,
             ReadRange {
@@ -838,7 +778,7 @@ async fn read_source<H: PlaintextSha256>(
                 import_id: &import_id,
                 generation,
                 mime: &source.mime,
-                collect: false,
+                destination: None,
             },
             hasher,
         )
@@ -847,13 +787,7 @@ async fn read_source<H: PlaintextSha256>(
     }
     .await;
     match result {
-        Ok((sha256, generation)) => Ok((
-            sha256,
-            Import {
-                id: import_id,
-                generation,
-            },
-        )),
+        Ok((sha256, generation)) => Ok((sha256, Import { id: import_id, generation })),
         Err(error) => {
             if !retryable(&error) {
                 let operation = scope.operation(&import_id, "attachment.import.cancel")?;
@@ -892,13 +826,8 @@ async fn wait_ready(
 ) -> Result<()> {
     loop {
         scope.revalidate(bus).await?;
-        let view = bus
-            .request(
-                "attachment.import.status",
-                json!({"import_id":import_id}),
-                None,
-            )
-            .await?;
+        let view =
+            bus.request("attachment.import.status", json!({"import_id":import_id}), None).await?;
         if view.get("generation").and_then(Value::as_u64) != Some(generation)
             || view.get("plaintext_length").and_then(Value::as_u64) != Some(size)
         {
@@ -909,10 +838,7 @@ async fn wait_ready(
             "pending" | "range_ready" => {}
             _ => return Err(Error::EngineRejected),
         }
-        let expires = view
-            .get("expires_at")
-            .and_then(Value::as_u64)
-            .ok_or(Error::State)?;
+        let expires = view.get("expires_at").and_then(Value::as_u64).ok_or(Error::State)?;
         if crate::bus::now_ms() / 1000 >= expires {
             return Err(Error::EngineRejected);
         }
@@ -925,7 +851,7 @@ struct ReadRange<'a> {
     import_id: &'a str,
     generation: u64,
     mime: &'a str,
-    collect: bool,
+    destination: Option<&'a mut tokio::fs::File>,
 }
 
 async fn read_ranges<H: PlaintextSha256>(
@@ -933,27 +859,17 @@ async fn read_ranges<H: PlaintextSha256>(
     scope: &Scope<'_>,
     range: ReadRange<'_>,
     mut hasher: H,
-) -> Result<(String, Zeroizing<Vec<u8>>)> {
-    let ReadRange {
-        size,
-        import_id,
-        generation,
-        mime,
-        collect,
-    } = range;
+) -> Result<String> {
+    let ReadRange { size, import_id, generation, mime, mut destination } = range;
     let mut content = ContentCheck::new(mime);
     let mut offset = 0_u64;
-    let mut bytes = Zeroizing::new(Vec::new());
     while offset < size {
         scope.revalidate(bus).await?;
         let maximum = (size - offset).min(CONVERSION_CHUNK as u64);
         let view = bus.request("attachment.import.read", json!({
             "import_id":import_id,"generation":generation,"offset":offset,"max_bytes":maximum,
         }), None).await?;
-        let encoded = view
-            .get("bytes")
-            .and_then(Value::as_str)
-            .ok_or(Error::EngineRejected)?;
+        let encoded = view.get("bytes").and_then(Value::as_str).ok_or(Error::EngineRejected)?;
         if encoded.len() > CONVERSION_CHUNK.div_ceil(3) * 4 {
             return Err(Error::Limit);
         }
@@ -971,14 +887,13 @@ async fn read_ranges<H: PlaintextSha256>(
         }
         content.chunk(&chunk)?;
         hasher.update(&chunk);
-        if collect {
-            bytes.try_reserve(chunk.len()).map_err(|_| Error::Limit)?;
-            bytes.extend_from_slice(&chunk);
+        if let Some(file) = &mut destination {
+            file.write_all(&chunk).await.map_err(|_| Error::Storage)?;
         }
     }
     scope.revalidate(bus).await?;
     content.finish()?;
-    Ok((hex_digest(hasher.finish())?, bytes))
+    hex_digest(hasher.finish())
 }
 
 /// A checkpointed source and the exact SDK prepares accepted from its output stream.
@@ -991,6 +906,7 @@ pub(in crate::bridge) struct TurnFiles {
     revision: u64,
     pub(in crate::bridge) policy: Policy,
     descriptions: Vec<Description>,
+    exports: std::collections::BTreeSet<String>,
     replies: std::collections::BTreeMap<String, FileReply>,
     released: bool,
     pub(in crate::bridge) aborted: bool,
@@ -1003,7 +919,9 @@ pub(in crate::bridge) struct TurnFiles {
 struct FileReply {
     index: usize,
     fingerprint: String,
+    object_name: String,
     prepared: Option<Prepared>,
+    preparing: Option<Preparing>,
     settled: bool,
     rejected: bool,
 }
@@ -1023,11 +941,7 @@ impl TurnFiles {
         self.next_index().is_some()
     }
     pub(in crate::bridge) fn next_index(&self) -> Option<usize> {
-        self.replies
-            .values()
-            .filter(|reply| !reply.settled)
-            .map(|reply| reply.index)
-            .min()
+        self.replies.values().filter(|reply| !reply.settled).map(|reply| reply.index).min()
     }
 
     pub(in crate::bridge) fn abort(&mut self) {
@@ -1035,9 +949,7 @@ impl TurnFiles {
         self.failed = true;
     }
     pub(in crate::bridge) fn reply_hash(&self, key: &str) -> Option<&str> {
-        self.replies
-            .get(key)
-            .map(|reply| reply.fingerprint.as_str())
+        self.replies.get(key).map(|reply| reply.fingerprint.as_str())
     }
     pub(in crate::bridge) fn retained(&self) -> bool {
         !self.released
@@ -1067,29 +979,14 @@ impl PlaintextSha256 for Sha256 {
 }
 
 async fn sdk_policy(bus: &mut impl AgentBus, conversation: &str) -> Result<Policy> {
-    let limits = bus
-        .request(
-            "attachment.limits",
-            json!({"conversation_id":conversation}),
-            None,
-        )
-        .await?;
-    let file_bytes = limits
-        .get("max_file_bytes")
-        .and_then(Value::as_u64)
-        .ok_or(Error::State)?;
+    let limits =
+        bus.request("attachment.limits", json!({"conversation_id":conversation}), None).await?;
+    let file_bytes = limits.get("max_file_bytes").and_then(Value::as_u64).ok_or(Error::State)?;
     // Apply the SDK byte budget to the complete RF message before any transfer.
     // Each reply.attachment is one RF message; PRX has no implicit policy limits.
     let message_bytes = file_bytes;
-    let files = limits
-        .get("max_files")
-        .and_then(Value::as_u64)
-        .ok_or(Error::State)?;
-    Ok(Policy {
-        file_bytes: file_bytes.min(BRIDGE_FILE_BYTES),
-        message_bytes,
-        files,
-    })
+    let files = limits.get("max_files").and_then(Value::as_u64).ok_or(Error::State)?;
+    Ok(Policy { file_bytes, message_bytes, files })
 }
 
 pub(in crate::bridge) async fn admit(
@@ -1102,12 +999,15 @@ pub(in crate::bridge) async fn admit(
     let message = crate::message_input::read(bus, input.conversation_id, input.message_id)
         .await?
         .ok_or(Error::Unauthorized)?;
-    let revision = message
-        .get("revision")
-        .and_then(Value::as_u64)
-        .ok_or(Error::State)?;
+    if message
+        .pointer("/content/message/media")
+        .and_then(Value::as_array)
+        .is_some_and(|media| !media.is_empty())
+    {
+        queue.require_peer()?;
+    }
+    let revision = message.get("revision").and_then(Value::as_u64).ok_or(Error::State)?;
     let policy = sdk_policy(bus, input.conversation_id).await?;
-    queue.set_policy(policy)?;
     let identity = Checkpoint {
         account_id: identity.account_id.clone(),
         principal_id: identity.principal_id.clone(),
@@ -1122,7 +1022,7 @@ pub(in crate::bridge) async fn admit(
         message: input.message_id,
         revision,
     };
-    let descriptions = Service::new(&identity.account_id)
+    let descriptions = Service::new(&identity.account_id, &queue.objects)
         .describe(bus, &scope, policy, Sha256::new)
         .await?;
     Ok(TurnFiles {
@@ -1132,6 +1032,7 @@ pub(in crate::bridge) async fn admit(
         revision,
         policy,
         descriptions,
+        exports: std::collections::BTreeSet::new(),
         replies: std::collections::BTreeMap::new(),
         released: false,
         aborted: false,
@@ -1155,39 +1056,50 @@ struct Work {
 pub(in crate::bridge) struct Queue {
     work: std::sync::Mutex<std::collections::VecDeque<Work>>,
     active: std::sync::Mutex<Option<String>>,
-    frame: std::sync::atomic::AtomicUsize,
+    pub(in crate::bridge) objects: std::sync::Arc<Objects>,
+    peer: std::sync::atomic::AtomicU8,
 }
-impl Default for Queue {
-    fn default() -> Self {
+impl Queue {
+    pub(in crate::bridge) fn new(objects: Objects) -> Self {
         Self {
             work: std::sync::Mutex::new(std::collections::VecDeque::new()),
             active: std::sync::Mutex::new(None),
-            frame: std::sync::atomic::AtomicUsize::new(BRIDGE_FRAME_BYTES),
+            objects: std::sync::Arc::new(objects),
+            peer: std::sync::atomic::AtomicU8::new(0),
         }
     }
 }
 impl Queue {
-    pub(in crate::bridge) fn set_policy(&self, policy: Policy) -> Result<()> {
-        if policy.file_bytes > BRIDGE_FILE_BYTES {
-            return Err(Error::Limit);
-        }
-        self.frame
-            .store(BRIDGE_FRAME_BYTES, std::sync::atomic::Ordering::Relaxed);
-        Ok(())
+    pub(in crate::bridge) fn peer_waiting(&self) {
+        self.peer.store(0, std::sync::atomic::Ordering::Release);
     }
-    pub(in crate::bridge) fn frame_limit(&self) -> usize {
-        self.frame.load(std::sync::atomic::Ordering::Relaxed)
+    pub(in crate::bridge) fn peer_hello(&self, body: &Value) {
+        let supported = body.get("capabilities").and_then(Value::as_array).is_some_and(|caps| {
+            ["bridge_reply_attachment_v1", "bridge_attachment_verify_v1", "bridge_object_ref_v1"]
+                .iter()
+                .all(|required| caps.iter().any(|value| value.as_str() == Some(*required)))
+        });
+        self.peer.store(if supported { 1 } else { 2 }, std::sync::atomic::Ordering::Release);
+    }
+    fn require_peer(&self) -> Result<()> {
+        match self.peer.load(std::sync::atomic::Ordering::Acquire) {
+            0 => Err(Error::Bus),
+            1 => Ok(()),
+            2 => Err(Error::EngineRejected),
+            _ => Err(Error::State),
+        }
+    }
+    pub(in crate::bridge) fn frame_limit() -> usize {
+        BRIDGE_FRAME_BYTES
     }
     pub(in crate::bridge) fn busy(&self, turn: &str) -> Result<bool> {
-        Ok(
-            self.active.lock().map_err(|_| Error::Storage)?.as_deref() == Some(turn)
-                || self
-                    .work
-                    .lock()
-                    .map_err(|_| Error::Storage)?
-                    .iter()
-                    .any(|work| work.params.get("turn_id").and_then(Value::as_str) == Some(turn)),
-        )
+        Ok(self.active.lock().map_err(|_| Error::Storage)?.as_deref() == Some(turn)
+            || self
+                .work
+                .lock()
+                .map_err(|_| Error::Storage)?
+                .iter()
+                .any(|work| work.params.get("turn_id").and_then(Value::as_str) == Some(turn)))
     }
     pub(in crate::bridge) fn enqueue(
         &self,
@@ -1200,12 +1112,7 @@ impl Queue {
         if !work.is_empty() {
             return Err(Error::Limit);
         }
-        work.push_back(Work {
-            id,
-            method: method.into(),
-            params,
-            response,
-        });
+        work.push_back(Work { id, method: method.into(), params, response });
         Ok(())
     }
 }
@@ -1215,12 +1122,7 @@ pub(in crate::bridge) async fn drive(
     bus: &mut impl AgentBus,
     journal: &super::super::outbox::Journal,
 ) -> Result<()> {
-    let work = journal
-        .files
-        .work
-        .lock()
-        .map_err(|_| Error::Storage)?
-        .pop_front();
+    let work = journal.files.work.lock().map_err(|_| Error::Storage)?.pop_front();
     if let Some(work) = work {
         let turn = text(&work.params, "turn_id").map(str::to_owned);
         *journal.files.active.lock().map_err(|_| Error::Storage)? = turn.ok();
@@ -1252,13 +1154,7 @@ pub(in crate::bridge) async fn drive(
         };
         // A lost reader leaves the prepared operation in the journal; PRX replay obtains
         // its existing receipt rather than preparing/sending a second RF message.
-        let _ = work
-            .response
-            .send(Completion {
-                id: work.id,
-                result,
-            })
-            .await;
+        let _ = work.response.send(Completion { id: work.id, result }).await;
         if let Some(error) = fatal {
             return Err(error);
         }
@@ -1285,9 +1181,22 @@ async fn process(
     if files.aborted || files.released || !state.turns.contains_key(turn) {
         return Err(Error::Unauthorized);
     }
+    journal.files.require_peer()?;
     let scope = files.scope(turn);
-    let service = Service::new(&files.identity.account_id);
+    let service = Service::new(&files.identity.account_id, &journal.files.objects);
     let policy = sdk_policy(bus, &files.conversation).await?;
+    let object_name = Objects::fresh_name()?;
+    journal.update(|state| {
+        if !state.turns.contains_key(turn) {
+            return Err(Error::Unauthorized);
+        }
+        let files = state.files.get_mut(turn).ok_or(Error::State)?;
+        if files.aborted {
+            return Err(Error::Unauthorized);
+        }
+        files.exports.insert(object_name.clone());
+        Ok(())
+    })?;
     service
         .fetch(
             bus,
@@ -1296,6 +1205,7 @@ async fn process(
                 policy,
                 descriptions: &files.descriptions,
                 params,
+                object_name: &object_name,
             },
             Sha256::new(),
         )
@@ -1318,23 +1228,35 @@ async fn receive_reply(
             return Err(Error::EngineRejected);
         }
         if old.settled || old.prepared.is_some() {
-            return if !old.rejected && old.prepared.is_some() {
-                Ok(json!({}))
-            } else {
-                Err(Error::EngineRejected)
-            };
+            if old.rejected || old.prepared.is_none() {
+                return Err(Error::EngineRejected);
+            }
+            journal.files.objects.remove_export(&old.object_name, None)?;
+            return Ok(json!({}));
         }
     }
     if files.aborted || !journal.snapshot()?.turns.contains_key(turn) {
         return Err(Error::Unauthorized);
     }
+    journal.files.require_peer()?;
     let policy = sdk_policy(bus, &files.conversation).await?;
-    journal.files.set_policy(policy)?;
     let scope = files.scope(turn);
-    let service = Service::new(&files.identity.account_id);
+    let service = Service::new(&files.identity.account_id, &journal.files.objects);
     let prepared = async {
         let reply = service.decode_reply(bus, &scope, params, policy).await?;
-        service.prepare_reply(bus, &scope, &reply, policy).await
+        service
+            .prepare_reply(bus, &scope, &reply, policy, |handle| {
+                journal.update(|state| {
+                    let reply = state
+                        .files
+                        .get_mut(turn)
+                        .and_then(|files| files.replies.get_mut(key))
+                        .ok_or(Error::State)?;
+                    reply.preparing = Some(handle.clone());
+                    Ok(())
+                })
+            })
+            .await
     }
     .await;
     let prepared = match prepared {
@@ -1346,17 +1268,14 @@ async fn receive_reply(
         }
     };
     let commit = journal.update(|state| {
-        state
-            .turns
-            .get_mut(turn)
-            .ok_or(Error::Unauthorized)?
-            .saw_final = true;
+        state.turns.get_mut(turn).ok_or(Error::Unauthorized)?.saw_final = true;
         let files = state.files.get_mut(turn).ok_or(Error::State)?;
         if files.aborted {
             return Err(Error::Unauthorized);
         }
         let reply = files.replies.get_mut(key).ok_or(Error::State)?;
         reply.prepared = Some(prepared.clone());
+        reply.preparing = None;
         Ok(())
     });
     if let Err(error) = commit {
@@ -1365,6 +1284,10 @@ async fn receive_reply(
         }
         return Err(error);
     }
+    journal
+        .files
+        .objects
+        .remove_pending(&files.replies.get(key).ok_or(Error::State)?.object_name)?;
     Ok(json!({}))
 }
 
@@ -1390,12 +1313,9 @@ async fn settle(bus: &mut impl AgentBus, journal: &super::super::outbox::Journal
     let snapshot = journal.snapshot()?;
     for (id, files) in &snapshot.files {
         let scope = files.scope(id);
-        let service = Service::new(&files.identity.account_id);
-        let mut replies: Vec<_> = files
-            .replies
-            .iter()
-            .filter(|(_, reply)| !reply.settled)
-            .collect();
+        let service = Service::new(&files.identity.account_id, &journal.files.objects);
+        let mut replies: Vec<_> =
+            files.replies.iter().filter(|(_, reply)| !reply.settled).collect();
         replies.sort_by_key(|(_, reply)| reply.index);
         for (key, reply) in replies {
             let current = journal.snapshot()?;
@@ -1422,8 +1342,9 @@ async fn settle(bus: &mut impl AgentBus, journal: &super::super::outbox::Journal
                 }
                 break;
             };
-            let active = current.turns.contains_key(id)
-                && current.files.get(id).is_some_and(|files| !files.aborted);
+            // A durably accepted output belongs to the host pipeline. Model-turn
+            // failure does not revoke it; RF identity/source fences still do.
+            let active = current.turns.contains_key(id);
             let result = if active {
                 service.send_prepared(bus, &scope, prepared).await
             } else {
@@ -1461,13 +1382,21 @@ async fn release_terminal(
         if !terminal || files.released || files.pending() || journal.files.busy(id)? {
             continue;
         }
-        let service = Service::new(&files.identity.account_id);
-        service
-            .release(bus, &files.scope(id), &files.descriptions, files.aborted)
-            .await?;
+        let service = Service::new(&files.identity.account_id, &journal.files.objects);
+        service.release(bus, &files.scope(id), &files.descriptions, files.aborted).await?;
+        for name in &files.exports {
+            journal.files.objects.remove_export(name, None)?;
+        }
+        for reply in files.replies.values() {
+            if let Some(handle) = &reply.preparing {
+                cancel_preparing(bus, &files.scope(id), handle).await?;
+            }
+            journal.files.objects.remove_pending(&reply.object_name)?;
+        }
         journal.update(|state| {
             let files = state.files.get_mut(id).ok_or(Error::State)?;
             files.released = true;
+            files.exports.clear();
             files.descriptions.clear();
             Ok(())
         })?;
@@ -1497,16 +1426,23 @@ pub(in crate::bridge) fn dispatch(
         return Ok(false);
     };
     let params = frame.params.take().ok_or(Error::EngineRejected)?;
-    let scope =
-        json!({"conversation_id":params.get("conversation_id"),"turn_id":params.get("turn_id"),"idempotency_key":params.get("idempotency_key")});
+    let scope = json!({"conversation_id":params.get("conversation_id"),"turn_id":params.get("turn_id"),"idempotency_key":params.get("idempotency_key")});
     if method == "reply.attachment" {
         match reserve(journal, &params) {
             Ok(false) => {
+                let result = journal
+                    .files
+                    .objects
+                    .remove_export(text(&params, "object_name")?, None)
+                    .map(|()| json!({}));
+                if let Err(error) = &result
+                    && !retryable(error)
+                    && !error.stops_host()
+                {
+                    notice_output(journal, &scope, failure(error))?;
+                }
                 response
-                    .try_send(Completion {
-                        id: frame.id.clone(),
-                        result: Ok(json!({})),
-                    })
+                    .try_send(Completion { id: frame.id.clone(), result })
                     .map_err(|_| Error::EngineUnavailable)?;
                 return Ok(true);
             }
@@ -1519,19 +1455,13 @@ pub(in crate::bridge) fn dispatch(
                     notice_output(journal, &scope, failure(&error))?;
                 }
                 response
-                    .try_send(Completion {
-                        id: frame.id.clone(),
-                        result: Err(error),
-                    })
+                    .try_send(Completion { id: frame.id.clone(), result: Err(error) })
                     .map_err(|_| Error::EngineUnavailable)?;
                 return Ok(true);
             }
         }
     }
-    if let Err(error) = journal
-        .files
-        .enqueue(frame.id.clone(), method, params, response.clone())
-    {
+    if let Err(error) = journal.files.enqueue(frame.id.clone(), method, params, response.clone()) {
         let result = if method == "reply.attachment" {
             refuse_output(journal, &scope, Some(crate::EngineFailure::Busy))?;
             Err(error)
@@ -1540,10 +1470,7 @@ pub(in crate::bridge) fn dispatch(
             Err(error)
         };
         response
-            .try_send(Completion {
-                id: frame.id.clone(),
-                result,
-            })
+            .try_send(Completion { id: frame.id.clone(), result })
             .map_err(|_| Error::EngineUnavailable)?;
     }
     Ok(true)
@@ -1556,8 +1483,22 @@ fn reserve(journal: &super::super::outbox::Journal, params: &Value) -> Result<bo
     if key.len() > 256 {
         return Err(Error::EngineRejected);
     }
-    let fingerprint = super::super::wire::digest(params)?;
+    let object_name = text(params, "object_name")?;
+    objects::plain_name(object_name)?;
+    if object_name != text(params, "attachment_id")? || object_name.starts_with("rf-") {
+        return Err(Error::EngineRejected);
+    }
     journal.update(|state| {
+        if state.files.iter().any(|(owner, files)| {
+            files.replies.iter().any(|(old_key, reply)| {
+                reply.object_name == object_name && (owner != id || old_key != key)
+            })
+        }) {
+            return Err(Error::EngineRejected);
+        }
+        let policy = state.files.get(id).ok_or(Error::Unauthorized)?.policy;
+        Reply::decode(params, policy)?;
+        let fingerprint = super::super::wire::digest(params)?;
         state.check_file_key(id, key, &fingerprint)?;
         let files = state.files.get_mut(id).ok_or(Error::Unauthorized)?;
         if text(params, "conversation_id")? != files.conversation {
@@ -1586,7 +1527,9 @@ fn reserve(journal: &super::super::outbox::Journal, params: &Value) -> Result<bo
             FileReply {
                 index,
                 fingerprint,
+                object_name: object_name.into(),
                 prepared: None,
+                preparing: None,
                 settled: false,
                 rejected: false,
             },
@@ -1602,11 +1545,7 @@ struct ContentCheck<'a> {
 }
 impl<'a> ContentCheck<'a> {
     fn new(mime: &'a str) -> Self {
-        Self {
-            mime,
-            first: true,
-            tail: Zeroizing::new(Vec::new()),
-        }
+        Self { mime, first: true, tail: Zeroizing::new(Vec::new()) }
     }
     fn chunk(&mut self, bytes: &[u8]) -> Result<()> {
         if self.first && self.mime != "text/plain" {
@@ -1614,9 +1553,7 @@ impl<'a> ContentCheck<'a> {
         }
         self.first = false;
         if self.mime == "text/plain" {
-            self.tail
-                .try_reserve(bytes.len())
-                .map_err(|_| Error::Limit)?;
+            self.tail.try_reserve(bytes.len()).map_err(|_| Error::Limit)?;
             self.tail.extend_from_slice(bytes);
             let consumed = match std::str::from_utf8(&self.tail) {
                 Ok(_) => self.tail.len(),
@@ -1649,12 +1586,7 @@ fn refuse_fetch(
     else {
         return Ok(());
     };
-    if journal
-        .snapshot()?
-        .files
-        .get(id)
-        .is_some_and(|files| files.conversation == conversation)
-    {
+    if journal.snapshot()?.files.get(id).is_some_and(|files| files.conversation == conversation) {
         reject(journal, id, reason)?;
     }
     Ok(())
@@ -1668,15 +1600,29 @@ pub(in crate::bridge) fn failure(error: &Error) -> Option<crate::EngineFailure> 
     }
 }
 
-
 // A rejected output is one RF message, not a failure of the other registered files.
-fn refuse_output(journal: &super::super::outbox::Journal, params: &Value, reason: Option<crate::EngineFailure>) -> Result<()> {
-    let (Ok(id), Ok(conversation)) = (text(params, "turn_id"), text(params, "conversation_id")) else { return Ok(()); };
+fn refuse_output(
+    journal: &super::super::outbox::Journal,
+    params: &Value,
+    reason: Option<crate::EngineFailure>,
+) -> Result<()> {
+    let (Ok(id), Ok(conversation)) = (text(params, "turn_id"), text(params, "conversation_id"))
+    else {
+        return Ok(());
+    };
     let known = journal.update(|state| {
-        let Some(files) = state.files.get_mut(id).filter(|files| files.conversation == conversation) else { return Ok(true); };
+        let Some(files) =
+            state.files.get_mut(id).filter(|files| files.conversation == conversation)
+        else {
+            return Ok(true);
+        };
         let key = text(params, "idempotency_key").ok();
-        let Some(reply) = key.and_then(|key| files.replies.get_mut(key)) else { return Ok(false); };
-        if reply.rejected || reply.settled { return Ok(true); }
+        let Some(reply) = key.and_then(|key| files.replies.get_mut(key)) else {
+            return Ok(false);
+        };
+        if reply.rejected || reply.settled {
+            return Ok(true);
+        }
         reply.rejected = true;
         reply.settled = true;
         if let (Some(turn), Some(reason)) = (state.turns.get_mut(id), reason.clone()) {
@@ -1684,25 +1630,53 @@ fn refuse_output(journal: &super::super::outbox::Journal, params: &Value, reason
         }
         Ok(true)
     })?;
-    if !known { notice_output(journal, params, reason)?; }
+    if !known {
+        notice_output(journal, params, reason)?;
+    }
     Ok(())
 }
 
-fn notice_output(journal: &super::super::outbox::Journal, params: &Value, reason: Option<crate::EngineFailure>) -> Result<()> {
-    let (Ok(id), Ok(conversation), Some(reason)) = (text(params, "turn_id"), text(params, "conversation_id"), reason) else { return Ok(()); };
+fn notice_output(
+    journal: &super::super::outbox::Journal,
+    params: &Value,
+    reason: Option<crate::EngineFailure>,
+) -> Result<()> {
+    let (Ok(id), Ok(conversation), Some(reason)) =
+        (text(params, "turn_id"), text(params, "conversation_id"), reason)
+    else {
+        return Ok(());
+    };
     let notice = super::super::wire::digest(params)?;
     journal.update(|state| {
-        let Some(files) = state.files.get_mut(id).filter(|files| files.conversation == conversation) else { return Ok(()); };
-        if text(params, "idempotency_key").ok().and_then(|key| files.replies.get(key)).is_some_and(|reply| reply.rejected)
-            || !files.notices.insert(notice) { return Ok(()); }
-        if let Some(turn) = state.turns.get_mut(id) { turn.attachment_notice(reason)?; }
+        let Some(files) =
+            state.files.get_mut(id).filter(|files| files.conversation == conversation)
+        else {
+            return Ok(());
+        };
+        if text(params, "idempotency_key")
+            .ok()
+            .and_then(|key| files.replies.get(key))
+            .is_some_and(|reply| reply.rejected)
+            || !files.notices.insert(notice)
+        {
+            return Ok(());
+        }
+        if let Some(turn) = state.turns.get_mut(id) {
+            turn.attachment_notice(reason)?;
+        }
         Ok(())
     })
 }
 
-pub(in crate::bridge) fn refuse_oversized(journal: &super::super::outbox::Journal, frame: &super::super::wire_drain::Envelope) -> Result<()> {
-    let scope = json!({"conversation_id":frame.params.conversation_id,"turn_id":frame.params.turn_id});
-    if frame.method != "reply.attachment" { return journal.refuse_reply(&scope); }
+pub(in crate::bridge) fn refuse_oversized(
+    journal: &super::super::outbox::Journal,
+    frame: &super::super::wire_drain::Envelope,
+) -> Result<()> {
+    let scope =
+        json!({"conversation_id":frame.params.conversation_id,"turn_id":frame.params.turn_id});
+    if frame.method != "reply.attachment" {
+        return journal.refuse_reply(&scope);
+    }
     let mut hash = Sha256::new();
     match &frame.id {
         super::super::wire::Id::String(id) => hash.update(id.as_bytes()),
@@ -1712,4 +1686,22 @@ pub(in crate::bridge) fn refuse_oversized(journal: &super::super::outbox::Journa
     let params = json!({"conversation_id":frame.params.conversation_id,"turn_id":frame.params.turn_id,
         "idempotency_key":format!("oversize:{}",hex_digest(hash.finish())?)});
     notice_output(journal, &params, Some(crate::EngineFailure::AttachmentTooLarge))
+}
+
+pub(in crate::bridge) fn input_ready(
+    journal: &super::super::outbox::Journal,
+    id: &str,
+    request: &Value,
+) -> Result<bool> {
+    if request.get("attachments").and_then(Value::as_array).is_none_or(Vec::is_empty) {
+        return Ok(true);
+    }
+    match journal.files.require_peer() {
+        Ok(()) => Ok(true),
+        Err(Error::Bus) => Err(Error::Bus),
+        Err(_) => {
+            reject(journal, id, Some(crate::EngineFailure::AttachmentInvalid))?;
+            Ok(false)
+        }
+    }
 }

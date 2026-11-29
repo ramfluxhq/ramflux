@@ -27,9 +27,10 @@ pub struct BridgeEngine {
 }
 impl BridgeEngine {
     /// Conversion service for the authenticated attachment dispatch adapter.
-    #[must_use]
-    pub fn attachment_service(&self) -> attach::Service {
-        attach::Service::new(&self.account)
+    /// # Errors
+    /// Returns a startup error until the account checkpoint is attached.
+    pub fn attachment_service(&self) -> Result<attach::Service> {
+        Ok(attach::Service::new(&self.account, &self.journal()?.files.objects))
     }
 
     /// # Errors

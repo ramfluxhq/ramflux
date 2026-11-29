@@ -152,8 +152,8 @@ access, locking the account, or revoking the local device cancels jobs, best-eff
 PRX decisions, and removes local session mappings. PRX's console API exposes no session deletion
 endpoint, so remote console history remains under PRX's retention policy.
 
-PRX `[IMAGE:path]` markers are removed from text replies and no attachment is sent in this release.
-Attachment transfer and externally streamed turns are not available. PRX network
+The HTTP dialogue engine removes PRX `[IMAGE:path]` markers and does not transfer attachments;
+use the bridge engine below for file messages. Externally streamed HTTP turns are not available. PRX network
 failures are silent with one log per 60-second window. A message whose submission fails while PRX
 is unavailable is dropped after the host advances its cursor; it is not retried automatically.
 Other terminal failures produce one short typed reply. The owner-only token file is read at
@@ -314,7 +314,7 @@ providers; checkpoints are provider/account bound and are not migrated.
   "account_id": "agent-account",
   "engine": {
     "bridge": {
-      "socket": "/private/prx/ramflux/run/ramflux.sock",
+      "socket": "/private/prx/ramflux/run/1fa0429b4a4fd26bd77a36a638473e76cf34d9bfb731173231a6e9c7608d6748.sock",
       "authorization": "full"
     }
   },
@@ -323,16 +323,17 @@ providers; checkpoints are provider/account bound and are not migrated.
 }
 ```
 
-PRX listens; the host connects as the same Unix user. The bridge socket must be
+PRX listens at `<workspace>/ramflux/run/<sha256_hex(UTF-8 account_id)>.sock`;
+the example uses the hash of `agent-account`. The host connects as the same Unix user. The bridge socket must be
 owner-only and its immediate parent must be an owner-only directory; symlinks are
 rejected. A second-connection refusal stops the host instead of taking over a slot.
 The host sends protocol version 1 and `authorization: full`; PRX operator policy can
 still constrain effective autonomy. Configuration credentials and RF identity stay
 on their existing provisioning paths.
 
-This first bridge unit supports direct text messages and one account per process.
+This bridge unit supports direct text and file messages with one account per process.
 It sends authenticated sender identifiers and leaves media marker prefixes as inert
-text. Groups, files, rich surfaces, progress projection and approval grants are not
+text. Groups, rich surfaces, progress projection and approval grants are not
 supported by this engine yet. Unexpected approval requests are denied. Management
 continues to use the existing HTTP APIs; this engine does not launch another HTTP
 conversation path or mirror bridge conversations through the HTTP sync task.
@@ -341,8 +342,28 @@ PRX owns the per-conversation queue and its turn clock. The host has no model-tu
 timer or per-conversation busy rejection for bridge turns; local admission can apply
 backpressure at `max_pending_turns` or the 8 MiB engine-journal quota. Input/reply
 text is bounded by the SDK message limit (256 KiB), not the HTTP engine's former
-16 KiB limit. JSON escaping is budgeted separately for text-only frames. The entire
-private checkpoint is capped at 64 MiB including exact device-delivery bodies.
+16 KiB limit. Bridge frame lines are capped at 72 MiB. The entire private checkpoint
+is capped at 64 MiB including exact device-delivery bodies.
+
+Files require PRX's `bridge_reply_attachment_v1`, `bridge_attachment_verify_v1`
+and `bridge_object_ref_v1` capabilities. The host creates an account-private 0700
+object directory next to its checkpoint and advertises its absolute `object_dir`
+in hello. Attachment frames carry only a single-segment `object_name`, equal to
+the outbound `attachment_id`; paths and inline file bytes are rejected. The host
+opens regular files without following symlinks, verifies their owner and size,
+and claims them into private staging before streaming SHA-256 verification and SDK
+preparation in chunks of at most 64 KiB. Inbound fetches export 0600 files into the
+advertised directory and return `{object_name}`. PRX verifies and deletes these
+exports; terminal cleanup removes retained objects and releases SDK handles.
+
+The SDK's `attachment.limits` bounds file bytes, complete input message bytes and
+file count before importing any input. Reference mode adds no PRX file-size cap.
+PRX v1 can store inbound files above 50 MiB but its agent tools cannot read their
+contents. File-only messages are valid. The host validates safe display basenames
+and MIME signatures. The journal stores descriptors, receipts and prepare metadata.
+Each invalid output gets an RPC error and one visible attachment-not-delivered note;
+later registered files can still be delivered. Revoked or erased sources cannot send
+new files. Socket reading remains independent of SDK conversion and delivery.
 
 The independent socket task journals reply segments before ACK, even while RFD
 requests are blocked. Final replies transfer atomically from the engine journal to
@@ -350,10 +371,8 @@ the existing exact write-ahead RF output; restarts preserve operation IDs and by
 Accepted inputs are not resubmitted; uncertain input acknowledgements reuse the same
 message/turn/idempotency identity. Reconnect uses 1, 2, 4, 8, 16, 32, then 60 seconds.
 
-The current PRX protocol keeps only 128 unacknowledged reply frames and loses them
-on a PRX restart. Bytes already received are durable in the host checkpoint; bytes
-lost by PRX cannot be reconstructed by the host. A disconnected started turn without
-a replayed final result produces a typed `bridge_lost` failure, without rerunning an
-acknowledged input. The host retains the existing 10-second peer ACK requirement
-until PRX changes it. Real-provider and client acceptance must be measured separately
-from the fake-peer unit fixtures.
+PRX retains unacknowledged replies across restarts with the same request IDs and
+idempotency keys. Host receipts and SDK operation IDs preserve accepted file sends.
+A disconnected started turn without a replayed final result is closed locally without
+rerunning acknowledged input. Real-provider and client acceptance must be measured
+separately from the fake-peer unit fixtures.
