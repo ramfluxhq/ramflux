@@ -255,7 +255,7 @@ impl Fences {
     }
     /// Sign-out keeps the locked epoch and its generation fence, and clears this run's engagement.
     pub(crate) fn sign_out(&self, account: &str) -> Result<Epoch, SdkError> {
-        let mut state = self.state.lock().map_err(|_| locked())?;
+        let mut state = self.state.lock();
         let epoch = state.accounts.entry(account.into()).or_default();
         epoch.generation = epoch.generation.checked_add(1).ok_or_else(locked)?;
         epoch.locked = true;
