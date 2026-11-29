@@ -1678,6 +1678,11 @@ fn drain_admitted_strangers(client: &RamfluxClient) -> Result<(), SdkError> {
 
 /// Unlock tick. `NotYetAvailable` does not fail the unlock. The caller logs anything else.
 pub(crate) async fn on_unlock(account: &mut LocalBusAccountState) -> Result<(), SdkError> {
+    // Unlock can install a native account before its writer attaches the connection channel.
+    // The writer's MLS tick resumes this work after it can prepare native networking.
+    if account.native_setup.is_some() && account.connection_work.is_none() {
+        return Ok(());
+    }
     note_recovery_if_marked(account);
     drain_admitted_strangers(&account.client)?;
     let mut engine = match account.session_client().await {
