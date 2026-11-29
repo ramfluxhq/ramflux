@@ -29,6 +29,7 @@ enum PendingKind {
     Ping,
     Input(String),
     Cancel,
+    Relay(String),
     Lifecycle { key: String, deletes: bool },
 }
 struct Pending {
@@ -202,6 +203,9 @@ async fn session(
                 if ready && pending.len() < 16 {
                     send_lifecycle(&mut writer, number, &mut pending, journal).await?;
                 }
+                if ready && pending.len() < 16 {
+                    send_outbound(&mut writer, number, &mut pending, journal).await?;
+                }
                 if ready && last_ping.elapsed() >= Duration::from_secs(10) && pending.len() < 16 {
                     request(&mut writer, number, &mut pending, "bridge.ping", json!({}), PendingKind::Ping).await?;
                     last_ping = Instant::now();
@@ -266,6 +270,15 @@ async fn send_lifecycle(
         .await?;
     }
     Ok(())
+}
+async fn send_outbound(
+    writer: &mut OwnedWriteHalf,
+    number: &mut u64,
+    pending: &mut BTreeMap<String, Pending>,
+    journal: &Journal,
+) -> Result<()> {
+    let Some((key, method, params)) = journal.next_outbound()? else { return Ok(()) };
+    request(writer, number, pending, &method, params, PendingKind::Relay(key)).await
 }
 fn reject_input(journal: &Journal, id: &str) -> Result<()> {
     journal.update(|state| {
@@ -373,6 +386,7 @@ async fn response(
         {
             reject_input(journal, turn)?;
         }
+        if let PendingKind::Relay(key) = &item.kind { journal.settle_outbound(key, None)?; return Ok(false); }
         return Err(Error::EngineUnavailable);
     }
     let body = frame.result.ok_or(Error::EngineRejected)?;
@@ -430,6 +444,10 @@ async fn response(
                 }
                 Ok(())
             })?;
+        }
+        PendingKind::Relay(key) => {
+            let stopped = match body.get("ok") { Some(Value::Bool(value)) => Some(*value), Some(Value::String(text)) if text == "cancelled" => Some(true), _ => None };
+            journal.settle_outbound(&key, stopped)?;
         }
         PendingKind::Ping | PendingKind::Cancel => {}
     }

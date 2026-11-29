@@ -8,6 +8,8 @@ use super::{
     outbox::{Journal, State, Turn, TurnPhase},
     wire,
 };
+use super::surface;
+use ramflux_protocol::SurfaceAction;
 use crate::{
     BridgeConfig, Checkpoint, CheckpointStore, ConversationInput, EngineEvent, EngineInput,
     EngineProvider, Error, Intent, Result,
@@ -39,7 +41,7 @@ impl BridgeEngine {
         }
         crate::config::validate_bridge_socket(&config.socket)?;
         Ok(Self {
-            config: config.clone(),
+            config,
             account: account.into(),
             handed: None,
             restored: State::new(account),
@@ -229,6 +231,54 @@ impl EngineProvider for BridgeEngine {
     fn intents(&mut self, _input: &ConversationInput<'_>) -> Result<Vec<Intent>> {
         Err(Error::State)
     }
+    fn action(&mut self, _input: &crate::ActionInput<'_>) -> Result<Vec<Intent>> {
+        Ok(Vec::new())
+    }
+    fn take_progress(&mut self) -> Result<Vec<serde_json::Value>> {
+        self.journal()?.take_progress()
+    }
+    fn take_stop_notices(&mut self) -> Result<Vec<serde_json::Value>> {
+        self.journal()?.take_stop_notices()
+    }
+    fn forward_surface_action(
+        &mut self,
+        action: &SurfaceAction,
+        principal: &str,
+        device: &str,
+        prx_surface_id: &str,
+    ) -> Result<()> {
+        if principal.is_empty() || device.is_empty() || prx_surface_id.is_empty() {
+            return Err(Error::Unauthorized);
+        }
+        let turn = self.journal()?.running_turn(action.conversation_id())?;
+        let message = format!(
+            "a.{}",
+            ramflux_protocol::hash_base64url(
+                "ramflux.agent.bridge.action.v1",
+                format!("{}:{}:{}", action.conversation_id(), prx_surface_id, action.action_id())
+                    .as_bytes(),
+            )
+        );
+        let params = surface::action_params(
+            action,
+            principal,
+            device,
+            prx_surface_id,
+            turn.as_deref(),
+            &message,
+        );
+        self.journal()?.queue_surface_action(params)
+    }
+    fn stop_turn<'a>(
+        &'a mut self,
+        conversation: &'a str,
+        turn_id: Option<&'a str>,
+    ) -> impl std::future::Future<Output = Result<bool>> + 'a {
+        std::future::ready(
+            self.journal().and_then(|journal| journal.queue_cancel(conversation, turn_id)),
+        )
+    }
+
     fn submit(
         &mut self,
         input: EngineInput<'_>,

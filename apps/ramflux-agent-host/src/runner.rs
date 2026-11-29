@@ -124,7 +124,8 @@ impl<E: EngineProvider> AgentHost<E> {
             "surface.changed",
             "task.changed",
             "account.locked",
-            "agent.approval"
+            "agent.approval",
+            "agent.turn.stop"
         ]);
         let subscription = bus
             .request("bus.subscribe", json!({"topics":topics,"since_seq":self.state.cursor}), None)
@@ -216,6 +217,18 @@ impl<E: EngineProvider> AgentHost<E> {
         }
         if event.method == "surface.changed" {
             self.surface_action(bus, event, seq).await?;
+        }
+        if event.method == "agent.turn.stop"
+            && event.body.get("report").and_then(|value| value.as_str()) != Some("no_running_turn")
+        {
+            let conversation =
+                event.body.get("conversation_id").and_then(|value| value.as_str()).unwrap_or("");
+            if !conversation.is_empty() {
+                let turn = event.body.get("turn_id").and_then(|value| value.as_str());
+                if !self.engine.stop_turn(conversation, turn).await? {
+                    publish_stop_miss(bus, &self.config.account_id, conversation, turn).await?;
+                }
+            }
         }
         if matches!(event.method.as_str(), "conversation.changed" | "group.changed") {
             self.cancel_removed_conversations(bus, seq, now_ms).await?;
@@ -745,6 +758,32 @@ pub async fn subscribe_owner(owner: &mut impl AgentBus) -> Result<()> {
             Ok(())
         }
         Err(error) => Err(error),
+    }
+}
+
+pub(crate) async fn publish_stop_miss(
+    bus: &mut impl AgentBus,
+    agent: &str,
+    conversation: &str,
+    turn: Option<&str>,
+) -> Result<()> {
+    let mut body = json!({
+        "agent_account_id": agent,
+        "conversation_id": conversation,
+        "report": "no_running_turn",
+    });
+    if let Some(turn) = turn {
+        body["turn_id"] = json!(turn);
+    }
+    match bus.request("agent.turn.stop", body, None).await {
+        Ok(_) => Ok(()),
+        Err(error) if error.stops_host() || matches!(error, Error::Bus | Error::Resync) => {
+            Err(error)
+        }
+        Err(error) => {
+            eprintln!("agent turn stop result was not published: {error}");
+            Ok(())
+        }
     }
 }
 

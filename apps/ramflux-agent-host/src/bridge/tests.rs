@@ -239,7 +239,7 @@ async fn bridge_socket_round_trip_and_host_restart_replay() -> TestResult {
         let path = dir.path().join("bridge.sock");
         let listener = UnixListener::bind(&path)?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-        let config = BridgeConfig { socket: path, authorization: BridgeAuthorization::Full };
+        let config = BridgeConfig { sync: None, socket: path, authorization: BridgeAuthorization::Full };
         let (first_tx, first_rx) = tokio::sync::oneshot::channel();
         let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
         let (recovered_tx, recovered_rx) = tokio::sync::oneshot::channel();
@@ -369,7 +369,7 @@ async fn bridge_second_connection_is_a_fatal_typed_refusal() -> TestResult {
         let path = dir.path().join("bridge.sock");
         let listener = UnixListener::bind(&path)?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-        let config = BridgeConfig { socket: path, authorization: BridgeAuthorization::Full };
+        let config = BridgeConfig { sync: None, socket: path, authorization: BridgeAuthorization::Full };
         let peer = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.map_err(|_| Error::State)?;
             let (reader, mut writer) = socket.into_split();
@@ -424,6 +424,7 @@ fn bridge_multiple_final_messages_close_only_on_terminal_status() -> TestResult 
         !journal.snapshot()?.turns.get(&State::key("dm", "m.input")).ok_or("turn")?.is_terminal(),
         "final text is one message, not a terminal turn status"
     );
+    assert!(journal.take_progress()?.is_empty(), "final surface/text flags and typing-off must not publish a premature turn-final activity");
     let mut checkpoint = store.load()?;
     for (index, expected) in ["notice", "answer"].into_iter().enumerate() {
         let events = journal.snapshot()?.events();
@@ -525,6 +526,7 @@ fn bridge_p7_replay_keeps_final_reply_open_until_synthesized_done() -> TestResul
 
 #[tokio::test]
 async fn bridge_oversized_reply_drains_without_losing_next_frame() -> TestResult {
+    const CHUNK: [u8; 8192] = [b'x'; 8192];
     tokio::time::timeout(TEST_DEADLINE, async {
         let (mut writer, input) = tokio::io::duplex(4096);
         let mut reader = BufReader::new(input);
@@ -553,7 +555,7 @@ async fn bridge_unknown_input_ack_retries_exact_body_and_accepts_duplicate() -> 
         let path = dir.path().join("bridge.sock");
         let listener = UnixListener::bind(&path)?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-        let config = BridgeConfig { socket: path, authorization: BridgeAuthorization::Full };
+        let config = BridgeConfig { sync: None, socket: path, authorization: BridgeAuthorization::Full };
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
         let peer = tokio::spawn(async move {
@@ -644,7 +646,7 @@ async fn bridge_unsupported_approval_cancels_without_claiming_a_human_decision()
         let path = dir.path().join("bridge.sock");
         let listener = UnixListener::bind(&path)?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-        let config = BridgeConfig { socket: path, authorization: BridgeAuthorization::Full };
+        let config = BridgeConfig { sync: None, socket: path, authorization: BridgeAuthorization::Full };
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
         let peer = tokio::spawn(async move {
@@ -754,7 +756,7 @@ async fn bridge_restart_closes_only_started_known_admissions_after_later_turn_fr
             stop_rx.await.map_err(|_| Error::State)?;
             Ok::<(), Error>(())
         });
-        let config = BridgeConfig { socket: path, authorization: BridgeAuthorization::Full };
+        let config = BridgeConfig { sync: None, socket: path, authorization: BridgeAuthorization::Full };
         let mut engine = BridgeEngine::new(&config, "agent")?;
         engine.restore(Some(&state.value()?))?;
         engine.attach_checkpoint(Arc::clone(&store))?;
@@ -876,7 +878,7 @@ async fn bridge_every_progress_request_gets_one_result_in_arrival_order() -> Tes
             stop_rx.await.map_err(|_| Error::State)?;
             Ok::<(), Error>(())
         });
-        let config = BridgeConfig { socket: path, authorization: BridgeAuthorization::Full };
+        let config = BridgeConfig { sync: None, socket: path, authorization: BridgeAuthorization::Full };
         let mut engine = BridgeEngine::new(&config, "agent")?;
         engine.attach_checkpoint(store)?;
         engine.set_sender(json!({"principal_id":"human","device_id":"device","kind":"human","trust":"unverified","is_self":false}))?;
@@ -1020,6 +1022,10 @@ fn bridge_p9_terminal_request_ids_survive_restart_and_refuse_conflicts() -> Test
         matches!(restarted.snapshot()?.events().as_slice(), [EngineEvent::Intents { intents, .. }] if intents.is_empty()),
         "agent_updated must retire softly without an extra chat error"
     );
+    let notes = restarted.take_progress()?;
+    assert_eq!(notes.len(), 1, "live and replayed terminal ids must produce one durable progress effect");
+    assert_eq!(notes.first().and_then(|note| note.get("state")), Some(&json!("interrupted")), "P9 uses the explicit interruption state");
+    assert_eq!(notes.first().and_then(|note| note.get("reason")), Some(&json!("agent_updated")), "P9 cause comes from its code without a timing/user-stop inference");
     restarted.complete("dm", "input")?;
     restarted.receive_request(&id, "turn.status", &params)?;
     assert!(
@@ -1049,7 +1055,7 @@ fn bridge_socket_path_capacity_checks_full_encoded_path_before_startup() -> Test
     const LINUX_SUN_PATH_BYTES: usize = 108;
     let capacity =
         if cfg!(target_os = "macos") { MACOS_SUN_PATH_BYTES } else { LINUX_SUN_PATH_BYTES };
-    let valid = BridgeConfig {
+    let valid = BridgeConfig { sync: None,
         socket: format!("/{}", "s".repeat(capacity.saturating_sub(2))).into(),
         authorization: BridgeAuthorization::Full,
     };
@@ -1057,7 +1063,7 @@ fn bridge_socket_path_capacity_checks_full_encoded_path_before_startup() -> Test
         BridgeEngine::new(&valid, "agent").is_ok(),
         "a full path leaving room for the terminator must fit the native socket address"
     );
-    let invalid = BridgeConfig {
+    let invalid = BridgeConfig { sync: None,
         socket: format!("/{}", "s".repeat(capacity.saturating_sub(1))).into(),
         ..valid
     };
@@ -1089,7 +1095,7 @@ fn bridge_socket_path_capacity_checks_full_encoded_path_before_startup() -> Test
         "configuration must fail before credentials or RFD are touched"
     );
     for path in [format!("/{}", "é".repeat(capacity / 2)), "/private/bad\0socket".into()] {
-        let config = BridgeConfig { socket: path.into(), authorization: BridgeAuthorization::Full };
+        let config = BridgeConfig { sync: None, socket: path.into(), authorization: BridgeAuthorization::Full };
         assert!(
             matches!(BridgeEngine::new(&config, "agent"), Err(Error::BridgeSocketPath { .. })),
             "path validation must count encoded bytes and refuse embedded NUL"

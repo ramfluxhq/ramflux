@@ -50,6 +50,9 @@ pub struct BridgeConfig {
     pub socket: PathBuf,
     #[serde(default)]
     pub authorization: BridgeAuthorization,
+    /// Optional beta HTTP journal sync for non-bridge activity; never a dialogue fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync: Option<PrxConfig>,
 }
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -156,7 +159,10 @@ impl Config {
         if let Some(EngineConfig::Bridge { bridge }) = &self.engine {
             validate_bridge_socket(&bridge.socket)?;
         }
-        let prx = self.engine.as_ref().and_then(EngineConfig::prx);
+        let prx = self.engine.as_ref().and_then(|engine| match engine {
+            EngineConfig::Prx { prx } => Some(prx),
+            EngineConfig::Bridge { bridge } => bridge.sync.as_ref(),
+        });
         if self.account_id.is_empty()
             || self.account_id.len() > 256
             || self.socket == self.state_file

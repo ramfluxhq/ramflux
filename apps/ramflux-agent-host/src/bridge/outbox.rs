@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Span Brain
 
 //! Shared checkpoint transactions: inbound receipts, ordered replies and exact output handoff.
-use super::wire;
+use super::{progress, surface, surface::StagedCard, wire};
 use crate::{Checkpoint, CheckpointStore, EngineEvent, EngineFailure, Error, Intent, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -22,6 +22,8 @@ pub(super) struct ReplyOutput {
     pub index: usize,
     pub text: String,
     pub failure: Option<EngineFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<StagedCard>,
 }
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -52,7 +54,18 @@ impl Turn {
     fn output(&mut self, text: String, failure: Option<EngineFailure>) -> Result<()> {
         let index = self.next_output;
         self.next_output = index.checked_add(1).ok_or(Error::Limit)?;
-        self.outputs.push_back(ReplyOutput { index, text, failure });
+        self.outputs.push_back(ReplyOutput { index, text, failure, card: None });
+        Ok(())
+    }
+    fn output_card(&mut self, card: StagedCard) -> Result<()> {
+        let index = self.next_output;
+        self.next_output = index.checked_add(1).ok_or(Error::Limit)?;
+        self.outputs.push_back(ReplyOutput {
+            index,
+            text: String::new(),
+            failure: None,
+            card: Some(card),
+        });
         Ok(())
     }
     pub(super) fn finish(&mut self, code: &str) -> Result<()> {
@@ -109,11 +122,20 @@ pub(super) struct State {
     pub next_lifecycle: u64,
     receipts: VecDeque<Receipt>,
     terminal_requests: VecDeque<Receipt>,
+    progress: VecDeque<Value>,
+    outbound: VecDeque<Outbound>,
+    next_progress: u64,
+    task_version: BTreeMap<String, u64>,
+    stop_notices: VecDeque<Value>,
+
     pub(super) retired: BTreeMap<String, Retired>,
     // A connection-local gate; turn phase and admission facts themselves remain durable.
     #[serde(skip)]
     recovery_armed: bool,
 }
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Outbound { key: String, method: String, params: Value, sent: bool }
 impl State {
     pub(super) fn key(conversation: &str, turn: &str) -> String {
         format!("{}:{conversation}{turn}", conversation.len())
@@ -128,6 +150,8 @@ impl State {
             next_lifecycle: 0,
             receipts: VecDeque::new(),
             terminal_requests: VecDeque::new(),
+            progress: VecDeque::new(), outbound: VecDeque::new(), next_progress: 0,
+            task_version: BTreeMap::new(), stop_notices: VecDeque::new(),
             retired: BTreeMap::new(),
             recovery_armed: false,
         }
@@ -192,7 +216,9 @@ impl State {
             .into_iter()
             .filter_map(|turn| {
                 if let Some(output) = turn.outputs.front() {
-                    Some(if let Some(reason) = &output.failure {
+                    Some(if let Some(card) = &output.card {
+                        EngineEvent::Intents { conversation_id: turn.conversation.clone(), message_id: turn.message.clone(), intents: vec![card.intent()] }
+                    } else if let Some(reason) = &output.failure {
                         EngineEvent::VisibleFailure {
                             conversation_id: turn.conversation.clone(),
                             message_id: turn.message.clone(),
@@ -332,6 +358,64 @@ impl State {
         Ok(())
     }
 
+    fn note_activity(&mut self, method: &str, params: &Value) -> Result<()> {
+        if method == "reply.task_update" && !self.fresh_task(params) {
+            return Ok(());
+        }
+        let idx = self.next_progress;
+        self.next_progress = self.next_progress.saturating_add(1);
+        if let Some(body) = progress::observe(method, params, idx) {
+            if self.progress.len() >= 64 {
+                self.progress.pop_front();
+            }
+            self.progress.push_back(body);
+        }
+        if let Some(card) = surface::stage(method, params) {
+            let id = Self::key(wire::field(params, "conversation_id")?, wire::field(params, "turn_id")?);
+            self.turns.get_mut(&id).ok_or(Error::State)?.output_card(card)?;
+        }
+        Ok(())
+    }
+    fn fresh_task(&mut self, params: &Value) -> bool {
+        let version = params.get("version").and_then(Value::as_u64).unwrap_or(0);
+        let task = params.get("task_id").and_then(Value::as_str).unwrap_or("");
+        let turn = params.get("turn_id").and_then(Value::as_str).unwrap_or("");
+        let conversation = params.get("conversation_id").and_then(Value::as_str).unwrap_or("");
+        let key = Self::key(&Self::key(conversation, turn), task);
+        if self.task_version.get(&key).is_some_and(|seen| *seen >= version) {
+            return false;
+        }
+        self.task_version.insert(key.clone(), version);
+        if self.task_version.len() > 256 {
+            let discard = self.task_version.keys().find(|item| item.as_str() != key).cloned();
+            if let Some(discard) = discard {
+                self.task_version.remove(&discard);
+            }
+        }
+        true
+    }
+    fn running_key(&self, conversation: &str, turn_id: Option<&str>) -> Option<String> {
+        self.turns
+            .iter()
+            .find(|(_, turn)| {
+                turn.conversation == conversation
+                    && turn.accepted
+                    && turn.phase == TurnPhase::Running
+                    && turn_id.is_none_or(|want| want == turn.id.as_str())
+            })
+            .map(|(id, _)| id.clone())
+    }
+    fn enqueue_outbound(&mut self, method: &str, key: String, params: Value) -> Result<()> {
+        if self.outbound.iter().any(|item| item.key == key) {
+            return Ok(());
+        }
+        if self.outbound.len() >= 32 {
+            return Err(Error::Limit);
+        }
+        self.outbound.push_back(Outbound { key, method: method.into(), params, sent: false });
+        Ok(())
+    }
+
     fn receive(&mut self, method: &str, params: &Value) -> Result<()> {
         if method == "reply.text" {
             self.reply(params)?;
@@ -341,13 +425,17 @@ impl State {
         let id =
             Self::key(wire::field(params, "conversation_id")?, wire::field(params, "turn_id")?);
         if !turn.is_terminal() {
-            if method.starts_with("reply.") {
+            if method == "reply.typing" {
+                self.note_activity(method, params)?;
+            } else if method.starts_with("reply.") {
                 if !self.duplicate(params)? {
                     self.remember(params)?;
+                    self.note_activity(method, params)?;
                 }
             } else if method == "approval.request" {
                 self.turns.get_mut(&id).ok_or(Error::State)?.finish("unsupported_approval")?;
             } else if method == "turn.status" {
+                self.note_activity(method, params)?;
                 let status = params.get("state").and_then(Value::as_str).unwrap_or("unknown");
                 let turn = self.turns.get_mut(&id).ok_or(Error::State)?;
                 match status {
@@ -360,7 +448,7 @@ impl State {
                     )?,
                     _ => turn.finish("unknown")?,
                 }
-            }
+            } else { self.note_activity(method, params)?; }
         }
         self.observe(params)
     }
@@ -464,6 +552,7 @@ impl Journal {
     pub(super) fn begin_recovery(&self) -> Result<()> {
         let mut state = self.state.lock().map_err(|_| Error::Storage)?;
         state.recovery_armed = true;
+        for item in &mut state.outbound { item.sent = false; }
         Ok(())
     }
     // JSON-RPC errors consume PRX's replay entry too. Persist a typed refusal then ACK {}.
@@ -558,6 +647,73 @@ impl Journal {
             .map(|row| row.ordinal)
             .max();
         Ok(offline.is_some_and(|off| online.is_none_or(|on| on < off)))
+    }
+
+    pub(super) fn take_progress(&self) -> Result<Vec<Value>> {
+        self.update(|state| Ok(state.progress.drain(..).collect()))
+    }
+    pub(super) fn queue_cancel(&self, conversation: &str, turn_id: Option<&str>) -> Result<bool> {
+        self.update(|state| {
+            let Some(turn_key) = state.running_key(conversation, turn_id) else { return Ok(false) };
+            let key = format!(
+                "rf:stop:{}",
+                ramflux_protocol::hash_base64url("ramflux.agent.bridge.stop.v1", turn_key.as_bytes())
+            );
+            let id = state.turns.get(&turn_key).ok_or(Error::State)?.id.clone();
+            let params = serde_json::json!({
+                "conversation_id": conversation,
+                "turn_id": id,
+                "reason": "user_stop",
+                "idempotency_key": key,
+            });
+            state.enqueue_outbound("turn.cancel", key, params)?;
+            Ok(true)
+        })
+    }
+    pub(super) fn queue_surface_action(&self, params: Value) -> Result<()> {
+        let key = wire::field(&params, "idempotency_key")?.to_owned();
+        self.update(|state| state.enqueue_outbound("inbound.surface_action", key, params))
+    }
+    pub(super) fn running_turn(&self, conversation: &str) -> Result<Option<String>> {
+        let state = self.snapshot()?;
+        Ok(state.running_key(conversation, None).and_then(|key| state.turns.get(&key).map(|turn| turn.id.clone())))
+    }
+    pub(super) fn next_outbound(&self) -> Result<Option<(String, String, Value)>> {
+        self.update(|state| {
+            let Some(item) = state.outbound.iter_mut().find(|item| !item.sent) else {
+                return Ok(None);
+            };
+            item.sent = true;
+            Ok(Some((item.key.clone(), item.method.clone(), item.params.clone())))
+        })
+    }
+    pub(super) fn settle_outbound(&self, key: &str, stopped: Option<bool>) -> Result<()> {
+        self.update(|state| {
+            let notice = state.outbound.iter().find(|item| item.key == key).and_then(|item| {
+                if item.method != "turn.cancel" || stopped != Some(false) {
+                    return None;
+                }
+                let conversation = item.params.get("conversation_id")?.as_str()?.to_owned();
+                let turn_id = item.params.get("turn_id").and_then(Value::as_str).map(str::to_owned);
+                Some(serde_json::json!({
+                    "conversation_id": conversation,
+                    "turn_id": turn_id,
+                    "stopped": false,
+                    "reason": "no_running_turn",
+                }))
+            });
+            state.outbound.retain(|item| item.key != key);
+            if let Some(notice) = notice {
+                if state.stop_notices.len() >= 32 {
+                    state.stop_notices.pop_front();
+                }
+                state.stop_notices.push_back(notice);
+            }
+            Ok(())
+        })
+    }
+    pub(super) fn take_stop_notices(&self) -> Result<Vec<Value>> {
+        self.update(|state| Ok(state.stop_notices.drain(..).collect()))
     }
 
 }
