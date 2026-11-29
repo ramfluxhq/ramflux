@@ -118,7 +118,6 @@ pub(in crate::bus) async fn send_account(
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let mut intent: Intent = serde_json::from_value(request.body.clone())?;
     admit_prepares(&intent)?;
-    canonicalize_group_conversation(account, &mut intent)?;
     let account_id = request_account_id(request)?;
     let operation = request
         .operation_id
@@ -127,6 +126,11 @@ pub(in crate::bus) async fn send_account(
         .ok_or_else(|| {
             invalid("conversation.send requires operation_id", "operation_id_required")
         })?;
+    reserve_intent(&account.client, operation, &request.body)?;
+    if let Some(response) = send_reconcile::replay(&account.client, operation)? {
+        return Ok(local_bus_ok(response));
+    }
+    canonicalize_group_conversation(account, &mut intent)?;
     let message_id = send_reconcile::client_message_id(account_id, operation)?;
     let thread = match account
         .client
@@ -139,10 +143,6 @@ pub(in crate::bus) async fn send_account(
     let local = account.client.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?;
     let principal = local.principal_id.clone();
     let sender = local.device_id.clone();
-    reserve_intent(&account.client, operation, &request.body)?;
-    if let Some(response) = send_reconcile::replay(&account.client, operation)? {
-        return Ok(local_bus_ok(response));
-    }
     let sending = Sending {
         operation,
         message_id: &message_id,

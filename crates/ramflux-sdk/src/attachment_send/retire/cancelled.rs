@@ -45,9 +45,6 @@ pub(crate) fn queue(
 ) -> Result<(), SdkError> {
     let row = ctx.store.load(prepare_id)?;
     let grants = grant_wrap::load(ctx.store, prepare_id)?;
-    if grants.len() > super::super::meta::MAX_ENTRIES {
-        return Err(Refusal::new(CODE_LAYOUT_INVALID).into());
-    }
     for stored in grants {
         queue_grant(ctx, &row, &stored, source, now)?;
     }
