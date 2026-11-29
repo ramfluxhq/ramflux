@@ -195,6 +195,7 @@ mod tests {
 
     #[test]
     fn refuses_non_minimal_missing_and_oversized_data() {
+        const OVERSIZED_AAD: usize = MAX_AUTHENTICATED_DATA_BYTES + 1;
         assert_eq!(
             parse_private_message(&message(&[0x40, 0x03], b"abc")),
             Err(MlsHeaderError::NonMinimal),
@@ -205,7 +206,6 @@ mod tests {
             Err(MlsHeaderError::Truncated),
             "a length past the message"
         );
-        const OVERSIZED_AAD: usize = MAX_AUTHENTICATED_DATA_BYTES + 1;
         let huge = vec![0_u8; OVERSIZED_AAD];
         let prefix = (u32::try_from(OVERSIZED_AAD).expect("test: named AAD bound fits u32")
             | 0x8000_0000)

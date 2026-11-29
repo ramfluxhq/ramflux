@@ -631,7 +631,7 @@ pub(crate) async fn welcome_poll(
         return Ok(refused("not_found", Value::Null));
     };
     let root = data_root(client)?;
-    let result = super::join_result::poll(client, store, &row, now_ms).await?;
+    let result = Box::pin(super::join_result::poll(client, store, &row, now_ms)).await?;
     let bytes = match result {
         super::join_result::Poll::Pending => return Ok(pending_outcome(&row)),
         super::join_result::Poll::Terminal(outcome) => return Ok(outcome),

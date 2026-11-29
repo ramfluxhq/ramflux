@@ -211,7 +211,7 @@ pub(super) fn clear_prepared_blob(store: &Store, gid: &[u8; 32]) -> Result<(), S
 fn verify_acceptance(
     group: &GroupRow,
     envelope: &Envelope,
-    receipt: &commit::Receipt,
+    receipt: &commit::AppendReceipt,
 ) -> Result<(), SdkError> {
     let evidence =
         ramflux_crypto::large_group::BanReceipt::decode(&receipt.ban_receipt).map_err(reject)?;

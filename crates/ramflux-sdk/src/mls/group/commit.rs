@@ -26,7 +26,7 @@ use super::{InviteRecord, Parts};
 use crate::SdkError;
 use crate::gateway::GatewayClientFrame;
 
-pub(crate) struct Receipt {
+pub(crate) struct AppendReceipt {
     pub log_seq: u64,
     pub appended_at_ms: u64,
     pub ban_receipt: Vec<u8>,
@@ -376,7 +376,7 @@ pub(crate) async fn submit(
     body: &[u8],
     bucket: &str,
     now_ms: u64,
-) -> Result<Receipt, SdkError> {
+) -> Result<AppendReceipt, SdkError> {
     super::ownership::require_active(group)?;
     let envelope =
         Envelope::decode(body).map_err(|error| fail("bad_request", error.to_string()))?;
@@ -452,7 +452,7 @@ pub(super) fn definitive_refusal(status: &str) -> bool {
     )
 }
 
-pub(super) fn parse_receipt(bytes: &[u8]) -> Result<Receipt, SdkError> {
+pub(super) fn parse_receipt(bytes: &[u8]) -> Result<AppendReceipt, SdkError> {
     let mut dec = LgReader::new(bytes);
     let log_seq = dec.u64().map_err(|error| fail("bad_request", error.to_string()))?;
     let appended_at_ms = dec.u64().map_err(|error| fail("bad_request", error.to_string()))?;
@@ -463,7 +463,7 @@ pub(super) fn parse_receipt(bytes: &[u8]) -> Result<Receipt, SdkError> {
         .map_err(|error| fail("bad_request", error.to_string()))?
         .to_vec();
     finish_dec(&dec)?;
-    Ok(Receipt { log_seq, appended_at_ms, ban_receipt })
+    Ok(AppendReceipt { log_seq, appended_at_ms, ban_receipt })
 }
 
 pub(crate) fn seal_application(
@@ -751,7 +751,8 @@ pub(crate) async fn elect(
         }
         // Every verified request uses the same note operation before admission policy branches.
         if let Err(error) =
-            super::join_result::emit_inspection_note(parts, group, &row, &opened, now_ms).await
+            Box::pin(super::join_result::emit_inspection_note(parts, group, &row, &opened, now_ms))
+                .await
         {
             tracing::debug!(%error, "generic join note deferred");
         }
