@@ -91,7 +91,7 @@ pub struct EngineApproval {
     pub arguments_summary: serde_json::Value,
     pub effect: String,
     pub call_digest: String,
-    pub deadline_ms: u64,
+    pub deadline_ms: Option<u64>,
 }
 
 pub struct ConversationInput<'a> {
@@ -232,7 +232,9 @@ pub trait EngineProvider {
     /// Stable output ordinal within one input turn.
     /// # Errors
     /// Returns a checkpoint error when the engine cannot read its output journal.
-    fn reply_index(&self, _conversation: &str, _message: &str) -> Result<usize> { Ok(0) }
+    fn reply_index(&self, _conversation: &str, _message: &str) -> Result<usize> {
+        Ok(0)
+    }
     /// Atomically transfer a durable engine event into the runner's exact write-ahead output.
     /// # Errors
     /// Returns a checkpoint failure; false requests the ordinary runner save path.
@@ -303,6 +305,38 @@ pub trait EngineProvider {
         _now_ms: u64,
     ) -> impl Future<Output = Result<()>> + 'a {
         async { Err(Error::State) }
+    }
+    /// Whether decisions require the accepted RF grant and task provenance.
+    fn signed_bridge_approvals(&self) -> bool {
+        false
+    }
+    /// Recorded bridge receipt: accepted, unavailable, or still awaiting a decision/receipt.
+    /// # Errors
+    /// Returns a checkpoint read failure.
+    fn approval_result(&self, _scope: (&str, &str, &str)) -> Result<Option<bool>> {
+        Ok(None)
+    }
+    /// Apply a signed-task decision with its authenticated RF read projections.
+    /// # Errors
+    /// Rejects mismatched grants, actors, expired requests or unavailable waiters.
+    fn decide_task<'a>(
+        &'a mut self,
+        scope: (&'a str, &'a str, &'a str),
+        approved: bool,
+        _task: &'a serde_json::Value,
+        _grants: &'a serde_json::Value,
+        now_ms: u64,
+    ) -> impl Future<Output = Result<()>> + 'a {
+        self.decide(scope.0, scope.1, scope.2, approved, now_ms)
+    }
+    /// Install current owner-read agent policy before the bridge socket starts.
+    /// # Errors
+    /// Rejects missing, readonly or disabled agent policy.
+    fn configure_authorization(
+        &mut self,
+        _record: &ramflux_protocol::message::AgentRecord,
+    ) -> Result<()> {
+        Ok(())
     }
     /// Cancel detached work after conversation access is removed.
     ///

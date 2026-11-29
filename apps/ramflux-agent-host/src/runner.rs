@@ -35,12 +35,13 @@ impl<E: EngineProvider> AgentHost<E> {
             let maximum =
                 crate::bus::now_ms().saturating_add(engine.approval_timeout_s.saturating_mul(1000));
             for bridge in state.approvals.values_mut() {
-                bridge.deadline_ms = bridge.deadline_ms.min(maximum);
+                bridge.deadline_ms =
+                    Some(bridge.deadline_ms.map_or(maximum, |deadline| deadline.min(maximum)));
             }
         }
         engine.restore(state.engine.as_ref())?;
         state.engine = engine.checkpoint()?;
-        if !crate::runner_approval::valid(&state)
+        if !crate::runner_approval::valid(&state, engine.signed_bridge_approvals())
             || state.handled_actions.len() > 2048
             || state.pending.as_ref().is_some_and(|p| {
                 !matches!(
@@ -112,6 +113,7 @@ impl<E: EngineProvider> AgentHost<E> {
     pub async fn start(&mut self, bus: &mut impl AgentBus) -> Result<()> {
         self.owner_account =
             participant::identity(bus, &mut self.state, &self.config.account_id).await?;
+        self.initialize_approval_policy(bus).await?;
         let topics = json!([
             "message.received",
             "group.message.received",
@@ -315,19 +317,17 @@ impl<E: EngineProvider> AgentHost<E> {
             let acknowledged = event.clone();
             match event {
                 EngineEvent::Intents { conversation_id, message_id, intents } => {
-                    if !intents.is_empty() {
-                        self.emit_intents(
-                            bus,
-                            IntentDelivery {
-                                conversation_id: &conversation_id,
-                                message_id: &message_id,
-                                intents,
-                                seq,
-                            },
-                        )
-                        .await?;
-                    }
-                    self.complete_resumed_task(bus, &conversation_id, true).await?;
+                    self.handle_engine_intents(
+                        bus,
+                        IntentDelivery {
+                            conversation_id: &conversation_id,
+                            message_id: &message_id,
+                            intents,
+                            seq,
+                        },
+                        now_ms,
+                    )
+                    .await?;
                 }
                 EngineEvent::VisibleFailure { .. } => {
                     self.emit_engine_failure(bus, &acknowledged, seq, now_ms).await?;
@@ -339,7 +339,12 @@ impl<E: EngineProvider> AgentHost<E> {
                     approval,
                 } => {
                     let start = async {
-                        self.complete_resumed_task(bus, &conversation_id, true).await?;
+                        if self
+                            .prepare_bridge_approval_receipt(bus, &conversation_id, None, now_ms)
+                            .await?
+                        {
+                            self.complete_resumed_task(bus, &conversation_id, true).await?;
+                        }
                         self.start_approval(
                             bus,
                             crate::runner_approval::ApprovalRequest {
@@ -389,6 +394,35 @@ impl<E: EngineProvider> AgentHost<E> {
         Ok(())
     }
 
+    async fn handle_engine_intents(
+        &mut self,
+        bus: &mut impl AgentBus,
+        delivery: IntentDelivery<'_>,
+        now_ms: u64,
+    ) -> Result<()> {
+        let bridge = self.engine.signed_bridge_approvals();
+        let conversation = delivery.conversation_id;
+        if bridge
+            && self
+                .prepare_bridge_approval_receipt(
+                    bus,
+                    delivery.conversation_id,
+                    Some(delivery.message_id),
+                    now_ms,
+                )
+                .await?
+        {
+            self.complete_resumed_task(bus, delivery.conversation_id, true).await?;
+        }
+        if !delivery.intents.is_empty() {
+            self.emit_intents(bus, delivery).await?;
+        }
+        if !bridge {
+            self.complete_resumed_task(bus, conversation, true).await?;
+        }
+        Ok(())
+    }
+
     async fn refuse_approval_event(
         &mut self,
         bus: &mut impl AgentBus,
@@ -413,11 +447,20 @@ impl<E: EngineProvider> AgentHost<E> {
         bus: &mut impl AgentBus,
         event: &EngineEvent,
         seq: u64,
-        _now_ms: u64,
+        now_ms: u64,
     ) -> Result<()> {
         let EngineEvent::VisibleFailure { conversation_id, message_id, reason } = event else {
             return Err(Error::State);
         };
+        let bridge = self.engine.signed_bridge_approvals();
+        if bridge
+            && *reason != crate::EngineFailure::Busy
+            && self
+                .prepare_bridge_approval_receipt(bus, conversation_id, Some(message_id), now_ms)
+                .await?
+        {
+            self.complete_resumed_task(bus, conversation_id, false).await?;
+        }
         self.emit_intents(
             bus,
             IntentDelivery {
@@ -428,7 +471,7 @@ impl<E: EngineProvider> AgentHost<E> {
             },
         )
         .await?;
-        if *reason != crate::EngineFailure::Busy {
+        if !bridge && *reason != crate::EngineFailure::Busy {
             self.complete_resumed_task(bus, conversation_id, false).await?;
         }
         Ok(())
@@ -485,7 +528,15 @@ impl<E: EngineProvider> AgentHost<E> {
             if text.is_empty() || text.len() > crate::config::MAX_TEXT_BYTES {
                 return Err(Error::Limit);
             }
-            participant::reply_outputs(bus, &self.state, &conversation, &message, text, self.engine.reply_index(conversation_id, message_id)?).await?
+            participant::reply_outputs(
+                bus,
+                &self.state,
+                &conversation,
+                &message,
+                text,
+                self.engine.reply_index(conversation_id, message_id)?,
+            )
+            .await?
         } else {
             if !matches!(intents.first(), Some(Intent::CreateSurface(_))) {
                 return Err(Error::State);

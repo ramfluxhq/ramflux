@@ -520,7 +520,7 @@ impl PrxEngine {
             arguments_summary: body["arguments"].clone(),
             effect: text("effect", 128)?,
             call_digest: text("call_digest", 256)?,
-            deadline_ms,
+            deadline_ms: Some(deadline_ms),
         };
         if !valid_approval(&approval) || deadline_ms <= now_ms {
             return Err(HttpFailure::Rejected);
@@ -755,8 +755,13 @@ impl EngineProvider for PrxEngine {
         }
         for completed in self.state.completed.values_mut() {
             if let PrxCompleted::Approval { approval, .. } = completed {
-                approval.deadline_ms =
-                    approval.deadline_ms.min(now_ms.saturating_add(self.approval_timeout_ms));
+                approval.deadline_ms = Some(
+                    approval
+                        .deadline_ms
+                        .map_or(now_ms.saturating_add(self.approval_timeout_ms), |deadline| {
+                            deadline.min(now_ms.saturating_add(self.approval_timeout_ms))
+                        }),
+                );
             }
         }
         if self.state.sessions.len() > self.max_pending_turns

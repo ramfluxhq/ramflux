@@ -43,17 +43,18 @@ pub enum EngineConfig {
     Prx { prx: PrxConfig },
     Bridge { bridge: BridgeConfig },
 }
-/// One private PRX bridge socket with explicit full authorization for the first cut.
+/// One private PRX bridge socket; the live agent record supplies authorization before hello.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct BridgeConfig {
     pub socket: PathBuf,
     pub authorization: BridgeAuthorization,
 }
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum BridgeAuthorization {
     Full,
+    Supervised,
 }
 impl EngineConfig {
     #[must_use]

@@ -26,7 +26,8 @@ enum PendingKind {
     Barrier,
     Ping,
     Input(String),
-    Denial,
+    Decision(String),
+    Cancel(String),
 }
 struct Pending {
     kind: PendingKind,
@@ -103,6 +104,13 @@ async fn write(writer: &mut OwnedWriteHalf, value: &Value) -> Result<()> {
         .map_err(|_| Error::EngineTimeout)?
         .map_err(|_| Error::EngineUnavailable)
 }
+#[cfg(all(feature = "itest-bridge-tap", ramflux_itest, not(ramflux_production)))]
+fn record_incoming(bytes: &[u8]) -> Result<()> {
+    let frame =
+        ramflux_protocol::parse_i_json::<Value>(bytes).map_err(|_| Error::EngineRejected)?;
+    super::tap::record("prx_to_host", &frame)
+}
+
 async fn request(
     writer: &mut OwnedWriteHalf,
     number: &mut u64,
@@ -133,6 +141,7 @@ async fn session(
     let mut last_ping = Instant::now();
     let authorization = match config.authorization {
         BridgeAuthorization::Full => "full",
+        BridgeAuthorization::Supervised => "supervised",
     };
     request(&mut writer, number, &mut pending, "bridge.hello", json!({"protocol_version":"1","agent_account_id":account,"capabilities":["bridge_v1"],"authorization":authorization}), PendingKind::Hello).await?;
     let mut tick = tokio::time::interval(Duration::from_millis(100));
@@ -150,17 +159,18 @@ async fn session(
                 };
                 let frame = Frame::parse(&bytes)?;
                 #[cfg(all(feature = "itest-bridge-tap", ramflux_itest, not(ramflux_production)))]
-                super::tap::record("prx_to_host", &ramflux_protocol::parse_i_json::<Value>(&bytes).map_err(|_| Error::EngineRejected)?)?;
+                record_incoming(&bytes)?;
                 if let Some(method) = frame.method.as_deref() {
-                    incoming(&mut writer, number, &mut pending, journal, Call { account, id: &frame.id, method, params: frame.params.as_ref().ok_or(Error::EngineRejected)? }).await?;
-                } else {
-                    if response(frame, &mut writer, number, &mut pending, journal).await? { ready = true; }
+                    incoming(&mut writer, journal, Call { id: &frame.id, method, params: frame.params.as_ref().ok_or(Error::EngineRejected)? }).await?;
+                } else if response(frame, &mut writer, number, &mut pending, journal, config.authorization).await? {
+                    ready = true;
                 }
             }
             _ = tick.tick() => {
                 if pending.values().any(|item| item.began.elapsed() >= REQUEST_TIMEOUT) { return Err(Error::EngineTimeout); }
                 if ready && pending.len() < 16 {
-                    send_input(&mut writer, number, &mut pending, journal).await?;
+                    send_approvals(&mut writer, number, &mut pending, journal).await?;
+                    if pending.len() < 16 { send_input(&mut writer, number, &mut pending, journal).await?; }
                 }
                 if ready && last_ping.elapsed() >= Duration::from_secs(10) && pending.len() < 16 {
                     request(&mut writer, number, &mut pending, "bridge.ping", json!({}), PendingKind::Ping).await?;
@@ -204,22 +214,30 @@ fn reject_input(journal: &Journal, id: &str) -> Result<()> {
     })
 }
 
-struct Call<'a> { account: &'a str, id: &'a Id, method: &'a str, params: &'a Value }
-async fn incoming(
-    writer: &mut OwnedWriteHalf,
-    number: &mut u64,
-    pending: &mut BTreeMap<String, Pending>,
-    journal: &Journal,
-    call: Call<'_>,
-) -> Result<()> {
-    let Call { account, id, method, params } = call;
-    if !method.starts_with("reply.") && !matches!(
-        method,
-        "reply.text" | "reply.surface" | "reply.task_update" | "turn.status" | "reply.typing" | "tool.event" | "approval.request"
-    ) {
+struct Call<'a> {
+    id: &'a Id,
+    method: &'a str,
+    params: &'a Value,
+}
+async fn incoming(writer: &mut OwnedWriteHalf, journal: &Journal, call: Call<'_>) -> Result<()> {
+    let Call { id, method, params } = call;
+    if !method.starts_with("reply.")
+        && !matches!(
+            method,
+            "reply.text"
+                | "reply.surface"
+                | "reply.task_update"
+                | "turn.status"
+                | "reply.typing"
+                | "tool.event"
+                | "approval.request"
+        )
+    {
         return write(writer, &wire::answer(id, Some(-32601))).await;
     }
-    if method.starts_with("reply.") && !matches!(method, "reply.text" | "reply.surface" | "reply.typing" | "reply.task_update") {
+    if method.starts_with("reply.")
+        && !matches!(method, "reply.text" | "reply.surface" | "reply.typing" | "reply.task_update")
+    {
         journal.refuse_reply(params)?;
         return write(writer, &wire::answer(id, None)).await;
     }
@@ -234,17 +252,6 @@ async fn incoming(
             return write(writer, &wire::answer(id, Some(-32602))).await;
         }
     }
-    if method == "approval.request" {
-        if pending.len() >= 16 {
-            return Err(Error::EngineUnavailable);
-        }
-        let approval = wire::field(params, "approval_id")?;
-        request(writer, number, pending, "approval.decision", json!({
-            "conversation_id":wire::field(params,"conversation_id")?,"approval_id":approval,
-            "decision":"denied","decided_by":account,"decided_at_ms":crate::bus::now_ms(),
-            "idempotency_key":ramflux_protocol::hash_base64url("ramflux.agent.bridge.deny.v1",approval.as_bytes()),
-        }), PendingKind::Denial).await?;
-    }
     Ok(())
 }
 
@@ -254,6 +261,7 @@ async fn response(
     number: &mut u64,
     pending: &mut BTreeMap<String, Pending>,
     journal: &Journal,
+    authorization: BridgeAuthorization,
 ) -> Result<bool> {
     if let Some(error) = &frame.error
         && matches!(error.code, -32003 | -32004 | -32006)
@@ -268,10 +276,10 @@ async fn response(
         if matches!(error.code, -32003 | -32004 | -32006) {
             return Err(Error::BridgeRefused { code: error.code });
         }
-        if let PendingKind::Input(turn) = &item.kind {
-            if error.code != -32001 {
-                reject_input(journal, turn)?;
-            }
+        if let PendingKind::Input(turn) = &item.kind
+            && error.code != -32001
+        {
+            reject_input(journal, turn)?;
         }
         return Err(Error::EngineUnavailable);
     }
@@ -280,6 +288,8 @@ async fn response(
         PendingKind::Hello => {
             if body.get("ok") != Some(&Value::Bool(true))
                 || body.get("prx_version").and_then(Value::as_str).is_none()
+                || authorization == BridgeAuthorization::Supervised
+                    && body.get("effective_autonomy").and_then(Value::as_str) != Some("supervised")
                 || !matches!(
                     body.get("effective_autonomy").and_then(Value::as_str),
                     Some("full" | "supervised")
@@ -309,7 +319,62 @@ async fn response(
                 Ok(())
             })?;
         }
-        PendingKind::Ping | PendingKind::Denial => {}
+        PendingKind::Decision(id) => journal.approval_receipt(&id, &body)?,
+        PendingKind::Cancel(turn) => {
+            if body.get("ok").and_then(Value::as_bool) != Some(true) {
+                return Err(Error::EngineRejected);
+            }
+            journal.update(|state| {
+                state.approvals.cancelled(&turn);
+                Ok(())
+            })?;
+        }
+        PendingKind::Ping => {}
     }
     Ok(false)
+}
+
+async fn send_approvals(
+    writer: &mut OwnedWriteHalf,
+    number: &mut u64,
+    pending: &mut BTreeMap<String, Pending>,
+    journal: &Journal,
+) -> Result<()> {
+    let state = journal.snapshot()?;
+    for (turn, conversation) in state.approvals.cancellations() {
+        if pending.len() >= 16 {
+            return Ok(());
+        }
+        if !pending.values().any(|item| matches!(&item.kind, PendingKind::Cancel(id) if id == turn))
+        {
+            request(writer, number, pending, "turn.cancel", json!({"conversation_id":conversation,"turn_id":turn,"reason":"approval_unavailable"}), PendingKind::Cancel(turn.clone())).await?;
+        }
+    }
+    for (ask, decision) in state.approvals.outgoing() {
+        if pending.values().any(
+            |item| matches!(&item.kind, PendingKind::Decision(id) if *id == decision.approval_id),
+        ) {
+            continue;
+        }
+        if state.turns.get(&ask.turn_id).is_none_or(|turn| {
+            turn.terminal || turn.lost || turn.conversation != ask.conversation_id
+        }) {
+            journal.reject_unsent_approval(&decision.approval_id)?;
+            continue;
+        }
+        if pending.len() >= 16 {
+            return Ok(());
+        }
+        let params = serde_json::to_value(decision).map_err(|_| Error::State)?;
+        request(
+            writer,
+            number,
+            pending,
+            "approval.decision",
+            params,
+            PendingKind::Decision(decision.approval_id.clone()),
+        )
+        .await?;
+    }
+    Ok(())
 }

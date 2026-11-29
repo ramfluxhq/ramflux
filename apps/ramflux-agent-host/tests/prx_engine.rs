@@ -112,7 +112,8 @@ async fn human_approval_resumes_as_another_detached_job() -> TestResult {
     let approval = engine.poll(2).await?;
     assert!(
         matches!(approval.as_slice(), [EngineEvent::ApprovalRequired { decision_id, approval, .. }]
-        if decision_id == "decision-1" && approval.tool == "filesystem.write" && approval.deadline_ms == 300_000)
+        if decision_id == "decision-1" && approval.tool == "filesystem.write" && approval.deadline_ms == Some(300_000)),
+        "HTTP approval event must retain the requested tool and finite expiry"
     );
     engine.acknowledge(&approval[0])?;
     engine.decide("conversation", "message", "decision-1", true, 2).await?;
@@ -458,7 +459,8 @@ async fn absent_prx_expiry_uses_the_configured_bound() -> TestResult {
     let (_root, mut engine) = engine(&server, 1)?;
     submit(&mut engine).await?;
     assert!(
-        matches!(engine.poll(2).await?.as_slice(), [EngineEvent::ApprovalRequired {approval, ..}] if approval.deadline_ms == 600_002)
+        matches!(engine.poll(2).await?.as_slice(), [EngineEvent::ApprovalRequired {approval, ..}] if approval.deadline_ms == Some(600_002)),
+        "missing PRX expiry must use the configured HTTP bound"
     );
     Ok(())
 }

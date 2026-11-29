@@ -23,6 +23,7 @@ use tokio::{
 
 type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
 const TEST_DEADLINE: Duration = Duration::from_secs(20);
+const OVERSIZE_CHUNK: [u8; 8192] = [b'x'; 8192];
 
 fn store()
 -> std::result::Result<(tempfile::TempDir, Arc<CheckpointStore>), Box<dyn std::error::Error>> {
@@ -31,6 +32,17 @@ fn store()
     let store = Arc::new(CheckpointStore::new(dir.path().join("state.json"))?);
     store.save(&Checkpoint { account_id: "agent".into(), ..Checkpoint::default() })?;
     Ok((dir, store))
+}
+fn policy() -> ramflux_protocol::message::AgentRecord {
+    ramflux_protocol::message::AgentRecord {
+        lifecycle: "U".into(),
+        config: Some(ramflux_protocol::message::AgentConfigData {
+            autonomy: "full".into(),
+            enabled: Some(true),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
 }
 fn turn(request: Value) -> Turn {
     Turn {
@@ -42,7 +54,10 @@ fn turn(request: Value) -> Turn {
         started: false,
         lost: false,
         text: String::new(),
-        outputs: Default::default(), next_output: 0, terminal: false, saw_final: false,
+        outputs: std::collections::VecDeque::new(),
+        next_output: 0,
+        terminal: false,
+        saw_final: false,
     }
 }
 fn reply(key: &str, text: &str, final_: bool) -> Value {
@@ -134,7 +149,7 @@ fn bridge_replay_conflict_and_snapshot_survive_restart() -> TestResult {
         return Err("missing final reply".into());
     };
     assert!(
-        intents.as_slice() == &[crate::Intent::ReplyText("first last".into())],
+        intents.as_slice() == [crate::Intent::ReplyText("first last".into())],
         "restart and replay must produce one exact accumulated reply"
     );
     assert_eq!(
@@ -142,7 +157,10 @@ fn bridge_replay_conflict_and_snapshot_survive_restart() -> TestResult {
         Some(8),
         "background journal commits must preserve the runner cursor"
     );
-    resumed.receive("turn.status", &json!({"conversation_id":"dm","turn_id":"m.input","state":"done"}))?;
+    resumed.receive(
+        "turn.status",
+        &json!({"conversation_id":"dm","turn_id":"m.input","state":"done"}),
+    )?;
     let mut output = store.load()?;
     output.pending = Some(crate::checkpoint::Pending {
         seq: 8,
@@ -199,7 +217,7 @@ async fn bridge_socket_round_trip_and_host_restart_replay() -> TestResult {
             send(&mut writer, json!({"jsonrpc":"2.0","id":input.id,"result":{"ok":true}})).await?;
             send(&mut writer, wire::request(&Id::String("prx-1".into()), "reply.text", reply("run:1", "one ", false))).await?;
             assert!(read(&mut reader).await?.result.is_some(), "partial reply must be journaled before acknowledgement");
-            first_tx.send(()).map_err(|_| Error::State)?;
+            first_tx.send(()).map_err(|()| Error::State)?;
             resume_rx.await.map_err(|_| Error::State)?;
             drop(writer); drop(reader);
             let (socket, _) = listener.accept().await.map_err(|_| Error::State)?;
@@ -220,12 +238,13 @@ async fn bridge_socket_round_trip_and_host_restart_replay() -> TestResult {
                     replies += 1;
                 }
             }
-            done_tx.send(()).map_err(|_| Error::State)?;
+            done_tx.send(()).map_err(|()| Error::State)?;
             stop_rx.await.map_err(|_| Error::State)?;
             Ok::<(), Error>(())
         });
         let mut engine = BridgeEngine::new(&config, "agent")?;
         engine.attach_checkpoint(Arc::clone(&store))?;
+        engine.configure_authorization(&policy())?;
         engine.set_sender(json!({"principal_id":"human-root","device_id":"human-device","kind":"human","trust":"unverified","is_self":false,"timestamp_ms":1}))?;
         engine.submit(EngineInput { conversation: ConversationInput { conversation_id: "dm", message_id: "input", text: "[IMAGE:literal]" }, sender_display_name: "Human", chat_kind: "direct", mentioned: false }, 1).await?;
         first_rx.await?;
@@ -235,14 +254,15 @@ async fn bridge_socket_round_trip_and_host_restart_replay() -> TestResult {
         drop(engine);
         let mut restarted = BridgeEngine::new(&config, "agent")?;
         restarted.restore(Some(&saved))?;
-        resume_tx.send(()).map_err(|_| "resume")?;
+        resume_tx.send(()).map_err(|()| "resume")?;
         restarted.attach_checkpoint(Arc::clone(&store))?;
+        restarted.configure_authorization(&policy())?;
         done_rx.await?;
         let events = restarted.poll(2).await?;
         let Some(EngineEvent::Intents { intents, .. }) = events.first() else { return Err("missing reply".into()) };
-        assert!(intents.as_slice() == &[crate::Intent::ReplyText("one two".into())], "replayed partial plus final must produce one complete reply");
+        assert!(intents.as_slice() == [crate::Intent::ReplyText("one two".into())], "replayed partial plus final must produce one complete reply");
         restarted.shutdown().await;
-        stop_tx.send(()).map_err(|_| "stop peer")?;
+        stop_tx.send(()).map_err(|()| "stop peer")?;
         peer.await??;
         Ok::<(), Box<dyn std::error::Error>>(())
     }).await??;
@@ -272,7 +292,7 @@ async fn bridge_framing_survives_cancelled_read_and_refuses_truncation() -> Test
 }
 
 #[test]
-fn bridge_configuration_excludes_dual_dialogue_engines() -> TestResult {
+fn bridge_configuration_excludes_dual_dialogue_engines() {
     let bridge = json!({"socket":"/private/run/bridge.sock","authorization":"full"});
     assert!(
         serde_json::from_value::<crate::EngineConfig>(json!({"bridge":bridge})).is_ok(),
@@ -282,7 +302,6 @@ fn bridge_configuration_excludes_dual_dialogue_engines() -> TestResult {
         serde_json::from_value::<crate::EngineConfig>(json!({"bridge":bridge,"prx":{}})).is_err(),
         "one account must never have two active dialogue paths"
     );
-    Ok(())
 }
 
 #[tokio::test]
@@ -304,6 +323,7 @@ async fn bridge_second_connection_is_a_fatal_typed_refusal() -> TestResult {
         });
         let mut engine = BridgeEngine::new(&config, "agent")?;
         engine.attach_checkpoint(store)?;
+        engine.configure_authorization(&policy())?;
         peer.await??;
         assert!(matches!(engine.poll(1).await, Err(Error::BridgeRefused { code: -32004 })), "transport refusal id zero must be recognised before correlation");
         engine.shutdown().await;
@@ -322,21 +342,39 @@ fn bridge_multiple_final_messages_close_only_on_terminal_status() -> TestResult 
     journal.receive("reply.text", &reply("run:1", "notice", true))?;
     journal.receive("reply.surface", &json!({"conversation_id":"dm","turn_id":"m.input","idempotency_key":"run:2","surface_id":"final-m.input","content":{"text":"mirror"}}))?;
     journal.receive("reply.text", &reply("run:3", "answer", true))?;
-    assert!(!journal.snapshot()?.turns.get("m.input").ok_or("turn")?.terminal, "final text is one message, not a terminal turn status");
+    assert!(
+        !journal.snapshot()?.turns.get("m.input").ok_or("turn")?.terminal,
+        "final text is one message, not a terminal turn status"
+    );
     let mut checkpoint = store.load()?;
     for (index, expected) in ["notice", "answer"].into_iter().enumerate() {
         let events = journal.snapshot()?.events();
-        let Some(EngineEvent::Intents { intents, .. }) = events.first() else { return Err("output missing".into()) };
-        assert!(intents.as_slice() == &[crate::Intent::ReplyText(expected.into())], "completed messages must preserve arrival order and suppress mirrored surfaces");
-        assert_eq!(journal.reply_index("dm", "input")?, index, "each final text needs its own stable RF operation id");
+        let Some(EngineEvent::Intents { intents, .. }) = events.first() else {
+            return Err("output missing".into());
+        };
+        assert!(
+            intents.as_slice() == [crate::Intent::ReplyText(expected.into())],
+            "completed messages must preserve arrival order and suppress mirrored surfaces"
+        );
+        assert_eq!(
+            journal.reply_index("dm", "input")?,
+            index,
+            "each final text needs its own stable RF operation id"
+        );
         checkpoint.pending = None;
         journal.handoff("dm", "input", &checkpoint)?;
     }
     journal.receive("turn.status", &json!({"conversation_id":"dm","turn_id":"m.input","state":"failed","error":{"code":"bridge_lost"}}))?;
     let events = journal.snapshot()?.events();
-    assert!(matches!(events.as_slice(), [EngineEvent::Intents { intents, .. }] if intents.is_empty()), "a completed text wins over late bridge_lost; no failure notice");
+    assert!(
+        matches!(events.as_slice(), [EngineEvent::Intents { intents, .. }] if intents.is_empty()),
+        "a completed text wins over late bridge_lost; no failure notice"
+    );
     journal.complete("dm", "input")?;
-    assert!(journal.snapshot()?.turns.is_empty(), "terminal status retires the turn after its outputs transfer");
+    assert!(
+        journal.snapshot()?.turns.is_empty(),
+        "terminal status retires the turn after its outputs transfer"
+    );
     journal.receive("reply.text", &reply("run:3", "answer", true))?;
     assert!(journal.snapshot()?.events().is_empty(), "dedupe receipts survive terminal retirement");
     Ok(())
@@ -350,8 +388,7 @@ async fn bridge_oversized_reply_drains_without_losing_next_frame() -> TestResult
         let mut framing = wire::Reader::default();
         let peer = tokio::spawn(async move {
             writer.write_all(b"{\"jsonrpc\":\"2.0\",\"params\":{\"text\":\"").await?;
-            const CHUNK: [u8; 8192] = [b'x'; 8192];
-            for _ in 0..(wire::MAX_FRAME / CHUNK.len() + 2) { writer.write_all(&CHUNK).await?; }
+            for _ in 0..(wire::MAX_FRAME / OVERSIZE_CHUNK.len() + 2) { writer.write_all(&OVERSIZE_CHUNK).await?; }
             writer.write_all(b"\",\"conversation_id\":\"dm\",\"turn_id\":\"m.input\"},\"id\":\"large\",\"method\":\"reply.text\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}\n").await?;
             Ok::<(), std::io::Error>(())
         });
