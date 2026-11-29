@@ -302,10 +302,19 @@ impl State {
                             intents: vec![card.intent()],
                         }
                     } else if let Some(reason) = &output.failure {
-                        EngineEvent::VisibleFailure {
-                            conversation_id: turn.conversation.clone(),
-                            message_id: turn.message.clone(),
-                            reason: reason.clone(),
+                        if self.approvals.closes_failure(&turn.conversation, &turn.message, reason)
+                        {
+                            EngineEvent::Intents {
+                                conversation_id: turn.conversation.clone(),
+                                message_id: turn.message.clone(),
+                                intents: Vec::new(),
+                            }
+                        } else {
+                            EngineEvent::VisibleFailure {
+                                conversation_id: turn.conversation.clone(),
+                                message_id: turn.message.clone(),
+                                reason: reason.clone(),
+                            }
                         }
                     } else {
                         EngineEvent::Intents {

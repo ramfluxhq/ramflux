@@ -514,15 +514,25 @@ impl<E: EngineProvider> AgentHost<E> {
     ) -> Result<()> {
         let EngineEvent::ApprovalResolved {
             conversation_id,
-            message_id,
             decision_id,
             tool,
             outcome,
             reason,
+            error_code,
+            decided_at,
+            decider,
+            ..
         } = event
         else {
             return Err(Error::State);
         };
+        let human_decision = matches!(
+            outcome,
+            crate::EngineApprovalOutcome::Approved | crate::EngineApprovalOutcome::Denied
+        );
+        if human_decision && decider.is_none() {
+            return Err(Error::Unauthorized);
+        }
         let summary = match outcome {
             crate::EngineApprovalOutcome::Approved => "Tool request approved.",
             crate::EngineApprovalOutcome::Denied => "Tool request denied.",
@@ -536,60 +546,61 @@ impl<E: EngineProvider> AgentHost<E> {
                 decision_id,
                 outcome,
                 reason,
+                error_code,
+                decided_at,
+                decider,
             ))
             .map_err(|_| Error::State)?,
         );
-        let card_bytes = ramflux_protocol::canonical_json_bytes(&(
-            &self.config.account_id,
-            conversation_id,
-            message_id,
-            decision_id,
-        ))
-        .map_err(|_| Error::State)?;
-        let card_id = format!(
-            "bridge-{}",
-            ramflux_protocol::hash_base64url("ramflux.agent.bridge.card.v1", &card_bytes)
-        );
-        // This mirrors a peer observation. It must never be used as a signed grant.
-        bus.request(
-            "agent.approval.publish",
-            json!({
-                "approval_id":card_id,"conversation_id":conversation_id,"session":conversation_id,
-                "source":"prx","status":"decided","decision":outcome,"cause":reason,
-                "tool":safe_tool_label(tool),"preview":summary
-            }),
-            Some(&operation),
-        )
-        .await?;
-        if *outcome != crate::EngineApprovalOutcome::Approved {
-            if let Some(bridge) = self
-                .state
-                .approvals
-                .get(conversation_id)
-                .filter(|bridge| {
-                    bridge.message_id == *message_id && bridge.decision_id == *decision_id
-                })
-                .cloned()
-            {
-                let view = self.task_view(bus, &bridge).await?;
-                if !view.is_null()
-                    && validate_task(&view, &bridge, &self.state.principal_id).is_ok()
-                {
-                    let failure = match outcome {
-                        crate::EngineApprovalOutcome::Denied => EngineFailure::ApprovalDeclined,
-                        crate::EngineApprovalOutcome::Expired => EngineFailure::ApprovalTimeout,
-                        crate::EngineApprovalOutcome::Cancelled
-                        | crate::EngineApprovalOutcome::Approved => {
-                            EngineFailure::ApprovalUnavailable
-                        }
-                    };
-                    let mut ignored_notice = Vec::new();
-                    self.fail_approval(bus, &bridge, &view, failure, &mut ignored_notice).await?;
-                } else {
-                    self.state.approvals.remove(conversation_id);
-                    self.save_state()?;
-                }
-            }
+        // Update the admitted pending record; the peer observation never mints a grant.
+        bus.request("agent.approval.publish", json!({
+            "approval_id":decision_id,"conversation_id":conversation_id,"session":conversation_id,
+            "source":"prx","status":"decided","outcome":outcome,
+            "decision":human_decision.then_some(outcome),
+            "reason":error_code.is_none().then_some(reason),"error_code":error_code,
+            "decided_at":decided_at,"decider":decider,
+            "tool":safe_tool_label(tool),"preview":summary
+        }), Some(&operation)).await?;
+        self.retire_approval_outcome(bus, event).await
+    }
+
+    async fn retire_approval_outcome(
+        &mut self,
+        bus: &mut impl AgentBus,
+        event: &EngineEvent,
+    ) -> Result<()> {
+        let EngineEvent::ApprovalResolved {
+            conversation_id, message_id, decision_id, outcome, ..
+        } = event
+        else {
+            return Err(Error::State);
+        };
+        if *outcome == crate::EngineApprovalOutcome::Approved {
+            return Ok(());
+        }
+        let Some(bridge) = self
+            .state
+            .approvals
+            .get(conversation_id)
+            .filter(|bridge| bridge.message_id == *message_id && bridge.decision_id == *decision_id)
+            .cloned()
+        else {
+            return Ok(());
+        };
+        let view = self.task_view(bus, &bridge).await?;
+        if !view.is_null() && validate_task(&view, &bridge, &self.state.principal_id).is_ok() {
+            let failure = match outcome {
+                crate::EngineApprovalOutcome::Denied => EngineFailure::ApprovalDeclined,
+                crate::EngineApprovalOutcome::Expired => EngineFailure::ApprovalTimeout,
+                crate::EngineApprovalOutcome::Cancelled
+                | crate::EngineApprovalOutcome::Approved => EngineFailure::ApprovalUnavailable,
+            };
+            // Closing the card emits its existing update event, never a new chat-text intent.
+            let mut ignored_notice = Vec::new();
+            self.fail_approval(bus, &bridge, &view, failure, &mut ignored_notice).await?;
+        } else {
+            self.state.approvals.remove(conversation_id);
+            self.save_state()?;
         }
         Ok(())
     }

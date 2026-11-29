@@ -525,7 +525,7 @@ impl<E: EngineProvider> AgentHost<E> {
                             continue;
                         }
                     };
-                    if !started {
+                    if !started && !self.engine.signed_bridge_approvals() {
                         let EngineEvent::ApprovalRequired { conversation_id, message_id, .. } =
                             &acknowledged
                         else {
@@ -612,6 +612,11 @@ impl<E: EngineProvider> AgentHost<E> {
             return Err(Error::State);
         };
         let bridge = self.engine.signed_bridge_approvals();
+        let pending_approval = self
+            .state
+            .approvals
+            .get(conversation_id)
+            .is_some_and(|approval| approval.message_id == *message_id);
         if bridge
             && *reason != crate::EngineFailure::Busy
             && self
@@ -619,6 +624,18 @@ impl<E: EngineProvider> AgentHost<E> {
                 .await?
         {
             self.complete_resumed_task(bus, conversation_id, false).await?;
+        }
+        if bridge
+            && (pending_approval && *reason != crate::EngineFailure::Busy
+                || matches!(
+                    reason,
+                    crate::EngineFailure::ApprovalUnavailable
+                        | crate::EngineFailure::ApprovalTimeout
+                        | crate::EngineFailure::ApprovalDeclined
+                ))
+        {
+            // Bridge approval closures are delivered by their existing card-update event.
+            return Ok(());
         }
         self.emit_intents(
             bus,

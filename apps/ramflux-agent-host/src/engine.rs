@@ -204,6 +204,14 @@ pub enum EngineApprovalOutcome {
     Cancelled,
 }
 
+/// Identity copied from an SDK-admitted human decision, never from a peer outcome.
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EngineApprovalDecider {
+    pub principal_id: String,
+    pub device_id: String,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum EngineEvent {
@@ -225,6 +233,9 @@ pub enum EngineEvent {
         tool: String,
         outcome: EngineApprovalOutcome,
         reason: String,
+        error_code: Option<String>,
+        decided_at: u64,
+        decider: Option<EngineApprovalDecider>,
     },
     VisibleFailure {
         conversation_id: String,

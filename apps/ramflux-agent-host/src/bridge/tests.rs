@@ -704,7 +704,7 @@ async fn bridge_pending_approval_closes_cancelled_without_claiming_a_human_decis
             if !events.is_empty() { break events; }
             tokio::task::yield_now().await;
         };
-        assert!(matches!(events.as_slice(), [EngineEvent::ApprovalResolved { outcome: crate::EngineApprovalOutcome::Cancelled, reason, .. }] if reason == "cancelled"), "terminal failure must close the pending card exactly once as cancelled");
+        assert!(matches!(events.as_slice(), [EngineEvent::ApprovalResolved { outcome: crate::EngineApprovalOutcome::Cancelled, reason, error_code, decided_at, decider, .. }] if reason == "cancelled" && error_code.as_deref() == Some("cancelled") && *decided_at > 0 && decider.is_none()), "terminal failure must close the pending card once with its exact error code, closure time and no fabricated human decider");
         for event in &events { engine.acknowledge(event)?; }
         assert!(engine.poll(4).await?.is_empty(), "late cancellation status must not produce a second notice");
         engine.shutdown().await;

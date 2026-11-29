@@ -332,7 +332,35 @@ fn parse_resolution(params: &Value) -> Result<ResolutionFrame> {
 struct Resolution {
     outcome: EngineApprovalOutcome,
     reason: String,
+    error_code: Option<String>,
+    decided_at: u64,
     ready: bool,
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Chosen {
+    choice: Choice,
+    decider: crate::EngineApprovalDecider,
+}
+
+impl Chosen {
+    fn from_decision(decision: &Decision) -> Self {
+        Self {
+            choice: decision.choice,
+            decider: crate::EngineApprovalDecider {
+                principal_id: decision.decided_by.principal_id.clone(),
+                device_id: decision.decided_by.device_id.clone(),
+            },
+        }
+    }
+
+    fn decider_for(&self, outcome: EngineApprovalOutcome) -> Option<crate::EngineApprovalDecider> {
+        match (self.choice, outcome) {
+            (Choice::Approved, EngineApprovalOutcome::Approved) => Some(self.decider.clone()),
+            _ => None,
+        }
+    }
 }
 
 /// Minimal card facts survive turn handoff; grant bodies and argument previews do not.
@@ -344,9 +372,43 @@ struct Card {
     message: String,
     tool: String,
     ordinal: u64,
-    chosen: bool,
+    chosen: Option<Chosen>,
     resolution: Option<Resolution>,
     announced: bool,
+}
+
+impl Card {
+    fn validate(&self, next: u64) -> Result<()> {
+        if !identifier(&self.conversation)
+            || !identifier(&self.turn)
+            || !identifier(&self.message)
+            || !identifier(&self.tool)
+            || self.ordinal == 0
+            || self.ordinal > next
+            || self.announced && self.resolution.as_ref().is_none_or(|resolution| !resolution.ready)
+            || self.resolution.as_ref().is_some_and(|resolution| {
+                !identifier(&resolution.reason)
+                    || resolution.decided_at == 0
+                    || resolution.decided_at > 9_007_199_254_740_991
+                    || resolution.error_code.as_ref().is_some_and(|code| {
+                        *code != resolution.reason
+                            || resolution.outcome != EngineApprovalOutcome::Cancelled
+                    })
+                    || resolution.outcome == EngineApprovalOutcome::Approved
+                        && self
+                            .chosen
+                            .as_ref()
+                            .and_then(|chosen| chosen.decider_for(resolution.outcome))
+                            .is_none()
+            })
+            || self.chosen.as_ref().is_some_and(|chosen| {
+                !identifier(&chosen.decider.principal_id) || !identifier(&chosen.decider.device_id)
+            })
+        {
+            return Err(Error::State);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -380,22 +442,10 @@ impl State {
             return Err(Error::State);
         }
         for (id, card) in &self.cards {
-            if !identifier(id)
-                || !identifier(&card.conversation)
-                || !identifier(&card.turn)
-                || !identifier(&card.message)
-                || !identifier(&card.tool)
-                || card.ordinal == 0
-                || card.ordinal > self.next
-                || card.announced
-                    && card.resolution.as_ref().is_none_or(|resolution| !resolution.ready)
-                || card.resolution.as_ref().is_some_and(|resolution| {
-                    !identifier(&resolution.reason)
-                        || resolution.outcome == EngineApprovalOutcome::Approved && !card.chosen
-                })
-            {
+            if !identifier(id) {
                 return Err(Error::State);
             }
+            card.validate(self.next)?;
         }
         let mut ordinals = BTreeSet::new();
         for (id, pending) in &self.pending {
@@ -405,7 +455,7 @@ impl State {
                 || card.turn != pending.request.turn_id
                 || card.message != pending.message_id
                 || card.ordinal != pending.ordinal
-                || card.chosen != pending.decision.is_some()
+                || card.chosen != pending.decision.as_ref().map(Chosen::from_decision)
             {
                 return Err(Error::State);
             }
@@ -475,7 +525,7 @@ impl State {
                 message: message.into(),
                 tool: request.tool_name.clone(),
                 ordinal: self.next,
-                chosen: false,
+                chosen: None,
                 resolution: None,
                 announced: false,
             },
@@ -517,6 +567,12 @@ impl State {
                     tool: card.tool.clone(),
                     outcome: resolution.outcome,
                     reason: resolution.reason.clone(),
+                    error_code: resolution.error_code.clone(),
+                    decided_at: resolution.decided_at,
+                    decider: card
+                        .chosen
+                        .as_ref()
+                        .and_then(|chosen| chosen.decider_for(resolution.outcome)),
                 });
             }
         }
@@ -560,11 +616,18 @@ impl State {
         if card.resolution.is_some() {
             return Ok(());
         }
-        if frame.outcome == EngineApprovalOutcome::Approved && !card.chosen {
+        if frame.outcome == EngineApprovalOutcome::Approved
+            && card.chosen.as_ref().and_then(|chosen| chosen.decider_for(frame.outcome)).is_none()
+        {
             return Err(Error::Unauthorized);
         }
-        card.resolution =
-            Some(Resolution { outcome: frame.outcome, reason: frame.reason, ready: false });
+        card.resolution = Some(Resolution {
+            outcome: frame.outcome,
+            reason: frame.reason,
+            error_code: None,
+            decided_at: crate::bus::now_ms(),
+            ready: false,
+        });
         if let Some(pending) = self.pending.get_mut(&frame.approval_id) {
             if frame.outcome == EngineApprovalOutcome::Approved {
                 // A peer outcome can confirm only the already verified, durably chosen grant.
@@ -592,6 +655,8 @@ impl State {
                 card.resolution = Some(Resolution {
                     outcome: EngineApprovalOutcome::Cancelled,
                     reason: code.into(),
+                    error_code: Some(code.into()),
+                    decided_at: crate::bus::now_ms(),
                     ready: false,
                 });
                 if let Some(pending) = self.pending.get_mut(id) {
@@ -644,6 +709,27 @@ impl State {
                 && pending.message_id == message
                 && matches!(pending.phase, Phase::Pending | Phase::Ready)
                 && index.is_none_or(|index| index >= pending.reply_boundary)
+        })
+    }
+
+    pub(super) fn closes_failure(
+        &self,
+        conversation: &str,
+        message: &str,
+        failure: &crate::EngineFailure,
+    ) -> bool {
+        self.cards.values().any(|card| {
+            card.conversation == conversation
+                && card.message == message
+                && card
+                    .resolution
+                    .as_ref()
+                    .and_then(|resolution| resolution.error_code.as_deref())
+                    .is_some_and(|code| match code {
+                        "bridge_lost" => *failure == crate::EngineFailure::BridgeLost,
+                        "prx_restarted" => *failure == crate::EngineFailure::PrxRestarted,
+                        _ => *failure == crate::EngineFailure::Rejected,
+                    })
         })
     }
 
@@ -913,7 +999,8 @@ impl super::outbox::Journal {
             }
             pending.bind(binding.clone())?;
             pending.choose(&binding, Choice::Approved, actor, now_ms)?;
-            state.approvals.cards.get_mut(scope.2).ok_or(Error::State)?.chosen = true;
+            let chosen = pending.decision.as_ref().map(Chosen::from_decision);
+            state.approvals.cards.get_mut(scope.2).ok_or(Error::State)?.chosen = chosen;
             Ok(false)
         })?;
         // The request has been durably queued, but only a matched peer receipt completes it.
