@@ -52,9 +52,11 @@ pub(super) fn measure(
         let hints = serde_json::to_vec(&(&row.metadata, &row.thumbnail))
             .map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?
             .len();
+        let names = serde_json::to_vec(&(&row.file_name, &row.mime, source))
+            .map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?.len();
         size = size
             .saturating_add(512)
-            .saturating_add(6 * (row.file_name.len() + row.mime.len() + source.len()))
+            .saturating_add(names)
             .saturating_add(hints)
             .saturating_add(encoded(native))
             .saturating_add(encoded(capability));
