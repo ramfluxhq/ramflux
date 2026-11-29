@@ -35,7 +35,7 @@ impl OwnerAttachmentOperation {
     /// Refuses a zero authority generation, an illegal chunk size, or an oversized length.
     pub fn reserve(input: &OwnerReserve<'_>) -> Result<(Self, Vec<u8>), FormatError> {
         if !matches!(input.network_chunk_bytes, 524_288 | 1_048_576)
-            || input.plaintext_length > 4_u64 << 30
+            || input.plaintext_length > super::MAX_FILE_BYTES
         {
             return Err(FormatError("operation range"));
         }

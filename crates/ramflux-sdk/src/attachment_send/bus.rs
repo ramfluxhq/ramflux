@@ -538,6 +538,9 @@ fn download_page(
         rows.push(json!({
             "transfer_id": record.import_id,
             "import_id": record.import_id,
+            "message_id": record.message_id,
+            "index": record.index,
+            "operation_id": record.operation_id,
             "direction": "download",
             "generation": record.generation,
             "phase": record.phase.wire(),

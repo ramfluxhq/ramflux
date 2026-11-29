@@ -71,6 +71,12 @@ pub(crate) enum JournalCall {
         event: Option<(String, serde_json::Value)>,
         reply: tokio::sync::oneshot::Sender<Result<(), Refusal>>,
     },
+    /// Pause or resume snapshot for one live download. The actor owns the revision.
+    Pause {
+        import_id: String,
+        paused: bool,
+        reply: tokio::sync::oneshot::Sender<Result<(), Refusal>>,
+    },
 }
 
 /// Bounded: the worker has at most one call in flight, so this only absorbs scheduling jitter.
@@ -99,6 +105,17 @@ impl JournalSink {
             .blocking_send(JournalCall::Import { key: key.to_owned(), record, event, reply })
             .map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
         answer.blocking_recv().map_err(|_| Refusal::new(CODE_SEAL_FAILED))?
+    }
+
+    /// Queues a pause or resume snapshot. Does not wait: the caller is on the async bus.
+    /// # Errors
+    /// Returns `seal_failed` when the journal queue is full or closed.
+    pub(crate) fn try_pause(&self, import_id: &str, paused: bool) -> Result<(), Refusal> {
+        let (reply, _answer) = tokio::sync::oneshot::channel();
+        self.tx
+            .try_send(JournalCall::Pause { import_id: import_id.to_owned(), paused, reply })
+            .map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+        Ok(())
     }
 }
 
