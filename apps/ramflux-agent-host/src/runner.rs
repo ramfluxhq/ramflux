@@ -255,10 +255,11 @@ impl<E: EngineProvider> AgentHost<E> {
             if conversation["group_id"].is_string() {
                 return Ok(());
             }
-            if message
-                .pointer("/content/message/media")
-                .and_then(serde_json::Value::as_array)
-                .is_some_and(|media| !media.is_empty())
+            if !self.engine.accepts_attachments()
+                && message
+                    .pointer("/content/message/media")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|media| !media.is_empty())
             {
                 return self
                     .handle_engine_events(
@@ -281,7 +282,9 @@ impl<E: EngineProvider> AgentHost<E> {
         let mentioned = participant::mentions_self(bus, &self.state, &message).await?;
         let events = self
             .engine
-            .submit(
+            .submit_with_bus(
+                bus,
+                &self.state,
                 EngineInput {
                     conversation: ConversationInput { conversation_id, message_id, text },
                     sender_display_name: &sender_display_name,
@@ -485,7 +488,15 @@ impl<E: EngineProvider> AgentHost<E> {
             if text.is_empty() || text.len() > crate::config::MAX_TEXT_BYTES {
                 return Err(Error::Limit);
             }
-            participant::reply_outputs(bus, &self.state, &conversation, &message, text, self.engine.reply_index(conversation_id, message_id)?).await?
+            participant::reply_outputs(
+                bus,
+                &self.state,
+                &conversation,
+                &message,
+                text,
+                self.engine.reply_index(conversation_id, message_id)?,
+            )
+            .await?
         } else {
             if !matches!(intents.first(), Some(Intent::CreateSurface(_))) {
                 return Err(Error::State);

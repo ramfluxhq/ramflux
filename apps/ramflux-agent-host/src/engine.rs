@@ -17,6 +17,8 @@ use std::future::Future;
 #[serde(rename_all = "snake_case")]
 /// Bounded failure classes safe to persist and show without provider diagnostics.
 pub enum EngineFailure {
+    AttachmentTooLarge,
+    AttachmentInvalid,
     BridgeLost,
     #[default]
     Rejected,
@@ -40,6 +42,12 @@ impl EngineFailure {
     #[must_use]
     pub fn reply(&self) -> Cow<'static, str> {
         match self {
+            Self::AttachmentTooLarge => Cow::Borrowed(
+                "Attachment not delivered (byte limit exceeded). [agent_attachment_too_large]",
+            ),
+            Self::AttachmentInvalid => Cow::Borrowed(
+                "Attachment not delivered (verification or delivery failed). [agent_attachment_invalid]",
+            ),
             Self::BridgeLost => Cow::Borrowed(
                 "The agent bridge disconnected before the turn completed. [bridge_lost]",
             ),
@@ -213,6 +221,32 @@ pub struct RunApprovalPost {
 }
 
 pub trait EngineProvider {
+    /// Submit with the account bus when the provider converts authenticated media.
+    /// # Errors
+    /// Returns admission, identity or provider failures.
+    fn submit_with_bus<'a>(
+        &'a mut self,
+        _bus: &'a mut impl crate::AgentBus,
+        _identity: &'a crate::Checkpoint,
+        input: EngineInput<'a>,
+        now_ms: u64,
+    ) -> impl Future<Output = Result<Vec<EngineEvent>>> + 'a {
+        self.submit(input, now_ms)
+    }
+    /// Drive queued file conversion outside the socket reader.
+    /// # Errors
+    /// Returns identity, storage or bus failures requiring host recovery.
+    fn poll_with_bus<'a>(
+        &'a mut self,
+        _bus: &'a mut impl crate::AgentBus,
+        now_ms: u64,
+    ) -> impl Future<Output = Result<Vec<EngineEvent>>> + 'a {
+        self.poll(now_ms)
+    }
+    /// Whether this provider admits authenticated attachments.
+    fn accepts_attachments(&self) -> bool {
+        false
+    }
     /// Attach the existing checkpoint before starting background engine work.
     /// # Errors
     /// Returns a durable-state or engine startup refusal.
@@ -232,7 +266,9 @@ pub trait EngineProvider {
     /// Stable output ordinal within one input turn.
     /// # Errors
     /// Returns a checkpoint error when the engine cannot read its output journal.
-    fn reply_index(&self, _conversation: &str, _message: &str) -> Result<usize> { Ok(0) }
+    fn reply_index(&self, _conversation: &str, _message: &str) -> Result<usize> {
+        Ok(0)
+    }
     /// Atomically transfer a durable engine event into the runner's exact write-ahead output.
     /// # Errors
     /// Returns a checkpoint failure; false requests the ordinary runner save path.

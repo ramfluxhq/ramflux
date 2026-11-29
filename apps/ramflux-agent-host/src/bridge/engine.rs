@@ -3,10 +3,10 @@
 
 //! Engine integration; socket acknowledgements and RFD output have independent lifecycles.
 #[path = "attach.rs"]
-mod attach;
+pub(super) mod attach;
 use super::{
     conn,
-    outbox::{Journal, State, Turn},
+    outbox::{Journal, Recovery, State, Turn},
     wire,
 };
 use crate::{
@@ -59,9 +59,7 @@ impl BridgeEngine {
         let message = input.message_id;
         if !message.is_empty()
             && message.len() <= 126
-            && message
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
+            && message.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
         {
             return format!("m.{message}");
         }
@@ -69,6 +67,79 @@ impl BridgeEngine {
             "m.{}",
             ramflux_protocol::hash_base64url("ramflux.agent.bridge.turn.v1", message.as_bytes())
         )
+    }
+    fn submit_input(
+        &mut self,
+        input: &EngineInput<'_>,
+        now_ms: u64,
+        files: Option<attach::TurnFiles>,
+    ) -> Result<Vec<EngineEvent>> {
+        if input.chat_kind == "group"
+            || input.conversation.text.len() > crate::config::MAX_TEXT_BYTES
+        {
+            return Err(Error::EngineRejected);
+        }
+        let mut sender = self.sender.take().ok_or(Error::Unauthorized)?;
+        let fields = sender.as_object_mut().ok_or(Error::State)?;
+        let timestamp =
+            fields.remove("timestamp_ms").and_then(|value| value.as_u64()).unwrap_or(now_ms);
+        fields.insert("display_name".into(), json!(input.sender_display_name));
+        let id = Self::identity(&input.conversation);
+        let conversation = input.conversation.conversation_id;
+        let message = input.conversation.message_id;
+        let idempotency = format!("rf:{}", id.strip_prefix("m.").ok_or(Error::State)?);
+        let request = wire::neutralize(json!({
+            "conversation_id":conversation,"message_id":message,"sender":sender,
+            "chat":{"conversation_id":conversation,"kind":"dm","member_count":2,"mentioned":input.mentioned},
+            "text":input.conversation.text,"timestamp_ms":timestamp,"turn_id":id,
+            "idempotency_key":idempotency,
+        }));
+        let mut request = request;
+        if let Some(files) = &files {
+            request
+                .as_object_mut()
+                .ok_or(Error::State)?
+                .insert("attachments".into(), json!(files.wire()));
+        }
+        self.journal()?.healthy()?;
+        self.journal()?.update(|state| {
+            if let Some(old) = state.turns.get(&id) {
+                return if old.conversation == conversation && old.message == message {
+                    Ok(())
+                } else {
+                    Err(Error::EngineRejected)
+                };
+            }
+            if let Some(old) = state.retired.get(&id) {
+                return if old.conversation == conversation {
+                    Ok(())
+                } else {
+                    Err(Error::EngineRejected)
+                };
+            }
+            state.next_input = state.next_input.checked_add(1).ok_or(Error::Limit)?;
+            if let Some(files) = files {
+                state.files.insert(id.clone(), files);
+            }
+            state.turns.insert(
+                id,
+                Turn {
+                    ordinal: state.next_input,
+                    conversation: conversation.into(),
+                    message: message.into(),
+                    request,
+                    accepted: false,
+                    recovery: Recovery::Unstarted,
+                    text: String::new(),
+                    outputs: std::collections::VecDeque::default(),
+                    next_output: 0,
+                    terminal: false,
+                    saw_final: false,
+                },
+            );
+            Ok(())
+        })?;
+        Ok(Vec::new())
     }
     /// Stop the owned socket task and release its checkpoint reference.
     pub async fn shutdown(&mut self) {
@@ -103,10 +174,7 @@ impl EngineProvider for BridgeEngine {
     fn set_sender(&mut self, sender: Value) -> Result<()> {
         wire::field(&sender, "principal_id")?;
         wire::field(&sender, "device_id")?;
-        if !matches!(
-            sender.get("kind").and_then(Value::as_str),
-            Some("human" | "headless_ai")
-        ) {
+        if !matches!(sender.get("kind").and_then(Value::as_str), Some("human" | "headless_ai")) {
             return Err(Error::Unauthorized);
         }
         self.sender = Some(sender);
@@ -115,69 +183,58 @@ impl EngineProvider for BridgeEngine {
     fn intents(&mut self, _input: &ConversationInput<'_>) -> Result<Vec<Intent>> {
         Err(Error::State)
     }
-    async fn submit(&mut self, input: EngineInput<'_>, now_ms: u64) -> Result<Vec<EngineEvent>> {
-        if input.chat_kind == "group"
-            || input.conversation.text.len() > crate::config::MAX_TEXT_BYTES
-        {
-            return Err(Error::EngineRejected);
-        }
-        let mut sender = self.sender.take().ok_or(Error::Unauthorized)?;
-        let fields = sender.as_object_mut().ok_or(Error::State)?;
-        let timestamp = fields
-            .remove("timestamp_ms")
-            .and_then(|value| value.as_u64())
-            .unwrap_or(now_ms);
-        fields.insert("display_name".into(), json!(input.sender_display_name));
-        let id = Self::identity(&input.conversation);
-        let conversation = input.conversation.conversation_id;
-        let message = input.conversation.message_id;
-        let idempotency = format!("rf:{}", id.strip_prefix("m.").ok_or(Error::State)?);
-        let request = wire::neutralize(json!({
-            "conversation_id":conversation,"message_id":message,"sender":sender,
-            "chat":{"conversation_id":conversation,"kind":"dm","member_count":2,"mentioned":input.mentioned},
-            "text":input.conversation.text,"timestamp_ms":timestamp,"turn_id":id,
-            "idempotency_key":idempotency,
-        }));
-        self.journal()?.healthy()?;
-        self.journal()?.update(|state| {
-            if let Some(old) = state.turns.get(&id) {
-                return if old.conversation == conversation && old.message == message {
-                    Ok(())
-                } else {
-                    Err(Error::EngineRejected)
-                };
-            }
-            if let Some(old) = state.retired.get(&id) {
-                return if old.conversation == conversation {
-                    Ok(())
-                } else {
-                    Err(Error::EngineRejected)
-                };
-            }
-            state.next_input = state.next_input.checked_add(1).ok_or(Error::Limit)?;
-            state.turns.insert(
-                id,
-                Turn {
-                    ordinal: state.next_input,
-                    conversation: conversation.into(),
-                    message: message.into(),
-                    request,
-                    accepted: false,
-                    started: false,
-                    lost: false,
-                    text: String::new(),
-                    outputs: Default::default(),
-                    next_output: 0,
-                    terminal: false,
-                    saw_final: false,
-                },
-            );
-            Ok(())
-        })?;
-        Ok(Vec::new())
+    fn accepts_attachments(&self) -> bool {
+        true
     }
-    async fn poll(&mut self, _now_ms: u64) -> Result<Vec<EngineEvent>> {
-        Ok(self.journal()?.snapshot()?.events())
+    fn submit<'a>(
+        &'a mut self,
+        input: EngineInput<'a>,
+        now_ms: u64,
+    ) -> impl std::future::Future<Output = Result<Vec<EngineEvent>>> + 'a {
+        std::future::ready(self.submit_input(&input, now_ms, None))
+    }
+    async fn submit_with_bus(
+        &mut self,
+        bus: &mut impl crate::AgentBus,
+        identity: &Checkpoint,
+        input: EngineInput<'_>,
+        now_ms: u64,
+    ) -> Result<Vec<EngineEvent>> {
+        let id = Self::identity(&input.conversation);
+        let state = self.journal()?.snapshot()?;
+        if state.turns.contains_key(&id) || state.retired.contains_key(&id) {
+            return Ok(Vec::new());
+        }
+        let files =
+            match attach::admit(bus, identity, &input.conversation, &id, &self.journal()?.files)
+                .await
+            {
+                Ok(files) => files,
+                Err(error) if attach::retryable(&error) || error.stops_host() => return Err(error),
+                Err(Error::Unauthorized) => return Ok(Vec::new()),
+                Err(error) => {
+                    return Ok(vec![EngineEvent::VisibleFailure {
+                        conversation_id: input.conversation.conversation_id.into(),
+                        message_id: input.conversation.message_id.into(),
+                        reason: attach::failure(&error).ok_or(Error::State)?,
+                    }]);
+                }
+            };
+        self.submit_input(&input, now_ms, Some(files))
+    }
+    async fn poll_with_bus(
+        &mut self,
+        bus: &mut impl crate::AgentBus,
+        now_ms: u64,
+    ) -> Result<Vec<EngineEvent>> {
+        attach::drive(bus, self.journal()?).await?;
+        self.poll(now_ms).await
+    }
+    fn poll(
+        &mut self,
+        _now_ms: u64,
+    ) -> impl std::future::Future<Output = Result<Vec<EngineEvent>>> {
+        std::future::ready(attach::events(self.journal()))
     }
     fn restore(&mut self, state: Option<&Value>) -> Result<()> {
         if self.journal.is_some() {
@@ -210,16 +267,8 @@ impl EngineProvider for BridgeEngine {
     }
     fn acknowledge(&mut self, event: &EngineEvent) -> Result<()> {
         match event {
-            EngineEvent::Intents {
-                conversation_id,
-                message_id,
-                ..
-            }
-            | EngineEvent::VisibleFailure {
-                conversation_id,
-                message_id,
-                ..
-            } => {
+            EngineEvent::Intents { conversation_id, message_id, .. }
+            | EngineEvent::VisibleFailure { conversation_id, message_id, .. } => {
                 if self.handed.as_ref().is_some_and(|(conversation, message)| {
                     conversation == conversation_id && message == message_id
                 }) {
@@ -233,17 +282,17 @@ impl EngineProvider for BridgeEngine {
         }
     }
     fn active_conversations(&self) -> Vec<String> {
-        self.journal
-            .as_ref()
-            .and_then(|journal| journal.conversations().ok())
-            .unwrap_or_default()
+        self.journal.as_ref().and_then(|journal| journal.conversations().ok()).unwrap_or_default()
     }
-    async fn cancel(&mut self, conversation: &str) -> Result<()> {
-        self.journal()?.update(|state| {
-            state
-                .turns
-                .retain(|_, turn| turn.conversation != conversation);
-            Ok(())
-        })
+    fn cancel<'a>(
+        &'a mut self,
+        conversation: &'a str,
+    ) -> impl std::future::Future<Output = Result<()>> + 'a {
+        std::future::ready(self.journal().and_then(|journal| {
+            journal.update(|state| {
+                state.turns.retain(|_, turn| turn.conversation != conversation);
+                Ok(())
+            })
+        }))
     }
 }

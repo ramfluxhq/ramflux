@@ -14,9 +14,12 @@ use crate::{AgentBus, Checkpoint, Error, Result, participant};
 
 const CONVERSION_CHUNK: usize = 65_536;
 const NAME_BYTES: usize = 255;
+// Explicit P-4 bridge limits; the SDK may impose a smaller plaintext bound.
+const BRIDGE_FILE_BYTES: u64 = 50 * 1024 * 1024;
+const BRIDGE_FRAME_BYTES: usize = 72 * 1024 * 1024;
 
 /// Effective plaintext limits supplied by the authoritative RF/PRX policy.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 pub struct Policy {
     pub file_bytes: u64,
     pub message_bytes: u64,
@@ -127,6 +130,9 @@ impl Reply {
             "conversation_id",
             "turn_id",
             "bytes_b64",
+            "attachment_id",
+            "size",
+            "sha256",
             "mime",
             "name",
             "idempotency_key",
@@ -141,43 +147,47 @@ impl Reply {
         if key.len() > 256 {
             return Err(Error::EngineRejected);
         }
+        let attachment = text(params, "attachment_id")?;
+        if attachment.len() > 256 || attachment.chars().any(char::is_control) {
+            return Err(Error::EngineRejected);
+        }
+        let declared = params
+            .get("size")
+            .and_then(Value::as_u64)
+            .ok_or(Error::EngineRejected)?;
+        policy.check([declared])?;
+        let expected = text(params, "sha256")?;
+        if expected.len() != 64
+            || !expected
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(Error::EngineRejected);
+        }
         let mime = text(params, "mime")?;
-        let name = match params.get("name") {
-            Some(Value::String(name)) => name.as_str(),
-            None | Some(Value::Null) => "attachment",
-            _ => return Err(Error::EngineRejected),
-        };
+        let name = text(params, "name")?;
         validate_metadata(name, mime)?;
         let encoded = params
             .get("bytes_b64")
             .and_then(Value::as_str)
             .ok_or(Error::EngineRejected)?;
-        // Standard padded base64 has no whitespace and at most two trailing '=' bytes.
-        if encoded.len() % 4 != 0 {
+        let length = decoded_length(encoded)?;
+        let length_u64 = u64::try_from(length).map_err(|_| Error::Limit)?;
+        policy.check([length_u64])?;
+        if length_u64 != declared {
             return Err(Error::EngineRejected);
         }
-        let padding = encoded
-            .as_bytes()
-            .iter()
-            .rev()
-            .take_while(|byte| **byte == b'=')
-            .count();
-        if padding > 2 {
-            return Err(Error::EngineRejected);
-        }
-        let length = encoded
-            .len()
-            .checked_div(4)
-            .and_then(|n| n.checked_mul(3))
-            .and_then(|n| n.checked_sub(padding))
-            .ok_or(Error::Limit)?;
-        policy.check([u64::try_from(length).map_err(|_| Error::Limit)?])?;
         let bytes = Zeroizing::new(
             STANDARD
                 .decode(encoded)
                 .map_err(|_| Error::EngineRejected)?,
         );
         if bytes.len() != length {
+            return Err(Error::EngineRejected);
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(&bytes);
+        if hex_digest(hasher.finish())? != expected {
             return Err(Error::EngineRejected);
         }
         validate_content(mime, &bytes)?;
@@ -190,6 +200,28 @@ impl Reply {
             bytes,
         })
     }
+}
+
+fn decoded_length(encoded: &str) -> Result<usize> {
+    // Standard padded base64 has no whitespace and at most two trailing '=' bytes.
+    if !encoded.len().is_multiple_of(4) {
+        return Err(Error::EngineRejected);
+    }
+    let padding = encoded
+        .as_bytes()
+        .iter()
+        .rev()
+        .take_while(|byte| **byte == b'=')
+        .count();
+    if padding > 2 {
+        return Err(Error::EngineRejected);
+    }
+    encoded
+        .len()
+        .checked_div(4)
+        .and_then(|n| n.checked_mul(3))
+        .and_then(|n| n.checked_sub(padding))
+        .ok_or(Error::Limit)
 }
 
 fn text<'a>(value: &'a Value, field: &str) -> Result<&'a str> {
@@ -238,7 +270,7 @@ fn validate_content(mime: &str, bytes: &[u8]) -> Result<()> {
 }
 
 /// A completed SDK prepare; its send must be durably staged before submission.
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Prepared {
     pub operation: String,
@@ -260,13 +292,21 @@ async fn prepare_reply(
     }
     scope.revalidate(bus).await?;
     let operation = scope.operation(&reply.key, "prepare")?;
+    let recipient = participant::conversation(bus, scope.identity, scope.conversation)
+        .await?.ok_or(Error::Unauthorized)?;
+    let mut body = json!({"operation_id":operation,"file_name":reply.name,"mime":reply.mime});
+    let fields = body.as_object_mut().ok_or(Error::State)?;
+    if let Some(group) = recipient.get("group_id").and_then(Value::as_str) {
+        fields.insert("kind".into(), json!("group"));
+        fields.insert("group_id".into(), json!(group));
+    } else {
+        fields.insert("kind".into(), json!("dm"));
+        fields.insert("peer".into(), json!(scope.conversation));
+    }
     let result = bus
         .request(
             "attachment.prepare.begin",
-            json!({
-                "operation_id":operation,"kind":"dm","peer":scope.conversation,
-                "file_name":reply.name,"mime":reply.mime,
-            }),
+            body,
             Some(&operation),
         )
         .await?;
@@ -382,7 +422,7 @@ pub struct Source {
     pub index: u64,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Description {
     pub source: Source,
@@ -391,7 +431,7 @@ pub struct Description {
     binding: Binding,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Binding {
     account: String,
@@ -425,7 +465,7 @@ impl Binding {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Import {
     id: String,
@@ -453,7 +493,7 @@ pub struct Service {
 }
 
 impl Service {
-    pub(super) fn new(account: &str) -> Self {
+    pub(in crate::bridge) fn new(account: &str) -> Self {
         Self {
             account: account.into(),
         }
@@ -482,12 +522,17 @@ impl Service {
             return Err(Error::Unauthorized);
         }
         scope.revalidate(bus).await?;
-        bus.request(
-            "conversation.send",
-            prepared.body.clone(),
-            Some(&prepared.operation),
-        )
-        .await
+        let result = bus
+            .request(
+                "conversation.send",
+                prepared.body.clone(),
+                Some(&prepared.operation),
+            )
+            .await?;
+        if result.get("delivery_state").and_then(Value::as_str) != Some("submitted") {
+            return Err(Error::EngineRejected);
+        }
+        Ok(result)
     }
 
     /// Cancel an unpublished prepare after its turn loses permission or terminates.
@@ -675,6 +720,7 @@ impl Service {
                 size: description.source.size,
                 import_id: &description.import.id,
                 generation: description.import.generation,
+                mime: &description.source.mime,
                 collect: true,
             },
             hasher,
@@ -791,6 +837,7 @@ async fn read_source<H: PlaintextSha256>(
                 size: source.size,
                 import_id: &import_id,
                 generation,
+                mime: &source.mime,
                 collect: false,
             },
             hasher,
@@ -823,7 +870,7 @@ async fn read_source<H: PlaintextSha256>(
     }
 }
 
-fn retryable(error: &Error) -> bool {
+pub(in crate::bridge) fn retryable(error: &Error) -> bool {
     matches!(
         error,
         Error::Bus
@@ -877,6 +924,7 @@ struct ReadRange<'a> {
     size: u64,
     import_id: &'a str,
     generation: u64,
+    mime: &'a str,
     collect: bool,
 }
 
@@ -890,8 +938,10 @@ async fn read_ranges<H: PlaintextSha256>(
         size,
         import_id,
         generation,
+        mime,
         collect,
     } = range;
+    let mut content = ContentCheck::new(mime);
     let mut offset = 0_u64;
     let mut bytes = Zeroizing::new(Vec::new());
     while offset < size {
@@ -919,6 +969,7 @@ async fn read_ranges<H: PlaintextSha256>(
         if view.get("eof").and_then(Value::as_bool) != Some(offset == size) {
             return Err(Error::EngineRejected);
         }
+        content.chunk(&chunk)?;
         hasher.update(&chunk);
         if collect {
             bytes.try_reserve(chunk.len()).map_err(|_| Error::Limit)?;
@@ -926,5 +977,739 @@ async fn read_ranges<H: PlaintextSha256>(
         }
     }
     scope.revalidate(bus).await?;
+    content.finish()?;
     Ok((hex_digest(hasher.finish())?, bytes))
+}
+
+/// A checkpointed source and the exact SDK prepares accepted from its output stream.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::bridge) struct TurnFiles {
+    identity: Checkpoint,
+    conversation: String,
+    message: String,
+    revision: u64,
+    pub(in crate::bridge) policy: Policy,
+    descriptions: Vec<Description>,
+    replies: std::collections::BTreeMap<String, FileReply>,
+    released: bool,
+    pub(in crate::bridge) aborted: bool,
+    failed: bool,
+    notices: std::collections::BTreeSet<String>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct FileReply {
+    index: usize,
+    fingerprint: String,
+    prepared: Option<Prepared>,
+    settled: bool,
+    rejected: bool,
+}
+
+impl TurnFiles {
+    fn scope<'a>(&'a self, turn: &'a str) -> Scope<'a> {
+        Scope {
+            identity: &self.identity,
+            conversation: &self.conversation,
+            turn,
+            message: &self.message,
+            revision: self.revision,
+        }
+    }
+
+    pub(in crate::bridge) fn pending(&self) -> bool {
+        self.next_index().is_some()
+    }
+    pub(in crate::bridge) fn next_index(&self) -> Option<usize> {
+        self.replies
+            .values()
+            .filter(|reply| !reply.settled)
+            .map(|reply| reply.index)
+            .min()
+    }
+
+    pub(in crate::bridge) fn abort(&mut self) {
+        self.aborted = true;
+        self.failed = true;
+    }
+    pub(in crate::bridge) fn reply_hash(&self, key: &str) -> Option<&str> {
+        self.replies
+            .get(key)
+            .map(|reply| reply.fingerprint.as_str())
+    }
+    pub(in crate::bridge) fn retained(&self) -> bool {
+        !self.released
+    }
+
+    pub(in crate::bridge) fn wire(&self) -> Vec<Value> {
+        self.descriptions.iter().map(Description::wire).collect()
+    }
+}
+
+struct Sha256(sha2::Sha256);
+impl Sha256 {
+    fn new() -> Self {
+        use sha2::Digest as _;
+        Self(sha2::Sha256::new())
+    }
+}
+impl PlaintextSha256 for Sha256 {
+    fn update(&mut self, bytes: &[u8]) {
+        use sha2::Digest as _;
+        self.0.update(bytes);
+    }
+    fn finish(self) -> [u8; 32] {
+        use sha2::Digest as _;
+        self.0.finalize().into()
+    }
+}
+
+async fn sdk_policy(bus: &mut impl AgentBus, conversation: &str) -> Result<Policy> {
+    let limits = bus
+        .request(
+            "attachment.limits",
+            json!({"conversation_id":conversation}),
+            None,
+        )
+        .await?;
+    let file_bytes = limits
+        .get("max_file_bytes")
+        .and_then(Value::as_u64)
+        .ok_or(Error::State)?;
+    // Apply the SDK byte budget to the complete RF message before any transfer.
+    // Each reply.attachment is one RF message; PRX has no implicit policy limits.
+    let message_bytes = file_bytes;
+    let files = limits
+        .get("max_files")
+        .and_then(Value::as_u64)
+        .ok_or(Error::State)?;
+    Ok(Policy {
+        file_bytes: file_bytes.min(BRIDGE_FILE_BYTES),
+        message_bytes,
+        files,
+    })
+}
+
+pub(in crate::bridge) async fn admit(
+    bus: &mut impl AgentBus,
+    identity: &Checkpoint,
+    input: &crate::ConversationInput<'_>,
+    turn: &str,
+    queue: &Queue,
+) -> Result<TurnFiles> {
+    let message = crate::message_input::read(bus, input.conversation_id, input.message_id)
+        .await?
+        .ok_or(Error::Unauthorized)?;
+    let revision = message
+        .get("revision")
+        .and_then(Value::as_u64)
+        .ok_or(Error::State)?;
+    let policy = sdk_policy(bus, input.conversation_id).await?;
+    queue.set_policy(policy)?;
+    let identity = Checkpoint {
+        account_id: identity.account_id.clone(),
+        principal_id: identity.principal_id.clone(),
+        device_id: identity.device_id.clone(),
+        native_account: identity.native_account,
+        ..Checkpoint::default()
+    };
+    let scope = Scope {
+        identity: &identity,
+        conversation: input.conversation_id,
+        turn,
+        message: input.message_id,
+        revision,
+    };
+    let descriptions = Service::new(&identity.account_id)
+        .describe(bus, &scope, policy, Sha256::new)
+        .await?;
+    Ok(TurnFiles {
+        identity,
+        conversation: input.conversation_id.into(),
+        message: input.message_id.into(),
+        revision,
+        policy,
+        descriptions,
+        replies: std::collections::BTreeMap::new(),
+        released: false,
+        aborted: false,
+        failed: false,
+        notices: std::collections::BTreeSet::new(),
+    })
+}
+
+pub(in crate::bridge) struct Completion {
+    pub id: super::super::wire::Id,
+    pub result: Result<Value>,
+}
+struct Work {
+    id: super::super::wire::Id,
+    method: String,
+    params: Value,
+    response: tokio::sync::mpsc::Sender<Completion>,
+}
+
+/// One active conversion and one waiting frame; the socket never awaits SDK work.
+pub(in crate::bridge) struct Queue {
+    work: std::sync::Mutex<std::collections::VecDeque<Work>>,
+    active: std::sync::Mutex<Option<String>>,
+    frame: std::sync::atomic::AtomicUsize,
+}
+impl Default for Queue {
+    fn default() -> Self {
+        Self {
+            work: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            active: std::sync::Mutex::new(None),
+            frame: std::sync::atomic::AtomicUsize::new(BRIDGE_FRAME_BYTES),
+        }
+    }
+}
+impl Queue {
+    pub(in crate::bridge) fn set_policy(&self, policy: Policy) -> Result<()> {
+        if policy.file_bytes > BRIDGE_FILE_BYTES {
+            return Err(Error::Limit);
+        }
+        self.frame
+            .store(BRIDGE_FRAME_BYTES, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+    pub(in crate::bridge) fn frame_limit(&self) -> usize {
+        self.frame.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    pub(in crate::bridge) fn busy(&self, turn: &str) -> Result<bool> {
+        Ok(
+            self.active.lock().map_err(|_| Error::Storage)?.as_deref() == Some(turn)
+                || self
+                    .work
+                    .lock()
+                    .map_err(|_| Error::Storage)?
+                    .iter()
+                    .any(|work| work.params.get("turn_id").and_then(Value::as_str) == Some(turn)),
+        )
+    }
+    pub(in crate::bridge) fn enqueue(
+        &self,
+        id: super::super::wire::Id,
+        method: &str,
+        params: Value,
+        response: tokio::sync::mpsc::Sender<Completion>,
+    ) -> Result<()> {
+        let mut work = self.work.lock().map_err(|_| Error::Storage)?;
+        if !work.is_empty() {
+            return Err(Error::Limit);
+        }
+        work.push_back(Work {
+            id,
+            method: method.into(),
+            params,
+            response,
+        });
+        Ok(())
+    }
+}
+
+/// Service queued frames and durable sends using the host's authenticated bus.
+pub(in crate::bridge) async fn drive(
+    bus: &mut impl AgentBus,
+    journal: &super::super::outbox::Journal,
+) -> Result<()> {
+    let work = journal
+        .files
+        .work
+        .lock()
+        .map_err(|_| Error::Storage)?
+        .pop_front();
+    if let Some(work) = work {
+        let turn = text(&work.params, "turn_id").map(str::to_owned);
+        *journal.files.active.lock().map_err(|_| Error::Storage)? = turn.ok();
+        let result = match process(bus, journal, &work.method, &work.params).await {
+            Err(error)
+                if work.method == "reply.attachment"
+                    && !retryable(&error)
+                    && !error.stops_host() =>
+            {
+                refuse_output(journal, &work.params, failure(&error))?;
+                Err(error)
+            }
+            Err(error)
+                if work.method == "attachment.fetch"
+                    && !retryable(&error)
+                    && !error.stops_host() =>
+            {
+                refuse_fetch(journal, &work.params, failure(&error))?;
+                Err(error)
+            }
+            other => other,
+        };
+        *journal.files.active.lock().map_err(|_| Error::Storage)? = None;
+        let fatal = match result.as_ref().err() {
+            Some(Error::IdentityLost) => Some(Error::IdentityLost),
+            Some(Error::Storage) => Some(Error::Storage),
+            Some(Error::BridgeRefused { code }) => Some(Error::BridgeRefused { code: *code }),
+            _ => None,
+        };
+        // A lost reader leaves the prepared operation in the journal; PRX replay obtains
+        // its existing receipt rather than preparing/sending a second RF message.
+        let _ = work
+            .response
+            .send(Completion {
+                id: work.id,
+                result,
+            })
+            .await;
+        if let Some(error) = fatal {
+            return Err(error);
+        }
+    }
+    settle(bus, journal).await?;
+    release_terminal(bus, journal).await
+}
+
+async fn process(
+    bus: &mut impl AgentBus,
+    journal: &super::super::outbox::Journal,
+    method: &str,
+    params: &Value,
+) -> Result<Value> {
+    let turn = text(params, "turn_id")?;
+    let state = journal.snapshot()?;
+    let files = state.files.get(turn).ok_or(Error::Unauthorized)?;
+    if text(params, "conversation_id")? != files.conversation {
+        return Err(Error::Unauthorized);
+    }
+    if method == "reply.attachment" {
+        return receive_reply(bus, journal, turn, files, params).await;
+    }
+    if files.aborted || files.released || !state.turns.contains_key(turn) {
+        return Err(Error::Unauthorized);
+    }
+    let scope = files.scope(turn);
+    let service = Service::new(&files.identity.account_id);
+    let policy = sdk_policy(bus, &files.conversation).await?;
+    service
+        .fetch(
+            bus,
+            &scope,
+            FetchRequest {
+                policy,
+                descriptions: &files.descriptions,
+                params,
+            },
+            Sha256::new(),
+        )
+        .await
+}
+
+async fn receive_reply(
+    bus: &mut impl AgentBus,
+    journal: &super::super::outbox::Journal,
+    turn: &str,
+    files: &TurnFiles,
+    params: &Value,
+) -> Result<Value> {
+    let key = text(params, "idempotency_key")?;
+    // Fingerprint the original full request before any SDK side effect. This deliberately
+    // shares the bridge's existing exact JSON fingerprint semantics with other replies.
+    let fingerprint = super::super::wire::digest(params)?;
+    if let Some(old) = files.replies.get(key) {
+        if old.fingerprint != fingerprint {
+            return Err(Error::EngineRejected);
+        }
+        if old.settled || old.prepared.is_some() {
+            return if !old.rejected && old.prepared.is_some() {
+                Ok(json!({}))
+            } else {
+                Err(Error::EngineRejected)
+            };
+        }
+    }
+    if files.aborted || !journal.snapshot()?.turns.contains_key(turn) {
+        return Err(Error::Unauthorized);
+    }
+    let policy = sdk_policy(bus, &files.conversation).await?;
+    journal.files.set_policy(policy)?;
+    let scope = files.scope(turn);
+    let service = Service::new(&files.identity.account_id);
+    let prepared = async {
+        let reply = service.decode_reply(bus, &scope, params, policy).await?;
+        service.prepare_reply(bus, &scope, &reply, policy).await
+    }
+    .await;
+    let prepared = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) if retryable(&error) => return Err(error),
+        Err(error) => {
+            refuse_output(journal, params, failure(&error))?;
+            return Err(error);
+        }
+    };
+    let commit = journal.update(|state| {
+        state
+            .turns
+            .get_mut(turn)
+            .ok_or(Error::Unauthorized)?
+            .saw_final = true;
+        let files = state.files.get_mut(turn).ok_or(Error::State)?;
+        if files.aborted {
+            return Err(Error::Unauthorized);
+        }
+        let reply = files.replies.get_mut(key).ok_or(Error::State)?;
+        reply.prepared = Some(prepared.clone());
+        Ok(())
+    });
+    if let Err(error) = commit {
+        if !retryable(&error) {
+            let _ = service.cancel_prepared(bus, &scope, &prepared).await;
+        }
+        return Err(error);
+    }
+    Ok(json!({}))
+}
+
+fn reject(
+    journal: &super::super::outbox::Journal,
+    id: &str,
+    reason: Option<crate::EngineFailure>,
+) -> Result<()> {
+    journal.update(|state| {
+        let files = state.files.get_mut(id).ok_or(Error::State)?;
+        if !files.failed {
+            files.failed = true;
+            files.aborted = true;
+            if let Some(turn) = state.turns.get_mut(id) {
+                turn.reject_attachment(reason)?;
+            }
+        }
+        Ok(())
+    })
+}
+
+async fn settle(bus: &mut impl AgentBus, journal: &super::super::outbox::Journal) -> Result<()> {
+    let snapshot = journal.snapshot()?;
+    for (id, files) in &snapshot.files {
+        let scope = files.scope(id);
+        let service = Service::new(&files.identity.account_id);
+        let mut replies: Vec<_> = files
+            .replies
+            .iter()
+            .filter(|(_, reply)| !reply.settled)
+            .collect();
+        replies.sort_by_key(|(_, reply)| reply.index);
+        for (key, reply) in replies {
+            let current = journal.snapshot()?;
+            let earlier_text = current
+                .turns
+                .get(id)
+                .and_then(|turn| turn.outputs.front())
+                .is_some_and(|output| output.index < reply.index);
+            if earlier_text {
+                break;
+            }
+            let Some(prepared) = reply.prepared.as_ref() else {
+                if files.aborted || !current.turns.contains_key(id) {
+                    journal.update(|state| {
+                        state
+                            .files
+                            .get_mut(id)
+                            .and_then(|files| files.replies.get_mut(key))
+                            .ok_or(Error::State)?
+                            .settled = true;
+                        Ok(())
+                    })?;
+                    continue;
+                }
+                break;
+            };
+            let active = current.turns.contains_key(id)
+                && current.files.get(id).is_some_and(|files| !files.aborted);
+            let result = if active {
+                service.send_prepared(bus, &scope, prepared).await
+            } else {
+                Err(Error::Unauthorized)
+            };
+            if let Err(error) = result {
+                if retryable(&error) {
+                    return Err(error);
+                }
+                let _ = service.cancel_prepared(bus, &scope, prepared).await;
+                let params = json!({"turn_id":id,"conversation_id":files.conversation,"idempotency_key":key});
+                refuse_output(journal, &params, failure(&error))?;
+            }
+            journal.update(|state| {
+                let reply = state
+                    .files
+                    .get_mut(id)
+                    .and_then(|files| files.replies.get_mut(key))
+                    .ok_or(Error::State)?;
+                reply.settled = true;
+                Ok(())
+            })?;
+        }
+    }
+    Ok(())
+}
+
+async fn release_terminal(
+    bus: &mut impl AgentBus,
+    journal: &super::super::outbox::Journal,
+) -> Result<()> {
+    let state = journal.snapshot()?;
+    for (id, files) in &state.files {
+        let terminal = state.turns.get(id).is_none_or(|turn| turn.terminal);
+        if !terminal || files.released || files.pending() || journal.files.busy(id)? {
+            continue;
+        }
+        let service = Service::new(&files.identity.account_id);
+        service
+            .release(bus, &files.scope(id), &files.descriptions, files.aborted)
+            .await?;
+        journal.update(|state| {
+            let files = state.files.get_mut(id).ok_or(Error::State)?;
+            files.released = true;
+            files.descriptions.clear();
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+pub(in crate::bridge) fn events(
+    journal: Result<&std::sync::Arc<super::super::outbox::Journal>>,
+) -> Result<Vec<crate::EngineEvent>> {
+    let journal = journal?;
+    let mut state = journal.snapshot()?;
+    for id in state.turns.keys().cloned().collect::<Vec<_>>() {
+        if journal.files.busy(&id)? {
+            state.turns.remove(&id);
+        }
+    }
+    Ok(state.events())
+}
+
+pub(in crate::bridge) fn dispatch(
+    journal: &super::super::outbox::Journal,
+    frame: &mut super::super::wire::Frame,
+    response: &tokio::sync::mpsc::Sender<Completion>,
+) -> Result<bool> {
+    let Some(method @ ("attachment.fetch" | "reply.attachment")) = frame.method.as_deref() else {
+        return Ok(false);
+    };
+    let params = frame.params.take().ok_or(Error::EngineRejected)?;
+    let scope =
+        json!({"conversation_id":params.get("conversation_id"),"turn_id":params.get("turn_id"),"idempotency_key":params.get("idempotency_key")});
+    if method == "reply.attachment" {
+        match reserve(journal, &params) {
+            Ok(false) => {
+                response
+                    .try_send(Completion {
+                        id: frame.id.clone(),
+                        result: Ok(json!({})),
+                    })
+                    .map_err(|_| Error::EngineUnavailable)?;
+                return Ok(true);
+            }
+            Ok(true) => {}
+            Err(error) => {
+                if matches!(error, Error::Storage) {
+                    return Err(error);
+                }
+                if !retryable(&error) && !error.stops_host() {
+                    notice_output(journal, &scope, failure(&error))?;
+                }
+                response
+                    .try_send(Completion {
+                        id: frame.id.clone(),
+                        result: Err(error),
+                    })
+                    .map_err(|_| Error::EngineUnavailable)?;
+                return Ok(true);
+            }
+        }
+    }
+    if let Err(error) = journal
+        .files
+        .enqueue(frame.id.clone(), method, params, response.clone())
+    {
+        let result = if method == "reply.attachment" {
+            refuse_output(journal, &scope, Some(crate::EngineFailure::Busy))?;
+            Err(error)
+        } else {
+            refuse_fetch(journal, &scope, Some(crate::EngineFailure::Busy))?;
+            Err(error)
+        };
+        response
+            .try_send(Completion {
+                id: frame.id.clone(),
+                result,
+            })
+            .map_err(|_| Error::EngineUnavailable)?;
+    }
+    Ok(true)
+}
+
+// Reserve one shared output ordinal before later text frames can enter the journal.
+fn reserve(journal: &super::super::outbox::Journal, params: &Value) -> Result<bool> {
+    let id = text(params, "turn_id")?;
+    let key = text(params, "idempotency_key")?;
+    if key.len() > 256 {
+        return Err(Error::EngineRejected);
+    }
+    let fingerprint = super::super::wire::digest(params)?;
+    journal.update(|state| {
+        state.check_file_key(id, key, &fingerprint)?;
+        let files = state.files.get_mut(id).ok_or(Error::Unauthorized)?;
+        if text(params, "conversation_id")? != files.conversation {
+            return Err(Error::Unauthorized);
+        }
+        if let Some(reply) = files.replies.get(key) {
+            if reply.fingerprint != fingerprint {
+                return Err(Error::EngineRejected);
+            }
+            if reply.rejected {
+                return Err(Error::EngineRejected);
+            }
+            if !reply.settled && reply.prepared.is_none() && journal.files.busy(id)? {
+                return Err(Error::EngineUnavailable);
+            }
+            return Ok(!reply.settled && reply.prepared.is_none());
+        }
+        let turn = state.turns.get_mut(id).ok_or(Error::Unauthorized)?;
+        if files.aborted || turn.terminal {
+            return Err(Error::Unauthorized);
+        }
+        let index = turn.next_output;
+        turn.next_output = index.checked_add(1).ok_or(Error::Limit)?;
+        files.replies.insert(
+            key.into(),
+            FileReply {
+                index,
+                fingerprint,
+                prepared: None,
+                settled: false,
+                rejected: false,
+            },
+        );
+        Ok(true)
+    })
+}
+
+struct ContentCheck<'a> {
+    mime: &'a str,
+    first: bool,
+    tail: Zeroizing<Vec<u8>>,
+}
+impl<'a> ContentCheck<'a> {
+    fn new(mime: &'a str) -> Self {
+        Self {
+            mime,
+            first: true,
+            tail: Zeroizing::new(Vec::new()),
+        }
+    }
+    fn chunk(&mut self, bytes: &[u8]) -> Result<()> {
+        if self.first && self.mime != "text/plain" {
+            validate_content(self.mime, bytes)?;
+        }
+        self.first = false;
+        if self.mime == "text/plain" {
+            self.tail
+                .try_reserve(bytes.len())
+                .map_err(|_| Error::Limit)?;
+            self.tail.extend_from_slice(bytes);
+            let consumed = match std::str::from_utf8(&self.tail) {
+                Ok(_) => self.tail.len(),
+                Err(error) if error.error_len().is_none() => error.valid_up_to(),
+                Err(_) => return Err(Error::EngineRejected),
+            };
+            let remaining = Zeroizing::new(self.tail.get(consumed..).ok_or(Error::State)?.to_vec());
+            self.tail.clear();
+            self.tail.extend_from_slice(&remaining);
+        }
+        Ok(())
+    }
+    fn finish(&self) -> Result<()> {
+        if self.first {
+            validate_content(self.mime, &[])?;
+        }
+        if !self.tail.is_empty() {
+            return Err(Error::EngineRejected);
+        }
+        Ok(())
+    }
+}
+
+fn refuse_fetch(
+    journal: &super::super::outbox::Journal,
+    params: &Value,
+    reason: Option<crate::EngineFailure>,
+) -> Result<()> {
+    let (Ok(id), Ok(conversation)) = (text(params, "turn_id"), text(params, "conversation_id"))
+    else {
+        return Ok(());
+    };
+    if journal
+        .snapshot()?
+        .files
+        .get(id)
+        .is_some_and(|files| files.conversation == conversation)
+    {
+        reject(journal, id, reason)?;
+    }
+    Ok(())
+}
+
+pub(in crate::bridge) fn failure(error: &Error) -> Option<crate::EngineFailure> {
+    match error {
+        Error::Unauthorized | Error::IdentityLost => None,
+        Error::Limit => Some(crate::EngineFailure::AttachmentTooLarge),
+        _ => Some(crate::EngineFailure::AttachmentInvalid),
+    }
+}
+
+
+// A rejected output is one RF message, not a failure of the other registered files.
+fn refuse_output(journal: &super::super::outbox::Journal, params: &Value, reason: Option<crate::EngineFailure>) -> Result<()> {
+    let (Ok(id), Ok(conversation)) = (text(params, "turn_id"), text(params, "conversation_id")) else { return Ok(()); };
+    let known = journal.update(|state| {
+        let Some(files) = state.files.get_mut(id).filter(|files| files.conversation == conversation) else { return Ok(true); };
+        let key = text(params, "idempotency_key").ok();
+        let Some(reply) = key.and_then(|key| files.replies.get_mut(key)) else { return Ok(false); };
+        if reply.rejected || reply.settled { return Ok(true); }
+        reply.rejected = true;
+        reply.settled = true;
+        if let (Some(turn), Some(reason)) = (state.turns.get_mut(id), reason.clone()) {
+            turn.attachment_refusal(reply.index, reason);
+        }
+        Ok(true)
+    })?;
+    if !known { notice_output(journal, params, reason)?; }
+    Ok(())
+}
+
+fn notice_output(journal: &super::super::outbox::Journal, params: &Value, reason: Option<crate::EngineFailure>) -> Result<()> {
+    let (Ok(id), Ok(conversation), Some(reason)) = (text(params, "turn_id"), text(params, "conversation_id"), reason) else { return Ok(()); };
+    let notice = super::super::wire::digest(params)?;
+    journal.update(|state| {
+        let Some(files) = state.files.get_mut(id).filter(|files| files.conversation == conversation) else { return Ok(()); };
+        if text(params, "idempotency_key").ok().and_then(|key| files.replies.get(key)).is_some_and(|reply| reply.rejected)
+            || !files.notices.insert(notice) { return Ok(()); }
+        if let Some(turn) = state.turns.get_mut(id) { turn.attachment_notice(reason)?; }
+        Ok(())
+    })
+}
+
+pub(in crate::bridge) fn refuse_oversized(journal: &super::super::outbox::Journal, frame: &super::super::wire_drain::Envelope) -> Result<()> {
+    let scope = json!({"conversation_id":frame.params.conversation_id,"turn_id":frame.params.turn_id});
+    if frame.method != "reply.attachment" { return journal.refuse_reply(&scope); }
+    let mut hash = Sha256::new();
+    match &frame.id {
+        super::super::wire::Id::String(id) => hash.update(id.as_bytes()),
+        super::super::wire::Id::Number(id) => hash.update(&id.to_le_bytes()),
+        super::super::wire::Id::Null => return Err(Error::EngineRejected),
+    }
+    let params = json!({"conversation_id":frame.params.conversation_id,"turn_id":frame.params.turn_id,
+        "idempotency_key":format!("oversize:{}",hex_digest(hash.finish())?)});
+    notice_output(journal, &params, Some(crate::EngineFailure::AttachmentTooLarge))
 }

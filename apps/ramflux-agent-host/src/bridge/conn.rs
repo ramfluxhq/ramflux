@@ -3,6 +3,7 @@
 
 //! Private Unix socket, independent reader/ack loop and stable inbound request retry.
 use super::{
+    engine::attach,
     outbox::Journal,
     wire::{self, Frame, Id},
 };
@@ -128,6 +129,7 @@ async fn session(
     let (read, mut writer) = stream.into_split();
     let mut reader = BufReader::new(read);
     let mut partial = wire::Reader::default();
+    let (file_tx, mut file_rx) = tokio::sync::mpsc::channel::<attach::Completion>(2);
     let mut pending = BTreeMap::new();
     let mut ready = false;
     let mut last_ping = Instant::now();
@@ -138,24 +140,34 @@ async fn session(
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
+        partial.set_limit(journal.files.frame_limit());
         tokio::select! {
+            completion = file_rx.recv() => {
+                let completion = completion.ok_or(Error::State)?;
+                let result = match completion.result {
+                    Ok(result) => json!({"jsonrpc":"2.0","id":completion.id,"result":result}),
+                    Err(error) if attach::retryable(&error) || error.stops_host() => return Err(error),
+                    Err(_) => wire::answer(&completion.id, Some(-32602)),
+                };
+                write(&mut writer, &result).await?;
+            }
             bytes = partial.read(&mut reader) => {
                 let bytes = match bytes? {
                     wire::ReadFrame::Normal(bytes) => bytes,
                     wire::ReadFrame::Oversized(frame) => {
-                        journal.refuse_reply(&json!({"conversation_id":frame.params.conversation_id,"turn_id":frame.params.turn_id}))?;
-                        write(&mut writer, &wire::answer(&frame.id, None)).await?;
+                        attach::refuse_oversized(journal, &frame)?;
+                        write(&mut writer, &wire::answer(&frame.id, Some(-32602))).await?;
                         continue;
                     }
                 };
-                let frame = Frame::parse(&bytes)?;
+                let mut frame = Frame::parse(&bytes)?;
                 #[cfg(all(feature = "itest-bridge-tap", ramflux_itest, not(ramflux_production)))]
                 super::tap::record("prx_to_host", &ramflux_protocol::parse_i_json::<Value>(&bytes).map_err(|_| Error::EngineRejected)?)?;
+                // Attachment conversion is driven by the host's account bus, never this reader.
+                if attach::dispatch(journal, &mut frame, &file_tx)? { continue; }
                 if let Some(method) = frame.method.as_deref() {
                     incoming(&mut writer, number, &mut pending, journal, Call { account, id: &frame.id, method, params: frame.params.as_ref().ok_or(Error::EngineRejected)? }).await?;
-                } else {
-                    if response(frame, &mut writer, number, &mut pending, journal).await? { ready = true; }
-                }
+                } else if response(frame, &mut writer, number, &mut pending, journal).await? { ready = true; }
             }
             _ = tick.tick() => {
                 if pending.values().any(|item| item.began.elapsed() >= REQUEST_TIMEOUT) { return Err(Error::EngineTimeout); }
@@ -204,7 +216,12 @@ fn reject_input(journal: &Journal, id: &str) -> Result<()> {
     })
 }
 
-struct Call<'a> { account: &'a str, id: &'a Id, method: &'a str, params: &'a Value }
+struct Call<'a> {
+    account: &'a str,
+    id: &'a Id,
+    method: &'a str,
+    params: &'a Value,
+}
 async fn incoming(
     writer: &mut OwnedWriteHalf,
     number: &mut u64,
@@ -213,13 +230,23 @@ async fn incoming(
     call: Call<'_>,
 ) -> Result<()> {
     let Call { account, id, method, params } = call;
-    if !method.starts_with("reply.") && !matches!(
-        method,
-        "reply.text" | "reply.surface" | "reply.task_update" | "turn.status" | "reply.typing" | "tool.event" | "approval.request"
-    ) {
+    if !method.starts_with("reply.")
+        && !matches!(
+            method,
+            "reply.text"
+                | "reply.surface"
+                | "reply.task_update"
+                | "turn.status"
+                | "reply.typing"
+                | "tool.event"
+                | "approval.request"
+        )
+    {
         return write(writer, &wire::answer(id, Some(-32601))).await;
     }
-    if method.starts_with("reply.") && !matches!(method, "reply.text" | "reply.surface" | "reply.typing" | "reply.task_update") {
+    if method.starts_with("reply.")
+        && !matches!(method, "reply.text" | "reply.surface" | "reply.typing" | "reply.task_update")
+    {
         journal.refuse_reply(params)?;
         return write(writer, &wire::answer(id, None)).await;
     }
@@ -260,18 +287,22 @@ async fn response(
     {
         return Err(Error::BridgeRefused { code: error.code });
     }
-    let Id::String(id) = frame.id else { return Err(Error::EngineRejected) };
-    let Some(item) = pending.remove(&id) else { return Err(Error::EngineRejected) };
+    let Id::String(id) = frame.id else {
+        return Err(Error::EngineRejected);
+    };
+    let Some(item) = pending.remove(&id) else {
+        return Err(Error::EngineRejected);
+    };
     if let Some(error) = frame.error {
         // Remote text is intentionally never emitted or persisted.
         drop(error.message);
         if matches!(error.code, -32003 | -32004 | -32006) {
             return Err(Error::BridgeRefused { code: error.code });
         }
-        if let PendingKind::Input(turn) = &item.kind {
-            if error.code != -32001 {
-                reject_input(journal, turn)?;
-            }
+        if let PendingKind::Input(turn) = &item.kind
+            && error.code != -32001
+        {
+            reject_input(journal, turn)?;
         }
         return Err(Error::EngineUnavailable);
     }
