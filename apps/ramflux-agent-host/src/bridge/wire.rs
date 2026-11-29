@@ -7,8 +7,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 
-// A text-only frame can escape every SDK text byte sixfold, plus bounded identity metadata.
-pub(super) const MAX_FRAME: usize = crate::config::MAX_TEXT_BYTES * 6 + 65_536;
+// Bound control-frame memory independently of object-reference file sizes.
+// Text admission retains the separate SDK text bound; attachment verification belongs to R5.
+pub(super) const MAX_FRAME: usize = 72 * 1024 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(untagged)]
@@ -32,11 +33,18 @@ pub(super) struct Frame {
     pub params: Option<Value>,
     pub result: Option<Value>,
     pub error: Option<RpcError>,
+    #[cfg(all(feature = "itest-bridge-tap", ramflux_itest, not(ramflux_production)))]
+    #[serde(skip)]
+    pub raw: Value,
 }
 impl Frame {
     pub(super) fn parse(bytes: &[u8]) -> Result<Self> {
+        let raw: Value = ramflux_protocol::parse_i_json(bytes)
+            .map_err(|_| Error::BridgeRefused { code: -32700 })?;
+        #[cfg(all(feature = "itest-bridge-tap", ramflux_itest, not(ramflux_production)))]
+        let recording = raw.clone();
         let frame: Self =
-            ramflux_protocol::parse_i_json(bytes).map_err(|_| Error::EngineRejected)?;
+            serde_json::from_value(raw).map_err(|_| Error::BridgeRefused { code: -32600 })?;
         let valid = if frame.method.is_some() {
             frame.result.is_none()
                 && frame.error.is_none()
@@ -48,15 +56,22 @@ impl Frame {
             || !valid
             || matches!(frame.id, Id::Null) && !(frame.method.is_none() && frame.error.is_some())
         {
-            return Err(Error::EngineRejected);
+            return Err(Error::BridgeRefused { code: -32600 });
         }
-        Ok(frame)
+        #[cfg(all(feature = "itest-bridge-tap", ramflux_itest, not(ramflux_production)))]
+        {
+            Ok(Self { raw: recording, ..frame })
+        }
+        #[cfg(not(all(feature = "itest-bridge-tap", ramflux_itest, not(ramflux_production))))]
+        {
+            Ok(frame)
+        }
     }
 }
 
 pub(super) enum ReadFrame {
     Normal(Vec<u8>),
-    Oversized(super::wire_drain::Envelope),
+    Oversized(super::wire_drain::OversizedRequest),
 }
 #[derive(Default)]
 pub(super) struct Reader {
@@ -65,6 +80,9 @@ pub(super) struct Reader {
     ended: bool,
 }
 impl Reader {
+    pub(super) fn is_draining(&self) -> bool {
+        self.drain.is_some()
+    }
     pub(super) async fn read(
         &mut self,
         reader: &mut (impl AsyncBufRead + Unpin),
@@ -81,7 +99,7 @@ impl Reader {
                 return Err(if self.bytes.is_empty() && self.drain.is_none() {
                     Error::EngineUnavailable
                 } else {
-                    Error::EngineRejected
+                    Error::BridgeRefused { code: -32700 }
                 });
             }
             let end = chunk.iter().position(|byte| *byte == b'\n');
@@ -100,6 +118,7 @@ impl Reader {
                     self.ended = true;
                 }
             } else {
+                self.bytes.try_reserve(part.len()).map_err(|_| Error::Limit)?;
                 self.bytes.extend_from_slice(part);
                 reader.consume(count);
                 if end.is_some() {
@@ -111,7 +130,12 @@ impl Reader {
 }
 
 pub(super) fn request(id: &Id, method: &str, params: Value) -> Value {
-    neutralize(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
+    neutralize(Value::Object(serde_json::Map::from_iter([
+        ("jsonrpc".into(), json!("2.0")),
+        ("id".into(), json!(id)),
+        ("method".into(), json!(method)),
+        ("params".into(), params),
+    ])))
 }
 pub(super) fn answer(id: &Id, code: Option<i64>) -> Value {
     match code {

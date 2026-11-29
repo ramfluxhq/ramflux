@@ -11,11 +11,11 @@ use tokio::sync::mpsc;
 
 #[derive(Deserialize)]
 pub(super) struct Scope {
-    pub conversation_id: String,
-    pub turn_id: String,
+    pub conversation_id: Option<String>,
+    pub turn_id: Option<String>,
 }
 #[derive(Deserialize)]
-pub(super) struct Envelope {
+pub(super) struct OversizedRequest {
     pub jsonrpc: String,
     pub id: Id,
     pub method: String,
@@ -39,7 +39,7 @@ impl Read for Chunks {
 }
 pub(super) struct Drain {
     sender: Option<mpsc::Sender<Vec<u8>>>,
-    parser: tokio::task::JoinHandle<Result<Envelope>>,
+    parser: tokio::task::JoinHandle<Result<OversizedRequest>>,
 }
 impl Drain {
     pub(super) fn start(prefix: Vec<u8>) -> Self {
@@ -49,13 +49,14 @@ impl Drain {
                 Cursor::new(prefix).chain(Chunks { receiver, current: Cursor::new(Vec::new()) });
             // Deliberate transport-only escape: ignored oversized payloads cannot fit I-JSON's
             // in-memory Value budget. No payload is authorized or delivered from this decoder.
-            let frame: Envelope =
+            let frame: OversizedRequest =
                 serde_json::from_reader(input).map_err(|_| Error::EngineRejected)?;
             if frame.jsonrpc != "2.0"
                 || matches!(frame.id, Id::Null)
-                || !frame.method.starts_with("reply.")
-                || frame.params.conversation_id.len() > 1024
-                || frame.params.turn_id.len() > 128
+                || frame.method.is_empty()
+                || frame.method.len() > 1024
+                || frame.params.conversation_id.as_ref().is_some_and(|value| value.len() > 1024)
+                || frame.params.turn_id.as_ref().is_some_and(|value| value.len() > 128)
             {
                 return Err(Error::EngineRejected);
             }
@@ -73,7 +74,7 @@ impl Drain {
     pub(super) fn end(&mut self) {
         self.sender = None;
     }
-    pub(super) async fn finish(&mut self) -> Result<Envelope> {
+    pub(super) async fn finish(&mut self) -> Result<OversizedRequest> {
         (&mut self.parser).await.map_err(|_| Error::State)?
     }
 }

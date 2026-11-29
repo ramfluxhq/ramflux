@@ -73,14 +73,9 @@ impl Settings {
 
     fn config(&self, launch: &Launch, socket: &Path, state_file: &Path) -> Result<Value, SdkError> {
         let bridge = self.bridge_socket(&launch.account);
-        let object_dir = state_file
-            .parent()
-            .ok_or_else(|| super::refused("host_path_invalid", "state directory"))?
-            .join("objects");
         Ok(
             json!({"socket": path_text(socket)?, "state_file": path_text(state_file)?, "account_id": launch.account,
-            "engine": {"bridge": {"socket": path_text(&bridge)?, "authorization": "full",
-                "object_dir": path_text(&object_dir)?}},
+            "engine": {"bridge": {"socket": path_text(&bridge)?, "authorization": "full"}},
             "poll_interval_ms": 250}),
         )
     }

@@ -66,7 +66,6 @@ async fn provision(settings: &Settings, root: &Path, launch: &Launch) -> Result<
         ));
     }
     let directory = files::directory(root, &launch.account)?;
-    files::private_dir(&directory.join("objects"))?;
     let name = AgentName::parse(&launch.name).map_err(|_| SdkError::PrxCall("prx_rejected"))?;
     let caps = settings.client.capabilities().await.map_err(|e| crate::prx_owner::rejected(&e))?;
     let current = settings

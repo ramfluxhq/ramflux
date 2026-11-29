@@ -48,13 +48,16 @@ pub enum EngineConfig {
 #[serde(deny_unknown_fields)]
 pub struct BridgeConfig {
     pub socket: PathBuf,
-    /// Account-private attachment staging; provisioned mode 0700 by rfd.
-    pub object_dir: PathBuf,
+    #[serde(default)]
     pub authorization: BridgeAuthorization,
+    /// Optional beta HTTP journal sync for non-bridge activity; never a dialogue fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync: Option<PrxConfig>,
 }
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BridgeAuthorization {
+    #[default]
     Full,
 }
 impl EngineConfig {
@@ -126,7 +129,7 @@ pub struct Config {
     #[serde(default = "poll")]
     pub poll_interval_ms: u64,
     #[serde(default = "conversations")]
-    /// Resource bound for active turns and cached session mappings. Idle mappings are evicted.
+    /// HTTP/rule resource bound; bridge queuing belongs to PRX and ignores this value.
     pub max_pending_turns: usize,
 }
 const fn poll() -> u64 {
@@ -153,7 +156,13 @@ impl Config {
     /// # Errors
     /// Enforces finite rule, reply, polling, identifier and state budgets.
     pub fn validate(&self) -> Result<()> {
-        let prx = self.engine.as_ref().and_then(EngineConfig::prx);
+        if let Some(EngineConfig::Bridge { bridge }) = &self.engine {
+            validate_bridge_socket(&bridge.socket)?;
+        }
+        let prx = self.engine.as_ref().and_then(|engine| match engine {
+            EngineConfig::Prx { prx } => Some(prx),
+            EngineConfig::Bridge { bridge } => bridge.sync.as_ref(),
+        });
         if self.account_id.is_empty()
             || self.account_id.len() > 256
             || self.socket == self.state_file
@@ -161,10 +170,6 @@ impl Config {
             || self.engine.as_ref().is_some_and(|engine| match engine {
                 EngineConfig::Bridge { bridge } => {
                     !bridge.socket.is_absolute()
-                        || !bridge.object_dir.is_absolute()
-                        || bridge.object_dir == bridge.socket
-                        || bridge.object_dir == self.socket
-                        || bridge.object_dir == self.state_file
                         || bridge.socket == self.socket
                         || bridge.socket == self.state_file
                 }
@@ -172,7 +177,8 @@ impl Config {
             })
             || self.rules.len() > 64
             || !(50..=60_000).contains(&self.poll_interval_ms)
-            || !(1..=1024).contains(&self.max_pending_turns)
+            || !matches!(self.engine, Some(EngineConfig::Bridge { .. }))
+                && !(1..=1024).contains(&self.max_pending_turns)
             || self.rules.iter().any(|r| {
                 r.pattern.is_empty()
                     || r.pattern.len() > 1024
@@ -198,4 +204,11 @@ impl Config {
         }
         Ok(())
     }
+}
+
+pub(crate) fn validate_bridge_socket(path: &Path) -> Result<()> {
+    use std::os::unix::{ffi::OsStrExt as _, net::SocketAddr};
+    SocketAddr::from_pathname(path)
+        .map(|_| ())
+        .map_err(|_| Error::BridgeSocketPath { bytes: path.as_os_str().as_bytes().len() })
 }

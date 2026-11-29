@@ -64,6 +64,10 @@ pub enum Error {
     MalformedField(&'static str),
     #[error("invalid host configuration")]
     Config,
+    #[error(
+        "invalid bridge socket path ({bytes} bytes): remove any NUL and shorten the full path to fit sun_path (104 bytes on macOS, 108 bytes on Linux, including the terminator)"
+    )]
+    BridgeSocketPath { bytes: usize },
     #[error("host state could not be read or persisted")]
     State,
     #[error("rfd request or connection failed")]
