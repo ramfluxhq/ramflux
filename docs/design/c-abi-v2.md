@@ -314,6 +314,45 @@ shutdown is unfinished. It never interrupts the supervisor or grants ownership
 to a replacement. Stop submissions and event pumps before closing; a lost reply
 still has unknown business effects.
 
+## Account session events
+
+`account.session.changed` is pushed to every live connection after the daemon
+commits the change, including this in-process connection and connections that
+never called a method on that account. It is not a journal topic. `event_poll`
+returns it before subscription frames, including when no subscription is open.
+The host does not need `bus.subscribe`.
+
+Each connection has a bounded queue of these frames, separate from the
+`account.app_lock.changed` slot. The queue holds at most one pending frame per
+account: a newer event for that account replaces the older one and leaves
+other accounts in place. When the queue is full of distinct accounts, the
+oldest account's pending frame is dropped.
+
+The body has no secrets:
+
+```json
+{
+  "local_account_id": "<id>",
+  "state": "unlocked",
+  "reason": "unlock",
+  "generation": 1
+}
+```
+
+`state` is `unlocked`, `locked`, or `removed` (the id is gone from
+`account.list`). `reason` is `lock` (`account.lock`, or a daemon close of an
+open session), `sign_out`, `unlock` (code or silent), `switch` (the silent
+open inside `account.switch`), `created` (create, or a pairing join that
+leaves the account open), `restored` (startup reopen or recovery), `removed`
+(`account.remove_local`), or `app_lock` (app-lock engage). A release that is
+part of an unlock is reported as `unlock`; `account.app_lock.changed` is
+still sent. `generation` is a decimal integer that increases by one per
+account inside this daemon process.
+
+`event_poll` returns the frame with status 0. It is not tagged as a
+subscription event, so hosts must not drop it for a subscription-generation
+mismatch.
+
 ## Events and errors
 
 The cbindgen header declares `int32_t ramflux_v2_event_reset(uint64_t handle, uint64_t subscription_generation)`.
@@ -962,8 +1001,21 @@ Resume needs no unlock prompt. An open config may set `"resume_wait_ms"` (0 to 5
 default 250) to let resume retry the data root lock (`daemon.lock`) for that long.
 The wait only polls the kernel lock; it never asks the holder to yield, unlike
 `session_lease`. When the lock is still held after the wait, resume returns
-`AccountBusy` (18) and the client stays suspended. The worker publishes the completed lifecycle state
-even if the synchronous caller times out. Normal successful suspend still cancels
+`AccountBusy` (18) and the client stays suspended. The synchronous call waits 10
+seconds. The account actor may drain attachment workers for 30. If the call
+returns `Timeout` (`lifecycle_timed_out`), the lifecycle is `suspending`: not
+`suspended`, and not `active`. It stays `suspending` until that drain finishes.
+The worker then publishes `account.suspend` with `lifecycle` `suspended` (files
+released, or admission still fenced after a failed rollback) or `active`
+(rollback reopened the owners), even if this call already returned. The bus
+refusal `ClientSuspended` carries the same `lifecycle`: `suspending` while files
+are still open, `suspended` after they are released. A new `ramflux_v2_execute`
+during `suspending` returns `AccountBusy` (18), reason `suspending`, and is not
+admitted. During `suspended` it returns status 30, reason `suspended`. A relay
+ACK for a slice already sent is still written to the local checkpoint during the
+drain. The journal queue stays bounded. A resume issued while the state is
+`suspending` waits behind the drain; if that call also times out, the worker
+still publishes the final state. Normal successful suspend still cancels
 the subscription, releases files and stops networking; resume reopens them.
 
 A live or pending call in any account makes suspend return `AccountBusy` (18),

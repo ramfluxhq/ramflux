@@ -41,6 +41,7 @@ pub(crate) mod itest_migration;
 pub mod message;
 mod message_delete;
 pub mod node;
+pub(crate) mod notification_class;
 pub mod object;
 mod object_erasure;
 mod object_revoke;
