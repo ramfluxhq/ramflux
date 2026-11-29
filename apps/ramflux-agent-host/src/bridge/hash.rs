@@ -33,7 +33,7 @@ pub(super) fn copy_sha256(
     let mut reader = reader.take(size.saturating_add(1));
     let mut digest = Sha256::new();
     let mut count = 0_u64;
-    let mut chunk = [0_u8; CHUNK_BYTES];
+    let mut chunk = vec![0_u8; CHUNK_BYTES];
     loop {
         let read = reader.read(&mut chunk).map_err(|_| Error::Storage)?;
         if read == 0 {
