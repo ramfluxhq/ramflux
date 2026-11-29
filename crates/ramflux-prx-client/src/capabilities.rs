@@ -54,9 +54,6 @@ pub const RUN_APPROVALS_V1: &str = "run_approvals_v1";
 /// Non-interactive host install. The CLI runs `prx init`, `prx token issue`, and
 /// `prx service install`. There is no HTTP bootstrap route. Job routes are gated on this token.
 pub const HOST_BOOTSTRAP_V1: &str = "host_bootstrap_v1";
-/// `GET /api/sessions/{session}/runs/{run}`: the durable run record, including the reply text.
-/// In this version `attachments` and `input_attachments` are always empty.
-pub const RUN_READBACK_V1: &str = "run_readback_v1";
 
 /// The build identity PRX reports.
 #[derive(Debug, Clone, PartialEq, Eq)]

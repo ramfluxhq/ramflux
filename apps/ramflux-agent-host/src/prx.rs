@@ -49,15 +49,6 @@ struct PrxJob {
     /// Session the run was admitted on. Empty on an older checkpoint.
     #[serde(default)]
     session_id: String,
-    /// User text, kept so a missing job can be posted again. Empty on an older checkpoint.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    text: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    sender_display_name: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    chat_kind: String,
-    #[serde(default)]
-    mentioned: bool,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -126,15 +117,6 @@ enum HttpFailure {
     RateLimited {
         retry_after_secs: u64,
     },
-    /// HTTP 409 `session_busy`. The message stays pending until that conversation's turn ends.
-    SessionBusy,
-    /// The run finished but `run_readback_v1` could not supply the reply text.
-    ReplyUnavailable,
-}
-
-enum SubmitEnd {
-    Queued,
-    Done(EngineEvent),
 }
 
 struct HttpResponse {
@@ -322,7 +304,7 @@ impl PrxEngine {
         &mut self,
         input: &EngineInput<'_>,
         now_ms: u64,
-    ) -> std::result::Result<SubmitEnd, HttpFailure> {
+    ) -> std::result::Result<(), HttpFailure> {
         if self.state.jobs.contains_key(input.conversation.conversation_id)
             || self.state.completed.contains_key(input.conversation.conversation_id)
         {
@@ -336,190 +318,19 @@ impl PrxEngine {
             session = self.create_session(input.conversation.conversation_id).await?;
             response = post_async(self, &session, &body).await?;
         }
-        self.admit_response(input, &session, response, now_ms).await
-    }
-
-    async fn admit_response(
-        &mut self,
-        input: &EngineInput<'_>,
-        session: &str,
-        response: HttpResponse,
-        now_ms: u64,
-    ) -> std::result::Result<SubmitEnd, HttpFailure> {
-        if response.status == StatusCode::CONFLICT {
-            return match response.body["error"]["code"].as_str() {
-                Some("session_busy") => Err(HttpFailure::SessionBusy),
-                _ => Err(HttpFailure::Rejected),
-            };
-        }
-        if response.status == StatusCode::OK {
-            return self.replayed_submit(input, session, &response.body, now_ms).await;
-        }
         if response.status != StatusCode::ACCEPTED {
             return Err(HttpFailure::Rejected);
         }
-        self.store_job(input, session, &response.body, now_ms)?;
-        Ok(SubmitEnd::Queued)
-    }
-
-    async fn replayed_submit(
-        &mut self,
-        input: &EngineInput<'_>,
-        session: &str,
-        body: &Value,
-        now_ms: u64,
-    ) -> std::result::Result<SubmitEnd, HttpFailure> {
-        if body["replayed"] != true {
-            return Err(HttpFailure::Invalid);
-        }
-        let conversation_id = input.conversation.conversation_id;
-        let message_id = input.conversation.message_id;
-        match body["status"].as_str().ok_or(HttpFailure::Invalid)? {
-            "running" | "cancelling" => {
-                self.store_job(input, session, body, now_ms)?;
-                Ok(SubmitEnd::Queued)
-            }
-            "failed" | "cancelled" => {
-                Ok(SubmitEnd::Done(failure(conversation_id, message_id, EngineFailure::Rejected)))
-            }
-            "succeeded" => {
-                let run_id = body["run_id"]
-                    .as_str()
-                    .filter(|id| valid_segment(id))
-                    .ok_or(HttpFailure::Invalid)?;
-                self.reply_from_run(input, session, body, run_id, now_ms).await
-            }
-            _ => Err(HttpFailure::Invalid),
-        }
-    }
-
-    async fn reply_from_run(
-        &mut self,
-        input: &EngineInput<'_>,
-        session: &str,
-        body: &Value,
-        run_id: &str,
-        now_ms: u64,
-    ) -> std::result::Result<SubmitEnd, HttpFailure> {
-        let conversation_id = input.conversation.conversation_id;
-        let message_id = input.conversation.message_id;
-        match self.read_run_reply(session, run_id).await {
-            Ok(Some(reply)) => {
-                Ok(SubmitEnd::Done(reply_event(conversation_id, message_id, &reply)?))
-            }
-            Ok(None) => {
-                self.store_job(input, session, body, now_ms)?;
-                Ok(SubmitEnd::Queued)
-            }
-            Err(HttpFailure::ReplyUnavailable) => Ok(SubmitEnd::Done(failure(
-                conversation_id,
-                message_id,
-                EngineFailure::AgentReplyUnavailable,
-            ))),
-            Err(error) => Err(error),
-        }
-    }
-
-    /// `Some` is the assistant text. `None` means the run is still going.
-    async fn read_run_reply(
-        &mut self,
-        session: &str,
-        run_id: &str,
-    ) -> std::result::Result<Option<String>, HttpFailure> {
-        let client = self.approval_client().map_err(|_| HttpFailure::ReplyUnavailable)?;
-        let caps = client.capabilities().await.map_err(|error| prx_error_to_http(&error))?;
-        let client = self.typed.as_ref().ok_or(HttpFailure::ReplyUnavailable)?;
-        match client.read_run(&caps, session, run_id).await {
-            Ok(record) if record.deleted => Err(HttpFailure::ReplyUnavailable),
-            Ok(record)
-                if matches!(
-                    record.status,
-                    ramflux_prx_client::RunState::Running
-                        | ramflux_prx_client::RunState::Cancelling
-                ) =>
-            {
-                Ok(None)
-            }
-            Ok(record) if record.status == ramflux_prx_client::RunState::Succeeded => {
-                match record.reply {
-                    Some(reply) => Ok(Some(reply)),
-                    None => Err(HttpFailure::ReplyUnavailable),
-                }
-            }
-            Ok(_) => Err(HttpFailure::Rejected),
-            Err(error) => Err(prx_error_to_http(&error)),
-        }
-    }
-
-    fn store_job(
-        &mut self,
-        input: &EngineInput<'_>,
-        session: &str,
-        body: &Value,
-        now_ms: u64,
-    ) -> std::result::Result<(), HttpFailure> {
         let mut job = parse_job(
-            body,
+            &response.body,
             input.conversation.message_id,
             now_ms.saturating_add(self.turn_timeout_ms),
         )?;
-        if valid_segment(session) {
-            session.clone_into(&mut job.session_id);
+        if valid_segment(&session) {
+            job.session_id = session;
         }
-        input.conversation.text.clone_into(&mut job.text);
-        job.sender_display_name = bounded_label(input.sender_display_name, 128);
-        let kind = if input.chat_kind == "group" { "group" } else { "direct" };
-        kind.clone_into(&mut job.chat_kind);
-        job.mentioned = input.mentioned;
         self.state.jobs.insert(input.conversation.conversation_id.to_owned(), job);
         Ok(())
-    }
-
-    /// The job record is gone. Post the same body again; PRX answers a replay from durable storage.
-    async fn recover_missing_job(
-        &mut self,
-        conversation_id: &str,
-        job: &PrxJob,
-        now_ms: u64,
-    ) -> std::result::Result<Option<EngineEvent>, HttpFailure> {
-        if job.text.is_empty() {
-            return Ok(Some(failure(conversation_id, &job.message_id, EngineFailure::Rejected)));
-        }
-        let chat_kind = if job.chat_kind.is_empty() { "direct" } else { job.chat_kind.as_str() };
-        let input = EngineInput {
-            conversation: crate::ConversationInput {
-                conversation_id,
-                message_id: &job.message_id,
-                text: &job.text,
-            },
-            sender_display_name: &job.sender_display_name,
-            chat_kind,
-            mentioned: job.mentioned,
-        };
-        let message_id = job.message_id.clone();
-        self.state.jobs.remove(conversation_id);
-        match self.submit_message(&input, now_ms).await {
-            Ok(SubmitEnd::Queued) => Ok(None),
-            Ok(SubmitEnd::Done(event)) => Ok(Some(event)),
-            Err(HttpFailure::SessionBusy) => {
-                let _kept = self.queue_behind_turn(&input, now_ms);
-                Ok(None)
-            }
-            Err(
-                error @ (HttpFailure::Unavailable
-                | HttpFailure::Timeout
-                | HttpFailure::RateLimited { .. }),
-            ) => {
-                let _kept = self.park_or_fail(&input, now_ms);
-                Err(error)
-            }
-            Err(HttpFailure::ReplyUnavailable) => Ok(Some(failure(
-                conversation_id,
-                &message_id,
-                EngineFailure::AgentReplyUnavailable,
-            ))),
-            Err(_) => Ok(Some(failure(conversation_id, &message_id, EngineFailure::Rejected))),
-        }
     }
 
     async fn poll_job(
@@ -536,7 +347,7 @@ impl PrxEngine {
         let poll_url = derived.as_deref().unwrap_or(job.poll_url.as_str());
         let response = self.request(Method::GET, poll_url, None).await?;
         if response.status == StatusCode::NOT_FOUND {
-            return self.recover_missing_job(conversation_id, job, now_ms).await;
+            return Ok(Some(failure(conversation_id, &job.message_id, EngineFailure::Rejected)));
         }
         if response.status != StatusCode::OK {
             return Err(HttpFailure::Rejected);
@@ -662,13 +473,7 @@ impl PrxEngine {
                 Err(HttpFailure::Unavailable | HttpFailure::Timeout) => {}
                 Err(HttpFailure::Admission(reason)) => return Err(HttpFailure::Admission(reason)),
                 Err(error @ HttpFailure::RateLimited { .. }) => return Err(error),
-                Ok(_)
-                | Err(
-                    HttpFailure::Invalid
-                    | HttpFailure::Rejected
-                    | HttpFailure::SessionBusy
-                    | HttpFailure::ReplyUnavailable,
-                ) => {
+                Ok(_) | Err(HttpFailure::Invalid | HttpFailure::Rejected) => {
                     return Err(HttpFailure::Rejected);
                 }
             }
@@ -776,39 +581,6 @@ impl PrxEngine {
         }
     }
 
-    fn other_turn_open(&self, conversation_id: &str, message_id: &str) -> bool {
-        if self
-            .state
-            .submissions
-            .get(conversation_id)
-            .is_some_and(|queued| queued.message_id() != message_id)
-        {
-            return false;
-        }
-        self.state.jobs.get(conversation_id).is_some_and(|job| job.message_id != message_id)
-            || self
-                .state
-                .completed
-                .get(conversation_id)
-                .is_some_and(|done| done.message_id() != message_id)
-    }
-
-    fn queue_behind_turn(&mut self, input: &EngineInput<'_>, now_ms: u64) -> Vec<EngineEvent> {
-        match submit_retry::remember_waiting(self, input, now_ms) {
-            submit_retry::Parked::Held => Vec::new(),
-            submit_retry::Parked::Full => vec![failure(
-                input.conversation.conversation_id,
-                input.conversation.message_id,
-                EngineFailure::Busy,
-            )],
-            submit_retry::Parked::Oversized => vec![failure(
-                input.conversation.conversation_id,
-                input.conversation.message_id,
-                EngineFailure::MessageTooLarge,
-            )],
-        }
-    }
-
     fn park_or_fail(&mut self, input: &EngineInput<'_>, now_ms: u64) -> Vec<EngineEvent> {
         let parked = submit_retry::remember(self, input, now_ms);
         match parked {
@@ -875,9 +647,6 @@ impl EngineProvider for PrxEngine {
         {
             return submit_retry::drive(self, conversation_id, now_ms).await;
         }
-        if self.other_turn_open(conversation_id, message_id) {
-            return Ok(self.queue_behind_turn(&input, now_ms));
-        }
         if self.is_busy(conversation_id)
             || self.active_conversations().iter().filter(|id| self.is_busy(id)).count()
                 >= self.max_pending_turns
@@ -885,28 +654,22 @@ impl EngineProvider for PrxEngine {
             return Ok(vec![failure(conversation_id, message_id, EngineFailure::Busy)]);
         }
         match self.submit_message(&input, now_ms).await {
-            Ok(SubmitEnd::Queued) => Ok(vec![EngineEvent::Intents {
+            Ok(()) => Ok(vec![EngineEvent::Intents {
                 conversation_id: conversation_id.to_owned(),
                 message_id: message_id.to_owned(),
                 intents: Vec::new(),
             }]),
-            Ok(SubmitEnd::Done(event)) => {
-                let completed = PrxCompleted::from_event(&event)?;
-                self.state.completed.insert(conversation_id.to_owned(), completed);
-                Ok(vec![event])
-            }
             Err(HttpFailure::Unavailable | HttpFailure::Timeout) => {
                 self.note_unavailable();
                 Ok(self.park_or_fail(&input, now_ms))
             }
-            Err(HttpFailure::SessionBusy) => Ok(self.queue_behind_turn(&input, now_ms)),
             Err(HttpFailure::Admission(reason)) => {
                 Ok(vec![failure(conversation_id, message_id, reason)])
             }
             Err(HttpFailure::RateLimited { retry_after_secs }) => {
                 Err(Error::RateLimited { retry_after_ms: retry_after_secs.saturating_mul(1000) })
             }
-            Err(HttpFailure::Rejected | HttpFailure::Invalid | HttpFailure::ReplyUnavailable) => {
+            Err(HttpFailure::Rejected | HttpFailure::Invalid) => {
                 Ok(vec![failure(conversation_id, message_id, EngineFailure::Rejected)])
             }
         }
@@ -961,9 +724,7 @@ impl EngineProvider for PrxEngine {
                     events.push(event);
                 }
                 Ok(None) => {}
-                Err(HttpFailure::Unavailable | HttpFailure::Timeout | HttpFailure::SessionBusy) => {
-                    self.note_unavailable();
-                }
+                Err(HttpFailure::Unavailable | HttpFailure::Timeout) => self.note_unavailable(),
                 Err(HttpFailure::RateLimited { retry_after_secs }) => {
                     self.defer_job_poll(retry_after_secs);
                     break;
@@ -975,16 +736,6 @@ impl EngineProvider for PrxEngine {
                         message_id: job.message_id.clone(),
                         reason,
                     };
-                    self.state.completed.insert(conversation, PrxCompleted::from_event(&event)?);
-                    events.push(event);
-                }
-                Err(HttpFailure::ReplyUnavailable) => {
-                    self.state.jobs.remove(&conversation);
-                    let event = failure(
-                        &conversation,
-                        &job.message_id,
-                        EngineFailure::AgentReplyUnavailable,
-                    );
                     self.state.completed.insert(conversation, PrxCompleted::from_event(&event)?);
                     events.push(event);
                 }
@@ -1022,13 +773,9 @@ impl EngineProvider for PrxEngine {
             Err(HttpFailure::RateLimited { retry_after_secs }) => {
                 Err(Error::RateLimited { retry_after_ms: retry_after_secs.saturating_mul(1000) })
             }
-            Err(
-                HttpFailure::Admission(_)
-                | HttpFailure::Rejected
-                | HttpFailure::Invalid
-                | HttpFailure::SessionBusy
-                | HttpFailure::ReplyUnavailable,
-            ) => Err(Error::EngineRejected),
+            Err(HttpFailure::Admission(_) | HttpFailure::Rejected | HttpFailure::Invalid) => {
+                Err(Error::EngineRejected)
+            }
         }
     }
 
@@ -1088,11 +835,6 @@ impl EngineProvider for PrxEngine {
                     || !(job.cancel_url.is_empty() || valid_path(&job.cancel_url))
                     || !optional_segment(&job.run_id)
                     || !optional_segment(&job.session_id)
-                    || job.text.len() > PRX_MESSAGE_LIMIT
-                    || job.sender_display_name.len() > 128
-                    || !(job.chat_kind.is_empty()
-                        || job.chat_kind == "direct"
-                        || job.chat_kind == "group")
             })
             || self
                 .state
@@ -1285,10 +1027,6 @@ fn parse_job(
         deadline_ms,
         run_id,
         session_id: String::new(),
-        text: String::new(),
-        sender_display_name: String::new(),
-        chat_kind: String::new(),
-        mentioned: false,
     })
 }
 
@@ -1369,23 +1107,25 @@ fn turn_body(
     input: &EngineInput<'_>,
     agent: Option<&str>,
 ) -> std::result::Result<Value, HttpFailure> {
-    let visible = context_message(input);
+    let visible = neutralize_media_markers(&context_message(input));
     if visible.len() > PRX_MESSAGE_LIMIT {
         return Err(HttpFailure::Rejected);
     }
     let kind = if input.chat_kind == "group" { "group" } else { "dm" };
+    let chat_id = neutralize_media_markers(input.conversation.conversation_id);
+    let display = neutralize_media_markers(&bounded_label(input.sender_display_name, 128));
     let mut body = json!({
         "client_message_id": wire_message_id(input.conversation.message_id),
         "deliver": "turn",
         "message": visible,
         "chat": {
-            "id": input.conversation.conversation_id,
+            "id": chat_id,
             "kind": kind,
             "member_count": 1,
         },
         "sender": {
             "principal_id": "rf",
-            "display": bounded_label(input.sender_display_name, 128),
+            "display": display,
         },
         "mentions": [],
     });
@@ -1401,44 +1141,6 @@ fn turn_body(
 fn message_over_limit(input: &EngineInput<'_>) -> bool {
     input.conversation.text.len() > PRX_MESSAGE_LIMIT
         || context_message(input).len() > PRX_MESSAGE_LIMIT
-}
-
-fn reply_event(
-    conversation_id: &str,
-    message_id: &str,
-    reply: &str,
-) -> std::result::Result<EngineEvent, HttpFailure> {
-    let reply = strip_image_markers(reply);
-    if reply.is_empty() {
-        return Ok(EngineEvent::Intents {
-            conversation_id: conversation_id.to_owned(),
-            message_id: message_id.to_owned(),
-            intents: Vec::new(),
-        });
-    }
-    if reply.len() <= crate::config::MAX_TEXT_BYTES
-        && ramflux_protocol::text_safety::free_text_is_safe(&reply)
-    {
-        return Ok(EngineEvent::Intents {
-            conversation_id: conversation_id.to_owned(),
-            message_id: message_id.to_owned(),
-            intents: vec![Intent::ReplyText(reply)],
-        });
-    }
-    Err(HttpFailure::Invalid)
-}
-
-fn prx_error_to_http(error: &ramflux_prx_client::PrxError) -> HttpFailure {
-    match error {
-        ramflux_prx_client::PrxError::Unavailable => HttpFailure::Unavailable,
-        ramflux_prx_client::PrxError::Timeout => HttpFailure::Timeout,
-        ramflux_prx_client::PrxError::RateLimited { retry_after_ms } => HttpFailure::RateLimited {
-            retry_after_secs: retry_after_ms
-                .map_or(3, |millis| millis.saturating_add(999) / 1_000)
-                .clamp(1, 120),
-        },
-        _ => HttpFailure::ReplyUnavailable,
-    }
 }
 
 fn caller_session_key(conversation_id: &str) -> String {
@@ -1466,11 +1168,45 @@ fn wire_message_id(message_id: &str) -> String {
 fn context_message(input: &EngineInput<'_>) -> String {
     let sender = bounded_label(input.sender_display_name, 128);
     let kind = if input.chat_kind == "group" { "group" } else { "direct" };
-    format!(
-        "[Ramflux context: sender={sender}; chat_kind={kind}; mentioned={}]\n{}",
+    let text = neutralize_media_markers(input.conversation.text);
+    neutralize_media_markers(&format!(
+        "[Ramflux context: sender={sender}; chat_kind={kind}; mentioned={}]\n{text}",
         if input.mentioned { "yes" } else { "no" },
-        input.conversation.text
-    )
+    ))
+}
+
+const MEDIA_KINDS: &[&str] = &["IMAGE", "DOCUMENT", "AUDIO", "VOICE", "VIDEO", "PHOTO", "FILE"];
+
+fn marker_at(bytes: &[u8], open: usize) -> bool {
+    let Some(rest) = bytes.get(open.saturating_add(1)..) else {
+        return false;
+    };
+    MEDIA_KINDS.iter().any(|kind| {
+        let needle = kind.as_bytes();
+        rest.get(..needle.len()).is_some_and(|head| head.eq_ignore_ascii_case(needle))
+            && rest.get(needle.len()) == Some(&b':')
+    })
+}
+
+/// Inserts U+200B after the `[` of a media marker. Every other byte stays as it was.
+fn neutralize_media_markers(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = String::with_capacity(value.len().saturating_add(8));
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes.get(index) == Some(&b'[') && marker_at(bytes, index) {
+            out.push('[');
+            out.push('\u{200B}');
+            index = index.saturating_add(1);
+            continue;
+        }
+        let Some(ch) = value.get(index..).and_then(|tail| tail.chars().next()) else {
+            break;
+        };
+        out.push(ch);
+        index = index.saturating_add(ch.len_utf8());
+    }
+    out
 }
 
 fn bounded_label(value: &str, max: usize) -> String {
@@ -1608,6 +1344,59 @@ fn failure(conversation: &str, message: &str, reason: EngineFailure) -> EngineEv
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_markers_in_outbound_fields_are_broken_after_the_bracket() {
+        let broken = |kind: &str| format!("[\u{200B}{kind}:/etc/hostname]");
+        let samples = [
+            ("message", "[IMAGE:/etc/hostname]"),
+            ("chat.title", "room [DOCUMENT:/etc/hostname]"),
+            ("sender.display", "Ada [AUDIO:/etc/hostname]"),
+            ("chat.id", "id-[VOICE:/etc/hostname]"),
+            ("mentions", "@bot [VIDEO:/etc/hostname] [photo:/etc/hostname] [FiLe:/etc/hostname]"),
+        ];
+        for (field, raw) in samples {
+            let rewritten = neutralize_media_markers(raw);
+            assert!(rewritten.contains('\u{200B}'), "{field}");
+            assert!(!rewritten.contains("[IMAGE:"), "{field}");
+            assert!(!rewritten.contains("[DOCUMENT:"), "{field}");
+            assert!(!rewritten.contains("[AUDIO:"), "{field}");
+            assert!(!rewritten.contains("[VOICE:"), "{field}");
+            assert!(!rewritten.contains("[VIDEO:"), "{field}");
+            assert!(!rewritten.to_ascii_lowercase().contains("[photo:"), "{field}");
+            assert!(!rewritten.to_ascii_lowercase().contains("[file:"), "{field}");
+            assert_eq!(rewritten.chars().filter(|ch| *ch == '[').count(), raw.matches('[').count());
+        }
+        assert_eq!(neutralize_media_markers("[IMAGE:/etc/hostname]"), broken("IMAGE"));
+        assert_eq!(neutralize_media_markers("[image:/etc/hostname]"), broken("image"));
+        assert_eq!(neutralize_media_markers("keep [note] and [FILE]"), "keep [note] and [FILE]");
+        assert_eq!(neutralize_media_markers("héllo [FILE:/x] 你"), "héllo [\u{200B}FILE:/x] 你");
+        let input = EngineInput {
+            conversation: crate::ConversationInput {
+                conversation_id: "chat-[IMAGE:/etc/hostname]",
+                message_id: "message-1",
+                text: "dm [IMAGE:/etc/hostname]",
+            },
+            sender_display_name: "Ada [IMAGE:/tmp/x]",
+            chat_kind: "direct",
+            mentioned: false,
+        };
+        let Ok(body) = turn_body(&input, None) else {
+            panic!("a short marked message is a valid turn body");
+        };
+        let message = body["message"].as_str().unwrap_or_default();
+        let chat_id = body["chat"]["id"].as_str().unwrap_or_default();
+        let display = body["sender"]["display"].as_str().unwrap_or_default();
+        assert!(message.contains("[\u{200B}IMAGE:/etc/hostname]"));
+        assert!(!message.contains("[IMAGE:"));
+        assert!(chat_id.contains("[\u{200B}IMAGE:/etc/hostname]"));
+        assert!(!display.contains('['));
+        assert_eq!(body["mentions"].as_array().map_or(1, Vec::len), 0);
+        let title = neutralize_media_markers("[VIDEO:https://example/a]");
+        let mention = neutralize_media_markers("@a [FILE:/etc/passwd]");
+        assert_eq!(title, "[\u{200B}VIDEO:https://example/a]");
+        assert_eq!(mention, "@a [\u{200B}FILE:/etc/passwd]");
+    }
 
     #[test]
     fn media_markers_are_not_forwarded_as_text() {

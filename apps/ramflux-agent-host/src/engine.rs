@@ -37,8 +37,6 @@ pub enum EngineFailure {
     PrxUnreachable,
     /// The user message is over PRX's 64 KiB `message` limit. Nothing was submitted.
     MessageTooLarge,
-    /// The run succeeded but its reply could not be read. Never a silent drop.
-    AgentReplyUnavailable,
 }
 impl EngineFailure {
     /// Short visible status with a stable failure code and no remote response text.
@@ -79,9 +77,6 @@ impl EngineFailure {
             }
             Self::MessageTooLarge => Cow::Borrowed(
                 "This message is over the 64 KiB limit and was not sent. [message_too_large]",
-            ),
-            Self::AgentReplyUnavailable => Cow::Borrowed(
-                "The agent finished, but its reply could not be read. [agent_reply_unavailable]",
             ),
         }
     }

@@ -1191,12 +1191,13 @@ mod tests {
         }
         assert!(host.engine.is_busy("conversation"));
         assert!(host.state.last_refusal.is_none());
-        // The next message waits for the open turn. Only a further one is a busy hint.
-        assert_eq!(bus.replies.len(), 1);
-        assert_eq!(
-            bus.replies[0]["plaintext_body_base64"],
-            ramflux_protocol::encode_base64url(EngineFailure::Busy.reply().as_bytes())
-        );
+        assert_eq!(bus.replies.len(), 2);
+        for reply in bus.replies {
+            assert_eq!(
+                reply["plaintext_body_base64"],
+                ramflux_protocol::encode_base64url(EngineFailure::Busy.reply().as_bytes())
+            );
+        }
         assert_eq!(
             server.seen().await.iter().filter(|r| r.ends_with("message?mode=async")).count(),
             1

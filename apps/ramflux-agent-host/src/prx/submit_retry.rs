@@ -28,9 +28,6 @@ pub(super) struct PrxSubmission {
     next_attempt_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     bus_seq: Option<u64>,
-    /// Wait until this conversation's current turn ends, then submit. Not a failure.
-    #[serde(default)]
-    waiting_for_turn: bool,
 }
 
 pub(super) enum Parked {
@@ -93,23 +90,6 @@ pub(super) fn defer_while_held(engine: &PrxEngine, seq: u64) -> bool {
 }
 
 pub(super) fn remember(engine: &mut PrxEngine, input: &EngineInput<'_>, now_ms: u64) -> Parked {
-    remember_with(engine, input, now_ms, false)
-}
-
-pub(super) fn remember_waiting(
-    engine: &mut PrxEngine,
-    input: &EngineInput<'_>,
-    now_ms: u64,
-) -> Parked {
-    remember_with(engine, input, now_ms, true)
-}
-
-fn remember_with(
-    engine: &mut PrxEngine,
-    input: &EngineInput<'_>,
-    now_ms: u64,
-    waiting_for_turn: bool,
-) -> Parked {
     let conversation_id = input.conversation.conversation_id;
     if engine
         .state
@@ -117,11 +97,6 @@ fn remember_with(
         .get(conversation_id)
         .is_some_and(|submission| submission.message_id == input.conversation.message_id)
     {
-        if waiting_for_turn
-            && let Some(submission) = engine.state.submissions.get_mut(conversation_id)
-        {
-            submission.waiting_for_turn = true;
-        }
         return Parked::Held;
     }
     if input.conversation.text.len() > MAX_STORED_TEXT {
@@ -146,7 +121,6 @@ fn remember_with(
             deadline_ms: now_ms.saturating_add(SUBMIT_DEADLINE_MS),
             next_attempt_ms: now_ms.saturating_add(backoff_ms(1)),
             bus_seq: None,
-            waiting_for_turn,
         },
     );
     Parked::Held
@@ -157,10 +131,7 @@ pub(super) async fn poll_due(engine: &mut PrxEngine, now_ms: u64) -> Result<Vec<
         .state
         .submissions
         .iter()
-        .filter(|(conversation_id, submission)| {
-            if submission.waiting_for_turn && turn_open(engine, conversation_id) {
-                return false;
-            }
+        .filter(|(_, submission)| {
             now_ms >= submission.deadline_ms
                 || submission.attempts >= MAX_SUBMIT_ATTEMPTS
                 || now_ms >= submission.next_attempt_ms
@@ -182,22 +153,19 @@ pub(super) async fn drive(
     let Some(submission) = engine.state.submissions.get(conversation_id).cloned() else {
         return Ok(Vec::new());
     };
-    if submission.waiting_for_turn && turn_open(engine, conversation_id) {
-        return Ok(Vec::new());
-    }
     if now_ms >= submission.deadline_ms || submission.attempts >= MAX_SUBMIT_ATTEMPTS {
-        let reason = if submission.waiting_for_turn {
-            EngineFailure::Busy
-        } else {
-            EngineFailure::PrxUnreachable
-        };
-        return Ok(vec![finish(engine, conversation_id, &submission, reason)?]);
+        return Ok(vec![finish(
+            engine,
+            conversation_id,
+            &submission,
+            EngineFailure::PrxUnreachable,
+        )?]);
     }
     if now_ms < submission.next_attempt_ms {
         return Ok(Vec::new());
     }
     match post_stored(engine, conversation_id, &submission, now_ms).await {
-        Ok(super::SubmitEnd::Queued) => {
+        Ok(()) => {
             engine.state.submissions.remove(conversation_id);
             commit(engine, submission.bus_seq);
             Ok(vec![EngineEvent::Intents {
@@ -206,20 +174,9 @@ pub(super) async fn drive(
                 intents: Vec::new(),
             }])
         }
-        Ok(super::SubmitEnd::Done(event)) => {
-            let completed = super::PrxCompleted::from_event(&event)?;
-            engine.state.completed.insert(conversation_id.to_owned(), completed);
-            engine.state.submissions.remove(conversation_id);
-            commit(engine, submission.bus_seq);
-            Ok(vec![event])
-        }
         Err(HttpFailure::Unavailable | HttpFailure::Timeout) => {
             engine.note_unavailable();
             bump(engine, conversation_id, now_ms);
-            Ok(Vec::new())
-        }
-        Err(HttpFailure::SessionBusy) => {
-            hold_for_turn(engine, conversation_id, now_ms);
             Ok(Vec::new())
         }
         Err(HttpFailure::RateLimited { retry_after_secs }) => {
@@ -229,12 +186,6 @@ pub(super) async fn drive(
         Err(HttpFailure::Admission(reason)) => {
             Ok(vec![finish(engine, conversation_id, &submission, reason)?])
         }
-        Err(HttpFailure::ReplyUnavailable) => Ok(vec![finish(
-            engine,
-            conversation_id,
-            &submission,
-            EngineFailure::AgentReplyUnavailable,
-        )?]),
         Err(HttpFailure::Rejected | HttpFailure::Invalid) => {
             Ok(vec![finish(engine, conversation_id, &submission, EngineFailure::Rejected)?])
         }
@@ -249,10 +200,6 @@ pub(super) fn submissions_valid(engine: &PrxEngine) -> bool {
 }
 
 impl PrxSubmission {
-    pub(super) fn message_id(&self) -> &str {
-        &self.message_id
-    }
-
     fn valid(&self) -> bool {
         super::valid_id(&self.message_id)
             && self.text.len() <= MAX_STORED_TEXT
@@ -270,7 +217,7 @@ async fn post_stored(
     conversation_id: &str,
     submission: &PrxSubmission,
     now_ms: u64,
-) -> std::result::Result<super::SubmitEnd, HttpFailure> {
+) -> std::result::Result<(), HttpFailure> {
     let input = EngineInput {
         conversation: ConversationInput {
             conversation_id,
@@ -296,17 +243,6 @@ fn finish(
     engine.state.completed.insert(conversation_id.to_owned(), completed);
     commit(engine, submission.bus_seq);
     Ok(event)
-}
-
-fn turn_open(engine: &PrxEngine, conversation_id: &str) -> bool {
-    engine.state.jobs.contains_key(conversation_id)
-        || engine.state.completed.contains_key(conversation_id)
-}
-
-fn hold_for_turn(engine: &mut PrxEngine, conversation_id: &str, now_ms: u64) {
-    let Some(submission) = engine.state.submissions.get_mut(conversation_id) else { return };
-    submission.waiting_for_turn = true;
-    submission.next_attempt_ms = now_ms.saturating_add(backoff_ms(submission.attempts.max(1)));
 }
 
 fn bump(engine: &mut PrxEngine, conversation_id: &str, now_ms: u64) {
