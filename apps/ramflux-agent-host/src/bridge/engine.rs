@@ -277,14 +277,9 @@ impl EngineProvider for BridgeEngine {
         grants: &'a Value,
         now_ms: u64,
     ) -> impl std::future::Future<Output = Result<()>> + 'a {
-        let result = self.journal().and_then(|journal| {
-            // A signed denial cancels until the SDK exposes its actual signer.
-            if approved {
-                journal.choose_task(scope, task, grants, now_ms)
-            } else {
-                journal.cancel_approval(scope)
-            }
-        });
+        let result = self
+            .journal()
+            .and_then(|journal| journal.choose_task(scope, approved, task, grants, now_ms));
         std::future::ready(result)
     }
     fn decide<'a>(

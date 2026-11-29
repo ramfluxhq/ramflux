@@ -160,10 +160,60 @@ impl Sender {
     }
 }
 
+impl Sender {
+    fn from_receipt(
+        row: &Value,
+        binding: &GrantBinding,
+        task: &Value,
+        conversation: &str,
+        now_ms: u64,
+        hash: &str,
+    ) -> Result<Self> {
+        let requester = task.pointer("/actors/requester").ok_or(Error::Unauthorized)?;
+        let bound = row.get("task_binding").ok_or(Error::Unauthorized)?;
+        let actor = Self {
+            principal_id: wire::field(
+                row.get("decider").ok_or(Error::Unauthorized)?,
+                "principal_id",
+            )?
+            .into(),
+            device_id: wire::field(row.get("decider").ok_or(Error::Unauthorized)?, "device_id")?
+                .into(),
+            kind: "human".into(),
+            trust: "verified".into(),
+            is_self: false,
+            display_name: None,
+        };
+        let now = i64::try_from(now_ms / 1000).map_err(|_| Error::State)?;
+        if row.get("status").and_then(Value::as_str) != Some("denied")
+            || row.get("delivery_state").and_then(Value::as_str) != Some("applied")
+            || row.get("reason_code") != Some(&Value::Null)
+            || row.get("arguments_hash").and_then(Value::as_str) != Some(hash)
+            || row.get("expires_at").and_then(Value::as_i64).is_none_or(|at| at <= now)
+            || row.get("grant_id").and_then(Value::as_str) != Some(binding.grant.as_str())
+            || bound.get("conversation_id").and_then(Value::as_str) != Some(conversation)
+            || bound.get("task_id").and_then(Value::as_str) != Some(binding.task.as_str())
+            || bound.get("step_id").and_then(Value::as_str) != Some(binding.step.as_str())
+            || bound.get("requester").and_then(Value::as_str) != Some(actor.principal_id.as_str())
+            || task.get("conversation_id").and_then(Value::as_str) != Some(conversation)
+            || task.get("assignee") != bound.get("assignee")
+            || requester.get("principal_id").and_then(Value::as_str)
+                != Some(actor.principal_id.as_str())
+            || requester.get("actor_kind_verified").and_then(Value::as_bool) != Some(true)
+            || requester.get("actor_kind").and_then(Value::as_str) != Some("human")
+            || !actor.valid_human()
+        {
+            return Err(Error::Unauthorized);
+        }
+        Ok(actor)
+    }
+}
+
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub(super) enum Choice {
     Approved,
+    Denied,
 }
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -357,7 +407,8 @@ impl Chosen {
 
     fn decider_for(&self, outcome: EngineApprovalOutcome) -> Option<crate::EngineApprovalDecider> {
         match (self.choice, outcome) {
-            (Choice::Approved, EngineApprovalOutcome::Approved) => Some(self.decider.clone()),
+            (Choice::Approved, EngineApprovalOutcome::Approved)
+            | (Choice::Denied, EngineApprovalOutcome::Denied) => Some(self.decider.clone()),
             _ => None,
         }
     }
@@ -394,12 +445,14 @@ impl Card {
                         *code != resolution.reason
                             || resolution.outcome != EngineApprovalOutcome::Cancelled
                     })
-                    || resolution.outcome == EngineApprovalOutcome::Approved
-                        && self
-                            .chosen
-                            .as_ref()
-                            .and_then(|chosen| chosen.decider_for(resolution.outcome))
-                            .is_none()
+                    || matches!(
+                        resolution.outcome,
+                        EngineApprovalOutcome::Approved | EngineApprovalOutcome::Denied
+                    ) && self
+                        .chosen
+                        .as_ref()
+                        .and_then(|chosen| chosen.decider_for(resolution.outcome))
+                        .is_none()
             })
             || self.chosen.as_ref().is_some_and(|chosen| {
                 !identifier(&chosen.decider.principal_id) || !identifier(&chosen.decider.device_id)
@@ -616,7 +669,7 @@ impl State {
         if card.resolution.is_some() {
             return Ok(());
         }
-        if frame.outcome == EngineApprovalOutcome::Approved
+        if matches!(frame.outcome, EngineApprovalOutcome::Approved | EngineApprovalOutcome::Denied)
             && card.chosen.as_ref().and_then(|chosen| chosen.decider_for(frame.outcome)).is_none()
         {
             return Err(Error::Unauthorized);
@@ -629,7 +682,10 @@ impl State {
             ready: false,
         });
         if let Some(pending) = self.pending.get_mut(&frame.approval_id) {
-            if frame.outcome == EngineApprovalOutcome::Approved {
+            if matches!(
+                frame.outcome,
+                EngineApprovalOutcome::Approved | EngineApprovalOutcome::Denied
+            ) {
                 // A peer outcome can confirm only the already verified, durably chosen grant.
                 if pending.phase == Phase::Ready {
                     pending.phase = Phase::Matched;
@@ -853,7 +909,9 @@ impl super::outbox::Journal {
                 pending.request.conversation_id == scope.0 && pending.message_id == scope.1
             })
             .and_then(|pending| match pending.phase {
-                Phase::Matched => Some(true),
+                Phase::Matched => {
+                    pending.decision.as_ref().map(|decision| decision.choice == Choice::Approved)
+                }
                 Phase::Unavailable => Some(false),
                 Phase::Pending | Phase::Ready => None,
             }))
@@ -915,6 +973,7 @@ impl super::outbox::Journal {
     pub(super) fn choose_task(
         &self,
         scope: (&str, &str, &str),
+        approved: bool,
         task: &Value,
         grants: &Value,
         now_ms: u64,
@@ -924,7 +983,11 @@ impl super::outbox::Journal {
             if pending.request.conversation_id != scope.0 || pending.message_id != scope.1 {
                 return Err(Error::Unauthorized);
             }
-            if pending.decision.is_some() {
+            let choice = if approved { Choice::Approved } else { Choice::Denied };
+            if let Some(decision) = &pending.decision {
+                if decision.choice != choice {
+                    return Err(Error::EngineRejected);
+                }
                 return match pending.phase {
                     Phase::Matched => Ok(true),
                     Phase::Ready => Err(Error::EngineUnavailable),
@@ -941,69 +1004,92 @@ impl super::outbox::Journal {
             if turn.is_terminal() {
                 return Err(Error::EngineRejected);
             }
-            let expected_task = format!(
-                "prx-{}",
-                ramflux_protocol::hash_base64url(
-                    "ramflux.agent.prx.task.v1",
-                    &ramflux_protocol::canonical_json_bytes(&(scope.0, scope.2))
-                        .map_err(|_| Error::State)?,
-                )
-            );
-            if task.get("task_id").and_then(Value::as_str) != Some(expected_task.as_str()) {
-                return Err(Error::Unauthorized);
-            }
-            let status = "approved";
-            let row = task
-                .get("approval_decisions")
-                .and_then(Value::as_array)
-                .and_then(|rows| {
-                    rows.iter().find(|row| {
-                        row.get("status").and_then(Value::as_str) == Some(status)
-                            && row.pointer("/task_binding/task_id").and_then(Value::as_str)
-                                == Some(expected_task.as_str())
-                            && row.pointer("/task_binding/step_id").and_then(Value::as_str)
-                                == Some("approval")
-                    })
-                })
-                .ok_or(Error::Unauthorized)?;
-            let binding = GrantBinding {
-                task: expected_task,
-                step: "approval".into(),
-                grant: wire::field(row, "grant_id")?.into(),
-            };
-            let actor = {
-                let record = grants
-                    .get("grants")
-                    .and_then(Value::as_array)
-                    .and_then(|rows| {
-                        rows.iter().find(|row| {
-                            row.get("grant_id").and_then(Value::as_str)
-                                == Some(binding.grant.as_str())
-                        })
-                    })
-                    .ok_or(Error::Unauthorized)?;
-                let record: ramflux_sdk::LocalMcpGrantRecord =
-                    serde_json::from_value(record.clone()).map_err(|_| Error::Unauthorized)?;
-                let approval = pending.request.engine_approval(&state.account, scope.1);
-                let arguments = crate::runner_approval::grant_arguments(scope.2, &approval);
-                let bytes =
-                    ramflux_protocol::canonical_json_bytes(&arguments).map_err(|_| Error::State)?;
-                let hash =
-                    ramflux_protocol::hash_base64url(ramflux_protocol::domain::MCP_GRANT, &bytes);
-                Sender::from_grant(&record, &binding, task, scope.0, now_ms, &hash)?
-            };
+            let context =
+                TaskChoice { account: &state.account, scope, task, grants, now_ms, approved };
+            let (binding, actor) = context.authority(&pending.request)?;
             if turn.request.pointer("/sender/principal_id").and_then(Value::as_str)
                 != Some(actor.principal_id.as_str())
             {
                 return Err(Error::Unauthorized);
             }
             pending.bind(binding.clone())?;
-            pending.choose(&binding, Choice::Approved, actor, now_ms)?;
+            pending.choose(&binding, choice, actor, now_ms)?;
             let chosen = pending.decision.as_ref().map(Chosen::from_decision);
             state.approvals.cards.get_mut(scope.2).ok_or(Error::State)?.chosen = chosen;
             Ok(false)
         })?;
-        // The request has been durably queued, but only a matched peer receipt completes it.
         if matched { Ok(()) } else { Err(Error::EngineUnavailable) }
+    }
+}
+
+struct TaskChoice<'a> {
+    account: &'a str,
+    scope: (&'a str, &'a str, &'a str),
+    task: &'a Value,
+    grants: &'a Value,
+    now_ms: u64,
+    approved: bool,
+}
+impl TaskChoice<'_> {
+    fn authority(&self, request: &Request) -> Result<(GrantBinding, Sender)> {
+        let task_id = format!(
+            "prx-{}",
+            ramflux_protocol::hash_base64url(
+                "ramflux.agent.prx.task.v1",
+                &ramflux_protocol::canonical_json_bytes(&(self.scope.0, self.scope.2))
+                    .map_err(|_| Error::State)?
+            )
+        );
+        if self.task.get("task_id").and_then(Value::as_str) != Some(task_id.as_str()) {
+            return Err(Error::Unauthorized);
+        }
+        let status = if self.approved { "approved" } else { "denied" };
+        let row = self
+            .task
+            .get("approval_decisions")
+            .and_then(Value::as_array)
+            .and_then(|rows| {
+                rows.iter().find(|row| {
+                    row.get("status").and_then(Value::as_str) == Some(status)
+                        && row.pointer("/task_binding/task_id").and_then(Value::as_str)
+                            == Some(task_id.as_str())
+                        && row.pointer("/task_binding/step_id").and_then(Value::as_str)
+                            == Some("approval")
+                })
+            })
+            .ok_or(Error::Unauthorized)?;
+        let binding = GrantBinding {
+            task: task_id,
+            step: "approval".into(),
+            grant: wire::field(row, "grant_id")?.into(),
+        };
+        let approval = request.engine_approval(self.account, self.scope.1);
+        let arguments = crate::runner_approval::grant_arguments(self.scope.2, &approval);
+        let hash = ramflux_protocol::hash_base64url(
+            ramflux_protocol::domain::MCP_GRANT,
+            &ramflux_protocol::canonical_json_bytes(&arguments).map_err(|_| Error::State)?,
+        );
+        let actor = if self.approved {
+            self.approved_actor(&binding, &hash)?
+        } else {
+            Sender::from_receipt(row, &binding, self.task, self.scope.0, self.now_ms, &hash)?
+        };
+        Ok((binding, actor))
+    }
+
+    fn approved_actor(&self, binding: &GrantBinding, hash: &str) -> Result<Sender> {
+        let record = self
+            .grants
+            .get("grants")
+            .and_then(Value::as_array)
+            .and_then(|rows| {
+                rows.iter().find(|row| {
+                    row.get("grant_id").and_then(Value::as_str) == Some(binding.grant.as_str())
+                })
+            })
+            .ok_or(Error::Unauthorized)?;
+        let record: ramflux_sdk::LocalMcpGrantRecord =
+            serde_json::from_value(record.clone()).map_err(|_| Error::Unauthorized)?;
+        Sender::from_grant(&record, binding, self.task, self.scope.0, self.now_ms, hash)
     }
 }

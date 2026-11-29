@@ -17,6 +17,6 @@ apps/ramflux-agent-host/src/bridge/wire_drain.rs | start | 1 | E | excluded=tran
 apps/ramflux-agent-host/src/bridge/wire.rs | parse | 1 | E | excluded=bridge JSON-RPC Value uses strict I-JSON and is outside the signed-envelope containment closure
 
 apps/ramflux-agent-host/src/bridge/approval.rs | parse | 1 | E | excluded=typed PRX approval params from the strict I-JSON bridge frame; outside signed-envelope containment closure
-apps/ramflux-agent-host/src/bridge/approval.rs | choose_task | 1 | E | excluded=SDK-accepted authenticated grant read projection; signed-task admission remains in the SDK
+apps/ramflux-agent-host/src/bridge/approval.rs | approved_actor | 1 | E | excluded=SDK-accepted authenticated grant read projection; signed-task admission remains in the SDK
 apps/ramflux-agent-host/src/runner_approval.rs | initialize_approval_policy | 1 | E | excluded=authenticated owner agent.get policy read, not signed-envelope ingress
 apps/ramflux-agent-host/src/bridge/approval.rs | parse_resolution | 1 | E | excluded=typed PRX outcome observation from strict I-JSON; never mints a signed grant

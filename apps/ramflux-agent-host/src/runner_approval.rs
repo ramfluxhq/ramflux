@@ -63,6 +63,7 @@ impl<E: EngineProvider> AgentHost<E> {
         if let Some(existing) = self.state.approvals.get(&conversation_id) {
             if existing.decision_id == decision_id && existing.message_id == message_id {
                 self.ensure_proposal(bus, &conversation_id).await?;
+                self.publish_pending_approval(bus, &conversation_id).await?;
                 return Ok(true);
             }
             return Err(Error::Limit);
@@ -140,7 +141,26 @@ impl<E: EngineProvider> AgentHost<E> {
         self.state.approvals.insert(conversation_id.clone(), bridge);
         self.save_state()?;
         self.ensure_proposal(bus, &conversation_id).await?;
+        self.publish_pending_approval(bus, &conversation_id).await?;
         Ok(true)
+    }
+
+    async fn publish_pending_approval(
+        &mut self,
+        bus: &mut impl AgentBus,
+        conversation: &str,
+    ) -> Result<()> {
+        if !self.engine.signed_bridge_approvals() {
+            return Ok(());
+        }
+        let bridge = self.state.approvals.get(conversation).ok_or(Error::State)?;
+        bus.request("agent.approval.publish", json!({
+            "approval_id":bridge.decision_id,"conversation_id":bridge.conversation_id,
+            "source":"prx","status":"pending","tool":bridge.pending_tool,
+            "preview":format!("Approval requested for {}", bridge.pending_tool),
+            "bridge_binding":{"native_approval_id":bridge.approval_id,"task_id":bridge.task_id,"step_id":bridge.step_id}
+        }), Some(&task_operation(bridge, "card-pending"))).await?;
+        Ok(())
     }
 
     async fn ensure_proposal(
