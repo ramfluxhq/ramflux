@@ -348,6 +348,11 @@ impl AttachmentSends {
 #[cfg(feature = "c-abi")]
 impl AttachmentSends {
     /// Stops attachment I/O while retaining the original admitted requests for resume.
+    /// A slice ACK that arrives after suspend starts is still journaled: the worker channel
+    /// stays open and this drain serves it. The channel holds at most
+    /// [`crate::attachment_send::upload::JOURNAL_QUEUE`] calls, so the suspend does not buffer
+    /// without bound. The C ABI may return before this drain; the client stays `suspending`
+    /// until the drain finishes.
     /// # Errors
     /// Returns a journal error before stopping work, or `SuspendFailed` on the drain deadline.
     /// A timed-out worker remains tracked and fenced until its completion is observed.
@@ -403,8 +408,8 @@ impl AttachmentSends {
                     .map(str::to_owned)
                     .collect()
             });
-            // Closing rejects future calls but retains a queued ACK for the drain to commit.
-            parked.upload.calls.close();
+            // Leave the journal open. An in-flight PUT checkpoints its relay ACK through
+            // this queue; closing it dropped that ACK and resume resent the slice.
             for prepare in prepares_of(&parked.command) {
                 // Wake a worker parked at its pause gate; it exits without losing its ACKs.
                 transfer::forget(account_id, prepare);
@@ -420,7 +425,7 @@ impl AttachmentSends {
         match event {
             Event::Finished(operation) => {
                 if let Some(Parked { command, reply, .. }) = self.parked.remove(operation) {
-                    let _ = reply.send(Err(super::super::background::client_suspended()));
+                    let _ = reply.send(Err(super::background::suspend_refusal()));
                     self.suspended.insert(operation.clone(), command);
                 }
             }

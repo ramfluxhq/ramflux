@@ -939,8 +939,21 @@ Resume needs no unlock prompt. An open config may set `"resume_wait_ms"` (0 to 5
 default 250) to let resume retry the data root lock (`daemon.lock`) for that long.
 The wait only polls the kernel lock; it never asks the holder to yield, unlike
 `session_lease`. When the lock is still held after the wait, resume returns
-`AccountBusy` (18) and the client stays suspended. The worker publishes the completed lifecycle state
-even if the synchronous caller times out. Normal successful suspend still cancels
+`AccountBusy` (18) and the client stays suspended. The synchronous call waits 10
+seconds. The account actor may drain attachment workers for 30. If the call
+returns `Timeout` (`lifecycle_timed_out`), the lifecycle is `suspending`: not
+`suspended`, and not `active`. It stays `suspending` until that drain finishes.
+The worker then publishes `account.suspend` with `lifecycle` `suspended` (files
+released, or admission still fenced after a failed rollback) or `active`
+(rollback reopened the owners), even if this call already returned. The bus
+refusal `ClientSuspended` carries the same `lifecycle`: `suspending` while files
+are still open, `suspended` after they are released. A new `ramflux_v2_execute`
+during `suspending` returns `AccountBusy` (18), reason `suspending`, and is not
+admitted. During `suspended` it returns status 30, reason `suspended`. A relay
+ACK for a slice already sent is still written to the local checkpoint during the
+drain. The journal queue stays bounded. A resume issued while the state is
+`suspending` waits behind the drain; if that call also times out, the worker
+still publishes the final state. Normal successful suspend still cancels
 the subscription, releases files and stops networking; resume reopens them.
 
 A live or pending call in any account makes suspend return `AccountBusy` (18),

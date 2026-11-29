@@ -41,8 +41,13 @@ pub(super) fn reject_suspended(command: &mut AccountCommand) {
         reject_private(private);
     }
     if let Some(reply) = command.reply.take() {
-        let _ = reply.send(Err(super::super::background::client_suspended()));
+        let _ = reply.send(Err(suspend_refusal()));
     }
+}
+
+/// `suspending` until this actor has released its files, then `suspended`.
+pub(super) fn suspend_refusal() -> SdkError {
+    super::super::background::client_suspended_while(files_released())
 }
 
 impl AccountRuntime {
@@ -280,15 +285,15 @@ fn reject_reply(
     >,
 ) {
     if let Some(reply) = reply {
-        let _ = reply.send(Err(super::super::background::client_suspended()));
+        let _ = reply.send(Err(suspend_refusal()));
     }
 }
 
 fn reject_private(private: PrivateCommand) {
-    let error = super::super::background::client_suspended();
+    let error = suspend_refusal();
     match private {
         PrivateCommand::Media { reply, .. } => {
-            let _ = reply.send(Err(super::super::background::client_suspended()));
+            let _ = reply.send(Err(error));
         }
         PrivateCommand::SearchRebuild { reply, .. } => {
             let _ = reply.send(Err(error));
