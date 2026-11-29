@@ -39,7 +39,13 @@ pub(crate) async fn leave(
     let reply =
         ident_call(&group.host_node_id, &parts.root, group.group_id, "leave", &envelope).await?;
     if reply.status != "ok" {
-        return Err(host_error(&reply.status, reply.retry_at_ms, group.log_seq));
+        return Err(host_error(
+            &reply.status,
+            reply.retry_at_ms,
+            group.log_seq,
+            "admin",
+            Some(now_ms),
+        ));
     }
     let _ = stage_leave_proposal(parts, &group, now_ms).await;
     group.member = false;
@@ -81,20 +87,27 @@ pub(crate) async fn set_role(
     group_id: &[u8; 32],
     anchor: &str,
     role: &str,
-    _now_ms: u64,
+    now_ms: u64,
 ) -> Result<u64, SdkError> {
     let group = commit::load_group(parts.store, group_id)?;
     require_member(&group)?;
-    require_admin(&group)?;
+    let (action, required) = match role {
+        "admin" => {
+            if our_p(&group.owner_seed) != group.owner_p {
+                return Err(fail("not_admin", "owner"));
+            }
+            (1u8, "owner")
+        }
+        "member" => {
+            require_admin(&group)?;
+            (2u8, "admin")
+        }
+        _ => return Err(fail("bad_request", "role")),
+    };
     let entry = find_anchor(parts, group_id, anchor)?;
     if entry.p == group.owner_p {
         return Err(fail("owner_protected", "owner"));
     }
-    let action = match role {
-        "admin" => 1u8,
-        "member" => 2u8,
-        _ => return Err(fail("bad_request", "role")),
-    };
     let mut body = LgWriter::default();
     body.u8(action).fixed(&entry.p);
     let signed = SignedReq::sign("admin", &group.group_id, &group.owner_seed, body.finish());
@@ -102,7 +115,13 @@ pub(crate) async fn set_role(
         ident_call(&group.host_node_id, &parts.root, group.group_id, "admin", &signed.encode())
             .await?;
     if reply.status != "ok" {
-        return Err(host_error(&reply.status, reply.retry_at_ms, group.log_seq));
+        return Err(host_error(
+            &reply.status,
+            reply.retry_at_ms,
+            group.log_seq,
+            required,
+            Some(now_ms),
+        ));
     }
     let seq = receipt_seq(&reply_bytes(&reply)?).unwrap_or(group.log_seq.saturating_add(1));
     let role_u8 = if action == 1 { super::host::ROLE_ADMIN } else { super::host::ROLE_MEMBER };
@@ -153,7 +172,7 @@ pub(crate) async fn void_head(
     let reply =
         ident_call(&group.host_node_id, &parts.root, group.group_id, "void", &envelope).await?;
     if reply.status != "ok" {
-        return Err(host_error(&reply.status, reply.retry_at_ms, group.log_seq));
+        return Err(host_error(&reply.status, reply.retry_at_ms, group.log_seq, "admin", None));
     }
     Ok(reply.epoch.unwrap_or(group.epoch))
 }
@@ -203,7 +222,7 @@ pub(crate) async fn approve(
         .find(|row| b64(&row.p) == request_id)
         .ok_or_else(|| fail("request_not_found", request_id))?;
     if parts.store.bans(group_id)?.contains(&row.p) {
-        return Err(fail("bad_request", "banned"));
+        return Err(fail("banned", String::new()));
     }
     let opened = open_row(parts, &group, &row, now_ms)?;
     if opened.p != row.p {
@@ -268,15 +287,34 @@ fn find_anchor(
         .ok_or_else(|| fail("bad_request", "anchor"))
 }
 
-fn host_error(status: &str, retry_at_ms: Option<u64>, head: u64) -> SdkError {
+fn host_error(
+    status: &str,
+    retry_at_ms: Option<u64>,
+    head: u64,
+    required: &'static str,
+    now_ms: Option<u64>,
+) -> SdkError {
     match status {
         "owner_unremovable" => fail("owner_protected", "owner"),
-        "forbidden" | "unauthorized" => fail("not_admin", status),
+        "forbidden" | "unauthorized" => fail("not_admin", required),
         "stale" => fail("void_not_head", head.to_string()),
-        "paced" => fail("paced", retry_at_ms.unwrap_or(0).to_string()),
-        "quota" => fail("rate_limited", "commit"),
-        "leaf_cap" => fail("group_full", "3000"),
+        "paced" => match retry_at_ms {
+            Some(at) => fail("paced", at.to_string()),
+            None => fail("paced", String::new()),
+        },
+        "quota" => fail("rate_limited", quota_detail(retry_at_ms, now_ms)),
+        "leaf_cap" => fail("group_full", ramflux_crypto::large_group::LEAF_CAP.to_string()),
         other => fail(super::session::status_code(other), other),
+    }
+}
+
+fn quota_detail(retry_at_ms: Option<u64>, now_ms: Option<u64>) -> String {
+    match (retry_at_ms, now_ms) {
+        (Some(at), Some(now)) => {
+            let secs = at.saturating_sub(now).div_ceil(1000);
+            format!("commit:{secs}")
+        }
+        _ => "commit".to_owned(),
     }
 }
 
@@ -421,7 +459,13 @@ pub(super) async fn admin_state(
         ident_call(&group.host_node_id, &parts.root, group.group_id, "submit", &bytes).await?;
     if reply.status != "ok" {
         parts.store.clear_outbox(&group.group_id)?;
-        return Err(host_error(&reply.status, reply.retry_at_ms, group.log_seq));
+        return Err(host_error(
+            &reply.status,
+            reply.retry_at_ms,
+            group.log_seq,
+            "admin",
+            Some(now_ms),
+        ));
     }
     let seq = receipt_seq(&reply_bytes(&reply)?)?;
     parts.store.note_accepted(&group.group_id, seq, &bytes)?;

@@ -219,26 +219,71 @@ fn percent_decode(text: &str) -> Result<String, SdkError> {
 
 fn bus_error(error: SdkError) -> SdkError {
     match error {
-        SdkError::Mls { code, detail } => SdkError::LocalBusRefused {
-            code: code.to_owned(),
-            message: detail.clone(),
-            body: Box::new(error_body(code, &detail)),
-        },
+        SdkError::Mls { code, detail } => refused_mls(code, &detail),
+        other if crate::mls::group::session::is_host_unreachable(&other) => {
+            let details = match crate::mls::group::session::unreachable_retry_s(&other) {
+                Some(secs) => json!({ "retry_after_s": secs }),
+                None => json!({}),
+            };
+            SdkError::LocalBusRefused {
+                code: "host_unreachable".to_owned(),
+                message: "host unreachable".to_owned(),
+                body: Box::new(json!({ "reason_code": "host_unreachable", "details": details })),
+            }
+        }
         other => other,
     }
 }
 
+fn refused_mls(code: &str, detail: &str) -> SdkError {
+    SdkError::LocalBusRefused {
+        code: code.to_owned(),
+        message: if detail.is_empty() { code.to_owned() } else { detail.to_owned() },
+        body: Box::new(error_body(code, detail)),
+    }
+}
+
+/// Group business refusal. Parameters live only under `details`.
 fn error_body(code: &str, detail: &str) -> Value {
-    match code {
-        "void_not_head" => json!({ "head_log_seq": detail.parse::<u64>().unwrap_or(0) }),
-        "paced" => json!({ "retry_at": detail.parse::<u64>().unwrap_or(0) }),
-        "group_full" => json!({ "leaf_cap": detail.parse::<u64>().unwrap_or(3000) }),
+    let details = match code {
+        "void_not_head" => u64_field(detail, "head_log_seq"),
+        "paced" => u64_field(detail, "retry_at"),
+        "group_full" => u64_field(detail, "leaf_cap"),
         "tier_unavailable" => json!({ "allowed": [1000] }),
         "not_member" => json!({ "group_id": detail }),
-        "not_admin" => json!({ "required": "admin" }),
+        "not_admin" => match detail {
+            "admin" | "owner" => json!({ "required": detail }),
+            _ => json!({}),
+        },
         "attachment_too_large" => json!({ "max_bytes": 16_777_216 }),
         "too_many_attachments" => json!({ "max": 10 }),
+        "rejoin_needed" => json!({ "reason": detail }),
+        "too_large" => u64_field(detail, "max_bytes"),
+        "rate_limited" => rate_limited_details(detail),
+        "unknown_invite" | "banned" => json!({}),
+        _ if detail.is_empty() => json!({}),
         _ => json!({ "detail": detail }),
+    };
+    json!({ "reason_code": code, "details": details })
+}
+
+fn u64_field(detail: &str, key: &str) -> Value {
+    let Ok(value) = detail.parse::<u64>() else {
+        return json!({});
+    };
+    let mut details = serde_json::Map::new();
+    details.insert(key.to_owned(), Value::from(value));
+    Value::Object(details)
+}
+
+fn rate_limited_details(detail: &str) -> Value {
+    let mut parts = detail.split(':');
+    let bucket = parts.next().filter(|text| !text.is_empty());
+    let secs = parts.next().and_then(|text| text.parse::<u64>().ok());
+    match (bucket, secs) {
+        (Some(bucket), Some(secs)) => json!({ "bucket": bucket, "retry_after_s": secs }),
+        (Some(bucket), None) => json!({ "bucket": bucket }),
+        _ => json!({}),
     }
 }
 

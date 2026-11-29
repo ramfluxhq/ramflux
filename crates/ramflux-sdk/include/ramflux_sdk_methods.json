@@ -1191,7 +1191,7 @@
     },
     {
       "bridge_allowed": true,
-      "capability": "contact",
+      "capability": "conversation",
       "key_export": false,
       "name": "conversation.security",
       "secret_input": false,
@@ -1997,7 +1997,7 @@
     },
     {
       "bridge_allowed": true,
-      "capability": "conversation",
+      "capability": "contact",
       "key_export": false,
       "name": "contact.trust.accept_change",
       "secret_input": true,
