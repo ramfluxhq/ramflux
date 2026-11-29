@@ -139,7 +139,10 @@ pub(crate) fn history_page(
     limit: Option<u32>,
 ) -> Result<(Vec<TimelineRow>, u64, u64, bool), SdkError> {
     let group = commit::load_group(parts.store, group_id)?;
-    require_member(&group)?;
+    let departed = commit::departure_state(&group).is_some();
+    if !departed {
+        require_member(&group)?;
+    }
     let limit = page_limit(limit)?;
     if after.is_some() && before.is_some() {
         return Err(fail("bad_request", "history direction"));
@@ -150,11 +153,11 @@ pub(crate) fn history_page(
     let mut pending = Vec::new();
     rows.retain(|row| {
         let Some(seq) = row.sequence() else { return false };
-        seq >= group.floor_seq
+        commit::keep_history_seq(departed, seq, group.floor_seq, group.log_seq)
             && after.is_none_or(|cursor| seq > cursor)
             && before.is_none_or(|cursor| seq < cursor)
     });
-    if before.is_none() {
+    if before.is_none() && !departed {
         pending = parts
             .store
             .history(group_id)?
