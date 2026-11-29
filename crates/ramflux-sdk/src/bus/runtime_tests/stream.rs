@@ -171,9 +171,17 @@ async fn two_subscribers_share_one_driver_and_lock_stops_it() -> Result<(), SdkE
                 .await?;
             assert!(actor.has_stopped());
             assert!(!actor.is_open());
-            let closed = tokio::time::timeout(Duration::from_secs(2), one.next_event())
-                .await
-                .map_err(|_| failure("locked stream did not close"))??;
+            // `account.lock` publishes `account.session.changed` before `stream.lagged`.
+            let closed = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let event = one.next_event().await?;
+                    if event.method != "account.session.changed" {
+                        return Ok::<_, SdkError>(event);
+                    }
+                }
+            })
+            .await
+            .map_err(|_| failure("locked stream did not close"))??;
             assert_eq!(closed.method, "stream.lagged");
             supervisor.shutdown().await?;
             drop(one);
