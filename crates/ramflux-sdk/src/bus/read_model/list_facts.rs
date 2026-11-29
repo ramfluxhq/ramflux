@@ -18,8 +18,19 @@ pub(super) fn attach_conversation(
     row: &mut Value,
 ) -> Result<(), SdkError> {
     row["peer_kind"] = json!(peer_kind(client, row)?);
+    row[crate::VerifiedClassification::FIELD] = json!(peer_flag(client, row)?);
     row["preview"] = preview(client, conversation_id)?;
     Ok(())
+}
+
+fn peer_flag(client: &RamfluxClient, row: &Value) -> Result<Option<bool>, SdkError> {
+    if is_group(row) {
+        return Ok(None);
+    }
+    let Some(peer) = other_principal(row) else {
+        return Ok(None);
+    };
+    Ok(client.verified_classification(&peer)?.as_flag())
 }
 
 pub(super) fn attach_group(client: &RamfluxClient, group: &mut Value) -> Result<(), SdkError> {
