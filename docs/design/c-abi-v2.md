@@ -444,6 +444,24 @@ operation id select its durable retry record, so retries retain that identity. E
 a failed fan-out can have partial effects and is not a no-effects cancellation.
 Before a verified route is available the operation can return the usual SDK error.
 
+`conversation.send.status` reads that operation without replaying it. Body is
+`{operation_id}`. The response is
+`{phase, delivered, effects, cancelled, message_id, attachments}`.
+`phase` is `uncommitted`, `committed`, `granted`, `admitted`, `cleaning`,
+`completed`, or `failed`. `delivered` is true only when at least one journal
+target has `state` `submitted`. `effects` is `none` only when every target is
+`planned` or there are no targets; `unknown` when any target is `submitting`,
+`failed`, or unrecognized (those may already have remote effects, so
+`delivered: false` is not proof that nothing was sent); `submitted` when a
+target is `submitted` and none are uncertain. `message_id` is the journal's
+event id, never `client_message_id`, or null. `cancelled` stays readable and
+does not hide the record. Each attachment is `{index, prepare_state}` in
+`prepare_ids` order; `prepare_state` is that prepare row's phase, or null when
+the row is absent. An unknown operation is `not_found` (TargetNotFound). A
+journal that is not the current receipt shape is `send_receipt_shape`. The call
+does not touch the gateway, retry the send, or write the journal or prepare
+store. It uses the same account-header app-lock fence as `conversation.send`.
+
 `message.submit` is disabled in v2 by default (PermissionDenied=12 before admission).
 Trusted diagnostic hosts can open with `allow_raw_messages:true`; its generated
 capability is `raw_message`. Native product clients use `conversation.send`.
