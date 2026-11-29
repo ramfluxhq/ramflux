@@ -188,10 +188,17 @@ impl Store {
         if row.generation != generation {
             return Err(Refusal::new(CODE_STALE_GENERATION));
         }
-        row.phase = if matches!(row.phase, Phase::Committed | Phase::Granted | Phase::Admitted) {
-            Phase::Cleaning
-        } else {
-            Phase::Fenced
+        row.phase = match row.phase {
+            Phase::Cleaning | Phase::Committed | Phase::Granted | Phase::Admitted => {
+                Phase::Cleaning
+            }
+            Phase::Accepting
+            | Phase::Accepted
+            | Phase::Reserved
+            | Phase::Sealing
+            | Phase::Bound
+            | Phase::Uploading
+            | Phase::Fenced => Phase::Fenced,
         };
         Self::release_charge(&mut row);
         self.save(&row)?;
@@ -454,14 +461,15 @@ impl Store {
     ///
     /// # Errors
     /// Returns `seal_failed` when the directory cannot be inspected.
-    pub(crate) fn open_if_present(account_dir: &Path, account: &str) -> Result<Option<Self>, Refusal> {
+    pub(crate) fn open_if_present(
+        account_dir: &Path,
+        account: &str,
+    ) -> Result<Option<Self>, Refusal> {
         let root = account_dir.join("attachment-prepares");
         match root.metadata() {
-            Ok(meta) if meta.is_dir() => Ok(Some(Self {
-                root,
-                account: account.to_owned(),
-                account_secret: [0_u8; 32],
-            })),
+            Ok(meta) if meta.is_dir() => {
+                Ok(Some(Self { root, account: account.to_owned(), account_secret: [0_u8; 32] }))
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Ok(_) | Err(_) => Err(Refusal::new(CODE_SEAL_FAILED)),
         }
@@ -738,7 +746,9 @@ fn read_capped(path: &Path) -> Result<Vec<u8>, Refusal> {
         return Err(Refusal::new(CODE_SEAL_FAILED));
     }
     let mut bytes = Vec::new();
-    file.take(MAX_META_BYTES).read_to_end(&mut bytes).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+    file.take(MAX_META_BYTES)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
     Ok(bytes)
 }
 
@@ -802,4 +812,33 @@ pub(super) fn sync_dir(dir: &Path) -> Result<(), Refusal> {
 #[cfg(not(unix))]
 pub(super) fn sync_dir(_dir: &Path) -> Result<(), Refusal> {
     Ok(())
+}
+
+#[cfg(test)]
+mod cancel_tests {
+    use super::*;
+
+    #[test]
+    fn cancel_keeps_a_cleaning_row_cleaning() {
+        let root = tempfile::tempdir().expect("test: dir");
+        let store = Store::open(root.path(), "acct", [3_u8; 32]).expect("test: open");
+        let intent = Intent {
+            account: "acct",
+            operation_id: "op",
+            recipient: Recipient::Dm { peer: "peer".into() },
+            file_name: "note.bin",
+            mime: "application/octet-stream",
+        };
+        let mut row = Row::fresh(intent, "prep-clean".into(), 1);
+        row.phase = Phase::Cleaning;
+        std::fs::create_dir_all(store.dir(&row.prepare_id)).expect("test: prepare dir");
+        store.save(&row).expect("test: save");
+        let cancelled = store.cancel(&row.prepare_id, row.generation).expect("test: cancel");
+        assert_eq!(cancelled.phase, Phase::Cleaning, "cancel must not fence a cleaning row");
+        assert_eq!(
+            store.load(&row.prepare_id).expect("test: reload").phase,
+            Phase::Cleaning,
+            "the durable row stays cleaning",
+        );
+    }
 }
