@@ -23,7 +23,7 @@ pub(super) fn sweep(directory: &File, retained: &BTreeSet<&str>) -> Result<()> {
         let entry = entry.map_err(|_| Error::BridgeObjectCleanup)?;
         let name = entry.file_name();
         if matches!(name.to_bytes(), b"." | b"..")
-            || name.to_str().ok().is_some_and(|name| retained.contains(name))
+            || name.to_str().is_ok_and(|name| retained.contains(name))
         {
             continue;
         }
