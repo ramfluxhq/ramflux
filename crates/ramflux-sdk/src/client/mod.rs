@@ -64,6 +64,12 @@ mod native_branch;
 mod native_safety;
 #[cfg(test)]
 pub(crate) mod native_test_support;
+// `testing_calls` is `feature = "test-support"` and is linked into dependents
+// without `cfg(test)`. This file is the same MLS fixture those callers use.
+// `test-support` is rejected on production builds, so it never ships there.
+#[cfg(any(test, feature = "test-support"))]
+#[path = "native_test_support/mls.rs"]
+pub(crate) mod mls_test_fixture;
 pub mod object;
 mod own_contact;
 pub(crate) mod own_device_copy;

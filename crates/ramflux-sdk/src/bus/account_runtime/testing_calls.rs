@@ -389,7 +389,7 @@ impl NativeCallAccount {
         .with_collapse_key_from_x3dh_sk(&[17; 32], &[4; 32])?;
         self.client.persist_pair(&own, &remote, &[4; 32], &send)?;
         peer.client.persist_pair(&remote, &own, &[4; 32], &recv)?;
-        crate::client::native_test_support::mls::install_dm(&self.client, &peer.client)
+        crate::client::mls_test_fixture::install_dm(&self.client, &peer.client)
     }
 
     /// Install explicit friend consent for a native call peer before receiving ciphertext.

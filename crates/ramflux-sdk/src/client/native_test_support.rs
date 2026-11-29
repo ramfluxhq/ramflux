@@ -301,6 +301,6 @@ mod named;
 pub(crate) mod sibling_erasure;
 
 pub(crate) mod bus;
-pub(crate) mod mls;
+pub(crate) use super::mls_test_fixture as mls;
 pub(crate) mod pairing_history;
 pub(crate) mod router;

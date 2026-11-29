@@ -375,6 +375,10 @@ fn no_identity() -> SdkError {
 }
 
 /// Apply the self-group Update that follows a custody-head change in recording fixtures.
+///
+/// Only the `cfg(test)` build calls this. The `test-support` library build includes this
+/// file for `install_dm` and must not keep an unused entry point.
+#[cfg(test)]
 pub(crate) fn update_self(a: &RamfluxClient, b: &RamfluxClient) -> Result<(), SdkError> {
     let anchor = a.own_account_anchor()?;
     let scope = Scope::own(&anchor);
