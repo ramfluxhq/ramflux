@@ -83,12 +83,6 @@ pub(crate) struct Row {
 }
 
 impl Row {
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn fresh(intent: Intent<'_>, prepare_id: String, now: u64) -> Self {
-        Self::fresh_with_kind(intent, prepare_id, now, SnapshotKind::File)
-    }
-
     #[must_use]
     pub(crate) fn fresh_with_kind(
         intent: Intent<'_>,

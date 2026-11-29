@@ -22,7 +22,7 @@ pub(crate) async fn sweep(account: &LocalBusAccountState) -> Result<(), SdkError
             return Err(SdkError::ReplayMismatch);
         }
         if expired(&record, super::unix_now()?)? {
-            finish(&mut record, db)?;
+            finish(&mut record, db, &job.store)?;
             continue;
         }
         // A lost host receipt can describe an already published post. Keep its
@@ -36,7 +36,7 @@ pub(crate) async fn sweep(account: &LocalBusAccountState) -> Result<(), SdkError
         }
         for (index, row) in rows.iter().enumerate().take(record.grants.len()) {
             let grant = record.grants.get(index).ok_or_else(layout)?;
-            if grant.capability.is_some() {
+            if grant.capability.is_some() || grant.expired(super::unix_now()?)? {
                 continue;
             }
             let (worker, row, grant) = (Arc::clone(&job), row.clone(), grant.clone());
@@ -72,6 +72,10 @@ pub(crate) async fn sweep(account: &LocalBusAccountState) -> Result<(), SdkError
         if let Some(id) = &record.metadata_prepare {
             let row = job.store.load(id)?;
             if let Some(grant) = record.metadata_grant.as_ref() {
+                if grant.capability.is_none() && grant.expired(super::unix_now()?)? {
+                    finish(&mut record, db, &job.store)?;
+                    continue;
+                }
                 if grant.capability.is_none() {
                     let (worker, row, grant) = (Arc::clone(&job), row.clone(), grant.clone());
                     let capability =
@@ -103,7 +107,7 @@ pub(crate) async fn sweep(account: &LocalBusAccountState) -> Result<(), SdkError
                 blocking(move || group_publish::abandon_metadata(&worker, &row)).await?;
             }
         }
-        finish(&mut record, db)?;
+        finish(&mut record, db, &job.store)?;
     }
     Ok(())
 }
@@ -124,7 +128,20 @@ fn expired(record: &PostRecord, now: u64) -> Result<bool, Refusal> {
     Ok(true)
 }
 
-fn finish(record: &mut PostRecord, db: &ramflux_storage::AccountDb) -> Result<(), SdkError> {
+fn finish(
+    record: &mut PostRecord,
+    db: &ramflux_storage::AccountDb,
+    store: &super::Store,
+) -> Result<(), SdkError> {
+    let now = super::unix_now()?;
+    for row in record.rows(store)? {
+        if record.grants.is_empty() || now >= row.hard_deadline {
+            store.retire_and_wipe(&row.prepare_id)?;
+        }
+    }
+    if let Some(id) = &record.metadata_prepare {
+        store.retire_and_wipe(id)?;
+    }
     record.cleaned = true;
     record.read_seed.fill(0);
     record.locator = None;

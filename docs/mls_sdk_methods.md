@@ -94,10 +94,10 @@ Own unsent posts sit after the appended rows on the newest page, and on an `afte
 | `uploading` | `{}` |
 | `queued` | `{reason: catching_up \| host_unreachable \| fetching_tokens}` |
 | `delayed_privacy` | `{send_after, delay_s}` |
-| `rate_limited` | `{bucket: post\|commit\|attach\|open, limit, remaining: 0, first_day, resets_at?}` |
-| `failed` | `{reason: not_member\|bad_request\|unauthorized}` |
+| `rate_limited` | `{bucket: post\|commit\|open, limit, remaining: 0, first_day, resets_at?}` |
+| `failed` | `{reason: not_member\|bad_request\|unauthorized\|attachment_expired\|attachment_revoked\|layout_invalid}` |
 
-`post_state` carries `log_seq` on the envelope only when `state` is `sent`. Groups under 50 leaves never return `delayed_privacy`. A `rate_limited` send is not stored and not retried. `open` is its own bucket and is not reported as `post`. `resets_at` stays optional: when it is absent the GUI shows no countdown. `failed.reason` is only those three codes. Any other send failure stays `queued` and keeps the existing retry behavior. `queued.reason` is `catching_up`, `host_unreachable`, or `fetching_tokens`. `fetching_tokens` is the token-epoch refresh (`token_epoch_stale`). Connection failures are chosen by error type. The SDK does not classify them by matching error text.
+`post_state` carries `log_seq` on the envelope only when `state` is `sent`. Groups under 50 leaves never return `delayed_privacy`. A `rate_limited` send is not stored and not retried. `open` is its own bucket and is not reported as `post`. `resets_at` stays optional: when it is absent the GUI shows no countdown. File sends add the three attachment failure reasons in the table; private failed intents remain fenced and are absent from the unsent timeline. Retryable authority or network failures retain their typed errors or queued state. `queued.reason` is `catching_up`, `host_unreachable`, or `fetching_tokens`; waiting for reconciled metadata or grant retirement uses `catching_up`. `fetching_tokens` is the token-epoch refresh (`token_epoch_stale`). Connection failures are chosen by error type. The SDK does not classify them by matching error text.
 
 ## 6. Join refusals
 

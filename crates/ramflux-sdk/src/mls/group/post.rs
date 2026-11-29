@@ -104,6 +104,7 @@ pub(crate) async fn flush_delayed(
     parts: &Parts<'_>,
     group: &GroupRow,
     now_ms: u64,
+    events: &mut Vec<super::events::GroupEvent>,
 ) -> Result<(), SdkError> {
     let rows = parts.store.history(&group.group_id)?;
     let due: Vec<HistoryRow> = rows.into_iter().filter(|row| delayed_due(row, now_ms)).collect();
@@ -115,6 +116,11 @@ pub(crate) async fn flush_delayed(
             match super::media::payload(parts.store, &group.group_id, &id, group.epoch) {
                 Ok(content) => content,
                 Err(SdkError::Mls { code: "epoch_changed", .. }) => continue,
+                Err(SdkError::Mls { code: code @ ("attachment_expired" | "attachment_revoked" | "layout_invalid"), .. }) => {
+                    super::media::fail_post(parts.store, &group.group_id, &id, code)?;
+                    events.push(super::events::post_state_event(&group.group_id, &row.post_id, "failed", json!({"reason":code}), None));
+                    continue;
+                }
                 Err(error) => return Err(error),
             }
         } else {
@@ -122,7 +128,7 @@ pub(crate) async fn flush_delayed(
         };
         let mentions = row.mentions.clone();
         let reply = row.reply_to.clone();
-        let _ = deliver(
+        let state = deliver(
             parts,
             group,
             code,
@@ -139,6 +145,10 @@ pub(crate) async fn flush_delayed(
             reply.as_deref(),
         )
         .await?;
+        let quota = super::tokens::quota_view(group, &parts.store.wallet(&group.group_id)?, now_ms);
+        let (name, params) = super::json_out::state_value(&state, &quota);
+        events.push(super::events::post_state_event(&group.group_id, &row.post_id, &name, params,
+            match state { SendState::Sent { log_seq } => Some(log_seq), _ => None }));
     }
     Ok(())
 }
@@ -564,7 +574,7 @@ pub(crate) async fn send_tracked(
                 return Err(fail("epoch_changed", "metadata must be resealed"));
             }
             let stored = super::media::remember_outgoing(parts.store, group_id, &draft)?;
-            let content = draft.locator.encode()?.to_vec();
+            let content = super::media::payload(parts.store, group_id, &draft.post_id, group.epoch)?;
             (KIND_ATTACH, "attachment", content, Vec::new(), stored, None)
         }
     };

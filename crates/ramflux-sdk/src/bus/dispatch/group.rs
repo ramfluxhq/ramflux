@@ -55,14 +55,14 @@ async fn drive(
         let group = gid(&request.body)?;
         if GroupEngine::new(&account.client, runtime).media_group_gate(&group).is_ok() {
             crate::attachment_send::group_import::hydrate_history(
-            account,
-            &group,
-            opt_u64(&request.body, "after_log_seq"),
-            opt_u64(&request.body, "before_log_seq"),
-            opt_u32(&request.body, "limit"),
-            now_ms,
-        )
-        .await?;
+                account,
+                &group,
+                opt_u64(&request.body, "after_log_seq"),
+                opt_u64(&request.body, "before_log_seq"),
+                opt_u32(&request.body, "limit"),
+                now_ms,
+            )
+            .await?;
         }
     }
     let config = account.gateway_config.clone();

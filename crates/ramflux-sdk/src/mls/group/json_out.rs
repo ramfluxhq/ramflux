@@ -267,7 +267,7 @@ impl GroupEngine<'_> {
             None => None,
         };
         let held = if group.applied_seq != group.log_seq || store.outbox(group_id)?.is_some() {
-            Some(SendState::Queued { reason: "catch_up".into() })
+            Some(SendState::Queued { reason: "catching_up".into() })
         } else {
             post::privacy_hold(&parts, &group, now_ms)?
         };
@@ -1078,7 +1078,7 @@ fn mention_keys(
     Ok(keys)
 }
 
-fn state_value(state: &SendState, quota: &QuotaView) -> (String, Value) {
+pub(super) fn state_value(state: &SendState, quota: &QuotaView) -> (String, Value) {
     match state {
         SendState::Sent { log_seq } => ("sent".to_owned(), json!({ "log_seq": log_seq })),
         SendState::Queued { reason } => {

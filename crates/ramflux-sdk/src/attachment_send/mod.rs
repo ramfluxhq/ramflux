@@ -66,6 +66,16 @@ pub(crate) use codes::{
 pub use digest::PlaintextDigester;
 pub(crate) use grant_wrap::{load as grants_of, stored_media};
 pub(crate) use handles::fence_group;
+
+pub(crate) fn stop_group_uploads(account: Option<&crate::bus::state::LocalBusAccountState>, id: &str, only: Option<&str>) -> Result<(), crate::SdkError> {
+    if let (Some(account), Some(prepare)) = (account, only) {
+        let store = open_store(&account.client, id)?;
+        if let Recipient::Group { group_id } = store.load(prepare)?.recipient {
+            group_fence::cancel(id, &crate::mls::group::parse_id(&group_id)?, prepare)?;
+        }
+    } else { group_fence::fence_account(id)?; }
+    Ok(())
+}
 pub(crate) use handles::remember_sent;
 
 pub(crate) fn fence_group_post(group: &[u8; 32], post: &[u8; 16]) {

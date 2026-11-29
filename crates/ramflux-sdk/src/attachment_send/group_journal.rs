@@ -278,6 +278,10 @@ pub(crate) fn request_delete(
             record.locator = None;
             record.save(db)?;
         }
+        let group = crate::mls::group::parse_id(group)?;
+        let post = crate::mls::group::parse_id16(post)?;
+        crate::mls::group::fence_native_post(client, &group, &post)?;
+        super::fence_group_post(&group, &post);
     }
     Ok(())
 }

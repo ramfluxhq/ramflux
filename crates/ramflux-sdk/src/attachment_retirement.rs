@@ -58,13 +58,50 @@ impl<'a> AttachmentRetirementOutbox<'a> {
         source: &RetirementSource<'_>,
         now: u64,
     ) -> Result<(), SdkError> {
+        self.bind_registered_at(message, reference_hash, capability, source, now, false)
+    }
+
+    /// Bind opaque grant evidence for retirement even after its read lifetime ended.
+    pub(crate) fn bind_opaque_retirement(
+        &self,
+        message: &str,
+        reference_hash: &str,
+        capability: &[u8],
+        source: &RetirementSource<'_>,
+        now: u64,
+    ) -> Result<(), SdkError> {
+        self.bind_registered_at(message, reference_hash, capability, source, now, true)
+    }
+
+    fn bind_registered_at(
+        &self,
+        message: &str,
+        reference_hash: &str,
+        capability: &[u8],
+        source: &RetirementSource<'_>,
+        now: u64,
+        opaque_retirement: bool,
+    ) -> Result<(), SdkError> {
         self.db.gc_attachment_retirements(now, 64)?;
+        let verify_at = if opaque_retirement {
+            let grant = AttachmentRegistrationReceipt::signed_grant(capability).map_err(refused)?;
+            if !matches!(
+                grant.grant().audience,
+                ramflux_protocol::large_attachment::AttachmentAudience::OpaqueKey(_)
+            ) || grant.grant().issued_at > now.saturating_add(5)
+            {
+                return Err(refused("opaque retirement evidence"));
+            }
+            grant.grant().issued_at
+        } else {
+            now
+        };
         let (grant, receipt) = AttachmentRegistrationReceipt::decode_capability(
             capability,
             source.authority,
             source.generation,
             source.signing_public_key,
-            now,
+            verify_at,
         )
         .map_err(refused)?;
         if grant.grant().owner.account_anchor != self.account.record().body.account_anchor {

@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 const MEDIA: &str = "rf/lg/native-media";
 const GUARD: &str = "rf/lg/native-media-live";
+const FENCED: &str = "rf/lg/native-media-fenced";
 const DELETIONS: &str = "rf/lg/post-deletions";
 
 pub(crate) struct NativePost {
@@ -44,6 +45,9 @@ pub(super) fn remember_outgoing(
     group: &[u8; 32],
     draft: &NativePost,
 ) -> Result<Vec<GroupFileRef>, SdkError> {
+    if store.read::<bool>(FENCED, &key(group, &draft.post_id))?.unwrap_or(false) {
+        return Err(fail("attachment_revoked", "post"));
+    }
     let gid = b64(group);
     let post = b64(&draft.post_id);
     if draft.bundle.group_id != gid
@@ -97,7 +101,7 @@ pub(super) fn remember_received(
         return accept(store, group, post);
     }
     store.write(MEDIA, &key(group, post), &row)?;
-    store.write(GUARD, &key(group, post), &true)
+    accept(store, group, post)
 }
 
 pub(super) fn payload(
@@ -112,6 +116,18 @@ pub(super) fn payload(
     }
     if row.pending.epoch != epoch {
         return Err(fail("epoch_changed", "metadata must be resealed"));
+    }
+    if store.read::<bool>(FENCED, &key(group, post))?.unwrap_or(false) {
+        return Err(fail("attachment_revoked", "post"));
+    }
+    let now = crate::attachment_send::unix_now()?;
+    if now >= row.pending.locator.bundle.expires_at
+        || row
+            .bundle
+            .as_ref()
+            .is_some_and(|bundle| bundle.files.iter().any(|file| now >= file.expires_at))
+    {
+        return Err(fail("attachment_expired", "post"));
     }
     Ok(row.pending.locator.encode()?.to_vec())
 }
@@ -135,11 +151,8 @@ pub(super) fn pending(store: &Store, group: &[u8; 32]) -> Result<Vec<PendingMedi
             continue;
         }
         let id = b64_fixed(&post.post_id)?;
-        if let Some(row) = load(store, group, &id)?
-            && !row.deleted
-            && row.bundle.is_none()
-        {
-            out.push(row.pending);
+        if let Some(row) = pending_post(store, group, &id)? {
+            out.push(row);
         }
     }
     Ok(out)
@@ -164,6 +177,9 @@ pub(super) fn pending_post(
     post: &[u8; 16],
 ) -> Result<Option<PendingMedia>, SdkError> {
     require_member(&load_group(store, group)?)?;
+    if store.read::<bool>(FENCED, &key(group, post))?.unwrap_or(false) {
+        return Ok(None);
+    }
     Ok(load(store, group, post)?
         .filter(|row| row.accepted && !row.deleted && row.bundle.is_none())
         .map(|row| row.pending))
@@ -175,6 +191,9 @@ pub(super) fn install(
     bundle: GroupMediaBundle,
 ) -> Result<(), SdkError> {
     require_member(&load_group(store, &expected.group_id)?)?;
+    if store.read::<bool>(FENCED, &key(&expected.group_id, &expected.post_id))?.unwrap_or(false) {
+        return Err(fail("attachment_revoked", "post"));
+    }
     let mut row = load(store, &expected.group_id, &expected.post_id)?
         .ok_or_else(|| fail("attachment_revoked", "post removed"))?;
     if row.deleted
@@ -205,6 +224,9 @@ pub(super) fn bundle(
     post: &[u8; 16],
 ) -> Result<(Locator, GroupMediaBundle), SdkError> {
     require_member(&load_group(store, group)?)?;
+    if store.read::<bool>(FENCED, &key(group, post))?.unwrap_or(false) {
+        return Err(fail("attachment_revoked", "post"));
+    }
     let row = load(store, group, post)?.ok_or_else(|| fail("message_not_found", "post"))?;
     if row.deleted {
         return Err(fail("attachment_revoked", "post"));
@@ -222,17 +244,20 @@ pub(super) fn accept(store: &Store, group: &[u8; 32], post: &[u8; 16]) -> Result
     if let Some(mut row) = load(store, group, post)? {
         row.accepted = true;
         store.write(MEDIA, &key(group, post), &row)?;
-        store.write(GUARD, &key(group, post), &true)?;
+        if !store.read::<bool>(FENCED, &key(group, post))?.unwrap_or(false) {
+            store.write(GUARD, &key(group, post), &true)?;
+        }
     }
     Ok(())
 }
 
 pub(super) fn erase(store: &Store, group: &[u8; 32], post: &[u8; 16]) -> Result<(), SdkError> {
-    store.remove(GUARD, &key(group, post))?;
+    fence_post(store, group, post)?;
     store.remove(MEDIA, &key(group, post))
 }
 
 pub(super) fn fence_post(store: &Store, group: &[u8; 32], post: &[u8; 16]) -> Result<(), SdkError> {
+    store.write(FENCED, &key(group, post), &true)?;
     store.remove(GUARD, &key(group, post))
 }
 
@@ -271,6 +296,9 @@ pub(super) fn restore_projection(
 
 pub(super) fn gate(store: &Store, group: &[u8; 32], post: &[u8; 16]) -> Result<(), SdkError> {
     require_member(&load_group(store, group)?)?;
+    if store.read::<bool>(FENCED, &key(group, post))?.unwrap_or(false) {
+        return Err(fail("attachment_revoked", "post"));
+    }
     if !store.read::<bool>(GUARD, &key(group, post))?.unwrap_or(false) {
         return Err(fail("attachment_revoked", "post"));
     }
@@ -287,6 +315,17 @@ pub(super) fn fence_unpublished(store: &Store, group: &[u8; 32]) -> Result<(), S
         row.attachments.clear();
     }
     store.put_history(group, &rows)
+}
+
+pub(super) fn fail_post(store: &Store, group: &[u8; 32], post: &[u8; 16], reason: &str) -> Result<(), SdkError> {
+    let mut rows = store.history(group)?;
+    if let Some(row) = rows.iter_mut().find(|row| row.is_me && row.post_id == b64(post) && row.log_seq.is_none()) {
+        row.state = "failed".into();
+        row.send = Some(serde_json::json!({"state":"failed","reason":reason}));
+        row.attachments.clear();
+        store.put_history(group, &rows)?;
+    }
+    Ok(())
 }
 
 /// A completely replayed, retained prefix can prove an old-epoch post unaccepted.

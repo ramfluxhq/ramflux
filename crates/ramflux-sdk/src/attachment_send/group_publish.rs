@@ -306,6 +306,9 @@ pub(crate) fn bind_before_post(
     }
     let mut native = Vec::with_capacity(rows.len());
     for (row, grant) in rows.iter().zip(grants) {
+        if grant.capability.is_none() && grant.expired(super::unix_now()?)? {
+            continue;
+        }
         native.push(super::retire::NativeSent {
             prepare_id: &row.prepare_id,
             object_id: row.object_id.ok_or(layout())?,

@@ -390,7 +390,10 @@ impl GroupEngine<'_> {
                     store: &store,
                     root: join::data_root(self.client)?,
                 };
-                if let Err(error) = super::apply::maintain(&parts, &id, now_ms).await {
+                let mut events = Vec::new();
+                let result = super::apply::maintain(&parts, &id, now_ms, &mut events).await;
+                self.events.borrow_mut().extend(events);
+                if let Err(error) = result {
                     tracing::debug!(group_id = %host::b64(&id), %error, "group maintenance deferred");
                 }
             }

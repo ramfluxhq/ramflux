@@ -148,7 +148,7 @@ async fn drive(
                     account,
                     &group,
                     &post,
-                    &SendState::Queued { reason: "retirement_pending".into() },
+                    &SendState::Queued { reason: "catching_up".into() },
                     now,
                 );
             }
@@ -218,6 +218,8 @@ async fn drive(
         if fresh.epoch != record.post_epoch {
             continue;
         }
+        // The metadata upload and policy refresh may outlast an earlier file lease.
+        descriptors(&job, &rows, &record)?;
         record.base_seq = fresh.log_seq;
         record.submitted = true;
         record.save(account.client.account_db()?)?;
@@ -247,7 +249,7 @@ async fn drive(
         }
         return Ok(result);
     }
-    state(account, &group, &post, &SendState::Queued { reason: "epoch_changed".into() }, now_ms()?)
+    state(account, &group, &post, &SendState::Queued { reason: "catching_up".into() }, now_ms()?)
 }
 
 async fn upload(

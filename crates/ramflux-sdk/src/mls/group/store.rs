@@ -102,17 +102,13 @@ pub(crate) struct HistoryRow {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct GroupFileRef {
     pub state: String,
-    #[serde(default)]
     pub attachment_id: String,
-    #[serde(default)]
     pub name: String,
-    #[serde(default)]
     pub mime: String,
-    #[serde(default)]
     pub size: u64,
-    #[serde(default)]
     pub thumb: Option<Value>,
 }
 

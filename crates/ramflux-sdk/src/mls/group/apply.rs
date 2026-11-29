@@ -147,6 +147,7 @@ pub(crate) async fn maintain(
     parts: &Parts<'_>,
     group_id: &[u8; 32],
     now_ms: u64,
+    events: &mut Vec<GroupEvent>,
 ) -> Result<(), SdkError> {
     let mut group = commit::load_group(parts.store, group_id)?;
     require_member(&group)?;
@@ -192,7 +193,7 @@ pub(crate) async fn maintain(
     if parts.store.read::<bool>("rf/lg/snapshot-due", group_id)?.unwrap_or(false) {
         super::roster::publish_snapshot(parts, &group, now_ms).await?;
     }
-    post::flush_delayed(parts, &group, now_ms).await?;
+    post::flush_delayed(parts, &group, now_ms, events).await?;
     if parts.store.outbox(&group.group_id)?.is_some() {
         return Ok(());
     }

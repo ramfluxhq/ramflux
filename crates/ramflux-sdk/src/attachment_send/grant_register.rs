@@ -19,6 +19,14 @@ pub(crate) struct Planned {
     pub capability: Option<Vec<u8>>,
 }
 
+impl Planned {
+    pub(crate) fn expired(&self, now: u64) -> Result<bool, Refusal> {
+        let signed = ScopedAttachmentGrant::decode_signed(&self.signed_grant)
+            .map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?;
+        Ok(now >= signed.grant().expires_at)
+    }
+}
+
 pub(super) struct GrantInput<'a> {
     pub owner: &'a QualifiedOwner,
     pub key: &'a SigningKey,

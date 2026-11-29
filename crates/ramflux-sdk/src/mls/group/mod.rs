@@ -48,6 +48,15 @@ pub(crate) fn parse_id(text: &str) -> Result<[u8; 32], SdkError> {
 pub(crate) fn parse_id16(text: &str) -> Result<[u8; 16], SdkError> {
     host::b64_fixed(text)
 }
+
+pub(crate) fn fence_native_post(
+    client: &crate::RamfluxClient,
+    group: &[u8; 32],
+    post: &[u8; 16],
+) -> Result<(), SdkError> {
+    let db = client.account_db()?;
+    media::fence_post(&Store::with_owner(db.mls_kv(), db.local_account_id.clone()), group, post)
+}
 use self::store::{PendingRow, Store};
 use crate::mls::{MlsRuntime, SqlMlsKv};
 use crate::{RamfluxClient, SdkError};

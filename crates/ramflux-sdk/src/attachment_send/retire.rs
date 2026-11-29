@@ -120,6 +120,27 @@ pub(super) fn bind_native_message(
     source: &Source<'_>,
     now: u64,
 ) -> Result<(), SdkError> {
+    if let Some(record) = load_record(ctx.db, message_id)? {
+        for sent in files {
+            let signed = AttachmentRegistrationReceipt::signed_grant(sent.capability)
+                .map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?;
+            if signed.grant().object_id != sent.object_id || signed.grant().manifest_hash != sent.manifest_hash
+                || !matches!(signed.grant().audience, ramflux_protocol::large_attachment::AttachmentAudience::OpaqueKey(_))
+            { return Err(SdkError::ReplayMismatch); }
+            let id = encode_hex(&signed.grant().grant_id);
+            let expected_reference = reference_hash(message_id, &encode_hex(&sent.object_id), &encode_hex(&sent.manifest_hash))?;
+            if !record.files.iter().any(|file| {
+                file.preserve_payload
+                    && file.prepare_id == sent.prepare_id
+                    && file.object_id == encode_hex(&sent.object_id)
+                    && file.reference_hash == expected_reference
+                    && file.grants.iter().any(|grant| grant.grant_id == id)
+            }) {
+                return Err(SdkError::ReplayMismatch);
+            }
+        }
+        return Ok(());
+    }
     let inputs: Vec<_> = files
         .iter()
         .map(|file| BoundInput {
@@ -149,7 +170,11 @@ pub(super) fn begin_native_retirement(
 
 pub(super) fn native_retired(ctx: &RetireCtx<'_>, message: &str) -> Result<bool, SdkError> {
     let record = load_record(ctx.db, message)?.ok_or(SdkError::ReplayMismatch)?;
-    Ok(record.files.iter().all(|file| file.grants.iter().all(|grant| grant.retired)))
+    let now = super::unix_now()?;
+    Ok(record
+        .files
+        .iter()
+        .all(|file| file.grants.iter().all(|grant| grant.retired || now >= grant.expires_at)))
 }
 
 /// The grants to retire before admission: `only` names a subset of the files' grants.
@@ -198,6 +223,7 @@ struct GrantRow {
     grant_id: String,
     reference_id: String,
     retired: bool,
+    expires_at: u64,
 }
 
 #[derive(Deserialize)]
@@ -505,12 +531,20 @@ fn bind_inputs(
             record.files.len() - 1
         };
         for capability in &sent.capabilities {
+            let verify_at = if sent.preserve_payload {
+                AttachmentRegistrationReceipt::signed_grant(capability)
+                    .map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?
+                    .grant()
+                    .issued_at
+            } else {
+                now
+            };
             let (grant, _) = AttachmentRegistrationReceipt::decode_capability(
                 capability,
                 source.authority,
                 source.generation,
                 source.public_key,
-                now,
+                verify_at,
             )
             .map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?;
             let grant_id = grant.grant().grant_id;
@@ -522,13 +556,23 @@ fn bind_inputs(
             {
                 return Err(Refusal::new(CODE_LAYOUT_INVALID).into());
             }
-            outbox.bind_registered(
-                message_id,
-                &reference_hash,
-                capability,
-                &retirement_source,
-                now,
-            )?;
+            if sent.preserve_payload {
+                outbox.bind_opaque_retirement(
+                    message_id,
+                    &reference_hash,
+                    capability,
+                    &retirement_source,
+                    now,
+                )?;
+            } else {
+                outbox.bind_registered(
+                    message_id,
+                    &reference_hash,
+                    capability,
+                    &retirement_source,
+                    now,
+                )?;
+            }
             let id = encode_hex(&grant_id);
             let file = record.files.get_mut(at).ok_or(SdkError::ReplayMismatch)?;
             if !file.grants.iter().any(|row| row.grant_id == id) {
@@ -536,6 +580,7 @@ fn bind_inputs(
                     grant_id: id,
                     reference_id: encode_hex(&grant.grant().reference_id),
                     retired: false,
+                    expires_at: grant.grant().expires_at,
                 });
             }
         }
@@ -553,6 +598,9 @@ fn begin_all(
     let outbox = AttachmentRetirementOutbox::new(ctx.db, ctx.index, ctx.account)?;
     for file in &record.files {
         for grant in file.grants.iter().filter(|row| !row.retired) {
+            if file.preserve_payload && now >= grant.expires_at {
+                continue;
+            }
             if only
                 .is_some_and(|ids| !ids.contains(&decode_hex(&grant.grant_id).unwrap_or([0; 32])))
             {
