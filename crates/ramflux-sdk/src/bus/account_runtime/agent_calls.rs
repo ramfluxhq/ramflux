@@ -391,6 +391,8 @@ fn node_only_retired(
         access: None,
         role: String::new(),
         base: None,
+        parent: None,
+        children: Vec::new(),
     };
     Ok(g::AgentConfigResult { value: Some(g::agent_config_result::Value::Record(record)) })
 }
