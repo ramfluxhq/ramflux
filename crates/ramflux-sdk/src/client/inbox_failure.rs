@@ -133,7 +133,12 @@ pub(crate) fn verified_failure_policy(
     let verified_source =
         client.authenticated_device_identity(HeadUse::NewAuthorization, entry).ok();
     let authenticated = verified_source.is_some();
-    let opened = if authenticated { client.open_routed(entry, local).ok() } else { None };
+    // Policy discovery must not consume an MLS generation before W1 records its disposition.
+    let opened = if authenticated {
+        client.preview_inbound_route(entry, local).ok().flatten()
+    } else {
+        None
+    };
     let db = client.account_db()?;
     let source_record =
         verified_source.as_ref().and_then(|source| db.client_device_record(source).ok().flatten());
@@ -153,8 +158,8 @@ pub(crate) fn verified_failure_policy(
     // A failed cache lookup is a dependency miss, not a second failure that wedges the inbox.
     let missing_manifest =
         source_record.as_ref().is_none_or(|record| record.get("x25519_identity_public").is_none());
-    let target_dependency = if let Some(opened) = opened.as_ref() {
-        missing_generated_target(client, &opened.body)?
+    let target_dependency = if let Some((_, body)) = opened.as_ref() {
+        missing_generated_target(client, body)?
     } else {
         None
     };

@@ -317,6 +317,12 @@ impl AccountRuntime {
                     let _ = reply.send(result);
                 }
             }
+            AccountWork::PrepareMlsReceive { generation, entry, reply } => {
+                if generation == handle.generation() && !reply.is_closed() {
+                    let result = Self::apply_mls_receive(account, &entry).await;
+                    let _ = reply.send(result);
+                }
+            }
             AccountWork::Courier(work) => {
                 if work.generation == handle.generation() {
                     work.apply(account);
@@ -421,6 +427,16 @@ impl AccountRuntime {
             &operation,
         )
         .await;
+        account.apply_session_metadata(engine);
+        result
+    }
+
+    async fn apply_mls_receive(
+        account: &mut LocalBusAccountState,
+        entry: &crate::GatewayInboxEntry,
+    ) -> Result<(), SdkError> {
+        let mut engine = account.session_client().await?;
+        let result = account.client.prepare_routed_mls_epoch(&mut engine, entry).await;
         account.apply_session_metadata(engine);
         result
     }

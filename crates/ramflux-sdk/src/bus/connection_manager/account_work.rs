@@ -88,6 +88,11 @@ pub(crate) enum AccountWork {
         manifest: Option<Box<crate::SdkDeviceManifestResponse>>,
         reply: oneshot::Sender<Result<(), SdkError>>,
     },
+    PrepareMlsReceive {
+        generation: u64,
+        entry: Box<crate::GatewayInboxEntry>,
+        reply: oneshot::Sender<Result<(), SdkError>>,
+    },
     Contacts(Box<crate::client::contact_requests::ContactWork>),
     OwnCopy(Box<crate::bus::own_device_copy::OwnCopyWork>),
     Receipts(Box<crate::bus::delivery_receipts::ReceiptWork>),

@@ -115,6 +115,7 @@ impl RamfluxClient {
         entry: &GatewayInboxEntry,
         native_prepared: bool,
     ) -> Result<Opened, SdkError> {
+        self.prepare_routed_mls_epoch(engine, entry).await?;
         let mut opened = if native_prepared {
             self.require_pair_device_active(
                 &self.local_device_identity(&engine.config().device_id)?,
@@ -157,7 +158,7 @@ impl RamfluxClient {
         Ok(opened)
     }
 
-    fn routed_duplicate_delivery(
+    pub(super) fn routed_duplicate_delivery(
         &self,
         entry: &GatewayInboxEntry,
     ) -> Result<Option<Delivery>, SdkError> {

@@ -130,6 +130,14 @@ impl RamfluxClient {
     ) -> Result<Preview, SdkError> {
         let result: Result<(), Rollback> = self.account_db()?.write_transaction(|| {
             self.require_pair_device_active(&self.local_device_identity(local)?)?;
+            // A foreground receive can settle this entry while source preparation awaits I/O.
+            // Recheck its durable receipt on the writer before touching the sender ratchet.
+            if self.routed_duplicate_delivery(entry)?.is_some()
+                || self.retained_committed_receipt_key(entry)?.is_some()
+            {
+                tracing::debug!(inbox_seq = entry.inbox_seq, "routed preview already settled");
+                return Err(Rollback::Ready(Box::new(None)));
+            }
             let pending = self.stage_routed_open(entry, local)?;
             Err(Rollback::Ready(Box::new(Some(pending))))
         });
