@@ -8,6 +8,7 @@ repository.workspace = true
 
 [features]
 default = []
+itest-bridge-tap = []
 itest-memory-vault = ["ramflux-sdk/itest-memory-vault"]
 
 [dependencies]

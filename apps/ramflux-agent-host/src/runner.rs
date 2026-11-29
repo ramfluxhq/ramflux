@@ -14,7 +14,7 @@ pub struct AgentHost<E> {
     /// Human account that owns this agent, when `account.status` names a different custodian.
     owner_account: Option<String>,
     pub(crate) engine: E,
-    pub(crate) store: CheckpointStore,
+    pub(crate) store: std::sync::Arc<CheckpointStore>,
     pub(crate) state: Checkpoint,
     pub(crate) held_owner: Vec<crate::runner_retry::HeldOwner>,
 }
@@ -29,11 +29,11 @@ impl<E: EngineProvider> AgentHost<E> {
     /// Rejects invalid configuration, corrupt state or exhausted persisted bounds.
     pub fn new(config: Config, mut engine: E) -> Result<Self> {
         config.validate()?;
-        let store = CheckpointStore::new(config.state_file.clone())?;
+        let store = std::sync::Arc::new(CheckpointStore::new(config.state_file.clone())?);
         let mut state = store.load()?;
-        if let Some(engine) = &config.engine {
-            let maximum = crate::bus::now_ms()
-                .saturating_add(engine.prx.approval_timeout_s.saturating_mul(1000));
+        if let Some(engine) = config.engine.as_ref().and_then(crate::EngineConfig::prx) {
+            let maximum =
+                crate::bus::now_ms().saturating_add(engine.approval_timeout_s.saturating_mul(1000));
             for bridge in state.approvals.values_mut() {
                 bridge.deadline_ms = bridge.deadline_ms.min(maximum);
             }
@@ -56,6 +56,7 @@ impl<E: EngineProvider> AgentHost<E> {
         {
             return Err(Error::State);
         }
+        engine.attach_checkpoint(std::sync::Arc::clone(&store))?;
         Ok(Self { config, owner_account: None, engine, store, state, held_owner: Vec::new() })
     }
     pub(crate) fn save_state(&mut self) -> Result<()> {
@@ -249,6 +250,30 @@ impl<E: EngineProvider> AgentHost<E> {
         {
             eprintln!("agent host skipped a message older than the PRX dedup window");
             return Ok(());
+        }
+        if self.engine.dm_text_only() {
+            if conversation["group_id"].is_string() {
+                return Ok(());
+            }
+            if message
+                .pointer("/content/message/media")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|media| !media.is_empty())
+            {
+                return self
+                    .handle_engine_events(
+                        bus,
+                        vec![EngineEvent::VisibleFailure {
+                            conversation_id: conversation_id.into(),
+                            message_id: message_id.into(),
+                            reason: crate::EngineFailure::Rejected,
+                        }],
+                        seq,
+                        now_ms,
+                    )
+                    .await;
+            }
+            self.engine.set_sender(participant::bridge_sender(bus, &message).await?)?;
         }
         let text = message["text"].as_str().ok_or(Error::MalformedField("text"))?;
         let sender_display_name = participant::sender_display_name(bus, &message).await?;
@@ -460,7 +485,7 @@ impl<E: EngineProvider> AgentHost<E> {
             if text.is_empty() || text.len() > crate::config::MAX_TEXT_BYTES {
                 return Err(Error::Limit);
             }
-            participant::reply_outputs(bus, &self.state, &conversation, &message, text, 0).await?
+            participant::reply_outputs(bus, &self.state, &conversation, &message, text, self.engine.reply_index(conversation_id, message_id)?).await?
         } else {
             if !matches!(intents.first(), Some(Intent::CreateSurface(_))) {
                 return Err(Error::State);
@@ -471,7 +496,9 @@ impl<E: EngineProvider> AgentHost<E> {
                 &ramflux_protocol::SurfaceState::default(),
             )?
         };
-        if serde_json::to_vec(&outputs).map_err(|_| Error::State)?.len() > 262_144 {
+        if serde_json::to_vec(&outputs).map_err(|_| Error::State)?.len()
+            > if self.engine.dm_text_only() { 48 * 1024 * 1024 } else { 262_144 }
+        {
             return Err(Error::Limit);
         }
         let first = outputs.remove(0);
@@ -486,7 +513,9 @@ impl<E: EngineProvider> AgentHost<E> {
             plan,
             needs_rederive: None,
         });
-        self.save_state()?;
+        if !self.engine.prepare_output(conversation_id, message_id, &self.state)? {
+            self.save_state()?;
+        }
         self.recover_pending(bus).await?;
         Ok(())
     }

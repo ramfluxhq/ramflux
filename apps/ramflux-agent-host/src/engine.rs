@@ -17,6 +17,7 @@ use std::future::Future;
 #[serde(rename_all = "snake_case")]
 /// Bounded failure classes safe to persist and show without provider diagnostics.
 pub enum EngineFailure {
+    BridgeLost,
     #[default]
     Rejected,
     Busy,
@@ -39,6 +40,9 @@ impl EngineFailure {
     #[must_use]
     pub fn reply(&self) -> Cow<'static, str> {
         match self {
+            Self::BridgeLost => Cow::Borrowed(
+                "The agent bridge disconnected before the turn completed. [bridge_lost]",
+            ),
             Self::Rejected => {
                 Cow::Borrowed("The agent engine could not complete this request. [engine_rejected]")
             }
@@ -209,6 +213,38 @@ pub struct RunApprovalPost {
 }
 
 pub trait EngineProvider {
+    /// Attach the existing checkpoint before starting background engine work.
+    /// # Errors
+    /// Returns a durable-state or engine startup refusal.
+    fn attach_checkpoint(&mut self, _store: std::sync::Arc<crate::CheckpointStore>) -> Result<()> {
+        Ok(())
+    }
+    /// Whether this provider accepts only authenticated direct text input.
+    fn dm_text_only(&self) -> bool {
+        false
+    }
+    /// Supply the authenticated sender projection without changing rule-engine inputs.
+    /// # Errors
+    /// Rejects malformed identity context.
+    fn set_sender(&mut self, _sender: serde_json::Value) -> Result<()> {
+        Ok(())
+    }
+    /// Stable output ordinal within one input turn.
+    /// # Errors
+    /// Returns a checkpoint error when the engine cannot read its output journal.
+    fn reply_index(&self, _conversation: &str, _message: &str) -> Result<usize> { Ok(0) }
+    /// Atomically transfer a durable engine event into the runner's exact write-ahead output.
+    /// # Errors
+    /// Returns a checkpoint failure; false requests the ordinary runner save path.
+    fn prepare_output(
+        &mut self,
+        _conversation: &str,
+        _message: &str,
+        _state: &crate::Checkpoint,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Window in milliseconds after which the provider no longer deduplicates a resubmitted
     /// message; older messages must not be submitted again. `None` means no such limit.
     #[must_use]

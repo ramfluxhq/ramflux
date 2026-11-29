@@ -852,7 +852,7 @@ mod tests {
             erase_session_on_delete: false,
         };
         config.rules.clear();
-        config.engine = Some(crate::EngineConfig { prx: prx.clone() });
+        config.engine = Some(crate::EngineConfig::Prx { prx: prx.clone() });
         let engine = crate::PrxEngine::new(&prx, 8)?;
         let mut host = AgentHost::new(config, engine)?;
         host.state.principal_id = "agent-principal".into();
@@ -1004,8 +1004,14 @@ mod tests {
         let first_task = bus.task["task_id"].clone();
         let config = host.config.clone();
         drop(host);
-        let engine =
-            crate::PrxEngine::new(&config.engine.as_ref().ok_or("missing engine config")?.prx, 8)?;
+        let engine = crate::PrxEngine::new(
+            &config
+                .engine
+                .as_ref()
+                .and_then(crate::EngineConfig::prx)
+                .ok_or("missing engine config")?,
+            8,
+        )?;
         let mut host = AgentHost::new(config, engine)?;
         assert!(host.state.approvals["conversation"].phase == ApprovalPhase::AwaitingDecision);
         assert_eq!(host.state.approvals["conversation"].deadline_ms, 300_000);
@@ -1216,7 +1222,10 @@ mod tests {
         host.save_state()?;
         let config = host.config.clone();
         drop(host);
-        let engine = crate::PrxEngine::new(&config.engine.as_ref().ok_or("config")?.prx, 8)?;
+        let engine = crate::PrxEngine::new(
+            &config.engine.as_ref().and_then(crate::EngineConfig::prx).ok_or("config")?,
+            8,
+        )?;
         let before = crate::bus::now_ms();
         let host = AgentHost::new(config, engine)?;
         let deadline = host.state.approvals["conversation"].deadline_ms;

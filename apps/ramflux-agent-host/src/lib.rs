@@ -2,6 +2,9 @@
 // Copyright (c) 2026 Span Brain
 
 //! A bounded deterministic participant; rfd owns credentials, authorization and signed delivery.
+#[cfg(all(feature = "itest-bridge-tap", any(not(ramflux_itest), ramflux_production)))]
+compile_error!("itest-bridge-tap requires RAMFLUX_ITEST_BUILD=1 and is forbidden in production");
+mod bridge;
 mod bus;
 mod checkpoint;
 mod config;
@@ -25,9 +28,13 @@ mod runner_retry;
 mod runner_run_approval;
 mod runner_surface;
 mod surface_plan;
+pub use bridge::BridgeEngine;
 pub use bus::{AgentBus, RfdBus};
 pub use checkpoint::{Checkpoint, CheckpointStore, GroupRefusal, OutputRefusal};
-pub use config::{Choice, Config, EngineConfig, PrxConfig, PrxSessionScope, Rule, SurfaceRule};
+pub use config::{
+    BridgeAuthorization, BridgeConfig, Choice, Config, EngineConfig, PrxConfig, PrxSessionScope,
+    Rule, SurfaceRule,
+};
 pub use engine::{
     ActionInput, ConversationInput, EngineApproval, EngineEvent, EngineFailure, EngineInput,
     EngineProvider, Intent, RuleEngine,
@@ -41,6 +48,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Errors intentionally omit rfd bodies, message text, paths and credentials.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("PRX bridge refused the connection ({code})")]
+    BridgeRefused { code: i64 },
     #[error("group output requires refreshed branch authority")]
     GroupLeaseUnavailable,
     #[error("surface output refused: {0:?}")]
@@ -80,6 +89,6 @@ impl Error {
     /// Only local identity loss and unrecoverable durable storage stop the running process.
     #[must_use]
     pub const fn stops_host(&self) -> bool {
-        matches!(self, Self::IdentityLost | Self::Storage)
+        matches!(self, Self::IdentityLost | Self::Storage | Self::BridgeRefused { .. })
     }
 }

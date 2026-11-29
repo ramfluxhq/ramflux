@@ -191,8 +191,8 @@ The host applies no local reply interval or lifetime conversation quota.
 An idle mapping can be evicted and reopened using the same deterministic caller key;
 PRX retains the conversation history. If every slot has active work, the host returns
 `engine_busy` and queues no additional turn.
-Config is capped at 64 KiB, rules at 64, input/reply text at 16 KiB, and checkpoint at
-512 KiB. The SDK bounds individual wire frames and its event queue. RPCs and event
+Config is capped at 64 KiB, rules at 64, input/reply text at the SDK 256 KiB limit, and
+checkpoint at 64 MiB. Provider-specific request limits still apply. The SDK bounds individual wire frames and its event queue. RPCs and event
 subscriptions use separate bounded SDK connections, so a lagged event stream does not
 cancel the RPCs needed to apply its queued prefix before cursor replay.
 
@@ -298,3 +298,62 @@ is closed, locked or missing and stops the host. The host does not parse diagnos
 messages to infer this condition. `Unauthenticated` (and the compatibility code
 `NotAuthenticated`) during startup or reconnect remains retryable: the host backs
 off and re-verifies its local identity before resuming work.
+
+
+## PRX bridge dialogue engine
+
+Select one dialogue engine per agent account. `engine.bridge` connects to the
+operator-owned PRX bridge socket; `engine.prx` continues to select the HTTP engine.
+An object containing both is rejected. Use a new private checkpoint when changing
+providers; checkpoints are provider/account bound and are not migrated.
+
+```json
+{
+  "socket": "/private/run/rfd.sock",
+  "state_file": "/private/agent-host/bridge-state.json",
+  "account_id": "agent-account",
+  "engine": {
+    "bridge": {
+      "socket": "/private/prx/ramflux/run/ramflux.sock",
+      "authorization": "full"
+    }
+  },
+  "poll_interval_ms": 250,
+  "max_pending_turns": 128
+}
+```
+
+PRX listens; the host connects as the same Unix user. The bridge socket must be
+owner-only and its immediate parent must be an owner-only directory; symlinks are
+rejected. A second-connection refusal stops the host instead of taking over a slot.
+The host sends protocol version 1 and `authorization: full`; PRX operator policy can
+still constrain effective autonomy. Configuration credentials and RF identity stay
+on their existing provisioning paths.
+
+This first bridge unit supports direct text messages and one account per process.
+It sends authenticated sender identifiers and leaves media marker prefixes as inert
+text. Groups, files, rich surfaces, progress projection and approval grants are not
+supported by this engine yet. Unexpected approval requests are denied. Management
+continues to use the existing HTTP APIs; this engine does not launch another HTTP
+conversation path or mirror bridge conversations through the HTTP sync task.
+
+PRX owns the per-conversation queue and its turn clock. The host has no model-turn
+timer or per-conversation busy rejection for bridge turns; local admission can apply
+backpressure at `max_pending_turns` or the 8 MiB engine-journal quota. Input/reply
+text is bounded by the SDK message limit (256 KiB), not the HTTP engine's former
+16 KiB limit. JSON escaping is budgeted separately for text-only frames. The entire
+private checkpoint is capped at 64 MiB including exact device-delivery bodies.
+
+The independent socket task journals reply segments before ACK, even while RFD
+requests are blocked. Final replies transfer atomically from the engine journal to
+the existing exact write-ahead RF output; restarts preserve operation IDs and bytes.
+Accepted inputs are not resubmitted; uncertain input acknowledgements reuse the same
+message/turn/idempotency identity. Reconnect uses 1, 2, 4, 8, 16, 32, then 60 seconds.
+
+The current PRX protocol keeps only 128 unacknowledged reply frames and loses them
+on a PRX restart. Bytes already received are durable in the host checkpoint; bytes
+lost by PRX cannot be reconstructed by the host. A disconnected started turn without
+a replayed final result produces a typed `bridge_lost` failure, without rerunning an
+acknowledged input. The host retains the existing 10-second peer ACK requirement
+until PRX changes it. Real-provider and client acceptance must be measured separately
+from the fake-peer unit fixtures.

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-pub const MAX_TEXT_BYTES: usize = 16_384;
+pub const MAX_TEXT_BYTES: usize = ramflux_protocol::message::validation::MAX_TEXT_BYTES;
 pub const MAX_CONFIG_BYTES: u64 = 65_536;
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -38,9 +38,31 @@ const fn approval_timeout() -> u64 {
     600
 }
 #[derive(Clone, Deserialize, Serialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum EngineConfig {
+    Prx { prx: PrxConfig },
+    Bridge { bridge: BridgeConfig },
+}
+/// One private PRX bridge socket with explicit full authorization for the first cut.
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct EngineConfig {
-    pub prx: PrxConfig,
+pub struct BridgeConfig {
+    pub socket: PathBuf,
+    pub authorization: BridgeAuthorization,
+}
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BridgeAuthorization {
+    Full,
+}
+impl EngineConfig {
+    #[must_use]
+    pub const fn prx(&self) -> Option<&PrxConfig> {
+        match self {
+            Self::Prx { prx } => Some(prx),
+            Self::Bridge { .. } => None,
+        }
+    }
 }
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -129,11 +151,19 @@ impl Config {
     /// # Errors
     /// Enforces finite rule, reply, polling, identifier and state budgets.
     pub fn validate(&self) -> Result<()> {
-        let prx = self.engine.as_ref().map(|engine| &engine.prx);
+        let prx = self.engine.as_ref().and_then(EngineConfig::prx);
         if self.account_id.is_empty()
             || self.account_id.len() > 256
             || self.socket == self.state_file
-            || prx.is_some() != self.rules.is_empty()
+            || self.engine.is_some() != self.rules.is_empty()
+            || self.engine.as_ref().is_some_and(|engine| match engine {
+                EngineConfig::Bridge { bridge } => {
+                    !bridge.socket.is_absolute()
+                        || bridge.socket == self.socket
+                        || bridge.socket == self.state_file
+                }
+                EngineConfig::Prx { .. } => false,
+            })
             || self.rules.len() > 64
             || !(50..=60_000).contains(&self.poll_interval_ms)
             || !(1..=1024).contains(&self.max_pending_turns)

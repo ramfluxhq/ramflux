@@ -201,6 +201,25 @@ pub(crate) fn field<'a>(value: &'a Value, key: &'static str) -> Result<&'a str> 
         .ok_or(Error::MalformedField(key))
 }
 
+pub(crate) async fn bridge_sender(bus: &mut impl AgentBus, message: &Value) -> Result<Value> {
+    let root = field(&message["author"], "account_anchor")?;
+    let device = field(&message["author"], "device_id")?;
+    let identity = directory_find(bus, "identity.directory", "identities", |row| {
+        row["contact_identity_commitment"] == root
+    })
+    .await?
+    .ok_or(Error::Unauthorized)?;
+    let principal = field(&identity, "principal_id")?;
+    let kind = match identity["kind"].as_str().or_else(|| identity["principal_kind"].as_str()) {
+        Some("headless_ai" | "agent" | "bot" | "workflow") => "headless_ai",
+        Some("human" | "person") => "human",
+        _ => return Err(Error::Unauthorized),
+    };
+    Ok(
+        serde_json::json!({"principal_id":principal,"device_id":device,"kind":kind,"trust":if identity["verified"] == true { "verified" } else { "unverified" },"is_self":false,"timestamp_ms":message.get("hlc_ms").and_then(Value::as_u64).unwrap_or(0)}),
+    )
+}
+
 pub(crate) async fn sender_display_name(
     bus: &mut impl AgentBus,
     message: &Value,

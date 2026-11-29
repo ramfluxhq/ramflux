@@ -2,8 +2,8 @@
 // Copyright (c) 2026 Span Brain
 use clap::Parser;
 use ramflux_agent_host::{
-    AgentHost, Config, CredentialVault, EngineProvider, Error, PrxEngine, RuleEngine, SyncTask,
-    import_provisioning_bundle, unlock_provisioned_account,
+    AgentHost, BridgeEngine, Config, CredentialVault, EngineConfig, EngineProvider, Error,
+    PrxEngine, RuleEngine, SyncTask, import_provisioning_bundle, unlock_provisioned_account,
 };
 use std::path::PathBuf;
 mod reconnect;
@@ -43,10 +43,12 @@ async fn run() -> ramflux_agent_host::Result<()> {
         import_provisioning_bundle(&vault, path, &config.account_id)?;
     }
     unlock_provisioned_account(&vault, &config.socket, &config.account_id).await?;
-    if let Some(engine) = &config.engine {
-        let provider = PrxEngine::new(&engine.prx, config.max_pending_turns)?;
-        let sync =
-            SyncTask::spawn(&engine.prx, &config.state_file, &config.socket, &config.account_id);
+    if let Some(EngineConfig::Bridge { bridge }) = &config.engine {
+        let provider = BridgeEngine::new(bridge, &config.account_id)?;
+        run_provider(config, provider).await
+    } else if let Some(EngineConfig::Prx { prx }) = &config.engine {
+        let provider = PrxEngine::new(prx, config.max_pending_turns)?;
+        let sync = SyncTask::spawn(prx, &config.state_file, &config.socket, &config.account_id);
         let result = run_provider(config, provider).await;
         sync.shutdown().await;
         result
