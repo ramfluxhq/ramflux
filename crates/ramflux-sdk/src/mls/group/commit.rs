@@ -338,8 +338,7 @@ pub(crate) async fn submit(
     } else {
         member_op(
             &group.host_node_id,
-            &parts.root,
-            parts.store,
+            super::session::MemberContext { root: &parts.root, store: parts.store },
             group.group_id,
             "submit",
             body,
@@ -743,8 +742,7 @@ pub(super) async fn put_welcome(
         let body = blob_put_chunk(&blob_ref, idx, total, total_bytes, auth, chunk);
         let reply = member_op(
             &group.host_node_id,
-            &parts.root,
-            parts.store,
+            super::session::MemberContext { root: &parts.root, store: parts.store },
             group.group_id,
             "blob.put",
             &body,

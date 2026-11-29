@@ -467,7 +467,7 @@ async fn ack_step(
         Box::default(),
         Duration::from_secs(5),
     );
-    Ok(drive(runtime, step).await?.map(|(acked, _)| acked))
+    Ok(Box::pin(drive(runtime, step)).await?.map(|(acked, _)| acked))
 }
 
 /// Cursor failure keeps C; Recorded honours `state.accepted`.

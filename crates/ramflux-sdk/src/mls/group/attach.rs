@@ -127,8 +127,7 @@ pub(crate) async fn upload(
             attach_put_chunk(&sealed.secret.blob_ref, idx, total, total_bytes, del, auth, chunk);
         let reply = super::session::member_op(
             &group.host_node_id,
-            data_root,
-            store,
+            super::session::MemberContext { root: data_root, store },
             group.group_id,
             "attach.put",
             &body,
@@ -243,8 +242,7 @@ async fn fetch_range(
             .u32(u32::try_from(idx).map_err(|_| fail("bad_request", "chunk index"))?);
         let reply = super::session::member_op(
             &group.host_node_id,
-            data_root,
-            store,
+            super::session::MemberContext { root: data_root, store },
             group.group_id,
             "attach.get",
             &body.finish(),
@@ -280,8 +278,7 @@ pub(crate) async fn delete(
     body.fixed(&secret.blob_ref).fixed(&secret.del_secret);
     let reply = super::session::member_op(
         &group.host_node_id,
-        data_root,
-        store,
+        super::session::MemberContext { root: data_root, store },
         group.group_id,
         "attach.delete",
         &body.finish(),

@@ -1254,9 +1254,10 @@ impl Supervisor {
                 );
             }
             self.streams.borrow_mut().insert(connection.connection_id, task);
-            self.controls
-                .borrow_mut()
-                .insert(connection.connection_id, connection.outbound.clone().with_group_journal(true));
+            self.controls.borrow_mut().insert(
+                connection.connection_id,
+                connection.outbound.clone().with_group_journal(true),
+            );
         }
         Ok(())
     }
@@ -1317,7 +1318,14 @@ impl Supervisor {
             connection.connection_id,
             LocalBusSubscriber {
                 account_id,
-                topics: connection.topics.iter().filter(|topic| topic.as_str() != "group.event" || !connection.outbound.has_group_journal()).cloned().collect(),
+                topics: connection
+                    .topics
+                    .iter()
+                    .filter(|topic| {
+                        topic.as_str() != "group.event" || !connection.outbound.has_group_journal()
+                    })
+                    .cloned()
+                    .collect(),
                 outbound: connection.outbound.clone(),
             },
         );

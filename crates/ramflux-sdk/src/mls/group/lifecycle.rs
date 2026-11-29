@@ -141,7 +141,7 @@ async fn background(
         let work = AccountWork::GroupPoll { generation, notices, foreground, reply };
         tokio::select! { biased; _ = cancel.changed() => break, result = sender.send(work) => if result.is_err() { break; } }
         tokio::select! { biased; _ = cancel.changed() => break, _ = done => {} }
-        foreground = tokio::select! { biased; _ = cancel.changed() => break, _ = demand.notified() => true, _ = tokio::time::sleep(std::time::Duration::from_secs(POLL_SECONDS)) => false };
+        foreground = tokio::select! { biased; _ = cancel.changed() => break, () = demand.notified() => true, () = tokio::time::sleep(std::time::Duration::from_secs(POLL_SECONDS)) => false };
     }
 }
 
@@ -223,7 +223,7 @@ impl GroupEngine<'_> {
                 }
             };
             match outcome {
-                JoinOutcome::Pending { .. } => continue,
+                JoinOutcome::Pending { .. } => {}
                 JoinOutcome::Joined { group_id } => {
                     self.events.borrow_mut().push(events::body_event("join_result", &group_id,
                         json!({ "request_id": row.request_id, "group_id": host::b64(&group_id), "state": "joined" })));
@@ -286,7 +286,6 @@ impl GroupEngine<'_> {
                 }
                 Err(error) => {
                     tracing::debug!(group_id = %host::b64(&id), %error, "group replay deferred");
-                    continue;
                 }
             }
         }

@@ -17,7 +17,7 @@ pub(crate) async fn dispatch(
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let account_id = request_account_id(request)?.to_owned();
     let now_ms = unix_millis_now().ok_or_else(|| invalid("clock"))?;
-    let body = drive(request, state, &account_id, now_ms).await.map_err(bus_error)?;
+    let body = Box::pin(drive(request, state, &account_id, now_ms)).await.map_err(bus_error)?;
     Ok(local_bus_ok(body))
 }
 

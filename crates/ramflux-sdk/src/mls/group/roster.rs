@@ -357,7 +357,7 @@ pub(super) fn apply_snapshot(
         .iter()
         .find(|entry| join::parse_opened(&entry.raw).is_ok_and(|row| row.p == own_p));
     if public != group.join_pk
-        && !own_entry.is_some_and(|entry| entry.join_pk_id == *blake3::hash(&public).as_bytes())
+        && own_entry.is_none_or(|entry| entry.join_pk_id != *blake3::hash(&public).as_bytes())
     {
         return Err(host::fail(
             "policy_rejected",
@@ -414,7 +414,7 @@ pub(super) fn verify_admin_chain(
         match action {
             1 if signed.p == group.owner_p && !admins.contains(&target) => admins.push(target),
             2 if target != group.owner_p && admins.contains(&target) => {
-                admins.retain(|p| p != &target)
+                admins.retain(|p| p != &target);
             }
             _ => return Err(host::fail("policy_rejected", "admin chain action")),
         }
@@ -435,9 +435,14 @@ impl GroupPolicy {
     fn context(&self, ctx: &CommitCtx<'_>) -> Result<(Store, GroupRow, EnvHeader), MlsError> {
         let id: [u8; 32] = ctx.group_id.try_into().map_err(|_| denied("group id"))?;
         let store = Store::open(self.kv.clone());
-        let group = store.group(&id).map_err(sdk)?.ok_or_else(|| denied("group context"))?;
-        let bytes: Vec<u8> =
-            store.read(HEADERS, &id).map_err(sdk)?.ok_or_else(|| denied("envelope context"))?;
+        let group = store
+            .group(&id)
+            .map_err(|error| sdk(&error))?
+            .ok_or_else(|| denied("group context"))?;
+        let bytes: Vec<u8> = store
+            .read(HEADERS, &id)
+            .map_err(|error| sdk(&error))?
+            .ok_or_else(|| denied("envelope context"))?;
         let envelope = Envelope::decode(&bytes).map_err(|_| denied("envelope header"))?;
         if envelope.header.aad_bytes() != ctx.meta || envelope.header.epoch != ctx.epoch {
             return Err(denied("commit AAD does not match its envelope"));
@@ -446,7 +451,7 @@ impl GroupPolicy {
     }
 }
 
-fn sdk(error: SdkError) -> MlsError {
+fn sdk(error: &SdkError) -> MlsError {
     MlsError::PolicyRejected(error.to_string())
 }
 fn denied(reason: &str) -> MlsError {
@@ -474,14 +479,14 @@ impl CommitPolicy for GroupPolicy {
         if !header.added_p.contains(&p) {
             return Err(denied("unlisted Add"));
         }
-        let entry = admission(&store, &group.group_id, &p).map_err(sdk)?;
-        verify(&store, &group, &entry).map_err(sdk)?;
+        let entry = admission(&store, &group.group_id, &p).map_err(|error| sdk(&error))?;
+        verify(&store, &group, &entry).map_err(|error| sdk(&error))?;
         if entry.kind == JoinKind::Invite.code() && group.approval {
             let author = pseudonym(committer)?;
             if author != group.owner_p
                 && !store
                     .roster(&group.group_id)
-                    .map_err(sdk)?
+                    .map_err(|error| sdk(&error))?
                     .iter()
                     .any(|row| row.p == author && row.role == host::ROLE_ADMIN)
             {
@@ -512,7 +517,7 @@ impl CommitPolicy for GroupPolicy {
             .iter()
             .find(|row| row.p == target)
             .ok_or_else(|| denied("unlisted Remove"))?;
-        let rows = store.roster(&group.group_id).map_err(sdk)?;
+        let rows = store.roster(&group.group_id).map_err(|error| sdk(&error))?;
         match removal.ground {
             RemoveGround::Admin
                 if author == group.owner_p
@@ -523,7 +528,7 @@ impl CommitPolicy for GroupPolicy {
             RemoveGround::Leave
                 if store
                     .read::<Vec<[u8; 32]>>("rf/lg/leaves", &group.group_id)
-                    .map_err(sdk)?
+                    .map_err(|error| sdk(&error))?
                     .unwrap_or_default()
                     .contains(&target) =>
             {
@@ -542,10 +547,11 @@ impl CommitPolicy for GroupPolicy {
             }
             RemoveGround::Rejoin => {
                 for p in &header.added_p {
-                    let entry = admission(&store, &group.group_id, p).map_err(sdk)?;
-                    let opened = verify(&store, &group, &entry).map_err(sdk)?;
+                    let entry =
+                        admission(&store, &group.group_id, p).map_err(|error| sdk(&error))?;
+                    let opened = verify(&store, &group, &entry).map_err(|error| sdk(&error))?;
                     if entry.kind == JoinKind::Rejoin.code()
-                        && source(&store, &group, &opened).map_err(sdk)? == target
+                        && source(&store, &group, &opened).map_err(|error| sdk(&error))? == target
                     {
                         return Ok(());
                     }
@@ -579,10 +585,12 @@ impl CommitPolicy for GroupPolicy {
             return Err(denied("header delta"));
         }
         for p in &actual_adds {
-            let entry = admission(&store, &group.group_id, p).map_err(sdk)?;
+            let entry = admission(&store, &group.group_id, p).map_err(|error| sdk(&error))?;
             if entry.kind == JoinKind::Rejoin.code() {
-                let opened = verify(&store, &group, &entry).map_err(sdk)?;
-                if !actual_removes.contains(&source(&store, &group, &opened).map_err(sdk)?) {
+                let opened = verify(&store, &group, &entry).map_err(|error| sdk(&error))?;
+                if !actual_removes
+                    .contains(&source(&store, &group, &opened).map_err(|error| sdk(&error))?)
+                {
                     return Err(denied("rejoin must remove old leaf in the same commit"));
                 }
             }
@@ -597,8 +605,9 @@ impl RosterPolicy for GroupPolicy {
             return Ok(());
         }
         let (store, group, _) = self.context(ctx)?;
-        let entry = admission(&store, &group.group_id, &pseudonym(member)?).map_err(sdk)?;
-        verify(&store, &group, &entry).map_err(sdk)?;
+        let entry =
+            admission(&store, &group.group_id, &pseudonym(member)?).map_err(|error| sdk(&error))?;
+        verify(&store, &group, &entry).map_err(|error| sdk(&error))?;
         Ok(())
     }
 
@@ -632,11 +641,14 @@ impl RosterPolicy for GroupPolicy {
         let store = Store::open(self.kv.clone());
         let pending = store
             .pending()
-            .map_err(sdk)?
+            .map_err(|error| sdk(&error))?
             .into_iter()
             .find(|row| row.group_id == id)
             .ok_or_else(|| denied("unsolicited Welcome"))?;
-        let group = store.group(&id).map_err(sdk)?.ok_or_else(|| denied("Welcome genesis"))?;
+        let group = store
+            .group(&id)
+            .map_err(|error| sdk(&error))?
+            .ok_or_else(|| denied("Welcome genesis"))?;
         let keys = members.iter().map(pseudonym).collect::<Result<Vec<_>, _>>()?;
         if !keys.contains(&pending.p) || !keys.contains(&group.owner_p) {
             return Err(denied("Welcome lacks joiner or owner"));

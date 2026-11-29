@@ -150,7 +150,8 @@ async fn tail(
         let empty = events.is_empty();
         for event in events {
             cursor = event.seq;
-            if event.topic == "group.event" || topics.contains(&event.topic) || topics.contains("*") {
+            if event.topic == "group.event" || topics.contains(&event.topic) || topics.contains("*")
+            {
                 // Leave a slot for the final lagged frame; never block the writer or grow a queue.
                 if outbound.capacity() <= 1 {
                     lagged(&outbound, &request, delivered);

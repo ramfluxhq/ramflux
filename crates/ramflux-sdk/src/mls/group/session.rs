@@ -148,11 +148,16 @@ type SocketSlot = Arc<tokio::sync::Mutex<Option<GroupSocket>>>;
 static HELD: tokio::sync::Mutex<std::collections::BTreeMap<PoolKey, SocketSlot>> =
     tokio::sync::Mutex::const_new(std::collections::BTreeMap::new());
 
+#[derive(Clone, Copy)]
+pub(crate) struct MemberContext<'a> {
+    pub root: &'a Path,
+    pub store: &'a Store,
+}
+
 /// Serializes one account/group socket without holding the pool lock during network I/O.
 pub(crate) async fn member_op<F, Fut>(
     endpoint: &str,
-    data_root: &Path,
-    owner: &Store,
+    context: MemberContext<'_>,
     group_id: [u8; 32],
     op: &str,
     body: &[u8],
@@ -162,6 +167,7 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<GatewayClientFrame, SdkError>>,
 {
+    let MemberContext { root: data_root, store: owner } = context;
     let key = (data_root.to_path_buf(), owner.session_owner()?.to_owned(), group_id);
     let slot = HELD
         .lock()

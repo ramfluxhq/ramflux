@@ -538,7 +538,10 @@ async fn open_subscription(
         supervisor.clear_stream(connection.connection_id);
         return Ok(());
     }
-    connection.outbound = connection.outbound.clone().with_group_journal(matches!(journal, super::supervisor::OpenJournal::Ready(_)));
+    connection.outbound = connection
+        .outbound
+        .clone()
+        .with_group_journal(matches!(journal, super::supervisor::OpenJournal::Ready(_)));
     connection.topics.extend(body.topics);
     if let Some(account) = request.account_id.clone() {
         supervisor.subscribe(connection, account);

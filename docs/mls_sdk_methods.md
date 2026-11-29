@@ -141,3 +141,5 @@ A stale-token refusal includes current `te`; the SDK drops obsolete unspent toke
 Group events are committed to the account journal and sent to every live connection bound to that account, independent of its topic list. Socket connections bind through an admitted account call; native connections use their active account subscription generation. App-lock fences still apply. Live fan-out and journal replay share bounded per-connection duplicate suppression; a full queue reports `stream.lagged` so the client can resume from the journal.
 
 For account subscriptions, `group.event` always follows the account journal in order, even if omitted from the topic list. Live group fan-out is used only for account-bound connections without an active journal follower. This keeps new live events from overtaking replay.
+
+In-log roster credentials carry the required v2 device certificate, signed with the existing MLS leaf-certificate signer over the group pseudonym. Both admission and snapshot display verify this binding and the pure device chain; a copied public chain cannot be rebound to a different pseudonym.

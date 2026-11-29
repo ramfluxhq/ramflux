@@ -106,7 +106,7 @@ async fn retry_entry(
         .find(|row| row.seq == entry.seq)
         .ok_or_else(|| fail("apply_failed", "failed commit disappeared on refetch"))?;
     if let Some(reference) = refetched.envelope.header.blob_ref {
-        refetched.envelope.payload = fetch_blob(parts, &group, &reference, now_ms).await?;
+        refetched.envelope.payload = fetch_blob(parts, group, &reference, now_ms).await?;
     }
     if let Err(error) = apply_checked(parts, group, &refetched, now_ms, events) {
         let gate =
@@ -144,8 +144,7 @@ pub(crate) async fn maintain(
     }
     let status = member_op(
         &group.host_node_id,
-        &parts.root,
-        parts.store,
+        super::session::MemberContext { root: &parts.root, store: parts.store },
         group.group_id,
         "status",
         &[],
@@ -352,19 +351,18 @@ fn apply_own(
 ) -> Result<bool, SdkError> {
     let header = &entry.envelope.header;
     if parts.store.accepted(&group.group_id, entry.seq)? == Some(*blake3::hash(encoded).as_bytes())
+        && (header.kind != EnvKind::Commit
+            || parts.mls.status(&group.group_id)?.epoch > header.epoch)
     {
-        if header.kind != EnvKind::Commit || parts.mls.status(&group.group_id)?.epoch > header.epoch
-        {
-            if header.kind == EnvKind::Commit {
-                project_commit(parts, group, entry, now_ms, events)?;
-                commit::assign_added_leaves(parts, &group.group_id, &header.added_p)?;
-            }
-            group.applied_seq = entry.seq;
-            group.log_seq = group.log_seq.max(entry.seq);
-            note_sent(parts, group, header.post_id, entry.seq, entry.appended_at_ms)?;
-            parts.store.put_group_merged(group)?;
-            return Ok(true);
+        if header.kind == EnvKind::Commit {
+            project_commit(parts, group, entry, now_ms, events)?;
+            commit::assign_added_leaves(parts, &group.group_id, &header.added_p)?;
         }
+        group.applied_seq = entry.seq;
+        group.log_seq = group.log_seq.max(entry.seq);
+        note_sent(parts, group, header.post_id, entry.seq, entry.appended_at_ms)?;
+        parts.store.put_group_merged(group)?;
+        return Ok(true);
     }
     if let Some(out) = parts.store.outbox(&group.group_id)? {
         if out.bytes.as_slice() == encoded {
@@ -486,15 +484,7 @@ fn record_application(
         return Ok(());
     }
     if header.kind == EnvKind::State {
-        return apply_state(
-            parts,
-            group,
-            trim_pad(plaintext),
-            sender_leaf,
-            entry.appended_at_ms,
-            entry.seq,
-            events,
-        );
+        return apply_state(parts, group, trim_pad(plaintext), sender_leaf, entry, events);
     }
     if header.kind != EnvKind::Post {
         return Ok(());
@@ -534,8 +524,7 @@ async fn read_page(
     let body = ReadRequest { from_seq: group.applied_seq.saturating_add(1), limit: 64 }.encode();
     let reply = member_op(
         &group.host_node_id,
-        &parts.root,
-        parts.store,
+        super::session::MemberContext { root: &parts.root, store: parts.store },
         group.group_id,
         "read",
         &body,
@@ -579,8 +568,7 @@ async fn fetch_blob(
         body.fixed(reference).u32(idx);
         let reply = member_op(
             &group.host_node_id,
-            &parts.root,
-            parts.store,
+            super::session::MemberContext { root: &parts.root, store: parts.store },
             group.group_id,
             "blob.get",
             &body.finish(),
@@ -698,10 +686,11 @@ fn apply_state(
     group: &mut GroupRow,
     bytes: &[u8],
     sender_leaf: u32,
-    now_ms: u64,
-    log_seq: u64,
+    entry: &ramflux_crypto::large_group::LogView,
     events: &mut Vec<GroupEvent>,
 ) -> Result<(), SdkError> {
+    let now_ms = entry.appended_at_ms;
+    let log_seq = entry.seq;
     let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
         return Ok(());
     };

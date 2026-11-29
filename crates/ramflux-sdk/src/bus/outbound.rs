@@ -69,7 +69,7 @@ impl From<mpsc::Sender<LocalBusFrame>> for LocalBusOutbound {
             access: None,
             generations: false,
             control: tokio::sync::watch::channel(None).0,
-            groups: Default::default(),
+            groups: std::sync::Arc::default(),
         }
     }
 }
@@ -116,7 +116,7 @@ impl LocalBusOutbound {
                 access: None,
                 generations: tagged,
                 control,
-                groups: Default::default(),
+                groups: std::sync::Arc::default(),
             },
             Receiver::Tagged(receiver, changes),
         )
@@ -208,7 +208,10 @@ impl LocalBusOutbound {
         let Some(seq) = frame.seq.filter(|_| frame.method == "group.event") else {
             return self.try_send_inner(frame);
         };
-        let generation = self.scope.as_ref().filter(|scope| scope.account == frame.account_id)
+        let generation = self
+            .scope
+            .as_ref()
+            .filter(|scope| scope.account == frame.account_id)
             .map_or(0, |scope| scope.generation);
         let mut hasher = blake3::Hasher::new();
         hasher.update(&generation.to_be_bytes());
@@ -263,7 +266,9 @@ impl LocalBusOutbound {
     }
 
     pub(super) fn with_group_journal(mut self, active: bool) -> Self {
-        if let Some(scope) = &mut self.scope { scope.group_journal = active; }
+        if let Some(scope) = &mut self.scope {
+            scope.group_journal = active;
+        }
         self
     }
 

@@ -337,7 +337,8 @@ impl AccountRuntime {
             let _ = reply.send(Err(SdkError::PairingCode("Busy")));
             return Ok(false);
         }
-        let Some((command, mut reply)) = self.prepare_dispatch(command, reply, lifecycle).await
+        let Some((command, mut reply)) =
+            Box::pin(self.prepare_dispatch(command, reply, lifecycle)).await
         else {
             return Ok(false);
         };

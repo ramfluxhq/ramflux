@@ -296,7 +296,8 @@ impl AccountRuntime {
                 if current
                     && let Some(account) = self.state.accounts.get_mut(&self.id)
                     && let Err(error) =
-                        crate::mls::group::poll_account(account, notices, foreground).await
+                        Box::pin(crate::mls::group::poll_account(account, notices, foreground))
+                            .await
                 {
                     tracing::debug!(%error, "group lifecycle deferred");
                 }

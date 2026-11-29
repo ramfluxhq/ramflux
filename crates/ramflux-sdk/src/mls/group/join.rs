@@ -65,6 +65,8 @@ struct IdentityMaterial {
     anchor: String,
     device_id: String,
     device_epoch: u64,
+    device_set_epoch: u64,
+    signer: Box<dyn ramflux_mls::DeviceCertSigner>,
     signing_pk: [u8; 32],
     chain: Vec<u8>,
     ai_flag: u8,
@@ -80,18 +82,29 @@ fn identity_of(client: &crate::RamfluxClient) -> Result<IdentityMaterial, SdkErr
         anchor: identity.account_anchor,
         device_id: identity.device_id,
         device_epoch: identity.device_epoch,
+        device_set_epoch: identity.device_set_epoch,
+        signer: identity.signer,
         signing_pk: identity.device_signing_pk,
         chain: identity.device_chain,
         ai_flag: u8::from(kind != ramflux_protocol::PrincipalKind::Human),
     })
 }
 
-fn credential_bytes(id: &IdentityMaterial) -> Vec<u8> {
+fn credential_bytes(id: &IdentityMaterial, p: &[u8; 32]) -> Result<Vec<u8>, SdkError> {
+    let message = ramflux_mls::credential::device::cert_message(
+        ramflux_mls::MLS_SUITE_CODE,
+        p,
+        &id.anchor,
+        &id.device_id,
+        id.device_epoch,
+    );
+    let signature = id.signer.sign_cert(&message).map_err(SdkError::from)?;
     let mut enc = LgWriter::default();
+    enc.u8(ramflux_mls::CREDENTIAL_VERSION);
     put_var(&mut enc, id.anchor.as_bytes());
     put_var(&mut enc, id.device_id.as_bytes());
-    enc.u64(id.device_epoch).fixed(&id.signing_pk);
-    enc.finish()
+    enc.u64(id.device_epoch).u64(id.device_set_epoch).fixed(&id.signing_pk).fixed(&signature);
+    Ok(enc.finish())
 }
 
 fn seal(join_pk: &[u8; 32], plain: &[u8]) -> Result<Vec<u8>, SdkError> {
@@ -180,12 +193,32 @@ pub(crate) fn roster_checks(
     key_ack_verify(&roster.p, group_id, join_pk_id, &roster.key_ack)
         .map_err(|error| fail("host_unusual", error.to_string()))?;
     let mut dec = LgReader::new(&roster.credential);
+    if dec.u8().map_err(|error| fail("bad_request", error.to_string()))?
+        != ramflux_mls::CREDENTIAL_VERSION
+    {
+        return Err(fail("credential_rejected", "group roster credential version"));
+    }
     let anchor = read_var(&mut dec, 256)?;
     let device = read_var(&mut dec, 256)?;
     let epoch = dec.u64().map_err(|error| fail("bad_request", error.to_string()))?;
+    let _device_set_epoch = dec.u64().map_err(|error| fail("bad_request", error.to_string()))?;
     let pk = read_fixed::<32>(&mut dec)?;
+    let signature = read_fixed::<64>(&mut dec)?;
     let anchor = std::str::from_utf8(anchor).map_err(|_| fail("bad_request", "anchor"))?;
     let device = std::str::from_utf8(device).map_err(|_| fail("bad_request", "device"))?;
+    let message = ramflux_mls::credential::device::cert_message(
+        ramflux_mls::MLS_SUITE_CODE,
+        &roster.p,
+        anchor,
+        device,
+        epoch,
+    );
+    ed25519_dalek::VerifyingKey::from_bytes(&pk)
+        .map_err(|_| fail("credential_rejected", "device signing key"))?
+        .verify_strict(&message, &ed25519_dalek::Signature::from_bytes(&signature))
+        .map_err(|_| {
+            fail("credential_rejected", "device certificate does not bind this group pseudonym")
+        })?;
     let verified = verify_device_chain(
         &roster.device_chain,
         anchor,
@@ -255,9 +288,14 @@ async fn post_join(
     if member {
         let group = group.ok_or_else(|| fail("not_member", "group"))?;
         let seed = seed.ok_or_else(|| fail("internal", "member seed"))?;
-        return super::session::member_op(endpoint, root, store, group_id, "join", body, || {
-            super::commit::open_frame(store, group, root, now_ms, seed)
-        })
+        return super::session::member_op(
+            endpoint,
+            super::session::MemberContext { root, store },
+            group_id,
+            "join",
+            body,
+            || super::commit::open_frame(store, group, root, now_ms, seed),
+        )
         .await;
     }
     ident_call(endpoint, root, group_id, "join", body).await
@@ -379,7 +417,7 @@ pub(crate) async fn join_invite(
     let root = data_root(client)?;
     let minted = mint_with_store(mls, store)?;
     let id = identity_of(client)?;
-    let cred = credential_bytes(&id);
+    let cred = credential_bytes(&id, &minted.p)?;
     let chain = id.chain.clone();
     let ai = id.ai_flag;
     let mention = super::host::random_bytes::<32>()?;
@@ -510,7 +548,7 @@ pub(crate) async fn join_member_kind(
     let old_seed = group.owner_seed;
     let minted = mint_with_store(mls, store)?;
     let id = identity_of(client)?;
-    let cred = credential_bytes(&id);
+    let cred = credential_bytes(&id, &minted.p)?;
     let chain = id.chain.clone();
     let proof = join_proof_sign(&old_seed, &minted.p).to_vec();
     let ai_flag = id.ai_flag;
@@ -614,8 +652,7 @@ pub(crate) async fn welcome_poll(
         ramflux_crypto::large_group::ReadRequest { from_seq: commit_seq, limit: 1 }.encode();
     let read = super::session::member_op(
         &row.host_node_id,
-        &root,
-        store,
+        super::session::MemberContext { root: &root, store },
         *group_id,
         "read",
         &read_body,
@@ -705,7 +742,7 @@ fn welcome_bootstrap(
     if genesis.group_id() != *group_id || genesis.host_node_id != row.host_node_id {
         return Err(fail("policy_rejected", "Welcome genesis binding"));
     }
-    let mut group = store.group(group_id)?.unwrap_or_else(|| placeholder_group(&row, now_ms));
+    let mut group = store.group(group_id)?.unwrap_or_else(|| placeholder_group(row, now_ms));
     group.genesis = bootstrap;
     group.token_root_pk = genesis.token_root_pk;
     group.te = te;
@@ -736,8 +773,7 @@ async fn fetch_welcome(
         body.fixed(&blob_ref).u32(idx);
         let chunk = super::session::member_op(
             &row.host_node_id,
-            root,
-            store,
+            super::session::MemberContext { root, store },
             *group_id,
             "blob.get",
             &body.finish(),
@@ -818,12 +854,22 @@ fn local_name_bytes(client: &crate::RamfluxClient) -> Vec<u8> {
 
 pub(crate) fn credential_anchor(credential: &[u8]) -> Result<String, SdkError> {
     let mut dec = LgReader::new(credential);
+    if dec.u8().map_err(|error| fail("bad_request", error.to_string()))?
+        != ramflux_mls::CREDENTIAL_VERSION
+    {
+        return Err(fail("credential_rejected", "group roster credential version"));
+    }
     let raw = read_var(&mut dec, 256)?;
     String::from_utf8(raw.to_vec()).map_err(|_| fail("bad_request", "anchor"))
 }
 
 pub(crate) fn credential_device(credential: &[u8]) -> Result<String, SdkError> {
     let mut dec = LgReader::new(credential);
+    if dec.u8().map_err(|error| fail("bad_request", error.to_string()))?
+        != ramflux_mls::CREDENTIAL_VERSION
+    {
+        return Err(fail("credential_rejected", "group roster credential version"));
+    }
     let _anchor = read_var(&mut dec, 256)?;
     let raw = read_var(&mut dec, 256)?;
     String::from_utf8(raw.to_vec()).map_err(|_| fail("bad_request", "device"))
@@ -866,7 +912,7 @@ pub(super) fn local_roster(
     let p = super::display::our_p(&group.owner_seed);
     Ok(OpenedRoster {
         p,
-        credential: credential_bytes(&id),
+        credential: credential_bytes(&id, &p)?,
         device_chain: id.chain,
         ai_flag: id.ai_flag,
         role: super::host::ROLE_OWNER,
@@ -910,7 +956,7 @@ pub(super) fn prepare_device(
     };
     let entry = OpenedRoster {
         p: minted.p,
-        credential: credential_bytes(&id),
+        credential: credential_bytes(&id, &minted.p)?,
         device_chain: id.chain,
         ai_flag: id.ai_flag,
         role: super::host::ROLE_MEMBER,

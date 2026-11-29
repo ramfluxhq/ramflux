@@ -175,7 +175,7 @@ pub(crate) async fn requests(
             continue;
         }
         let opened = open_row(parts, &group, &row, now_ms)?;
-        let anchor = anchor_of(&opened.credential).unwrap_or_default();
+        let anchor = join::credential_anchor(&opened.credential)?;
         out.push(json!({
             "request_id": id,
             "anchor": anchor,
@@ -458,8 +458,7 @@ async fn stage_leave_proposal(
     let envelope = Envelope { header, payload: output.message }.encode();
     let reply = super::session::member_op(
         &group.host_node_id,
-        &parts.root,
-        parts.store,
+        super::session::MemberContext { root: &parts.root, store: parts.store },
         group.group_id,
         "submit",
         &envelope,
@@ -495,12 +494,6 @@ fn drop_roster(parts: &Parts<'_>, group_id: &[u8; 32], p: &[u8; 32]) -> Result<(
     let rows = parts.store.roster(group_id)?;
     let kept = rows.into_iter().filter(|row| row.p != *p).collect::<Vec<_>>();
     parts.store.put_roster(group_id, &kept)
-}
-
-fn anchor_of(credential: &[u8]) -> Result<String, SdkError> {
-    let mut dec = ramflux_crypto::large_group::LgReader::new(credential);
-    let raw = super::host::read_var(&mut dec, 256)?;
-    String::from_utf8(raw.to_vec()).map_err(|_| fail("bad_request", "anchor"))
 }
 
 fn receipt_seq(bytes: &[u8]) -> Result<u64, SdkError> {
