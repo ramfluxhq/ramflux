@@ -29,7 +29,8 @@ impl RamfluxClient {
         content: &g::Content,
         conversation: &str,
     ) -> Result<(), SdkError> {
-        let local = self.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?;
+        let local = self.owned_device_identity()?;
+        let principal = self.direct_local_principal()?;
         match content.value.as_ref() {
             Some(g::content::Value::Message(value)) if value.erasure_nonce.is_empty() => {
                 Self::attachment_message_content(&value.text, &value.media)?;
@@ -55,7 +56,7 @@ impl RamfluxClient {
                 if carrier.conversation_id != conversation {
                     return Err(refused("Surface conversation mismatch"));
                 }
-                self.verify_surface_carrier(&carrier, &local.principal_id, &local.device_id)?;
+                self.verify_surface_carrier(&carrier, &principal, local.device_id())?;
                 Ok(())
             }
             Some(g::content::Value::Task(task)) => {
@@ -64,12 +65,12 @@ impl RamfluxClient {
                 };
                 let carrier = super::task::carrier::Carrier::from_generated(value)?;
                 if carrier.conversation_id != conversation
-                    || carrier.principal_id != local.principal_id
-                    || carrier.device_id != local.device_id
+                    || carrier.principal_id != principal
+                    || carrier.device_id != local.device_id()
                 {
                     return Err(refused("Task source or conversation mismatch"));
                 }
-                carrier.verify(&self.task_signer_key(&local.principal_id, &local.device_id)?)?;
+                carrier.verify(&self.task_signer_key(&principal, local.device_id())?)?;
                 Ok(())
             }
             _ => Err(refused(
@@ -154,7 +155,7 @@ impl RamfluxClient {
                 "ramflux.sdk.message-send.operation.v1",
                 &ramflux_protocol::canonical_json_bytes(&(
                     own.storage_key(),
-                    self.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?.device_epoch,
+                    self.device_epoch_of(own)?,
                     &message.conversation_id,
                     &message.message_id,
                 ))?,
@@ -197,11 +198,11 @@ impl RamfluxClient {
         }
         let peer = self.device_identity(&Self::qualified_recipient(message)?)?;
         let record = self.trusted_device(HeadUse::NewAuthorization, &peer)?;
-        let principal = record
+        let peer_principal = record
             .get("principal_id")
             .and_then(serde_json::Value::as_str)
             .ok_or_else(|| refused("recipient principal missing"))?;
-        let local = self.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?;
+        let principal = self.direct_local_principal()?;
         // Bind local UI context from the verified recipient before own-history capture.
         // This grants no contact consent or peer authority.
         db.persist_client_record(
@@ -209,7 +210,7 @@ impl RamfluxClient {
             &canonical,
             &serde_json::json!({
                 "id": canonical, "kind":"direct", "group_id":null,
-                "participants":[local.principal_id, principal],
+                "participants":[principal, peer_principal],
                 "participant_roots":[own_anchor, peer_root],
             }),
         )?;

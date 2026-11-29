@@ -143,9 +143,16 @@ pub(in crate::bus) async fn send_account(
     else {
         return Err(invalid("conversation absent", "conversation_absent"));
     };
-    let local = account.client.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?;
-    let principal = local.principal_id.clone();
-    let sender = local.device_id.clone();
+    let principal = account.client.direct_local_principal()?;
+    let sender = account.client.owned_device_identity()?.device_id().to_owned();
+    if account.client.account_db()?.message_is_deleted(&message_id)? {
+        return Err(crate::bindings::AdapterError::new(
+            crate::bindings::GeneratedErrorCode::TargetDeleted,
+            "pending conversation send was deleted",
+        )
+        .into());
+    }
+    reserve_intent(&account.client, operation, &request.body)?;
     match super::conversation_security::prepare_dm(
         account,
         &intent.conversation_id,
@@ -157,10 +164,15 @@ pub(in crate::bus) async fn send_account(
     {
         super::conversation_security::PreparedSend::Ready => {}
         super::conversation_security::PreparedSend::Held { reason } => {
+            super::conversation_pending::queue(
+                &account.client,
+                request,
+                &message_id,
+                &intent.conversation_id,
+            )?;
             return Ok(held_delivery(&message_id, &intent.conversation_id, reason));
         }
     }
-    reserve_intent(&account.client, operation, &request.body)?;
     let sending = Sending {
         operation,
         message_id: &message_id,
@@ -195,6 +207,7 @@ pub(in crate::bus) async fn send_account(
         deliveries.iter().all(|delivery| delivery.get("state") == Some(&json!("submitted")));
     if submitted {
         complete_intent(&account.client, operation)?;
+        super::conversation_pending::complete(&account.client, operation, &intent.conversation_id)?;
     }
     let event_id =
         deliveries.iter().find_map(|delivery| delivery.get("message_id").and_then(Value::as_str));
@@ -204,6 +217,9 @@ pub(in crate::bus) async fn send_account(
         .any(|id| Some(id) != event_id)
     {
         return Err(SdkError::ReplayMismatch);
+    }
+    if !submitted {
+        super::conversation_pending::bind_delivery(&account.client, operation, event_id)?;
     }
     if submitted && !intent.prepares.is_empty() {
         // The actual message id exists only now; every record the importer reads is keyed by it.

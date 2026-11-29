@@ -285,11 +285,7 @@ pub(crate) fn gate_mutation(
     else {
         return Ok(());
     };
-    let Some(principal) =
-        account.client.device_branch.as_ref().map(|branch| branch.principal_id.clone())
-    else {
-        return Ok(());
-    };
+    let principal = account.client.direct_local_principal()?;
     let Some(anchor) = direct_peer_anchor(&account.client, &thread, &principal)? else {
         return Ok(());
     };
@@ -354,6 +350,15 @@ fn pending_reason(client: &RamfluxClient, conversation: &str) -> Result<Option<S
         }
     }
     Ok(None)
+}
+
+pub(super) fn complete_pending_send(
+    client: &RamfluxClient,
+    conversation: &str,
+    operation: &str,
+) -> Result<(), SdkError> {
+    client.account_db()?.remove_actor_state(&queue_key(conversation, operation))?;
+    Ok(())
 }
 
 fn remember_scope(client: &RamfluxClient, scope: &Scope, now: u64) -> Result<(), SdkError> {
@@ -573,7 +578,7 @@ fn take_recovery_marker(root: &Path, account_id: &str) -> bool {
     std::fs::remove_file(path).is_ok()
 }
 
-/// Note a stranger Welcome seen before routed decode. Open accounts join immediately.
+/// Note a stranger Welcome seen before routed decode; consent gates its installation.
 fn note_stranger_welcome_client(
     client: &RamfluxClient,
     welcome: &[u8],
@@ -644,7 +649,7 @@ fn join_welcome(
                     roots.iter().find(|root| **root != own).ok_or(SdkError::IdentityRootMissing)?;
                 if !from_own
                     && !client.friend_link_peer_is_accepted(peer)?
-                    && client.contact_request_policy()?.as_str() != "open"
+                    && client.contact_request_policy()?.as_str() != "auto_accept"
                 {
                     return Err(SdkError::NetworkingPending);
                 }
@@ -1254,11 +1259,7 @@ pub(crate) fn view(client: &RamfluxClient, request: &LocalBusFrame) -> Result<Va
     let Some(thread) = client.account_db()?.client_record("conversation", conversation)? else {
         return Err(SdkError::LocalBus("conversation absent".into()));
     };
-    let principal = client
-        .device_branch
-        .as_ref()
-        .map(|branch| branch.principal_id.clone())
-        .ok_or(SdkError::IdentityRootMissing)?;
+    let principal = client.direct_local_principal()?;
     let Some(anchor) = direct_peer_anchor(client, &thread, &principal)? else {
         return Ok(security_view(&ViewInput {
             phase: "ok",
@@ -1644,7 +1645,7 @@ fn note_recovery_if_marked(account: &LocalBusAccountState) {
 }
 
 fn drain_admitted_strangers(client: &RamfluxClient) -> Result<(), SdkError> {
-    let open = client.contact_request_policy()?.as_str() == "open";
+    let automatic = client.contact_request_policy()?.as_str() == "auto_accept";
     let own = client.own_account_anchor()?;
     let db = client.account_db()?;
     db.expire_actor_states(STRANGER_PREFIX, now_unix_timestamp())?;
@@ -1662,7 +1663,7 @@ fn drain_admitted_strangers(client: &RamfluxClient) -> Result<(), SdkError> {
         // Consent can become accepted after the receive owner stored the Welcome.
         // Skip unaccepted peers before staging a join; join_welcome rechecks admission
         // inside the same transaction that installs the group.
-        if !open && !row.from_own {
+        if !automatic && !row.from_own {
             let Some(peer) = row.peers.iter().find(|peer| **peer != own) else {
                 continue;
             };
@@ -1710,7 +1711,8 @@ pub(crate) async fn on_unlock(account: &mut LocalBusAccountState) -> Result<(), 
     match tick {
         Err(error) if order::is_not_yet_available(&error) => Ok(()),
         other => other,
-    }
+    }?;
+    Box::pin(super::conversation_pending::drain(account)).await
 }
 
 #[cfg(test)]
