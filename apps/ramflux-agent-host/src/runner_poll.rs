@@ -42,8 +42,15 @@ impl<E: EngineProvider> AgentHost<E> {
         }
         self.recover_pending(bus).await?;
         let seq = self.state.cursor.unwrap_or(0);
-        let provider_events = if jobs { self.engine.poll(now_ms).await? } else { Vec::new() };
+        let provider_events = if jobs {
+            self.engine.poll(now_ms).await?
+        } else if self.engine.has_parked_submit() {
+            self.engine.poll_parked(now_ms).await?
+        } else {
+            Vec::new()
+        };
         self.save_engine_state_if_changed()?;
+        self.commit_submission_seqs()?;
         self.handle_engine_events(bus, provider_events, seq, now_ms).await?;
         let approval_events = self.drive_approvals(bus, now_ms).await?;
         self.handle_engine_events(bus, approval_events, seq, now_ms).await?;

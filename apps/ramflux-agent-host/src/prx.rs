@@ -26,6 +26,7 @@ const UNAVAILABLE_LOG_WINDOW_SECONDS: u64 = 60;
 const MAX_ERASE_RECEIPTS: usize = 128;
 
 mod flows;
+mod submit_retry;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -75,6 +76,9 @@ enum PrxCompleted {
 struct PrxState {
     sessions: BTreeMap<String, String>,
     jobs: BTreeMap<String, PrxJob>,
+    /// Inbound turns whose submit has not been accepted yet.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    submissions: BTreeMap<String, submit_retry::PrxSubmission>,
     #[serde(default)]
     completed: BTreeMap<String, PrxCompleted>,
     #[serde(default)]
@@ -133,6 +137,8 @@ pub struct PrxEngine {
     token_file: PathBuf,
     request_timeout_s: u64,
     prx_agent: Option<String>,
+    /// Bus sequences released by a parked submit since the runner last took them.
+    committed_seqs: Vec<u64>,
 }
 
 impl PrxEngine {
@@ -183,6 +189,7 @@ impl PrxEngine {
             token_file: config.token_file.clone(),
             request_timeout_s: config.request_timeout_s,
             prx_agent: config.agent_name.clone(),
+            committed_seqs: Vec::new(),
         })
     }
 
@@ -585,6 +592,26 @@ impl EngineProvider for PrxEngine {
         self.state.jobs.contains_key(conversation_id)
             || self.state.pending.contains_key(conversation_id)
             || self.state.completed.contains_key(conversation_id)
+            || self.state.submissions.contains_key(conversation_id)
+    }
+    fn inbound_disposition(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+    ) -> crate::engine::InboundDisposition {
+        submit_retry::disposition(self, conversation_id, message_id)
+    }
+    fn bind_submission_seq(&mut self, conversation_id: &str, message_id: &str, seq: u64) {
+        submit_retry::bind(self, conversation_id, message_id, seq);
+    }
+    fn cursor_held(&self, seq: u64) -> bool {
+        submit_retry::cursor_held(self, seq)
+    }
+    fn defer_while_held(&self, seq: u64) -> bool {
+        submit_retry::defer_while_held(self, seq)
+    }
+    fn take_committed_seqs(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.committed_seqs)
     }
     fn intents(&mut self, _input: &crate::ConversationInput<'_>) -> Result<Vec<Intent>> {
         Ok(Vec::new())
@@ -595,50 +622,64 @@ impl EngineProvider for PrxEngine {
         input: EngineInput<'a>,
         now_ms: u64,
     ) -> Result<Vec<EngineEvent>> {
-        if self.is_busy(input.conversation.conversation_id)
+        let conversation_id = input.conversation.conversation_id;
+        let message_id = input.conversation.message_id;
+        if submit_retry::disposition(self, conversation_id, message_id)
+            == crate::engine::InboundDisposition::Parked
+        {
+            return submit_retry::drive(self, conversation_id, now_ms).await;
+        }
+        if self.is_busy(conversation_id)
             || self.active_conversations().iter().filter(|id| self.is_busy(id)).count()
                 >= self.max_pending_turns
         {
-            return Ok(vec![failure(
-                input.conversation.conversation_id,
-                input.conversation.message_id,
-                EngineFailure::Busy,
-            )]);
+            return Ok(vec![failure(conversation_id, message_id, EngineFailure::Busy)]);
         }
         match self.submit_message(&input, now_ms).await {
             Ok(()) => Ok(vec![EngineEvent::Intents {
-                conversation_id: input.conversation.conversation_id.to_owned(),
-                message_id: input.conversation.message_id.to_owned(),
+                conversation_id: conversation_id.to_owned(),
+                message_id: message_id.to_owned(),
                 intents: Vec::new(),
             }]),
-            Err(HttpFailure::Unavailable) => {
+            Err(HttpFailure::Unavailable | HttpFailure::Timeout) => {
                 self.note_unavailable();
-                Ok(Vec::new())
+                match submit_retry::remember(self, &input, now_ms) {
+                    submit_retry::Parked::Held => Ok(Vec::new()),
+                    submit_retry::Parked::Full => {
+                        Ok(vec![failure(conversation_id, message_id, EngineFailure::Busy)])
+                    }
+                    submit_retry::Parked::Oversized => {
+                        Ok(vec![failure(conversation_id, message_id, EngineFailure::Rejected)])
+                    }
+                }
             }
-            Err(HttpFailure::Admission(reason)) => Ok(vec![EngineEvent::VisibleFailure {
-                conversation_id: input.conversation.conversation_id.to_owned(),
-                message_id: input.conversation.message_id.to_owned(),
-                reason,
-            }]),
+            Err(HttpFailure::Admission(reason)) => {
+                Ok(vec![failure(conversation_id, message_id, reason)])
+            }
             Err(HttpFailure::RateLimited { retry_after_secs }) => {
                 Err(Error::RateLimited { retry_after_ms: retry_after_secs.saturating_mul(1000) })
             }
-            Err(error @ (HttpFailure::Timeout | HttpFailure::Rejected | HttpFailure::Invalid)) => {
-                Ok(vec![EngineEvent::VisibleFailure {
-                    conversation_id: input.conversation.conversation_id.to_owned(),
-                    message_id: input.conversation.message_id.to_owned(),
-                    reason: if matches!(error, HttpFailure::Timeout) {
-                        EngineFailure::RequestTimeout
-                    } else {
-                        EngineFailure::Rejected
-                    },
-                }])
+            Err(HttpFailure::Rejected | HttpFailure::Invalid) => {
+                Ok(vec![failure(conversation_id, message_id, EngineFailure::Rejected)])
             }
         }
     }
 
     fn job_poll_ready(&self) -> bool {
         self.next_job_poll.is_none_or(|at| Instant::now() >= at)
+    }
+    fn has_parked_submit(&self) -> bool {
+        !self.state.submissions.is_empty()
+    }
+    async fn poll_parked(&mut self, now_ms: u64) -> Result<Vec<EngineEvent>> {
+        let mut events = self
+            .state
+            .completed
+            .iter()
+            .map(|(conversation, completed)| completed.event(conversation))
+            .collect::<Vec<_>>();
+        events.extend(submit_retry::poll_due(self, now_ms).await?);
+        Ok(events)
     }
 
     async fn poll(&mut self, now_ms: u64) -> Result<Vec<EngineEvent>> {
@@ -648,6 +689,7 @@ impl EngineProvider for PrxEngine {
             .iter()
             .map(|(conversation, completed)| completed.event(conversation))
             .collect::<Vec<_>>();
+        events.extend(submit_retry::poll_due(self, now_ms).await?);
         self.note_job_poll();
         let jobs = self
             .state
@@ -737,6 +779,7 @@ impl EngineProvider for PrxEngine {
             self.post_run_cancel(&session, &job.run_id).await;
         }
         self.revoke_pending(conversation_id).await;
+        self.state.submissions.remove(conversation_id);
         self.state.completed.remove(conversation_id);
         self.state.sessions.remove(conversation_id);
         Ok(())
@@ -763,6 +806,7 @@ impl EngineProvider for PrxEngine {
             || self.state.jobs.len() > self.max_pending_turns
             || self.state.completed.len() > self.max_pending_turns
             || self.state.pending.len() > self.max_pending_turns
+            || !submit_retry::submissions_valid(self)
             || self.state.history_erased.len() > MAX_ERASE_RECEIPTS
             || self.state.history_erased.iter().any(|(id, rows)| {
                 !valid_id(id) || rows.len() > 64 || rows.iter().any(|row| !stored_history_ok(row))
@@ -804,6 +848,7 @@ impl EngineProvider for PrxEngine {
             .chain(self.state.jobs.keys())
             .chain(self.state.completed.keys())
             .chain(self.state.pending.keys())
+            .chain(self.state.submissions.keys())
             .cloned()
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
@@ -876,6 +921,15 @@ impl PrxCompleted {
                 message_id: message_id.clone(),
                 intents: Vec::new(),
             },
+        }
+    }
+
+    fn message_id(&self) -> &str {
+        match self {
+            Self::Reply { message_id, .. }
+            | Self::Approval { message_id, .. }
+            | Self::Failure { message_id, .. }
+            | Self::Silent { message_id } => message_id,
         }
     }
 
@@ -1044,8 +1098,9 @@ fn turn_body(
     agent: Option<&str>,
 ) -> std::result::Result<Value, HttpFailure> {
     let visible = context_message(input);
+    let client_message_id = wire_message_id(input.conversation.message_id);
     let Some(agent) = agent else {
-        return Ok(json!({ "message": visible }));
+        return Ok(json!({ "client_message_id": client_message_id, "message": visible }));
     };
     let Ok(name) = ramflux_prx_client::AgentName::parse(agent) else {
         return Err(HttpFailure::Rejected);
@@ -1055,7 +1110,7 @@ fn turn_body(
     }
     let kind = if input.chat_kind == "group" { "group" } else { "dm" };
     Ok(json!({
-        "client_message_id": wire_message_id(input.conversation.message_id),
+        "client_message_id": client_message_id,
         "agent": name.as_str(),
         "deliver": "turn",
         "message": visible,
