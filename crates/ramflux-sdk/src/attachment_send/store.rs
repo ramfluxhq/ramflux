@@ -188,7 +188,10 @@ impl Store {
         if row.generation != generation {
             return Err(Refusal::new(CODE_STALE_GENERATION));
         }
-        row.phase = if matches!(row.phase, Phase::Committed | Phase::Granted | Phase::Admitted) {
+        row.phase = if matches!(
+            row.phase,
+            Phase::Committed | Phase::Granted | Phase::Admitted | Phase::Cleaning
+        ) {
             Phase::Cleaning
         } else {
             Phase::Fenced

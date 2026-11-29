@@ -13,7 +13,6 @@
     allow(dead_code, reason = "bind/sweep/subset callers are wired by the send path")
 )]
 
-use prost::Message as _;
 use ramflux_protocol::large_attachment::AttachmentRegistrationReceipt;
 use ramflux_protocol::message::MediaRef;
 use ramflux_storage::{AccountDb, AccountIndex, ObjectReferenceAdmission, ObjectReferenceOwner};
@@ -36,6 +35,8 @@ use super::meta::{Phase, Row};
 use super::owner_wire::{decode_hex, encode_hex};
 use super::plane::{Plane, RetireCall};
 use super::store::Store;
+
+pub(crate) mod cancelled;
 
 /// Per-message record of what was bound and what the source has retired.
 const GRANTS: &str = "attachment-grants";
@@ -216,10 +217,10 @@ pub(crate) fn retire_grants(
     deliver(ctx, plane, source, now)
 }
 
-/// A cancel after Commit: retires every registered grant of an unadmitted prepare. The local
-/// key was already wiped by the cancel itself.
+/// Queue every durable owner-signed grant of a cancelled prepare, including interrupted
+/// wrapping and already admitted messages. The local key was wiped by the cancel itself.
 /// # Errors
-/// As [`retire_grants`]. A prepare with no stored media entry has no grant to retire.
+/// As [`retire_grants`]. Uncertain registrations remain pending until source ACK or expiry.
 pub(crate) fn cancel_registered(
     ctx: &RetireCtx<'_>,
     plane: Option<&dyn Plane>,
@@ -227,21 +228,8 @@ pub(crate) fn cancel_registered(
     source: &Source<'_>,
     now: u64,
 ) -> Result<Delivery, SdkError> {
-    let Ok(stored) = ctx.store.read_named(prepare_id, "media.bin") else {
-        return Ok(Delivery::default());
-    };
-    let media =
-        MediaRef::decode(stored.as_slice()).map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?;
-    let message_id = format!("unadmitted:{prepare_id}");
-    let files = [Sent { prepare_id, media: &media }];
-    let ids = grant_ids(&media)?;
-    retire_grants(
-        ctx,
-        plane,
-        &Subset { message_id: &message_id, files: &files, only: &ids },
-        source,
-        now,
-    )
+    cancelled::queue(ctx, prepare_id, source, now)?;
+    deliver(ctx, plane, source, now)
 }
 
 /// Revokes a sent message. The retirement intent and the terminal tombstone are durable before
@@ -539,14 +527,24 @@ pub(crate) fn settle(
         return Ok(());
     };
     if parsed.state == "retired" {
-        let message = ctx.db.native_reference_message(&request.reference_id)?;
-        outbox.apply_authenticated_response(
-            request,
-            &retirement_source,
-            RetirementDeliveryStatus::Retired,
-        )?;
-        if let Some(message) = message {
-            note_retired(ctx, &message, &request.grant_id, parsed.object_erased)?;
+        // The ACK may reclaim the outbox row. Commit its per-prepare confirmation in the
+        // same transaction so a crash cannot strand a cancellation as pending forever.
+        let record = ctx.db.write_transaction(|| {
+            let message = ctx.db.native_reference_message(&request.reference_id)?;
+            outbox.apply_authenticated_response(
+                request,
+                &retirement_source,
+                RetirementDeliveryStatus::Retired,
+            )?;
+            match message {
+                Some(message) => {
+                    note_retired(ctx, &message, &request.grant_id, parsed.object_erased)
+                }
+                None => Ok(None),
+            }
+        })?;
+        if let Some(record) = record {
+            finish(ctx, &record)?;
         }
         out.retired = out.retired.saturating_add(1);
     } else {
@@ -565,9 +563,9 @@ fn note_retired(
     message_id: &str,
     grant_id: &[u8; 32],
     erased: bool,
-) -> Result<(), SdkError> {
+) -> Result<Option<MessageRecord>, SdkError> {
     let Some(mut record) = load_record(ctx.db, message_id)? else {
-        return Ok(());
+        return Ok(None);
     };
     let id = encode_hex(grant_id);
     for file in &mut record.files {
@@ -579,7 +577,7 @@ fn note_retired(
         }
     }
     save_record(ctx.db, &record)?;
-    finish(ctx, &record)
+    Ok(Some(record))
 }
 
 /// ACK cleanup: once every grant of the message is retired, the capabilities kept for
@@ -625,10 +623,6 @@ fn identity(media: &MediaRef) -> Result<(String, String), Refusal> {
     let manifest = media.large_manifest.as_ref().ok_or(Refusal::new(CODE_LAYOUT_INVALID))?;
     let relay = hash32(&manifest.manifest_id)?;
     Ok((encode_hex(&object), encode_hex(&relay)))
-}
-
-fn grant_ids(media: &MediaRef) -> Result<Vec<[u8; 32]>, Refusal> {
-    media.key_slots.iter().map(|slot| hash32(&slot.grant_id)).collect()
 }
 
 fn reference_hash(

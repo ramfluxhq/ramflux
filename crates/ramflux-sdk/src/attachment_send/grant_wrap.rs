@@ -108,9 +108,10 @@ pub(crate) fn wrap(input: &WrapInput<'_>) -> Result<Wrapped, Refusal> {
 /// # Errors
 /// Returns `seal_failed` when the file is unreadable.
 pub(crate) fn load(store: &Store, prepare_id: &str) -> Result<Vec<GrantRecord>, Refusal> {
-    match store.read_named(prepare_id, GRANTS) {
+    match std::fs::read(store.dir(prepare_id).join(GRANTS)) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| Refusal::new(CODE_SEAL_FAILED)),
-        Err(_) => Ok(Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(_) => Err(Refusal::new(CODE_SEAL_FAILED)),
     }
 }
 

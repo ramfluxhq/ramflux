@@ -122,7 +122,14 @@ impl RamfluxClient {
             message.recipient_principal_commitment.as_deref().unwrap_or(""),
             Some(federation.target_node_id.as_str()),
         )?;
-        bounded_submit(engine, federation, home.as_deref(), envelope, timeout).await
+        crate::attachment_send::send_reconcile::delivery(self, message, None)?;
+        let sent = bounded_submit(engine, federation, home.as_deref(), envelope, timeout).await;
+        crate::attachment_send::send_reconcile::delivery(
+            self,
+            message,
+            Some(sent.as_ref().map(|_| ())),
+        )?;
+        sent
     }
 }
 

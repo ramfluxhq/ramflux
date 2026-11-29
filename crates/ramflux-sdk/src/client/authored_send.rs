@@ -3,6 +3,7 @@
 
 //! One durable identity and private revision per local send operation, before recipient fan-out.
 use super::identity_authority::HeadUse;
+use crate::attachment_send::send_reconcile;
 use crate::{GatewayDirectMessage, RamfluxClient, SdkError};
 use prost::Message as _;
 use ramflux_protocol::message as g;
@@ -277,6 +278,7 @@ impl RamfluxClient {
         let (own, own_only, required_layer) =
             self.validate_authored_source(message, group, content)?;
         let (operation, transport) = self.authored_operation_keys(message, group, &own)?;
+        let send_token = message.message_id.clone();
         let db = self.account_db()?;
         db.write_transaction(|| {
             if group.is_none() {
@@ -304,6 +306,7 @@ impl RamfluxClient {
                 if &retained != content {
                     return Err(SdkError::ReplayMismatch);
                 }
+                send_reconcile::bind_identity(self, &send_token, &id, &message.conversation_id)?;
                 message.message_id.clone_from(&id);
                 self.refresh_expired_receipt_transport(message, &mut prepared, content, &id)?;
                 message.created_at = prepared.created_at;
@@ -359,17 +362,25 @@ impl RamfluxClient {
                 ttl: message.ttl,
                 envelope_ids: [(transport.clone(), message.envelope_id.clone())].into(),
             };
-            // The alias contains no payload fingerprint. The exact bytes are erased with
-            // their message, while the alias prevents resurrection by operation-token reuse.
-            let owner = Self::prepared_message_owner(content, &id);
-            db.persist_message_actor_state(
-                &owner,
-                &format!("message-send/prepared/{id}"),
-                &prepared,
-            )?;
-            db.persist_actor_state(&operation, &id)?;
+            self.persist_authored_prepared(&operation, &id, content, &prepared)?;
+            send_reconcile::bind_identity(self, &send_token, &id, &message.conversation_id)?;
             Ok(prepared)
         })
+    }
+
+    fn persist_authored_prepared(
+        &self,
+        operation: &str,
+        id: &str,
+        content: &g::Content,
+        prepared: &PreparedMessage,
+    ) -> Result<(), SdkError> {
+        let db = self.account_db()?;
+        // The alias prevents resurrection after private revision bytes have been erased.
+        let owner = Self::prepared_message_owner(content, id);
+        db.persist_message_actor_state(&owner, &format!("message-send/prepared/{id}"), prepared)?;
+        db.persist_actor_state(operation, &id)?;
+        Ok(())
     }
 
     /// A receipt keeps its logical identity (content, id, envelope id) across retries. Only its
