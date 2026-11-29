@@ -66,7 +66,9 @@ impl RamfluxClient {
     pub(crate) fn stage_block_decisions(&self, now: i64) -> Result<(), SdkError> {
         let (scope, body) = self.block_set_body()?;
         let id = ramflux_protocol::hash_base64url(SEND_DOMAIN, &body);
-        own_device_copy::stage(
+        // One unsealed broadcast carries the latest full set. History restore applies a
+        // tombstone per link; queueing each republication exhausts the own-device retry cap.
+        own_device_copy::stage_coalesced(
             self,
             OwnMessageInput {
                 payload_kind: OwnPayloadKind::Control,

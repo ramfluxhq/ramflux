@@ -668,7 +668,7 @@ fn synthetic_feeder(
         if feed.authorization.lock().admitted_video() {
             let request = lock_control(feed.control).peer_request();
             let answer = request != applied;
-            let idr = answer || index % IDR_EVERY == 0;
+            let idr = answer || index.is_multiple_of(IDR_EVERY);
             let au = access_unit(index, idr);
             let queued = submit_video_on(feed.authorization, feed.control, out, shared, &au)
                 .is_ok_and(|outcome| outcome.queued);

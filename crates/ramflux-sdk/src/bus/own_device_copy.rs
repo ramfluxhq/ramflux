@@ -81,6 +81,43 @@ pub(crate) fn stage(
 ) -> Result<(), SdkError> {
     stage_inner(client, input, owner_record, false, None)
 }
+
+/// Queues `input`, replacing any older unsealed broadcast in the same conversation.
+/// A sealed or single-device copy stays queued so an in-flight packet is not rewritten.
+/// # Errors
+/// Same as [`stage`].
+pub(crate) fn stage_coalesced(
+    client: &RamfluxClient,
+    input: OwnMessageInput<'_>,
+    owner_record: Option<(&str, &str)>,
+) -> Result<(), SdkError> {
+    let encoded = ramflux_protocol::encode_base64url(input.body);
+    let db = client.account_db()?;
+    let keys = db.actor_state_keys(PREFIX)?;
+    let mut current = false;
+    db.join_write(|| {
+        for key in &keys {
+            let Some(work) = db.load_actor_state::<Work>(key)? else { continue };
+            if work.intent.conversation != input.conversation
+                || work.audience.is_some()
+                || sealed(&work)
+            {
+                continue;
+            }
+            if work.intent.body == encoded {
+                current = true;
+                continue;
+            }
+            db.remove_actor_state(key)?;
+            db.remove_actor_state(&format!("own-device/status/{}", work.intent.copy_id))?;
+        }
+        Ok::<(), SdkError>(())
+    })?;
+    if current {
+        return Ok(());
+    }
+    stage(client, input, owner_record)
+}
 pub(crate) fn stage_to(
     client: &RamfluxClient,
     input: OwnMessageInput<'_>,

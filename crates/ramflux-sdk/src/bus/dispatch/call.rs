@@ -26,6 +26,12 @@ pub(crate) async fn dispatch(
     let account_id = request_account_id(request)?;
     let account = local_bus_account_mut(state, account_id)?;
     recover(account)?;
+    // External one-shot key export. The in-process `call.media.*` prefix must not swallow it.
+    if request.method == "call.media.session" {
+        let id = required(&request.body, "call_id")?;
+        let _: LocalBusCallHangupRequest = serde_json::from_value(request.body.clone())?;
+        return media(account, id);
+    }
     if request.method.starts_with("call.media.") {
         return call_media::dispatch(account, request);
     }
@@ -37,10 +43,6 @@ pub(crate) async fn dispatch(
         return invite(account, request, now).await;
     }
     let id = required(&request.body, "call_id")?;
-    if request.method == "call.media.session" {
-        let _: LocalBusCallHangupRequest = serde_json::from_value(request.body.clone())?;
-        return media(account, id);
-    }
     let video_accept = if request.method == "call.answer" {
         let answer: LocalBusCallAnswerRequest = serde_json::from_value(request.body.clone())?;
         answer.video
