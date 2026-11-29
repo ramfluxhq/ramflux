@@ -75,7 +75,7 @@ impl LargeGroupHost {
             }
             let mut head = cx.head(&gid)?;
             head.require_active()?;
-            Cx::check_prefix(&gid, &head, env)?;
+            cx.check_prefix(&gid, &head, env)?;
             if env.header.epoch != head.epoch {
                 return Err(LgRefusal::Stale { epoch: head.epoch });
             }
@@ -134,7 +134,12 @@ impl LargeGroupHost {
 }
 
 impl Cx<'_> {
-    pub(super) fn check_prefix(gid: &[u8; 32], head: &HeadRow, env: &Envelope) -> LgResult<()> {
+    pub(super) fn check_prefix(
+        &self,
+        gid: &[u8; 32],
+        head: &HeadRow,
+        env: &Envelope,
+    ) -> LgResult<()> {
         if env.header.authority_hash != head.authority_hash
             || env.header.ban_set_hash != self.ban_set_hash(gid)?
         {
