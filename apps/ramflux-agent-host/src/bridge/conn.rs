@@ -134,7 +134,8 @@ async fn session(
     let authorization = match config.authorization {
         BridgeAuthorization::Full => "full",
     };
-    request(&mut writer, number, &mut pending, "bridge.hello", json!({"protocol_version":"1","agent_account_id":account,"capabilities":["bridge_v1"],"authorization":authorization}), PendingKind::Hello).await?;
+    let object_dir = config.object_dir.to_str().ok_or(Error::Config)?;
+    request(&mut writer, number, &mut pending, "bridge.hello", json!({"protocol_version":"1","agent_account_id":account,"capabilities":["bridge_v1"],"authorization":authorization,"object_dir":object_dir}), PendingKind::Hello).await?;
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {

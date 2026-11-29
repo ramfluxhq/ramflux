@@ -43,11 +43,11 @@ owner and agent accounts are unlocked. No hand-written participant config or cre
 export is required. `rf prx bootstrap --via-bus` attaches a newly installed runtime
 to the participant launcher and existing account actors without restarting rfd.
 Default-state `rf prx bootstrap` also attaches the runtime to the running daemon.
-An explicit `--state-dir` is a standalone install; start rfd with matching runtime flags. PRX must have its
-Ramflux channel enabled and expose named-agent bindings.
+An explicit `--state-dir` is a standalone install; start rfd with matching runtime flags. PRX must derive its bridge instances from enabled named-agent bindings.
 
 rfd writes `<data-root>/custody_accounts/<account-id>/agent_host/config.json` mode 0600 and keeps the
-directory mode 0700. The checkpoint is `state.json` in that directory, also mode 0600.
+directory mode 0700. The managed bridge checkpoint is `bridge-state.json` in that directory, also mode 0600.
+Changing engines uses a fresh provider-bound checkpoint.
 Config contains the bus socket, account ID, checkpoint path and engine settings; it
 contains no passphrase, bearer, signing key or provider key. The daemon reads the
 anchor-derived named agent over the existing HTTP admin client and sets `rf_account_id`
@@ -55,7 +55,8 @@ with that read's `If-Match` revision. It preserves the full persona, policy and 
 Each account connects to `workspace/ramflux/run/<first16_hex_sha256(utf8(account_id))>.sock`
 beside the PRX state directory. Overlong or invalid full socket paths are refused with
 `host_socket_path_refused` and a workspace-shortening diagnostic. It waits for a same-user mode 0600 socket before spawning.
-`engine.bridge.object_dir` is the per-account `agent_host/objects` directory (0700).
+`engine.bridge.object_dir` is the per-account `agent_host/objects` directory (0700),
+passed to PRX in `bridge.hello.object_dir`.
 There is exactly one selected engine per host; managed hosts use the bridge.
 
 Binding probes run asynchronously with a 15-second deadline, at most one per hosted

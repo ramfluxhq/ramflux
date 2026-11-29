@@ -34,6 +34,8 @@ impl BridgeEngine {
             || objects.uid() != rustix::process::geteuid().as_raw()
             || objects.mode() & 0o777 != 0o700
             || !config.object_dir.is_absolute()
+            || config.object_dir.to_str().is_none()
+            || config.socket.to_str().is_none()
             || !config.socket.is_absolute()
             || account.is_empty()
             || account.len() > 256

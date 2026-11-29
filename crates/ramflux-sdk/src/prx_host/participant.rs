@@ -67,12 +67,18 @@ impl Settings {
         })
     }
 
-    fn config(&self, launch: &Launch, socket: &Path, state_file: &Path) -> Value {
-        json!({"socket": socket, "state_file": state_file, "account_id": launch.account,
-            "engine": {"bridge": {"socket": self.bridge_socket(&launch.account), "authorization": "full",
-                "object_dir": state_file.parent().map(|path| path.join("objects"))}},
-            "poll_interval_ms": 250})
+    fn config(&self, launch: &Launch, socket: &Path, state_file: &Path) -> Result<Value, SdkError> {
+        let bridge = self.bridge_socket(&launch.account);
+        let object_dir = state_file.parent().ok_or_else(|| super::refused("host_path_invalid", "state directory"))?.join("objects");
+        Ok(json!({"socket": path_text(socket)?, "state_file": path_text(state_file)?, "account_id": launch.account,
+            "engine": {"bridge": {"socket": path_text(&bridge)?, "authorization": "full",
+                "object_dir": path_text(&object_dir)?}},
+            "poll_interval_ms": 250}))
     }
+}
+
+fn path_text(path: &Path) -> Result<&str, SdkError> {
+    path.to_str().ok_or_else(|| super::refused("host_path_invalid", "host paths must be UTF-8"))
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -270,7 +276,7 @@ impl Host {
             return Err(super::refused("host_socket_unavailable", "bridge socket"));
         }
         let directory = files::directory(root, &self.launch.account)?;
-        let config = settings.config(&self.launch, socket, &directory.join("state.json"));
+        let config = settings.config(&self.launch, socket, &directory.join("bridge-state.json"))?;
         let path = files::write_config(&directory, &config)?;
         let mut command = Command::new(&settings.binary);
         command
