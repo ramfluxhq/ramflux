@@ -7,6 +7,8 @@ pub(crate) mod a2i;
 pub(crate) mod account;
 mod account_backup;
 mod account_ceremony;
+#[cfg(feature = "itest-memory-vault")]
+mod account_itest;
 pub(crate) mod admin;
 pub(crate) mod agent;
 pub(crate) mod attachment;

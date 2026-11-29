@@ -323,6 +323,8 @@ pub enum NotificationDeliveryClass {
     ConferenceWakeNotification,
     /// Push test wake (class `t`). Only the calling device's own non-VoIP routes.
     PushTestNotification,
+    /// Content-free clear wake (class `x`). Lifetime is 3600 s.
+    ClearNotification,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

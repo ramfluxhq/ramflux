@@ -2617,6 +2617,7 @@ pub fn notification_default_ttl(
         ramflux_protocol::NotificationDeliveryClass::AiTaskNotification => 1_800,
         ramflux_protocol::NotificationDeliveryClass::A2uiSurfaceNotification => 600,
         ramflux_protocol::NotificationDeliveryClass::CallWakeNotification => 30,
+        ramflux_protocol::NotificationDeliveryClass::ClearNotification => 3_600,
     }
 }
 
@@ -2642,7 +2643,8 @@ pub fn notification_default_priority(
         }
         ramflux_protocol::NotificationDeliveryClass::UserContentNotification
         | ramflux_protocol::NotificationDeliveryClass::A2uiSurfaceNotification
-        | ramflux_protocol::NotificationDeliveryClass::ConferenceWakeNotification => {
+        | ramflux_protocol::NotificationDeliveryClass::ConferenceWakeNotification
+        | ramflux_protocol::NotificationDeliveryClass::ClearNotification => {
             ramflux_protocol::PushPriority::Normal
         }
     }
@@ -2685,6 +2687,9 @@ pub fn canonical_collapse_key(
         }
         ramflux_protocol::NotificationDeliveryClass::A2uiSurfaceNotification => {
             format!("target:{target_device_id}:surface:{}", encrypted_bucket(wake, "a2ui_surface"))
+        }
+        ramflux_protocol::NotificationDeliveryClass::ClearNotification => {
+            format!("target:{target_device_id}:clear")
         }
     }
 }
