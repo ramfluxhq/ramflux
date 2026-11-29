@@ -39,7 +39,7 @@ async fn parked_contact_retry_is_bounded_and_directory_or_roster_changes_wake_it
             assert!(complete.complete);
             assert_eq!(complete.retry_at, 475);
             // Identical own-directory refreshes must not defeat the parked retry delay.
-            own.persist_identity_directory(&roster)?;
+            own.persist_observed_identity_directory_now(&roster)?;
             assert_eq!(own.stage_contact_backfill_batch_at(474)?, 0);
             assert!(
                 db.load_actor_state::<Backfill>("own-contact/backfill")?
@@ -54,7 +54,7 @@ async fn parked_contact_retry_is_bounded_and_directory_or_roster_changes_wake_it
             let at = match trigger {
                 "schedule" => 475,
                 "directory" => {
-                    own.persist_identity_directory(&manifest)?;
+                    own.persist_observed_identity_directory_now(&manifest)?;
                     200
                 }
                 "roster" => 200,

@@ -117,8 +117,10 @@ impl RamfluxClient {
     }
     fn own_contact_roster(&self) -> Result<Option<(u64, usize, String)>, SdkError> {
         let own = self.read_device_identity()?.ok_or(SdkError::IdentityRootMissing)?;
-        let principal =
-            self.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?.principal_id.as_str();
+        let authority = self
+            .current_custody_authority(own.root_commitment(), crate::custody::network_now()?)?
+            .ok_or(SdkError::IdentityRootMissing)?;
+        let principal = authority.envelope().body.principal_id.as_str();
         self.custody_message_roster(own.root_commitment(), principal)?
             .map(|roster| {
                 Ok((

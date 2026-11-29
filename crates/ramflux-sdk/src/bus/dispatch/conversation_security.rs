@@ -92,6 +92,7 @@ struct PendingSend {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct StrangerWelcome {
     from_own: bool,
+    peers: Vec<String>,
     welcome_b64: String,
     expires_at: i64,
 }
@@ -576,11 +577,12 @@ fn note_stranger_welcome_client(
     client: &RamfluxClient,
     welcome: &[u8],
     from_own: bool,
+    peers: &[String],
 ) -> Result<(), SdkError> {
     if welcome.len() < 4 || welcome.len() > 1024 * 1024 {
         return Ok(());
     }
-    if join_welcome(client, welcome, from_own).is_ok() {
+    if join_welcome(client, welcome, from_own, peers).is_ok() {
         return Ok(());
     }
     let db = client.account_db()?;
@@ -599,6 +601,7 @@ fn note_stranger_welcome_client(
         &key,
         &StrangerWelcome {
             from_own,
+            peers: peers.to_vec(),
             welcome_b64: ramflux_protocol::encode_base64url(welcome),
             expires_at: later(now_u64(), STRANGER_TTL),
         },
@@ -606,12 +609,26 @@ fn note_stranger_welcome_client(
     Ok(())
 }
 
-fn join_welcome(client: &RamfluxClient, welcome: &[u8], from_own: bool) -> Result<(), SdkError> {
+fn join_welcome(
+    client: &RamfluxClient,
+    welcome: &[u8],
+    from_own: bool,
+    peers: &[String],
+) -> Result<(), SdkError> {
     client.account_db()?.write_transaction(|| {
-        let runtime = crate::mls::MlsRuntime::open_for(client, &[])?;
-        let joined =
-            runtime.mls().join(welcome)?.commit_plain().map_err(ramflux_mls::MlsError::from)?;
         let own = client.own_account_anchor()?;
+        let peer = peers.iter().find(|root| **root != own);
+        let expected = match peer {
+            Some(peer) => ramflux_mls::ExpectedPrincipals::dm(&own, peer)?,
+            None => ramflux_mls::ExpectedPrincipals::own(&own),
+        };
+        let roots: Vec<&str> = peers.iter().map(String::as_str).collect();
+        let runtime = crate::mls::MlsRuntime::open_for(client, &roots)?;
+        let joined = runtime
+            .mls()
+            .join_expecting(welcome, &expected)?
+            .commit_plain()
+            .map_err(ramflux_mls::MlsError::from)?;
         let roots: std::collections::BTreeSet<_> =
             joined.members.iter().filter_map(|member| member.root_commitment.as_deref()).collect();
         if !roots.contains(own.as_str()) {
@@ -640,6 +657,41 @@ fn join_welcome(client: &RamfluxClient, welcome: &[u8], from_own: bool) -> Resul
 pub(crate) struct PreparedWelcome {
     pub bytes: Vec<u8>,
     pub from_own: bool,
+    pub peers: Vec<String>,
+}
+
+/// Discover at most two DM/self authorities through the MLS verifier's typed refresh request.
+/// Dropping a staged join consumes no KeyPackage or group state.
+async fn welcome_peers(
+    client: &RamfluxClient,
+    engine: &impl crate::gateway::access::GatewaySessionAccess,
+    bytes: &[u8],
+    sender: &str,
+) -> Result<Vec<String>, SdkError> {
+    let mut peers = vec![sender.to_owned()];
+    let mut refreshed = std::collections::BTreeSet::new();
+    for _ in 0..=2 {
+        let roots: Vec<&str> = peers.iter().map(String::as_str).collect();
+        let runtime = crate::mls::MlsRuntime::open_for(client, &roots)?;
+        let missing = match runtime.mls().join(bytes) {
+            Ok(staged) => {
+                drop(staged);
+                return Ok(peers);
+            }
+            Err(ramflux_mls::MlsError::AuthorityNeeded(root)) => root,
+            Err(error) => return Err(error.into()),
+        };
+        if !refreshed.insert(missing.clone()) || refreshed.len() > 2 {
+            return Err(SdkError::NetworkingPending);
+        }
+        client
+            .cache_verified_device_manifest(engine.config(), &missing, "mls-welcome-peer")
+            .await?;
+        if !peers.contains(&missing) {
+            peers.push(missing);
+        }
+    }
+    Err(SdkError::NetworkingPending)
 }
 
 /// Fetch public sender evidence without joining or consuming Welcome secrets.
@@ -659,7 +711,8 @@ pub(crate) async fn prepare_welcome(
         crate::client::identity_authority::HeadUse::NewAuthorization,
         entry,
     )?;
-    Ok(Some(PreparedWelcome { bytes, from_own: root == client.own_account_anchor()? }))
+    let peers = welcome_peers(client, engine, &bytes, &root).await?;
+    Ok(Some(PreparedWelcome { bytes, from_own: root == client.own_account_anchor()?, peers }))
 }
 
 /// Join or hold the authenticated Welcome inside the receive owner's transaction.
@@ -667,8 +720,9 @@ pub(crate) fn commit_welcome(
     client: &RamfluxClient,
     bytes: &[u8],
     from_own: bool,
+    peers: &[String],
 ) -> Result<(), SdkError> {
-    note_stranger_welcome_client(client, bytes, from_own)
+    note_stranger_welcome_client(client, bytes, from_own, peers)
 }
 
 pub(crate) async fn reconcile_welcomes(
@@ -691,9 +745,9 @@ pub(crate) async fn receive_welcome(
     entry: &GatewayInboxEntry,
 ) -> Result<bool, SdkError> {
     let Some(prepared) = prepare_welcome(client, engine, entry).await? else { return Ok(false) };
-    client
-        .account_db()?
-        .write_transaction(|| commit_welcome(client, &prepared.bytes, prepared.from_own))?;
+    client.account_db()?.write_transaction(|| {
+        commit_welcome(client, &prepared.bytes, prepared.from_own, &prepared.peers)
+    })?;
     note_error(reconcile_welcomes(client, engine).await, "MLS Welcome reconciliation deferred");
     Ok(true)
 }
@@ -709,7 +763,7 @@ pub(crate) fn accept_stranger_welcome(
     };
     let welcome = ramflux_protocol::decode_base64url(&row.welcome_b64)
         .map_err(|_| SdkError::LocalBus("stored welcome is not base64url".into()))?;
-    join_welcome(client, &welcome, row.from_own)?;
+    join_welcome(client, &welcome, row.from_own, &row.peers)?;
     client.account_db()?.remove_actor_state(&key)?;
     Ok(())
 }

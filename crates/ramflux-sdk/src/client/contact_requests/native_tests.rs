@@ -438,6 +438,8 @@ async fn generated_native_contact_keeps_primary_consent_and_one_retry_identity()
     );
     sender.vault.fail.store(false, std::sync::atomic::Ordering::SeqCst);
     // This fixture uses real native pair encryption and source signature; no router is involved.
+    sender.client.persist_observed_identity_directory_now(&target.manifest)?;
+    crate::client::native_test_support::mls::ensure_dm(&sender.client, &target.client, 0)?;
     let entry = request_entry(&sender, &target.manifest).await?;
     let opened =
         target.client.open_routed(&entry, target.client.owned_device_identity()?.device_id())?;

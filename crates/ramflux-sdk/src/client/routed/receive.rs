@@ -68,6 +68,7 @@ pub(crate) enum JoinedW1<'a> {
     Welcome {
         bytes: &'a [u8],
         from_own: bool,
+        peers: &'a [String],
     },
     ContactBootstrap {
         entry: &'a GatewayInboxEntry,
@@ -323,7 +324,11 @@ impl RamfluxClient {
             if JOINING {
                 persist(
                     self,
-                    JoinedW1::Welcome { bytes: &welcome.bytes, from_own: welcome.from_own },
+                    JoinedW1::Welcome {
+                        bytes: &welcome.bytes,
+                        from_own: welcome.from_own,
+                        peers: &welcome.peers,
+                    },
                 )?;
             } else {
                 self.account_db()?.write_transaction(|| {
@@ -331,6 +336,7 @@ impl RamfluxClient {
                         self,
                         &welcome.bytes,
                         welcome.from_own,
+                        &welcome.peers,
                     )
                 })?;
             }

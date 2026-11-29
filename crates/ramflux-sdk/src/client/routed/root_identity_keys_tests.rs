@@ -146,9 +146,9 @@ async fn retired_replay_rows_cannot_replace_current_root_qualified_receipts() ->
     db.persist_actor_state("routed/committed/old-name-digest", &receipt)?;
     db.persist_actor_state("legacy/committed/migrate-id", &"mallory-thread")?;
     assert_eq!(alice.client.committed_direct_context(&entry)?, None);
-    // The unqualified receipt does not become current authority. MLS has no pair
-    // ratchet counter, so removing the seen row lets the same message open again.
-    alice.client.apply_routed_entry(&mut engine, &pool()?, &entry).await?;
+    // Removing projection receipts does not restore consumed MLS message keys.
+    // The unqualified receipt cannot authorize replay of the ciphertext.
+    assert!(alice.client.apply_routed_entry(&mut engine, &pool()?, &entry).await.is_err());
     let db = alice.client.account_db()?;
     assert!(db.actor_state_exists("routed/committed/old-name-digest")?);
     let attack = generated_delivery(&mallory, &alice, "migrate-id", "attack")?.entry;

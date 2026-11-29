@@ -373,3 +373,17 @@ fn kv_error(error: MlsKvError) -> SdkError {
 fn no_identity() -> SdkError {
     SdkError::Mls { code: "no_group", detail: "the fixture has no MLS device identity".to_owned() }
 }
+
+/// Apply the self-group Update that follows a custody-head change in recording fixtures.
+pub(crate) fn update_self(a: &RamfluxClient, b: &RamfluxClient) -> Result<(), SdkError> {
+    let anchor = a.own_account_anchor()?;
+    let scope = Scope::own(&anchor);
+    let left = MlsRuntime::open_for(a, &[])?;
+    let state =
+        ConvStore::new(left.mls().kv()).get(&scope.conversation_id)?.ok_or_else(no_identity)?;
+    let commit = left.mls().update(&state.group_id)?.commit_plain().map_err(kv_error)?;
+    let right = MlsRuntime::open_for(b, &[])?;
+    right.mls().receive(&commit.message)?.commit_plain().map_err(kv_error)?;
+    left.mls().merge_own(&state.group_id)?.commit_plain().map_err(kv_error)?;
+    Ok(())
+}

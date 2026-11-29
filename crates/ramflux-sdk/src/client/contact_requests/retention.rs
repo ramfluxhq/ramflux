@@ -33,8 +33,7 @@ impl RamfluxClient {
         let root = &manifest.principal_commitment;
         let key = format!("{CACHE_PREFIX}{root}");
         if !db.actor_state_exists(&key)?
-            && (self.current_custody_authority(root, crate::custody::network_now()?)?.is_some()
-                || db.actor_state_exists(&format!("identity/manifest-root/{root}"))?)
+            && db.actor_state_exists(&format!("identity/manifest-root/{root}"))?
         {
             return Ok(());
         }

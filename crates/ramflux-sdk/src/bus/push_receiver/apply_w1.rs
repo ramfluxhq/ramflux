@@ -595,10 +595,10 @@ async fn join_routed_w1(
                     cover_or_retire_retry(tx, sequence, false, turn, cover)?;
                     Ok((None, Vec::new()))
                 }
-                crate::client::routed::JoinedW1::Welcome { bytes, from_own } => {
+                crate::client::routed::JoinedW1::Welcome { bytes, from_own, peers } => {
                     tx.require_open_input(sequence)?;
                     crate::bus::dispatch::conversation_security::commit_welcome(
-                        client, bytes, from_own,
+                        client, bytes, from_own, peers,
                     )?;
                     cover_or_retire_retry(tx, sequence, false, turn, cover)?;
                     Ok((None, Vec::new()))

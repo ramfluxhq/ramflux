@@ -173,6 +173,15 @@ fn born_card_state(
     bob: &mut crate::client::native_test_support::Fixture,
     directory: &Directory,
 ) -> Result<LocalBusDaemonState, SdkError> {
+    alice.client.stage_candidate_pins(
+        bob.manifest.custody.as_ref().ok_or_else(|| invalid("custody"))?,
+        &bob.manifest.principal_commitment,
+    )?;
+    bob.client.stage_candidate_pins(
+        alice.manifest.custody.as_ref().ok_or_else(|| invalid("custody"))?,
+        &alice.manifest.principal_commitment,
+    )?;
+    crate::client::native_test_support::mls::ensure_dm(&alice.client, &bob.client, 0)?;
     let mut accounts = BTreeMap::new();
     for fixture in [&mut *alice, &mut *bob] {
         let mut config = fixture.config.clone();
