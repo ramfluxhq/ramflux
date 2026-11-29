@@ -227,6 +227,11 @@ fn resolve(
     }
     let record = import_journal::load_record(client.account_db()?, &binding.import_id)?
         .ok_or(Refusal::new(CODE_NOT_READY))?;
+    if record.phase == import_journal::ImportPhase::Finished {
+        // The caller already released this transfer. A later import is a new read of the
+        // source: a revoke must surface as attachment_deleted, not as this operation's duplicate.
+        return Ok(Resolved::Admit { resumed: None, import_id: fresh_id()? });
+    }
     import_journal::admissible(&record, now)?;
     Ok(Resolved::Admit { resumed: Some(record), import_id: binding.import_id })
 }

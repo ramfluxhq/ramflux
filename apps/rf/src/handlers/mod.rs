@@ -29,6 +29,7 @@ pub(crate) mod group;
 pub(crate) mod keychain;
 pub(crate) mod mcp;
 pub(crate) mod node;
+mod terminal_provider;
 #[cfg(not(unix))]
 pub(crate) mod centre {
     pub(crate) fn handle(_: &crate::cli::CentreCommand) -> Result<(), crate::RfError> {
