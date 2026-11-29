@@ -531,13 +531,14 @@ async fn open_subscription(
         return supervisor.subscribe_stream(request.clone(), connection).await;
     }
     let body: LocalBusSubscriptionOpenRequest = serde_json::from_value(request.body.clone())?;
-    // Phones follow the journal with bus.subscribe. Live topics stay on this
-    // ephemeral router so account start-up can publish. A journal topic is refused.
+    // Every account stream follows group events in journal order. Transient topics
+    // keep their separate live router so account start-up can publish.
     let journal = open_named_journal(supervisor, connection, request, &body.topics).await?;
     if matches!(journal, super::supervisor::OpenJournal::Resync) {
         supervisor.clear_stream(connection.connection_id);
         return Ok(());
     }
+    connection.outbound = connection.outbound.clone().with_group_journal(matches!(journal, super::supervisor::OpenJournal::Ready(_)));
     connection.topics.extend(body.topics);
     if let Some(account) = request.account_id.clone() {
         supervisor.subscribe(connection, account);
@@ -551,6 +552,7 @@ async fn open_subscription(
         supervisor
             .install_stream(connection.connection_id, super::subscription::spawn_tail(*follow));
     }
+    supervisor.controls.borrow_mut().insert(connection.connection_id, connection.outbound.clone());
     Ok(())
 }
 
@@ -561,7 +563,7 @@ async fn open_named_journal(
     request: &LocalBusFrame,
     topics: &[String],
 ) -> Result<super::supervisor::OpenJournal, SdkError> {
-    if !asks_for_journal(topics) {
+    if request.account_id.is_none() && !asks_for_journal(topics) {
         return Ok(super::supervisor::OpenJournal::Unavailable);
     }
     let opened = supervisor.prepare_open_journal(request, connection).await?;
@@ -586,7 +588,6 @@ fn ephemeral_subscription_topic(topic: &str) -> bool {
             | "account.restore.finished"
             | "mcp.approval.request"
             | "device.notifications.cleared"
-            | "group.event"
             | ramflux_protocol::message::TRANSIENT_TOPIC
     )
 }

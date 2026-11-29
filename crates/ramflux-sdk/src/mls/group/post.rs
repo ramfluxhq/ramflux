@@ -190,7 +190,17 @@ async fn deliver(
     let skip_history = kind_code == KIND_APP && is_profile(content);
     if let Some(held) = held_state(parts, group, existing, now_ms)? {
         if !existing && !skip_history {
-            store_pending(parts, group, &post_id, kind_name, content, attachments, &held, mentions, reply_to)?;
+            store_pending(
+                parts,
+                group,
+                &post_id,
+                kind_name,
+                content,
+                attachments,
+                &held,
+                mentions,
+                reply_to,
+            )?;
         }
         return Ok(held);
     }
@@ -267,11 +277,18 @@ async fn deliver(
     }
 }
 
-fn held_state(parts: &Parts<'_>, group: &GroupRow, existing: bool, now_ms: u64) -> Result<Option<SendState>, SdkError> {
+fn held_state(
+    parts: &Parts<'_>,
+    group: &GroupRow,
+    existing: bool,
+    now_ms: u64,
+) -> Result<Option<SendState>, SdkError> {
     if group.applied_seq < group.log_seq || parts.store.outbox(&group.group_id)?.is_some() {
         return Ok(Some(SendState::Queued { reason: "catch_up".to_owned() }));
     }
-    if !existing { return privacy_hold(parts, group, now_ms); }
+    if !existing {
+        return privacy_hold(parts, group, now_ms);
+    }
     Ok(None)
 }
 

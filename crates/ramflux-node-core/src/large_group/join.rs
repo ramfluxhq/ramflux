@@ -113,7 +113,11 @@ impl LargeGroupHost {
             if cx.pset(gid, &p)?.is_some() || cx.pending_queue(gid, &p)?.is_some() {
                 return Err(LgRefusal::AlreadyJoined);
             }
-            if head.pset_count >= ramflux_crypto::large_group::LEAF_CAP {
+            // Member-queue requests may replace an existing leaf at the cap. The accepted
+            // commit still enforces the exact net leaf count in entries::commit.
+            if head.pset_count >= ramflux_crypto::large_group::LEAF_CAP
+                && req.kind == JoinKind::Invite
+            {
                 return Err(LgRefusal::LeafCap);
             }
             if !matches!(req.kind, JoinKind::Invite) {

@@ -154,9 +154,7 @@ pub(crate) async fn poll_account(
     let runtime = account.client.mls_runtime(&mut slot)?;
     let engine = GroupEngine::new(&account.client, runtime);
     let outcome = engine.poll(notices, foreground, now_ms()?).await;
-    for event in engine.take_events() {
-        persist_event(&account.client, &event)?;
-    }
+    journal_events(&account.client, &engine.take_events())?;
     outcome
 }
 
@@ -164,11 +162,30 @@ fn now_ms() -> Result<u64, SdkError> {
     crate::push_keyset::unix_millis_now().ok_or_else(|| host::fail("internal", "clock"))
 }
 
+#[derive(Serialize, Deserialize)]
+struct JournaledEvent {
+    event: events::GroupEvent,
+    at_ms: u64,
+}
+
 pub(crate) fn load_event(
     client: &RamfluxClient,
     key: &str,
-) -> Result<Option<events::GroupEvent>, SdkError> {
-    Ok(client.account_db()?.load_actor_state::<events::GroupEvent>(key)?)
+) -> Result<Option<serde_json::Value>, SdkError> {
+    Ok(client
+        .account_db()?
+        .load_actor_state::<JournaledEvent>(key)?
+        .map(|stored| crate::bus::stamp_group_event(&stored.event, stored.at_ms)))
+}
+
+pub(crate) fn journal_events(
+    client: &RamfluxClient,
+    events: &[events::GroupEvent],
+) -> Result<(), SdkError> {
+    for event in events {
+        persist_event(client, event)?;
+    }
+    Ok(())
 }
 
 fn persist_event(client: &RamfluxClient, event: &events::GroupEvent) -> Result<(), SdkError> {
@@ -184,7 +201,9 @@ fn persist_event(client: &RamfluxClient, event: &events::GroupEvent) -> Result<(
             .or_else(|| event.post_id.clone())
             .unwrap_or_default()
     );
-    client.account_db()?.persist_actor_state(&key, event)?;
+    client
+        .account_db()?
+        .persist_actor_state(&key, &JournaledEvent { event: event.clone(), at_ms: now_ms()? })?;
     Ok(())
 }
 

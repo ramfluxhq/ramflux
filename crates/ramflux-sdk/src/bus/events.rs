@@ -258,7 +258,7 @@ fn journal_entry(
         && key.starts_with("mls-group-event/")
         && let Some(event) = crate::mls::group::load_event(client, key)?
     {
-        let body = stamp_group_event(&event, crate::push_keyset::unix_millis_now().unwrap_or(0));
+        let body = event;
         projected.push(("group.event".to_owned(), body.clone(), None));
         live_mls = Some(("group.event".to_owned(), body));
     }
@@ -271,6 +271,13 @@ fn journal_entry(
     } else {
         request
     };
+    if let Some((topic, body)) = &live_mls
+        && topic == "group.event"
+        && let Some(stored) = db.latest_journal_event(topic)?
+        && &stored.body == body
+    {
+        return Ok(super::journal::frame(attribution, account_id, stored));
+    }
     let mut frame = local_bus_event(
         attribution,
         account_id,

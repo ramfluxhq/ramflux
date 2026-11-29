@@ -32,7 +32,7 @@ use serde_json::Value;
 
 pub(crate) use self::events::GroupEvent;
 pub(crate) use join::data_root;
-pub(crate) use lifecycle::{Background, load_event, poll_account};
+pub(crate) use lifecycle::{Background, journal_events, load_event, poll_account};
 
 pub(crate) fn b64_id(bytes: &[u8]) -> String {
     host::b64(bytes)
