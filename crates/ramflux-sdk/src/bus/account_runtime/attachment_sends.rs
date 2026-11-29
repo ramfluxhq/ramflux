@@ -762,7 +762,7 @@ fn prepares_of(command: &AccountCommand) -> Vec<&str> {
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicBool;
 
     fn command(prepare: &str) -> AccountCommand {
         let (outbound, _rx) = tokio::sync::mpsc::channel(1);
@@ -787,30 +787,21 @@ mod tests {
 
     #[tokio::test]
     async fn stalled_upload_keeps_its_operation_until_the_worker_joins() {
-        let release = Arc::new(AtomicBool::new(false));
-        let gate = Arc::clone(&release);
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
         let worker = tokio::task::spawn_blocking(move || {
-            while !gate.load(Ordering::Acquire) {
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            let _ = release_rx.recv();
         });
         let (_calls_tx, calls) = tokio::sync::mpsc::channel(1);
         let (reply, _waiting) = oneshot::channel();
         let mut sends = AttachmentSends::default();
         sends.park("op-1".into(), command("prep-1"), reply, ParkedUpload { calls, worker });
-        let stalled = sends
-            .drain_until(
-                "acct",
-                None,
-                DrainScope::Hold,
-                shutdown_draining,
-                Instant::now() + Duration::from_millis(40),
-            )
-            .await;
+        let due = Instant::now().checked_sub(Duration::from_millis(1)).unwrap_or_else(Instant::now);
+        let stalled =
+            sends.drain_until("acct", None, DrainScope::Hold, shutdown_draining, due).await;
         assert!(stalled.is_err(), "a drain that does not join reports the worker still running");
         assert!(sends.parked.contains_key("op-1"), "the stalled upload is not dropped");
         assert!(!sends.lifecycle_hold(), "a timed-out lock does not keep the hold");
-        release.store(true, Ordering::Release);
+        release_tx.send(()).expect("test: release the worker");
         sends
             .drain_until(
                 "acct",
