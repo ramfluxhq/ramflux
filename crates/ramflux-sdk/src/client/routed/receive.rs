@@ -158,7 +158,7 @@ impl RamfluxClient {
         Ok(opened)
     }
 
-    fn routed_duplicate_delivery(
+    pub(super) fn routed_duplicate_delivery(
         &self,
         entry: &GatewayInboxEntry,
     ) -> Result<Option<Delivery>, SdkError> {
