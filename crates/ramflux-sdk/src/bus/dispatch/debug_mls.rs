@@ -11,6 +11,10 @@
 
 use crate::prelude::*;
 
+#[cfg(feature = "itest-mls-debug")]
+#[path = "debug_mls_observe.rs"]
+pub(crate) mod observe;
+
 /// Route one `debug.mls.*` request.
 #[cfg_attr(not(feature = "itest-mls-debug"), allow(clippy::unused_async))]
 pub(crate) async fn dispatch(
@@ -59,11 +63,22 @@ mod enabled {
         let method = request.method.clone();
         let body = request.body.clone();
         let account = local_bus_account_mut(state, &account_id)?;
+        if method == "debug.mls.observe" {
+            return Ok(local_bus_ok(super::observe::dispatch(account, &body).await?));
+        }
         if let Some(value) = d5::handle(account, &method, &body).await? {
             return Ok(local_bus_ok(value));
         }
         let runtime = account.client.mls_runtime(&mut account.mls)?;
         let mut value = run(runtime.mls(), &method, &body).map_err(|error| refused(&error))?;
+        if matches!(method.as_str(), "debug.mls.create" | "debug.mls.join")
+            && let Some(gid) = value.get("group_id_hex").and_then(Value::as_str)
+        {
+            super::observe::installed(
+                &account.client,
+                &from_hex(gid).map_err(|error| refused(&error))?,
+            )?;
+        }
         if method == "debug.mls.status" {
             d5::enrich_status(&account.client, &body, &mut value)?;
         }
@@ -508,10 +523,18 @@ mod enabled {
             } else {
                 Value::Null
             };
+            let epoch = reply.get("epoch").and_then(Value::as_u64);
             if let Some(object) = reply.as_object_mut() {
                 object.insert("log_seq".to_owned(), json!(state.log_seq));
                 object.insert("replaced_by".to_owned(), replaced_by);
-                object.insert("generation".to_owned(), json!(state.generations));
+                object.insert(
+                    "generation".to_owned(),
+                    json!(if epoch == Some(state.generations_epoch) {
+                        state.generations
+                    } else {
+                        0
+                    }),
+                );
             }
             Ok(())
         }
@@ -554,10 +577,12 @@ mod enabled {
                     let anchor =
                         account.client.own_account_anchor().map_err(|error| mls_err(&error))?;
                     let binding = ramflux_mls::RfConversation::own(&anchor);
-                    let _created = mls
+                    let created = mls
                         .create_with(GroupKind::Dm, None, Some(&binding), None)?
                         .commit_plain()?;
-                    Err(bad("self_as_dm was accepted"))
+                    super::super::observe::installed(&account.client, &created.group_id)
+                        .map_err(|error| MlsError::Internal(error.to_string()))?;
+                    Err(MlsError::Internal("self_as_dm was unexpectedly accepted".to_owned()))
                 }
                 "conversation_id" => welcome_other_conversation(mls, &account.client, body),
                 other => Err(bad(&format!("unknown tamper {other}"))),
@@ -584,7 +609,9 @@ mod enabled {
                 .and_then(|staged| staged.commit_plain().map_err(MlsError::from));
             match joined {
                 Err(error) => Err(error),
-                Ok(_staged) => Err(bad("welcome binding was accepted")),
+                Ok(_staged) => {
+                    Err(MlsError::Internal("welcome binding was unexpectedly accepted".to_owned()))
+                }
             }
         }
 

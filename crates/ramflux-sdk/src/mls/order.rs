@@ -840,7 +840,9 @@ fn merge_staged<K: MlsKv>(
     group_id: &[u8],
     pending_epoch: u64,
 ) -> Result<u64, SdkError> {
-    match mls.merge_own(group_id) {
+    #[cfg(feature = "itest-mls-debug")]
+    let observation = crate::bus::dispatch::debug_mls::observe::before_merge(mls, group_id);
+    let result: Result<u64, SdkError> = match mls.merge_own(group_id) {
         Ok(staged) => Ok(staged.commit_plain().map_err(kv_error)?.epoch),
         // A crash between the merge and the conversation-row write: the group is already ahead.
         Err(MlsError::NotFound(detail)) if detail == "pending commit" => {
@@ -852,7 +854,11 @@ fn merge_staged<K: MlsKv>(
             }
         }
         Err(error) => Err(error.into()),
-    }
+    };
+    let epoch = result?;
+    #[cfg(feature = "itest-mls-debug")]
+    crate::bus::dispatch::debug_mls::observe::merged(mls, group_id, observation);
+    Ok(epoch)
 }
 
 fn discard_staged<K: MlsKv>(mls: &Mls<K>, group_id: &[u8]) -> Result<bool, SdkError> {
@@ -993,6 +999,12 @@ pub(crate) async fn catch_up<K: MlsKv>(
                     return Ok(CatchUpOutcome::Removed);
                 }
                 Applied::Failed => {
+                    #[cfg(feature = "itest-mls-debug")]
+                    crate::bus::dispatch::debug_mls::observe::failed_entry(
+                        mls,
+                        &state.group_id,
+                        state.log_seq,
+                    );
                     store.put(&scope.conversation_id, &state)?;
                     return Ok(CatchUpOutcome::Forked);
                 }

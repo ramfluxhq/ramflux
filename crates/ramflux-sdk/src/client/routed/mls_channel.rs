@@ -240,13 +240,28 @@ impl RamfluxClient {
         let binding = Binding::new(body, &channel.group_id, epoch)?;
         if channel.own_copy {
             let binding = binding.as_ref().ok_or_else(|| invalid("DM origin binding missing"))?;
-            return binding.load_origin(self)?.ok_or_else(|| {
+            let shared = binding.load_origin(self)?.ok_or_else(|| {
                 invalid("the original DM seal is unavailable; a sibling delivery cannot reseal it")
-            });
+            })?;
+            #[cfg(feature = "itest-mls-debug")]
+            crate::bus::dispatch::debug_mls::observe::sealed(
+                self,
+                &channel.group_id,
+                inner,
+                &shared.message,
+            );
+            return Ok(shared);
         }
         if let Some(binding) = &binding
             && let Some(shared) = binding.load(self)?
         {
+            #[cfg(feature = "itest-mls-debug")]
+            crate::bus::dispatch::debug_mls::observe::sealed(
+                self,
+                &channel.group_id,
+                inner,
+                &shared.message,
+            );
             return Ok(shared);
         }
         let opening = if with_report { Some(report::fresh_report_opening()?) } else { None };
@@ -265,6 +280,13 @@ impl RamfluxClient {
         if let Some(binding) = &binding {
             binding.persist(self, &shared)?;
         }
+        #[cfg(feature = "itest-mls-debug")]
+        crate::bus::dispatch::debug_mls::observe::sealed(
+            self,
+            &channel.group_id,
+            inner,
+            &shared.message,
+        );
         Ok(shared)
     }
 
