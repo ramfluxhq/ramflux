@@ -694,8 +694,6 @@ impl Service {
         cancelled: bool,
     ) -> Result<()> {
         self.authorize(scope)?;
-        let method =
-            if cancelled { "attachment.import.cancel" } else { "attachment.import.finish" };
         let mut failure = None;
         for description in descriptions {
             if let Err(error) = description.binding.check(scope) {
@@ -704,10 +702,7 @@ impl Service {
                 }
                 continue;
             }
-            let operation = scope.operation(&description.import.id, method)?;
-            if let Err(error) = bus
-                .request(method, json!({"import_id":description.import.id}), Some(&operation))
-                .await
+            if let Err(error) = release_import(bus, scope, &description.import.id, cancelled).await
                 && failure.is_none()
             {
                 failure = Some(error);
@@ -715,6 +710,26 @@ impl Service {
         }
         failure.map_or(Ok(()), Err)
     }
+}
+
+async fn release_import(
+    bus: &mut impl AgentBus,
+    scope: &Scope<'_>,
+    import_id: &str,
+    cancelled: bool,
+) -> Result<()> {
+    let method = if cancelled { "attachment.import.cancel" } else { "attachment.import.finish" };
+    let operation = scope.operation(import_id, method)?;
+    let result = bus.request(method, json!({"import_id":import_id}), Some(&operation)).await;
+    // Finish removes the live handle before replying. A lost reply or restart can
+    // therefore require the SDK's durable cancel path to reconcile its record/cache.
+    if !cancelled && result.as_ref().is_err_and(|error| !retryable(error) && !error.stops_host()) {
+        let method = "attachment.import.cancel";
+        let operation = scope.operation(import_id, method)?;
+        bus.request(method, json!({"import_id":import_id}), Some(&operation)).await?;
+        return Ok(());
+    }
+    result.map(|_| ())
 }
 
 impl Source {
