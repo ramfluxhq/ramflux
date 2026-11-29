@@ -44,7 +44,7 @@ fn signed_fixtures_verify_and_invalid_signatures_reject() -> Result<(), Box<dyn 
                 ramflux_protocol::SenderTranscriptMode::WithCiphertext,
             );
             assert!(
-                matches!(refused, Err(ProtocolError::SenderTranscriptProfile)),
+                matches!(refused, Err(ProtocolError::SenderTranscriptProfile("schema"))),
                 "a v1 envelope is refused: {refused:?}"
             );
             continue;

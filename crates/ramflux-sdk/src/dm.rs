@@ -249,7 +249,7 @@ mod tests {
             matches!(
                 result,
                 Err(SdkError::Crypto(ramflux_crypto::CryptoError::Protocol(
-                    ramflux_protocol::ProtocolError::SenderTranscriptProfile
+                    ramflux_protocol::ProtocolError::SenderTranscriptProfile(_)
                 )))
             ),
             "retired JSON cannot select the current sender transcript"

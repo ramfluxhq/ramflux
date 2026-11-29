@@ -118,7 +118,8 @@ struct DeviceAdd {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct WelcomeSend {
     anchor: String,
-    bytes: Vec<u8>,
+    frame: Vec<u8>,
+    created_at: i64,
     expires_at: i64,
 }
 
@@ -713,6 +714,7 @@ pub(crate) async fn prepare_welcome(
         crate::client::identity_authority::HeadUse::NewAuthorization,
         entry,
     )?;
+    verify_welcome_report(&entry.envelope)?;
     let peers = welcome_peers(client, engine, &bytes, &root).await?;
     Ok(Some(PreparedWelcome { bytes, from_own: root == client.own_account_anchor()?, peers }))
 }
@@ -773,8 +775,24 @@ pub(crate) fn accept_stranger_welcome(
 fn welcome_ciphertext(payload: &str) -> Option<Vec<u8>> {
     let raw = ramflux_protocol::decode_base64url(payload).ok()?;
     let compact = ramflux_protocol::message::outer::decode_compact_cryptobox(&raw).ok()?;
-    let bytes = compact.ciphertext;
+    let frame = ramflux_crypto::parse_report_plaintext(compact.ciphertext).ok()?;
+    let bytes = frame.inner();
     if bytes.get(..4) == Some(&[0, 1, 0, 3]) { Some(bytes.to_vec()) } else { None }
+}
+
+fn verify_welcome_report(envelope: &ramflux_protocol::Envelope) -> Result<(), SdkError> {
+    let raw = ramflux_protocol::decode_base64url(&envelope.encrypted_payload)
+        .map_err(|_| SdkError::InboundRejected("invalid MLS Welcome payload encoding".into()))?;
+    let compact = ramflux_protocol::message::outer::decode_compact_cryptobox(&raw)
+        .map_err(|error| SdkError::InboundRejected(error.to_string()))?;
+    let frame = ramflux_crypto::parse_report_plaintext(compact.ciphertext)?;
+    let commitment = ramflux_protocol::message::outer::require_live_report_commitment(envelope)
+        .map_err(|error| SdkError::InboundRejected(error.to_string()))?;
+    let a0 = ramflux_protocol::message::outer::encode_candidate_report_a0(
+        &ramflux_protocol::message::outer::candidate_report_a0_from_envelope(envelope)?,
+    )?;
+    ramflux_crypto::verify_report_opening(frame.opening(), frame.inner(), &a0, &commitment)?;
+    Ok(())
 }
 
 /// Peek a compact cryptobox. A Welcome is consumed here and never reaches routed decode.
@@ -791,7 +809,7 @@ fn evict_forgotten(client: &RamfluxClient, forgotten: &[Vec<u8>]) {
 fn welcome_envelope(
     client: &RamfluxClient,
     target_delivery_id: &str,
-    welcome: &[u8],
+    pending: &WelcomeSend,
 ) -> Result<ramflux_protocol::Envelope, SdkError> {
     let branch = client
         .device_branch
@@ -806,7 +824,7 @@ fn welcome_envelope(
             session_id: String::new(),
             counter: 0,
             nonce: [0; 12],
-            ciphertext: welcome.to_vec(),
+            ciphertext: pending.frame.clone(),
             ratchet_public_key: None,
             previous_chain_length: 0,
             sender_device_id_hash: [0; 32],
@@ -832,7 +850,7 @@ fn welcome_envelope(
     );
     let envelope_id = ramflux_crypto::blake3_256_base64url(
         "ramflux.mls.welcome.v1",
-        &ramflux_protocol::canonical_json_bytes(&(target_delivery_id, welcome))?,
+        &ramflux_protocol::canonical_json_bytes(&(target_delivery_id, &pending.frame))?,
     );
     let mut envelope = ramflux_protocol::Envelope {
         schema: ramflux_protocol::message::outer::CANDIDATE_ENVELOPE_SCHEMA.to_owned(),
@@ -848,7 +866,7 @@ fn welcome_envelope(
         delivery_class: ramflux_protocol::DeliveryClass::Message,
         priority: ramflux_protocol::Priority::Normal,
         ttl: client.content_ttl()?,
-        created_at: now_unix_timestamp(),
+        created_at: pending.created_at,
         encrypted_payload,
         payload_hash,
         delivery_mode: Some("durable".into()),
@@ -856,9 +874,17 @@ fn welcome_envelope(
         report_commitment: None,
     };
     crate::dm::apply_candidate_named_fields_with(&mut envelope, None, None);
-    if let Ok(anchor) = client.own_account_anchor() {
-        envelope.ext.ext.insert("source_root_commitment".into(), Value::String(anchor));
-    }
+    envelope
+        .ext
+        .ext
+        .insert("source_root_commitment".into(), Value::String(client.own_account_anchor()?));
+    let frame = ramflux_crypto::parse_report_plaintext(&pending.frame)?;
+    let a0 = ramflux_protocol::message::outer::encode_candidate_report_a0(
+        &ramflux_protocol::message::outer::candidate_report_a0_from_envelope(&envelope)?,
+    )?;
+    envelope.report_commitment = Some(ramflux_protocol::encode_base64url(
+        ramflux_crypto::report_commitment(frame.opening(), frame.inner(), &a0)?,
+    ));
     envelope.signed.signature =
         ramflux_crypto::sign_protocol_object_with_device_branch(branch, &envelope)?;
     Ok(envelope)
@@ -872,11 +898,17 @@ fn queue_welcome(client: &RamfluxClient, anchor: &str, welcome: &[u8]) -> Result
             &ramflux_protocol::canonical_json_bytes(&(anchor, welcome))?
         )
     );
-    client.account_db()?.persist_actor_state(
+    let db = client.account_db()?;
+    if db.actor_state_exists(&key)? {
+        return Ok(key);
+    }
+    let opening = zeroize::Zeroizing::new(ramflux_crypto::random_32()?);
+    db.persist_actor_state(
         &key,
         &WelcomeSend {
             anchor: anchor.into(),
-            bytes: welcome.to_vec(),
+            frame: ramflux_crypto::frame_report_plaintext(welcome, &opening)?.as_bytes().to_vec(),
+            created_at: now_unix_timestamp(),
             expires_at: later(now_u64(), STRANGER_TTL),
         },
     )?;
@@ -891,7 +923,7 @@ async fn drain_welcomes(
     db.expire_actor_states(WELCOME_OUTBOX, now_unix_timestamp())?;
     for key in db.actor_state_key_page(WELCOME_OUTBOX, 16)? {
         if let Some(row) = db.load_actor_state::<WelcomeSend>(&key)? {
-            submit_welcome(client, engine, &row.anchor, &row.bytes).await?;
+            submit_welcome(client, engine, &row).await?;
             db.remove_actor_state(&key)?;
         }
     }
@@ -908,7 +940,11 @@ async fn fan_welcome(
         return Ok(());
     }
     let key = queue_welcome(client, anchor, welcome)?;
-    submit_welcome(client, engine, anchor, welcome).await?;
+    let row = client
+        .account_db()?
+        .load_actor_state::<WelcomeSend>(&key)?
+        .ok_or_else(|| SdkError::InboundRejected("queued MLS Welcome is absent".into()))?;
+    submit_welcome(client, engine, &row).await?;
     client.account_db()?.remove_actor_state(&key)?;
     Ok(())
 }
@@ -916,12 +952,9 @@ async fn fan_welcome(
 async fn submit_welcome(
     client: &RamfluxClient,
     engine: &mut impl crate::gateway::access::GatewaySessionAccess,
-    anchor: &str,
-    welcome: &[u8],
+    pending: &WelcomeSend,
 ) -> Result<(), SdkError> {
-    if welcome.is_empty() {
-        return Ok(());
-    }
+    let anchor = pending.anchor.as_str();
     let manifest =
         client.cache_verified_device_manifest(engine.config(), anchor, "mls_welcome").await?;
     let own = client.owned_device_identity()?;
@@ -929,7 +962,7 @@ async fn submit_welcome(
         if anchor == own.root_commitment() && device.device_id == own.device_id() {
             continue;
         }
-        let envelope = welcome_envelope(client, &device.target_delivery_id, welcome)?;
+        let envelope = welcome_envelope(client, &device.target_delivery_id, pending)?;
         crate::client::recipient_home::submit_addressed(client, engine, envelope, Some(anchor))
             .await?;
     }
@@ -1108,8 +1141,12 @@ pub(crate) async fn ensure_dm(
     drain_welcomes(client, engine).await?;
     let own = client.own_account_anchor()?;
     let scope = if anchor == own { Scope::own(&own) } else { Scope::dm(&own, anchor)? };
-    let conversation = String::from_utf8(scope.conversation_id.clone())
-        .map_err(|_| SdkError::InboundRejected("invalid MLS conversation scope".into()))?;
+    let conversation = if anchor == own {
+        format!("self:{}", ramflux_protocol::encode_base64url(&scope.conversation_id))
+    } else {
+        String::from_utf8(scope.conversation_id.clone())
+            .map_err(|_| SdkError::InboundRejected("invalid MLS conversation scope".into()))?
+    };
     if anchor != own {
         gate_anchor(client, anchor, operation)?;
     }

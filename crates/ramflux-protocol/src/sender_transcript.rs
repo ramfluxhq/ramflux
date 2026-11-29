@@ -66,15 +66,17 @@ const FIELDS: &[&str] = &[
     "node_report_receipt",
 ];
 fn check_profile(value: &Map<String, Value>) -> Result<(), ProtocolError> {
-    if value.get("schema").and_then(Value::as_str) != Some("ramflux.envelope.v2")
-        || value.get("version").and_then(Value::as_u64) != Some(2)
-        || value.get("domain").and_then(Value::as_str) != Some("ramflux.envelope.v2")
-    {
-        return Err(ProtocolError::SenderTranscriptProfile);
+    for field in ["schema", "domain"] {
+        if value.get(field).and_then(Value::as_str) != Some("ramflux.envelope.v2") {
+            return Err(ProtocolError::SenderTranscriptProfile(field));
+        }
+    }
+    if value.get("version").and_then(Value::as_u64) != Some(2) {
+        return Err(ProtocolError::SenderTranscriptProfile("version"));
     }
 
     if value.keys().any(|key| !FIELDS.contains(&key.as_str())) {
-        return Err(ProtocolError::SenderTranscriptProfile);
+        return Err(ProtocolError::SenderTranscriptProfile("unknown field"));
     }
     for field in FIELDS.iter().filter(|field| {
         !matches!(
@@ -83,18 +85,18 @@ fn check_profile(value: &Map<String, Value>) -> Result<(), ProtocolError> {
         )
     }) {
         if !value.contains_key(*field) {
-            return Err(ProtocolError::SenderTranscriptProfile);
+            return Err(ProtocolError::SenderTranscriptProfile(field));
         }
     }
     for field in ["payload_hash", "collapse_tag", "report_commitment"] {
         let encoded = value
             .get(field)
             .and_then(Value::as_str)
-            .ok_or(ProtocolError::SenderTranscriptProfile)?;
+            .ok_or(ProtocolError::SenderTranscriptProfile(field))?;
         let bytes =
-            decode_base64url(encoded).map_err(|_| ProtocolError::SenderTranscriptProfile)?;
+            decode_base64url(encoded).map_err(|_| ProtocolError::SenderTranscriptProfile(field))?;
         if bytes.len() != 32 || encode_base64url(bytes) != encoded {
-            return Err(ProtocolError::SenderTranscriptProfile);
+            return Err(ProtocolError::SenderTranscriptProfile(field));
         }
     }
     if value.get("signature_alg").and_then(Value::as_str) != Some("ed25519") {

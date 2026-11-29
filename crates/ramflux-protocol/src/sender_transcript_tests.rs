@@ -192,7 +192,9 @@ fn v1_signature_not_accepted_as_v2_and_vice_versa() -> Result<(), ProtocolError>
     assert!(
         crate::verify_canonical_signature(
             &legacy_bytes,
-            value["signature"].as_str().ok_or(ProtocolError::SenderTranscriptProfile)?,
+            value["signature"]
+                .as_str()
+                .ok_or(ProtocolError::SenderTranscriptProfile("signature"))?,
             &public
         )
         .is_err()
@@ -202,7 +204,7 @@ fn v1_signature_not_accepted_as_v2_and_vice_versa() -> Result<(), ProtocolError>
     value["version"] = json!(1);
     assert!(matches!(
         verify_sender_signature(&value, SenderTranscriptMode::WithCiphertext, &public),
-        Err(ProtocolError::SenderTranscriptProfile)
+        Err(ProtocolError::SenderTranscriptProfile("schema"))
     ));
     Ok(())
 }
