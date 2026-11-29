@@ -453,6 +453,15 @@ fn shared_error_classes_keep_the_binding_numeric_contract() {
         (crate::SdkError::NoNodeSelected, 9),
         (crate::SdkError::Transport(ramflux_transport::TransportError::NotAuthenticated), 5),
         (crate::SdkError::CustodyPublicationFailed, 1),
+        (crate::SdkError::OperationReconciliationRequired("lifecycle-key".into()), 1),
+        (
+            crate::SdkError::Storage(
+                ramflux_storage::StorageError::OperationReconciliationRequired {
+                    key: "mutation-key".into(),
+                },
+            ),
+            1,
+        ),
     ] {
         let name = crate::bus::io::local_bus_error_code(&error);
         assert_eq!(
@@ -461,6 +470,18 @@ fn shared_error_classes_keep_the_binding_numeric_contract() {
             "shared SDK classification {name} lost its binding code"
         );
     }
+    let error = crate::SdkError::OperationReconciliationRequired("lifecycle-key".into());
+    let body = crate::bus::io::local_bus_error_body(&error);
+    let mut value = json!({
+        "code": error_code(&body.code),
+        "effects": "unknown",
+        "response": {"kind":"error","error": body},
+    });
+    super::native_error::completion(&mut value);
+    assert_eq!(value["code"], 1);
+    assert_eq!(value["reason_code"], "OperationReconciliationRequired");
+    assert_eq!(value["effects"], "unknown");
+    assert_eq!(value["response"]["error"]["reason_code"], "OperationReconciliationRequired");
 }
 
 #[test]

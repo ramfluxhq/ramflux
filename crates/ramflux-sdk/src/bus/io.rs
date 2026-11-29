@@ -173,6 +173,10 @@ fn refused_retry_after_ms(body: &serde_json::Value) -> Option<u64> {
 
 fn bus_reason_code(error: &SdkError) -> Option<String> {
     Some(match error {
+        SdkError::OperationReconciliationRequired(_)
+        | SdkError::Storage(StorageError::OperationReconciliationRequired { .. }) => {
+            "OperationReconciliationRequired".into()
+        }
         SdkError::AccountCommandBackpressure => "account_command_backpressure".into(),
         SdkError::PushRouteRefused(_) | SdkError::PushTestRefused { .. } => {
             "push_route_refused".into()

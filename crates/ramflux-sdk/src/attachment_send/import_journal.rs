@@ -58,6 +58,8 @@ pub(crate) struct ImportRecord {
     pub(crate) generation: u64,
     pub(crate) message_id: String,
     pub(crate) index: u64,
+    /// The `operation_id` of the import body that admitted this record.
+    pub(crate) operation_id: String,
     pub(crate) plaintext_length: u64,
     pub(crate) expires_at: u64,
     pub(crate) phase: ImportPhase,
@@ -202,6 +204,43 @@ pub(crate) fn failure_code(stored: Option<&str>) -> &'static str {
         .unwrap_or(CODE_SEAL_FAILED)
 }
 
+/// Publishes one pause or resume snapshot and advances the record revision.
+/// Byte counts stay the bitmap already on the record.
+/// # Errors
+/// Returns `not_grantee` when the record is gone, `cancelled` when it is no longer pending,
+/// and `seal_failed` when the write is not durable.
+pub(crate) fn publish_pause(
+    db: &ramflux_storage::AccountDb,
+    import_id: &str,
+    paused: bool,
+) -> Result<(), Refusal> {
+    let Some(mut record) =
+        load_record(db, import_id).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?
+    else {
+        return Err(Refusal::new(CODE_NOT_GRANTEE));
+    };
+    if record.phase != ImportPhase::Pending {
+        return Err(Refusal::new(CODE_CANCELLED));
+    }
+    record.revision = record.revision.saturating_add(1);
+    let body = event_body(&record, record.phase, None, false, paused);
+    let source = event_source(&record);
+    let encoded = encode(&record).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+    let key = record_key(import_id);
+    db.write_transaction(|| -> Result<(), ramflux_storage::StorageError> {
+        db.persist_actor_state(&key, &AckRecord { acks: encoded.clone() })?;
+        db.append_journal(
+            &source,
+            super::transfer::TRANSFER_TOPIC,
+            &body,
+            crate::time::now_unix_timestamp(),
+            None,
+        )?;
+        Ok(())
+    })
+    .map_err(|_| Refusal::new(CODE_SEAL_FAILED))
+}
+
 /// Journal dedup key of one transfer snapshot. The revision is the record's persisted revision,
 /// so the key is unique per durable change and a replayed write dedups.
 pub(crate) fn event_source(record: &ImportRecord) -> String {
@@ -215,18 +254,21 @@ pub(crate) fn event_body(
     phase: ImportPhase,
     reason: Option<&str>,
     retryable: bool,
+    paused: bool,
 ) -> Value {
     let total = ciphertext_total(record);
     let verified = verified_bytes(record);
     json!({
         "transfer_id": record.import_id,
         "prepare_id": Value::Null,
-        "operation_id": Value::Null,
+        "operation_id": record.operation_id,
         "client_message_id": Value::Null,
         "message_id": record.message_id,
+        "index": record.index,
         "import_id": record.import_id,
         "direction": "download",
         "phase": phase.wire(),
+        "paused": paused,
         "generation": record.generation,
         "total_bytes": total,
         "accepted_bytes": Value::Null,
@@ -286,13 +328,19 @@ pub(crate) fn settle_guarded(
     if current.phase != ImportPhase::Pending {
         return Err(Refusal::new(CODE_CANCELLED));
     }
+    // The actor assigns the revision. A pause snapshot may have moved it since the worker copied
+    // the record, and the event key uses that revision.
+    let mut incoming = decode(bytes).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+    incoming.revision = current.revision.saturating_add(1);
+    let source = event_source(&incoming);
+    let encoded = encode(&incoming).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
     // The record and its snapshot commit in one transaction: a bit is durable exactly when its
     // event is, and a crash never leaves a bit without the snapshot that announces it.
     db.write_transaction(|| -> Result<(), ramflux_storage::StorageError> {
-        db.persist_actor_state(key, &AckRecord { acks: bytes.to_vec() })?;
-        if let Some((source, body)) = event {
+        db.persist_actor_state(key, &AckRecord { acks: encoded.clone() })?;
+        if let Some((_, body)) = event {
             db.append_journal(
-                source,
+                &source,
                 super::transfer::TRANSFER_TOPIC,
                 body,
                 crate::time::now_unix_timestamp(),
