@@ -7,8 +7,8 @@ pub enum ProtocolError {
     PayloadHashMismatch,
     #[error("origin evidence must omit encrypted_payload")]
     EvidenceContainsCiphertext,
-    #[error("sender transcript requires envelope v2 schema, domain and version")]
-    SenderTranscriptProfile,
+    #[error("sender transcript field {0} is missing or invalid")]
+    SenderTranscriptProfile(&'static str),
     #[error("transport protocol error: {0}")]
     TransportProtocol(String),
     #[error("invalid identity record: {0}")]
