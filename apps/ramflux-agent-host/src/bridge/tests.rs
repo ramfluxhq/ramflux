@@ -397,8 +397,29 @@ fn bridge_multiple_final_messages_close_only_on_terminal_status() -> TestResult 
     state.turns.insert(State::key("dm", "m.input"), turn());
     let journal = Journal::new(state, Arc::clone(&store))?;
     journal.receive("reply.text", &reply("run:1", "notice", true))?;
-    journal.receive("reply.surface", &json!({"conversation_id":"dm","turn_id":"m.input","idempotency_key":"run:2","surface_id":"final-m.input","content":{"text":"mirror"}}))?;
+    journal.receive("reply.surface", &json!({"conversation_id":"dm","turn_id":"m.input","idempotency_key":"run:2","surface_id":"final-m.input","final":true,"content":{"text":"mirror"}}))?;
     journal.receive("reply.text", &reply("run:3", "answer", true))?;
+    for (method, params) in [
+        (
+            "reply.typing",
+            json!({"conversation_id":"dm","turn_id":"m.input","idempotency_key":"run:4","on":false}),
+        ),
+        (
+            "reply.surface",
+            json!({"conversation_id":"dm","turn_id":"m.input","idempotency_key":"run:5","surface_id":"final-m.input","final":true,"content":{"text":"answer"}}),
+        ),
+    ] {
+        journal.receive(method, &params)?;
+        assert!(
+            !journal
+                .snapshot()?
+                .turns
+                .get(&State::key("dm", "m.input"))
+                .ok_or("turn")?
+                .is_terminal(),
+            "P7 final surfaces and typing-off must leave the turn open until terminal status"
+        );
+    }
     assert!(
         !journal.snapshot()?.turns.get(&State::key("dm", "m.input")).ok_or("turn")?.is_terminal(),
         "final text is one message, not a terminal turn status"
