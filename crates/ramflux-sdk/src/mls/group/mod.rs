@@ -42,6 +42,15 @@ pub(crate) fn b64_id(bytes: &[u8]) -> String {
 }
 
 pub(crate) fn parse_id(text: &str) -> Result<[u8; 32], SdkError> {
+    if text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        let mut out = [0_u8; 32];
+        for (index, slot) in out.iter_mut().enumerate() {
+            let start = index.saturating_mul(2);
+            let pair = text.get(start..start.saturating_add(2)).ok_or_else(|| host::fail("bad_request", "group_id"))?;
+            *slot = u8::from_str_radix(pair, 16).map_err(|_| host::fail("bad_request", "group_id"))?;
+        }
+        return Ok(out);
+    }
     host::b64_fixed(text)
 }
 

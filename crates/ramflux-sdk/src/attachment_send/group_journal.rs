@@ -66,7 +66,7 @@ impl PostRecord {
         if operation.is_empty() || operation.len() > 256 {
             return Err(layout().into());
         }
-        let fingerprint = *blake3::hash(&serde_json::to_vec(&(group, body))?).as_bytes();
+        let fingerprint = *blake3::hash(&ramflux_protocol::canonical_json_bytes(&(group, body))?).as_bytes();
         if let Some(record) = db.load_actor_state::<Self>(&key(operation))? {
             if record.fingerprint != fingerprint || record.group_id != group {
                 return Err(Refusal::new(CODE_DUPLICATE).into());

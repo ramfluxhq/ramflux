@@ -425,13 +425,13 @@ impl GroupEngine<'_> {
         Ok(super::media::pending_post(&self.store_handle()?, group, post)?.into_iter().collect())
     }
 
-    pub(crate) fn pending_media_page(
+    pub(crate) fn queue_media_page(
         &self,
         group: &[u8; 32],
         after: Option<u64>,
         before: Option<u64>,
         limit: Option<u32>,
-    ) -> Result<Vec<super::media::PendingMedia>, SdkError> {
+    ) -> Result<(), SdkError> {
         open_parts!(self, store, parts);
         let (rows, _, _, _) = members::history_page(&parts, group, after, before, limit)?;
         let mut out = Vec::new();
@@ -439,16 +439,17 @@ impl GroupEngine<'_> {
             if let members::TimelineRow::Post(row) = row
                 && row.kind == "attachment"
                 && row.state != "deleted"
-                && let Some(pending) = super::media::pending_post(
+                && row.log_seq.is_some()
+                && super::media::needs_metadata(
                     &store,
                     group,
                     &super::host::b64_fixed(&row.post_id)?,
                 )?
             {
-                out.push(pending);
+                out.push(super::host::b64_fixed(&row.post_id)?);
             }
         }
-        Ok(out)
+        super::media::queue(&store, group, &out)
     }
 
     pub(crate) fn install_media(
@@ -545,12 +546,10 @@ impl GroupEngine<'_> {
                 && row.kind == "attachment"
                 && row.state != "deleted"
             {
-                super::media::restore_projection(
-                    &store,
-                    group_id,
-                    &super::host::b64_fixed(&row.post_id)?,
-                    row,
-                )?;
+                let now = crate::attachment_send::unix_now()?;
+                for file in &mut row.attachments {
+                    if now >= file.expires_at { file.state = "expired".into(); }
+                }
             }
         }
         let mine = display::our_p(&group.owner_seed);

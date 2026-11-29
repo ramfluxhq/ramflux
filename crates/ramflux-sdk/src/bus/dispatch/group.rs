@@ -28,6 +28,8 @@ async fn drive(
     now_ms: u64,
 ) -> Result<Value, SdkError> {
     let account = local_bus_account_mut(state, account_id)?;
+    let network = super::super::method_table::classify(&request.method)
+        .is_some_and(|method| method.class == super::super::method_table::MethodClass::NeedsNetwork);
     if request.method == "group.message.delete" {
         let mut slot = None;
         let runtime = account.client.mls_runtime(&mut slot)?;
@@ -43,7 +45,7 @@ async fn drive(
         crate::attachment_send::fence_group_post(&group, &crate::mls::group::parse_id16(post)?);
         engine.fence_media_post(&group, post)?;
     }
-    if let Err(error) = crate::attachment_send::group_cleanup::sweep(account).await {
+    if network && let Err(error) = crate::attachment_send::group_cleanup::sweep(account).await {
         tracing::warn!(%error, "group attachment cleanup deferred");
     }
     if super::super::publication_wait::carries_group_media(request) {
@@ -53,16 +55,14 @@ async fn drive(
         let mut slot = None;
         let runtime = account.client.mls_runtime(&mut slot)?;
         let group = gid(&request.body)?;
-        if GroupEngine::new(&account.client, runtime).media_group_gate(&group).is_ok() {
-            crate::attachment_send::group_import::hydrate_history(
-                account,
+        let engine = GroupEngine::new(&account.client, runtime);
+        if engine.media_group_gate(&group).is_ok() {
+            engine.queue_media_page(
                 &group,
                 opt_u64(&request.body, "after_log_seq"),
                 opt_u64(&request.body, "before_log_seq"),
                 opt_u32(&request.body, "limit"),
-                now_ms,
-            )
-            .await?;
+            )?;
         }
     }
     let config = account.gateway_config.clone();
@@ -163,7 +163,7 @@ async fn drive(
     {
         crate::attachment_send::fence_group(&group);
         crate::attachment_send::group_journal::fence_group(&account.client, &group)?;
-        if let Err(error) = crate::attachment_send::group_cleanup::sweep(account).await {
+        if network && let Err(error) = crate::attachment_send::group_cleanup::sweep(account).await {
             tracing::warn!(%error, "group attachment cleanup deferred");
         }
     }
@@ -343,16 +343,6 @@ fn opt_gid(body: &Value) -> Result<Option<[u8; 32]>, SdkError> {
 }
 
 fn parse_gid(text: &str) -> Result<[u8; 32], SdkError> {
-    if text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        let mut out = [0u8; 32];
-        for (index, slot) in out.iter_mut().enumerate() {
-            let start = index.saturating_mul(2);
-            let pair =
-                text.get(start..start.saturating_add(2)).ok_or_else(|| invalid("group_id"))?;
-            *slot = u8::from_str_radix(pair, 16).map_err(|_| invalid("group_id"))?;
-        }
-        return Ok(out);
-    }
     crate::mls::group::parse_id(text).map_err(|_| invalid("group_id"))
 }
 

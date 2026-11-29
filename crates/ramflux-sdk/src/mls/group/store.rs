@@ -109,6 +109,7 @@ pub(crate) struct GroupFileRef {
     pub name: String,
     pub mime: String,
     pub size: u64,
+    pub expires_at: u64,
     pub thumb: Option<Value>,
 }
 

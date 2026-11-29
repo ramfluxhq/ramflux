@@ -54,23 +54,6 @@ pub(crate) async fn hydrate(
     hydrate_pending(account, group, pending).await
 }
 
-pub(crate) async fn hydrate_history(
-    account: &LocalBusAccountState,
-    group: &[u8; 32],
-    after: Option<u64>,
-    before: Option<u64>,
-    limit: Option<u32>,
-    now: u64,
-) -> Result<(), SdkError> {
-    let _page = super::budget::memory(8 << 20)?;
-    require_reader(account, group, now).await?;
-    let mut slot = None;
-    let runtime = account.client.mls_runtime(&mut slot)?;
-    let pending = GroupEngine::new(&account.client, runtime)
-        .pending_media_page(group, after, before, limit)?;
-    hydrate_pending(account, group, pending).await
-}
-
 async fn hydrate_pending(
     account: &LocalBusAccountState,
     group: &[u8; 32],

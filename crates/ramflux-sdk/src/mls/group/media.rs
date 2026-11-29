@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 const MEDIA: &str = "rf/lg/native-media";
 const GUARD: &str = "rf/lg/native-media-live";
 const FENCED: &str = "rf/lg/native-media-fenced";
+const READY: &str = "rf/lg/native-media-ready";
+const WANTED: &str = "rf/lg/native-media-wanted";
 const DELETIONS: &str = "rf/lg/post-deletions";
 
 pub(crate) struct NativePost {
@@ -76,6 +78,7 @@ pub(super) fn remember_outgoing(
         deleted: false,
     };
     store.write(MEDIA, &key(group, &draft.post_id), &row)?;
+    store.write(READY, &key(group, &draft.post_id), &true)?;
     Ok(refs)
 }
 
@@ -146,24 +149,32 @@ pub(super) fn caption(
 pub(super) fn pending(store: &Store, group: &[u8; 32]) -> Result<Vec<PendingMedia>, SdkError> {
     require_member(&load_group(store, group)?)?;
     let mut out = Vec::new();
+    for id in wanted(store, group)? {
+        if let Some(row) = pending_post(store, group, &id)? { out.push(row); }
+        if out.len() == 16 { return Ok(out); }
+    }
     for post in store.history(group)?.iter().rev().take(16) {
         if post.kind != "attachment" || post.log_seq.is_none() || post.state == "deleted" {
             continue;
         }
         let id = b64_fixed(&post.post_id)?;
-        if let Some(row) = pending_post(store, group, &id)? {
+        if !out.iter().any(|row| row.post_id == id) && let Some(row) = pending_post(store, group, &id)? {
             out.push(row);
         }
+        if out.len() == 16 { break; }
     }
     Ok(out)
 }
 
 pub(super) fn has_pending(store: &Store, group: &[u8; 32]) -> Result<bool, SdkError> {
+    for id in wanted(store, group)? {
+        if needs_metadata(store, group, &id)? { return Ok(true); }
+    }
     for post in store.history(group)?.iter().rev().take(16) {
         if post.kind == "attachment"
             && post.log_seq.is_some()
             && post.state != "deleted"
-            && pending_post(store, group, &b64_fixed(&post.post_id)?)?.is_some()
+            && needs_metadata(store, group, &b64_fixed(&post.post_id)?)?
         {
             return Ok(true);
         }
@@ -177,12 +188,35 @@ pub(super) fn pending_post(
     post: &[u8; 16],
 ) -> Result<Option<PendingMedia>, SdkError> {
     require_member(&load_group(store, group)?)?;
-    if store.read::<bool>(FENCED, &key(group, post))?.unwrap_or(false) {
+    if !needs_metadata(store, group, post)? {
         return Ok(None);
     }
     Ok(load(store, group, post)?
         .filter(|row| row.accepted && !row.deleted && row.bundle.is_none())
         .map(|row| row.pending))
+}
+
+pub(super) fn needs_metadata(store: &Store, group: &[u8; 32], post: &[u8; 16]) -> Result<bool, SdkError> {
+    Ok(store.read::<bool>(GUARD, &key(group, post))?.unwrap_or(false)
+        && !store.read::<bool>(READY, &key(group, post))?.unwrap_or(false)
+        && !store.read::<bool>(FENCED, &key(group, post))?.unwrap_or(false))
+}
+
+/// Bounded cache hints; post data and publication journals are never evicted here.
+pub(super) fn queue(store: &Store, group: &[u8; 32], posts: &[[u8; 16]]) -> Result<(), SdkError> {
+    let mut ids = wanted(store, group)?;
+    for post in posts.iter().take(200) {
+        if !ids.contains(post) { ids.push(*post); }
+    }
+    let excess = ids.len().saturating_sub(200);
+    ids.drain(..excess);
+    store.write(WANTED, group, &ids)
+}
+
+fn wanted(store: &Store, group: &[u8; 32]) -> Result<Vec<[u8; 16]>, SdkError> {
+    let ids: Vec<[u8; 16]> = store.read(WANTED, group)?.unwrap_or_default();
+    if ids.len() > 200 { return Err(fail("layout_invalid", "metadata queue")); }
+    Ok(ids)
 }
 
 pub(super) fn install(
@@ -215,6 +249,10 @@ pub(super) fn install(
     post.attachments = refs;
     row.bundle = Some(bundle);
     store.write(MEDIA, &key(&expected.group_id, &expected.post_id), &row)?;
+    store.write(READY, &key(&expected.group_id, &expected.post_id), &true)?;
+    let mut ids = wanted(store, &expected.group_id)?;
+    ids.retain(|id| id != &expected.post_id);
+    store.write(WANTED, &expected.group_id, &ids)?;
     store.put_history(&expected.group_id, &history)
 }
 
@@ -253,6 +291,7 @@ pub(super) fn accept(store: &Store, group: &[u8; 32], post: &[u8; 16]) -> Result
 
 pub(super) fn erase(store: &Store, group: &[u8; 32], post: &[u8; 16]) -> Result<(), SdkError> {
     fence_post(store, group, post)?;
+    store.remove(READY, &key(group, post))?;
     store.remove(MEDIA, &key(group, post))
 }
 
@@ -381,6 +420,7 @@ fn public_refs(
             name: file.name.clone(),
             mime: file.mime.clone(),
             size: native.manifest().layout.plaintext_length,
+            expires_at: file.expires_at,
             thumb: file.thumbnail.as_ref().map(serde_json::to_value).transpose()?,
         });
     }
