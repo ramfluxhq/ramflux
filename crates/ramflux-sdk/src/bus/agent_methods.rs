@@ -123,6 +123,8 @@ async fn apply(
         prove_node_retirement(supervisor, &actor, &account_id, &call).await?;
     }
     let result = actor.agent_call(call).await?;
+    // A completed local retirement/disable/delete must stop its participant even when PRX fails.
+    supervisor.maintain_agent_hosts().await;
     if let Err(error) = crate::prx_owner::after_agent(
         supervisor.config.prx.as_deref(),
         &supervisor.config.data_root,

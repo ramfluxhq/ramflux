@@ -13,6 +13,8 @@ use tokio::sync::oneshot;
 /// Upper bound for the push-route clear that `account.remove_local` sends before erasing.
 const REMOVE_PUSH_CLEAR_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
+#[path = "supervisor_agent_host.rs"]
+mod agent_host;
 #[path = "supervisor_app_lifecycle.rs"]
 mod app_lifecycle;
 #[path = "supervisor_app_lock.rs"]
@@ -50,6 +52,12 @@ pub(super) struct Supervisor {
     backup_expiry: RefCell<Option<tokio::task::JoinHandle<()>>>,
     agent_repairs: RefCell<Option<tokio::task::JoinHandle<()>>>,
     pub(super) accounts: RefCell<BTreeMap<String, AccountActor>>,
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+    agent_hosts: RefCell<crate::prx_host::participant::Participants>,
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+    agent_host_settings: RefCell<Option<crate::prx_host::participant::Settings>>,
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+    agent_host_control: tokio::sync::Mutex<()>,
     restore_states: RefCell<BTreeMap<String, RestoreState>>,
     subscribers: Rc<RefCell<BTreeMap<u64, LocalBusSubscriber>>>,
     events: mpsc::Sender<EventBatch>,
@@ -105,6 +113,12 @@ impl Supervisor {
             installing: RefCell::new(BTreeSet::default()),
             backup_expiry: RefCell::new(None),
             agent_repairs: RefCell::new(None),
+            #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+            agent_host_settings: RefCell::new(config.agent_host.clone()),
+            #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+            agent_hosts: RefCell::new(crate::prx_host::participant::Participants::default()),
+            #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+            agent_host_control: tokio::sync::Mutex::new(()),
             config,
             app_fences,
             controls: RefCell::new(BTreeMap::new()),
@@ -610,7 +624,7 @@ impl Supervisor {
             }
             "daemon.status" => {
                 return Ok(reply(
-                    serde_json::json!({"accounts": self.accounts.borrow().values().filter(|actor| actor.is_open()).count(), "socket_path": self.config.socket_path, "born_v3_creation":true, "schema_generation": ramflux_protocol::schema_profile::ACTIVE_STORAGE_GENERATION}),
+                    serde_json::json!({"accounts": self.accounts.borrow().values().filter(|actor| actor.is_open()).count(), "socket_path": self.config.socket_path, "born_v3_creation":true, "schema_generation": ramflux_protocol::schema_profile::ACTIVE_STORAGE_GENERATION, "agent_hosts": self.agent_host_status()}),
                 ));
             }
             "daemon.stop" => {
@@ -706,6 +720,9 @@ impl Supervisor {
             self.backup_jobs.app_lock_account(&id).await?;
         }
         let unlocking = request.method == "account.unlock";
+        if locking {
+            self.stop_agent_hosts_for(&id).await?;
+        }
         let mut request = command(request, connection);
         request.attended = self.attended.borrow().values().any(|account| account == &id);
         request.nodes = Some(self.nodes.borrow().clone());
@@ -747,17 +764,26 @@ impl Supervisor {
             self.app_unlocked(&id)?;
         }
         if locking && response.is_ok() {
-            actor.stop().await?;
-            self.set_unlocked(&id, false).await?;
-            self.clear_device_wrap(&id).await?;
-            self.accounts.borrow_mut().remove(&id);
-            self.subscribers.borrow_mut().retain(|_, subscriber| subscriber.account_id != id);
-            self.attended.borrow_mut().retain(|_, account| account != &id);
-            if self.index.app_lock_policy(&id)?.enabled {
-                self.finish_hard_app_lock(&id).await?;
-            }
+            self.finish_account_lock(&id, &actor).await?;
+        }
+        if locking && response.is_err() {
+            self.allow_agent_hosts_for(&id);
         }
         response
+    }
+
+    /// Finish the successful explicit lock before acknowledging it or allowing another host.
+    async fn finish_account_lock(&self, id: &str, actor: &AccountActor) -> Result<(), SdkError> {
+        actor.stop().await?;
+        self.set_unlocked(id, false).await?;
+        self.clear_device_wrap(id).await?;
+        self.accounts.borrow_mut().remove(id);
+        self.subscribers.borrow_mut().retain(|_, subscriber| subscriber.account_id != id);
+        self.attended.borrow_mut().retain(|_, account| account != id);
+        if self.index.app_lock_policy(id)?.enabled {
+            self.finish_hard_app_lock(id).await?;
+        }
+        Ok(())
     }
 
     async fn locked_native_status(
@@ -1054,7 +1080,9 @@ impl Supervisor {
     /// stop, the index unlock flag, and the removal from the account, subscriber and attended maps.
     /// Does nothing when the account is not open. Stage D3 pauses an agent through it.
     pub(super) async fn lock_account_session(&self, id: &str) -> Result<(), SdkError> {
+        self.stop_agent_hosts_for(id).await?;
         let Some(actor) = self.accounts.borrow().get(id).cloned() else {
+            self.allow_agent_hosts_for(id);
             return Ok(());
         };
         let (outbound, _receiver) = mpsc::channel(1);
@@ -1084,10 +1112,12 @@ impl Supervisor {
 
     async fn set_unlocked(&self, id: &str, unlocked: bool) -> Result<(), SdkError> {
         let index = self.index.clone();
-        let id = id.to_owned();
-        super::lifecycle::spawn_blocking(move || index.set_account_unlocked(&id, unlocked))
+        let writer_id = id.to_owned();
+        super::lifecycle::spawn_blocking(move || index.set_account_unlocked(&writer_id, unlocked))
             .await
             .map_err(|error| SdkError::LocalBus(format!("index writer failed: {error}")))??;
+        // The actor/index transition is now visible to maintenance; the temporary fence may lift.
+        self.allow_agent_hosts_for(id);
         Ok(())
     }
 
@@ -1418,6 +1448,7 @@ fn spawn_agent_repairs(owner: std::rc::Weak<Supervisor>) -> tokio::task::JoinHan
                 break;
             }
             Box::pin(supervisor.maintain_agent_repairs()).await;
+            Box::pin(supervisor.maintain_agent_hosts()).await;
             if tick.is_multiple_of(super::agent_advance::EXPIRY_SWEEP_SECS) {
                 Box::pin(supervisor.expire_overdue_creations()).await;
             }
