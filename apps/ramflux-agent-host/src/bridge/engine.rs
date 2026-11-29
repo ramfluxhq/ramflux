@@ -27,7 +27,7 @@ pub struct BridgeEngine {
 }
 impl BridgeEngine {
     /// # Errors
-    /// Rejects an invalid account identifier or non-absolute socket path.
+    /// Rejects an invalid account identifier, non-absolute or unrepresentable socket path.
     pub fn new(config: &BridgeConfig, account: &str) -> Result<Self> {
         if !config.socket.is_absolute()
             || account.is_empty()
@@ -36,6 +36,7 @@ impl BridgeEngine {
         {
             return Err(Error::Config);
         }
+        crate::config::validate_bridge_socket(&config.socket)?;
         Ok(Self {
             config: config.clone(),
             account: account.into(),

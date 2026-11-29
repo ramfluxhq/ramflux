@@ -153,6 +153,9 @@ impl Config {
     /// # Errors
     /// Enforces finite rule, reply, polling, identifier and state budgets.
     pub fn validate(&self) -> Result<()> {
+        if let Some(EngineConfig::Bridge { bridge }) = &self.engine {
+            validate_bridge_socket(&bridge.socket)?;
+        }
         let prx = self.engine.as_ref().and_then(EngineConfig::prx);
         if self.account_id.is_empty()
             || self.account_id.len() > 256
@@ -195,4 +198,11 @@ impl Config {
         }
         Ok(())
     }
+}
+
+pub(crate) fn validate_bridge_socket(path: &Path) -> Result<()> {
+    use std::os::unix::{ffi::OsStrExt as _, net::SocketAddr};
+    SocketAddr::from_pathname(path)
+        .map(|_| ())
+        .map_err(|_| Error::BridgeSocketPath { bytes: path.as_os_str().as_bytes().len() })
 }

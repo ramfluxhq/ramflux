@@ -61,7 +61,7 @@ impl Turn {
         }
         self.phase = TurnPhase::Terminal;
         self.text.clear();
-        if matches!(code, "done" | "cancelled" | "turn_aborted")
+        if matches!(code, "done" | "cancelled" | "turn_aborted" | "agent_updated")
             || code == "bridge_lost" && self.saw_final
         {
             return Ok(());

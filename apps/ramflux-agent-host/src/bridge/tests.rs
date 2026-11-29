@@ -888,7 +888,7 @@ fn bridge_object_directory_rejects_loose_permissions_and_symlink_roots() -> Test
 
 #[test]
 fn bridge_agent_update_cancellation_is_interruption_without_a_user_error() -> TestResult {
-    for code in ["cancelled", "turn_aborted"] {
+    for code in ["cancelled", "turn_aborted", "agent_updated"] {
         let (_dir, store) = store()?;
         let mut state = State::new("agent");
         state.next_input = 1;
@@ -903,6 +903,62 @@ fn bridge_agent_update_cancellation_is_interruption_without_a_user_error() -> Te
         assert!(
             journal.snapshot()?.turns.is_empty(),
             "an interrupted accepted turn must retire rather than become eligible for input resend"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn bridge_socket_path_capacity_checks_full_encoded_path_before_startup() -> TestResult {
+    const MACOS_SUN_PATH_BYTES: usize = 104;
+    const LINUX_SUN_PATH_BYTES: usize = 108;
+    let capacity =
+        if cfg!(target_os = "macos") { MACOS_SUN_PATH_BYTES } else { LINUX_SUN_PATH_BYTES };
+    let valid = BridgeConfig {
+        socket: format!("/{}", "s".repeat(capacity.saturating_sub(2))).into(),
+        authorization: BridgeAuthorization::Full,
+    };
+    assert!(
+        BridgeEngine::new(&valid, "agent").is_ok(),
+        "a full path leaving room for the terminator must fit the native socket address"
+    );
+    let invalid = BridgeConfig {
+        socket: format!("/{}", "s".repeat(capacity.saturating_sub(1))).into(),
+        ..valid
+    };
+    let Err(error) = BridgeEngine::new(&invalid, "agent") else {
+        return Err("overlong socket path accepted".into());
+    };
+    assert!(
+        matches!(&error, Error::BridgeSocketPath { bytes } if *bytes == capacity),
+        "constructor must report the complete path's byte count rather than wait for connect failure"
+    );
+    let diagnostic = error.to_string();
+    assert!(
+        diagnostic.contains("104")
+            && diagnostic.contains("108")
+            && diagnostic.contains("full path"),
+        "startup error must explain both platform capacities and the full-path constraint"
+    );
+    let config = crate::Config {
+        socket: "/private/rfd.sock".into(),
+        state_file: "/private/state.json".into(),
+        account_id: "agent".into(),
+        rules: Vec::new(),
+        engine: Some(crate::EngineConfig::Bridge { bridge: invalid }),
+        poll_interval_ms: 250,
+        max_pending_turns: 0,
+    };
+    assert!(
+        matches!(config.validate(), Err(Error::BridgeSocketPath { .. })),
+        "configuration must fail before credentials or RFD are touched"
+    );
+    for path in [format!("/{}", "é".repeat(capacity / 2)), "/private/bad\0socket".into()] {
+        let config = BridgeConfig { socket: path.into(), authorization: BridgeAuthorization::Full };
+        assert!(
+            matches!(BridgeEngine::new(&config, "agent"), Err(Error::BridgeSocketPath { .. })),
+            "path validation must count encoded bytes and refuse embedded NUL"
         );
     }
     Ok(())

@@ -6,7 +6,7 @@ consume the daemon-generated one-use provisioning bundle; it never receives a re
 phrase, master key, branch key, human credential, or grant confirmation. Rules match
 trimmed whole messages exactly and return one text reply or one bounded
 surface batch.
-The host can use either deterministic rules or a local PRX console API.
+The host supports deterministic rules and PRX dialogue through a private bridge or the console API.
 
 The live native human owner creates the `headless_ai` account through the local-bus
 ceremony in an unlocked owner session documented in `docs/local_bus_account_creation.md`, saves the service phrase,
@@ -314,7 +314,7 @@ providers; checkpoints are provider/account bound and are not migrated.
   "account_id": "agent-account",
   "engine": {
     "bridge": {
-      "socket": "/private/prx-workspace/ramflux/run/<account-sha256-hex>.sock",
+      "socket": "/private/prx-workspace/ramflux/run/<account-sha256-prefix16>.sock",
       "authorization": "full"
     }
   },
@@ -323,10 +323,15 @@ providers; checkpoints are provider/account bound and are not migrated.
 ```
 
 Bind an enabled named agent record through the authenticated agent-management
-API (`rf_account_id`, revision-checked PUT). TOML account bindings are removed.
-The PRX daemon
-creates `<workspace>/ramflux/run/<sha256_hex(UTF-8 account_id)>.sock`; give the
-complete path to `engine.bridge.socket`. The daemon opens no socket without an enabled bound agent; `socket_path` only selects unbound library/test sockets.
+API (`rf_account_id`, revision-checked PUT). This binding is the complete bridge
+setup; no Ramflux-specific init flag or TOML account list is required.
+The PRX daemon creates `<workspace>/ramflux/run/<prefix>.sock`, where `prefix`
+is the first 16 lowercase hex characters of SHA-256 over the account ID's UTF-8
+bytes. Give the complete path to `engine.bridge.socket`. The host checks the
+full encoded path against the native Unix address capacity: 104 bytes on macOS
+and 108 on Linux, including the terminator. An overlong path produces a clear
+startup error. The daemon opens no socket without an enabled bound agent;
+`socket_path` only selects unbound library/test sockets.
 PRX listens; the host connects as the same Unix user. The bridge socket must be
 owner-only and its immediate parent must be an owner-only directory; symlinks are
 rejected. A second-connection refusal stops the host instead of taking over a slot.
@@ -392,7 +397,9 @@ measured separately from the fake-peer unit fixtures.
 
 Every agent-record PUT or DELETE restarts all PRX bridge sockets. The host
 reconnects and repeats hello with backoff, preserving accepted input receipts.
-Cancelled or aborted turns retire as interruptions without an extra user error.
+Cancelled or aborted turns, including explicit `agent_updated`, retire as
+interruptions without an extra user error. The host does not infer update causes
+from a timing window.
 A missing socket can mean a disabled or unbound agent.
 
 Start the same provisioned host with the bridge configuration:
