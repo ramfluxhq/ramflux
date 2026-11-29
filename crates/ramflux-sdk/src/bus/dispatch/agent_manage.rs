@@ -27,6 +27,8 @@ const UPDATE_FIELDS: &[&str] = &[
     "enabled",
     "limits",
     "confirm_high_risk",
+    "parent",
+    "confirmed",
 ];
 const SWITCH_FIELDS: &[&str] = &["agent_anchor", "revision"];
 
@@ -90,6 +92,10 @@ struct Change {
     #[allow(clippy::option_option)]
     limits: Option<Option<AgentLimits>>,
     confirm_high_risk: bool,
+    /// `Some(None)` detaches to top-level. Absent leaves the parent as it is.
+    #[allow(clippy::option_option)]
+    parent: Option<Option<String>>,
+    confirmed: bool,
 }
 
 struct Parsed {
@@ -105,6 +111,24 @@ async fn change(
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let client = prx_client(request, state)?;
     let parsed = parse(&request.body, switch)?;
+    if parsed.change.parent.is_some() {
+        if !parsed.change.confirmed {
+            return Err(refused("confirmation_required", "confirmation_required"));
+        }
+        let caps = client.capabilities().await.map_err(|error| map_prx(&error))?;
+        if !caps.has(ramflux_prx_client::AGENT_HIERARCHY_V1) {
+            return Err(crate::agent_record::unavailable());
+        }
+        let records = account(request, state)?.agent_record_store()?.records()?;
+        crate::agent_record::check_link(
+            &records,
+            &crate::agent_record::LinkCheck {
+                agent: Some(&parsed.anchor),
+                parent: parsed.change.parent.as_ref().and_then(|parent| parent.as_deref()),
+                create: false,
+            },
+        )?;
+    }
     let name = name_of(&parsed.anchor)?;
     let record = load_active(request, state, &parsed.anchor)?;
     let caps = client.capabilities().await.map_err(|error| map_prx(&error))?;
@@ -135,6 +159,10 @@ async fn change(
     let (readback, applied) =
         apply(&client, &caps, &name, &new, reviewed.as_ref(), &parsed).await?;
     mirror(request, state, &parsed.anchor, &readback, parsed.change.prompt == Some(None))?;
+    if let Some(parent) = parsed.change.parent.clone() {
+        let now = super::super::custody_setup::now()?;
+        account(request, state)?.agent_set_parent(&parsed.anchor, parent, now)?;
+    }
     Ok(local_bus_ok(answer(&parsed.anchor, &readback, applied)))
 }
 
@@ -231,7 +259,8 @@ fn base_from_record(
     record: &crate::agent_record::StoredAgentRecord,
     change: &Change,
 ) -> Result<AgentConfig, SdkError> {
-    if let Some(config) = fields::config_of_record(record) {
+    if let Some(mut config) = fields::config_of_record(record) {
+        config.parent_name = prx_parent(record.parent.as_deref());
         return Ok(config);
     }
     Ok(AgentConfig {
@@ -243,7 +272,13 @@ fn base_from_record(
         enabled: true,
         limits: None,
         approval_wait_secs: ramflux_prx_client::DEFAULT_APPROVAL_WAIT_SECS,
+        parent_name: None,
     })
+}
+
+fn prx_parent(id: Option<&str>) -> Option<String> {
+    id.and_then(|id| crate::prx_owner::name_from_anchor(id).ok())
+        .map(|name| name.as_str().to_owned())
 }
 
 /// `base` with the given fields set, validated as a whole before PRX is written.
@@ -268,6 +303,17 @@ fn overlay(mut config: AgentConfig, change: &Change) -> Result<AgentConfig, SdkE
     }
     if let Some(limits) = &change.limits {
         config.limits.clone_from(limits);
+    }
+    if let Some(parent) = &change.parent {
+        config.parent_name = match parent {
+            None => None,
+            Some(id) => Some(
+                crate::prx_owner::name_from_anchor(id)
+                    .map_err(|_| field_invalid("parent"))?
+                    .as_str()
+                    .to_owned(),
+            ),
+        };
     }
     let names = fields::tools_names(&config.tools);
     let (turns, cost) = config.limits.as_ref().map_or((None, None), |limits| {
@@ -340,6 +386,8 @@ fn parse(body: &Value, switch: Option<bool>) -> Result<Parsed, SdkError> {
         enabled: switch.or(flag_of(body, "enabled")?),
         limits: limits_of(body)?,
         confirm_high_risk: flag_of(body, "confirm_high_risk")?.unwrap_or(false),
+        parent: parent_of(body)?,
+        confirmed: flag_of(body, "confirmed")?.unwrap_or(false),
     };
     Ok(Parsed { anchor, revision, change })
 }
@@ -370,6 +418,16 @@ fn prompt_of(body: &Value) -> Result<Option<Option<String>>, SdkError> {
         Some(Value::Null) => Ok(Some(None)),
         Some(Value::String(text)) => Ok(Some(Some(text.clone()))),
         Some(_) => Err(field_invalid("prompt")),
+    }
+}
+
+#[allow(clippy::option_option)]
+fn parent_of(body: &Value) -> Result<Option<Option<String>>, SdkError> {
+    match body.get("parent") {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(Value::String(text)) => Ok(Some(Some(text.clone()))),
+        Some(_) => Err(field_invalid("parent")),
     }
 }
 

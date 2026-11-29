@@ -115,6 +115,7 @@ fn begin_input(request_id: &str, owner: &str, primary: &DeviceRef, expires: u64)
             profile_epoch: 1,
         },
         primary_branch_expires_at: expires,
+        parent: None,
     }
 }
 
