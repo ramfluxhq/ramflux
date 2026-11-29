@@ -29,6 +29,8 @@ pub struct AttachmentRetirementOutbox<'a> {
     db: &'a AccountDb,
     account: &'a BornAccount,
 }
+
+enum EvidenceTime { Publication(u64), OpaqueRetirement(u64) }
 impl<'a> AttachmentRetirementOutbox<'a> {
     /// # Errors
     /// Refuses mismatched account/database authority or an unbound database path.
@@ -58,7 +60,7 @@ impl<'a> AttachmentRetirementOutbox<'a> {
         source: &RetirementSource<'_>,
         now: u64,
     ) -> Result<(), SdkError> {
-        self.bind_registered_at(message, reference_hash, capability, source, now, false)
+        self.bind_registered_at(message, reference_hash, capability, source, EvidenceTime::Publication(now))
     }
 
     /// Bind opaque grant evidence for retirement even after its read lifetime ended.
@@ -70,7 +72,7 @@ impl<'a> AttachmentRetirementOutbox<'a> {
         source: &RetirementSource<'_>,
         now: u64,
     ) -> Result<(), SdkError> {
-        self.bind_registered_at(message, reference_hash, capability, source, now, true)
+        self.bind_registered_at(message, reference_hash, capability, source, EvidenceTime::OpaqueRetirement(now))
     }
 
     fn bind_registered_at(
@@ -79,11 +81,11 @@ impl<'a> AttachmentRetirementOutbox<'a> {
         reference_hash: &str,
         capability: &[u8],
         source: &RetirementSource<'_>,
-        now: u64,
-        opaque_retirement: bool,
+        time: EvidenceTime,
     ) -> Result<(), SdkError> {
+        let now = match time { EvidenceTime::Publication(now) | EvidenceTime::OpaqueRetirement(now) => now };
         self.db.gc_attachment_retirements(now, 64)?;
-        let verify_at = if opaque_retirement {
+        let verify_at = if matches!(time, EvidenceTime::OpaqueRetirement(_)) {
             let grant = AttachmentRegistrationReceipt::signed_grant(capability).map_err(refused)?;
             if !matches!(
                 grant.grant().audience,

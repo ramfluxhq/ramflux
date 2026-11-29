@@ -256,13 +256,15 @@ impl Forwarder for AdmittedPeer<'_> {
         peer_post(
             self.state,
             self.tls,
+            ForwardRequest {
             node,
             path,
             body,
             deadline,
-            ForwardLimits {
+            limits: ForwardLimits {
                 reply_bytes: MAX_BODY,
                 capability: ramflux_node_core::ATTACHMENT_RENEWAL_CAPABILITY,
+            },
             },
         )
     }
@@ -273,15 +275,20 @@ pub(super) struct ForwardLimits {
     pub capability: &'static str,
 }
 
+pub(super) struct ForwardRequest<'a> {
+    pub node: &'a str,
+    pub path: &'a str,
+    pub body: Vec<u8>,
+    pub deadline: Instant,
+    pub limits: ForwardLimits,
+}
+
 pub(super) fn peer_post(
     state: &crate::SharedFederationTrustState,
     tls: &ramflux_transport::MeshTlsConfig,
-    node: &str,
-    path: &str,
-    body: Vec<u8>,
-    deadline: Instant,
-    limits: ForwardLimits,
+    request: ForwardRequest<'_>,
 ) -> Result<Vec<u8>, RenewalRefusal> {
+    let ForwardRequest { node, path, body, deadline, limits } = request;
     let state = state.snapshot().map_err(transport)?;
     if !state.can_deliver_to(node, crate::now_unix_seconds().map_err(transport)?)
         || !state.negotiated_capabilities(node).is_some_and(|caps| caps.contains(limits.capability))

@@ -209,7 +209,7 @@ pub(super) fn queue(store: &Store, group: &[u8; 32], posts: &[[u8; 16]]) -> Resu
         if !ids.contains(post) { ids.push(*post); }
     }
     let excess = ids.len().saturating_sub(200);
-    ids.drain(..excess);
+    let ids: Vec<_> = ids.into_iter().skip(excess).collect();
     store.write(WANTED, group, &ids)
 }
 

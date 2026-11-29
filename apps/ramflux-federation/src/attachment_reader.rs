@@ -124,13 +124,15 @@ fn forward_checked(
     let reply = crate::attachment_renewal::peer_post(
         context.state,
         &context.router.tls,
-        &source,
-        ATTACHMENT_READER_PEER_PATH,
-        bytes,
+        crate::attachment_renewal::ForwardRequest {
+        node: &source,
+        path: ATTACHMENT_READER_PEER_PATH,
+        body: bytes,
         deadline,
-        crate::attachment_renewal::ForwardLimits {
+        limits: crate::attachment_renewal::ForwardLimits {
             reply_bytes: ATTACHMENT_READER_REPLY_MAX,
             capability: ATTACHMENT_READER_CAPABILITY,
+        },
         },
     )
     .map_err(|_| Failure::Unavailable)?;
