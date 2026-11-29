@@ -543,6 +543,16 @@ fn handle_public(shared: &Shared, bytes: &[u8]) -> Result<bool, SdkError> {
             shared.complete(id, completed);
         }
     } else if !is_credential_request(&frame) {
+        // Session frames are not journal events. They do not need a subscription generation,
+        // and they must not use the single app-lock control slot.
+        let session = frame.get("method").and_then(serde_json::Value::as_str)
+            == Some(crate::bus::session_event::METHOD);
+        if session {
+            super::native_error::frame(&mut frame);
+            shared.push_session(serde_json::to_vec(&frame)?);
+            crate::bus::inprocess::erase_value(&mut frame);
+            return Ok(stop_requested);
+        }
         // A prompt that escaped the credential bridge has no subscription generation.
         // Treating it as an event closes the worker.
         let generation = generation
