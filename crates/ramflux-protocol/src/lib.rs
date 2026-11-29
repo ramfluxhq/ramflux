@@ -138,6 +138,8 @@ pub use sender_transcript::{
 
 mod call;
 pub use call::*;
+mod turn_credentials;
+pub use turn_credentials::*;
 mod call_resolution;
 pub use call_resolution::*;
 

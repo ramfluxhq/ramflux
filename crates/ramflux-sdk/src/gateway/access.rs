@@ -166,6 +166,11 @@ pub trait GatewaySessionAccess: Send + sealed::ClassifiedSubmit + MlsFrameAccess
         &mut self,
         body: ramflux_protocol::VoiceLeaseRequest,
     ) -> GatewayCallFuture<'_, ramflux_protocol::VoiceLeaseResponse>;
+    /// Fetches reusable TURN REST credentials. The account comes from the live session.
+    ///
+    /// # Errors
+    /// Returns an error if the session exchange is refused, cancelled, or expires.
+    fn turn_credentials(&mut self) -> GatewayCallFuture<'_, ramflux_protocol::TurnCredentials>;
     /// # Errors
     /// Returns an error if the session exchange is refused, cancelled, or expires.
     fn set_push_route(
@@ -364,6 +369,9 @@ impl GatewaySessionAccess for GatewaySessionEngine {
         body: ramflux_protocol::VoiceLeaseRequest,
     ) -> GatewayCallFuture<'_, ramflux_protocol::VoiceLeaseResponse> {
         Box::pin(GatewaySessionEngine::voice_lease(self, body))
+    }
+    fn turn_credentials(&mut self) -> GatewayCallFuture<'_, ramflux_protocol::TurnCredentials> {
+        Box::pin(GatewaySessionEngine::turn_credentials(self))
     }
     fn set_push_route(
         &mut self,
@@ -593,6 +601,9 @@ impl GatewaySessionAccess for CountingGateway {
         _body: ramflux_protocol::VoiceLeaseRequest,
     ) -> GatewayCallFuture<'_, ramflux_protocol::VoiceLeaseResponse> {
         unused("voice_lease")
+    }
+    fn turn_credentials(&mut self) -> GatewayCallFuture<'_, ramflux_protocol::TurnCredentials> {
+        unused("turn_credentials")
     }
     fn set_push_route(
         &mut self,
