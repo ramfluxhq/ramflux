@@ -403,17 +403,19 @@ impl RamfluxClient {
         &self,
         body: &serde_json::Value,
     ) -> Result<serde_json::Value, SdkError> {
-        #[derive(serde::Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Request {
-            peer_anchor: String,
+        let fields = body
+            .as_object()
+            .ok_or_else(|| crate::bindings::invalid("conversation.dm.id requires peer_anchor"))?;
+        if fields.len() != 1 {
+            return Err(crate::bindings::invalid("conversation.dm.id requires peer_anchor"));
         }
-        let request: Request = serde_json::from_value(body.clone())
-            .map_err(|_| crate::bindings::invalid("conversation.dm.id requires peer_anchor"))?;
+        let Some(peer_anchor) = fields.get("peer_anchor").and_then(serde_json::Value::as_str)
+        else {
+            return Err(crate::bindings::invalid("conversation.dm.id requires peer_anchor"));
+        };
         let own = self.own_account_anchor()?;
-        let conversation_id =
-            ramflux_protocol::message::dm_scope::derive(&own, &request.peer_anchor)
-                .map_err(dm_scope_error)?;
+        let conversation_id = ramflux_protocol::message::dm_scope::derive(&own, peer_anchor)
+            .map_err(dm_scope_error)?;
         Ok(serde_json::json!({ "conversation_id": conversation_id }))
     }
 
