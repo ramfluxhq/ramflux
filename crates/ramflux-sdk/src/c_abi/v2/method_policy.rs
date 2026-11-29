@@ -224,6 +224,7 @@ policies! {
     "group.mark_read" => ("group", true, true, false, false),
     "group.member.ban" => ("group", true, true, false, false),
     "group.member.remove" => ("group", true, true, false, false),
+    "group.member.unban" => ("group", true, true, false, false),
     "group.members" => ("group", false, true, false, false),
     "group.message.delete" => ("group", true, true, false, false),
     "group.refresh" => ("group", false, true, false, false),

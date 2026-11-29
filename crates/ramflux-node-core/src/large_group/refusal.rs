@@ -11,6 +11,8 @@ use crate::NodeCoreError;
 /// Why the host refused one request.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LgRefusal {
+    #[error("ban_capacity")]
+    BanCapacity,
     #[error("group_dissolved")]
     GroupDissolved,
     #[error("authority_conflict")]
@@ -131,6 +133,7 @@ impl LgRefusal {
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
+            Self::BanCapacity => "ban_capacity",
             Self::GroupDissolved => "group_dissolved",
             Self::AuthorityConflict => "authority_conflict",
             Self::OperationConflict => "operation_conflict",

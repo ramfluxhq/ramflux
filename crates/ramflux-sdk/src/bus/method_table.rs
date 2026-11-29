@@ -312,6 +312,7 @@ methods! {
         "group.leave",
         "group.member.ban",
         "group.member.remove",
+        "group.member.unban",
         "group.message.delete",
         "group.refresh",
         "group.requests.approve",

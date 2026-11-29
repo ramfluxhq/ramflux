@@ -21,11 +21,14 @@ const BLOB: Tbl = TableDefinition::new("lg_blob_v1");
 const ROUTE: Tbl = TableDefinition::new("lg_route_v1");
 const ADMIN: Tbl = TableDefinition::new("lg_admin_v1");
 const WELCOME: Tbl = TableDefinition::new("lg_welcome_v1");
+const BAN: Tbl = TableDefinition::new("lg_ban_v1");
 const ATTACH: Tbl = TableDefinition::new("lg_attach_v1");
 
 /// The tables of the group host.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum LgTable {
+    /// Active opaque ban identifiers and retained host receipts.
+    Ban,
     /// Per-group counters and the head chain position.
     Head,
     /// The entry log.
@@ -54,7 +57,8 @@ pub(crate) enum LgTable {
 }
 
 impl LgTable {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
+        Self::Ban,
         Self::Head,
         Self::Log,
         Self::Pset,
@@ -71,6 +75,7 @@ impl LgTable {
 
     const fn def(self) -> Tbl {
         match self {
+            Self::Ban => BAN,
             Self::Head => HEAD,
             Self::Log => LOG,
             Self::Pset => PSET,

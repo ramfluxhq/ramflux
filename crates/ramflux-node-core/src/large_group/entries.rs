@@ -37,6 +37,8 @@ pub struct AppendReceipt {
     pub head: [u8; 32],
     /// Host signature over `head_n`.
     pub host_sig: [u8; 64],
+    /// Retained evidence, present exactly for an accepted Ban commit.
+    pub ban_receipt: Vec<u8>,
 }
 
 /// Who authorised an entry.
@@ -107,6 +109,9 @@ impl LargeGroupHost {
 impl Cx<'_> {
     fn submit(&self, env: &Envelope) -> LgResult<AppendReceipt> {
         let gid = env.header.group_id;
+        if let Some(receipt) = self.policy_replay(env)? {
+            return Ok(receipt);
+        }
         if let Some(receipt) = self.lifecycle_replay(env)? {
             return Ok(receipt);
         }
@@ -137,9 +142,18 @@ impl Cx<'_> {
                 if matches!(signer, Signer::Admin(_)) && head.transfer_undo_role != u8::MAX {
                     LargeGroupHost::invalidate_void(&mut head);
                 }
+                if !env.header.revoke_ban_ids.is_empty() {
+                    if env.header.epoch != head.epoch {
+                        return Err(LgRefusal::Stale { epoch: head.epoch });
+                    }
+                    check_commit_aad(&env.header, mls.bytes())?;
+                    LargeGroupHost::invalidate_void(&mut head);
+                }
+                self.revoke_bans(&gid, &env.header.revoke_ban_ids)?;
                 self.reference_blob(&gid, env)?;
                 let row =
                     self.append_entry(&gid, &mut head, env.header.clone(), env.payload.clone())?;
+                self.save_policy_operation(&gid, &env.header, &row, head.log_seq)?;
                 if env.header.kind == EnvKind::Post {
                     head.post_count = head.post_count.saturating_add(1);
                 }
@@ -174,6 +188,7 @@ impl Cx<'_> {
             appended_at_ms: row.appended_ms,
             head: row.head,
             host_sig: row.sig,
+            ban_receipt: self.receipt_for_header(&gid, &env.header)?,
         })
     }
 
@@ -311,7 +326,7 @@ impl Cx<'_> {
                 return Err(LgRefusal::OwnerUnremovable);
             }
             let ground_ok = match removal.ground {
-                RemoveGround::Admin => by_admin,
+                RemoveGround::Admin | RemoveGround::Ban => by_admin,
                 RemoveGround::Leave => row.leaving,
                 RemoveGround::OwnSibling | RemoveGround::Rejoin => true,
             };
@@ -332,9 +347,11 @@ impl Cx<'_> {
             (false, None) => return Err(LgRefusal::BlobMissing),
             (true, _) => {}
         }
+        self.preflight_ban(gid, header)?;
         // 6: append; epoch + 1; leaf set and queues follow the cleartext header.
         let row = self.append_entry(gid, head, header.clone(), env.payload.clone())?;
         let seq = head.log_seq;
+        self.accept_ban(gid, header, &row, seq, &head.join_pk)?;
         if let Some(welcome_ref) = header.welcome_ref {
             self.welcome_store(gid, seq, &welcome_ref, &header.added_p)?;
         }
@@ -351,7 +368,7 @@ impl Cx<'_> {
         for removal in &header.removed {
             self.pset_remove(gid, head, &removal.p)?;
             self.set_role(gid, &removal.p, ROLE_MEMBER)?;
-            admin_removal |= removal.ground == RemoveGround::Admin;
+            admin_removal |= matches!(removal.ground, RemoveGround::Admin | RemoveGround::Ban);
         }
         if let Some(join_pk) = header.join_pk_new {
             head.join_pk = join_pk;
@@ -429,6 +446,7 @@ impl Cx<'_> {
             .get(LgTable::Log, &key(gid, &[&target.to_be_bytes()]))?
             .ok_or(LgRefusal::NotFound)?;
         let voided = Envelope::decode(&LogRow::decode(&bytes)?.envelope)?;
+        self.undo_ban(gid, head, &voided.header)?;
         let entry = self.append_entry(gid, head, env.header.clone(), env.payload.clone())?;
         for p in &voided.header.added_p {
             self.pset_remove(gid, head, p)?;

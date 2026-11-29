@@ -213,7 +213,7 @@ pub(crate) async fn maintain(
     }
     super::rotation::publish(parts, &mut group, now_ms).await?;
     if parts.store.read::<bool>("rf/lg/snapshot-due", group_id)?.unwrap_or(false) {
-        super::roster::publish_snapshot(parts, &group, now_ms).await?;
+        super::roster::publish_snapshot(parts, &mut group, now_ms).await?;
     }
     post::flush_delayed(parts, &group, now_ms).await?;
     if parts.store.outbox(&group.group_id)?.is_some() {
@@ -349,7 +349,11 @@ fn apply_one(
                     let staged = if matches!(
                         header.lifecycle,
                         ramflux_crypto::large_group::Lifecycle::Transfer(_)
-                    ) {
+                    ) || header
+                        .removed
+                        .iter()
+                        .any(|r| r.ground == ramflux_crypto::large_group::RemoveGround::Ban)
+                    {
                         staged
                             .with_owner_undo(&group.group_id, entry.seq, header.epoch, group.epoch)
                             .map_err(super::host::kv_err)?
@@ -422,6 +426,7 @@ fn apply_own(
                     entry,
                     &staged.output().authenticated,
                 )?;
+                super::ban::authenticated(group, entry, &staged.output().authenticated)?;
                 group.epoch = staged.output().epoch;
                 group.last_commit_ms = now_ms;
                 project_commit(&projected, group, entry, now_ms)?;
@@ -430,7 +435,11 @@ fn apply_own(
                 let staged = if matches!(
                     header.lifecycle,
                     ramflux_crypto::large_group::Lifecycle::Transfer(_)
-                ) {
+                ) || header
+                    .removed
+                    .iter()
+                    .any(|r| r.ground == ramflux_crypto::large_group::RemoveGround::Ban)
+                {
                     staged
                         .with_owner_undo(&group.group_id, entry.seq, header.epoch, group.epoch)
                         .map_err(super::host::kv_err)?
@@ -506,6 +515,10 @@ fn project_commit(
         .store
         .read::<Vec<super::store::RosterEntry>>("rf/lg/accepted-roster", &key)?
         .map_or_else(|| parts.store.roster(&group.group_id), Ok)?;
+    if !header.removed.iter().any(|r| r.ground == ramflux_crypto::large_group::RemoveGround::Ban) {
+        super::ban::clear_projection_undo(parts.store, &group.group_id)?;
+    }
+    super::ban_policy::accept(parts.store, group, entry, &before)?;
     if let Some(public) = header.join_pk_new {
         super::rotation::note_public(parts.store, group, public, entry.appended_at_ms)?;
     }
@@ -529,7 +542,14 @@ fn project_commit(
     presentation::commit_membership(parts.store, group, entry, &before)?;
     parts.store.remove("rf/lg/accepted-roster", &key)?;
     let snapshot_seq: u64 = parts.store.read("rf/lg/snapshot-seq", &group.group_id)?.unwrap_or(0);
-    if !header.added_p.is_empty() && snapshot_seq < entry.seq && !group.removed {
+    if (!header.added_p.is_empty()
+        || header
+            .removed
+            .iter()
+            .any(|r| r.ground == ramflux_crypto::large_group::RemoveGround::Ban))
+        && snapshot_seq < entry.seq
+        && !group.removed
+    {
         parts.store.write("rf/lg/snapshot-due", &group.group_id, &true)?;
     }
     Ok(())
@@ -607,6 +627,7 @@ fn record_plain(
                     Some(&by),
                 ),
             )?;
+            super::ban::undo(parts, group, voided)?;
             super::authority::undo(parts, group, voided)?;
             presentation::clear_warning(group, "head_commit_rejected");
         }
@@ -786,7 +807,23 @@ async fn resubmit(parts: &Parts<'_>, group: &mut GroupRow, now_ms: u64) -> Resul
         return Ok(());
     }
     let bucket = if out.kind == "commit" || out.kind == "state" { "commit" } else { "post" };
+    if envelope
+        .header
+        .removed
+        .iter()
+        .any(|row| row.ground == ramflux_crypto::large_group::RemoveGround::Ban)
+    {
+        super::ban::ensure_upload(parts, group, &envelope.header, now_ms).await?;
+    }
     let receipt = commit::submit(parts, group, &out.bytes, bucket, now_ms).await?;
+    if envelope
+        .header
+        .removed
+        .iter()
+        .any(|row| row.ground == ramflux_crypto::large_group::RemoveGround::Ban)
+    {
+        return Ok(()); // Ordered replay alone joins the pending MLS commit and anchor policy.
+    }
     if out.kind == "commit" {
         commit::merge_own(parts, group, now_ms)?;
         let envelope = ramflux_crypto::large_group::Envelope::decode(&out.bytes)
@@ -874,6 +911,11 @@ fn apply_state(
     let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
         return Ok(());
     };
+    if !entry.envelope.header.revoke_ban_ids.is_empty()
+        && value.get("kind").and_then(Value::as_str) != Some("unban")
+    {
+        return Err(fail("policy_rejected", "revocations require a verified unban state"));
+    }
     match value.get("kind").and_then(Value::as_str) {
         Some("dissolved") => {
             require_state_admin(parts, group, sender_leaf)?;
@@ -911,27 +953,16 @@ fn apply_state(
                 events::settings_event(&group.group_id, name, approval, Some(&by)),
             )?;
         }
-        Some("ban") => {
-            require_state_admin(parts, group, sender_leaf)?;
-            let text = value.get("p").and_then(Value::as_str);
-            apply_ban(parts, group, text)?;
-            if let Some(p) = text.and_then(|text| b64_fixed::<32>(text).ok()) {
-                let retired: Vec<super::store::RosterEntry> =
-                    parts.store.read("rf/lg/retired-roster", &group.group_id)?.unwrap_or_default();
-                if let Some(subject) = retired.iter().find(|row| row.p == p) {
-                    presentation::membership(
-                        parts.store,
-                        group,
-                        entry,
-                        &[presentation::change(subject, group, "banned")],
-                        Some(&leaf_author(parts, group, sender_leaf)),
-                    )?;
-                }
-            }
-        }
+        Some("unban") => super::ban::apply_unban(parts, group, entry, sender_leaf, &value)?,
         Some("roster") => super::roster::apply_state(parts.store, group, &value)?,
         Some("snapshot") => {
-            super::roster::apply_snapshot(parts, group, &value, now_ms)?;
+            super::roster::apply_snapshot(
+                parts,
+                group,
+                &value,
+                now_ms,
+                &entry.envelope.header.ban_set_hash,
+            )?;
             parts.store.write("rf/lg/snapshot-seq", &group.group_id, &log_seq)?;
             parts.store.remove("rf/lg/snapshot-due", &group.group_id)?;
         }
@@ -960,21 +991,6 @@ fn require_state_admin(
     } else {
         Err(fail("policy_rejected", "state requires an admin"))
     }
-}
-
-fn apply_ban(parts: &Parts<'_>, group: &GroupRow, text: Option<&str>) -> Result<(), SdkError> {
-    let Some(text) = text else {
-        return Ok(());
-    };
-    let Ok(p) = b64_fixed::<32>(text) else {
-        return Ok(());
-    };
-    let mut bans = parts.store.bans(&group.group_id)?;
-    if !bans.contains(&p) {
-        bans.push(p);
-        parts.store.put_bans(&group.group_id, &bans)?;
-    }
-    Ok(())
 }
 
 fn apply_profile_post(
@@ -1121,6 +1137,7 @@ fn project_received(
         }
         ramflux_mls::ReceivedMessage::Commit { epoch, removed, authenticated } => {
             super::authority::authenticated_transfer(group, entry, authenticated)?;
+            super::ban::authenticated(group, entry, authenticated)?;
             group.epoch = *epoch;
             if *removed {
                 group.removed = true;

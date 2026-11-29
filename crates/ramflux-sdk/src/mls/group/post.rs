@@ -36,6 +36,7 @@ pub(crate) async fn submit_application(
 ) -> Result<SendState, SdkError> {
     let group = commit::load_group(parts.store, group_id)?;
     super::ownership::require_active(&group)?;
+    super::ban_policy::require_ready(parts.store, group_id)?;
     let post_id = random_bytes()?;
     deliver(
         parts,
@@ -64,6 +65,7 @@ pub(crate) async fn delete_own(
 ) -> Result<SendState, SdkError> {
     let group = commit::load_group(parts.store, group_id)?;
     super::ownership::require_active(&group)?;
+    super::ban_policy::require_ready(parts.store, group_id)?;
     let rows = parts.store.history(group_id)?;
     let Some(row) = rows.iter().find(|row| row.post_id == post_id && row.is_me) else {
         return Err(fail("not_found", "post"));
@@ -118,6 +120,7 @@ pub(crate) async fn load_attachment(
 ) -> Result<(Vec<u8>, u64), SdkError> {
     let group = commit::load_group(parts.store, group_id)?;
     super::ownership::require_active(&group)?;
+    super::ban_policy::require_ready(parts.store, group_id)?;
     let secret =
         parts.store.attach(group_id, blob_ref)?.ok_or_else(|| fail("not_found", "attachment"))?;
     let bytes = attach::download(
@@ -573,6 +576,7 @@ pub(crate) async fn send_tracked(
 ) -> Result<TrackedSend, SdkError> {
     let group = commit::load_group(parts.store, group_id)?;
     super::ownership::require_active(&group)?;
+    super::ban_policy::require_ready(parts.store, group_id)?;
     let post_id = random_bytes::<16>()?;
     let tags = super::routes::post_tags(&post_id, mention_keys, random_bytes)?;
     let mut events = Vec::new();

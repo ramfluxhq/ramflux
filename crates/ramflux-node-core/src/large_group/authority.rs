@@ -6,7 +6,7 @@
 use ramflux_crypto::large_group::{
     AUTHORITY_LIMIT, AdminReceipt, AuthorityChange, AuthorityLink, AuthorityState, EnvAuth,
     EnvKind, Envelope, Genesis, Lifecycle, RoleRequest, SignedReq, TransferRecord,
-    empty_ban_set_hash, verify_envelope_sig,
+    verify_envelope_sig,
 };
 
 use super::entries::AppendReceipt;
@@ -141,7 +141,7 @@ impl Cx<'_> {
         env: &Envelope,
     ) -> LgResult<()> {
         if env.header.authority_hash != head.authority_hash
-            || env.header.ban_set_hash != empty_ban_set_hash(gid)
+            || env.header.ban_set_hash != self.ban_set_hash(gid)?
         {
             return Err(LgRefusal::AuthorityConflict);
         }
@@ -289,6 +289,7 @@ impl Cx<'_> {
             appended_at_ms: row.appended_ms,
             head: row.head,
             host_sig: row.sig,
+            ban_receipt: Vec::new(),
         }))
     }
 

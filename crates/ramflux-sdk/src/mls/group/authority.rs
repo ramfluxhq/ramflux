@@ -5,7 +5,7 @@
 
 use ramflux_crypto::large_group::{
     AuthorityChange, AuthorityLink, AuthorityState, EnvAuth, EnvKind, Genesis, Lifecycle, LogView,
-    RoleRequest, SignedReq, empty_ban_set_hash, host_head_verify, verify_envelope_sig,
+    RoleRequest, SignedReq, host_head_verify, verify_envelope_sig,
 };
 use serde_json::json;
 
@@ -65,13 +65,13 @@ pub(super) fn check_entry(
     };
     if header.group_id != group.group_id
         || (header.authority_hash != group.authority_hash && !corrective)
-        || header.ban_set_hash != empty_ban_set_hash(&group.group_id)
     {
         return Err(rejected("entry authority prefix"));
     }
     if group.dissolved_seq.is_some() {
         return Err(host::fail("group_dissolved", "terminal group"));
     }
+    super::ban_policy::check_prefix(group, entry)?;
     verify_head(group, entry)?;
     if entry.seq
         == group.applied_seq.checked_add(1).ok_or_else(|| rejected("apply cursor overflow"))?
@@ -182,7 +182,7 @@ pub(super) fn role(
         .insert("role".to_owned(), json!(if request.action == 1 { "admin" } else { "member" }));
     let by = presentation::member(&author, group);
     advance(parts, group, entry, AuthorityChange::Role(signed))?;
-    parts.store.remove(ramflux_mls::group::undo::OWNER_UNDO_LABEL, &group.group_id)?;
+    super::ban::clear_undo(parts.store, &group.group_id)?;
     presentation::membership(parts.store, group, entry, &[changed], Some(&by))
 }
 

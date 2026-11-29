@@ -9,6 +9,7 @@
 
 pub mod attach;
 mod authority;
+pub mod ban;
 pub mod blobs;
 pub(crate) mod check;
 pub mod entries;

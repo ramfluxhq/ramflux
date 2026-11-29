@@ -279,6 +279,7 @@ mod tests {
             group_id: GID,
             authority_hash: GID,
             ban_set_hash: ramflux_crypto::large_group::empty_ban_set_hash(&GID),
+            revoke_ban_ids: Vec::new(),
             lifecycle: ramflux_crypto::large_group::Lifecycle::None,
             kind,
             epoch,

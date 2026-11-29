@@ -29,6 +29,7 @@ use crate::gateway::GatewayClientFrame;
 pub(crate) struct Receipt {
     pub log_seq: u64,
     pub appended_at_ms: u64,
+    pub ban_receipt: Vec<u8>,
 }
 
 pub(crate) struct QueuedJoin {
@@ -195,6 +196,7 @@ pub(crate) async fn create(
         owner_seed,
         owner_p,
         authority_hash: group_id,
+        ban_set_hash: ramflux_crypto::large_group::empty_ban_set_hash(&group_id),
         dissolved_seq: None,
         join_pk,
         join_sk,
@@ -217,6 +219,7 @@ pub(crate) async fn create(
         removed: false,
         last_commit_ms: 0,
     };
+    super::ban_policy::initialize(parts.store, &group_id)?;
     parts.store.put_group(&row)?;
     Ok(super::CreateResult { group_id })
 }
@@ -363,6 +366,42 @@ pub(crate) async fn submit(
         .await?
     };
     if reply.status != "ok" {
+        let is_ban = envelope
+            .header
+            .removed
+            .iter()
+            .any(|row| row.ground == ramflux_crypto::large_group::RemoveGround::Ban);
+        if (is_ban || envelope.header.kind == EnvKind::State)
+            && matches!(
+                reply.status.as_str(),
+                "stale"
+                    | "authority_conflict"
+                    | "ban_capacity"
+                    | "paced"
+                    | "quota"
+                    | "unauthorized"
+                    | "owner_unremovable"
+                    | "commit_bad_removes"
+                    | "commit_bad_adds"
+                    | "leaf_cap"
+                    | "blob_missing"
+                    | "header_mismatch"
+                    | "bad_request"
+                    | "group_dissolved"
+                    | "operation_conflict"
+                    | "session_scope"
+            )
+        {
+            let pending = parts.store.staging();
+            pending.clear_outbox(&group.group_id)?;
+            if is_ban {
+                super::ban::clear_prepared_blob(&pending, &group.group_id)?;
+                let staged = parts.mls.discard_own(&group.group_id)?;
+                pending.commit_staged(parts.mls, &group.group_id, staged)?;
+            } else {
+                pending.commit_projection()?;
+            }
+        }
         let code = status_code(&reply.status);
         if code == "rate_limited" {
             let retry = reply.retry_at_ms.map(|at| at.saturating_sub(now_ms).div_ceil(1000));
@@ -385,8 +424,12 @@ pub(super) fn parse_receipt(bytes: &[u8]) -> Result<Receipt, SdkError> {
     let appended_at_ms = dec.u64().map_err(|error| fail("bad_request", error.to_string()))?;
     let _head = read_fixed::<32>(&mut dec)?;
     let _sig = read_fixed::<64>(&mut dec)?;
+    let ban_receipt = dec
+        .var(ramflux_crypto::large_group::MAX_BAN_RECEIPT_BYTES)
+        .map_err(|error| fail("bad_request", error.to_string()))?
+        .to_vec();
     finish_dec(&dec)?;
-    Ok(Receipt { log_seq, appended_at_ms })
+    Ok(Receipt { log_seq, appended_at_ms, ban_receipt })
 }
 
 pub(crate) fn seal_application(
@@ -540,6 +583,7 @@ pub(crate) async fn admit(
     if parts.store.outbox(&group.group_id)?.is_some() {
         return Err(fail("queued", "pending group submission"));
     }
+    super::ban_policy::admit(parts.store, group, opened)?;
     let added_p = opened.p;
     let admission =
         super::roster::Admission { kind: kind.code(), join_pk_id, raw: super::roster::raw(opened) };
@@ -668,7 +712,11 @@ pub(crate) async fn elect(
             tracing::warn!("invalid queued group admission rejected");
             continue;
         }
-        if parts.store.bans(&group.group_id)?.contains(&opened.p) {
+        if super::ban_policy::banned(
+            parts.store,
+            &group.group_id,
+            &super::join::credential_anchor(&opened.credential)?,
+        )? {
             continue;
         }
         let declined = parts.store.declined(&group.group_id)?;
@@ -809,7 +857,8 @@ fn header_of(
     EnvHeader {
         group_id: group.group_id,
         authority_hash: group.authority_hash,
-        ban_set_hash: ramflux_crypto::large_group::empty_ban_set_hash(&group.group_id),
+        ban_set_hash: group.ban_set_hash,
+        revoke_ban_ids: Vec::new(),
         lifecycle: ramflux_crypto::large_group::Lifecycle::None,
         kind,
         epoch: group.epoch,

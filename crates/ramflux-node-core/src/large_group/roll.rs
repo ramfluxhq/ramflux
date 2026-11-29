@@ -37,6 +37,7 @@ pub(super) fn host_header(
         group_id: *gid,
         authority_hash: *gid,
         ban_set_hash: ramflux_crypto::large_group::empty_ban_set_hash(gid),
+        revoke_ban_ids: Vec::new(),
         lifecycle: ramflux_crypto::large_group::Lifecycle::None,
         kind,
         epoch,
@@ -167,6 +168,7 @@ impl Cx<'_> {
         let payload = RollPayload { kind, te: head.te, ref_seqs: refs.to_vec() }.encode();
         let mut header = host_header(gid, EnvKind::Roll, head.epoch)?;
         header.authority_hash = head.authority_hash;
+        header.ban_set_hash = self.ban_set_hash(gid)?;
         self.append_entry(gid, head, header, payload)?;
         let kept = window.records().len().saturating_sub(ROLL_RECORDS_KEPT);
         head.rolls = window

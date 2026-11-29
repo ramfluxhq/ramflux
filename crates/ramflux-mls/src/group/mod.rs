@@ -250,10 +250,11 @@ pub enum ReceivedMessage {
 
 /// The own commit operations the facade routes through the gate.
 #[derive(Clone, Copy)]
-enum OwnOp {
+enum OwnOp<'a> {
     Update,
     CommitPending,
     Remove(u32),
+    RemoveMany(&'a [u32]),
 }
 
 pub(crate) struct Loaded {
@@ -940,10 +941,31 @@ impl<K: MlsKv> Mls<K> {
         self.own_commit(group_id, OwnOp::Remove(leaf), meta)
     }
 
+    /// Remove one bounded batch in a single ordinary MLS commit, with authenticated data.
+    ///
+    /// No proposal from the pending store is consumed for a large-group batch.
+    ///
+    /// # Errors
+    /// An empty batch, more than 100 leaves, duplicate or absent leaves, gate rejections,
+    /// an unknown group, or a provider/storage failure. Nothing is staged on rejection.
+    pub fn remove_many_with(
+        &self,
+        group_id: &[u8],
+        leaves: &[u32],
+        meta: CommitMeta<'_>,
+    ) -> Result<Staged<'_, K, CommitOutput>, MlsError> {
+        if leaves.is_empty() || leaves.len() > ramflux_crypto::large_group::MAX_REMOVED {
+            return Err(MlsError::PolicyRejected(
+                "removal batch must contain 1 to 100 leaves".into(),
+            ));
+        }
+        self.own_commit(group_id, OwnOp::RemoveMany(leaves), meta)
+    }
+
     fn own_commit(
         &self,
         group_id: &[u8],
-        operation: OwnOp,
+        operation: OwnOp<'_>,
         meta: CommitMeta<'_>,
     ) -> Result<Staged<'_, K, CommitOutput>, MlsError> {
         let op = self.begin()?;
@@ -955,6 +977,10 @@ impl<K: MlsKv> Mls<K> {
             OwnOp::CommitPending => gate.stage_commit_pending(&mut loaded.group, &signer, meta)?,
             OwnOp::Remove(leaf) => {
                 gate.stage_remove(&mut loaded.group, &signer, LeafNodeIndex::new(leaf), meta)?
+            }
+            OwnOp::RemoveMany(leaves) => {
+                let leaves: Vec<_> = leaves.iter().copied().map(LeafNodeIndex::new).collect();
+                gate.stage_remove_many(&mut loaded.group, &signer, &leaves, meta)?
             }
         };
         let output = CommitOutput {

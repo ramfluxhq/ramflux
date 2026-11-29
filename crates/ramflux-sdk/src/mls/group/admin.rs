@@ -78,23 +78,15 @@ pub(crate) async fn remove(
     let mut group = commit::load_group(parts.store, group_id)?;
     super::ownership::require_active(&group)?;
     require_admin(&group)?;
+    if ban {
+        return super::ban::remove(parts, &mut group, anchor, now_ms).await;
+    }
     let entry = find_anchor(parts, group_id, anchor)?;
     if entry.p == group.owner_p {
         return Err(fail("owner_protected", "owner"));
     }
-    let leaf = entry.leaf.ok_or_else(|| fail("bad_request", "leaf index is not stored"))?;
-    let seq = admin_remove(parts, &mut group, entry.p, leaf, now_ms).await?;
-    if ban {
-        let mut bans = parts.store.bans(group_id)?;
-        if !bans.contains(&entry.p) {
-            bans.push(entry.p);
-            parts.store.put_bans(group_id, &bans)?;
-        }
-        let body = json!({ "kind": "ban", "p": b64(&entry.p) }).to_string().into_bytes();
-        let _ = admin_state(parts, &mut group, &body, now_ms).await;
-    }
-    drop_roster(parts, group_id, &entry.p)?;
-    Ok(seq)
+    let leaf = entry.leaf.ok_or_else(|| fail("member_not_found", "missing leaf"))?;
+    admin_remove(parts, &mut group, entry.p, leaf, now_ms).await
 }
 
 pub(crate) async fn set_named(
@@ -191,14 +183,12 @@ pub(crate) async fn approve(
         .into_iter()
         .find(|row| b64(&row.p) == request_id)
         .ok_or_else(|| fail("request_not_found", request_id))?;
-    if parts.store.bans(group_id)?.contains(&row.p) {
-        return Err(fail("banned", String::new()));
-    }
     let opened = open_row(parts, &group, &row, now_ms)?;
     if opened.p != row.p {
         return Err(fail("host_unusual", "roster p"));
     }
     roster_checks(&group.group_id, &opened, &row.join_pk_id)?;
+    super::ban_policy::admit(parts.store, &group, &opened)?;
     let added = ramflux_mls::key_package_signature_key(&row.key_package).map_err(SdkError::from)?;
     if added != opened.p {
         return Err(fail("host_unusual", "key package"));
@@ -236,7 +226,7 @@ pub(crate) async fn decline(
     parts.store.put_declined(group_id, &rows)
 }
 
-fn require_admin(group: &GroupRow) -> Result<(), SdkError> {
+pub(super) fn require_admin(group: &GroupRow) -> Result<(), SdkError> {
     if group.admin || our_p(&group.owner_seed) == group.owner_p {
         Ok(())
     } else {
@@ -301,11 +291,12 @@ fn signed_plain(
     Ok(Envelope { header, payload: payload.to_vec() }.encode())
 }
 
-fn blank_header(group: &GroupRow, kind: EnvKind, post_id: [u8; 16]) -> EnvHeader {
+pub(super) fn blank_header(group: &GroupRow, kind: EnvKind, post_id: [u8; 16]) -> EnvHeader {
     EnvHeader {
         group_id: group.group_id,
         authority_hash: group.authority_hash,
-        ban_set_hash: ramflux_crypto::large_group::empty_ban_set_hash(&group.group_id),
+        ban_set_hash: group.ban_set_hash,
+        revoke_ban_ids: Vec::new(),
         lifecycle: ramflux_crypto::large_group::Lifecycle::None,
         kind,
         epoch: group.epoch,
@@ -411,8 +402,19 @@ pub(super) async fn admin_state(
     plaintext: &[u8],
     now_ms: u64,
 ) -> Result<u64, SdkError> {
+    admin_state_revoking(parts, group, plaintext, Vec::new(), now_ms).await
+}
+
+pub(super) async fn admin_state_revoking(
+    parts: &Parts<'_>,
+    group: &mut GroupRow,
+    plaintext: &[u8],
+    revoke_ban_ids: Vec<[u8; 16]>,
+    now_ms: u64,
+) -> Result<u64, SdkError> {
     let plain = commit::padded(plaintext.to_vec())?;
     let mut header = blank_header(group, EnvKind::State, random_bytes()?);
+    header.revoke_ban_ids = revoke_ban_ids;
     let aad = header.aad_bytes();
     let output = parts
         .mls

@@ -7,6 +7,8 @@
 //! rules. MLS itself lives in `ramflux-mls`; this module holds only what the host may see.
 
 mod authority;
+mod ban;
+mod ban_set;
 mod codec;
 mod error;
 mod head;
@@ -18,6 +20,11 @@ mod rules;
 mod token;
 mod wire;
 
+pub use ban::{
+    BanEvidence, BanId, BanReceipt, BanReceiptBody, MAX_ACTIVE_BAN_PROOF_BYTES, MAX_ACTIVE_BANS,
+    MAX_BAN_BINDING_BYTES, MAX_BAN_RECEIPT_BYTES, MAX_POLICY_SNAPSHOT_BYTES,
+};
+pub use ban_set::{ACTIVE_BAN_SET_BYTES, ACTIVE_BAN_SLOT_BYTES, ActiveBanSet, active_ban_set_hash};
 pub use codec::{Dec as LgReader, Enc as LgWriter};
 pub use error::LgError;
 pub use head::{Seen, SeenVerdict, classify_seen, host_head_sign, host_head_verify, next_head};
@@ -45,7 +52,7 @@ pub use wire::{
     RemoveGround, RollPayload, SignedReq, TAG_SLOTS, admin_chain_head, attach_put_body,
     blob_put_body, invite_proof_message, join_bind, join_proof_sign, join_proof_verify,
     key_ack_message, key_ack_sign, key_ack_verify, op_bind, parse_void_payload, sign_envelope,
-    verify_envelope_sig, void_payload,
+    verify_envelope_sig, verify_envelope_sig_digest, void_payload,
 };
 
 pub use authority::{

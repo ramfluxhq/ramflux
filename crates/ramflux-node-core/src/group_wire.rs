@@ -17,7 +17,7 @@
 //! | `status` | member | empty | `epoch u64, log_seq u64, te u32, floor_seq u64, head[32], var terminal_proof` |
 //! | `read` | member | `from_seq u64, limit u32` | `ReadReply` |
 //! | `blob.get` | member | `blob_ref[32], idx u32` | chunk bytes |
-//! | `submit` | member | `Envelope` (token auth) | `log_seq u64, appended_at u64, head[32], sig[64]` |
+//! | `submit` | member | `Envelope` (token auth) | `log_seq u64, appended_at u64, head[32], sig[64], var ban_receipt` |
 //! | `blob.put` | member | `blob_ref[32], idx u32, total u32, total_bytes u64, var auth, var chunk` | `received u32, complete u8` |
 //! | `attach.put` | member | `blob_ref[32], idx u32, total u32, total_bytes u64, var del_hash (idx 0: 32 bytes, else empty), var auth (idx 0), var chunk` | `received u32, complete u8` |
 //! | `attach.get` | member | `blob_ref[32], idx u32` | chunk bytes |

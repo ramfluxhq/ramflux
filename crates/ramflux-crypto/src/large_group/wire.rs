@@ -24,7 +24,7 @@ pub const MAX_INLINE_MLS: usize = 512 * 1024;
 /// Removals one commit header may list.
 pub const MAX_REMOVED: usize = 100;
 /// Largest encoded envelope (header plus inline payload).
-pub const MAX_ENVELOPE_BYTES: usize = MAX_INLINE_MLS + 16 * 1024;
+pub const MAX_ENVELOPE_BYTES: usize = MAX_INLINE_MLS + 16 * 1024 + super::ACTIVE_BAN_SLOT_BYTES;
 
 const REQ_DOMAIN: &[u8] = b"rf-lg-req-v1";
 const SIG_DOMAIN: &[u8] = b"rf-lg-env-sig-v1";
@@ -128,6 +128,8 @@ pub enum RemoveGround {
     Leave,
     OwnSibling,
     Rejoin,
+    /// Stable account ban; the host sees only the removed pseudonyms and a random ban id.
+    Ban,
 }
 
 impl RemoveGround {
@@ -137,6 +139,7 @@ impl RemoveGround {
             Self::Leave => 2,
             Self::OwnSibling => 3,
             Self::Rejoin => 4,
+            Self::Ban => 5,
         }
     }
 
@@ -146,6 +149,7 @@ impl RemoveGround {
             2 => Ok(Self::Leave),
             3 => Ok(Self::OwnSibling),
             4 => Ok(Self::Rejoin),
+            5 => Ok(Self::Ban),
             _ => Err(LgError::Format("removal ground")),
         }
     }
@@ -182,6 +186,8 @@ pub struct EnvHeader {
     pub authority_hash: [u8; 32],
     /// Commitment to the complete active-ban set.
     pub ban_set_hash: [u8; 32],
+    /// Active identifiers revoked by this ordered admin State entry.
+    pub revoke_ban_ids: Vec<[u8; 16]>,
     pub lifecycle: Lifecycle,
     pub kind: EnvKind,
     /// MLS epoch the entry was made in.
@@ -276,6 +282,16 @@ impl EnvHeader {
         if !auth_ok {
             return Err(LgError::Format("authorisation for kind"));
         }
+        if self.revoke_ban_ids.len() > super::MAX_ACTIVE_BANS
+            || (!self.revoke_ban_ids.is_empty()
+                && (self.kind != EnvKind::State
+                    || !matches!(self.auth, EnvAuth::AdminSig(_))
+                    || !matches!(self.lifecycle, Lifecycle::None)))
+            || self.revoke_ban_ids.iter().any(|id| *id == [0; 16])
+            || self.revoke_ban_ids.windows(2).any(|pair| pair.first() >= pair.get(1))
+        {
+            return Err(LgError::Format("ban revocation header"));
+        }
         match &self.lifecycle {
             Lifecycle::None => {}
             Lifecycle::Transfer(record)
@@ -313,6 +329,14 @@ impl EnvHeader {
         if self.added_p.len() > MAX_ADDS_PER_COMMIT || self.removed.len() > MAX_REMOVED {
             return Err(LgError::Format("commit list too long"));
         }
+        if self.removed.iter().any(|row| row.ground == RemoveGround::Ban)
+            && (self.post_id == [0; 16]
+                || !self.added_p.is_empty()
+                || self.removed.iter().any(|row| row.ground != RemoveGround::Ban)
+                || !matches!(self.auth, EnvAuth::AdminSig(_)))
+        {
+            return Err(LgError::Format("ban requires one admin removal batch and a nonzero id"));
+        }
         if !self.removed.is_empty() && self.join_pk_new.is_none() {
             return Err(LgError::Format("removal without join key"));
         }
@@ -324,6 +348,10 @@ impl EnvHeader {
 
     fn write_fields(&self, enc: &mut Enc, with_late_refs: bool) {
         enc.fixed(&self.group_id).fixed(&self.authority_hash).fixed(&self.ban_set_hash);
+        enc.u32(u32::try_from(self.revoke_ban_ids.len()).unwrap_or(u32::MAX));
+        for id in &self.revoke_ban_ids {
+            enc.fixed(id);
+        }
         match &self.lifecycle {
             Lifecycle::None => {
                 enc.u8(0);
@@ -399,10 +427,16 @@ impl EnvHeader {
     /// `H(header without token ‖ mls bytes)`: what a token tag and a signature bind.
     #[must_use]
     pub fn bind_hash(&self, payload: &[u8]) -> [u8; 32] {
+        self.bind_hash_from_payload_digest(blake3::hash(payload).as_bytes())
+    }
+
+    /// Bind a retained payload digest without retaining the MLS ciphertext.
+    #[must_use]
+    pub fn bind_hash_from_payload_digest(&self, digest: &[u8; 32]) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new();
         hasher.update(BIND_DOMAIN);
         hasher.update(&self.canonical_without_auth());
-        hasher.update(blake3::hash(payload).as_bytes());
+        hasher.update(digest);
         *hasher.finalize().as_bytes()
     }
 
@@ -410,10 +444,28 @@ impl EnvHeader {
     /// and `log_seq` (the last two are host-written, outside the bind hash).
     #[must_use]
     pub fn chain_hash(&self, payload: &[u8], appended_at_ms: u64, log_seq: u64) -> [u8; 32] {
+        self.chain_hash_from_payload_digest(
+            blake3::hash(payload).as_bytes(),
+            appended_at_ms,
+            log_seq,
+        )
+    }
+
+    /// Reconstruct an accepted entry hash from its retained ciphertext digest.
+    #[must_use]
+    pub fn chain_hash_from_payload_digest(
+        &self,
+        digest: &[u8; 32],
+        appended_at_ms: u64,
+        log_seq: u64,
+    ) -> [u8; 32] {
         let mut auth = Enc::default();
         self.write_auth(&mut auth);
         let mut enc = Enc::new(CHAIN_DOMAIN);
-        enc.fixed(&self.bind_hash(payload)).var(&auth.finish()).u64(appended_at_ms).u64(log_seq);
+        enc.fixed(&self.bind_hash_from_payload_digest(digest))
+            .var(&auth.finish())
+            .u64(appended_at_ms)
+            .u64(log_seq);
         *blake3::hash(&enc.finish()).as_bytes()
     }
 
@@ -426,6 +478,11 @@ impl EnvHeader {
         let group_id = dec.fixed()?;
         let authority_hash = dec.fixed()?;
         let ban_set_hash = dec.fixed()?;
+        let count = get_count(dec, super::MAX_ACTIVE_BANS, "ban revocations")?;
+        let mut revoke_ban_ids = Vec::with_capacity(count);
+        for _ in 0..count {
+            revoke_ban_ids.push(dec.fixed()?);
+        }
         let lifecycle = match dec.u8()? {
             0 => Lifecycle::None,
             1 => Lifecycle::Transfer(Box::new(TransferRecord::decode(dec.var(512)?)?)),
@@ -473,6 +530,7 @@ impl EnvHeader {
             group_id,
             authority_hash,
             ban_set_hash,
+            revoke_ban_ids,
             lifecycle,
             kind,
             epoch,
@@ -504,8 +562,23 @@ pub fn verify_envelope_sig(
     payload: &[u8],
     signature: &[u8; 64],
 ) -> Result<(), LgError> {
+    verify_envelope_sig_digest(p_pub, header, blake3::hash(payload).as_bytes(), signature)
+}
+
+/// Verify retained envelope evidence without retaining the MLS ciphertext.
+///
+/// # Errors
+/// Invalid pseudonym key or signature over the named header and payload digest.
+pub fn verify_envelope_sig_digest(
+    p_pub: &[u8; 32],
+    header: &EnvHeader,
+    digest: &[u8; 32],
+    signature: &[u8; 64],
+) -> Result<(), LgError> {
     let key = VerifyingKey::from_bytes(p_pub).map_err(|_| LgError::Verify("pseudonym"))?;
-    key.verify(&sig_message(header, payload), &Signature::from_bytes(signature))
+    let mut enc = Enc::new(SIG_DOMAIN);
+    enc.fixed(&header.bind_hash_from_payload_digest(digest));
+    key.verify_strict(&enc.finish(), &Signature::from_bytes(signature))
         .map_err(|_| LgError::Verify("envelope signature"))
 }
 
@@ -625,6 +698,8 @@ pub struct LogView {
     pub previous_head: [u8; 32],
     pub host_sig: [u8; 64],
     pub envelope: Envelope,
+    /// Host-signed Ban receipt, empty for other entries.
+    pub ban_receipt: Vec<u8>,
 }
 
 impl LogView {
@@ -656,18 +731,36 @@ impl LogView {
             .fixed(&self.head)
             .fixed(&self.previous_head)
             .fixed(&self.host_sig)
-            .var(&self.envelope.encode());
+            .var(&self.envelope.encode())
+            .var(&self.ban_receipt);
     }
 
     fn decode_from(dec: &mut Dec<'_>) -> Result<Self, LgError> {
-        Ok(Self {
+        let entry = Self {
             seq: dec.u64()?,
             appended_at_ms: dec.u64()?,
             head: dec.fixed()?,
             previous_head: dec.fixed()?,
             host_sig: dec.fixed()?,
             envelope: Envelope::decode(dec.var(MAX_ENVELOPE_BYTES)?)?,
-        })
+            ban_receipt: dec.var(super::MAX_BAN_RECEIPT_BYTES)?.to_vec(),
+        };
+        if entry.envelope.header.removed.iter().any(|row| row.ground == RemoveGround::Ban) {
+            let receipt = super::BanReceipt::decode(&entry.ban_receipt)?;
+            if receipt.body.group_id != entry.envelope.header.group_id
+                || receipt.body.ban_id != entry.envelope.header.post_id
+                || receipt.body.ban_log_seq != entry.seq
+                || receipt.body.authority_hash != entry.envelope.header.authority_hash
+                || receipt.body.accepted_entry_hash != entry.entry_hash()
+                || receipt.body.removed_p
+                    != entry.envelope.header.removed.iter().map(|row| row.p).collect::<Vec<_>>()
+            {
+                return Err(LgError::Format("ban log receipt binding"));
+            }
+        } else if !entry.ban_receipt.is_empty() {
+            return Err(LgError::Format("ban receipt on another entry"));
+        }
+        Ok(entry)
     }
 }
 
@@ -1055,6 +1148,7 @@ mod tests {
             group_id: [1; 32],
             authority_hash: [1; 32],
             ban_set_hash: super::super::empty_ban_set_hash(&[1; 32]),
+            revoke_ban_ids: Vec::new(),
             lifecycle: super::super::Lifecycle::None,
             kind: EnvKind::Post,
             epoch: 3,
@@ -1084,6 +1178,7 @@ mod tests {
             group_id: [1; 32],
             authority_hash: [1; 32],
             ban_set_hash: super::super::empty_ban_set_hash(&[1; 32]),
+            revoke_ban_ids: Vec::new(),
             lifecycle: super::super::Lifecycle::None,
             kind: EnvKind::Commit,
             epoch: 3,

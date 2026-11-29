@@ -160,6 +160,7 @@ pub(crate) fn status_code(status: &str) -> &'static str {
         "owner_device_unavailable" => "owner_device_unavailable",
         "owner_unremovable" => "owner_protected",
         "authority_limit" => "authority_limit",
+        "ban_capacity" => "ban_capacity",
         "bad_request" => "bad_request",
         "not_found" => "not_found",
         "pruned" => "pruned",

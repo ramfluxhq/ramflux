@@ -5,7 +5,7 @@
 
 use ramflux_crypto::large_group::{
     AdminReceipt, EnvAuth, EnvHeader, EnvKind, Envelope, Genesis, Lifecycle, RoleRequest,
-    SignedReq, TransferBody, TransferRecord, empty_ban_set_hash, sign_envelope,
+    SignedReq, TransferBody, TransferRecord, sign_envelope,
 };
 use ramflux_mls::CommitMeta;
 use serde::{Deserialize, Serialize};
@@ -108,7 +108,8 @@ fn header(group: &GroupRow, kind: EnvKind, nonce: [u8; 16], lifecycle: Lifecycle
     EnvHeader {
         group_id: group.group_id,
         authority_hash: group.authority_hash,
-        ban_set_hash: empty_ban_set_hash(&group.group_id),
+        ban_set_hash: group.ban_set_hash,
+        revoke_ban_ids: Vec::new(),
         lifecycle,
         kind,
         epoch: group.epoch,

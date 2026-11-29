@@ -92,6 +92,9 @@ async fn drive(
             "group.member.remove" => committed(
                 engine.remove(&gid(body)?, req_str(body, "anchor")?, false, now_ms).await?,
             ),
+            "group.member.unban" => {
+                engine.unban_json(&gid(body)?, req_str(body, "anchor")?, now_ms).await?
+            }
             "group.member.ban" => {
                 committed(engine.remove(&gid(body)?, req_str(body, "anchor")?, true, now_ms).await?)
             }
@@ -270,6 +273,7 @@ fn error_body(code: &str, detail: &str) -> Value {
             _ => json!({}),
         },
         "attachment_too_large" => json!({ "max_bytes": 16_777_216 }),
+        "too_many_devices" => json!({"max":ramflux_crypto::large_group::MAX_REMOVED}),
         "too_many_attachments" => json!({ "max": 10 }),
         "rejoin_needed" => json!({ "reason": detail }),
         "too_large" => u64_field(detail, "max_bytes"),

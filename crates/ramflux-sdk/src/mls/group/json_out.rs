@@ -210,9 +210,10 @@ impl GroupEngine<'_> {
         let parts =
             Parts { mls: self.runtime.mls(), store: &store, root: join::data_root(self.client)? };
         let mut group = group;
+        super::ban_policy::require_ready(&store, group_id)?;
         super::rotation::publish(&parts, &mut group, now_ms).await?;
         if store.read::<bool>("rf/lg/snapshot-due", group_id)?.unwrap_or(false) {
-            super::roster::publish_snapshot(&parts, &group, now_ms).await?;
+            super::roster::publish_snapshot(&parts, &mut group, now_ms).await?;
         }
         Ok(())
     }
@@ -361,6 +362,20 @@ impl GroupEngine<'_> {
         self.require_current(group_id, now_ms).await?;
         open_parts!(self, store, parts);
         admin::remove(&parts, group_id, anchor, ban, now_ms).await
+    }
+
+    pub(crate) async fn unban_json(
+        &self,
+        group_id: &[u8; 32],
+        anchor: &str,
+        now_ms: u64,
+    ) -> Result<Value, SdkError> {
+        self.require_current(group_id, now_ms).await?;
+        open_parts!(self, store, parts);
+        match super::ban::unban(&parts, group_id, anchor, now_ms).await? {
+            Some(log_seq) => Ok(json!({"state":"applied","log_seq":log_seq})),
+            None => Ok(json!({"state":"unchanged"})),
+        }
     }
 
     pub(crate) async fn settings_json(

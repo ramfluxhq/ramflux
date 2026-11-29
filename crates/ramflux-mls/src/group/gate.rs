@@ -470,13 +470,38 @@ impl<K: MlsKv> Gate<'_, '_, K> {
         leaf: LeafNodeIndex,
         meta: CommitMeta<'_>,
     ) -> Result<MlsMessageOut, MlsError> {
+        self.stage_remove_many(group, signer, std::slice::from_ref(&leaf), meta)
+    }
+
+    /// Stage and check a bounded batch atomically through OpenMLS's ordinary Remove builder.
+    pub(crate) fn stage_remove_many(
+        &self,
+        group: &mut MlsGroup,
+        signer: &LeafSigner,
+        leaves: &[LeafNodeIndex],
+        meta: CommitMeta<'_>,
+    ) -> Result<MlsMessageOut, MlsError> {
         Self::refuse_if_staged(group)?;
+        if leaves.is_empty() || leaves.len() > ramflux_crypto::large_group::MAX_REMOVED {
+            return Err(policy("removal batch must contain 1 to 100 leaves"));
+        }
+        let mut seen = BTreeSet::new();
+        for leaf in leaves {
+            if *leaf == group.own_leaf_index()
+                || !seen.insert(leaf.u32())
+                || group.member_at(*leaf).is_none()
+            {
+                return Err(policy(
+                    "removal batch requires distinct existing leaves other than the committer",
+                ));
+            }
+        }
         group.set_aad(meta.aad.to_vec());
         let commit = if self.kind == GroupKind::Group {
             let bundle = group
                 .commit_builder()
                 .consume_proposal_store(false)
-                .propose_removals([leaf])
+                .propose_removals(leaves.iter().copied())
                 .load_psks(self.provider.storage())
                 .map_err(MlsError::mls)?
                 .build(self.provider.rand(), self.provider.crypto(), signer, |_| true)
@@ -485,7 +510,7 @@ impl<K: MlsKv> Gate<'_, '_, K> {
                 .map_err(MlsError::mls)?;
             bundle.into_messages().0
         } else {
-            group.remove_members(self.provider, signer, &[leaf]).map_err(MlsError::mls)?.0
+            group.remove_members(self.provider, signer, leaves).map_err(MlsError::mls)?.0
         };
         self.check_own(group, LEAF_CAP, meta)?;
         Ok(commit)

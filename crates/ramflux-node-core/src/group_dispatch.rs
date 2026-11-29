@@ -293,7 +293,8 @@ fn receipt(receipt: &AppendReceipt) -> Vec<u8> {
     enc.u64(receipt.log_seq)
         .u64(receipt.appended_at_ms)
         .fixed(&receipt.head)
-        .fixed(&receipt.host_sig);
+        .fixed(&receipt.host_sig)
+        .var(&receipt.ban_receipt);
     enc.finish()
 }
 

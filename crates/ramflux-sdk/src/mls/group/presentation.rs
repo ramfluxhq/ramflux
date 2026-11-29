@@ -367,11 +367,17 @@ pub(super) fn commit_membership(
     let header = &entry.envelope.header;
     let mut changes = Vec::new();
     let mut needs_by = false;
+    let mut banned_subjects = std::collections::BTreeSet::new();
     for removal in &header.removed {
         let row = before
             .iter()
             .find(|row| row.p == removal.p)
             .ok_or_else(|| host::fail("policy_rejected", "removed service subject"))?;
+        if removal.ground == ramflux_crypto::large_group::RemoveGround::Ban
+            && !banned_subjects.insert(row.anchor.as_str())
+        {
+            continue;
+        }
         let kind = match removal.ground {
             ramflux_crypto::large_group::RemoveGround::Leave => continue,
             ramflux_crypto::large_group::RemoveGround::OwnSibling
@@ -379,6 +385,10 @@ pub(super) fn commit_membership(
             ramflux_crypto::large_group::RemoveGround::Admin => {
                 needs_by = true;
                 "removed"
+            }
+            ramflux_crypto::large_group::RemoveGround::Ban => {
+                needs_by = true;
+                "banned"
             }
         };
         changes.push(change(row, group, kind));

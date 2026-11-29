@@ -345,7 +345,26 @@ impl LargeGroupHost {
                 }
                 bytes = bytes.saturating_add(value.len());
                 match log_view(&row_key, &value) {
-                    Ok(entry) => entries.push(entry),
+                    Ok(mut entry) => {
+                        if entry
+                            .envelope
+                            .header
+                            .removed
+                            .iter()
+                            .any(|r| r.ground == ramflux_crypto::large_group::RemoveGround::Ban)
+                        {
+                            let Some(receipt) = view.get(
+                                LgTable::Ban,
+                                &super::ban::receipt_key(gid, &entry.envelope.header.post_id),
+                            )?
+                            else {
+                                return Ok(Err(LgRefusal::Internal));
+                            };
+                            entry.ban_receipt = receipt;
+                            bytes = bytes.saturating_add(entry.ban_receipt.len());
+                        }
+                        entries.push(entry);
+                    }
                     Err(refusal) => return Ok(Err(refusal)),
                 }
             }
@@ -475,6 +494,7 @@ fn log_view(row_key: &[u8], value: &[u8]) -> LgResult<LogView> {
         head: row.head,
         previous_head: row.previous_head,
         host_sig: row.sig,
+        ban_receipt: Vec::new(),
         envelope: ramflux_crypto::large_group::Envelope::decode(&row.envelope)?,
     })
 }

@@ -22,7 +22,6 @@ const ATTACH: &str = "rf/lg/attach";
 const PRIVACY_U: &str = "rf/lg/privacy_u";
 pub(crate) const INDEX: &str = "rf/lg/index";
 pub(crate) const ROSTER: &str = "rf/lg/roster";
-pub(crate) const BAN: &str = "rf/lg/ban";
 pub(crate) const ROUTE: &str = "rf/lg/route";
 pub(crate) const PUSH: &str = "rf/lg/push";
 pub(crate) const FAN: &str = "rf/lg/fan";
@@ -43,6 +42,7 @@ pub(crate) struct GroupRow {
     pub owner_seed: [u8; 32],
     pub owner_p: [u8; 32],
     pub authority_hash: [u8; 32],
+    pub ban_set_hash: [u8; 32],
     pub dissolved_seq: Option<u64>,
     pub join_pk: [u8; 32],
     pub join_sk: [u8; 32],
@@ -498,11 +498,7 @@ impl Store {
         self.write(PRIVACY_U, group, row)
     }
 
-    pub(super) fn read<T: for<'de> Deserialize<'de>>(
-        &self,
-        label: &str,
-        key: &[u8],
-    ) -> Result<Option<T>, crate::SdkError> {
+    fn bytes(&self, label: &str, key: &[u8]) -> Result<Option<Vec<u8>>, SdkError> {
         let raw = if let Some(overlay) = &self.overlay {
             let rows = overlay.borrow();
             let pending = rows.iter().rev().find_map(|row| match row {
@@ -516,6 +512,28 @@ impl Store {
         } else {
             self.kv.get(label, key).map_err(storage_err)?.map(|v| v.to_vec())
         };
+        Ok(raw)
+    }
+
+    pub(super) fn read_bytes(
+        &self,
+        label: &str,
+        key: &[u8],
+        max: usize,
+    ) -> Result<Option<Vec<u8>>, SdkError> {
+        let value = self.bytes(label, key)?;
+        if value.as_ref().is_some_and(|bytes| bytes.len() > max) {
+            return Err(fail("internal", "stored binary row exceeds bound"));
+        }
+        Ok(value)
+    }
+
+    pub(super) fn read<T: for<'de> Deserialize<'de>>(
+        &self,
+        label: &str,
+        key: &[u8],
+    ) -> Result<Option<T>, crate::SdkError> {
+        let raw = self.bytes(label, key)?;
         match raw {
             None => Ok(None),
             Some(bytes) => {
@@ -534,6 +552,15 @@ impl Store {
     ) -> Result<(), crate::SdkError> {
         let bytes =
             serde_json::to_vec(value).map_err(|error| fail("internal", error.to_string()))?;
+        self.write_bytes(label, key, bytes)
+    }
+
+    pub(super) fn write_bytes(
+        &self,
+        label: &str,
+        key: &[u8],
+        bytes: Vec<u8>,
+    ) -> Result<(), SdkError> {
         if let Some(overlay) = &self.overlay {
             overlay.borrow_mut().push(MlsKvWrite::Put {
                 label: label.to_owned(),
@@ -581,14 +608,6 @@ impl Store {
         rows: &[RosterEntry],
     ) -> Result<(), SdkError> {
         self.write(ROSTER, group, &rows)
-    }
-
-    pub(crate) fn bans(&self, group: &[u8; 32]) -> Result<Vec<[u8; 32]>, SdkError> {
-        Ok(self.read(BAN, group)?.unwrap_or_default())
-    }
-
-    pub(crate) fn put_bans(&self, group: &[u8; 32], rows: &[[u8; 32]]) -> Result<(), SdkError> {
-        self.write(BAN, group, &rows)
     }
 
     pub(crate) fn route_of(&self, group: &[u8; 32]) -> Result<Option<LocalRoute>, SdkError> {

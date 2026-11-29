@@ -720,6 +720,7 @@ pub(crate) async fn welcome_poll(
     )?;
     group.owner_p = authority.owner_p;
     group.authority_hash = authority.hash;
+    group.ban_set_hash = accepted.envelope.header.ban_set_hash;
     store.write("rf/lg/admin-chain", &group.group_id, &page.admin_chain)?;
     group.owner_seed = row.seed;
     store.put_group(&group)?;
@@ -752,6 +753,7 @@ pub(crate) async fn welcome_poll(
     checkpoint.write("rf/lg/head-cursor", group_id, &(accepted.seq, accepted.head))?;
     checkpoint.put_group_progress(&group)?;
     checkpoint.put_retired(group_id, &[])?;
+    super::ban_policy::barrier(&checkpoint, group_id)?;
     super::roster::reset(&checkpoint, group_id)?;
     let mut pending = store.pending()?;
     pending.retain(|item| &item.group_id != group_id);
@@ -851,6 +853,7 @@ fn placeholder_group(row: &PendingRow, now_ms: u64) -> GroupRow {
         owner_seed: row.seed,
         owner_p: row.p,
         authority_hash: row.group_id,
+        ban_set_hash: ramflux_crypto::large_group::empty_ban_set_hash(&row.group_id),
         dissolved_seq: None,
         join_pk: [0; 32],
         join_sk: [0; 32],
