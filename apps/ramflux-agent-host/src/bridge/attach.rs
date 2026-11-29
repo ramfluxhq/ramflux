@@ -3,7 +3,7 @@
 
 //! Validated bridge file conversion through the account's existing SDK handles.
 
-#[path = "objects.rs"]
+#[path = "attach/objects.rs"]
 mod objects;
 pub(in crate::bridge) use objects::Objects;
 use serde::{Deserialize, Serialize};
