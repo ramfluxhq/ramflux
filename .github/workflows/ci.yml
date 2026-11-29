@@ -66,6 +66,25 @@ jobs:
       - name: SPDX headers and crate licenses
         run: ./scripts/check-license-headers.sh
 
+      - name: No new internal work-item identifiers
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT_NAME" = pull_request ]; then
+            base="$PR_BASE"
+          elif [ "$EVENT_NAME" = push ]; then
+            base="$PUSH_BEFORE"
+          else
+            base="$(git rev-parse HEAD^)"
+          fi
+          if [ -z "$base" ] || [ "$base" = 0000000000000000000000000000000000000000 ]; then
+            echo "card-id guard: missing comparison base" >&2
+            exit 2
+          fi
+          python3 -B scripts/check-card-ids.py --base "$base"
+
       - name: Root-qualified device identity structure
         run: |
           python3 -B scripts/test_device_identity.py
