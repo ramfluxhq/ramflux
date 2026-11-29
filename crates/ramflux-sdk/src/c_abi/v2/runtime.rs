@@ -239,11 +239,8 @@ impl Client {
 
     pub(super) fn drive_lifecycle(&self, resume: bool, wait: Duration) -> Result<(), DriveError> {
         let shared = Arc::clone(&self.shared);
-        let complete = Box::new(move |suspended: bool, succeeded: bool| {
-            if !resume && succeeded {
-                shared.finish_suspend();
-            }
-            shared.suspended.store(suspended, Ordering::Release);
+        let complete = Box::new(move |background: bool, succeeded: bool| {
+            publish_lifecycle(&shared, resume, background, succeeded);
         });
         self.send_lifecycle(resume, false, complete, wait)
     }
@@ -285,6 +282,51 @@ impl Client {
             }
         }
     }
+}
+
+/// Publishes the lifecycle after the actor finishes, including when the caller timed out.
+fn publish_lifecycle(
+    shared: &super::state::Shared,
+    resume: bool,
+    background: bool,
+    succeeded: bool,
+) {
+    if resume {
+        publish_resume(shared, background, succeeded);
+        return;
+    }
+    publish_suspend(shared, background, succeeded);
+}
+
+fn publish_resume(shared: &super::state::Shared, background: bool, succeeded: bool) {
+    if succeeded || !background {
+        shared.mark_active();
+        if succeeded {
+            crate::diag::events::account_event(
+                "account.resume",
+                serde_json::json!({"lifecycle": "active"}),
+            );
+        }
+        return;
+    }
+    // The data root stayed held. Admission remains fenced.
+    shared.mark_suspended();
+}
+
+fn publish_suspend(shared: &super::state::Shared, background: bool, succeeded: bool) {
+    if succeeded {
+        shared.finish_suspend();
+        shared.mark_suspended();
+    } else if background {
+        // Rollback did not reopen the owners. Admission stays fenced.
+        shared.mark_suspended();
+    } else {
+        shared.mark_active();
+    }
+    crate::diag::events::account_event(
+        "account.suspend",
+        serde_json::json!({"lifecycle": shared.lifecycle_label()}),
+    );
 }
 
 impl Drop for Client {
@@ -379,7 +421,7 @@ async fn write_commands(
                 .map_err(|_| SdkError::LocalBus("operation lock poisoned".into()))?;
             if state.result.is_some() || state.slot == super::state::ResultSlot::Frozen {
                 WriteAction::Skip
-            } else if shared.suspended.load(Ordering::Acquire) {
+            } else if shared.stops_admission() {
                 let effects = if state.admitted { "unknown" } else { "none" };
                 state.slot = super::state::ResultSlot::Frozen;
                 state.result = Some(super::state::suspended_bytes(effects));
@@ -543,6 +585,16 @@ fn handle_public(shared: &Shared, bytes: &[u8]) -> Result<bool, SdkError> {
             shared.complete(id, completed);
         }
     } else if !is_credential_request(&frame) {
+        // Session frames are not journal events. They do not need a subscription generation,
+        // and they must not use the single app-lock control slot.
+        let session = frame.get("method").and_then(serde_json::Value::as_str)
+            == Some(crate::bus::session_event::METHOD);
+        if session {
+            super::native_error::frame(&mut frame);
+            shared.push_session(serde_json::to_vec(&frame)?);
+            crate::bus::inprocess::erase_value(&mut frame);
+            return Ok(stop_requested);
+        }
         // A prompt that escaped the credential bridge has no subscription generation.
         // Treating it as an event closes the worker.
         let generation = generation
