@@ -17,6 +17,11 @@ fn reconciliation_errors_share_c_abi_invalid_argument_code() {
         assert_eq!(mapped.code, RamfluxErrorCode::InvalidArgument);
         assert_eq!(mapped.code as i32, 1);
         assert_eq!(mapped.code.name(), "InvalidArgument");
+        assert_eq!(mapped.reason_code, Some("OperationReconciliationRequired"));
+        assert_eq!(
+            crate::bus::io::local_bus_error_body(&error).reason_code.as_deref(),
+            Some("OperationReconciliationRequired")
+        );
         assert!(mapped.message.contains("operation requires reconciliation"));
     }
     let conflict = SdkError::Storage(ramflux_storage::StorageError::EventIdConflict(

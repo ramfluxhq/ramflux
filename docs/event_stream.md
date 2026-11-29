@@ -135,3 +135,10 @@ the journal's retention and resync rules.
 - Progress snapshots are published at most once every 250 ms per transfer; phase changes are
   always published. `seq` increases monotonically across the account journal.
 - The body holds no paths, file names, captions, keys, grants or raw errors.
+
+A download uses the same topic. `transfer_id` and `import_id` are the import id.
+`message_id`, `index`, and `operation_id` are the admitting import. `operation_id` is the
+`operation_id` from that import body. `paused` is true while a user pause holds the worker.
+Byte counts are the verified ciphertext bitmap, not a guessed progress. `phase` stays
+`pending` across pause and resume; each of those publishes a new journal revision. List rows
+carry the same identity fields and the same `paused` value.
