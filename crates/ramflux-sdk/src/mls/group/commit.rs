@@ -371,27 +371,7 @@ pub(crate) async fn submit(
             .removed
             .iter()
             .any(|row| row.ground == ramflux_crypto::large_group::RemoveGround::Ban);
-        if (is_ban || envelope.header.kind == EnvKind::State)
-            && matches!(
-                reply.status.as_str(),
-                "stale"
-                    | "authority_conflict"
-                    | "ban_capacity"
-                    | "paced"
-                    | "quota"
-                    | "unauthorized"
-                    | "owner_unremovable"
-                    | "commit_bad_removes"
-                    | "commit_bad_adds"
-                    | "leaf_cap"
-                    | "blob_missing"
-                    | "header_mismatch"
-                    | "bad_request"
-                    | "group_dissolved"
-                    | "operation_conflict"
-                    | "session_scope"
-            )
-        {
+        if (is_ban || envelope.header.kind == EnvKind::State) && definitive_refusal(&reply.status) {
             let pending = parts.store.staging();
             pending.clear_outbox(&group.group_id)?;
             if is_ban {
@@ -416,6 +396,32 @@ pub(crate) async fn submit(
     let receipt = parse_receipt(&reply_bytes(&reply)?)?;
     parts.store.note_accepted(&group.group_id, receipt.log_seq, body)?;
     Ok(receipt)
+}
+
+pub(super) fn definitive_refusal(status: &str) -> bool {
+    matches!(
+        status,
+        "stale"
+            | "authority_conflict"
+            | "ban_capacity"
+            | "paced"
+            | "quota"
+            | "unauthorized"
+            | "forbidden"
+            | "not_found"
+            | "owner_unremovable"
+            | "commit_bad_removes"
+            | "commit_bad_adds"
+            | "leaf_cap"
+            | "blob_missing"
+            | "header_mismatch"
+            | "bad_request"
+            | "group_dissolved"
+            | "operation_conflict"
+            | "session_scope"
+            | "token_spent"
+            | "token_epoch_stale"
+    )
 }
 
 pub(super) fn parse_receipt(bytes: &[u8]) -> Result<Receipt, SdkError> {

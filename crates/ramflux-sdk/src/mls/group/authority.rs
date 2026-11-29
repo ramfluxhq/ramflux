@@ -71,7 +71,7 @@ pub(super) fn check_entry(
     if group.dissolved_seq.is_some() {
         return Err(host::fail("group_dissolved", "terminal group"));
     }
-    super::ban_policy::check_prefix(group, entry)?;
+    super::ban_policy::check_prefix(store, group, entry)?;
     verify_head(group, entry)?;
     if entry.seq
         == group.applied_seq.checked_add(1).ok_or_else(|| rejected("apply cursor overflow"))?

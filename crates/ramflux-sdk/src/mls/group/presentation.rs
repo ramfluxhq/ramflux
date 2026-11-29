@@ -391,6 +391,17 @@ pub(super) fn commit_membership(
                 "banned"
             }
         };
+        let row = if removal.ground == ramflux_crypto::large_group::RemoveGround::Ban {
+            before
+                .iter()
+                .find(|candidate| {
+                    candidate.anchor == row.anchor
+                        && candidate.p == super::display::our_p(&group.owner_seed)
+                })
+                .unwrap_or(row)
+        } else {
+            row
+        };
         changes.push(change(row, group, kind));
     }
     for p in &header.added_p {

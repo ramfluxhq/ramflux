@@ -23,6 +23,7 @@ const PENDING_BLOB: &str = "rf/lg/ban-upload";
 const UPLOADED: &str = "rf/lg/ban-uploaded";
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Undo {
     seq: u64,
     id: [u8; 16],
@@ -46,19 +47,20 @@ pub(super) fn remember_undo(
         .iter()
         .map(|r| roster::admission(store, &group.group_id, &r.p))
         .collect::<Result<Vec<_>, _>>()?;
-    store.write(
-        UNDO,
-        &group.group_id,
-        &Undo {
-            seq: entry.seq,
-            id: header.post_id,
-            previous_hash: header.ban_set_hash,
-            roster: removed,
-            admissions,
-            join_pk: group.join_pk,
-            join_sk: group.join_sk,
-        },
-    )
+    let bytes = serde_json::to_vec(&Undo {
+        seq: entry.seq,
+        id: header.post_id,
+        previous_hash: header.ban_set_hash,
+        roster: removed,
+        admissions,
+        join_pk: group.join_pk,
+        join_sk: group.join_sk,
+    })
+    .map_err(reject)?;
+    if bytes.len() > 16 * 1024 * 1024 {
+        return Err(host::fail("ban_capacity", "bounded Ban undo bytes"));
+    }
+    store.write_bytes(UNDO, &group.group_id, bytes)
 }
 
 pub(super) async fn remove(
@@ -361,5 +363,6 @@ pub(super) fn clear_undo(store: &Store, gid: &[u8; 32]) -> Result<(), SdkError> 
 }
 
 pub(super) fn clear_projection_undo(store: &Store, gid: &[u8; 32]) -> Result<(), SdkError> {
+    super::ban_policy::clear_candidate(store, gid)?;
     store.remove(UNDO, gid)
 }

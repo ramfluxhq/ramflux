@@ -130,6 +130,12 @@ pub(crate) async fn void_head(
         signing.epoch =
             signing.epoch.checked_add(1).ok_or_else(|| fail("internal", "void epoch"))?;
     }
+    if let Some((hash, epoch)) =
+        super::ban_policy::corrective_void_prefix(parts.store, &group, log_seq)?
+    {
+        signing.ban_set_hash = hash;
+        signing.epoch = epoch;
+    }
     let envelope = signed_plain(&signing, EnvKind::Void, &payload, true)?;
     let reply =
         ident_call(&group.host_node_id, &parts.root, group.group_id, "void", &envelope).await?;
@@ -436,7 +442,12 @@ pub(super) async fn admin_state_revoking(
     let reply =
         ident_call(&group.host_node_id, &parts.root, group.group_id, "submit", &bytes).await?;
     if reply.status != "ok" {
-        parts.store.clear_outbox(&group.group_id)?;
+        if commit::definitive_refusal(&reply.status) {
+            let rejected = parts.store.staging();
+            rejected.clear_outbox(&group.group_id)?;
+            rejected.remove("rf/lg/own-state", &plain_key)?;
+            rejected.commit_projection()?;
+        }
         return Err(host_error(
             &reply.status,
             reply.retry_at_ms,

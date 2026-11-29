@@ -156,6 +156,7 @@ pub(super) fn accept(
     require_ready(store, &group.group_id)?;
     super::ban::remember_undo(store, group, entry, before)?;
     super::ban::clear_prepared_blob(store, &group.group_id)?;
+    clear_candidate(store, &group.group_id)?;
     let proof = Proof::capture(store, group, entry, before)?;
     let verified = proof.verify(store, group)?;
     if verified.receipt.body.ban_log_seq != entry.seq
@@ -315,19 +316,39 @@ pub(super) fn install(
     Ok(())
 }
 
-pub(super) fn check_prefix(group: &GroupRow, entry: &LogView) -> Result<(), SdkError> {
-    // This cursor/hash is committed together with every policy transition. A Welcome pins it
-    // to its accepted Add while admission remains behind the complete-snapshot barrier.
-    if entry.envelope.header.ban_set_hash != group.ban_set_hash {
-        return Err(reject("entry ban-set prefix"));
+pub(super) fn check_prefix(
+    store: &Store,
+    group: &GroupRow,
+    entry: &LogView,
+) -> Result<(), SdkError> {
+    let header = &entry.envelope.header;
+    if header.ban_set_hash == group.ban_set_hash {
+        return Ok(());
     }
-    Ok(())
+    if header.kind == ramflux_crypto::large_group::EnvKind::Void {
+        let target = ramflux_crypto::large_group::parse_void_payload(&entry.envelope.payload)
+            .map_err(reject)?;
+        if matches_corrective_void(store, group, target, entry)? {
+            return Ok(());
+        }
+    } else if intermediate(header) {
+        let candidate: Option<Candidate> = store.read(CANDIDATE, &group.group_id)?;
+        if candidate.is_some_and(|c| {
+            group.applied_seq >= c.seq
+                && c.previous_hash == group.ban_set_hash
+                && header.ban_set_hash == c.after_hash
+        }) {
+            return Ok(());
+        }
+    }
+    Err(reject("entry ban-set prefix"))
 }
 
 pub(super) fn barrier(store: &Store, gid: &[u8; 32]) -> Result<(), SdkError> {
     for id in ids(&load(store, gid)?) {
         store.remove(PROOF, &key(gid, &id))?;
     }
+    clear_candidate(store, gid)?;
     store.write(INDEX, gid, &Index::default())
 }
 
@@ -392,4 +413,120 @@ pub(super) fn verify_batch(
         return Err(reject("ban must cover every leaf of one non-owner anchor"));
     }
     Ok(subject.anchor.clone())
+}
+
+const CANDIDATE: &str = "rf/lg/ban-candidate";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Candidate {
+    seq: u64,
+    epoch_after: u64,
+    previous_hash: [u8; 32],
+    after_hash: [u8; 32],
+}
+
+pub(super) fn remember_candidate(
+    store: &Store,
+    group: &GroupRow,
+    entry: &LogView,
+) -> Result<(), SdkError> {
+    let header = &entry.envelope.header;
+    if !header.removed.iter().any(|r| r.ground == ramflux_crypto::large_group::RemoveGround::Ban) {
+        return Ok(());
+    }
+    let index = load(store, &group.group_id)?;
+    if !index.ready {
+        return Ok(());
+    }
+    let receipt =
+        ramflux_crypto::large_group::BanReceipt::decode(&entry.ban_receipt).map_err(reject)?;
+    let genesis = ramflux_crypto::large_group::Genesis::decode(&group.genesis).map_err(reject)?;
+    receipt.verify(&genesis.host_head_pk, &group.group_id).map_err(reject)?;
+    if receipt.body.ban_id != header.post_id
+        || receipt.body.ban_log_seq != entry.seq
+        || receipt.body.accepted_entry_hash != entry.entry_hash()
+        || receipt.body.authority_hash != header.authority_hash
+    {
+        return Err(reject("corrective ban receipt binding"));
+    }
+    let mut ids = ids(&index);
+    if active_ban_set_hash(&group.group_id, &ids).map_err(reject)? != group.ban_set_hash {
+        return Err(reject("corrective ban prefix"));
+    }
+    ids.push(header.post_id);
+    ids.sort_unstable();
+    store.write(
+        CANDIDATE,
+        &group.group_id,
+        &Candidate {
+            seq: entry.seq,
+            epoch_after: header
+                .epoch
+                .checked_add(1)
+                .ok_or_else(|| reject("corrective epoch overflow"))?,
+            previous_hash: group.ban_set_hash,
+            after_hash: active_ban_set_hash(&group.group_id, &ids).map_err(reject)?,
+        },
+    )
+}
+
+pub(super) fn corrective_void_prefix(
+    store: &Store,
+    group: &GroupRow,
+    target: u64,
+) -> Result<Option<([u8; 32], u64)>, SdkError> {
+    let candidate: Option<Candidate> = store.read(CANDIDATE, &group.group_id)?;
+    Ok(candidate
+        .filter(|c| c.seq == target && c.previous_hash == group.ban_set_hash)
+        .map(|c| (c.after_hash, c.epoch_after)))
+}
+
+fn intermediate(header: &ramflux_crypto::large_group::EnvHeader) -> bool {
+    use ramflux_crypto::large_group::{EnvKind, Lifecycle};
+    matches!(
+        header.kind,
+        EnvKind::Post
+            | EnvKind::Tombstone
+            | EnvKind::Proposal
+            | EnvKind::State
+            | EnvKind::Leave
+            | EnvKind::Roll
+    ) && matches!(header.lifecycle, Lifecycle::None)
+        && header.revoke_ban_ids.is_empty()
+}
+
+pub(super) fn corrective_target(
+    store: &Store,
+    group: &GroupRow,
+    entry: &LogView,
+) -> Result<Option<u64>, SdkError> {
+    let candidate: Option<Candidate> = store.read(CANDIDATE, &group.group_id)?;
+    Ok(candidate
+        .filter(|c| {
+            c.previous_hash == group.ban_set_hash
+                && (entry.seq == c.seq
+                    || (group.applied_seq >= c.seq
+                        && entry.envelope.header.epoch == c.epoch_after
+                        && entry.envelope.header.ban_set_hash == c.after_hash
+                        && intermediate(&entry.envelope.header)))
+        })
+        .map(|c| c.seq))
+}
+
+pub(super) fn matches_corrective_void(
+    store: &Store,
+    group: &GroupRow,
+    target: u64,
+    entry: &LogView,
+) -> Result<bool, SdkError> {
+    Ok(corrective_void_prefix(store, group, target)?.is_some_and(|(hash, epoch)| {
+        entry.envelope.header.ban_set_hash == hash
+            && entry.envelope.header.epoch == epoch
+            && entry.envelope.header.authority_hash == group.authority_hash
+    }))
+}
+
+pub(super) fn clear_candidate(store: &Store, gid: &[u8; 32]) -> Result<(), SdkError> {
+    store.remove(CANDIDATE, gid)
 }

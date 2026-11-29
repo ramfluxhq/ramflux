@@ -112,11 +112,23 @@ async fn retry_entry(
 ) -> Result<(), SdkError> {
     let retry = read_page(parts, group, now_ms).await?;
     let retry_head = retry.last_seq;
-    if retry.entries.iter().any(|row| {
-        row.envelope.header.kind == EnvKind::Void
+    let corrective_target = super::ban_policy::corrective_target(parts.store, group, entry)?;
+    let target = corrective_target.unwrap_or(entry.seq);
+    let mut corrected = false;
+    for row in &retry.entries {
+        if row.envelope.header.kind == EnvKind::Void
             && super::roster::verify_void(parts.store, group, &row.envelope).is_ok()
-            && parse_void_payload(&row.envelope.payload).ok() == Some(entry.seq)
-    }) {
+            && parse_void_payload(&row.envelope.payload).ok() == Some(target)
+            && (corrective_target.is_none()
+                || super::ban_policy::matches_corrective_void(parts.store, group, target, row)?)
+        {
+            super::authority::verify_head(group, row)?;
+            super::authority::verify_head(group, entry)?;
+            corrected = true;
+            break;
+        }
+    }
+    if corrected {
         group.applied_seq = entry.seq;
         let pending = parts.store.staging();
         pending.write("rf/lg/head-cursor", &group.group_id, &(entry.seq, entry.head))?;
@@ -298,6 +310,7 @@ fn apply_one(
 ) -> Result<(), SdkError> {
     super::authority::check_entry(parts.store, group, entry)?;
     super::authority::remember_transfer_candidate(parts.store, group, entry)?;
+    super::ban_policy::remember_candidate(parts.store, group, entry)?;
     let header = &entry.envelope.header;
     let mut wire = entry.envelope.clone();
     if wire.header.blob_ref.is_some() {
@@ -629,6 +642,7 @@ fn record_plain(
             )?;
             super::ban::undo(parts, group, voided)?;
             super::authority::undo(parts, group, voided)?;
+            super::ban_policy::clear_candidate(parts.store, &group.group_id)?;
             presentation::clear_warning(group, "head_commit_rejected");
         }
         EnvKind::Roll => {
