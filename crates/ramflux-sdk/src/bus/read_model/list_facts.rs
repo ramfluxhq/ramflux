@@ -120,7 +120,11 @@ fn preview(client: &RamfluxClient, conversation: &str) -> Result<Value, SdkError
         return Ok(preview_value("unsupported", None, at));
     }
     let class = classify_body(client, &message_id)?;
-    Ok(preview_value(class.kind(), class.text(), at))
+    let mut value = preview_value(class.kind(), class.text(), at);
+    if !matches!(class, PreviewClass::Unsupported) {
+        value["author"] = serde_json::to_value(client.original_message_author(&message_id)?)?;
+    }
+    Ok(value)
 }
 
 fn classify_body(client: &RamfluxClient, message_id: &str) -> Result<PreviewClass, SdkError> {
@@ -212,6 +216,7 @@ fn preview_value(kind: &str, text: Option<&str>, at: i64) -> Value {
         value.insert("text".to_owned(), json!(text));
     }
     value.insert("at".to_owned(), json!(at));
+    value.insert("author".to_owned(), Value::Null);
     Value::Object(value)
 }
 
