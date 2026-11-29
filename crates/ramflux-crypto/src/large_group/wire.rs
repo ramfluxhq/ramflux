@@ -289,7 +289,7 @@ impl EnvHeader {
                 && (self.kind != EnvKind::State
                     || !matches!(self.auth, EnvAuth::AdminSig(_))
                     || !matches!(self.lifecycle, Lifecycle::None)))
-            || self.revoke_ban_ids.iter().any(|id| *id == [0; 16])
+            || self.revoke_ban_ids.contains(&[0; 16])
             || self.revoke_ban_ids.windows(2).any(|pair| pair.first() >= pair.get(1))
         {
             return Err(LgError::Format("ban revocation header"));
