@@ -42,13 +42,29 @@ SOURCES
 apt_options=(
   -o "Dir::Etc::sourcelist=$sources_dir/ubuntu.sources"
   -o Dir::Etc::sourceparts=-
-  -o Acquire::Retries=3
-  -o Acquire::http::Timeout=15
-  -o Acquire::https::Timeout=15
+  -o Acquire::Retries=5
+  -o Acquire::http::Timeout=30
+  -o Acquire::https::Timeout=30
   -o Dpkg::Use-Pty=0
 )
 # Fail if any index is unavailable instead of proceeding with stale metadata.
-sudo env DEBIAN_FRONTEND=noninteractive apt-get "${apt_options[@]}" -o APT::Update::Error-Mode=any update
+# The archive fetch can drop the runner connection ("Could not wait for server fd").
+# Apt retries inside one update; this loop bounds a second and third attempt.
+update_ok=0
+for attempt in 1 2 3; do
+  if sudo env DEBIAN_FRONTEND=noninteractive apt-get "${apt_options[@]}" -o APT::Update::Error-Mode=any update; then
+    update_ok=1
+    break
+  fi
+  echo "apt-get update failed (attempt ${attempt}/3)"
+  if [ "$attempt" -lt 3 ]; then
+    sleep 15
+  fi
+done
+if [ "$update_ok" -ne 1 ]; then
+  echo 'apt-get update failed after 3 attempts'
+  exit 1
+fi
 # dbus supplies dbus-run-session; gnome-keyring supplies the headless secrets
 # daemon. X11 launchers, libsecret development files and GUI recommends are unused.
 sudo env DEBIAN_FRONTEND=noninteractive apt-get "${apt_options[@]}" install -y --no-install-recommends \

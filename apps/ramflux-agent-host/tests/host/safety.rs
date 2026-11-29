@@ -84,7 +84,7 @@ fn configuration_checkpoint_lock_and_corruption_are_bounded() -> TestResult {
     assert!(config.validate().is_err());
     let locked_host = AgentHost::new(f.config.clone(), RuleEngine::new(&f.config)?)?;
     assert!(AgentHost::new(f.config.clone(), RuleEngine::new(&f.config)?).is_err());
-    let bad = f.root.join("bad.json");
+    let bad = f.root.path().join("bad.json");
     std::fs::write(&bad, b"{\"unknown\":true}")?;
     assert!(Config::load(&bad).is_err());
     drop(locked_host);

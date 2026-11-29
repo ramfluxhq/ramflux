@@ -564,8 +564,11 @@ async fn dispatch_message_receipt_read(
         None => None,
     };
     // Replaying an already captured receipt must not rewrite or rewind the local read cursor.
+    // A cursor that moves also commits one same-root ReadThrough. A replay whose cursor
+    // does not move publishes nothing.
     if retained_at.is_none() {
         account.client.mark_read(&body.conversation_id, &actor, &body.message_id)?;
+        account.client.commit_read_through(&body.conversation_id, &body.message_id)?;
     }
     let mut response = serde_json::json!({
         "conversation_id": body.conversation_id,

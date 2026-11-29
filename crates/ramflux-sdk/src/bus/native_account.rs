@@ -146,7 +146,11 @@ fn refresh_after_recovery(
     vault: &dyn crate::custody::PrimaryVault,
 ) -> Result<(), SdkError> {
     use crate::custody::pairing::{activate, install_store};
-    let account = client.born_v3_account.as_ref().ok_or(SdkError::CustodySetupInvalid)?;
+    // A staged pairing recipient has data and a reservation, and no born account yet.
+    // Refresh applies only to a recovered record; admission still returns PublicationPending.
+    let Some(account) = client.born_v3_account.as_ref() else {
+        return Ok(());
+    };
     if !account.recovery_publication_pending(root)? {
         return Ok(());
     }
