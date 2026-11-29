@@ -69,7 +69,8 @@ async fn a_second_account_device_accepts_the_peer_only_after_an_authenticated_co
             target_delivery_id: receiver.config.target_delivery_id.clone(),
             envelope: envelope.clone(),
         };
-        // Sealing the DM observes Alice's directory, so the sibling can name her.
+        receiver.client.persist_observed_identity_directory_now(&alice.manifest)?;
+        // The observed directory lets the sibling name Alice before contact sync.
         // It still must not treat her message as an owned-device author.
         assert_eq!(
             receiver.client.authenticated_envelope_sender(

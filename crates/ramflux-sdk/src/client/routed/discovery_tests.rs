@@ -17,6 +17,7 @@ async fn first_use_discovery() -> TestResult {
         let sender = Native::with_principal("discovery-source", "alice", "alice").await?;
         let mut receiver = Native::with_principal("discovery-target", "bob", "bob").await?;
         sender.accept_peer(&receiver)?;
+        receiver.client.persist_observed_identity_directory_now(&sender.manifest)?;
         let (entry, exact) = native_discovery_message(&sender, &receiver)?;
         let mut malformed = entry.clone();
         malformed
@@ -28,8 +29,8 @@ async fn first_use_discovery() -> TestResult {
             matches!(receiver.client.ensure_inbound_device(&receiver.config, &malformed).await,
             Err(SdkError::InboundRejected(reason)) if reason.ends_with("invalid sender root hint"))
         );
-        // Sealing the DM observes the peer directory, so a warm receiver admits the
-        // device without a second fetch. A malformed hint is still rejected above.
+        // A receiver that already observed the peer directory admits the device
+        // without a second fetch. A malformed hint is still rejected above.
         let directory = Directory::new(vec![sender.manifest.clone()]).await?;
         directory.configure(&mut receiver);
         receiver.client.ensure_inbound_device(&receiver.config, &entry).await?;

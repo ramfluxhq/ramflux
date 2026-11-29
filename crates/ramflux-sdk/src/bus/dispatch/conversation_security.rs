@@ -582,8 +582,10 @@ fn note_stranger_welcome_client(
     if welcome.len() < 4 || welcome.len() > 1024 * 1024 {
         return Ok(());
     }
-    if join_welcome(client, welcome, from_own, peers).is_ok() {
-        return Ok(());
+    match join_welcome(client, welcome, from_own, peers) {
+        Ok(()) => return Ok(()),
+        Err(SdkError::NetworkingPending) => {}
+        Err(error) => return Err(error),
     }
     let db = client.account_db()?;
     db.expire_actor_states(STRANGER_PREFIX, now_unix_timestamp())?;

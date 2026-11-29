@@ -269,6 +269,7 @@ impl RamfluxClient {
             let manifest_key = format!("identity/manifest-root/{expected}");
             if !manifest.devices.is_empty() || !db.actor_state_exists(&manifest_key)? {
                 let sdk = crate::prekey::SdkDeviceManifestResponse::from_native(manifest.clone())?;
+                self.record_contact_directory_change(&sdk)?;
                 db.persist_actor_state(&manifest_key, &sdk)?;
             }
             for device in &manifest.devices {
