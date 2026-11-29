@@ -123,7 +123,6 @@ impl Reply {
     /// # Errors
     /// Rejects invalid base64, metadata, content signatures or effective plaintext limits.
     fn decode(params: &Value, policy: Policy) -> Result<Self> {
-        let object = params.as_object().ok_or(Error::EngineRejected)?;
         const FIELDS: &[&str] = &[
             "conversation_id",
             "turn_id",
@@ -132,6 +131,7 @@ impl Reply {
             "name",
             "idempotency_key",
         ];
+        let object = params.as_object().ok_or(Error::EngineRejected)?;
         if object.keys().any(|key| !FIELDS.contains(&key.as_str())) {
             return Err(Error::EngineRejected);
         }
@@ -440,6 +440,13 @@ impl Description {
     }
 }
 
+/// An admitted fetch request and its complete message policy.
+pub struct FetchRequest<'a> {
+    pub policy: Policy,
+    pub descriptions: &'a [Description],
+    pub params: &'a Value,
+}
+
 /// File conversion methods use the caller's authenticated account bus.
 pub struct Service {
     account: String,
@@ -617,13 +624,16 @@ impl Service {
         &self,
         bus: &mut impl AgentBus,
         scope: &Scope<'_>,
-        policy: Policy,
-        descriptions: &[Description],
-        request: &Value,
+        fetch: FetchRequest<'_>,
         hasher: H,
     ) -> Result<Value> {
-        self.authorize(scope)?;
         const FIELDS: &[&str] = &["conversation_id", "turn_id", "object_id", "max_bytes"];
+        self.authorize(scope)?;
+        let FetchRequest {
+            policy,
+            descriptions,
+            params: request,
+        } = fetch;
         if request
             .as_object()
             .is_none_or(|fields| fields.keys().any(|field| !FIELDS.contains(&field.as_str())))
@@ -661,11 +671,13 @@ impl Service {
         let (sha256, bytes) = read_ranges(
             bus,
             scope,
-            description.source.size,
-            &description.import.id,
-            description.import.generation,
+            ReadRange {
+                size: description.source.size,
+                import_id: &description.import.id,
+                generation: description.import.generation,
+                collect: true,
+            },
             hasher,
-            true,
         )
         .await?;
         if sha256 != description.sha256 {
@@ -775,11 +787,13 @@ async fn read_source<H: PlaintextSha256>(
         let (sha256, _) = read_ranges(
             bus,
             scope,
-            source.size,
-            &import_id,
-            generation,
+            ReadRange {
+                size: source.size,
+                import_id: &import_id,
+                generation,
+                collect: false,
+            },
             hasher,
-            false,
         )
         .await?;
         Ok((sha256, generation))
@@ -859,15 +873,25 @@ async fn wait_ready(
     }
 }
 
+struct ReadRange<'a> {
+    size: u64,
+    import_id: &'a str,
+    generation: u64,
+    collect: bool,
+}
+
 async fn read_ranges<H: PlaintextSha256>(
     bus: &mut impl AgentBus,
     scope: &Scope<'_>,
-    size: u64,
-    import_id: &str,
-    generation: u64,
+    range: ReadRange<'_>,
     mut hasher: H,
-    collect: bool,
 ) -> Result<(String, Zeroizing<Vec<u8>>)> {
+    let ReadRange {
+        size,
+        import_id,
+        generation,
+        collect,
+    } = range;
     let mut offset = 0_u64;
     let mut bytes = Zeroizing::new(Vec::new());
     while offset < size {
