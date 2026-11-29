@@ -146,6 +146,7 @@ pub(crate) async fn set_role(
         row.role = role_u8;
     }
     parts.store.put_roster(group_id, &rows)?;
+    own_role(parts, &group, &entry, role, seq, &signed.encode())?;
     Ok(seq)
 }
 
@@ -280,6 +281,55 @@ pub(crate) async fn decline(
         rows.push(request_id.to_owned());
     }
     parts.store.put_declined(group_id, &rows)
+}
+
+fn own_removal(
+    parts: &Parts<'_>,
+    group: &GroupRow,
+    target: [u8; 32],
+    log_seq: u64,
+    appended_at: u64,
+) -> Result<(), SdkError> {
+    let roster = parts.store.roster(&group.group_id)?;
+    let Some(subject) = roster.iter().find(|row| row.p == target) else {
+        return Ok(());
+    };
+    let ours = our_p(&group.owner_seed);
+    let by =
+        roster.iter().find(|row| row.p == ours).map(|row| super::presentation::member(row, group));
+    let change = super::presentation::change(subject, group, "removed");
+    super::presentation::own_membership(
+        parts.store,
+        group,
+        log_seq,
+        appended_at,
+        &[change],
+        by.as_ref(),
+    )
+}
+
+fn own_role(
+    parts: &Parts<'_>,
+    group: &GroupRow,
+    subject: &RosterEntry,
+    role: &str,
+    log_seq: u64,
+    signed: &[u8],
+) -> Result<(), SdkError> {
+    let roster = parts.store.roster(&group.group_id)?;
+    let mut changed = super::presentation::change(subject, group, "role_changed");
+    changed
+        .as_object_mut()
+        .ok_or_else(|| fail("internal", "membership change"))?
+        .insert("role".to_owned(), json!(role));
+    let ours = our_p(&group.owner_seed);
+    let by =
+        roster.iter().find(|row| row.p == ours).map(|row| super::presentation::member(row, group));
+    let mut event =
+        super::events::membership_event(&group.group_id, &json!([changed]), by.as_ref());
+    event.log_seq = Some(log_seq);
+    parts.store.queue_event(&group.group_id, event)?;
+    super::presentation::remember_own_role(parts.store, &group.group_id, signed)
 }
 
 fn require_admin(group: &GroupRow) -> Result<(), SdkError> {
@@ -438,6 +488,7 @@ pub(super) async fn remove_leaf(
     let seq = receipt.log_seq;
     commit::merge_own(parts, group, now_ms)?;
     parts.store.clear_outbox(&group.group_id)?;
+    own_removal(parts, group, target, seq, receipt.appended_at_ms)?;
     super::rotation::note_public(parts.store, group, rotated, receipt.appended_at_ms)?;
     group.last_commit_ms = now_ms;
     group.log_seq = group.log_seq.max(seq);

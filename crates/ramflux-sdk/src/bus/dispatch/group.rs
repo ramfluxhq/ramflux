@@ -50,15 +50,20 @@ async fn drive(
         return super::group_media::send(account, request, now_ms).await;
     }
     if request.method == "group.history" {
-        crate::attachment_send::group_import::hydrate_history(
+        let mut slot = None;
+        let runtime = account.client.mls_runtime(&mut slot)?;
+        let group = gid(&request.body)?;
+        if GroupEngine::new(&account.client, runtime).media_group_gate(&group).is_ok() {
+            crate::attachment_send::group_import::hydrate_history(
             account,
-            &gid(&request.body)?,
+            &group,
             opt_u64(&request.body, "after_log_seq"),
             opt_u64(&request.body, "before_log_seq"),
             opt_u32(&request.body, "limit"),
             now_ms,
         )
         .await?;
+        }
     }
     let config = account.gateway_config.clone();
     // `LocalBusAccountState.mls` exists only in `itest-mls-debug` builds. Production opens a

@@ -58,6 +58,30 @@ pub(crate) fn require_member(group: &GroupRow) -> Result<(), SdkError> {
     }
 }
 
+/// `left` after this account's own leave, `removed` after removal or ban.
+/// A current member returns `None`.
+#[must_use]
+pub(crate) fn departure_state(group: &GroupRow) -> Option<&'static str> {
+    departure_label(group.member, group.removed)
+}
+
+#[must_use]
+pub(crate) fn departure_label(member: bool, removed: bool) -> Option<&'static str> {
+    if removed {
+        Some("removed")
+    } else if !member {
+        Some("left")
+    } else {
+        None
+    }
+}
+
+/// A departed account keeps committed rows only through the leave or removal log position.
+#[must_use]
+pub(crate) fn keep_history_seq(departed: bool, seq: u64, floor: u64, cap: u64) -> bool {
+    seq >= floor && (!departed || seq <= cap)
+}
+
 pub(crate) fn remember_outbox(
     store: &Store,
     group: &GroupRow,
@@ -606,11 +630,45 @@ pub(crate) async fn admit(
         super::rotation::note_public(parts.store, group, public, receipt.appended_at_ms)?;
     }
     super::roster::activate(parts.store, &group.group_id, &[added_p])?;
+    own_admit(parts, group, added_p, kind, receipt.log_seq, receipt.appended_at_ms)?;
     assign_added_leaves(parts, &group.group_id, &[added_p])?;
     parts.store.put_group_merged(parts.mls, group)?;
     super::rotation::publish(parts, group, now_ms).await?;
     super::roster::publish_snapshot(parts, group, now_ms).await?;
     Ok(receipt.log_seq)
+}
+
+fn own_admit(
+    parts: &Parts<'_>,
+    group: &GroupRow,
+    added: [u8; 32],
+    kind: ramflux_crypto::large_group::JoinKind,
+    log_seq: u64,
+    appended_at: u64,
+) -> Result<(), SdkError> {
+    let roster = parts.store.roster(&group.group_id)?;
+    let Some(subject) = roster.iter().find(|row| row.p == added) else {
+        return Ok(());
+    };
+    let shares_anchor = roster.iter().any(|old| old.p != added && old.anchor == subject.anchor);
+    let label = super::presentation::admit_label(
+        kind == ramflux_crypto::large_group::JoinKind::OwnDevice,
+        shares_anchor,
+    );
+    let change = super::presentation::change(subject, group, label);
+    let ours = super::display::our_p(&group.owner_seed);
+    let by = (group.approval && kind == ramflux_crypto::large_group::JoinKind::Invite)
+        .then(|| roster.iter().find(|row| row.p == ours))
+        .flatten()
+        .map(|row| super::presentation::member(row, group));
+    super::presentation::own_membership(
+        parts.store,
+        group,
+        log_seq,
+        appended_at,
+        &[change],
+        by.as_ref(),
+    )
 }
 
 pub(crate) async fn elect(
@@ -989,4 +1047,25 @@ pub(super) async fn publish_state(
     let result = submit(parts, group, &bytes, "commit", now_ms).await?;
     parts.store.clear_outbox(&group.group_id)?;
     Ok(result.log_seq)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{departure_label, keep_history_seq};
+
+    #[test]
+    fn left_and_removed_are_distinct_and_a_member_is_neither() {
+        assert_eq!(departure_label(false, false), Some("left"));
+        assert_eq!(departure_label(false, true), Some("removed"));
+        assert_eq!(departure_label(true, true), Some("removed"), "test: a ban is removal");
+        assert_eq!(departure_label(true, false), None);
+    }
+
+    #[test]
+    fn departed_history_stops_at_the_leave_position() {
+        assert!(keep_history_seq(true, 4, 1, 4), "test: the leave row stays");
+        assert!(!keep_history_seq(true, 5, 1, 4), "test: a later row is hidden");
+        assert!(!keep_history_seq(true, 0, 1, 4), "test: a row under the floor is hidden");
+        assert!(keep_history_seq(false, 9, 1, 4), "test: a current member is not capped");
+    }
 }

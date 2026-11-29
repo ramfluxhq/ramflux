@@ -113,7 +113,7 @@ impl Store {
 
     pub(super) fn service(&self, group: &GroupRow, row: ServiceRow) -> Result<(), SdkError> {
         let mut rows = self.services(&group.group_id)?;
-        if rows.iter().any(|old| old.log_seq == row.log_seq && old.kind == row.kind) {
+        if service_duplicate(&rows, row.log_seq, &row.kind) {
             return Ok(());
         }
         let oldest = row.appended_at.saturating_sub(SERVICE_RETENTION_MS);
@@ -222,6 +222,70 @@ pub(super) fn change(row: &RosterEntry, group: &GroupRow, kind: &str) -> Value {
     let mut object = author_fields(row, group);
     object.insert("change".to_owned(), json!(kind));
     Value::Object(object)
+}
+
+/// An own-device join is `device_added` only when that anchor is already on the roster.
+#[must_use]
+pub(super) fn admit_label(own_device: bool, shares_anchor: bool) -> &'static str {
+    if own_device && shares_anchor { "device_added" } else { "joined" }
+}
+
+/// Journal one membership row for a commit this device just merged.
+/// A later log apply with the same `log_seq` and kind is a no-op.
+pub(super) fn own_membership(
+    store: &Store,
+    group: &GroupRow,
+    log_seq: u64,
+    appended_at: u64,
+    changes: &[Value],
+    by: Option<&Value>,
+) -> Result<(), SdkError> {
+    if changes.is_empty() {
+        return Ok(());
+    }
+    let body = events::membership_event(&group.group_id, &json!(changes), by)
+        .body
+        .ok_or_else(|| host::fail("internal", "membership body"))?;
+    store.service(group, ServiceRow { log_seq, appended_at, kind: "membership".to_owned(), body })
+}
+
+const OWN_ROLE: &str = "rf/lg/own-role";
+
+fn service_duplicate(rows: &[ServiceRow], log_seq: u64, kind: &str) -> bool {
+    rows.iter().any(|old| old.log_seq == log_seq && old.kind == kind)
+}
+
+fn consume_mark(rows: &mut Vec<Vec<u8>>, signed: &[u8]) -> bool {
+    let Some(index) = rows.iter().position(|row| row == signed) else {
+        return false;
+    };
+    rows.remove(index);
+    true
+}
+
+pub(super) fn remember_own_role(
+    store: &Store,
+    group_id: &[u8; 32],
+    signed: &[u8],
+) -> Result<(), SdkError> {
+    let mut rows: Vec<Vec<u8>> = store.read(OWN_ROLE, group_id)?.unwrap_or_default();
+    if rows.iter().any(|row| row == signed) {
+        return Ok(());
+    }
+    if rows.len() >= 64 {
+        rows.remove(0);
+    }
+    rows.push(signed.to_vec());
+    store.write(OWN_ROLE, group_id, &rows)
+}
+
+fn consume_own_role(store: &Store, group_id: &[u8; 32], signed: &[u8]) -> Result<bool, SdkError> {
+    let mut rows: Vec<Vec<u8>> = store.read(OWN_ROLE, group_id)?.unwrap_or_default();
+    let kept = consume_mark(&mut rows, signed);
+    if kept {
+        store.write(OWN_ROLE, group_id, &rows)?;
+    }
+    Ok(kept)
 }
 
 pub(super) fn membership(
@@ -360,6 +424,9 @@ pub(super) fn role_events(
             ramflux_crypto::large_group::SignedReq::decode(host::read_var(&mut dec, 16 * 1024)?)
                 .map_err(|error| host::fail("policy_rejected", error.to_string()))?;
         host::finish_dec(&dec)?;
+        if consume_own_role(store, &group.group_id, &signed.encode())? {
+            continue;
+        }
         let mut body = ramflux_crypto::large_group::LgReader::new(&signed.body);
         let action = body.u8().map_err(|error| host::fail("policy_rejected", error.to_string()))?;
         let target = host::read_fixed::<32>(&mut body)?;
@@ -426,13 +493,73 @@ pub(super) fn commit_membership(
     for p in &header.added_p {
         let admission = super::roster::admission(store, &group.group_id, p)?;
         let row = subject(store, group, p)?;
-        let device = admission.kind == ramflux_crypto::large_group::JoinKind::OwnDevice.code()
-            && before.iter().any(|old| old.anchor == row.anchor);
-        changes.push(change(&row, group, if device { "device_added" } else { "joined" }));
+        let own_device = admission.kind == ramflux_crypto::large_group::JoinKind::OwnDevice.code();
+        let shares_anchor = before.iter().any(|old| old.anchor == row.anchor);
+        changes.push(change(&row, group, admit_label(own_device, shares_anchor)));
         needs_by |= group.approval
             && admission.kind == ramflux_crypto::large_group::JoinKind::Invite.code();
     }
     let by = if needs_by { Some(super::apply::signed_admin(group, entry, before)?) } else { None };
     membership(store, group, entry, &changes, by.as_ref())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ServiceRow, consume_mark, service_duplicate};
+    use serde_json::json;
+
+    #[test]
+    fn a_second_membership_row_at_the_same_log_seq_is_not_published() {
+        let first = ServiceRow {
+            log_seq: 9,
+            appended_at: 1,
+            kind: "membership".to_owned(),
+            body: json!({ "changes": [{ "change": "removed" }] }),
+        };
+        assert!(
+            !service_duplicate(&[], 9, "membership"),
+            "test: the commit's own row is the first publication"
+        );
+        assert!(
+            service_duplicate(std::slice::from_ref(&first), 9, "membership"),
+            "test: applying that log entry later must not emit again"
+        );
+        assert!(
+            !service_duplicate(std::slice::from_ref(&first), 9, "settings"),
+            "test: a different kind is still published"
+        );
+        assert!(
+            !service_duplicate(std::slice::from_ref(&first), 10, "membership"),
+            "test: a later log position is a new event"
+        );
+    }
+
+    #[test]
+    fn an_own_role_mark_is_consumed_once() {
+        let signed = b"role-commit".to_vec();
+        let mut marks = vec![signed.clone()];
+        assert!(consume_mark(&mut marks, &signed), "test: the later admin-chain copy is skipped");
+        assert!(marks.is_empty(), "test: one mark suppresses one replay");
+        assert!(!consume_mark(&mut marks, &signed), "test: a later role change is not suppressed");
+    }
+
+    #[test]
+    fn an_own_device_is_device_added_only_when_the_anchor_is_already_present() {
+        assert_eq!(super::admit_label(true, true), "device_added");
+        assert_eq!(super::admit_label(true, false), "joined", "test: the first device joins");
+        assert_eq!(super::admit_label(false, true), "joined");
+    }
+
+    #[test]
+    fn the_membership_event_keeps_the_commit_log_seq() {
+        let mut event = super::super::events::membership_event(
+            &[7; 32],
+            &json!([{ "change": "removed", "is_me": false }]),
+            None,
+        );
+        event.log_seq = Some(9);
+        assert_eq!(event.kind, "membership");
+        assert_eq!(event.log_seq, Some(9));
+    }
 }
