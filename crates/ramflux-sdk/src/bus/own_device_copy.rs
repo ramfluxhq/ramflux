@@ -64,6 +64,9 @@ pub(crate) fn copy_id(client: &RamfluxClient, id: &str) -> Result<String, SdkErr
         id,
     )
 }
+pub(crate) fn send_key(client: &RamfluxClient, id: &str) -> Result<String, SdkError> {
+    Ok(format!("{PREFIX}{}", copy_id(client, id)?))
+}
 pub(crate) fn status(client: &RamfluxClient, id: &str) -> Result<String, SdkError> {
     Ok(client
         .account_db()?
