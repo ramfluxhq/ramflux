@@ -1643,17 +1643,32 @@ fn note_recovery_if_marked(account: &LocalBusAccountState) {
     note_error(result, "mls devices-changed");
 }
 
-fn drain_open_strangers(client: &RamfluxClient) -> Result<(), SdkError> {
-    if client.contact_request_policy().ok().as_deref() != Some("open") {
-        return Ok(());
-    }
-    let keys = client.account_db()?.actor_state_keys(STRANGER_PREFIX)?;
+fn drain_admitted_strangers(client: &RamfluxClient) -> Result<(), SdkError> {
+    let open = client.contact_request_policy()?.as_str() == "open";
+    let own = client.own_account_anchor()?;
+    let db = client.account_db()?;
+    db.expire_actor_states(STRANGER_PREFIX, now_unix_timestamp())?;
+    let keys = db.actor_state_keys(STRANGER_PREFIX)?;
     for key in keys {
         let Some(suffix) = key.strip_prefix(STRANGER_PREFIX) else {
             continue;
         };
         if suffix.is_empty() {
             continue;
+        }
+        let Some(row) = db.load_actor_state::<StrangerWelcome>(&key)? else {
+            continue;
+        };
+        // Consent can become accepted after the receive owner stored the Welcome.
+        // Skip unaccepted peers before staging a join; join_welcome rechecks admission
+        // inside the same transaction that installs the group.
+        if !open && !row.from_own {
+            let Some(peer) = row.peers.iter().find(|peer| **peer != own) else {
+                continue;
+            };
+            if !client.friend_link_peer_is_accepted(peer)? {
+                continue;
+            }
         }
         note_error(accept_stranger_welcome(client, suffix), "mls stranger welcome");
     }
@@ -1663,7 +1678,7 @@ fn drain_open_strangers(client: &RamfluxClient) -> Result<(), SdkError> {
 /// Unlock tick. `NotYetAvailable` does not fail the unlock. The caller logs anything else.
 pub(crate) async fn on_unlock(account: &mut LocalBusAccountState) -> Result<(), SdkError> {
     note_recovery_if_marked(account);
-    drain_open_strangers(&account.client)?;
+    drain_admitted_strangers(&account.client)?;
     let mut engine = match account.session_client().await {
         Ok(engine) => engine,
         Err(error) if order::is_not_yet_available(&error) => return Ok(()),
