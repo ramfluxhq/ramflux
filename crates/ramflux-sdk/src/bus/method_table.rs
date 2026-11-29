@@ -143,6 +143,7 @@ methods! {
         "debug.mls.commit_pending",
         "debug.mls.remove",
         "debug.mls.status",
+        "debug.mls.observe",
         "debug.mls.export",
         "debug.mls.kat",
         "debug.mls.trust_pinned",

@@ -550,8 +550,17 @@ impl GatewaySessionEngine {
         envelope: ramflux_protocol::Envelope,
         extras: CallSubmitExtras,
     ) -> Result<Result<GatewayInboxEntry, super::session_push::SubmitRefusal>, SdkError> {
+        #[cfg(feature = "itest-mls-debug")]
+        let observation =
+            crate::bus::dispatch::debug_mls::observe::submit_metadata(&self.config, &envelope);
         let submit = self.make_submit(envelope, extras)?;
-        self.submit_frame(submit).await
+        let result = self.submit_frame(submit).await;
+        #[cfg(feature = "itest-mls-debug")]
+        crate::bus::dispatch::debug_mls::observe::submitted(
+            observation,
+            result.as_ref().is_ok_and(Result::is_ok),
+        );
+        result
     }
 
     fn make_submit(
@@ -1177,14 +1186,22 @@ impl GatewaySessionEngine {
         &mut self,
         request: crate::mls::order::DmOrderOp,
     ) -> Result<crate::mls::order::DmOrderReply, SdkError> {
+        #[cfg(feature = "itest-mls-debug")]
+        let observation =
+            crate::bus::dispatch::debug_mls::observe::order_metadata(&self.config, &request);
         self.write_frame(&GatewayClientFrame::DmOrder { request }).await?;
-        match self.read_reply(super::frame_dispatch::ExpectedReply::DmOrder).await? {
+        let result = match self.read_reply(super::frame_dispatch::ExpectedReply::DmOrder).await? {
             GatewayServerFrame::DmOrder { reply } => Ok(reply),
             GatewayServerFrame::Nack { reason } => Err(Self::mls_frame_nack(reason)),
             other => Err(SdkError::GatewaySessionRejected(format!(
                 "expected dm_order frame, got {other:?}"
             ))),
+        };
+        #[cfg(feature = "itest-mls-debug")]
+        if let Ok(reply) = &result {
+            crate::bus::dispatch::debug_mls::observe::wire(observation, reply);
         }
+        result
     }
 
     /// # Errors
