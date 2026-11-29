@@ -111,6 +111,33 @@ fn samples() -> Result<Vec<Control>, SdkError> {
         friend()?,
         agent_sync()?,
         own_layer_renewal()?,
+        control_from_payload(control::Payload::OwnGroup(
+            ramflux_protocol::message::OwnGroupControl {
+                delivery_nonce: vec![2; 16],
+                packet: Some(ramflux_protocol::message::own_group_control::Packet::Request(
+                    ramflux_protocol::message::OwnGroupRequest {
+                        group_id: vec![1; 32],
+                        method: "group.dissolve".to_owned(),
+                        to_anchor: String::new(),
+                        operation_id: "operation".to_owned(),
+                        deadline_ms: 30_000,
+                        target_anchor: String::new(),
+                        role: String::new(),
+                        initiating_device: Some(author()),
+                        owner_device: Some(sibling()),
+                        input_fingerprint: {
+                            // Group ids use the local API's canonical base64url encoding.
+                            let body = serde_json::json!({"group_id":ramflux_protocol::encode_base64url([1;32])});
+                            let mut canonical = blake3::Hasher::new();
+                            canonical.update(b"rf-lg-authority-operation-v1");
+                            canonical.update(b"group.dissolve");
+                            canonical.update(&ramflux_protocol::canonical_json_bytes(&body)?);
+                            canonical.finalize().as_bytes().to_vec()
+                        },
+                    },
+                )),
+            },
+        ))?,
     ])
 }
 
@@ -216,11 +243,11 @@ fn friend() -> Result<Control, SdkError> {
 }
 
 fn round_trip_all_operations() -> TestResult {
-    assert_eq!(CONTROLS.len(), 15);
+    assert_eq!(CONTROLS.len(), 16);
     let operations: BTreeSet<u32> = CONTROLS.iter().map(|binding| binding.operation).collect();
     let tags: BTreeSet<u32> = CONTROLS.iter().map(|binding| binding.tag).collect();
-    assert_eq!(operations, (1..=18).filter(|n| !matches!(n, 4 | 5 | 14)).collect());
-    assert_eq!(tags, (16..=32).filter(|n| !matches!(n, 19 | 20 | 29)).chain(34..=34).collect());
+    assert_eq!(operations, (1..=19).filter(|n| !matches!(n, 4 | 5 | 14)).collect());
+    assert_eq!(tags, (16..=32).filter(|n| !matches!(n, 19 | 20 | 29)).chain(34..=35).collect());
     let mut events = stream();
     let mut seen = BTreeSet::new();
     for (index, control) in samples()?.into_iter().enumerate() {

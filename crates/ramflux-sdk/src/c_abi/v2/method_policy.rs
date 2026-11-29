@@ -231,6 +231,8 @@ policies! {
     "group.requests.decline" => ("group", true, true, false, false),
     "group.requests.list" => ("group", false, true, false, false),
     "group.role.set" => ("group", true, true, false, false),
+    "group.owner.transfer" => ("group", true, true, false, false),
+    "group.dissolve" => ("group", true, true, false, false),
     "group.send" => ("group", true, true, false, false),
     "group.settings.set" => ("group", true, true, false, false),
     "group.void" => ("group", true, true, false, false),
@@ -353,7 +355,7 @@ pub(super) const CONTACT_VERIFY_CAS_RESPONSE_TYPE: &str =
     "ramflux.message.v1.ContactSafetyVerifyResult";
 /// blake3 of the generated message descriptor set.
 pub(super) const CONTACT_VERIFY_CAS_DESCRIPTOR: &str =
-    "9da14bcf02083ee3ae3689f8798a5d16dc1301e67c5cab54e9e78ec0b44956e2";
+    "95576f2e51837ac0a9e2077c55156076e4955fd487c142157876eacc9740bf51";
 /// Immutable product commit whose tree contains this CAS policy and descriptor.
 pub(super) const CONTACT_VERIFY_CAS_PRODUCT_PIN: &str = "f03dd9cc5111902581aec13caf617e3c270a892a";
 

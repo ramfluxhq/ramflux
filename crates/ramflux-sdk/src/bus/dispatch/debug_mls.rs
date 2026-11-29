@@ -312,7 +312,7 @@ mod enabled {
                 "sender_leaf": sender_leaf,
                 "epoch": epoch,
             }),
-            ReceivedMessage::Commit { epoch, removed } => {
+            ReceivedMessage::Commit { epoch, removed, .. } => {
                 json!({ "kind": "commit", "epoch": epoch, "removed": removed })
             }
             ReceivedMessage::Proposal { sender_leaf, epoch } => {

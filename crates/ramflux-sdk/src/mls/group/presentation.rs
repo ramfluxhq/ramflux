@@ -341,46 +341,6 @@ pub(super) fn observe_heads(
     store.write("rf/lg/verified-heads", &group.group_id, &heads)
 }
 
-/// The signed admin chain has its own order, independent of the group log cursor.
-pub(super) fn role_events(
-    store: &Store,
-    group: &GroupRow,
-    chain: &[Vec<u8>],
-) -> Result<(), SdkError> {
-    let previous: Vec<Vec<u8>> =
-        store.read("rf/lg/admin-chain", &group.group_id)?.unwrap_or_default();
-    if !chain.starts_with(&previous) {
-        return Err(host::fail("policy_rejected", "admin chain rollback or replacement"));
-    }
-    let roster = store.roster(&group.group_id)?;
-    for bytes in chain.iter().skip(previous.len()) {
-        let mut dec = ramflux_crypto::large_group::LgReader::new(bytes);
-        let _previous = host::read_fixed::<32>(&mut dec)?;
-        let signed =
-            ramflux_crypto::large_group::SignedReq::decode(host::read_var(&mut dec, 16 * 1024)?)
-                .map_err(|error| host::fail("policy_rejected", error.to_string()))?;
-        host::finish_dec(&dec)?;
-        let mut body = ramflux_crypto::large_group::LgReader::new(&signed.body);
-        let action = body.u8().map_err(|error| host::fail("policy_rejected", error.to_string()))?;
-        let target = host::read_fixed::<32>(&mut body)?;
-        host::finish_dec(&body)?;
-        // Pre-Welcome changes can concern leaves not in this device's retained roster.
-        let Some(subject) = roster.iter().find(|row| row.p == target) else { continue };
-        let Some(author) = roster.iter().find(|row| row.p == signed.p) else { continue };
-        let mut changed = change(subject, group, "role_changed");
-        changed
-            .as_object_mut()
-            .ok_or_else(|| host::fail("internal", "membership change object"))?
-            .insert("role".to_owned(), json!(if action == 1 { "admin" } else { "member" }));
-        let by = member(author, group);
-        store.queue_event(
-            &group.group_id,
-            events::membership_event(&group.group_id, &json!([changed]), Some(&by)),
-        )?;
-    }
-    Ok(())
-}
-
 pub(super) fn join_waiting(store: &Store, group: &[u8; 32], waiting: bool) -> Result<(), SdkError> {
     let mut view = store.view(group)?;
     if view.join_waiting != waiting {

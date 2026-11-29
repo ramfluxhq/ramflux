@@ -7,14 +7,14 @@
 #![allow(clippy::too_many_arguments)]
 
 use ramflux_crypto::large_group::{
-    EnvAuth, EnvHeader, EnvKind, Envelope, LgWriter, Removal, RemoveGround, SignedReq, TAG_SLOTS,
-    TokenBucket, sign_envelope, void_payload,
+    EnvAuth, EnvHeader, EnvKind, Envelope, Removal, RemoveGround, TAG_SLOTS, TokenBucket,
+    sign_envelope, void_payload,
 };
 use ramflux_mls::CommitMeta;
 use serde_json::{Value, json};
 
 use super::Parts;
-use super::commit::{self, require_member};
+use super::commit;
 use super::display::our_p;
 use super::host::{b64, fail, random_bytes};
 use super::join::{self, parse_opened, roster_checks};
@@ -29,9 +29,9 @@ pub(crate) async fn leave(
     now_ms: u64,
 ) -> Result<(), SdkError> {
     let mut group = commit::load_group(parts.store, group_id)?;
-    require_member(&group)?;
+    super::ownership::require_active(&group)?;
     if our_p(&group.owner_seed) == group.owner_p {
-        return Err(fail("owner_protected", "owner"));
+        return Err(fail("owner_must_transfer", "owner"));
     }
     routes::delete_route(parts, &group).await?;
     let p = our_p(&group.owner_seed);
@@ -76,7 +76,7 @@ pub(crate) async fn remove(
     now_ms: u64,
 ) -> Result<u64, SdkError> {
     let mut group = commit::load_group(parts.store, group_id)?;
-    require_member(&group)?;
+    super::ownership::require_active(&group)?;
     require_admin(&group)?;
     let entry = find_anchor(parts, group_id, anchor)?;
     if entry.p == group.owner_p {
@@ -97,57 +97,6 @@ pub(crate) async fn remove(
     Ok(seq)
 }
 
-pub(crate) async fn set_role(
-    parts: &Parts<'_>,
-    group_id: &[u8; 32],
-    anchor: &str,
-    role: &str,
-    now_ms: u64,
-) -> Result<u64, SdkError> {
-    let group = commit::load_group(parts.store, group_id)?;
-    require_member(&group)?;
-    let (action, required) = match role {
-        "admin" => {
-            if our_p(&group.owner_seed) != group.owner_p {
-                return Err(fail("not_admin", "owner"));
-            }
-            (1u8, "owner")
-        }
-        "member" => {
-            require_admin(&group)?;
-            (2u8, "admin")
-        }
-        _ => return Err(fail("bad_request", "role")),
-    };
-    let entry = find_anchor(parts, group_id, anchor)?;
-    if entry.p == group.owner_p {
-        return Err(fail("owner_protected", "owner"));
-    }
-    let mut body = LgWriter::default();
-    body.u8(action).fixed(&entry.p);
-    let signed = SignedReq::sign("admin", &group.group_id, &group.owner_seed, body.finish());
-    let reply =
-        ident_call(&group.host_node_id, &parts.root, group.group_id, "admin", &signed.encode())
-            .await?;
-    if reply.status != "ok" {
-        return Err(host_error(
-            &reply.status,
-            reply.retry_at_ms,
-            group.log_seq,
-            required,
-            Some(now_ms),
-        ));
-    }
-    let seq = receipt_seq(&reply_bytes(&reply)?).unwrap_or(group.log_seq.saturating_add(1));
-    let role_u8 = if action == 1 { super::host::ROLE_ADMIN } else { super::host::ROLE_MEMBER };
-    let mut rows = parts.store.roster(group_id)?;
-    if let Some(row) = rows.iter_mut().find(|row| row.p == entry.p) {
-        row.role = role_u8;
-    }
-    parts.store.put_roster(group_id, &rows)?;
-    Ok(seq)
-}
-
 pub(crate) async fn set_named(
     parts: &Parts<'_>,
     group_id: &[u8; 32],
@@ -156,7 +105,7 @@ pub(crate) async fn set_named(
     now_ms: u64,
 ) -> Result<u64, SdkError> {
     let mut group = commit::load_group(parts.store, group_id)?;
-    require_member(&group)?;
+    super::ownership::require_active(&group)?;
     require_admin(&group)?;
     if name.is_none() && approval.is_none() {
         return Err(fail("bad_request", "settings"));
@@ -180,10 +129,16 @@ pub(crate) async fn void_head(
     log_seq: u64,
 ) -> Result<u64, SdkError> {
     let group = commit::load_group(parts.store, group_id)?;
-    require_member(&group)?;
+    super::ownership::require_active(&group)?;
     require_admin(&group)?;
     let payload = void_payload(log_seq);
-    let envelope = signed_plain(&group, EnvKind::Void, &payload, true)?;
+    let mut signing = group.clone();
+    if let Some(prefix) = super::authority::corrective_void_prefix(parts.store, &group, log_seq)? {
+        signing.authority_hash = prefix;
+        signing.epoch =
+            signing.epoch.checked_add(1).ok_or_else(|| fail("internal", "void epoch"))?;
+    }
+    let envelope = signed_plain(&signing, EnvKind::Void, &payload, true)?;
     let reply =
         ident_call(&group.host_node_id, &parts.root, group.group_id, "void", &envelope).await?;
     if reply.status != "ok" {
@@ -198,7 +153,7 @@ pub(crate) async fn requests(
     now_ms: u64,
 ) -> Result<Vec<Value>, SdkError> {
     let group = commit::load_group(parts.store, group_id)?;
-    require_member(&group)?;
+    super::ownership::require_active(&group)?;
     require_admin(&group)?;
     let queued = commit::fetch_pending(parts, &group).await?;
     let declined = parts.store.declined(group_id)?;
@@ -229,7 +184,7 @@ pub(crate) async fn approve(
     now_ms: u64,
 ) -> Result<u64, SdkError> {
     let mut group = commit::load_group(parts.store, group_id)?;
-    require_member(&group)?;
+    super::ownership::require_active(&group)?;
     require_admin(&group)?;
     let queued = commit::fetch_pending(parts, &group).await?;
     let row = queued
@@ -268,7 +223,7 @@ pub(crate) async fn decline(
     request_id: &str,
 ) -> Result<(), SdkError> {
     let group = commit::load_group(parts.store, group_id)?;
-    require_member(&group)?;
+    super::ownership::require_active(&group)?;
     require_admin(&group)?;
     let queued = commit::fetch_pending(parts, &group).await?;
     if !queued.iter().any(|row| b64(&row.p) == request_id) {
@@ -349,6 +304,9 @@ fn signed_plain(
 fn blank_header(group: &GroupRow, kind: EnvKind, post_id: [u8; 16]) -> EnvHeader {
     EnvHeader {
         group_id: group.group_id,
+        authority_hash: group.authority_hash,
+        ban_set_hash: ramflux_crypto::large_group::empty_ban_set_hash(&group.group_id),
+        lifecycle: ramflux_crypto::large_group::Lifecycle::None,
         kind,
         epoch: group.epoch,
         post_id,

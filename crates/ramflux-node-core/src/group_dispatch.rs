@@ -117,7 +117,8 @@ fn member(
                 .u64(status.log_seq)
                 .u32(status.te)
                 .u64(status.floor_seq)
-                .fixed(&status.head);
+                .fixed(&status.head)
+                .var(&status.terminal);
             Ok(enc.finish())
         }
         "read" => {
@@ -231,8 +232,11 @@ fn ident(
             Ok(receipt(&host.submit(store, now, gid, body)?))
         }
         "admin" => {
-            host.admin(store, now, &scoped(gid, body)?)?;
-            Ok(Vec::new())
+            let env = ramflux_crypto::large_group::Envelope::decode(body)?;
+            if env.header.group_id != *gid {
+                return Err(LgRefusal::SessionScope);
+            }
+            Ok(host.admin(store, now, &env)?.encode())
         }
         "join" => join(host, store, now, JoinSession::Ident, gid, body),
         "join.pending" => {

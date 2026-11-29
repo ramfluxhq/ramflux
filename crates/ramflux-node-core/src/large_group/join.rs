@@ -112,6 +112,7 @@ impl LargeGroupHost {
                 JoinKind::Invite => Some(cx.check_invite(gid, req, &p)?),
                 JoinKind::OwnDevice | JoinKind::Rejoin => None,
             };
+            head.require_active()?;
             join_key_check(&head.join_pk, &req.join_pk_id)?;
             cx.drop_stale_join(gid, &mut head, &p)?;
             if cx.pset(gid, &p)?.is_some() || cx.pending_queue(gid, &p)?.is_some() {

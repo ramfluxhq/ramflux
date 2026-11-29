@@ -11,7 +11,7 @@ use ramflux_crypto::large_group::{
     TAG_SLOTS, TIER_1000, Token, TokenBucket, TokenSecret, blob_put_body, election_delay_ms,
     election_order, op_bind, post_padded_len,
 };
-use ramflux_mls::{CommitMeta, GroupKind, Tier, key_package_signature_key};
+use ramflux_mls::{CommitMeta, Tier, key_package_signature_key};
 
 use super::host::{
     CHUNK_BYTES, GENESIS_SIG_DOMAIN, OPEN_PER_DAY_PLACEHOLDER, b64, blob_put_chunk, chunk_count,
@@ -178,11 +178,11 @@ pub(crate) async fn create(
     }
     let mls_out = parts
         .mls
-        .create_with(GroupKind::Group, Some(Tier::Members1000), None, Some(group_id))
+        .create_owned_group(Tier::Members1000, group_id, &owner_seed)
         .map_err(SdkError::from)?
         .commit_plain()
         .map_err(kv_err)?;
-    if mls_out.group_id.as_slice() != group_id.as_slice() {
+    if mls_out.group_id.as_slice() != group_id.as_slice() || mls_out.leaf_sig_pk != owner_p {
         return Err(fail("internal", "mls group id"));
     }
     let row = GroupRow {
@@ -194,6 +194,8 @@ pub(crate) async fn create(
         joined_at_ms: now_ms,
         owner_seed,
         owner_p,
+        authority_hash: group_id,
+        dissolved_seq: None,
         join_pk,
         join_sk,
         mention_key: random_bytes()?,
@@ -246,7 +248,7 @@ pub(crate) async fn invite_put(
     now_ms: u64,
 ) -> Result<InviteRecord, SdkError> {
     let group = load_group(parts.store, group_id)?;
-    require_member(&group)?;
+    super::ownership::require_active(&group)?;
     if !(1..=100).contains(&max_uses) {
         return Err(fail("bad_request", "max_uses must be 1..=100"));
     }
@@ -298,7 +300,7 @@ pub(crate) async fn invite_revoke(
     invite_id: &[u8; 16],
 ) -> Result<(), SdkError> {
     let group = load_group(parts.store, group_id)?;
-    require_member(&group)?;
+    super::ownership::require_active(&group)?;
     let mut rows = parts.store.invites(group_id)?;
     let Some(index) = rows.iter().position(|row| row.invite_id == *invite_id) else {
         return Err(fail("unknown_invite", String::new()));
@@ -344,7 +346,7 @@ pub(crate) async fn submit(
     bucket: &str,
     now_ms: u64,
 ) -> Result<Receipt, SdkError> {
-    require_member(group)?;
+    super::ownership::require_active(group)?;
     let envelope =
         Envelope::decode(body).map_err(|error| fail("bad_request", error.to_string()))?;
     let reply = if matches!(envelope.header.auth, EnvAuth::AdminSig(_) | EnvAuth::PSig(_)) {
@@ -806,6 +808,9 @@ fn header_of(
 ) -> EnvHeader {
     EnvHeader {
         group_id: group.group_id,
+        authority_hash: group.authority_hash,
+        ban_set_hash: ramflux_crypto::large_group::empty_ban_set_hash(&group.group_id),
+        lifecycle: ramflux_crypto::large_group::Lifecycle::None,
         kind,
         epoch: group.epoch,
         post_id,

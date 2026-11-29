@@ -11,6 +11,18 @@ use crate::NodeCoreError;
 /// Why the host refused one request.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LgRefusal {
+    #[error("group_dissolved")]
+    GroupDissolved,
+    #[error("authority_conflict")]
+    AuthorityConflict,
+    #[error("operation_conflict")]
+    OperationConflict,
+    #[error("member_leaving")]
+    MemberLeaving,
+    #[error("role_unchanged")]
+    RoleUnchanged,
+    #[error("owner_must_transfer")]
+    OwnerMustTransfer,
     /// The frame's `group_id` is not the session's.
     #[error("session_scope")]
     SessionScope,
@@ -119,6 +131,12 @@ impl LgRefusal {
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
+            Self::GroupDissolved => "group_dissolved",
+            Self::AuthorityConflict => "authority_conflict",
+            Self::OperationConflict => "operation_conflict",
+            Self::MemberLeaving => "member_leaving",
+            Self::RoleUnchanged => "role_unchanged",
+            Self::OwnerMustTransfer => "owner_must_transfer",
             Self::SessionScope => "session_scope",
             Self::Unauthorized => "unauthorized",
             Self::TokenSpent => "token_spent",

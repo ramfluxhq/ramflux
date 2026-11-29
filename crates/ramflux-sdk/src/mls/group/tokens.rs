@@ -100,6 +100,9 @@ pub(crate) async fn take(
     now_ms: u64,
     seed: &[u8; 32],
 ) -> Result<Vec<TokenSecret>, SdkError> {
+    if bucket != TokenBucket::Open {
+        super::ownership::require_active(&super::commit::load_group(store, &group.group_id)?)?;
+    }
     if count == 0 {
         return Ok(Vec::new());
     }
@@ -131,6 +134,9 @@ pub(crate) async fn take(
             ensure(store, &current, data_root, &mut wallet, bucket, count, now_ms, seed).await?;
         }
         result => result?,
+    }
+    if bucket != TokenBucket::Open {
+        super::ownership::require_active(&super::commit::load_group(store, &group.group_id)?)?;
     }
     let mut out = Vec::with_capacity(count);
     let pool = list(&mut wallet, bucket);

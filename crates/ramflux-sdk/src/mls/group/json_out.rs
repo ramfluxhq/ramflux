@@ -197,6 +197,7 @@ impl GroupEngine<'_> {
         self.push_events(self.apply(group_id, now_ms).await?);
         let store = self.store_handle()?;
         let group = super::commit::load_group(&store, group_id)?;
+        super::ownership::require_active(&group)?;
         if group.applied_seq != group.log_seq {
             return Err(fail("catch_up_running", "replay is still running"));
         }
@@ -360,18 +361,6 @@ impl GroupEngine<'_> {
         self.require_current(group_id, now_ms).await?;
         open_parts!(self, store, parts);
         admin::remove(&parts, group_id, anchor, ban, now_ms).await
-    }
-
-    pub(crate) async fn set_role(
-        &self,
-        group_id: &[u8; 32],
-        anchor: &str,
-        role: &str,
-        now_ms: u64,
-    ) -> Result<u64, SdkError> {
-        self.require_current(group_id, now_ms).await?;
-        open_parts!(self, store, parts);
-        admin::set_role(&parts, group_id, anchor, role, now_ms).await
     }
 
     pub(crate) async fn settings_json(
@@ -541,6 +530,9 @@ fn info_value(
     let head_commit_log_seq = view.head_commit_log_seq.filter(|seq| *seq == group.log_seq);
     Ok(json!({
         "group_id": b64(&group.group_id),
+        "state": if group.dissolved_seq.is_some() { "dissolved" } else { "active" },
+        "owner": super::ownership::owner_json(&super::presentation::subject(parts.store, group, &group.owner_p)?)?,
+        "dissolved_at_log_seq": group.dissolved_seq,
         "name": group.name,
         "tier": 1000,
         "members": roster.len(),

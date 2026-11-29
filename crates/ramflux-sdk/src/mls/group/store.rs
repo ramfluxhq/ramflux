@@ -42,6 +42,8 @@ pub(crate) struct GroupRow {
     pub joined_at_ms: u64,
     pub owner_seed: [u8; 32],
     pub owner_p: [u8; 32],
+    pub authority_hash: [u8; 32],
+    pub dissolved_seq: Option<u64>,
     pub join_pk: [u8; 32],
     pub join_sk: [u8; 32],
     pub mention_key: [u8; 32],
@@ -359,6 +361,12 @@ impl Store {
     }
 
     pub(crate) fn put_group(&self, row: &GroupRow) -> Result<(), SdkError> {
+        if let Some(fresh) = self.group(&row.group_id)?
+            && fresh.dissolved_seq.is_some()
+            && fresh.dissolved_seq != row.dissolved_seq
+        {
+            super::ownership::require_active(&fresh)?;
+        }
         self.write(GROUP, &row.group_id, row)?;
         self.note_index(&row.group_id)
     }
@@ -388,6 +396,9 @@ impl Store {
             });
         }
         if let Some(fresh) = self.group(&row.group_id)? {
+            if fresh.dissolved_seq.is_some() && row.dissolved_seq != fresh.dissolved_seq {
+                return Err(fail("group_dissolved", "stale group completion after dissolution"));
+            }
             row.open_spent = row.open_spent.max(fresh.open_spent);
             super::presentation::warning_changes(self, &fresh, &row)?;
         }

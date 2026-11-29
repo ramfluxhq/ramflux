@@ -53,7 +53,7 @@ fn schedule_device(
     let mut jobs: Vec<DeviceJob> = store.read(DEVICE_JOBS, b"all")?.unwrap_or_default();
     for id in store.index_ids()? {
         let Some(group) = store.group(&id)? else { continue };
-        if !group.member || group.removed {
+        if !group.member || group.removed || group.dissolved_seq.is_some() {
             continue;
         }
         if let Some(job) = jobs.iter_mut().find(|job| job.group_id == id && job.device_id == device)
@@ -153,7 +153,9 @@ pub(crate) async fn poll_account(
     let mut slot = None;
     let runtime = account.client.mls_runtime(&mut slot)?;
     let engine = GroupEngine::new(&account.client, runtime);
-    let outcome = engine.poll(notices, foreground, now_ms()?).await;
+    let now = now_ms()?;
+    engine.drain_owner_controls(now).await?;
+    let outcome = engine.poll(notices, foreground, now).await;
     journal_events(&account.client, &engine.take_events())?;
     outcome
 }
@@ -293,18 +295,19 @@ impl GroupEngine<'_> {
             if let Some(group) = store.group(&id)?
                 && group.member
                 && !group.removed
+                && group.dissolved_seq.is_none()
                 && group.applied_seq == group.log_seq
             {
                 caught_up_before.push((id, group.applied_seq));
             }
         }
         self.poll_welcomes(&store, &mut ids, now_ms).await?;
-        // Role changes update the signed admin chain without a log-growth notice.
+        // Poll open groups for log growth, including ordinary role entries.
         let opened =
             session::held_groups(&join::data_root(self.client)?, store.session_owner()?).await;
         for id in store.index_ids()? {
             let Some(group) = store.group(&id)? else { continue };
-            if !group.member || group.removed {
+            if !group.member || group.removed || group.dissolved_seq.is_some() {
                 continue;
             }
             if foreground || group.applied_seq < group.log_seq || opened.contains(&id) {
@@ -341,7 +344,7 @@ impl GroupEngine<'_> {
         }
         for id in store.index_ids()? {
             let Some(group) = store.group(&id)? else { continue };
-            if !group.member || group.removed {
+            if !group.member || group.removed || group.dissolved_seq.is_some() {
                 continue;
             }
             let parts = Parts {
@@ -368,6 +371,7 @@ impl GroupEngine<'_> {
                 let Some(group) = store.group(&id)? else { continue };
                 if !group.member
                     || group.removed
+                    || group.dissolved_seq.is_some()
                     || group.applied_seq != group.log_seq
                     || group.applied_seq != before
                     || store.pending()?.iter().any(|row| row.group_id == id)

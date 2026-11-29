@@ -316,6 +316,8 @@ methods! {
         "group.requests.approve",
         "group.requests.list",
         "group.role.set",
+        "group.owner.transfer",
+        "group.dissolve",
         "group.send",
         "group.settings.set",
         "group.void",

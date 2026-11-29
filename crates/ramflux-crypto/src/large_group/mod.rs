@@ -3,9 +3,10 @@
 
 //! Group-host cryptographic core (MLS-SPEC r1.1 section 2; reused from LARGE-GROUP-01 P1): genesis
 //! v2 and `group_id`, POPRF posting tokens in four buckets, the host-signed head chain, the
-//! `rf-lg-env-v1` envelope, join kinds, the commit election order and the pure host and client
+//! `rf-lg-env-v2` envelope, join kinds, the commit election order and the pure host and client
 //! rules. MLS itself lives in `ramflux-mls`; this module holds only what the host may see.
 
+mod authority;
 mod codec;
 mod error;
 mod head;
@@ -45,4 +46,9 @@ pub use wire::{
     blob_put_body, invite_proof_message, join_bind, join_proof_sign, join_proof_verify,
     key_ack_message, key_ack_sign, key_ack_verify, op_bind, parse_void_payload, sign_envelope,
     verify_envelope_sig, void_payload,
+};
+
+pub use authority::{
+    AUTHORITY_LIMIT, AdminReceipt, AuthorityChange, AuthorityLink, AuthorityState, Lifecycle,
+    RoleRequest, TransferBody, TransferRecord, empty_ban_set_hash,
 };

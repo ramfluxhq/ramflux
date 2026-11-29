@@ -84,6 +84,7 @@ impl LargeGroupHost {
         }
         self.run(store, now, |cx| {
             let mut head = cx.head(gid)?;
+            head.require_active()?;
             let route_key = key(gid, &[&reg.rt]);
             if cx.tx.get(LgTable::Route, &route_key)?.is_some() {
                 return Err(LgRefusal::BadRequest);
@@ -198,6 +199,14 @@ impl LargeGroupHost {
         else {
             return Ok(false);
         };
+        let closed = store
+            .lg_read(|view| view.get(LgTable::Head, gid))?
+            .map(|bytes| super::rows::HeadRow::decode(&bytes))
+            .transpose()?
+            .is_none_or(|head| head.dissolved_seq != 0);
+        if closed {
+            return Ok(false);
+        }
         if !constant_time_eq(blake3::hash(&value).as_bytes(), &target.snapshot) {
             return Ok(false);
         }

@@ -13,6 +13,8 @@
 //! V allows it: the adding device's own `KeyPackage` check and [`Gate::check_leaf_directory`].
 //! A rejected commit, Welcome or proposal is discarded: nothing is flushed and the epoch stays.
 
+pub(crate) const OWN_AAD: &str = "rf/mls/pending-commit-aad";
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use openmls::prelude::Extensions;
@@ -173,7 +175,7 @@ impl<K: MlsKv> Gate<'_, '_, K> {
         committer: LeafNodeIndex,
         leaf_cap: usize,
         ctx: &CommitCtx<'_>,
-    ) -> Result<(), MlsError> {
+    ) -> Result<super::AuthenticatedCommit, MlsError> {
         if staged.group_context().ciphersuite() != MLS_SUITE || group.ciphersuite() != MLS_SUITE {
             return Err(policy("group ciphersuite is not 0x0001"));
         }
@@ -261,7 +263,13 @@ impl<K: MlsKv> Gate<'_, '_, K> {
             self.commit_policy.may_remove(ctx, &committer_identity, &proposer, &identity)?;
             removed_identities.push(identity);
         }
-        self.commit_policy.check_delta(ctx, &committer_identity, &added, &removed_identities)
+        self.commit_policy.check_delta(ctx, &committer_identity, &added, &removed_identities)?;
+        Ok(super::AuthenticatedCommit {
+            aad: ctx.meta.to_vec(),
+            committer: committer_identity,
+            added,
+            removed: removed_identities,
+        })
     }
 
     fn check_successor(
@@ -340,12 +348,34 @@ impl<K: MlsKv> Gate<'_, '_, K> {
             .ok_or_else(|| MlsError::internal("no pending commit to check"))?;
         let group_id = group.group_id().to_vec();
         let ctx = CommitCtx { group_id: &group_id, epoch: group.epoch().as_u64(), meta: meta.aad };
-        self.check_commit(group, pending, own, leaf_cap, &ctx)
+        self.check_commit(group, pending, own, leaf_cap, &ctx)?;
+        self.provider.mls_storage().rows().write(OWN_AAD, group_id, &meta.aad.to_vec())?;
+        Ok(())
+    }
+
+    /// Revalidate and expose the pending own commit's authenticated context before merging.
+    pub(crate) fn own_commit_context(
+        &self,
+        group: &MlsGroup,
+        leaf_cap: usize,
+    ) -> Result<super::AuthenticatedCommit, MlsError> {
+        let pending =
+            group.pending_commit().ok_or_else(|| MlsError::internal("no pending commit"))?;
+        let group_id = group.group_id().to_vec();
+        let aad: Vec<u8> = self
+            .provider
+            .mls_storage()
+            .rows()
+            .read(OWN_AAD, &group_id)?
+            .ok_or_else(|| MlsError::internal("pending commit AAD missing"))?;
+        let ctx = CommitCtx { group_id: &group_id, epoch: group.epoch().as_u64(), meta: &aad };
+        self.check_commit(group, pending, group.own_leaf_index(), leaf_cap, &ctx)
     }
 
     /// Merge the staged own commit. The only `merge_pending_commit` call in this crate.
     pub(crate) fn merge_staged_own(&self, group: &mut MlsGroup) -> Result<u64, MlsError> {
         group.merge_pending_commit(self.provider).map_err(MlsError::mls)?;
+        self.provider.mls_storage().rows().delete(OWN_AAD, group.group_id().to_vec())?;
         Ok(group.epoch().as_u64())
     }
 
@@ -662,10 +692,14 @@ impl<K: MlsKv> Gate<'_, '_, K> {
             ProcessedMessageContent::StagedCommitMessage(staged) => {
                 let group_id = group.group_id().to_vec();
                 let ctx = CommitCtx { group_id: &group_id, epoch, meta: &aad };
-                self.check_commit(group, &staged, sender, leaf_cap, &ctx)?;
+                let authenticated = self.check_commit(group, &staged, sender, leaf_cap, &ctx)?;
                 let removed = staged.self_removed();
                 group.merge_staged_commit(self.provider, *staged).map_err(MlsError::mls)?;
-                Ok(ReceivedMessage::Commit { epoch: group.epoch().as_u64(), removed })
+                Ok(ReceivedMessage::Commit {
+                    epoch: group.epoch().as_u64(),
+                    removed,
+                    authenticated: Box::new(authenticated),
+                })
             }
             ProcessedMessageContent::OwnPrivateMessage
             | ProcessedMessageContent::OwnPendingCommit => Ok(ReceivedMessage::Own { epoch }),

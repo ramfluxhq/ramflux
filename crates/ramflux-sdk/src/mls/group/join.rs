@@ -713,7 +713,14 @@ pub(crate) async fn welcome_poll(
         return Err(fail("bad_request", "Welcome group binding"));
     }
     group.genesis.clone_from(&page.genesis);
-    group.owner_p = genesis.owner_p_pub;
+    let authority = super::authority::state(
+        &group,
+        &page.admin_chain,
+        Some(accepted.envelope.header.authority_hash),
+    )?;
+    group.owner_p = authority.owner_p;
+    group.authority_hash = authority.hash;
+    store.write("rf/lg/admin-chain", &group.group_id, &page.admin_chain)?;
     group.owner_seed = row.seed;
     store.put_group(&group)?;
     let staged = mls.join_group(&welcome, &page.genesis).map_err(SdkError::from)?;
@@ -740,7 +747,9 @@ pub(crate) async fn welcome_poll(
     group.created_at_ms = genesis.created_at;
     group.join_pk = replacement_join_key.unwrap_or(genesis.join_pk_0);
     group.join_sk = [0; 32];
+    super::authority::verify_head(&group, accepted)?;
     let checkpoint = store.staging();
+    checkpoint.write("rf/lg/head-cursor", group_id, &(accepted.seq, accepted.head))?;
     checkpoint.put_group_progress(&group)?;
     checkpoint.put_retired(group_id, &[])?;
     super::roster::reset(&checkpoint, group_id)?;
@@ -841,6 +850,8 @@ fn placeholder_group(row: &PendingRow, now_ms: u64) -> GroupRow {
         joined_at_ms: now_ms,
         owner_seed: row.seed,
         owner_p: row.p,
+        authority_hash: row.group_id,
+        dissolved_seq: None,
         join_pk: [0; 32],
         join_sk: [0; 32],
         mention_key: row.mention_key,

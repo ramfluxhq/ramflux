@@ -1792,6 +1792,24 @@
       "bridge_allowed": true,
       "capability": "group",
       "key_export": false,
+      "name": "group.owner.transfer",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "group",
+      "key_export": false,
+      "name": "group.dissolve",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "group",
+      "key_export": false,
       "name": "group.send",
       "secret_input": true,
       "secret_output": true,

@@ -14,7 +14,7 @@
 //! | op | session | request body | reply body |
 //! |---|---|---|---|
 //! | `open` (gateway only, from `GroupOpen`) | member | `nonce[32] || token[68]` | empty |
-//! | `status` | member | empty | `epoch u64, log_seq u64, te u32, floor_seq u64, head[32]` |
+//! | `status` | member | empty | `epoch u64, log_seq u64, te u32, floor_seq u64, head[32], var terminal_proof` |
 //! | `read` | member | `from_seq u64, limit u32` | `ReadReply` |
 //! | `blob.get` | member | `blob_ref[32], idx u32` | chunk bytes |
 //! | `submit` | member | `Envelope` (token auth) | `log_seq u64, appended_at u64, head[32], sig[64]` |
@@ -30,7 +30,7 @@
 //! | `tokens` | ident | `SignedReq` | `TokenReply` |
 //! | `welcome.get` | ident | `SignedReq` (empty inner body) | `commit_seq u64, blob_ref[32], total u32, bytes u64, var genesis, te u32` |
 //! | `submit`, `leave`, `void` | ident | `Envelope` (admin or P signature) | as member `submit` |
-//! | `admin` | ident | `SignedReq` | empty |
+//! | `admin` | ident | `Envelope` (Admin=9, signed request payload) | signed `AdminReceipt` |
 //! | `join.pending` | ident | `SignedReq` | `count u32` then per row `p[32], queue u8, kind u8, join_pk_id[32], var key_package, var sealed, requested_at u64, expires_at u64` |
 //! | `invite.put` | ident | `SignedReq` (body = invite spec) | empty |
 //! | `invite.revoke` | ident | `SignedReq` (body = invite id) | empty |

@@ -161,6 +161,15 @@ pub struct HeadRow {
     pub route_count: u32,
     /// Elements the token root key has evaluated (issuance and redemption), for the 2^30 bound.
     pub evals: u64,
+    /// Current authority prefix and designated owner; genesis remains immutable.
+    pub authority_hash: [u8; 32],
+    pub owner_p: [u8; 32],
+    /// Terminal log position, zero while active.
+    pub dissolved_seq: u64,
+    /// Final signed log row, retained independently of the expiring log.
+    pub closure: Vec<u8>,
+    /// Role of the new owner before the voidable ownership commit (255 = no transfer).
+    pub transfer_undo_role: u8,
 }
 
 impl HeadRow {
@@ -197,7 +206,13 @@ impl HeadRow {
         for (p, row) in &self.undo_removed {
             enc.fixed(p).var(&row.encode());
         }
-        enc.u32(self.route_count).u64(self.evals);
+        enc.u32(self.route_count)
+            .u64(self.evals)
+            .fixed(&self.authority_hash)
+            .fixed(&self.owner_p)
+            .u64(self.dissolved_seq)
+            .var(&self.closure)
+            .u8(self.transfer_undo_role);
         enc.finish()
     }
 
@@ -239,8 +254,18 @@ impl HeadRow {
         }
         let route_count = dec.u32().map_err(bad)?;
         let evals = dec.u64().map_err(bad)?;
+        let authority_hash = dec.fixed().map_err(bad)?;
+        let owner_p = dec.fixed().map_err(bad)?;
+        let dissolved_seq = dec.u64().map_err(bad)?;
+        let closure = dec.var(MAX_ENVELOPE + 256).map_err(bad)?.to_vec();
+        let transfer_undo_role = dec.u8().map_err(bad)?;
         dec.finish().map_err(bad)?;
         Ok(Self {
+            authority_hash,
+            owner_p,
+            dissolved_seq,
+            closure,
+            transfer_undo_role,
             genesis,
             epoch,
             log_seq,
@@ -272,7 +297,7 @@ impl HeadRow {
     }
 }
 
-/// One log row (`lg_log`): the encoded `rf-lg-env-v1` envelope (header and inline payload) and the
+/// One log row (`lg_log`): the encoded `rf-lg-env-v2` envelope (header and inline payload) and the
 /// head chain position. There is no author field.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LogRow {
@@ -284,6 +309,8 @@ pub struct LogRow {
     pub appended_ms: u64,
     /// Head chain value `head_n`.
     pub head: [u8; 32],
+    /// Head immediately preceding this entry, retained with the closure certificate.
+    pub previous_head: [u8; 32],
     /// Host signature over `head_n`.
     pub sig: [u8; 64],
     /// Encoded envelope.
@@ -297,6 +324,7 @@ impl LogRow {
             .u64(self.epoch)
             .u64(self.appended_ms)
             .fixed(&self.head)
+            .fixed(&self.previous_head)
             .fixed(&self.sig)
             .var(&self.envelope);
         enc.finish()
@@ -309,6 +337,7 @@ impl LogRow {
             epoch: dec.u64().map_err(bad)?,
             appended_ms: dec.u64().map_err(bad)?,
             head: dec.fixed().map_err(bad)?,
+            previous_head: dec.fixed().map_err(bad)?,
             sig: dec.fixed().map_err(bad)?,
             envelope: dec.var(MAX_ENVELOPE).map_err(bad)?.to_vec(),
         };

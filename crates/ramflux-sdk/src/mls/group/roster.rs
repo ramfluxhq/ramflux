@@ -389,38 +389,8 @@ pub(super) fn verify_admin_chain(
     group: &GroupRow,
     chain: &[Vec<u8>],
 ) -> Result<Vec<[u8; 32]>, SdkError> {
-    if chain.len() > 64 {
-        return Err(host::fail("bad_request", "admin chain bound"));
-    }
-    let mut admins = vec![group.owner_p];
-    let mut previous = group.group_id;
-    for bytes in chain {
-        let mut dec = ramflux_crypto::large_group::LgReader::new(bytes);
-        if host::read_fixed::<32>(&mut dec)? != previous {
-            return Err(host::fail("policy_rejected", "admin chain link"));
-        }
-        let signed =
-            ramflux_crypto::large_group::SignedReq::decode(host::read_var(&mut dec, 16 * 1024)?)
-                .map_err(|error| host::fail("policy_rejected", error.to_string()))?;
-        host::finish_dec(&dec)?;
-        signed.verify("admin").map_err(|error| host::fail("policy_rejected", error.to_string()))?;
-        if signed.gid != group.group_id || !admins.contains(&signed.p) {
-            return Err(host::fail("policy_rejected", "admin chain authority"));
-        }
-        let mut body = ramflux_crypto::large_group::LgReader::new(&signed.body);
-        let action = body.u8().map_err(|error| host::fail("bad_request", error.to_string()))?;
-        let target = host::read_fixed(&mut body)?;
-        host::finish_dec(&body)?;
-        match action {
-            1 if signed.p == group.owner_p && !admins.contains(&target) => admins.push(target),
-            2 if target != group.owner_p && admins.contains(&target) => {
-                admins.retain(|p| p != &target);
-            }
-            _ => return Err(host::fail("policy_rejected", "admin chain action")),
-        }
-        previous = *blake3::hash(bytes).as_bytes();
-    }
-    Ok(admins)
+    let authority = super::authority::state(group, chain, Some(group.authority_hash))?;
+    Ok(authority.roles.into_keys().collect())
 }
 
 pub(crate) struct GroupPolicy {
@@ -575,6 +545,35 @@ impl CommitPolicy for GroupPolicy {
         let (store, group, header) = self.context(ctx)?;
         let mut actual_adds = added.iter().map(pseudonym).collect::<Result<Vec<_>, _>>()?;
         let mut actual_removes = removed.iter().map(pseudonym).collect::<Result<Vec<_>, _>>()?;
+        if header.authority_hash != group.authority_hash {
+            return Err(denied("commit authority prefix"));
+        }
+        if let ramflux_crypto::large_group::Lifecycle::Transfer(record) = &header.lifecycle {
+            record.verify(&group.group_id).map_err(|_| denied("transfer signature"))?;
+            let authority =
+                super::authority::current(&store, &group).map_err(|error| sdk(&error))?;
+            let target = store.roster(&group.group_id).map_err(|error| sdk(&error))?;
+            let leaves: Vec<[u8; 32]> = store
+                .read("rf/lg/leaves", &group.group_id)
+                .map_err(|error| sdk(&error))?
+                .unwrap_or_default();
+            if pseudonym(committer)? != authority.owner_p
+                || record.body.old_owner_p != authority.owner_p
+                || record.body.previous_hash != authority.hash
+                || record.body.expected_epoch != ctx.epoch
+                || record.body.authority_seq
+                    != u64::try_from(authority.count)
+                        .map_err(|_| denied("authority count"))?
+                        .checked_add(1)
+                        .ok_or_else(|| denied("authority count"))?
+                || !added.is_empty()
+                || !removed.is_empty()
+                || !target.iter().any(|row| row.p == record.body.new_owner_p && row.leaf.is_some())
+                || leaves.contains(&record.body.new_owner_p)
+            {
+                return Err(denied("transfer authority or membership"));
+            }
+        }
         let mut expected_adds = header.added_p;
         let mut expected_removes: Vec<_> = header.removed.iter().map(|row| row.p).collect();
         actual_adds.sort_unstable();

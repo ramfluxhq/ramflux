@@ -893,7 +893,7 @@ fn persist_expiring<K: MlsKv>(
 fn receive_commit<K: MlsKv>(mls: &Mls<K>, entry: &DmCommitEntry) -> Result<Applied, SdkError> {
     match mls.receive(&entry.commit) {
         Ok(staged) => match staged.commit_plain().map_err(MlsError::from)? {
-            ReceivedMessage::Commit { epoch, removed: false } => Ok(Applied::Epoch(epoch)),
+            ReceivedMessage::Commit { epoch, removed: false, .. } => Ok(Applied::Epoch(epoch)),
             ReceivedMessage::Commit { removed: true, .. } => Ok(Applied::Removed),
             ReceivedMessage::Own { .. } => Ok(Applied::Skipped),
             ReceivedMessage::Application { .. } | ReceivedMessage::Proposal { .. } => {

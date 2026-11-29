@@ -8,6 +8,7 @@
 //! function here is one transaction on the `lg_*` tables.
 
 pub mod attach;
+mod authority;
 pub mod blobs;
 pub(crate) mod check;
 pub mod entries;

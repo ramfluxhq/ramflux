@@ -232,6 +232,7 @@ enum ControlOperation {
   CONTROL_FRIEND = 16;
   CONTROL_AGENT_SYNC = 17;
   CONTROL_OWN_LAYER_RENEWAL = 18;
+  CONTROL_OWN_GROUP = 19;
 }
 message Control {
   ControlOperation operation = 1;
@@ -256,7 +257,46 @@ message Control {
     AgentHostPacket agent_sync = 32;
     // Tag 33 is reserved by a parked branch; own layer renewal takes the next free tag.
     OwnLayerRenewal own_layer_renewal = 34;
+    OwnGroupControl own_group = 35;
   }
+}
+// Account-private commands addressed to the designated group-owner device.
+message OwnGroupControl {
+  bytes delivery_nonce = 3;
+  oneof packet {
+    OwnGroupRequest request = 1;
+    OwnGroupReply reply = 2;
+  }
+}
+message OwnGroupRequest {
+  bytes group_id = 1;
+  string method = 2;
+  string to_anchor = 3;
+  string operation_id = 4;
+  uint64 deadline_ms = 5;
+  QualifiedDevice initiating_device = 6;
+  QualifiedDevice owner_device = 7;
+  bytes input_fingerprint = 8;
+  string target_anchor = 9;
+  string role = 10;
+}
+message OwnGroupReply {
+  OwnGroupRequest request = 1;
+  string state = 2;
+  uint64 log_seq = 3;
+  uint64 epoch = 4;
+  OwnGroupOwner owner = 5;
+  OwnGroupOwner previous_owner = 6;
+  string error_code = 7;
+  string error_detail = 8;
+  // Native ReadReply authority proof; the recipient independently projects the accepted entry.
+  bytes accepted_read_proof = 9;
+  uint64 appended_at = 10;
+  bytes operation_nonce = 11;
+}
+message OwnGroupOwner {
+  string anchor = 1;
+  string device_id = 2;
 }
 // Secondary-device request for a fresh primary-endorsed message-layer declaration (SECONDARY-LAYER-01).
 // signed_declaration_json is the canonical native SignedLayerDeclaration, at most 4096 bytes.

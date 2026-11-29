@@ -95,11 +95,14 @@ async fn drive(
             "group.member.ban" => {
                 committed(engine.remove(&gid(body)?, req_str(body, "anchor")?, true, now_ms).await?)
             }
-            "group.role.set" => {
-                let seq = engine
-                    .set_role(&gid(body)?, req_str(body, "anchor")?, req_str(body, "role")?, now_ms)
-                    .await?;
-                committed(seq)
+            "group.role.set" | "group.owner.transfer" | "group.dissolve" => {
+                let operation = request
+                    .operation_id
+                    .as_deref()
+                    .ok_or_else(|| invalid("operation_id required"))?;
+                let deadline =
+                    request.deadline_ms.ok_or_else(|| invalid("deadline_ms required"))?;
+                engine.authority_command(method, body, operation, deadline, now_ms).await?
             }
             "group.settings.set" => {
                 engine.settings_json(&gid(body)?, body, &config, now_ms).await?
@@ -251,6 +254,17 @@ fn error_body(code: &str, detail: &str) -> Value {
         "group_full" => u64_field(detail, "leaf_cap"),
         "tier_unavailable" => json!({ "allowed": [1000] }),
         "not_member" => json!({ "group_id": detail }),
+        "not_owner" => json!({"required":"owner"}),
+        "authority_conflict" if !detail.is_empty() && detail != "authority_conflict" => {
+            json!({"current_owner":detail})
+        }
+        "group_dissolved" => match detail.rsplit_once(':') {
+            Some((group, sequence)) => match sequence.parse::<u64>() {
+                Ok(seq) => json!({"group_id":group,"log_seq":seq}),
+                Err(_) => json!({}),
+            },
+            None => json!({}),
+        },
         "not_admin" => match detail {
             "admin" | "owner" => json!({ "required": detail }),
             _ => json!({}),

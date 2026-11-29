@@ -29,12 +29,12 @@ Tier is always 1000. `group_id` is 32 bytes, hex or base64url as the rest of the
 | `group.leave` | `{group_id}` | `{state: left}` | `owner_protected`, `not_member` |
 | `group.member.remove` | `{group_id, anchor}` | `{state: committed, log_seq}` | `not_admin`, `owner_protected`, `paced`, `rate_limited` |
 | `group.member.ban` | `{group_id, anchor}` | `{state: committed, log_seq}` | same as remove |
-| `group.role.set` | `{group_id, anchor, role: admin \| member}` | `{state: committed, log_seq}` | `not_admin{required: owner}` for promotion, `not_admin{required: admin}` for demotion, `owner_protected`, `paced` |
+| `group.role.set` | `{group_id, anchor, role: admin \| member}` | `{state: committed, log_seq, appended_at}` | `not_admin{required: owner}` for promotion, `not_admin{required: admin}` for demotion, `owner_protected`, `paced` |
 | `group.settings.set` | `{group_id, name?, approval?, push?}` | name/approval: `{state: applied, log_seq}`; push only: `{state: applied}` | `not_admin` (name/approval only), `paced`, `not_member` |
 | `group.catch_up` | `{group_id, skip?: bool}` | `{state: running \| idle, done, total}` or `{state: rejoining}` | `not_member`, `rate_limited` |
 | `group.void` | `{group_id, log_seq}` | `{state: voided, epoch}` | `not_admin`, `void_not_head{head_log_seq}` |
 
-`group.read` is removed. Call `group.refresh`. `group.sender_key.export`, `group.sender_key.import`, `group.invitations.list`, `group.invitation.accept`, `group.invitation.decline`, `group.owner.transfer`, `group.member.add`, `group.member.kick`, and `group.name.set` stay removed.
+`group.read` is removed. Call `group.refresh`. `group.sender_key.export`, `group.sender_key.import`, `group.invitations.list`, `group.invitation.accept`, `group.invitation.decline`, `group.member.add`, `group.member.kick`, and `group.name.set` stay removed.
 
 `media` is an array of `{data: base64url, name?: string, mime?: string}`. A missing `name` or `mime` is an empty string. `card_json` is a string. Exactly one of `text`, `media`, `card_json`. This is the group post, not a `conversation.send` media reference. A native frame is at most 1 MiB, so this inline form does not upload 16 MiB. Download a stored attachment with segmented `group.attachment.get`. `devices` on a member row is `string[]` (device ids); the count is the array length. `mentions` is at most 50 anchors; an anchor that is not in the roster is dropped. `push` is `mentions_replies` (default) | `all` | `none`. Any member may set `push`. It is this device only: no commit and no `settings` row. `name` and `approval` need an admin and do commit.
 
@@ -163,3 +163,11 @@ Group service rows (`membership`, `settings`, `void`) share the history cursor a
 Pending-request times are host receipt and expiry times in milliseconds, not the observer's first poll time. The `join.pending` host reply carries `requested_at u64, expires_at u64` after each row's sealed roster; the SDK and host must update together. There is no older reply format fallback. Pending request events use the host pseudonym-based request id; `join_result` names the joiner's local request id.
 
 Warning events are state transitions. A changed active warning includes its parameters and `cleared: false`; removing it emits the previous parameters with `cleared: true`. `fork_alarm.params.head_n` is the log index at which two different host-signed heads were verified; a membership gate refusal is not a fork proof. DM security and device-change rows derive `ai_flag` from the admitted device chain, and device-change events name the actual affected scope's hex conversation id, including after recovery.
+
+## Ownership and terminal lifecycle
+
+`group.owner.transfer` accepts `{group_id,to}` and returns `{state:"committed",log_seq,epoch,owner:{anchor,device_id},previous_owner:{anchor,device_id}}`, or `{state:"unchanged",owner}` when the target account already holds ownership. The target is an existing active leaf; the prior owner becomes admin. The designated owner device signs one ordinary MLS Update commit. A sibling forwards a typed account-private request to that device; an unavailable response returns `owner_device_unavailable`, and the caller retries the same operation.
+
+`group.dissolve` accepts `{group_id}` and returns `{state:"dissolved",log_seq}` after the signed final State and local projection are durable. `group.info` and list rows include `state`, `owner`, and `dissolved_at_log_seq`. Dissolved groups retain read-only history; mutation methods return `group_dissolved`. An owner calling `group.leave` receives `owner_must_transfer`.
+
+Both methods and `group.role.set` require account-scoped frame `operation_id` and an absolute `deadline_ms` within 30 seconds when first submitted. A retry uses the same full method/body; changed input returns `operation_conflict`. An ambiguous timeout remains pending until its accepted log entry is reconciled. Role changes occupy actual Admin log entries without advancing the MLS epoch; history and journal use the verified subject and author at that exact authority prefix. Terminal history uses `kind:"dissolved"` with the verified `by` author.

@@ -158,6 +158,18 @@ pub use own_contact_tombstone_types::*;
 #[path = "own_context.rs"]
 mod own_context_types;
 pub use own_context_types::*;
+#[path = "own_group_control.rs"]
+mod own_group_control_types;
+pub use own_group_control_types::*;
+#[path = "own_group_owner.rs"]
+mod own_group_owner_types;
+pub use own_group_owner_types::*;
+#[path = "own_group_reply.rs"]
+mod own_group_reply_types;
+pub use own_group_reply_types::*;
+#[path = "own_group_request.rs"]
+mod own_group_request_types;
+pub use own_group_request_types::*;
 #[path = "own_layer_renewal.rs"]
 mod own_layer_renewal_types;
 pub use own_layer_renewal_types::*;
