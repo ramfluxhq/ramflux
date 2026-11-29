@@ -511,6 +511,8 @@ fn project_own_state(
         super::roster::cache_tree(parts, &group.group_id)?;
         apply_state(parts, group, &plaintext, group.own_leaf, entry, events)?;
         parts.store.remove("rf/lg/own-state", &key)?;
+    } else if !entry.envelope.header.revoke_ban_ids.is_empty() {
+        return Err(fail("policy_rejected", "missing own unban plaintext"));
     }
     Ok(())
 }
@@ -923,6 +925,9 @@ fn apply_state(
     let now_ms = entry.appended_at_ms;
     let log_seq = entry.seq;
     let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
+        if !entry.envelope.header.revoke_ban_ids.is_empty() {
+            return Err(fail("policy_rejected", "malformed unban plaintext"));
+        }
         return Ok(());
     };
     if !entry.envelope.header.revoke_ban_ids.is_empty()
