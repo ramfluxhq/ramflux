@@ -72,7 +72,31 @@ async fn native_contact_background_bootstrap_and_contact_backpressure_record() -
     assert!(db.actor_state_exists(
         &receiver.client.authenticated_committed_key(HeadUse::NewAuthorization, &entry)?
     )?);
-    assert_eq!(db.actor_state_keys("dm-pair/session/")?.len(), 1);
+    assert!(
+        db.actor_state_keys("dm-pair/session/")?.is_empty(),
+        "MLS bootstrap must not create pair sessions"
+    );
+    let sender_anchor = &sender.manifest.principal_commitment;
+    assert!(
+        receiver
+            .client
+            .current_custody_authority(sender_anchor, crate::custody::network_now()?)?
+            .is_some(),
+        "bootstrap must retain the authenticated sender custody authority"
+    );
+    let own = receiver.client.own_account_anchor()?;
+    let scope = crate::mls::order::Scope::dm(&own, sender_anchor)?;
+    let runtime = crate::mls::MlsRuntime::open_for(&receiver.client, &[sender_anchor])?;
+    let conversation = crate::mls::order::ConvStore::new(runtime.mls().kv())
+        .get(&scope.conversation_id)?
+        .ok_or("test: MLS DM conversation missing after bootstrap")?;
+    assert!(
+        runtime.mls().status(&conversation.group_id)?.members.iter().any(|member| {
+            member.root_commitment.as_deref() == Some(sender_anchor.as_str())
+                && member.device_id.as_deref() == Some(sender.config.device_id.as_str())
+        }),
+        "bootstrap group must contain the sender device"
+    );
     let admission_key = receiver.client.inbox_admission_key(&entry)?;
     db.defer_inbox_entry(&admission_key, &serde_json::to_vec(&entry)?, now_unix_timestamp())?;
     let mut backpressure = Backpressure::default();

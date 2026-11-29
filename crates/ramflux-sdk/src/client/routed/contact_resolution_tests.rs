@@ -421,6 +421,19 @@ async fn assemble_born(
 }
 
 fn state(a: &mut Fixture, b: &mut Fixture, d: &Directory) -> Result<LocalBusDaemonState, SdkError> {
+    // The request is sealed before the cold-receiver assert. Share custody heads so the MLS
+    // group exists, and do not write the peer identity row (that row is the assert).
+    if a.native.is_some() && b.native.is_some() {
+        let left_custody = a.native.as_ref().and_then(|native| native.manifest.custody.clone());
+        let right_custody = b.native.as_ref().and_then(|native| native.manifest.custody.clone());
+        if let Some(custody) = right_custody.as_ref() {
+            a.client.stage_candidate_pins(custody, &b.client.own_account_anchor()?)?;
+        }
+        if let Some(custody) = left_custody.as_ref() {
+            b.client.stage_candidate_pins(custody, &a.client.own_account_anchor()?)?;
+        }
+        crate::client::native_test_support::mls::ensure_dm(&a.client, &b.client, 0)?;
+    }
     let mut accounts = BTreeMap::new();
     for f in [&mut *a, &mut *b] {
         let engine = GatewaySessionEngine::with_test_transport(
@@ -657,12 +670,14 @@ async fn failed_directory_resolution_preserves_contacts_and_returns_retryable_or
 
 #[tokio::test]
 async fn directory_root_changes_cannot_replace_an_existing_contact_pin() -> Result<(), SdkError> {
-    let mut a = Fixture::new("alice", 21)?;
-    let mut b = Fixture::new("bob", 31)?;
+    // Published principal id is the identity-row key the assertion reads. The default
+    // custody label is `principal-<account>`, which never writes `identity` / `bob`.
+    let mut a = Fixture::native_named("alice", 21).await?;
+    let mut b = Fixture::native_named("bob", 31).await?;
     let d = Directory::new(&a, &b).await?;
     let expected = super::r9::manifest(&b)?;
     a.client.persist_identity_directory(&expected)?;
-    let impostor = Fixture::new("bob", 71)?;
+    let impostor = Fixture::native_named("bob", 71).await?;
     d.records.lock().map_err(|_| invalid("mutex"))?[1] = super::r9::manifest(&impostor)?;
     let mut s = state(&mut a, &mut b, &d)?;
     assert!(call(&mut s, "alice", "contact.add", json!({"principal_id":"bob"})).await.is_err());

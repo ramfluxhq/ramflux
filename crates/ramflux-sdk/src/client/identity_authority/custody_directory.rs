@@ -167,6 +167,7 @@ impl RamfluxClient {
         db.persist_actor_state(&state_key, &state)?;
         if !matches!(outcome, PinOutcome::Fenced(_)) {
             self.apply_custody_retirements(verified, &previous_devices)?;
+            crate::bus::dispatch::conversation_security::schedule_observed_devices(self, verified, false)?;
         }
         Ok(outcome)
     }

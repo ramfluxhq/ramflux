@@ -339,6 +339,38 @@ pub(crate) struct SessionContext {
 }
 
 impl SessionContext {
+    pub(crate) async fn ensure_dm(
+        &self,
+        anchor: String,
+        operation: String,
+        manifest: Option<crate::SdkDeviceManifestResponse>,
+    ) -> Result<(), SdkError> {
+        self.mls_lifecycle(Some((anchor, operation)), manifest).await
+    }
+
+    pub(crate) async fn mls_lifecycle(
+        &self,
+        anchor: Option<(String, String)>,
+        manifest: Option<crate::SdkDeviceManifestResponse>,
+    ) -> Result<(), SdkError> {
+        let sender =
+            self.connection.shared.account_work.as_ref().ok_or(SdkError::NetworkingPending)?;
+        let (reply, response) = oneshot::channel();
+        sender
+            .send(AccountWork::EnsureDm {
+                generation: self.generation,
+                anchor,
+                manifest: manifest.map(Box::new),
+                reply,
+            })
+            .await
+            .map_err(|_| SdkError::NetworkingPending)?;
+        tokio::time::timeout(self.network_wait(), response)
+            .await
+            .map_err(|_| SdkError::NetworkingPending)?
+            .map_err(|_| SdkError::NetworkingPending)?
+    }
+
     pub(crate) async fn courier_wake(&self, name: &'static str) {
         if let Some(wake) = self.connection.shared.courier_wakes.get(name) {
             wake.notified().await;

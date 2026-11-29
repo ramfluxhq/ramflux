@@ -100,6 +100,9 @@ pub struct RamfluxClient {
     pub(crate) ephemeral_seals: std::cell::RefCell<typing::EphemeralSeals>,
     pub(crate) inbox_drain: std::cell::Cell<crate::ephemeral::receiver::InboxDrainGate>,
     pub(crate) typing_receiver: std::cell::RefCell<typing::TypingReceiver>,
+    /// Bounded receive preparations; plaintext and guarded MLS writes belong to one envelope.
+    pub(crate) pending_routed_opens:
+        std::cell::RefCell<std::collections::BTreeMap<[u8; 32], routed::PendingOpen>>,
     /// Sealed DM messages kept for retries (seal once, spec §3.3 S-6).
     pub(crate) seal_cache: std::cell::RefCell<crate::mls::channel::SealCache>,
     pub(crate) typing_sender: std::cell::RefCell<typing::sender::TypingSender>,
@@ -165,6 +168,7 @@ impl Default for RamfluxClient {
             ephemeral_seals: std::cell::RefCell::default(),
             inbox_drain: std::cell::Cell::default(),
             typing_receiver: std::cell::RefCell::default(),
+            pending_routed_opens: std::cell::RefCell::default(),
             seal_cache: std::cell::RefCell::default(),
             typing_sender: std::cell::RefCell::default(),
             self_sync_live_generation: std::cell::Cell::new(None),

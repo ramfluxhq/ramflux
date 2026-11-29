@@ -76,6 +76,12 @@ pub(crate) enum AccountWork {
         error: SdkError,
     },
     Courier(crate::bus::couriers::writer::Checkpoint),
+    EnsureDm {
+        generation: u64,
+        anchor: Option<(String, String)>,
+        manifest: Option<Box<crate::SdkDeviceManifestResponse>>,
+        reply: oneshot::Sender<Result<(), SdkError>>,
+    },
     Contacts(Box<crate::client::contact_requests::ContactWork>),
     OwnCopy(Box<crate::bus::own_device_copy::OwnCopyWork>),
     Receipts(Box<crate::bus::delivery_receipts::ReceiptWork>),

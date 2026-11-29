@@ -2,14 +2,25 @@
 // Copyright (c) 2026 Span Brain
 
 //! Roll back a stranger's speculative decrypt before resolving delayed public evidence.
-use super::{GatewayInboxEntry, RamfluxClient, Routing, SdkError};
+use super::{GatewayInboxEntry, Opened, RamfluxClient, Routing, SdkError};
 use crate::client::identity_authority::HeadUse;
 use crate::prekey::SdkDeviceManifestResponse;
 use zeroize::Zeroizing;
 
+#[derive(Clone)]
+pub(crate) struct PendingOpen {
+    opened: Opened,
+    writes: crate::mls::ReceiveCapture,
+}
+
+fn binding(entry: &GatewayInboxEntry, local: &str) -> Result<[u8; 32], SdkError> {
+    Ok(*blake3::hash(&ramflux_protocol::canonical_json_bytes(&(local, &entry.envelope))?)
+        .as_bytes())
+}
+
 type Preview = Option<(Routing, Zeroizing<Vec<u8>>)>;
 enum Rollback {
-    Ready(Box<Preview>),
+    Ready(Box<Option<PendingOpen>>),
     Failed(SdkError),
 }
 impl From<SdkError> for Rollback {
@@ -24,6 +35,72 @@ impl From<ramflux_storage::StorageError> for Rollback {
 }
 
 impl RamfluxClient {
+    fn stage_routed_open(
+        &self,
+        entry: &GatewayInboxEntry,
+        local: &str,
+    ) -> Result<PendingOpen, SdkError> {
+        self.authenticated_envelope_sender(HeadUse::NewAuthorization, entry)?;
+        if let Some(pending) =
+            self.pending_routed_opens.borrow_mut().remove(&binding(entry, local)?)
+        {
+            return Ok(pending);
+        }
+        let writes =
+            std::sync::Arc::new(std::sync::Mutex::new(crate::mls::ReceiveWrites::default()));
+        let opened =
+            self.open_routed_captured(entry, local, Some(std::sync::Arc::clone(&writes)))?;
+        Ok(PendingOpen { opened, writes })
+    }
+
+    fn remember_routed_preview(
+        &self,
+        entry: &GatewayInboxEntry,
+        local: &str,
+        pending: Option<PendingOpen>,
+    ) -> Result<Preview, SdkError> {
+        let Some(pending) = pending else { return Ok(None) };
+        let preview = (pending.opened.routing.clone(), pending.opened.body.clone());
+        let mut held = self.pending_routed_opens.borrow_mut();
+        const MAX_PENDING_OPENS: usize = 16;
+        if held.len() >= MAX_PENDING_OPENS {
+            held.clear();
+        }
+        held.insert(binding(entry, local)?, pending);
+        Ok(Some(preview))
+    }
+
+    pub(super) fn prepared_routed_open(&self, entry: &GatewayInboxEntry, local: &str) -> Result<Option<Opened>, SdkError> {
+        let Some(pending) = self.pending_routed_opens.borrow().get(&binding(entry, local)?).cloned() else { return Ok(None) };
+        let remote = self.authenticated_device_identity(HeadUse::NewAuthorization, entry)?;
+        self.authenticated_envelope_sender(HeadUse::NewAuthorization, entry)?;
+        if remote != pending.opened.remote_device || self.local_device_identity(local)? != pending.opened.local_device {
+            return Err(super::invalid("prepared receive device changed"));
+        }
+        let mut opened = pending.opened;
+        opened.receive_writes = Some(pending.writes);
+        Ok(Some(opened))
+    }
+
+    pub(super) fn open_routed_for_apply(&self, entry: &GatewayInboxEntry, local: &str) -> Result<Opened, SdkError> {
+        if self.prepared_routed_open(entry, local)?.is_none() {
+            self.preview_inbound_route(entry, local)?;
+        }
+        self.prepared_routed_open(entry, local)?.ok_or_else(|| super::invalid("prepared receive missing"))
+    }
+
+    /// The receive owner calls this inside the projection/receipt transaction. A changed MLS
+    /// snapshot invalidates the preparation; no plaintext is recovered after a decrypt failure.
+    pub(super) fn commit_prepared_mls(&self, entry: &GatewayInboxEntry, opened: &Opened) -> Result<(), SdkError> {
+        let Some(writes) = &opened.receive_writes else { return Ok(()) };
+        self.pending_routed_opens.borrow_mut().remove(&binding(entry, opened.local_device.device_id())?);
+        let kv = crate::mls::SqlMlsKv::new(self.account_db()?.mls_kv());
+        if !kv.apply_received(std::sync::Arc::clone(writes)).map_err(ramflux_mls::MlsError::from)? {
+            return Err(SdkError::NetworkingPending);
+        }
+        Ok(())
+    }
+
     pub(crate) fn preview_inbound_route(
         &self,
         entry: &GatewayInboxEntry,
@@ -31,11 +108,11 @@ impl RamfluxClient {
     ) -> Result<Preview, SdkError> {
         let result: Result<(), Rollback> = self.account_db()?.write_transaction(|| {
             self.require_pair_device_active(&self.local_device_identity(local)?)?;
-            let opened = self.open_routed(entry, local)?;
-            Err(Rollback::Ready(Box::new(Some((opened.routing, opened.body)))))
+            let pending = self.stage_routed_open(entry, local)?;
+            Err(Rollback::Ready(Box::new(Some(pending))))
         });
         match result {
-            Err(Rollback::Ready(preview)) => Ok(*preview),
+            Err(Rollback::Ready(preview)) => self.remember_routed_preview(entry, local, *preview),
             Err(Rollback::Failed(error)) => Err(error),
             Ok(()) => Err(super::invalid("receive preview unexpectedly committed")),
         }
@@ -54,14 +131,13 @@ impl RamfluxClient {
             if self.account_db()?.actor_state_exists(&receipt)? {
                 return Err(Rollback::Ready(Box::new(None)));
             }
-            let opened = self.open_routed(entry, local)?;
-            // Ready is deliberately an error to the managed writer: every speculative cache,
-            // journal and ratchet change is rolled back before any network await. The final
-            // receive transaction decrypts again and independently rechecks all authority.
-            Err(Rollback::Ready(Box::new(Some((opened.routing, opened.body)))))
+            let pending = self.stage_routed_open(entry, local)?;
+            // Authority and SQL effects roll back before awaiting public evidence. The opened
+            // message and its guarded MLS writes pass to application without another decrypt.
+            Err(Rollback::Ready(Box::new(Some(pending))))
         });
         match result {
-            Err(Rollback::Ready(preview)) => Ok(*preview),
+            Err(Rollback::Ready(preview)) => self.remember_routed_preview(entry, local, *preview),
             Err(Rollback::Failed(error)) => Err(error),
             Ok(()) => Err(super::invalid("contact preview unexpectedly committed")),
         }

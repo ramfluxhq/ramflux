@@ -137,7 +137,7 @@ pub(crate) fn seed_pair(a: &RamfluxClient, b: &RamfluxClient) -> Result<(), crat
     .with_collapse_key_from_x3dh_sk(&[17; 32], &[4; 32])?;
     a.persist_pair(&own, &peer, &[4; 32], &send)?;
     b.persist_pair(&peer, &own, &[4; 32], &receive)?;
-    Ok(())
+    super::mls::install_dm(a, b)
 }
 
 /// Retain each account's actual vault and branch while sharing a loopback directory endpoint.

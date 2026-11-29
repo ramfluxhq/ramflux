@@ -1197,7 +1197,7 @@ pub(crate) async fn establish<K: MlsKv>(
             store.establish_delete(&scope.conversation_id)?;
         }
     }
-    if key_packages.is_empty() {
+    if key_packages.is_empty() && scope.kind != DmGroupKind::SelfGroup {
         return Err(SdkError::Mls {
             code: "policy_rejected",
             detail: "a group needs at least one device to add".to_owned(),
@@ -1245,6 +1245,14 @@ fn stage_first_commit<K: MlsKv>(
     mls.create_with(scope.kind.mls_kind(), None, Some(binding), Some(group_id))?
         .commit_plain()
         .map_err(kv_error)?;
+    if packages.is_empty() {
+        let update = mls.update(&group_id)?.commit_plain().map_err(kv_error)?;
+        return Ok(ramflux_mls::AddOutput {
+            epoch: update.epoch,
+            commit: update.message,
+            welcome: Vec::new(),
+        });
+    }
     mls.add(&group_id, packages)?.commit_plain().map_err(kv_error)
 }
 

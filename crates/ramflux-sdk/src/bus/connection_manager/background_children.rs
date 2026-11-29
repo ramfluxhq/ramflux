@@ -36,8 +36,8 @@ pub(super) fn start(
                 Arc::clone(&task_requests),
             ))
         });
+        register_courier(handle, &work, "mls-lifecycle", crate::bus::couriers::mls_lifecycle::pass);
         register_courier(handle, &work, "surface-resync", crate::bus::couriers::surface::pass);
-        register_courier(handle, &work, "pair-reset", crate::bus::couriers::reset::pass);
         register_private_history_couriers(handle, &work);
         register_courier(
             handle,

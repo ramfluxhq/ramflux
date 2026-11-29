@@ -203,7 +203,7 @@ impl RamfluxClient {
             }
             let message = self.authored_history_message(config, &work)?;
             let request = if work.envelope.is_some() {
-                SendMaterialRequest { root: None, prekey: None }
+                SendMaterialRequest { root: None, prekey: None, dm: None }
             } else {
                 self.routed_send_material_request(config, &message)?
             };

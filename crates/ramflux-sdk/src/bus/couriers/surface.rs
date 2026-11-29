@@ -20,8 +20,10 @@ struct Plan {
 }
 pub(crate) async fn pass(context: SessionContext, writer: Writer) -> Result<bool, SdkError> {
     let Some(mut plan) = writer.apply(prepare).await? else { return Ok(false) };
-    let request =
-        std::mem::replace(&mut plan.request, SendMaterialRequest { root: None, prekey: None });
+    let request = std::mem::replace(
+        &mut plan.request,
+        SendMaterialRequest { root: None, prekey: None, dm: None },
+    );
     let material = tokio::time::timeout(
         context.network_wait(),
         pair_material::fetch(

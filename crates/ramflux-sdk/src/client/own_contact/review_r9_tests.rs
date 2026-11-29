@@ -4,40 +4,17 @@
 //! New-device restriction ordering, retry cursor and bounded history export regressions.
 use super::*;
 type TestResult = Result<(), Box<dyn std::error::Error>>;
-fn path() -> Result<ramflux_test_support::TestPath, SdkError> {
-    Ok(ramflux_test_support::TestPath::new().expect("test: allocate fixture directory").child(
-        format!(
-            "rf-contact-r9-{}",
-            ramflux_protocol::encode_base64url(&ramflux_crypto::random_32()?[..8])
-        ),
-    ))
-}
-fn client(path: &std::path::Path, principal: &str, seed: u8) -> Result<RamfluxClient, SdkError> {
-    super::tests::client(path, principal, seed)
-}
-fn activate(own: &RamfluxClient, sibling: &RamfluxClient) -> Result<(), SdkError> {
-    let mut manifest = crate::client::identity_authority::test_support::public_manifest(own)?;
-    manifest.devices.push(
-        crate::client::identity_authority::test_support::public_manifest(sibling)?
-            .devices
-            .remove(0),
-    );
-    crate::client::identity_authority::test_support::sign_manifest(
-        own.identity_root.as_ref().ok_or(SdkError::IdentityRootMissing)?,
-        &mut manifest,
-        2,
-    )?;
-    own.persist_identity_directory(&manifest)
-}
-#[test]
-fn removed_and_blocked_contacts_arrive_before_acceptances_and_cannot_be_resurrected() -> TestResult
+use crate::client::native_test_support::Fixture;
+#[tokio::test(flavor = "current_thread")]
+async fn removed_and_blocked_contacts_arrive_before_acceptances_and_cannot_be_resurrected() -> TestResult
 {
-    let root = path()?;
-    let own = client(&root.join("own"), "bob", 1)?;
-    let mut sibling = client(&root.join("sibling"), "bob", 1)?;
-    sibling.create_device_branch("bob", "second", 1, [8; 32]);
-    let peer = client(&root.join("peer"), "alice", 3)?;
-    let manifest = crate::client::identity_authority::test_support::public_manifest(&peer)?;
+        crate::client::native_test_support::watchdog::within(async {
+    let mut own_fixture = Fixture::named("bob", "bob", "primary").await?;
+    let sibling_fixture = own_fixture.enroll_sibling("sibling", "second").await?;
+    let peer_fixture = Fixture::named("alice", "alice", "shared").await?;
+    let own = &own_fixture.client;
+    let sibling = &sibling_fixture.client;
+    let manifest = peer_fixture.manifest.clone();
     let own_root = own.owned_device_identity()?.root_commitment().to_owned();
     own.persist_identity_directory(&manifest)?;
     for (id, mode) in
@@ -57,7 +34,6 @@ fn removed_and_blocked_contacts_arrive_before_acceptances_and_cannot_be_resurrec
             &manifest.principal_commitment,
         )?;
     }
-    activate(&own, &sibling)?;
     // A completed r8 acceptance-only cursor must restart to propagate restrictions after upgrade.
     own.account_db()?.persist_actor_state(
         "own-contact/backfill",
@@ -95,23 +71,23 @@ fn removed_and_blocked_contacts_arrive_before_acceptances_and_cannot_be_resurrec
     let delayed = Contact { manifest, link }.bytes()?;
     sibling.receive_own_contact(&delayed)?;
     assert_eq!(sibling.account_db()?.friend_link("z-removed")?.state, "removed");
-    drop((own, sibling, peer));
     Ok(())
-}
-#[test]
-fn missing_peer_manifest_leaves_cursor_retryable_until_authority_arrives() -> TestResult {
-    let root = path()?;
-    let own = client(&root.join("own"), "bob", 1)?;
-    let mut sibling = client(&root.join("sibling"), "bob", 1)?;
-    sibling.create_device_branch("bob", "second", 1, [8; 32]);
-    let peer = client(&root.join("peer"), "alice", 3)?;
-    let manifest = crate::client::identity_authority::test_support::public_manifest(&peer)?;
+
+        }).await?
+    }
+#[tokio::test(flavor = "current_thread")]
+async fn missing_peer_manifest_leaves_cursor_retryable_until_authority_arrives() -> TestResult {
+        crate::client::native_test_support::watchdog::within(async {
+    let mut own_fixture = Fixture::named("bob", "bob", "primary").await?;
+    let _sibling_fixture = own_fixture.enroll_sibling("sibling", "second").await?;
+    let peer_fixture = Fixture::named("alice", "alice", "shared").await?;
+    let own = &own_fixture.client;
+    let manifest = peer_fixture.manifest.clone();
     own.establish_friend_link(
         "missing",
         own.owned_device_identity()?.root_commitment(),
         &manifest.principal_commitment,
     )?;
-    activate(&own, &sibling)?;
     assert_eq!(own.stage_contact_backfill_batch()?, 0);
     assert_eq!(own.stage_contact_backfill_batch()?, 0);
     let before = own
@@ -125,9 +101,10 @@ fn missing_peer_manifest_leaves_cursor_retryable_until_authority_arrives() -> Te
     assert_eq!(own.stage_contact_backfill_batch()?, 1);
     assert_eq!(own.stage_contact_backfill_batch()?, 0);
     assert_eq!(own.account_db()?.actor_state_usage("own-device/send/")?.0, 1);
-    drop((own, sibling, peer));
     Ok(())
-}
+
+        }).await?
+    }
 #[tokio::test(flavor = "current_thread")]
 async fn every_restricted_contact_is_restored_across_authenticated_authority_pages() -> TestResult {
     use crate::client::native_test_support::Fixture;
@@ -157,15 +134,15 @@ async fn every_restricted_contact_is_restored_across_authenticated_authority_pag
     Ok(())
 }
 
-#[test]
-fn unreachable_contact_manifest_is_throttled_then_parked_without_blocking_later_links() -> TestResult
+#[tokio::test(flavor = "current_thread")]
+async fn unreachable_contact_manifest_is_throttled_then_parked_without_blocking_later_links() -> TestResult
 {
-    let root = path()?;
-    let own = client(&root.join("own"), "bob", 1)?;
-    let mut sibling = client(&root.join("sibling"), "bob", 1)?;
-    sibling.create_device_branch("bob", "second", 1, [8; 32]);
-    let peer = client(&root.join("peer"), "alice", 3)?;
-    let manifest = crate::client::identity_authority::test_support::public_manifest(&peer)?;
+        crate::client::native_test_support::watchdog::within(async {
+    let mut own_fixture = Fixture::named("bob", "bob", "primary").await?;
+    let _sibling_fixture = own_fixture.enroll_sibling("sibling", "second").await?;
+    let peer_fixture = Fixture::named("alice", "alice", "shared").await?;
+    let own = &own_fixture.client;
+    let manifest = peer_fixture.manifest.clone();
     own.persist_identity_directory(&manifest)?;
     own.establish_friend_link(
         "a-unavailable",
@@ -177,7 +154,6 @@ fn unreachable_contact_manifest_is_throttled_then_parked_without_blocking_later_
         own.owned_device_identity()?.root_commitment(),
         &manifest.principal_commitment,
     )?;
-    activate(&own, &sibling)?;
     own.stage_contact_backfill_batch_at(100)?;
     own.stage_contact_backfill_batch_at(100)?;
     for (at, next) in [(100, 105), (105, 115), (115, 135), (135, 175), (175, 255)] {
@@ -192,6 +168,7 @@ fn unreachable_contact_manifest_is_throttled_then_parked_without_blocking_later_
     assert_eq!(parked[0]["reason"], "manifest_retry_exhausted");
     assert_eq!(parked[0]["attempts"], 5);
     assert_eq!(own.account_db()?.actor_state_usage("own-device/send/")?.0, 1);
-    drop((own, sibling, peer));
     Ok(())
-}
+
+        }).await?
+    }
