@@ -215,7 +215,11 @@ impl Drop for BridgeEngine {
 impl EngineProvider for BridgeEngine {
     fn attach_checkpoint(&mut self, store: Arc<CheckpointStore>) -> Result<()> {
         tokio::runtime::Handle::try_current().map_err(|_| Error::State)?;
-        super::objects::validate_location(store.state_path(), &self.account, &self.config.workspace_dir)?;
+        super::objects::validate_location(
+            store.state_path(),
+            &self.account,
+            &self.config.workspace_dir,
+        )?;
         let objects = Arc::new(Objects::create(store.state_path(), &self.account)?);
         let journal = Arc::new(Journal::new(self.restored.clone(), store)?);
         self.task = Some(tokio::spawn(conn::run(

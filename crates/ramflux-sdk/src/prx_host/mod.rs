@@ -8,11 +8,11 @@ use crate::SdkError;
 use std::path::{Path, PathBuf};
 
 #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+mod object_paths;
+#[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
 pub(crate) mod participant;
 #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
 mod runtime;
-#[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
-mod object_paths;
 #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
 mod spawn;
 #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]

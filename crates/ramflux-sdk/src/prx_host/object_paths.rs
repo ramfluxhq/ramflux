@@ -11,7 +11,8 @@ pub(super) fn validate(state_path: &Path, account: &str, workspace: &Path) -> Re
     if !workspace.is_absolute() {
         return Err(super::refused("host_workspace_invalid", "PRX workspace must be absolute"));
     }
-    let parent = state_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let parent =
+        state_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let parent = std::fs::canonicalize(parent)
         .map_err(|_| super::refused("host_directory_refused", "host state directory"))?;
     super::runtime::check_dir(&parent, false)?;
@@ -25,7 +26,10 @@ pub(super) fn validate(state_path: &Path, account: &str, workspace: &Path) -> Re
     }
     let objects = parent.join("bridge-objects").join(name);
     if objects.starts_with(&workspace) || workspace.starts_with(&objects) {
-        return Err(super::refused("host_workspace_overlap", "PRX workspace overlaps host bridge objects"));
+        return Err(super::refused(
+            "host_workspace_overlap",
+            "PRX workspace overlaps host bridge objects",
+        ));
     }
     Ok(())
 }

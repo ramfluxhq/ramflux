@@ -69,10 +69,13 @@ impl Objects {
         self.check()?;
         self.path.to_str().ok_or(Error::Config)
     }
-    pub(in crate::bridge) fn sweep(&self, retained: &std::collections::BTreeSet<&str>) -> Result<()> {
+    pub(in crate::bridge) fn sweep(
+        &self,
+        retained: &std::collections::BTreeSet<&str>,
+    ) -> Result<()> {
         self.check()?;
-        super::super::object_lifecycle::sweep(&self.exchange, retained)?;
-        super::super::object_lifecycle::sweep(&self.pending, retained)?;
+        crate::bridge::object_lifecycle::sweep(&self.exchange, retained)?;
+        crate::bridge::object_lifecycle::sweep(&self.pending, retained)?;
         self.check()
     }
     fn check(&self) -> Result<()> {

@@ -72,7 +72,9 @@ impl Settings {
     }
 
     fn workspace(&self) -> Result<&Path, SdkError> {
-        self.bridge_root.parent().and_then(Path::parent)
+        self.bridge_root
+            .parent()
+            .and_then(Path::parent)
             .ok_or_else(|| super::refused("host_path_invalid", "PRX workspace"))
     }
 
@@ -221,13 +223,16 @@ impl Host {
             self.probe = None;
             let (ready, error) = match result {
                 Ok(true) => (true, None),
-                Err(SdkError::LocalBusRefused { code, .. }) => (false, Some(match code.as_str() {
-                    "host_socket_path_refused" => "host_socket_path_refused",
-                    "host_workspace_overlap" => "host_workspace_overlap",
-                    "host_workspace_invalid" => "host_workspace_invalid",
-                    "host_directory_refused" | "ancestor_rejected" => "host_directory_refused",
-                    _ => "host_binding_unavailable",
-                })),
+                Err(SdkError::LocalBusRefused { code, .. }) => (
+                    false,
+                    Some(match code.as_str() {
+                        "host_socket_path_refused" => "host_socket_path_refused",
+                        "host_workspace_overlap" => "host_workspace_overlap",
+                        "host_workspace_invalid" => "host_workspace_invalid",
+                        "host_directory_refused" | "ancestor_rejected" => "host_directory_refused",
+                        _ => "host_binding_unavailable",
+                    }),
+                ),
                 _ => (false, Some("host_binding_unavailable")),
             };
             self.binding_ready = ready;

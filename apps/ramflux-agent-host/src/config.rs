@@ -160,7 +160,11 @@ impl Config {
     pub fn validate(&self) -> Result<()> {
         if let Some(EngineConfig::Bridge { bridge }) = &self.engine {
             validate_bridge_socket(&bridge.socket)?;
-            crate::bridge::validate_object_location(&self.state_file, &self.account_id, &bridge.workspace_dir)?;
+            crate::bridge::validate_object_location(
+                &self.state_file,
+                &self.account_id,
+                &bridge.workspace_dir,
+            )?;
         }
         let prx = self.engine.as_ref().and_then(|engine| match engine {
             EngineConfig::Prx { prx } => Some(prx),

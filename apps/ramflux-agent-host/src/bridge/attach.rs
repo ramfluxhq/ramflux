@@ -947,7 +947,9 @@ struct FileReply {
 
 impl TurnFiles {
     pub(in crate::bridge) fn retained_objects(&self) -> impl Iterator<Item = &str> {
-        self.exports.iter().map(String::as_str)
+        self.exports
+            .iter()
+            .map(String::as_str)
             .chain(self.replies.values().map(|reply| reply.object_name.as_str()))
             .filter(move |_| !self.released)
     }

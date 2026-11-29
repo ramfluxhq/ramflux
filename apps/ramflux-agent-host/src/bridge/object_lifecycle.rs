@@ -5,7 +5,11 @@
 
 use crate::{Error, Result};
 use rustix::fs::{AtFlags, Dir};
-use std::{collections::BTreeSet, fs::File, time::{Duration, Instant}};
+use std::{
+    collections::BTreeSet,
+    fs::File,
+    time::{Duration, Instant},
+};
 
 const SWEEP_BUDGET: Duration = Duration::from_secs(5);
 

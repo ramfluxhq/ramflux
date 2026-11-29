@@ -544,7 +544,8 @@ impl Journal {
         store.save_engine(state.value()?)?;
         let objects = attach::Objects::new(store.directory(), &state.account)?;
         {
-            let retained = state.files.values().flat_map(attach::TurnFiles::retained_objects).collect();
+            let retained =
+                state.files.values().flat_map(attach::TurnFiles::retained_objects).collect();
             objects.sweep(&retained)?;
         }
         let files = attach::Queue::new(objects);

@@ -49,12 +49,21 @@ fn child(parent: &File, name: &str) -> Result<File> {
 /// # Errors
 /// Refuses overlapping storage, an unavailable workspace or unsafe ancestors.
 pub(crate) fn validate_location(state_path: &Path, account: &str, workspace: &Path) -> Result<()> {
-    ramflux_sdk::prx_host::validate_bridge_object_workspace(state_path, account, workspace)
-        .map_err(|error| match error {
-            ramflux_sdk::SdkError::LocalBusRefused { code, .. } if code == "host_workspace_overlap" => Error::BridgeWorkspaceOverlap,
-            ramflux_sdk::SdkError::LocalBusRefused { code, .. } if code == "host_workspace_invalid" => Error::Config,
+    ramflux_sdk::prx_host::validate_bridge_object_workspace(state_path, account, workspace).map_err(
+        |error| match error {
+            ramflux_sdk::SdkError::LocalBusRefused { code, .. }
+                if code == "host_workspace_overlap" =>
+            {
+                Error::BridgeWorkspaceOverlap
+            }
+            ramflux_sdk::SdkError::LocalBusRefused { code, .. }
+                if code == "host_workspace_invalid" =>
+            {
+                Error::Config
+            }
             _ => Error::BridgeObjectDirectory,
-        })
+        },
+    )
 }
 
 impl Objects {
