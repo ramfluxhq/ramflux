@@ -431,7 +431,7 @@ impl Description {
     #[must_use]
     pub fn wire(&self) -> Value {
         json!({"object_id":self.source.object_id,"mime":self.source.mime,
-            "name":self.source.name,"size":self.source.size,"sha256":self.sha256})
+            "name":super::super::wire::inert_text(&self.source.name),"size":self.source.size,"sha256":self.sha256})
     }
 }
 
