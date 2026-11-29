@@ -24,11 +24,18 @@ pub(super) async fn prepare(
     let owned_entry = entry.clone();
     let source = manifest.clone();
     let local = config.device_id.clone();
-    let preview = writer
+    let future_epoch = writer
         .apply(move |account| {
             account.client.prepare_inbound_device_manifest(&owned_entry, source.as_ref())?;
-            Ok(account.client.preview_inbound_route(&owned_entry, &local))
+            Ok(account.client.future_routed_mls_epoch(&owned_entry)?.is_some())
         })
+        .await?;
+    if future_epoch {
+        writer.prepare_mls_receive(entry.clone()).await?;
+    }
+    let owned_entry = entry.clone();
+    let preview = writer
+        .apply(move |account| Ok(account.client.preview_inbound_route(&owned_entry, &local)))
         .await?;
     let preview = match preview {
         Ok(Some((route, body))) => {
