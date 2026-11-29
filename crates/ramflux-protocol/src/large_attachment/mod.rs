@@ -22,6 +22,8 @@ mod native;
 pub use media::{MediaKeySlot, MediaManifest, MediaRef, PeerMedia, QualifiedDevice, Thumbnail};
 pub use native::{ContentManifest, QualifiedOwner, VerifiedContentManifest};
 
+/// Ordinary file plaintext cap. Video output caps are a separate media contract.
+pub const MAX_FILE_BYTES: u64 = 2_147_483_648;
 pub const SEGMENT_BYTES: u32 = 4 * 1024 * 1024;
 pub const PLAINTEXT_SEGMENT_BYTES: u64 = SEGMENT_BYTES as u64 - 16;
 pub const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
