@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Span Brain
 
 //! Shared checkpoint transactions: inbound receipts, ordered replies and exact output handoff.
-use super::{progress, surface, surface::StagedCard, wire};
+use super::{engine::attach, progress, surface, surface::StagedCard, wire};
 use crate::{Checkpoint, CheckpointStore, EngineEvent, EngineFailure, Error, Intent, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -32,6 +32,8 @@ pub(super) enum TurnPhase {
     Running,
     Terminal,
 }
+
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Turn {
@@ -48,6 +50,22 @@ pub(super) struct Turn {
     pub saw_final: bool,
 }
 impl Turn {
+    pub(super) fn attachment_notice(&mut self, reason: EngineFailure) -> Result<()> {
+        self.output(String::new(), Some(reason))
+    }
+    pub(super) fn attachment_refusal(&mut self, index: usize, reason: EngineFailure) {
+        self.outputs.push_back(ReplyOutput { index, text: String::new(), failure: Some(reason), card: None });
+        self.outputs.make_contiguous().sort_by_key(|output| output.index);
+    }
+    pub(super) fn reject_attachment(&mut self, reason: Option<EngineFailure>) -> Result<()> {
+        self.phase = TurnPhase::Terminal;
+        self.text.clear();
+        if let Some(reason) = reason {
+            self.output(String::new(), Some(reason))?;
+        }
+        Ok(())
+    }
+
     pub(super) fn is_terminal(&self) -> bool {
         self.phase == TurnPhase::Terminal
     }
@@ -117,6 +135,7 @@ pub(super) struct State {
     pub schema: String,
     pub account: String,
     pub turns: BTreeMap<String, Turn>,
+    pub files: BTreeMap<String, attach::TurnFiles>,
     pub next_input: u64,
     pub lifecycle: VecDeque<Lifecycle>,
     pub next_lifecycle: u64,
@@ -144,7 +163,7 @@ impl State {
         Self {
             schema: SCHEMA.into(),
             account: account.into(),
-            turns: BTreeMap::new(),
+            turns: BTreeMap::new(), files: BTreeMap::new(),
             next_input: 0,
             lifecycle: VecDeque::new(),
             next_lifecycle: 0,
@@ -202,6 +221,7 @@ impl State {
     fn prune(&mut self) {
         let now = crate::bus::now_ms();
         self.retired.retain(|_, old| now.saturating_sub(old.at_ms) < RETENTION_MS);
+        self.files.retain(|id, files| files.retained() || self.turns.contains_key(id) || self.retired.contains_key(id));
         self.receipts.retain(|receipt| {
             self.turns.contains_key(&receipt.turn) || self.retired.contains_key(&receipt.turn)
         });
@@ -210,11 +230,13 @@ impl State {
         });
     }
     pub(super) fn events(&self) -> Vec<EngineEvent> {
-        let mut turns: Vec<_> = self.turns.values().collect();
-        turns.sort_by_key(|turn| turn.ordinal);
+        let mut turns: Vec<_> = self.turns.iter().collect();
+        turns.sort_by_key(|(_, turn)| turn.ordinal);
         turns
             .into_iter()
-            .filter_map(|turn| {
+            .filter_map(|(id, turn)| {
+                let file_index = self.files.get(id).and_then(attach::TurnFiles::next_index);
+                if file_index.is_some_and(|index| turn.outputs.front().is_none_or(|output| output.index > index)) { return None; }
                 if let Some(output) = turn.outputs.front() {
                     Some(if let Some(card) = &output.card {
                         EngineEvent::Intents { conversation_id: turn.conversation.clone(), message_id: turn.message.clone(), intents: vec![card.intent()] }
@@ -278,8 +300,21 @@ impl State {
             _ => Err(Error::Unauthorized),
         }
     }
+    pub(super) fn check_file_key(&self, id: &str, key: &str, hash: &str) -> Result<()> {
+        if self.receipts.iter().any(|receipt| receipt.key == key)
+            || self.files.iter().any(|(known, files)| {
+                files.reply_hash(key).is_some_and(|old| known != id || old != hash)
+            })
+        {
+            return Err(Error::EngineRejected);
+        }
+        Ok(())
+    }
     fn duplicate(&self, params: &Value) -> Result<bool> {
         let key = wire::field(params, "idempotency_key")?;
+        if self.files.values().any(|files| files.reply_hash(key).is_some()) {
+            return Err(Error::EngineRejected);
+        }
         let hash = wire::digest(params)?;
         match self.receipts.iter().find(|old| old.key == key) {
             Some(old) if old.hash == hash => Ok(true),
@@ -469,11 +504,18 @@ pub(super) struct Journal {
     pub state: Mutex<State>,
     pub store: Arc<CheckpointStore>,
     fault: Mutex<Option<i64>>,
+    pub files: attach::Queue,
 }
 impl Journal {
     pub(super) fn new(state: State, store: Arc<CheckpointStore>) -> Result<Self> {
         store.save_engine(state.value()?)?;
-        Ok(Self { state: Mutex::new(state), store, fault: Mutex::new(None) })
+        let files = attach::Queue::new(attach::Objects::new(store.directory(), &state.account)?);
+        Ok(Self { state: Mutex::new(state), store, fault: Mutex::new(None), files })
+    }
+    pub(super) fn fail(&self, code: i64) {
+        if let Ok(mut fault) = self.fault.lock() {
+            *fault = Some(code);
+        }
     }
     pub(super) fn fail(&self, code: i64) {
         if let Ok(mut fault) = self.fault.lock() {

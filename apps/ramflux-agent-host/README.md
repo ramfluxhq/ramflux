@@ -152,8 +152,8 @@ access, locking the account, or revoking the local device cancels jobs, best-eff
 PRX decisions, and removes local session mappings. PRX's console API exposes no session deletion
 endpoint, so remote console history remains under PRX's retention policy.
 
-PRX `[IMAGE:path]` markers are removed from text replies and no attachment is sent in this release.
-Attachment transfer and externally streamed turns are not available. PRX network
+The HTTP dialogue engine removes PRX `[IMAGE:path]` markers and does not transfer attachments;
+use the bridge engine below for file messages. Externally streamed HTTP turns are not available. PRX network
 failures are silent with one log per 60-second window. A message whose submission fails while PRX
 is unavailable is dropped after the host advances its cursor; it is not retried automatically.
 Other terminal failures produce one short typed reply. The owner-only token file is read at
@@ -339,7 +339,7 @@ The host sends protocol version 1 and `authorization: full`; PRX operator policy
 still constrain effective autonomy. Configuration credentials and RF identity stay
 on their existing provisioning paths.
 
-This first bridge unit supports direct text messages and one account per process.
+This bridge unit supports direct text and file messages with one account per process.
 It sends authenticated sender identifiers and leaves media marker prefixes as inert
 text. Groups, files, rich surfaces, progress projection and approval grants are not
 supported by this engine yet. Unexpected approval requests cancel their turn with a typed refusal; the host does not fabricate a human decision. Management

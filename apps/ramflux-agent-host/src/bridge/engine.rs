@@ -2,6 +2,8 @@
 // Copyright (c) 2026 Span Brain
 
 //! Engine integration; socket acknowledgements and RFD output have independent lifecycles.
+#[path = "attach.rs"]
+pub(super) mod attach;
 use super::{
     conn, map_in,
     objects::Objects,
@@ -29,6 +31,13 @@ pub struct BridgeEngine {
     task: Option<tokio::task::JoinHandle<()>>,
 }
 impl BridgeEngine {
+    /// Conversion service for the authenticated attachment dispatch adapter.
+    /// # Errors
+    /// Returns a startup error until the account checkpoint is attached.
+    pub fn attachment_service(&self) -> Result<attach::Service> {
+        Ok(attach::Service::new(&self.account, &self.journal()?.files.objects))
+    }
+
     /// # Errors
     /// Rejects an invalid account identifier, non-absolute or unrepresentable socket path.
     pub fn new(config: &BridgeConfig, account: &str) -> Result<Self> {
@@ -110,7 +119,7 @@ impl BridgeEngine {
     ) -> Result<()> {
         self.objects.as_ref().ok_or(Error::State)?.copy_verified(object_name, size, sha256, writer)
     }
-    fn stage_input(&mut self, input: &EngineInput<'_>, now_ms: u64) -> Result<Vec<EngineEvent>> {
+    fn stage_input(&mut self, input: &EngineInput<'_>, now_ms: u64, files: Option<attach::TurnFiles>) -> Result<Vec<EngineEvent>> {
         if input.conversation.text.len() > crate::config::MAX_TEXT_BYTES {
             return Err(Error::EngineRejected);
         }
@@ -134,6 +143,7 @@ impl BridgeEngine {
             "idempotency_key":idempotency,
         });
         if let Some(reply_to) = reply_to { request["reply_to"] = json!(reply_to); }
+        if let Some(files) = &files { request["attachments"] = json!(files.wire()); }
         let request = wire::neutralize(request);
         let key = State::key(conversation, &id);
         self.journal()?.healthy()?;
@@ -153,6 +163,7 @@ impl BridgeEngine {
                 };
             }
             state.next_input = state.next_input.checked_add(1).ok_or(Error::Storage)?;
+            if let Some(files) = files { state.files.insert(key.clone(), files); }
             state.turns.insert(
                 key,
                 Turn {
@@ -279,20 +290,60 @@ impl EngineProvider for BridgeEngine {
         )
     }
 
+    fn accepts_attachments(&self) -> bool {
+        true
+    }
+    async fn submit_with_bus(
+        &mut self,
+        bus: &mut impl crate::AgentBus,
+        identity: &Checkpoint,
+        input: EngineInput<'_>,
+        now_ms: u64,
+    ) -> Result<Vec<EngineEvent>> {
+        let id = Self::identity(&input.conversation)?;
+        let key = State::key(input.conversation.conversation_id, &id);
+        let state = self.journal()?.snapshot()?;
+        if state.turns.contains_key(&key) || state.retired.contains_key(&key) {
+            return Ok(Vec::new());
+        }
+        let files =
+            match attach::admit(bus, identity, &input.conversation, &id, &self.journal()?.files)
+                .await
+            {
+                Ok(files) => files,
+                Err(error) if attach::retryable(&error) || error.stops_host() => return Err(error),
+                Err(Error::Unauthorized) => return Ok(Vec::new()),
+                Err(error) => {
+                    return Ok(vec![EngineEvent::VisibleFailure {
+                        conversation_id: input.conversation.conversation_id.into(),
+                        message_id: input.conversation.message_id.into(),
+                        reason: attach::failure(&error).ok_or(Error::State)?,
+                    }]);
+                }
+            };
+        self.stage_input(&input, now_ms, Some(files))
+    }
+    async fn poll_with_bus(
+        &mut self,
+        bus: &mut impl crate::AgentBus,
+        now_ms: u64,
+    ) -> Result<Vec<EngineEvent>> {
+        attach::drive(bus, self.journal()?).await?;
+        self.poll(now_ms).await
+    }
+
     fn submit(
         &mut self,
         input: EngineInput<'_>,
         now_ms: u64,
     ) -> impl std::future::Future<Output = Result<Vec<EngineEvent>>> {
-        std::future::ready(self.stage_input(&input, now_ms))
+        std::future::ready(self.stage_input(&input, now_ms, None))
     }
     fn poll(
         &mut self,
         _now_ms: u64,
     ) -> impl std::future::Future<Output = Result<Vec<EngineEvent>>> {
-        std::future::ready(
-            self.journal().and_then(|journal| journal.snapshot()).map(|state| state.events()),
-        )
+        std::future::ready(attach::events(self.journal()))
     }
     fn restore(&mut self, state: Option<&Value>) -> Result<()> {
         if self.journal.is_some() {
@@ -375,6 +426,8 @@ impl EngineProvider for BridgeEngine {
     fn cancel(&mut self, conversation: &str) -> impl std::future::Future<Output = Result<()>> {
         std::future::ready(self.journal().and_then(|journal| {
             journal.update(|state| {
+                let keys: Vec<_> = state.turns.iter().filter(|(_, turn)| turn.conversation == conversation).map(|(key, _)| key.clone()).collect();
+                for key in keys { if let Some(files) = state.files.get_mut(&key) { files.abort(); } }
                 state.turns.retain(|_, turn| turn.conversation != conversation);
                 Ok(())
             })

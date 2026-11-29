@@ -285,7 +285,7 @@ impl<E: EngineProvider> AgentHost<E> {
             }
         }
         if self.engine.is_bridge() {
-            if message
+            if !self.engine.accepts_attachments() && message
                 .pointer("/content/message/media")
                 .and_then(serde_json::Value::as_array)
                 .is_some_and(|media| !media.is_empty())
@@ -332,7 +332,9 @@ impl<E: EngineProvider> AgentHost<E> {
         }
         let events = self
             .engine
-            .submit(
+            .submit_with_bus(
+                bus,
+                &self.state,
                 EngineInput {
                     conversation: ConversationInput { conversation_id, message_id, text },
                     sender_display_name: &sender_display_name,

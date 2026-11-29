@@ -43,7 +43,7 @@ impl<E: EngineProvider> AgentHost<E> {
         self.recover_pending(bus).await?;
         let seq = self.state.cursor.unwrap_or(0);
         let provider_events = if jobs || self.engine.is_bridge() {
-            self.engine.poll(now_ms).await?
+            self.engine.poll_with_bus(bus, now_ms).await?
         } else {
             Vec::new()
         };

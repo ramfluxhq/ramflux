@@ -29,7 +29,7 @@ sha2.workspace = true
 zeroize.workspace = true
 reqwest.workspace = true
 time = { version = "0.3", features = ["parsing", "formatting"] }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "signal", "net", "io-util", "sync"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "signal", "net", "io-util", "sync", "fs"] }
 
 [lints]
 workspace = true

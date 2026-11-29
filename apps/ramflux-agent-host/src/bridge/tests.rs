@@ -526,7 +526,6 @@ fn bridge_p7_replay_keeps_final_reply_open_until_synthesized_done() -> TestResul
 
 #[tokio::test]
 async fn bridge_oversized_reply_drains_without_losing_next_frame() -> TestResult {
-    const CHUNK: [u8; 8192] = [b'x'; 8192];
     tokio::time::timeout(TEST_DEADLINE, async {
         let (mut writer, input) = tokio::io::duplex(4096);
         let mut reader = BufReader::new(input);
