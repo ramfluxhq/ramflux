@@ -174,14 +174,15 @@ pub(in crate::bus) async fn send_account(
     .await;
     account.client.attachment_binding = None;
     account.client.conversation_send = None;
-    finish_send(account, &intent, &sending, sent?)
+    let deliveries = sent?;
+    finish_send(account, &intent, &sending, &deliveries)
 }
 
 fn finish_send(
     account: &mut LocalBusAccountState,
     intent: &Intent,
     sending: &Sending<'_>,
-    deliveries: Vec<Value>,
+    deliveries: &[Value],
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let Sending { operation, message_id, account_id, .. } = *sending;
     let submitted =
