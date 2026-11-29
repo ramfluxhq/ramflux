@@ -155,6 +155,17 @@ pub(crate) async fn poll_account(
     let engine = GroupEngine::new(&account.client, runtime);
     let outcome = engine.poll(notices, foreground, now_ms()?).await;
     journal_events(&account.client, &engine.take_events())?;
+    let media_due = std::mem::take(&mut *engine.media_due.borrow_mut());
+    for group in media_due {
+        if let Err(error) =
+            crate::attachment_send::group_import::hydrate(account, &group, now_ms()?).await
+        {
+            tracing::debug!(%error, "group metadata fetch deferred");
+        }
+    }
+    if let Err(error) = crate::attachment_send::group_cleanup::sweep(account).await {
+        tracing::debug!(%error, "group attachment cleanup deferred");
+    }
     outcome
 }
 

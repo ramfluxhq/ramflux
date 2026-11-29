@@ -112,6 +112,10 @@ impl Plane for GatewayPlane {
         self.call(AttachmentCall::Authority)
     }
 
+    fn reader_authority(&self, capability: &[u8]) -> Result<Vec<u8>, Refusal> {
+        self.call(AttachmentCall::ReaderAuthority { capability: WireBytes(capability.to_vec()) })
+    }
+
     fn owner(&self, call: &OwnerCall<'_>) -> Result<Vec<u8>, Refusal> {
         self.call(AttachmentCall::Owner {
             operation: WireBytes(call.operation.to_vec()),

@@ -83,7 +83,7 @@ pub(crate) fn finish_dec(dec: &LgReader<'_>) -> Result<(), SdkError> {
     dec.finish().map_err(|error| fail("bad_request", error.to_string()))
 }
 
-/// `blob.put` / `attach.put` body prefix shared by both ops.
+/// The host MLS blob upload prefix.
 pub(crate) fn put_chunk_prefix(
     blob_ref: &[u8; 32],
     idx: u32,
@@ -93,22 +93,6 @@ pub(crate) fn put_chunk_prefix(
     let mut enc = LgWriter::default();
     enc.fixed(blob_ref).u32(idx).u32(total).u64(total_bytes);
     enc
-}
-
-pub(crate) fn attach_put_chunk(
-    blob_ref: &[u8; 32],
-    idx: u32,
-    total: u32,
-    total_bytes: u64,
-    del_hash: &[u8],
-    auth: &[u8],
-    chunk: &[u8],
-) -> Vec<u8> {
-    let mut enc = put_chunk_prefix(blob_ref, idx, total, total_bytes);
-    put_var(&mut enc, del_hash);
-    put_var(&mut enc, auth);
-    put_var(&mut enc, chunk);
-    enc.finish()
 }
 
 pub(crate) fn blob_put_chunk(
@@ -286,32 +270,5 @@ mod tests {
             super::super::join::parse_opened(&plain).expect("test: roster plaintext parses");
         assert_eq!(parsed.p, [1; 32], "test: roster plaintext starts with the member key");
         assert_eq!(parsed.key_ack, ack, "test: parsed key_ack matches the suffix");
-    }
-
-    #[test]
-    fn attach_put_idx0_has_del_hash_and_later_chunks_do_not() {
-        let blob_ref = [7; 32];
-        let del_hash = [8; 32];
-        let token = [9; 68];
-        let chunk = [1, 2, 3, 4];
-        let first = attach_put_chunk(&blob_ref, 0, 2, 8, &del_hash, &token, &chunk);
-        let later = attach_put_chunk(&blob_ref, 1, 2, 8, &[], &[], &chunk);
-        let (del0, auth0) = attach_fields(&first);
-        let (del1, auth1) = attach_fields(&later);
-        assert_eq!(del0, del_hash, "test: chunk 0 carries the delete hash");
-        assert_eq!(auth0, token, "test: chunk 0 carries one attach token");
-        assert_eq!(del1, [] as [u8; 0], "test: a later chunk has an empty delete hash");
-        assert_eq!(auth1, [] as [u8; 0], "test: a later chunk has empty auth");
-    }
-
-    fn attach_fields(body: &[u8]) -> (Vec<u8>, Vec<u8>) {
-        let mut dec = LgReader::new(body);
-        let _blob: [u8; 32] = dec.fixed().expect("test: attach chunk starts with the blob ref");
-        let _idx = dec.u32().expect("test: attach chunk has an index");
-        let _total = dec.u32().expect("test: attach chunk has a total");
-        let _bytes = dec.u64().expect("test: attach chunk has a byte length");
-        let del = dec.var(32).expect("test: attach chunk has a delete-hash field").to_vec();
-        let auth = dec.var(68).expect("test: attach chunk has an auth field").to_vec();
-        (del, auth)
     }
 }

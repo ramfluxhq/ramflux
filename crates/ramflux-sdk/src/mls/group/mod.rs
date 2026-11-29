@@ -5,7 +5,6 @@
 
 mod admin;
 mod apply;
-mod attach;
 mod commit;
 mod device;
 mod display;
@@ -15,7 +14,9 @@ mod host;
 mod join;
 mod json_out;
 mod lifecycle;
+mod media;
 mod members;
+pub(crate) use media::{NativePost, PendingMedia};
 mod post;
 mod presentation;
 pub(super) mod roster;
@@ -33,6 +34,7 @@ use serde_json::Value;
 
 pub(crate) use self::events::GroupEvent;
 pub(crate) use join::data_root;
+pub(crate) use json_out::MediaPolicy;
 pub(crate) use lifecycle::{Background, journal_events, load_event, poll_account};
 
 pub(crate) fn b64_id(bytes: &[u8]) -> String {
@@ -61,6 +63,7 @@ pub(crate) struct GroupEngine<'a> {
     client: &'a RamfluxClient,
     runtime: &'a MlsRuntime,
     events: RefCell<Vec<GroupEvent>>,
+    media_due: RefCell<std::collections::BTreeSet<[u8; 32]>>,
 }
 
 pub(crate) struct CreateResult {
@@ -91,7 +94,12 @@ pub(crate) struct InviteRecord {
 
 impl<'a> GroupEngine<'a> {
     pub(crate) fn new(client: &'a RamfluxClient, runtime: &'a MlsRuntime) -> Self {
-        Self { client, runtime, events: RefCell::new(Vec::new()) }
+        Self {
+            client,
+            runtime,
+            events: RefCell::new(Vec::new()),
+            media_due: RefCell::new(std::collections::BTreeSet::new()),
+        }
     }
 
     fn store_handle(&self) -> Result<Store, SdkError> {
@@ -211,20 +219,6 @@ impl<'a> GroupEngine<'a> {
         post::delete_own(&parts, group_id, post_id, now_ms).await
     }
 
-    pub(crate) async fn load_attachment(
-        &self,
-        group_id: &[u8; 32],
-        blob_ref: &[u8; 32],
-        offset: u64,
-        limit: u32,
-        now_ms: u64,
-    ) -> Result<(Vec<u8>, u64), SdkError> {
-        let store = self.store_handle()?;
-        let parts =
-            Parts { mls: self.runtime.mls(), store: &store, root: join::data_root(self.client)? };
-        post::load_attachment(&parts, group_id, blob_ref, offset, limit, now_ms).await
-    }
-
     pub(crate) async fn apply(
         &self,
         group_id: &[u8; 32],
@@ -239,11 +233,12 @@ impl<'a> GroupEngine<'a> {
             let pending = store.staging();
             presentation::catch_up(&pending, &group)?;
             pending.commit_projection()?;
+            crate::attachment_send::fence_group(group_id);
             return Ok(Vec::new());
         }
         let parts =
             Parts { mls: self.runtime.mls(), store: &store, root: join::data_root(self.client)? };
-        match apply::apply(&parts, group_id, now_ms).await {
+        let result = match apply::apply(&parts, group_id, now_ms).await {
             Ok(events) => Ok(events),
             Err(SdkError::Mls {
                 code: code @ ("pruned" | "gate_rejected" | "apply_failed" | "state_lost"),
@@ -267,7 +262,25 @@ impl<'a> GroupEngine<'a> {
                 }
             }
             Err(error) => Err(error),
+        };
+        let inaccessible =
+            store.group(group_id)?.is_none_or(|group| commit::require_member(&group).is_err())
+                || store.pending()?.iter().any(|row| &row.group_id == group_id);
+        if inaccessible {
+            crate::attachment_send::fence_group(group_id);
+            media::fence_unpublished(&store, group_id)?;
+            crate::attachment_send::group_journal::fence_group(self.client, group_id)?;
+        } else if result.is_ok() && media::has_pending(&store, group_id)? {
+            self.media_due.borrow_mut().insert(*group_id);
         }
+        if let Ok(events) = &result {
+            for event in events.iter().filter(|event| event.kind == "post_deleted") {
+                if let Some(post) = &event.post_id {
+                    crate::attachment_send::fence_group_post(group_id, &parse_id16(post)?);
+                }
+            }
+        }
+        result
     }
 
     pub(crate) fn mark_read(
@@ -296,7 +309,6 @@ pub(crate) fn rate_limited_state(detail: &str) -> SendState {
     let bucket = match parts.next() {
         Some("commit") => "commit",
         Some("open") => "open",
-        Some("attach") => "attach",
         _ => "post",
     };
     SendState::RateLimited { bucket }

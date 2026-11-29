@@ -18,13 +18,19 @@ use super::join;
 use super::members;
 use super::post::{self, Outbound};
 use super::routes;
-use super::store::{AttachRef, GroupRow, HistoryRow, RosterEntry};
+use super::store::{GroupFileRef, GroupRow, HistoryRow, RosterEntry};
 use super::tokens::QuotaView;
 use super::{GroupEngine, Parts, SendState};
 use crate::SdkError;
 use crate::gateway::GatewaySessionConfig;
 
-const ATTACH_MAX: usize = 16 * 1024 * 1024;
+pub(crate) struct MediaPolicy {
+    pub epoch: u64,
+    pub log_seq: u64,
+    pub floor_seq: u64,
+    pub accepted_log_seq: Option<u64>,
+    pub held: Option<SendState>,
+}
 
 macro_rules! open_parts {
     ($self:ident, $store:ident, $parts:ident) => {
@@ -216,6 +222,270 @@ impl GroupEngine<'_> {
         Ok(())
     }
 
+    /// Gate a shared prepare/publication against current group policy.
+    pub(crate) async fn require_media_member(
+        &self,
+        group_id: &[u8; 32],
+        now_ms: u64,
+    ) -> Result<u64, SdkError> {
+        self.require_current(group_id, now_ms).await?;
+        let store = self.store_handle()?;
+        let group = super::commit::load_group(&store, group_id)?;
+        super::commit::require_member(&group)?;
+        Ok(group.epoch)
+    }
+
+    /// Reconcile the original post before changing its metadata or reader audience.
+    pub(crate) async fn media_policy(
+        &self,
+        group_id: &[u8; 32],
+        post_id: Option<&str>,
+        now_ms: u64,
+    ) -> Result<MediaPolicy, SdkError> {
+        self.push_events(self.apply(group_id, now_ms).await?);
+        open_parts!(self, store, parts);
+        let group = super::commit::load_group(&store, group_id)?;
+        super::commit::require_member(&group)?;
+        if store.pending()?.iter().any(|row| &row.group_id == group_id) {
+            return Err(fail("rejoin_needed", "rejoining"));
+        }
+        let accepted = match post_id {
+            Some(id) => store
+                .history(group_id)?
+                .iter()
+                .find(|row| row.post_id == id && row.is_me)
+                .and_then(|row| row.log_seq),
+            None => None,
+        };
+        let held = if group.applied_seq != group.log_seq || store.outbox(group_id)?.is_some() {
+            Some(SendState::Queued { reason: "catch_up".into() })
+        } else {
+            post::privacy_hold(&parts, &group, now_ms)?
+        };
+        Ok(MediaPolicy {
+            epoch: group.epoch,
+            log_seq: group.log_seq,
+            floor_seq: group.floor_seq,
+            accepted_log_seq: accepted,
+            held,
+        })
+    }
+
+    pub(crate) fn media_state_json(
+        &self,
+        group_id: &[u8; 32],
+        post: &str,
+        state: &SendState,
+        now_ms: u64,
+    ) -> Result<Value, SdkError> {
+        let store = self.store_handle()?;
+        let group = super::commit::load_group(&store, group_id)?;
+        let wallet = store.wallet(group_id)?;
+        let quota = super::tokens::quota_view(&group, &wallet, now_ms);
+        let (name, params) = state_value(state, &quota);
+        super::journal_events(
+            self.client,
+            &[events::post_state_event(
+                group_id,
+                post,
+                &name,
+                params.clone(),
+                match state {
+                    SendState::Sent { log_seq } => Some(*log_seq),
+                    _ => None,
+                },
+            )],
+        )?;
+        Ok(json!({ "post_id": post, "state": name, "params": params }))
+    }
+
+    pub(crate) fn media_uploading(
+        &self,
+        group: &[u8; 32],
+        post: &[u8; 16],
+    ) -> Result<(), SdkError> {
+        super::journal_events(
+            self.client,
+            &[events::post_state_event(group, &b64(post), "uploading", json!({}), None)],
+        )
+    }
+
+    pub(crate) fn media_failed(
+        &self,
+        group: &[u8; 32],
+        post: &[u8; 16],
+        reason: &str,
+    ) -> Result<(), SdkError> {
+        let store = self.store_handle()?;
+        let mut rows = store.history(group)?;
+        if let Some(row) = rows
+            .iter_mut()
+            .find(|row| row.is_me && row.post_id == b64(post) && row.log_seq.is_none())
+        {
+            row.state = "failed".into();
+            row.send = Some(json!({"state":"failed","reason":reason}));
+            row.attachments.clear();
+            store.put_history(group, &rows)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn send_native_media_json(
+        &self,
+        group_id: &[u8; 32],
+        draft: super::media::NativePost,
+        body: &Value,
+        now_ms: u64,
+    ) -> Result<Value, SdkError> {
+        self.require_current(group_id, now_ms).await?;
+        let mentions = mention_list(body)?;
+        let reply_to = body.get("reply_to").and_then(Value::as_str);
+        open_parts!(self, store, parts);
+        let keys = mention_keys(&parts, group_id, &mentions)?;
+        let tracked = post::send_tracked(
+            &parts,
+            group_id,
+            Outbound::Native(draft),
+            &keys,
+            &mentions,
+            reply_to,
+            now_ms,
+        )
+        .await?;
+        if matches!(tracked.state, SendState::Sent { .. }) {
+            super::media::accept(&store, group_id, &super::host::b64_fixed(&tracked.post_id)?)?;
+        }
+        self.push_events(tracked.events);
+        self.media_state_json(group_id, &tracked.post_id, &tracked.state, now_ms)
+    }
+
+    pub(crate) fn validate_media_input(
+        &self,
+        group: &[u8; 32],
+        body: &Value,
+    ) -> Result<(), SdkError> {
+        if body.get("card_json").is_some_and(|value| !value.is_null()) {
+            return Err(invalid("card_json"));
+        }
+        if let Some(text) = body.get("text").filter(|value| !value.is_null())
+            && text.as_str().is_none_or(|text| {
+                text.len() > ramflux_protocol::message::validation::MAX_TEXT_BYTES
+            })
+        {
+            return Err(invalid("text"));
+        }
+        if let Some(reply) = body.get("reply_to").filter(|value| !value.is_null()) {
+            super::parse_id16(reply.as_str().ok_or_else(|| invalid("reply_to"))?)?;
+        }
+        let mentions = mention_list(body)?;
+        open_parts!(self, store, parts);
+        mention_keys(&parts, group, &mentions)?;
+        Ok(())
+    }
+
+    pub(crate) async fn require_media_reader(
+        &self,
+        group_id: &[u8; 32],
+        now_ms: u64,
+    ) -> Result<(), SdkError> {
+        self.push_events(self.apply(group_id, now_ms).await?);
+        let store = self.store_handle()?;
+        if store.pending()?.iter().any(|row| &row.group_id == group_id) {
+            return Err(fail("rejoin_needed", "rejoining"));
+        }
+        super::commit::require_member(&super::commit::load_group(&store, group_id)?)
+    }
+
+    pub(crate) fn media_group_gate(&self, group: &[u8; 32]) -> Result<(), SdkError> {
+        let store = self.store_handle()?;
+        super::commit::require_member(&super::commit::load_group(&store, group)?)
+    }
+
+    pub(crate) fn pending_media(
+        &self,
+        group: &[u8; 32],
+    ) -> Result<Vec<super::media::PendingMedia>, SdkError> {
+        super::media::pending(&self.store_handle()?, group)
+    }
+
+    pub(crate) fn pending_media_post(
+        &self,
+        group: &[u8; 32],
+        post: &[u8; 16],
+    ) -> Result<Vec<super::media::PendingMedia>, SdkError> {
+        Ok(super::media::pending_post(&self.store_handle()?, group, post)?.into_iter().collect())
+    }
+
+    pub(crate) fn pending_media_page(
+        &self,
+        group: &[u8; 32],
+        after: Option<u64>,
+        before: Option<u64>,
+        limit: Option<u32>,
+    ) -> Result<Vec<super::media::PendingMedia>, SdkError> {
+        open_parts!(self, store, parts);
+        let (rows, _, _, _) = members::history_page(&parts, group, after, before, limit)?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let members::TimelineRow::Post(row) = row
+                && row.kind == "attachment"
+                && row.state != "deleted"
+                && let Some(pending) = super::media::pending_post(
+                    &store,
+                    group,
+                    &super::host::b64_fixed(&row.post_id)?,
+                )?
+            {
+                out.push(pending);
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn install_media(
+        &self,
+        expected: &super::media::PendingMedia,
+        bundle: crate::attachment_send::group_bundle::GroupMediaBundle,
+    ) -> Result<(), SdkError> {
+        let store = self.store_handle()?;
+        let staged = store.staging();
+        super::media::install(&staged, expected, bundle)?;
+        staged.commit_projection()?;
+        let group = super::commit::load_group(&store, &expected.group_id)?;
+        let roster = store.roster(&expected.group_id)?;
+        if let Some(row) = store
+            .history(&expected.group_id)?
+            .iter()
+            .find(|row| row.post_id == b64(&expected.post_id))
+        {
+            let value = history_value(self, &roster, row, display::our_p(&group.owner_seed));
+            self.push_events(vec![events::post_event(&expected.group_id, value)]);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn media_handle_gate(
+        &self,
+        group: &[u8; 32],
+        post: &[u8; 16],
+    ) -> Result<(), SdkError> {
+        super::media::gate(&self.store_handle()?, group, post)
+    }
+
+    pub(crate) fn media_bundle(
+        &self,
+        group: &[u8; 32],
+        post: &[u8; 16],
+    ) -> Result<
+        (
+            crate::attachment_send::group_bundle::Locator,
+            crate::attachment_send::group_bundle::GroupMediaBundle,
+        ),
+        SdkError,
+    > {
+        super::media::bundle(&self.store_handle()?, group, post)
+    }
+
     pub(crate) async fn send_json(
         &self,
         group_id: &[u8; 32],
@@ -257,8 +527,21 @@ impl GroupEngine<'_> {
         limit: Option<u32>,
     ) -> Result<Value, SdkError> {
         open_parts!(self, store, parts);
-        let (rows, floor, last, more) =
+        let (mut rows, floor, last, more) =
             members::history_page(&parts, group_id, after, before, limit)?;
+        for row in &mut rows {
+            if let members::TimelineRow::Post(row) = row
+                && row.kind == "attachment"
+                && row.state != "deleted"
+            {
+                super::media::restore_projection(
+                    &store,
+                    group_id,
+                    &super::host::b64_fixed(&row.post_id)?,
+                    row,
+                )?;
+            }
+        }
         let group = super::commit::load_group(&store, group_id)?;
         let mine = display::our_p(&group.owner_seed);
         let roster = store.roster(group_id)?;
@@ -325,7 +608,11 @@ impl GroupEngine<'_> {
         post_id: &str,
         now_ms: u64,
     ) -> Result<Value, SdkError> {
+        self.authorize_media_delete(group_id, post_id, now_ms).await?;
         open_parts!(self, store, _parts);
+        if let Some(seq) = super::media::deleted_seq(&store, group_id, post_id)? {
+            return Ok(json!({"post_id":post_id,"state":"deleted","log_seq":seq}));
+        }
         let rows = store.history(group_id)?;
         match rows.iter().find(|row| row.post_id == post_id) {
             None => return Err(fail("message_not_found", post_id)),
@@ -344,10 +631,36 @@ impl GroupEngine<'_> {
         Ok(json!({ "post_id": post_id, "state": name, "params": params }))
     }
 
+    pub(crate) async fn authorize_media_delete(
+        &self,
+        group: &[u8; 32],
+        post: &str,
+        now: u64,
+    ) -> Result<(), SdkError> {
+        self.require_current(group, now).await?;
+        self.media_group_gate(group)?;
+        let store = self.store_handle()?;
+        let rows = store.history(group)?;
+        match rows.iter().find(|row| row.post_id == post) {
+            Some(row) if row.is_me => Ok(()),
+            Some(_) => Err(fail("not_author", post)),
+            None => Err(fail("message_not_found", post)),
+        }
+    }
+
+    pub(crate) fn fence_media_post(&self, group: &[u8; 32], post: &str) -> Result<(), SdkError> {
+        super::media::fence_post(&self.store_handle()?, group, &super::host::b64_fixed(post)?)
+    }
+
     pub(crate) async fn leave(&self, group_id: &[u8; 32], now_ms: u64) -> Result<(), SdkError> {
         self.require_current(group_id, now_ms).await?;
         open_parts!(self, store, parts);
-        admin::leave(&parts, group_id, now_ms).await
+        let result = admin::leave(&parts, group_id, now_ms).await;
+        if result.is_ok() {
+            crate::attachment_send::fence_group(group_id);
+            crate::attachment_send::group_journal::fence_group(self.client, group_id)?;
+        }
+        result
     }
 
     pub(crate) async fn remove(
@@ -720,34 +1033,7 @@ fn one_outbound(body: &Value) -> Result<Outbound, SdkError> {
     if let Some(card) = card {
         return Ok(Outbound::Card(card.to_owned()));
     }
-    let Some(media) = media else {
-        return Err(invalid("media"));
-    };
-    Ok(Outbound::Files(media_files(media)?))
-}
-
-fn media_files(value: &Value) -> Result<Vec<post::OutboundFile>, SdkError> {
-    let items = value.as_array().ok_or_else(|| invalid("media"))?;
-    if items.len() > 10 {
-        return Err(fail("too_many_attachments", "10"));
-    }
-    let mut files = Vec::new();
-    for item in items {
-        let data = item.get("data").and_then(Value::as_str).ok_or_else(|| invalid("media"))?;
-        let bytes = host::b64_bytes(data).map_err(|_| invalid("media"))?;
-        if bytes.len() > ATTACH_MAX {
-            return Err(fail("attachment_too_large", "16777216"));
-        }
-        files.push(post::OutboundFile {
-            bytes,
-            name: item.get("name").and_then(Value::as_str).unwrap_or("").to_owned(),
-            mime: item.get("mime").and_then(Value::as_str).unwrap_or("").to_owned(),
-        });
-    }
-    if files.is_empty() {
-        return Err(invalid("media"));
-    }
-    Ok(files)
+    Err(invalid("text|card_json"))
 }
 
 fn mention_list(body: &Value) -> Result<Vec<String>, SdkError> {
@@ -788,7 +1074,6 @@ fn state_value(state: &SendState, quota: &QuotaView) -> (String, Value) {
         SendState::RateLimited { bucket, .. } => {
             let (limit, first_day) = match *bucket {
                 "commit" => (quota.commit_limit, quota.open_first_day),
-                "attach" => (quota.attach_limit, quota.open_first_day),
                 "open" => (quota.open_per_day, quota.open_first_day),
                 _ => (quota.post_limit, quota.open_first_day),
             };
@@ -866,14 +1151,9 @@ fn history_state(state: &str) -> &str {
     }
 }
 
-fn attachment_value(item: &AttachRef) -> Value {
-    let id = if item.attachment_id.is_empty() {
-        item.blob_ref.clone()
-    } else {
-        item.attachment_id.clone()
-    };
+fn attachment_value(item: &GroupFileRef) -> Value {
     json!({
-        "attachment_id": id,
+        "attachment_id": item.attachment_id,
         "name": item.name,
         "mime": item.mime,
         "size": item.size,

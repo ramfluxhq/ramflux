@@ -1,0 +1,360 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) 2026 Span Brain
+
+//! Private native-media locators and verified bundle projection.
+
+use super::commit::{load_group, require_member};
+use super::host::{b64, b64_fixed, fail};
+use super::store::{GroupFileRef, Store};
+use crate::SdkError;
+use crate::attachment_send::group_bundle::{GroupMediaBundle, Locator};
+use serde::{Deserialize, Serialize};
+
+const MEDIA: &str = "rf/lg/native-media";
+const GUARD: &str = "rf/lg/native-media-live";
+const DELETIONS: &str = "rf/lg/post-deletions";
+
+pub(crate) struct NativePost {
+    pub post_id: [u8; 16],
+    pub epoch: u64,
+    pub locator: Locator,
+    pub bundle: GroupMediaBundle,
+    pub base_seq: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct PendingMedia {
+    pub group_id: [u8; 32],
+    pub post_id: [u8; 16],
+    pub epoch: u64,
+    pub locator: Locator,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct MediaRow {
+    pending: PendingMedia,
+    bundle: Option<GroupMediaBundle>,
+    base_seq: u64,
+    accepted: bool,
+    deleted: bool,
+}
+
+pub(super) fn remember_outgoing(
+    store: &Store,
+    group: &[u8; 32],
+    draft: &NativePost,
+) -> Result<Vec<GroupFileRef>, SdkError> {
+    let gid = b64(group);
+    let post = b64(&draft.post_id);
+    if draft.bundle.group_id != gid
+        || draft.bundle.post_id != post
+        || draft.bundle.post_epoch != draft.epoch
+        || draft.bundle.files.len() != draft.locator.count
+    {
+        return Err(fail("layout_invalid", "bundle scope"));
+    }
+    if let Some(old) = load(store, group, &draft.post_id)?
+        && (old.deleted || old.accepted)
+    {
+        return Err(fail("duplicate_operation", "post already terminal"));
+    }
+    let refs = public_refs(group, &draft.post_id, &draft.bundle)?;
+    let row = MediaRow {
+        pending: PendingMedia {
+            group_id: *group,
+            post_id: draft.post_id,
+            epoch: draft.epoch,
+            locator: draft.locator.clone(),
+        },
+        bundle: Some(draft.bundle.clone()),
+        base_seq: draft.base_seq,
+        accepted: false,
+        deleted: false,
+    };
+    store.write(MEDIA, &key(group, &draft.post_id), &row)?;
+    Ok(refs)
+}
+
+pub(super) fn remember_received(
+    store: &Store,
+    group: &[u8; 32],
+    post: &[u8; 16],
+    epoch: u64,
+    bytes: &[u8],
+) -> Result<(), SdkError> {
+    let locator = Locator::decode(bytes)?;
+    let row = MediaRow {
+        pending: PendingMedia { group_id: *group, post_id: *post, epoch, locator },
+        bundle: None,
+        base_seq: 0,
+        accepted: true,
+        deleted: false,
+    };
+    if let Some(old) = load(store, group, post)? {
+        if old.pending.epoch != epoch || old.pending.locator.encode()?.as_slice() != bytes {
+            return Err(fail("layout_invalid", "post locator changed"));
+        }
+        return accept(store, group, post);
+    }
+    store.write(MEDIA, &key(group, post), &row)?;
+    store.write(GUARD, &key(group, post), &true)
+}
+
+pub(super) fn payload(
+    store: &Store,
+    group: &[u8; 32],
+    post: &[u8; 16],
+    epoch: u64,
+) -> Result<Vec<u8>, SdkError> {
+    let row = load(store, group, post)?.ok_or_else(|| fail("layout_invalid", "missing bundle"))?;
+    if row.deleted {
+        return Err(fail("attachment_revoked", "post"));
+    }
+    if row.pending.epoch != epoch {
+        return Err(fail("epoch_changed", "metadata must be resealed"));
+    }
+    Ok(row.pending.locator.encode()?.to_vec())
+}
+
+pub(super) fn caption(
+    store: &Store,
+    group: &[u8; 32],
+    post: &[u8; 16],
+) -> Result<String, SdkError> {
+    Ok(load(store, group, post)?
+        .and_then(|row| row.bundle)
+        .map(|bundle| bundle.caption)
+        .unwrap_or_default())
+}
+
+pub(super) fn pending(store: &Store, group: &[u8; 32]) -> Result<Vec<PendingMedia>, SdkError> {
+    require_member(&load_group(store, group)?)?;
+    let mut out = Vec::new();
+    for post in store.history(group)?.iter().rev().take(16) {
+        if post.kind != "attachment" || post.log_seq.is_none() || post.state == "deleted" {
+            continue;
+        }
+        let id = b64_fixed(&post.post_id)?;
+        if let Some(row) = load(store, group, &id)?
+            && !row.deleted
+            && row.bundle.is_none()
+        {
+            out.push(row.pending);
+        }
+    }
+    Ok(out)
+}
+
+pub(super) fn has_pending(store: &Store, group: &[u8; 32]) -> Result<bool, SdkError> {
+    for post in store.history(group)?.iter().rev().take(16) {
+        if post.kind == "attachment"
+            && post.log_seq.is_some()
+            && post.state != "deleted"
+            && pending_post(store, group, &b64_fixed(&post.post_id)?)?.is_some()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(super) fn pending_post(
+    store: &Store,
+    group: &[u8; 32],
+    post: &[u8; 16],
+) -> Result<Option<PendingMedia>, SdkError> {
+    require_member(&load_group(store, group)?)?;
+    Ok(load(store, group, post)?
+        .filter(|row| row.accepted && !row.deleted && row.bundle.is_none())
+        .map(|row| row.pending))
+}
+
+pub(super) fn install(
+    store: &Store,
+    expected: &PendingMedia,
+    bundle: GroupMediaBundle,
+) -> Result<(), SdkError> {
+    require_member(&load_group(store, &expected.group_id)?)?;
+    let mut row = load(store, &expected.group_id, &expected.post_id)?
+        .ok_or_else(|| fail("attachment_revoked", "post removed"))?;
+    if row.deleted
+        || row.pending.epoch != expected.epoch
+        || row.pending.locator.encode()?.as_slice() != expected.locator.encode()?.as_slice()
+    {
+        return Err(fail("attachment_revoked", "stale metadata completion"));
+    }
+    let refs = public_refs(&expected.group_id, &expected.post_id, &bundle)?;
+    let mut history = store.history(&expected.group_id)?;
+    let post = history
+        .iter_mut()
+        .find(|post| post.post_id == b64(&expected.post_id))
+        .ok_or_else(|| fail("attachment_revoked", "post removed"))?;
+    if post.state == "deleted" {
+        return Err(fail("attachment_revoked", "post deleted"));
+    }
+    post.body.clone_from(&bundle.caption);
+    post.attachments = refs;
+    row.bundle = Some(bundle);
+    store.write(MEDIA, &key(&expected.group_id, &expected.post_id), &row)?;
+    store.put_history(&expected.group_id, &history)
+}
+
+pub(super) fn bundle(
+    store: &Store,
+    group: &[u8; 32],
+    post: &[u8; 16],
+) -> Result<(Locator, GroupMediaBundle), SdkError> {
+    require_member(&load_group(store, group)?)?;
+    let row = load(store, group, post)?.ok_or_else(|| fail("message_not_found", "post"))?;
+    if row.deleted {
+        return Err(fail("attachment_revoked", "post"));
+    }
+    if !row.accepted {
+        return Err(fail("not_ready", "post not accepted"));
+    }
+    Ok((
+        row.pending.locator,
+        row.bundle.ok_or_else(|| fail("authority_unavailable", "metadata pending"))?,
+    ))
+}
+
+pub(super) fn accept(store: &Store, group: &[u8; 32], post: &[u8; 16]) -> Result<(), SdkError> {
+    if let Some(mut row) = load(store, group, post)? {
+        row.accepted = true;
+        store.write(MEDIA, &key(group, post), &row)?;
+        store.write(GUARD, &key(group, post), &true)?;
+    }
+    Ok(())
+}
+
+pub(super) fn erase(store: &Store, group: &[u8; 32], post: &[u8; 16]) -> Result<(), SdkError> {
+    store.remove(GUARD, &key(group, post))?;
+    store.remove(MEDIA, &key(group, post))
+}
+
+pub(super) fn fence_post(store: &Store, group: &[u8; 32], post: &[u8; 16]) -> Result<(), SdkError> {
+    store.remove(GUARD, &key(group, post))
+}
+
+pub(super) fn deleted_seq(
+    store: &Store,
+    group: &[u8; 32],
+    post: &str,
+) -> Result<Option<u64>, SdkError> {
+    store.read(DELETIONS, &key(group, &b64_fixed(post)?))
+}
+
+pub(super) fn mark_deleted(
+    store: &Store,
+    group: &[u8; 32],
+    post: &str,
+    seq: u64,
+) -> Result<(), SdkError> {
+    store.write(DELETIONS, &key(group, &b64_fixed(post)?), &seq)?;
+    erase(store, group, &b64_fixed(post)?)
+}
+
+pub(super) fn restore_projection(
+    store: &Store,
+    group: &[u8; 32],
+    post: &[u8; 16],
+    history: &mut super::store::HistoryRow,
+) -> Result<(), SdkError> {
+    if let Some(row) = load(store, group, post)?
+        && let Some(bundle) = row.bundle
+    {
+        history.body.clone_from(&bundle.caption);
+        history.attachments = public_refs(group, post, &bundle)?;
+    }
+    Ok(())
+}
+
+pub(super) fn gate(store: &Store, group: &[u8; 32], post: &[u8; 16]) -> Result<(), SdkError> {
+    require_member(&load_group(store, group)?)?;
+    if !store.read::<bool>(GUARD, &key(group, post))?.unwrap_or(false) {
+        return Err(fail("attachment_revoked", "post"));
+    }
+    Ok(())
+}
+
+pub(super) fn fence_unpublished(store: &Store, group: &[u8; 32]) -> Result<(), SdkError> {
+    let mut rows = store.history(group)?;
+    for row in
+        rows.iter_mut().filter(|row| row.is_me && row.log_seq.is_none() && row.kind == "attachment")
+    {
+        "failed".clone_into(&mut row.state);
+        row.send = Some(serde_json::json!({ "state":"failed", "reason":"not_member" }));
+        row.attachments.clear();
+    }
+    store.put_history(group, &rows)
+}
+
+/// A completely replayed, retained prefix can prove an old-epoch post unaccepted.
+/// A pruned prefix cannot; its original outbox and grants remain fenced from replacement.
+pub(super) fn reconcile_outbox(
+    store: &Store,
+    group: &super::store::GroupRow,
+    outbox: &super::store::OutboxRow,
+) -> Result<bool, SdkError> {
+    if outbox.kind != "post" || outbox.epoch >= group.epoch {
+        return Ok(false);
+    }
+    let envelope = ramflux_crypto::large_group::Envelope::decode(&outbox.bytes)
+        .map_err(|_| fail("layout_invalid", "outbox envelope"))?;
+    let Some(row) = load(store, &group.group_id, &envelope.header.post_id)? else {
+        return Ok(false);
+    };
+    if row.accepted {
+        return Ok(false);
+    }
+    if group.applied_seq != group.log_seq || group.floor_seq > row.base_seq.saturating_add(1) {
+        return Err(fail("reconciliation_required", "original post acceptance is unknown"));
+    }
+    store.clear_outbox(&group.group_id)?;
+    Ok(true)
+}
+
+fn public_refs(
+    group: &[u8; 32],
+    post: &[u8; 16],
+    bundle: &GroupMediaBundle,
+) -> Result<Vec<GroupFileRef>, SdkError> {
+    let mut rows = Vec::with_capacity(bundle.files.len());
+    for (index, file) in bundle.files.iter().enumerate() {
+        let native = ramflux_protocol::large_attachment::ContentManifest::decode_signed(
+            &ramflux_protocol::decode_base64url(&file.signed_manifest)
+                .map_err(|_| fail("layout_invalid", "manifest"))?,
+        )
+        .map_err(|_| fail("layout_invalid", "manifest"))?;
+        let mut identity = key(group, post).to_vec();
+        identity.extend_from_slice(
+            &u64::try_from(index).map_err(|_| fail("layout_invalid", "index"))?.to_be_bytes(),
+        );
+        let id = blake3::derive_key("ramflux.group.attachment-id.v1", &identity);
+        rows.push(GroupFileRef {
+            attachment_id: b64(&id),
+            state: if crate::attachment_send::unix_now()? >= file.expires_at {
+                "expired"
+            } else {
+                "available"
+            }
+            .into(),
+            name: file.name.clone(),
+            mime: file.mime.clone(),
+            size: native.manifest().layout.plaintext_length,
+            thumb: file.thumbnail.as_ref().map(serde_json::to_value).transpose()?,
+        });
+    }
+    Ok(rows)
+}
+
+fn key(group: &[u8; 32], post: &[u8; 16]) -> Vec<u8> {
+    let mut key = Vec::with_capacity(48);
+    key.extend_from_slice(group);
+    key.extend_from_slice(post);
+    key
+}
+
+fn load(store: &Store, group: &[u8; 32], post: &[u8; 16]) -> Result<Option<MediaRow>, SdkError> {
+    store.read(MEDIA, &key(group, post))
+}

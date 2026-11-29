@@ -23,7 +23,6 @@ pub(crate) enum GroupAction {
     Requests(GroupRequests),
     Send(GroupSend),
     History(GroupHistory),
-    Attachment(GroupAttachment),
     Refresh(GroupRefresh),
     #[command(name = "mark_read")]
     MarkRead(GroupMarkRead),
@@ -160,9 +159,16 @@ pub(crate) struct GroupSend {
     pub(crate) text: Option<String>,
     #[arg(long)]
     pub(crate) card_json: Option<String>,
-    /// JSON array. Each item is `{data, name?, mime?}` with base64url bytes.
-    #[arg(long)]
+    /// Generated MediaRef JSON for already sealed, locally owned group files.
+    #[arg(long, requires = "operation_id", conflicts_with_all = ["prepare", "attach", "card_json"])]
     pub(crate) media: Option<String>,
+    /// Stream this file through the shared attachment prepare pipeline.
+    #[arg(long, requires = "operation_id", conflicts_with_all = ["media", "prepare", "card_json"])]
+    pub(crate) attach: Vec<std::path::PathBuf>,
+    #[arg(long, requires = "operation_id", conflicts_with_all = ["media", "attach", "card_json"])]
+    pub(crate) prepare: Vec<String>,
+    #[arg(long)]
+    pub(crate) operation_id: Option<String>,
     #[arg(long)]
     pub(crate) reply_to: Option<String>,
     #[arg(long)]
@@ -294,27 +300,4 @@ pub(crate) struct GroupVoid {
     pub(crate) group: GroupScoped,
     #[arg(long)]
     pub(crate) log_seq: u64,
-}
-
-#[derive(Args)]
-pub(crate) struct GroupAttachment {
-    #[command(subcommand)]
-    pub(crate) action: GroupAttachmentAction,
-}
-
-#[derive(Subcommand)]
-pub(crate) enum GroupAttachmentAction {
-    Get(GroupAttachmentGet),
-}
-
-#[derive(Args)]
-pub(crate) struct GroupAttachmentGet {
-    #[command(flatten)]
-    pub(crate) group: GroupScoped,
-    #[arg(long)]
-    pub(crate) attachment_id: String,
-    #[arg(long, default_value_t = 0)]
-    pub(crate) offset: u64,
-    #[arg(long, default_value_t = 524288)]
-    pub(crate) limit: u32,
 }

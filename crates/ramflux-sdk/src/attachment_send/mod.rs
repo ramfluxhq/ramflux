@@ -13,7 +13,15 @@ mod chunks;
 mod codes;
 mod digest;
 mod erase;
+mod grant_register;
 mod grant_wrap;
+pub(crate) mod group_bundle;
+pub(crate) mod group_cleanup;
+mod group_fence;
+pub(crate) mod group_import;
+pub(crate) mod group_journal;
+mod group_preflight;
+pub(crate) mod group_publish;
 mod handles;
 pub(crate) mod hooks;
 mod import_job;
@@ -57,7 +65,12 @@ pub(crate) use codes::{
 };
 pub use digest::PlaintextDigester;
 pub(crate) use grant_wrap::{load as grants_of, stored_media};
+pub(crate) use handles::fence_group;
 pub(crate) use handles::remember_sent;
+
+pub(crate) fn fence_group_post(group: &[u8; 32], post: &[u8; 16]) {
+    handles::fence_message(&group_import::message_id(group, post));
+}
 pub(crate) use hooks::Binding;
 pub(crate) use meta::{MAX_ATTACHMENTS, Phase, Recipient, Row};
 pub(crate) use plane::{OwnerCall, Plane, ReadCall, RegisterCall, RetireCall, UploadQuery};

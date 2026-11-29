@@ -137,6 +137,11 @@ pub(crate) trait Plane: Send + Sync {
         Err(Refusal::new(super::codes::CODE_AUTHORITY_UNAVAILABLE))
     }
 
+    /// Resolve the independently authenticated source of a registered opaque grant.
+    fn reader_authority(&self, _capability: &[u8]) -> Result<Vec<u8>, Refusal> {
+        Err(Refusal::new(super::codes::CODE_AUTHORITY_UNAVAILABLE))
+    }
+
     /// Delivers one signed retirement. The reply body is JSON
     /// `{"state":"retired"|"pending","object_erased":bool}`.
     /// # Errors

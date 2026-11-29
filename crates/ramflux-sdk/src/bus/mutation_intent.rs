@@ -29,6 +29,7 @@ pub(crate) struct MutationIntent<'a> {
     pub key: Option<&'a str>,
     fingerprint: Option<String>,
     method: &'a str,
+    resumes: bool,
 }
 
 impl<'a> MutationIntent<'a> {
@@ -50,7 +51,15 @@ impl<'a> MutationIntent<'a> {
                 )
             })
             .transpose()?;
-        Ok(Self { key, fingerprint, method: request.method.as_str() })
+        Ok(Self {
+            key,
+            fingerprint,
+            method: request.method.as_str(),
+            resumes: matches!(
+                request.method.as_str(),
+                "conversation.send" | "group.message.delete"
+            ) || super::publication_wait::carries_group_media(request),
+        })
     }
     /// Claims the operation for this process. A key already live here is refused, never resumed.
     /// # Errors
@@ -72,7 +81,7 @@ impl<'a> MutationIntent<'a> {
     /// Only a send may resume a durable Pending row: its intent fingerprint has matched, and the
     /// caller already holds the live entry, so no other execution of this key exists here.
     fn resumable(&self) -> bool {
-        self.method == "conversation.send"
+        self.resumes
     }
 
     pub(crate) fn lookup(&self, db: &AccountDb) -> Result<Option<Value>, SdkError> {

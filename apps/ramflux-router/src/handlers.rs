@@ -488,6 +488,9 @@ pub(crate) fn handle_mesh_request_value(
     peer: impl MeshPeerArgument,
 ) -> anyhow::Result<MeshResponse> {
     let peer = peer.identity();
+    if let Some(response) = crate::attachment_reader::route(&request, router, &peer)? {
+        return Ok(response);
+    }
     if let Some(response) = route_caller_refusal(&request.method, &request.path, &peer.service_id) {
         return Ok(response);
     }

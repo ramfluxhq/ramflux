@@ -49,10 +49,6 @@ pub struct HostConfig {
     pub open_per_day: u32,
     /// Commit cap `C` per rolling 24 h (admin included); `min(1 440, ...)` once MEAS-1 exists.
     pub commit_cap_24h: u32,
-    /// Complete-attachment bytes one group keeps before the oldest go (default 8 GiB; values
-    /// below 16 MiB act as 16 MiB). Deployers size it so groups × (this + 128 MiB pending) stays
-    /// under the free disk.
-    pub attach_store_bytes: u64,
 }
 
 impl HostConfig {
@@ -66,7 +62,6 @@ impl HostConfig {
             host_node_id: host_node_id.into(),
             open_per_day: Self::OPEN_PER_DAY_PLACEHOLDER,
             commit_cap_24h: COMMIT_CAP_24H_DEFAULT,
-            attach_store_bytes: super::attach::ATTACH_STORE_DEFAULT,
         }
     }
 }

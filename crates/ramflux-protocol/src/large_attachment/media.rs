@@ -8,6 +8,13 @@ use super::{
 /// Largest entry count one `MediaRef` carries.
 pub const MAX_KEY_SLOTS: usize = 64;
 
+/// Explicit authenticated context; an empty slot list never selects group mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaAudience {
+    Device,
+    Group,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct QualifiedDevice {
     pub account_anchor: String,
@@ -50,6 +57,13 @@ impl MediaManifest {
     /// # Errors
     /// Rejects inconsistent dimensions, unsupported retention or oversized bytes.
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, FormatError> {
+        self.canonical_bytes_for(MediaAudience::Device)
+    }
+
+    /// Encode under an explicitly selected, authenticated audience context.
+    /// # Errors
+    /// Rejects dimensions, retention, or slots inconsistent with that context.
+    pub fn canonical_bytes_for(&self, audience: MediaAudience) -> Result<Vec<u8>, FormatError> {
         let (n, cipher) = self.layout().dimensions()?;
         if self.encrypted_segment_bytes != SEGMENT_BYTES
             || self.ciphertext_length != cipher
@@ -63,7 +77,12 @@ impl MediaManifest {
         if self.read_capability.len() != 32 {
             return Err(FormatError("manifest capability"));
         }
-        if self.key_slots.is_empty() || self.key_slots.len() > MAX_KEY_SLOTS {
+        if match audience {
+            MediaAudience::Device => {
+                self.key_slots.is_empty() || self.key_slots.len() > MAX_KEY_SLOTS
+            }
+            MediaAudience::Group => !self.key_slots.is_empty(),
+        } {
             return Err(FormatError("key slot count"));
         }
         for (index, slot) in self.key_slots.iter().enumerate() {
@@ -135,13 +154,25 @@ impl MediaManifest {
     /// # Errors
     /// Rejects invalid manifest fields.
     pub fn hash(&self) -> Result<[u8; 32], FormatError> {
-        digest("ramflux.message.media_manifest.v1", &self.canonical_bytes()?)
+        self.hash_for(MediaAudience::Device)
+    }
+
+    /// # Errors
+    /// Rejects fields inconsistent with the explicit audience context.
+    pub fn hash_for(&self, audience: MediaAudience) -> Result<[u8; 32], FormatError> {
+        digest("ramflux.message.media_manifest.v1", &self.canonical_bytes_for(audience)?)
     }
 
     /// Strict canonical S0 decoder; rejects unknowns, duplicates and defaults.
     /// # Errors
     /// Rejects malformed, noncanonical, oversized or inconsistent manifests.
     pub fn decode(input: &[u8]) -> Result<Self, FormatError> {
+        Self::decode_for(input, MediaAudience::Device)
+    }
+
+    /// # Errors
+    /// Rejects noncanonical bytes or slots outside the explicit audience context.
+    pub fn decode_for(input: &[u8], audience: MediaAudience) -> Result<Self, FormatError> {
         let mut m = Self::default();
         for field in fields(input)? {
             let f = field?;
@@ -161,7 +192,7 @@ impl MediaManifest {
                 _ => return Err(FormatError("unknown inner field")),
             }
         }
-        if m.canonical_bytes()? != input {
+        if m.canonical_bytes_for(audience)? != input {
             return Err(FormatError("noncanonical inner"));
         }
         Ok(m)
@@ -294,11 +325,17 @@ impl MediaRef {
     /// # Errors
     /// Rejects invalid inner/thumbnail fields or encoded length above the cap.
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, FormatError> {
+        self.canonical_bytes_for(MediaAudience::Device)
+    }
+
+    /// # Errors
+    /// Rejects invalid metadata or bindings under the explicit audience context.
+    pub fn canonical_bytes_for(&self, audience: MediaAudience) -> Result<Vec<u8>, FormatError> {
         crate::message::media_metadata::validate_dimensions(self.width, self.height)
             .map_err(|_| FormatError("media dimensions"))?;
         if self.size != self.large_manifest.plaintext_length
             || self.key_slots != self.large_manifest.key_slots
-            || self.manifest_digest != self.large_manifest.hash()?
+            || self.manifest_digest != self.large_manifest.hash_for(audience)?
         {
             return Err(FormatError("reference inner binding"));
         }
@@ -326,7 +363,7 @@ impl MediaRef {
         if let Some(t) = &self.inline_thumbnail {
             bytes(&mut out, 7, &t.encode()?);
         }
-        bytes(&mut out, 8, &self.large_manifest.canonical_bytes()?);
+        bytes(&mut out, 8, &self.large_manifest.canonical_bytes_for(audience)?);
         for (tag, value) in [
             (9, self.width.map(u64::from)),
             (10, self.height.map(u64::from)),
@@ -348,6 +385,12 @@ impl MediaRef {
     /// # Errors
     /// Rejects malformed or noncanonical S0 large references.
     pub fn decode(input: &[u8]) -> Result<Self, FormatError> {
+        Self::decode_for(input, MediaAudience::Device)
+    }
+
+    /// # Errors
+    /// Rejects noncanonical references or an inconsistent explicit audience context.
+    pub fn decode_for(input: &[u8], audience: MediaAudience) -> Result<Self, FormatError> {
         let mut r = Self {
             object_id: String::new(),
             manifest_digest: [0; 32],
@@ -372,7 +415,7 @@ impl MediaRef {
                 5 => r.key_slots.push(MediaKeySlot::decode(f.data()?)?),
                 6 => r.file_name = Some(string(f.data()?)?),
                 7 => r.inline_thumbnail = Some(Thumbnail::decode(f.data()?)?),
-                8 => r.large_manifest = MediaManifest::decode(f.data()?)?,
+                8 => r.large_manifest = MediaManifest::decode_for(f.data()?, audience)?,
                 9 => r.width = Some(narrow(f.number()?)?),
                 10 => r.height = Some(narrow(f.number()?)?),
                 11 => r.duration_ms = Some(f.number()?),
@@ -386,7 +429,7 @@ impl MediaRef {
                 _ => return Err(FormatError("unknown reference field")),
             }
         }
-        if r.canonical_bytes()? != input {
+        if r.canonical_bytes_for(audience)? != input {
             return Err(FormatError("noncanonical reference"));
         }
         Ok(r)
@@ -395,10 +438,20 @@ impl MediaRef {
     /// # Errors
     /// Rejects inner/native/reference identity, dimensions or key-slot mismatch.
     pub fn validate_binding(&self, verified: &VerifiedContentManifest) -> Result<(), FormatError> {
+        self.validate_binding_for(verified, MediaAudience::Device)
+    }
+
+    /// # Errors
+    /// Rejects reference/native bindings under the explicit audience context.
+    pub fn validate_binding_for(
+        &self,
+        verified: &VerifiedContentManifest,
+        audience: MediaAudience,
+    ) -> Result<(), FormatError> {
         let native = verified.manifest();
         let m = &self.large_manifest;
         if self.object_id != crate::encode_base64url(native.object_id)
-            || self.manifest_digest != m.hash()?
+            || self.manifest_digest != m.hash_for(audience)?
             || self.size != m.plaintext_length
             || self.key_slots != m.key_slots
             || m.manifest_id != native.hash()?

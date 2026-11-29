@@ -97,7 +97,17 @@ pub(super) async fn execute(
         super::control_state::commit(account, snapshot)?;
     }
     if let (Some(key), Some(account)) = (key, state.accounts.get(account_id)) {
-        account.client.account_db()?.complete_operation(key, &result.response_body)?;
+        let pending_media = super::publication_wait::carries_group_media(&command.request)
+            && !matches!(
+                result.response_body.get("state").and_then(serde_json::Value::as_str),
+                Some("sent" | "failed")
+            );
+        let pending_delete = command.request.method == "group.message.delete"
+            && result.response_body.get("state").and_then(serde_json::Value::as_str)
+                != Some("deleted");
+        if !pending_media && !pending_delete {
+            account.client.account_db()?.complete_operation(key, &result.response_body)?;
+        }
     }
     let mut events = connection.drain_events();
     if let Some(event) = result.event {

@@ -5,21 +5,39 @@
 
 use std::path::PathBuf;
 
-use ramflux_sdk::LocalBusClient;
+use ramflux_sdk::{LocalBusClient, LocalBusFrame};
 use serde_json::{Value, json};
 
 use crate::RfError;
 use crate::cli::{
-    GroupAction, GroupAttachmentAction, GroupCatchUp, GroupCommand, GroupCreate, GroupHistory,
-    GroupJoin, GroupList, GroupMarkRead, GroupPage, GroupRefresh, GroupScoped, GroupSend,
-    GroupVoid, InviteAction, InviteCreate, InviteRevoke, MemberAction, MessageAction, RequestId,
-    RequestsAction, RoleAction, SettingsAction,
+    GroupAction, GroupCatchUp, GroupCommand, GroupCreate, GroupHistory, GroupJoin, GroupList,
+    GroupMarkRead, GroupPage, GroupRefresh, GroupScoped, GroupSend, GroupVoid, InviteAction,
+    InviteCreate, InviteRevoke, MemberAction, MessageAction, RequestId, RequestsAction, RoleAction,
+    SettingsAction,
 };
 
 pub(crate) async fn handle(socket: PathBuf, command: GroupCommand) -> Result<(), RfError> {
     let mut bus = LocalBusClient::connect(socket).await?;
-    let (account, method, body) = body_of(command.action)?;
-    super::print_json(&bus.request(Some(account), "group", method, body).await?)?;
+    let action = match command.action {
+        GroupAction::Send(send) if !send.attach.is_empty() => {
+            return super::attachment::send_group(&mut bus, send).await;
+        }
+        other => other,
+    };
+    let operation = match &action {
+        GroupAction::Send(send) => send.operation_id.clone(),
+        _ => None,
+    };
+    let (account, method, body) = body_of(action)?;
+    let response = if let Some(operation) = operation {
+        let mut frame =
+            LocalBusFrame::request("rf-group-send", Some(account), "group", method, body);
+        frame.operation_id = Some(operation);
+        bus.request_frame_structured(frame).await?
+    } else {
+        bus.request(Some(account), "group", method, body).await?
+    };
+    super::print_json(&response)?;
     Ok(())
 }
 
@@ -32,7 +50,6 @@ fn body_of(action: GroupAction) -> Result<(String, &'static str, Value), RfError
             (account, "group.list", json!({ "cursor": cursor, "limit": limit }))
         }
         GroupAction::Info(scope) => scoped(scope, "group.info", json!({})),
-        GroupAction::Attachment(attachment) => attachment_body(attachment.action),
         GroupAction::Members(GroupPage { group, cursor, limit }) => {
             scoped(group, "group.members", json!({ "cursor": cursor, "limit": limit }))
         }
@@ -67,12 +84,23 @@ fn body_of(action: GroupAction) -> Result<(String, &'static str, Value), RfError
                 scoped(group, "group.requests.decline", json!({ "request_id": request_id }))
             }
         },
-        GroupAction::Send(GroupSend { group, text, card_json, media, reply_to, mention }) => {
+        GroupAction::Send(GroupSend {
+            group,
+            text,
+            card_json,
+            media,
+            reply_to,
+            mention,
+            prepare,
+            ..
+        }) => {
             let media = media.map(|text| serde_json::from_str::<Value>(&text)).transpose()?;
             scoped(
                 group,
                 "group.send",
-                json!({ "text": text, "card_json": card_json, "media": media, "reply_to": reply_to, "mentions": mention }),
+                json!({ "text": text, "card_json": card_json, "media": media,
+                    "prepares": (!prepare.is_empty()).then(|| prepare.iter().map(|id| json!({"prepare_id":id})).collect::<Vec<_>>()),
+                    "reply_to": reply_to, "mentions": mention }),
             )
         }
         GroupAction::History(GroupHistory { group, after_log_seq, before_log_seq, limit }) => {
@@ -123,16 +151,6 @@ fn body_of(action: GroupAction) -> Result<(String, &'static str, Value), RfError
             scoped(group, "group.void", json!({ "log_seq": log_seq }))
         }
     })
-}
-
-fn attachment_body(action: GroupAttachmentAction) -> (String, &'static str, Value) {
-    match action {
-        GroupAttachmentAction::Get(row) => scoped(
-            row.group,
-            "group.attachment.get",
-            json!({ "attachment_id": row.attachment_id, "offset": row.offset, "limit": row.limit }),
-        ),
-    }
 }
 
 fn scoped(

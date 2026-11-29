@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Span Brain
 
 //! Posting tokens (MLS-SPEC r1.2 2.6; from 6ed `issue.rs`): batched issuance of at most 20 under
-//! per-pseudonym token quotas in four buckets (`post`, `commit`, `open`, `attach`), redemption and the
+//! per-pseudonym token quotas in three buckets (`post`, `commit`, `open`), redemption and the
 //! one-time spend, and the `open` session token. A paid batch never exceeds the quota left in the
 //! last 24 h (first-day commit quota 16: one batch of 16, four commits). The host counts the
 //! evaluations of each token root and refuses issuance at 2^30.
@@ -149,11 +149,10 @@ impl LargeGroupHost {
         })
     }
 
-    /// Issue one batch of 1 to 20 tokens (`attach`: 10) (`req` is P-signed, op `tokens`; body: `te`, bucket code,
+    /// Issue one batch of 1 to 20 tokens (`req` is P-signed, op `tokens`; body: `te`, bucket code,
     /// request id, count, `count` blinded elements). A leaf gets at most `quota` tokens per 24 h
     /// (first day: `first_day`) in paid batches that never exceed what is left, and one free
-    /// refill batch per token epoch (at most 10 a day, at most the day's quota; the `attach` bucket
-    /// has no free refill). A retry of the
+    /// refill batch per token epoch (at most 10 a day and the day's quota). A retry of the
     /// same request returns the cached reply at no cost.
     ///
     /// # Errors

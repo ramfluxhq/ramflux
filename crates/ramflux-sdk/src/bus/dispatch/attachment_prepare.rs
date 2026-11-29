@@ -54,6 +54,7 @@ struct Job {
 impl Job {
     fn input<'a>(&'a self, targets: &'a [crate::attachment_send::MediaDevice]) -> PublishInput<'a> {
         PublishInput {
+            media_audience: ramflux_protocol::large_attachment::MediaAudience::Device,
             journal: &self.journal,
             store: &self.store,
             plane: self.plane.as_ref(),
@@ -236,7 +237,7 @@ fn finish_content(
 
 /// Answers journal calls until the upload worker finishes. Calls are served in order on the
 /// account task, so each ACK is durable before the worker sends the next slice.
-async fn serve_journal<T>(
+pub(super) async fn serve_journal<T>(
     account: &LocalBusAccountState,
     calls: &mut tokio::sync::mpsc::Receiver<JournalCall>,
     upload: &mut tokio::task::JoinHandle<Result<T, Refusal>>,
@@ -438,8 +439,10 @@ fn ready(row: &Row) -> Result<(), Refusal> {
 }
 
 fn recipient_ok(recipient: &Recipient, peer: Option<&str>, conversation: &str) -> bool {
-    let Recipient::Dm { peer: label } = recipient;
-    Some(label.as_str()) == peer || label == conversation
+    match recipient {
+        Recipient::Dm { peer: label } => Some(label.as_str()) == peer || label == conversation,
+        Recipient::Group { .. } => false,
+    }
 }
 
 /// Where the roster comes from: the roots to refresh, the homes, and the membership.

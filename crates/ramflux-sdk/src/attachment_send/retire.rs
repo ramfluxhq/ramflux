@@ -97,6 +97,61 @@ pub(crate) struct Sent<'a> {
     pub media: &'a MediaRef,
 }
 
+/// A native object grant; group callers carry no invented device key slots.
+pub(super) struct NativeSent<'a> {
+    pub prepare_id: &'a str,
+    pub object_id: [u8; 32],
+    pub manifest_hash: [u8; 32],
+    pub capability: &'a [u8],
+}
+
+struct BoundInput<'a> {
+    prepare_id: &'a str,
+    object_hex: String,
+    relay_hex: String,
+    capabilities: Vec<&'a [u8]>,
+    preserve_payload: bool,
+}
+
+pub(super) fn bind_native_message(
+    ctx: &RetireCtx<'_>,
+    message_id: &str,
+    files: &[NativeSent<'_>],
+    source: &Source<'_>,
+    now: u64,
+) -> Result<(), SdkError> {
+    let inputs: Vec<_> = files
+        .iter()
+        .map(|file| BoundInput {
+            prepare_id: file.prepare_id,
+            object_hex: encode_hex(&file.object_id),
+            relay_hex: encode_hex(&file.manifest_hash),
+            capabilities: vec![file.capability],
+            preserve_payload: true,
+        })
+        .collect();
+    bind_inputs(ctx, message_id, &inputs, source, now, None).map(|_| ())
+}
+
+/// Retire an audience generation without destroying files reused by its successor.
+pub(super) fn begin_native_retirement(
+    ctx: &RetireCtx<'_>,
+    message: &str,
+    now: u64,
+) -> Result<(), SdkError> {
+    let record = load_record(ctx.db, message)?.ok_or(SdkError::ReplayMismatch)?;
+    if record.files.iter().any(|file| !file.preserve_payload) {
+        return Err(Refusal::new(CODE_LAYOUT_INVALID).into());
+    }
+    begin_all(ctx, &record, None, now)?;
+    Ok(())
+}
+
+pub(super) fn native_retired(ctx: &RetireCtx<'_>, message: &str) -> Result<bool, SdkError> {
+    let record = load_record(ctx.db, message)?.ok_or(SdkError::ReplayMismatch)?;
+    Ok(record.files.iter().all(|file| file.grants.iter().all(|grant| grant.retired)))
+}
+
 /// The grants to retire before admission: `only` names a subset of the files' grants.
 pub(crate) struct Subset<'a> {
     pub message_id: &'a str,
@@ -135,6 +190,7 @@ struct FileRecord {
     reference_hash: String,
     grants: Vec<GrantRow>,
     erased: bool,
+    preserve_payload: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -369,6 +425,43 @@ fn bind(
     now: u64,
     only: Option<&[[u8; 32]]>,
 ) -> Result<MessageRecord, SdkError> {
+    let mut inputs = Vec::with_capacity(files.len());
+    for sent in files {
+        let (object_hex, relay_hex) = identity(sent.media)?;
+        let mut capabilities = Vec::with_capacity(sent.media.key_slots.len());
+        for slot in &sent.media.key_slots {
+            let (grant, _) = AttachmentRegistrationReceipt::decode_capability(
+                &slot.read_capability,
+                source.authority,
+                source.generation,
+                source.public_key,
+                now,
+            )
+            .map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?;
+            if grant.grant().grant_id != hash32(&slot.grant_id)? {
+                return Err(Refusal::new(CODE_LAYOUT_INVALID).into());
+            }
+            capabilities.push(slot.read_capability.as_slice());
+        }
+        inputs.push(BoundInput {
+            prepare_id: sent.prepare_id,
+            object_hex,
+            relay_hex,
+            capabilities,
+            preserve_payload: false,
+        });
+    }
+    bind_inputs(ctx, message_id, &inputs, source, now, only)
+}
+
+fn bind_inputs(
+    ctx: &RetireCtx<'_>,
+    message_id: &str,
+    files: &[BoundInput<'_>],
+    source: &Source<'_>,
+    now: u64,
+    only: Option<&[[u8; 32]]>,
+) -> Result<MessageRecord, SdkError> {
     let outbox = AttachmentRetirementOutbox::new(ctx.db, ctx.index, ctx.account)?;
     let retirement_source = RetirementSource {
         authority: source.authority,
@@ -381,7 +474,8 @@ fn bind(
         files: Vec::new(),
     });
     for sent in files {
-        let (object_hex, relay_hex) = identity(sent.media)?;
+        let object_hex = &sent.object_hex;
+        let relay_hex = &sent.relay_hex;
         let reference_hash = reference_hash(message_id, &object_hex, &relay_hex)?;
         ctx.db.register_object_reference(
             ObjectReferenceAdmission::FreshMessage,
@@ -406,35 +500,39 @@ fn bind(
                 reference_hash: reference_hash.clone(),
                 grants: Vec::new(),
                 erased: false,
+                preserve_payload: sent.preserve_payload,
             });
             record.files.len() - 1
         };
-        for slot in &sent.media.key_slots {
-            let grant_id = hash32(&slot.grant_id)?;
-            if only.is_some_and(|ids| !ids.contains(&grant_id)) {
-                continue;
-            }
+        for capability in &sent.capabilities {
             let (grant, _) = AttachmentRegistrationReceipt::decode_capability(
-                &slot.read_capability,
+                capability,
                 source.authority,
                 source.generation,
                 source.public_key,
                 now,
             )
             .map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?;
-            if grant.grant().grant_id != grant_id {
+            let grant_id = grant.grant().grant_id;
+            if only.is_some_and(|ids| !ids.contains(&grant_id)) {
+                continue;
+            }
+            if encode_hex(&grant.grant().object_id) != *object_hex
+                || encode_hex(&grant.grant().manifest_hash) != *relay_hex
+            {
                 return Err(Refusal::new(CODE_LAYOUT_INVALID).into());
             }
             outbox.bind_registered(
                 message_id,
                 &reference_hash,
-                &slot.read_capability,
+                capability,
                 &retirement_source,
                 now,
             )?;
             let id = encode_hex(&grant_id);
-            if !record.files[at].grants.iter().any(|row| row.grant_id == id) {
-                record.files[at].grants.push(GrantRow {
+            let file = record.files.get_mut(at).ok_or(SdkError::ReplayMismatch)?;
+            if !file.grants.iter().any(|row| row.grant_id == id) {
+                file.grants.push(GrantRow {
                     grant_id: id,
                     reference_id: encode_hex(&grant.grant().reference_id),
                     retired: false,
@@ -591,7 +689,11 @@ fn finish(ctx: &RetireCtx<'_>, record: &MessageRecord) -> Result<(), SdkError> {
         return Ok(());
     }
     for file in &record.files {
-        ctx.store.wipe_grant_material(&file.prepare_id)?;
+        if !file.preserve_payload {
+            ctx.store.wipe_grant_material(&file.prepare_id)?;
+        } else if file.erased {
+            ctx.store.retire_and_wipe(&file.prepare_id)?;
+        }
     }
     if record.revoked && record.files.iter().all(|file| file.erased) {
         ctx.db.persist_client_record(

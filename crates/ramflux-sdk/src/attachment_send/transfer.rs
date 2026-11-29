@@ -131,10 +131,15 @@ pub(crate) fn claim_emit(account: &str, prepare_id: &str, force: bool) -> Option
 /// Blocks while the upload is paused. Returns `cancelled` when the entry has gone away.
 /// # Errors
 /// Returns `cancelled` when the upload is no longer registered.
-pub(crate) fn gate(account: &str, prepare_id: &str) -> Result<(), Refusal> {
+pub(crate) fn gate(
+    account: &str,
+    prepare_id: &str,
+    active: &dyn Fn() -> Result<(), Refusal>,
+) -> Result<(), Refusal> {
     let id = key(account, prepare_id);
     let mut running = lock()?;
     loop {
+        active()?;
         match running.get(&id) {
             None => return Err(Refusal::new(CODE_CANCELLED)),
             Some(control) if !control.paused => return Ok(()),

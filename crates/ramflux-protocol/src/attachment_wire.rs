@@ -71,6 +71,8 @@ pub struct AttachmentReaderProof {
 pub enum AttachmentCall {
     /// The relay's source authority: source name, generation, public key, home node.
     Authority,
+    /// Resolve the independently authenticated source of an opaque grant.
+    ReaderAuthority { capability: WireBytes },
     /// Effective node policy and ciphertext accounting for the authenticated account.
     AccountStatus,
     /// Reconcile one segment's durable slice acknowledgements before upload resume.

@@ -19,6 +19,10 @@ use super::seal_job::segment_name_of;
 /// The encrypted account-DB journal of slice ACKs, one entry per upload generation. The
 /// worker reaches it through [`JournalSink`], which the account task serves.
 pub(crate) trait AckJournal: Send + Sync {
+    /// Stop a publication whose group policy has become terminal.
+    fn check_active(&self) -> Result<(), Refusal> {
+        Ok(())
+    }
     /// # Errors
     /// Returns a stable refusal when the journal cannot be read.
     fn load(&self, key: &str) -> Result<Option<Vec<u8>>, Refusal>;
@@ -46,6 +50,7 @@ pub(crate) fn journal_key(prepare_id: &str, upload_id: [u8; 32]) -> String {
 #[derive(Clone)]
 pub(crate) struct JournalSink {
     tx: tokio::sync::mpsc::Sender<JournalCall>,
+    fence: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 pub(crate) enum JournalCall {
@@ -69,13 +74,31 @@ pub(crate) enum JournalCall {
 pub(crate) const JOURNAL_QUEUE: usize = 8;
 
 impl JournalSink {
+    pub(super) fn fence(&self) -> Option<&std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        self.fence.as_ref()
+    }
     pub(crate) fn channel() -> (Self, tokio::sync::mpsc::Receiver<JournalCall>) {
         let (tx, rx) = tokio::sync::mpsc::channel(JOURNAL_QUEUE);
-        (Self { tx }, rx)
+        (Self { tx, fence: None }, rx)
+    }
+
+    pub(super) fn with_fence(
+        mut self,
+        fence: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        self.fence = Some(fence);
+        self
     }
 }
 
 impl AckJournal for JournalSink {
+    fn check_active(&self) -> Result<(), Refusal> {
+        if self.fence.as_ref().is_some_and(|fence| fence.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return Err(Refusal::new(super::codes::CODE_CANCELLED));
+        }
+        Ok(())
+    }
     fn load(&self, key: &str) -> Result<Option<Vec<u8>>, Refusal> {
         let (reply, answer) = tokio::sync::oneshot::channel();
         self.tx
@@ -294,7 +317,10 @@ fn put_slices(
         if super::transfer::is_paused(input.store.account_id(), &row.prepare_id) {
             publish_transfer(input, row, "paused", None, true, true)?;
         }
-        super::transfer::gate(input.store.account_id(), &row.prepare_id)?;
+        super::transfer::gate(input.store.account_id(), &row.prepare_id, &|| {
+            input.journal.check_active()?;
+            input.store.check_live_generation(row)
+        })?;
         let op = OwnerAttachmentOperation::put(&OwnerPut {
             audience: input.audience,
             object_id: row.object_id.ok_or(Refusal::new(CODE_SEAL_FAILED))?,

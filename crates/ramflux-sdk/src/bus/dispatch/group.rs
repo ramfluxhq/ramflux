@@ -28,6 +28,38 @@ async fn drive(
     now_ms: u64,
 ) -> Result<Value, SdkError> {
     let account = local_bus_account_mut(state, account_id)?;
+    if request.method == "group.message.delete" {
+        let mut slot = None;
+        let runtime = account.client.mls_runtime(&mut slot)?;
+        let engine = GroupEngine::new(&account.client, runtime);
+        let group = gid(&request.body)?;
+        let post = req_str(&request.body, "post_id")?;
+        engine.authorize_media_delete(&group, post, now_ms).await?;
+        crate::attachment_send::group_journal::request_delete(
+            &account.client,
+            &crate::mls::group::b64_id(&group),
+            post,
+        )?;
+        crate::attachment_send::fence_group_post(&group, &crate::mls::group::parse_id16(post)?);
+        engine.fence_media_post(&group, post)?;
+    }
+    if let Err(error) = crate::attachment_send::group_cleanup::sweep(account).await {
+        tracing::warn!(%error, "group attachment cleanup deferred");
+    }
+    if super::super::publication_wait::carries_group_media(request) {
+        return super::group_media::send(account, request, now_ms).await;
+    }
+    if request.method == "group.history" {
+        crate::attachment_send::group_import::hydrate_history(
+            account,
+            &gid(&request.body)?,
+            opt_u64(&request.body, "after_log_seq"),
+            opt_u64(&request.body, "before_log_seq"),
+            opt_u32(&request.body, "limit"),
+            now_ms,
+        )
+        .await?;
+    }
     let config = account.gateway_config.clone();
     // `LocalBusAccountState.mls` exists only in `itest-mls-debug` builds. Production opens a
     // stack slot; the group state itself lives in the account MLS store.
@@ -38,7 +70,6 @@ async fn drive(
     let method = request.method.as_str();
     let result = async {
         Ok(match method {
-            "group.attachment.get" => attachment_get(&engine, body, now_ms).await?,
             "group.create" => create(&engine, body, now_ms).await?,
             "group.list" => {
                 engine.list_json(opt_str(body, "cursor"), opt_u32(body, "limit"), now_ms)?
@@ -122,27 +153,27 @@ async fn drive(
     }
     .await;
     crate::mls::group::journal_events(&account.client, &engine.take_events())?;
+    if let Some(group) = opt_gid(&request.body)?
+        && engine.media_group_gate(&group).is_err()
+    {
+        crate::attachment_send::fence_group(&group);
+        crate::attachment_send::group_journal::fence_group(&account.client, &group)?;
+        if let Err(error) = crate::attachment_send::group_cleanup::sweep(account).await {
+            tracing::warn!(%error, "group attachment cleanup deferred");
+        }
+    }
+    if request.method == "group.refresh"
+        && let Ok(body) = &result
+        && let Some(groups) = body.get("groups").and_then(Value::as_array)
+    {
+        for row in groups {
+            if let Some(id) = row.get("group_id").and_then(Value::as_str) {
+                crate::attachment_send::group_import::hydrate(account, &parse_gid(id)?, now_ms)
+                    .await?;
+            }
+        }
+    }
     result
-}
-
-async fn attachment_get(
-    engine: &GroupEngine<'_>,
-    body: &Value,
-    now_ms: u64,
-) -> Result<Value, SdkError> {
-    let number = |name: &str, default: u64| -> Result<u64, SdkError> {
-        body.get(name).map_or(Ok(default), |value| value.as_u64().ok_or_else(|| invalid(name)))
-    };
-    let offset = number("offset", 0)?;
-    let limit = u32::try_from(number("limit", 512 * 1024)?).map_err(|_| invalid("limit"))?;
-    let id = req_str(body, "attachment_id")?;
-    let (bytes, size) = engine
-        .load_attachment(&gid(body)?, &crate::mls::group::parse_id(id)?, offset, limit, now_ms)
-        .await?;
-    let width = u64::try_from(bytes.len()).map_err(|_| invalid("attachment length"))?;
-    let next = offset.saturating_add(width);
-    Ok(json!({ "attachment_id":id, "data":crate::mls::group::b64_id(&bytes),
-        "offset":offset, "size":size, "next_offset":(next < size).then_some(next) }))
 }
 
 fn committed(log_seq: u64) -> Value {
@@ -255,8 +286,8 @@ fn error_body(code: &str, detail: &str) -> Value {
             "admin" | "owner" => json!({ "required": detail }),
             _ => json!({}),
         },
-        "attachment_too_large" => json!({ "max_bytes": 16_777_216 }),
-        "too_many_attachments" => json!({ "max": 10 }),
+        "attachment_too_large" => json!({ "max_bytes": 4_294_967_296_u64 }),
+        "too_many_attachments" => json!({ "max": 16 }),
         "rejoin_needed" => json!({ "reason": detail }),
         "too_large" => u64_field(detail, "max_bytes"),
         "rate_limited" => rate_limited_details(detail),

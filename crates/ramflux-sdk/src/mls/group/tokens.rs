@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Span Brain
 
-//! Four token buckets. Open quota is stored and shown; it is not a local refusal.
+//! Posting token buckets. Open quota is stored and shown; it is not a local refusal.
 
 #![allow(clippy::too_many_arguments)]
 
@@ -19,15 +19,11 @@ use super::session::{ident_call, reply_bytes, status_code};
 use super::store::{GroupRow, Store, TokenPart, Wallet};
 use crate::SdkError;
 
-const ATTACH_GAP_MS: u64 = 60_000;
-const ATTACH_RESERVE: usize = 3;
-
 pub(crate) fn bucket_name(bucket: TokenBucket) -> &'static str {
     match bucket {
         TokenBucket::Post => "post",
         TokenBucket::Commit => "commit",
         TokenBucket::Open => "open",
-        TokenBucket::Attach => "attach",
     }
 }
 
@@ -47,7 +43,6 @@ fn list(wallet: &mut Wallet, bucket: TokenBucket) -> &mut Vec<TokenPart> {
         TokenBucket::Post => &mut wallet.post,
         TokenBucket::Commit => &mut wallet.commit,
         TokenBucket::Open => &mut wallet.open,
-        TokenBucket::Attach => &mut wallet.attach,
     }
 }
 
@@ -56,7 +51,6 @@ fn spent(wallet: &Wallet, bucket: TokenBucket) -> u32 {
         TokenBucket::Post => wallet.spent_post,
         TokenBucket::Commit => wallet.spent_commit,
         TokenBucket::Open => 0,
-        TokenBucket::Attach => wallet.spent_attach,
     }
 }
 
@@ -65,7 +59,6 @@ fn add_spent(wallet: &mut Wallet, bucket: TokenBucket, n: u32) {
         TokenBucket::Post => wallet.spent_post = wallet.spent_post.saturating_add(n),
         TokenBucket::Commit => wallet.spent_commit = wallet.spent_commit.saturating_add(n),
         TokenBucket::Open => {}
-        TokenBucket::Attach => wallet.spent_attach = wallet.spent_attach.saturating_add(n),
     }
 }
 
@@ -83,12 +76,7 @@ fn roll_day(wallet: &mut Wallet, now_ms: u64) {
         wallet.day_start_ms = now_ms;
         wallet.spent_post = 0;
         wallet.spent_commit = 0;
-        wallet.spent_attach = 0;
     }
-}
-
-fn mature(part: &TokenPart, bucket: TokenBucket, now_ms: u64) -> bool {
-    bucket != TokenBucket::Attach || now_ms.saturating_sub(part.issued_ms) >= ATTACH_GAP_MS
 }
 
 pub(crate) async fn take(
@@ -110,7 +98,6 @@ pub(crate) async fn take(
         wallet.post.clear();
         wallet.commit.clear();
         wallet.open.clear();
-        wallet.attach.clear();
     }
     let cap = limit_of(bucket, group, now_ms);
     let width = count_u32(count)?;
@@ -127,7 +114,6 @@ pub(crate) async fn take(
             wallet.post.clear();
             wallet.commit.clear();
             wallet.open.clear();
-            wallet.attach.clear();
             ensure(store, &current, data_root, &mut wallet, bucket, count, now_ms, seed).await?;
         }
         result => result?,
@@ -135,14 +121,7 @@ pub(crate) async fn take(
     let mut out = Vec::with_capacity(count);
     let pool = list(&mut wallet, bucket);
     for _ in 0..count {
-        let index = pool.iter().position(|part| mature(part, bucket, now_ms)).ok_or_else(|| {
-            if bucket == TokenBucket::Attach {
-                limited(bucket, Some(60))
-            } else {
-                limited(bucket, None)
-            }
-        })?;
-        let part = pool.remove(index);
+        let part = pool.pop().ok_or_else(|| limited(bucket, None))?;
         out.push(TokenSecret::from_parts(part.te, bucket, part.input, part.output));
     }
     add_spent(&mut wallet, bucket, width);
@@ -165,18 +144,6 @@ async fn ensure(
         return Ok(());
     }
     let need = count - have;
-    if bucket == TokenBucket::Attach {
-        if now_ms.saturating_sub(wallet.last_attach_issue_ms) < ATTACH_GAP_MS {
-            return Ok(());
-        }
-        let room = ATTACH_RESERVE.saturating_sub(have);
-        if room == 0 {
-            return Ok(());
-        }
-        issue(store, group, data_root, wallet, bucket, need.min(room), now_ms, seed).await?;
-        store.put_wallet(&group.group_id, wallet)?;
-        return Ok(());
-    }
     issue(store, group, data_root, wallet, bucket, need, now_ms, seed).await?;
     store.put_wallet(&group.group_id, wallet)?;
     Ok(())
@@ -189,7 +156,7 @@ async fn issue(
     wallet: &mut Wallet,
     bucket: TokenBucket,
     count: usize,
-    now_ms: u64,
+    _now_ms: u64,
     seed: &[u8; 32],
 ) -> Result<(), SdkError> {
     let count = count.min(bucket.batch_max());
@@ -246,18 +213,9 @@ async fn issue(
         group.te,
     )
     .map_err(|error| fail("internal", error.to_string()))?;
-    if bucket == TokenBucket::Attach {
-        wallet.last_attach_issue_ms = now_ms;
-    }
     for secret in secrets {
         let (te, bucket, input, output) = secret.to_parts();
-        list(wallet, bucket).push(TokenPart {
-            te,
-            bucket: bucket.code(),
-            input,
-            output,
-            issued_ms: now_ms,
-        });
+        list(wallet, bucket).push(TokenPart { te, bucket: bucket.code(), input, output });
     }
     Ok(())
 }
@@ -268,7 +226,6 @@ pub(crate) fn quota_view(group: &GroupRow, wallet: &Wallet, now_ms: u64) -> Quot
         post_spent: wallet.spent_post,
         commit_limit: limit_of(TokenBucket::Commit, group, now_ms),
         commit_spent: wallet.spent_commit,
-        attach_limit: limit_of(TokenBucket::Attach, group, now_ms),
         open_per_day: group.open_per_day,
         open_first_day: OPEN_PER_DAY_PLACEHOLDER.div_ceil(3),
     }
@@ -279,7 +236,6 @@ pub(crate) struct QuotaView {
     pub post_spent: u32,
     pub commit_limit: u32,
     pub commit_spent: u32,
-    pub attach_limit: u32,
     pub open_per_day: u32,
     pub open_first_day: u32,
 }

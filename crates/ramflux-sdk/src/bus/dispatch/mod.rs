@@ -24,6 +24,7 @@ pub(crate) mod deferred_attachment;
 pub mod device;
 pub mod grant_mcp;
 pub(crate) mod group;
+mod group_media;
 #[cfg(all(
     feature = "itest-memory-vault",
     ramflux_itest,

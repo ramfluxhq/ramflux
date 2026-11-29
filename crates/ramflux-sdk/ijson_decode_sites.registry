@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: BSD-3-Clause
 # path | enclosing fn | ordinal | class | admission provenance or exclusion reason
+crates/ramflux-sdk/src/attachment_send/group_bundle.rs | decode | 1 | A | strict=parse_i_json_secret; admission=AEAD-verified bounded private group metadata, bound to group post and envelope epoch
+crates/ramflux-sdk/src/attachment_send/group_bundle.rs | decode | 2 | A | strict=parse_i_json_secret; admission=MLS-authenticated bounded attachment locator
+crates/ramflux-sdk/src/attachment_send/group_import.rs | pin_for | 1 | A | strict=parse_i_json; admission=bounded authenticated native reader authority reply, source and generation checked against signed capability
+crates/ramflux-sdk/src/attachment_send/group_journal.rs | inputs | 1 | E | excluded=account-authorized local bus generated protobuf JSON, verified against sealed local group-owned references
 crates/ramflux-sdk/src/agent_record/edit.rs | record_completed | 1 | D | admitted-before-persist: the creation intent was validated by agent.create before the creation record stored it; not an ingress decoder
 crates/ramflux-sdk/src/agent_record/store.rs | load | 1 | D | admitted-before-persist: the agent record is written by this module through save after check_record; not an ingress decoder
 crates/ramflux-sdk/src/attachment_send/bus.rs | begin | 1 | E | excluded=local bus request body; SDK authorizes the account before any attachment admission

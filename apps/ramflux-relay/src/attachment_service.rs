@@ -118,8 +118,10 @@ pub(crate) fn serve_one(
     let identity = ramflux_node_core::parse_mesh_spiffe_uri(
         accepted.peer_spiffe_uri.as_deref().unwrap_or_default(),
     )?;
-    if identity.service_id != GATEWAY_SERVICE || identity.node_id != node {
-        anyhow::bail!("attachment surface requires the local gateway mTLS identity");
+    if !matches!(identity.service_id.as_str(), GATEWAY_SERVICE | "ramflux-router")
+        || identity.node_id != node
+    {
+        anyhow::bail!("attachment surface requires a local gateway or reader router identity");
     }
     let mut stream = accepted.stream;
     stream.sock.set_read_timeout(Some(REQUEST_BUDGET))?;
@@ -138,6 +140,18 @@ pub(crate) fn serve_one(
     }
     let mut reply = match ramflux_protocol::parse_i_json::<AttachmentMeshRequest>(&request.body) {
         Ok(parsed) => {
+            if identity.service_id == "ramflux-router"
+                && (parsed.requester.is_some()
+                    || ramflux_node_core::attachment_reader_source(&parsed.call).as_deref()
+                        != Ok(node))
+            {
+                return ramflux_transport::write_mesh_json_response(
+                    &mut stream,
+                    "200 OK",
+                    &refuse(CODE_NOT_GRANTEE),
+                )
+                .map_err(Into::into);
+            }
             let requester = parsed.requester.as_ref().map(owner_of);
             service.handle(requester.as_ref(), parsed.call, now())
         }
@@ -221,6 +235,26 @@ impl AttachmentService {
         now: u64,
     ) -> ServedReply {
         let registry = self.registry.with_deadline(Some(Instant::now() + REQUEST_BUDGET));
+        if let AttachmentCall::ReaderAuthority { capability } = &call {
+            let at = match ramflux_protocol::large_attachment::AttachmentRegistrationReceipt::signed_grant(&capability.0) {
+                Ok(grant) => grant.grant().issued_at,
+                Err(_) => return refuse(CODE_NOT_GRANTEE).into(),
+            };
+            let verified = ramflux_protocol::large_attachment::AttachmentRegistrationReceipt::decode_capability(
+                &capability.0, &self.source, self.generation, &self.signer.verifying_key().to_bytes(), at,
+            );
+            return match verified {
+                Ok((grant, _))
+                    if matches!(
+                        grant.grant().audience,
+                        ramflux_protocol::large_attachment::AttachmentAudience::OpaqueKey(_)
+                    ) && grant.grant().owner.home_node_id == self.home =>
+                {
+                    self.authority().into()
+                }
+                _ => refuse(CODE_NOT_GRANTEE).into(),
+            };
+        }
         if let AttachmentCall::Read {
             operation,
             capability,
@@ -253,6 +287,7 @@ impl AttachmentService {
         };
         match call {
             AttachmentCall::Authority => self.authority(),
+            AttachmentCall::ReaderAuthority { .. } => refuse(CODE_LAYOUT),
             AttachmentCall::AccountStatus => status::account(&registry, requester),
             AttachmentCall::UploadStatus {
                 upload_id,

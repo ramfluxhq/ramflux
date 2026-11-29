@@ -23,7 +23,9 @@ pub use retirement::{AttachmentRetirement, VerifiedAttachmentRetirement};
 pub use token::{AttachmentToken, VerifiedAttachmentToken};
 mod media;
 mod native;
-pub use media::{MediaKeySlot, MediaManifest, MediaRef, PeerMedia, QualifiedDevice, Thumbnail};
+pub use media::{
+    MediaAudience, MediaKeySlot, MediaManifest, MediaRef, PeerMedia, QualifiedDevice, Thumbnail,
+};
 pub use native::{ContentManifest, QualifiedOwner, VerifiedContentManifest};
 
 mod format;

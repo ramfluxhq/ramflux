@@ -236,17 +236,7 @@ impl Forwarder for LocalRouter<'_> {
         body: Vec<u8>,
         deadline: Instant,
     ) -> Result<Vec<u8>, RenewalRefusal> {
-        let tls = ramflux_transport::BoundedHttpTls::new(&self.0.tls, &self.0.server_name, None)
-            .map_err(transport)?;
-        ramflux_transport::bounded_http_post(ramflux_transport::BoundedHttpPost {
-            endpoint: &self.0.endpoint,
-            path,
-            body: &body,
-            tls: Some(&tls),
-            deadline,
-            max_bytes: MAX_BODY,
-        })
-        .map_err(transport)
+        router_post(self.0, path, body, deadline, MAX_BODY)
     }
 }
 
@@ -263,30 +253,82 @@ impl Forwarder for AdmittedPeer<'_> {
         body: Vec<u8>,
         deadline: Instant,
     ) -> Result<Vec<u8>, RenewalRefusal> {
-        let state = self.state.snapshot().map_err(transport)?;
-        let route = state.route(node).ok_or(RenewalRefusal::SourceUnknown)?;
-        crate::node_directory::sanction::check_peer(
+        peer_post(
+            self.state,
+            self.tls,
             node,
-            state.pinned_node_public_key(node).as_deref(),
-            "renewal",
-        )
-        .map_err(|_| RenewalRefusal::SourceUnknown)?;
-        let endpoint =
-            crate::peer_pin::checked_forward_endpoint_until(node, &route.endpoint, deadline)
-                .map_err(transport)?;
-        let ca = state.pinned_peer_ca_cert_pem(node).ok_or(RenewalRefusal::SourceUnknown)?;
-        let tls = ramflux_transport::BoundedHttpTls::new(self.tls, FEDERATION_SERVICE, Some(&[ca]))
-            .map_err(transport)?;
-        ramflux_transport::bounded_http_post(ramflux_transport::BoundedHttpPost {
-            endpoint: &endpoint,
             path,
-            body: &body,
-            tls: Some(&tls),
+            body,
             deadline,
-            max_bytes: MAX_BODY,
-        })
-        .map_err(transport)
+            ForwardLimits {
+                reply_bytes: MAX_BODY,
+                capability: ramflux_node_core::ATTACHMENT_RENEWAL_CAPABILITY,
+            },
+        )
     }
+}
+
+pub(super) struct ForwardLimits {
+    pub reply_bytes: usize,
+    pub capability: &'static str,
+}
+
+pub(super) fn peer_post(
+    state: &crate::SharedFederationTrustState,
+    tls: &ramflux_transport::MeshTlsConfig,
+    node: &str,
+    path: &str,
+    body: Vec<u8>,
+    deadline: Instant,
+    limits: ForwardLimits,
+) -> Result<Vec<u8>, RenewalRefusal> {
+    let state = state.snapshot().map_err(transport)?;
+    if !state.can_deliver_to(node, crate::now_unix_seconds().map_err(transport)?)
+        || !state.negotiated_capabilities(node).is_some_and(|caps| caps.contains(limits.capability))
+    {
+        return Err(RenewalRefusal::SourceUnknown);
+    }
+    let route = state.route(node).ok_or(RenewalRefusal::SourceUnknown)?;
+    crate::node_directory::sanction::check_peer(
+        node,
+        state.pinned_node_public_key(node).as_deref(),
+        "renewal",
+    )
+    .map_err(|_| RenewalRefusal::SourceUnknown)?;
+    let endpoint = crate::peer_pin::checked_forward_endpoint_until(node, &route.endpoint, deadline)
+        .map_err(transport)?;
+    let ca = state.pinned_peer_ca_cert_pem(node).ok_or(RenewalRefusal::SourceUnknown)?;
+    let tls = ramflux_transport::BoundedHttpTls::new(tls, FEDERATION_SERVICE, Some(&[ca]))
+        .map_err(transport)?;
+    ramflux_transport::bounded_http_post(ramflux_transport::BoundedHttpPost {
+        endpoint: &endpoint,
+        path,
+        body: &body,
+        tls: Some(&tls),
+        deadline,
+        max_bytes: limits.reply_bytes,
+    })
+    .map_err(transport)
+}
+
+pub(super) fn router_post(
+    router: &crate::RouterMeshClient,
+    path: &str,
+    body: Vec<u8>,
+    deadline: Instant,
+    reply_max: usize,
+) -> Result<Vec<u8>, RenewalRefusal> {
+    let tls = ramflux_transport::BoundedHttpTls::new(&router.tls, &router.server_name, None)
+        .map_err(transport)?;
+    ramflux_transport::bounded_http_post(ramflux_transport::BoundedHttpPost {
+        endpoint: &router.endpoint,
+        path,
+        body: &body,
+        tls: Some(&tls),
+        deadline,
+        max_bytes: reply_max,
+    })
+    .map_err(transport)
 }
 
 fn view_of(
