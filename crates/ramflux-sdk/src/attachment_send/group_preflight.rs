@@ -5,12 +5,13 @@
 
 use super::codes::{CODE_LAYOUT_INVALID, CODE_MANIFEST_TOO_LARGE, Refusal};
 use super::meta::{MAX_ATTACHMENTS, Row};
-use ramflux_protocol::large_attachment::{QualifiedOwner, SegmentLayout};
+use ramflux_protocol::large_attachment::{AttachmentAudience, AttachmentRegistrationReceipt,
+    QualifiedOwner, ScopedAttachmentGrant, SegmentLayout};
 
 pub(super) const BUNDLE_MAX: usize = 1 << 20;
 pub(super) const LOCATOR_MAX: usize = 32 << 10;
-// RFC2 framing, RFG2 opaque fields and signed receipt; owner/source bytes follow separately.
-const OPAQUE_CAPABILITY_FIXED_BYTES: usize = 425;
+// RFC2 magic, five u32 length prefixes and two fixed-size Ed25519 signatures.
+const CAPABILITY_FRAMING_BYTES: usize = 4 + 5 * 4 + 2 * 64;
 
 pub(super) fn measure(
     rows: &[Row],
@@ -31,7 +32,7 @@ pub(super) fn measure(
         &owner.device_id,
         &owner.home_node_id,
     )?;
-    let capability = OPAQUE_CAPABILITY_FIXED_BYTES + owner_len + source.len();
+    let capability = capability_len(owner, source)?;
     let caption_size =
         serde_json::to_vec(caption).map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?.len();
     let mut size = 1024_usize.saturating_add(caption_size);
@@ -67,4 +68,20 @@ pub(super) fn measure(
 
 fn encoded(bytes: usize) -> usize {
     bytes.saturating_mul(4).saturating_add(2) / 3
+}
+
+/// Measure canonical bodies with the native encoders. No measurement bytes are signed or sent.
+fn capability_len(owner: &QualifiedOwner, source: &str) -> Result<usize, Refusal> {
+    let grant = ScopedAttachmentGrant {
+        grant_id: [1; 32], reference_id: [1; 32], object_id: [1; 32], manifest_hash: [1; 32],
+        owner: owner.clone(), audience: AttachmentAudience::OpaqueKey(owner.signing_public_key),
+        epoch: 1, rights: 15, issued_at: 1, expires_at: 2,
+    };
+    let receipt = AttachmentRegistrationReceipt {
+        grant_hash: [1; 32], grant_epoch: 1, source_authority: source.to_owned(),
+        authority_generation: 1, expires_at: 2,
+    };
+    Ok(CAPABILITY_FRAMING_BYTES
+        + grant.canonical_bytes().map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?.len()
+        + receipt.canonical_bytes().map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?.len())
 }
