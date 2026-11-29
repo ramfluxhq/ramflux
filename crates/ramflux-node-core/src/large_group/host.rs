@@ -484,7 +484,7 @@ impl InviteSpec {
     }
 }
 
-fn log_view(row_key: &[u8], value: &[u8]) -> LgResult<LogView> {
+pub(super) fn log_view(row_key: &[u8], value: &[u8]) -> LgResult<LogView> {
     let seq_bytes: [u8; 8] =
         row_key.get(32..40).and_then(|bytes| bytes.try_into().ok()).ok_or(LgRefusal::Internal)?;
     let row = LogRow::decode(value)?;
@@ -634,7 +634,7 @@ impl Cx<'_> {
                     return Err(LgRefusal::Unauthorized);
                 }
                 self.admin_role(gid, &req.p)?.ok_or(LgRefusal::Unauthorized)?;
-                if !self.pset(gid, &req.p)?.is_some_and(|member| !member.leaving) {
+                if self.pset(gid, &req.p)?.is_none_or(|member| member.leaving) {
                     return Err(LgRefusal::Unauthorized);
                 }
                 head.require_active()?;

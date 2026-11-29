@@ -120,6 +120,7 @@ fn header(group: &GroupRow, kind: EnvKind, nonce: [u8; 16], lifecycle: Lifecycle
         blob_ref: None,
         welcome_ref: None,
         added_p: Vec::new(),
+        added_nonces: Vec::new(),
         removed: Vec::new(),
         join_pk_new: None,
         auth: EnvAuth::AdminSig([0; 64]),
@@ -304,9 +305,7 @@ impl GroupEngine<'_> {
         if super::own_control::has_outgoing(&store, &key)? {
             let events = super::apply::apply(&parts, &group_id, now_ms).await?;
             self.events.borrow_mut().extend(events);
-            return self
-                .forward_owner_command(method, body, operation_id, deadline_ms, now_ms)
-                .await;
+            return self.forward_owner_command(method, body, operation_id, deadline_ms, now_ms);
         }
         let existing = store.read::<Operation>(OPERATIONS, &key)?;
         if let Some(saved) = &existing {
@@ -339,9 +338,13 @@ impl GroupEngine<'_> {
                     || body.get("role").and_then(Value::as_str) == Some("admin")
                     || !group.admin;
                 if needs_owner && display::our_p(&group.owner_seed) != group.owner_p {
-                    return self
-                        .forward_owner_command(method, body, operation_id, deadline_ms, now_ms)
-                        .await;
+                    return self.forward_owner_command(
+                        method,
+                        body,
+                        operation_id,
+                        deadline_ms,
+                        now_ms,
+                    );
                 }
                 let mut row = new_operation(&group, method, fingerprint, previous, &attempt)?;
                 prepare(&parts, &group, &key, &mut row, body, now_ms)?;
@@ -657,7 +660,7 @@ fn record_refusal(
         _ => response.status.clone(),
     };
     operation.failure = Some(code.to_owned());
-    operation.failure_detail = detail.clone();
+    operation.failure_detail.clone_from(&detail);
     save(&pending, &key, operation)?;
     pending.remove(IN_FLIGHT, &group_id)?;
     pending.clear_outbox(&group_id)?;

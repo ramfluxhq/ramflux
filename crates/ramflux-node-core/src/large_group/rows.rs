@@ -261,11 +261,6 @@ impl HeadRow {
         let transfer_undo_role = dec.u8().map_err(bad)?;
         dec.finish().map_err(bad)?;
         Ok(Self {
-            authority_hash,
-            owner_p,
-            dissolved_seq,
-            closure,
-            transfer_undo_role,
             genesis,
             epoch,
             log_seq,
@@ -293,6 +288,11 @@ impl HeadRow {
             undo_removed,
             route_count,
             evals,
+            authority_hash,
+            owner_p,
+            dissolved_seq,
+            closure,
+            transfer_undo_role,
         })
     }
 }
@@ -349,40 +349,77 @@ impl LogRow {
 /// A pending join request (`lg_join`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JoinRow {
-    /// Host time the request was queued (expiry after 24 h).
     pub created_ms: u64,
-    /// `JoinKind::code()`.
     pub kind: u8,
-    /// `BLAKE3(join_pk)` the request was sealed to.
     pub join_pk_id: [u8; 32],
-    /// The `KeyPackage` bytes.
     pub key_package: Vec<u8>,
-    /// The HPKE blob (opaque to the host).
     pub sealed: Vec<u8>,
+    pub request_nonce: [u8; 16],
+    pub reply_hpke_pk: [u8; 32],
+    pub request_signature: [u8; 64],
+    pub request_hash: [u8; 32],
+    pub receipt: Option<Vec<u8>>,
+    pub notes: Vec<([u8; 16], Vec<u8>)>,
 }
-
 impl JoinRow {
     pub(super) fn encode(&self) -> Vec<u8> {
-        let mut enc = Enc::default();
-        enc.u64(self.created_ms)
+        let mut e = Enc::default();
+        e.u64(self.created_ms)
             .u8(self.kind)
             .fixed(&self.join_pk_id)
             .var(&self.key_package)
-            .var(&self.sealed);
-        enc.finish()
+            .var(&self.sealed)
+            .fixed(&self.request_nonce)
+            .fixed(&self.reply_hpke_pk)
+            .fixed(&self.request_signature)
+            .fixed(&self.request_hash)
+            .var(self.receipt.as_deref().unwrap_or_default())
+            .u8(u8::try_from(self.notes.len()).unwrap_or(u8::MAX));
+        for (id, note) in &self.notes {
+            e.fixed(id).var(note);
+        }
+        e.finish()
     }
-
     pub(super) fn decode(bytes: &[u8]) -> LgResult<Self> {
-        let mut dec = Dec::new(bytes);
-        let row = Self {
-            created_ms: dec.u64().map_err(bad)?,
-            kind: dec.u8().map_err(bad)?,
-            join_pk_id: dec.fixed().map_err(bad)?,
-            key_package: dec.var(MAX_JOIN_FIELD).map_err(bad)?.to_vec(),
-            sealed: dec.var(MAX_JOIN_FIELD).map_err(bad)?.to_vec(),
-        };
-        dec.finish().map_err(bad)?;
-        Ok(row)
+        let mut d = Dec::new(bytes);
+        let created_ms = d.u64().map_err(bad)?;
+        let kind = d.u8().map_err(bad)?;
+        let join_pk_id = d.fixed().map_err(bad)?;
+        let key_package = d.var(MAX_JOIN_FIELD).map_err(bad)?.to_vec();
+        let sealed = d.var(MAX_JOIN_FIELD).map_err(bad)?.to_vec();
+        let request_nonce = d.fixed().map_err(bad)?;
+        let reply_hpke_pk = d.fixed().map_err(bad)?;
+        let request_signature = d.fixed().map_err(bad)?;
+        let request_hash = d.fixed().map_err(bad)?;
+        let raw = d.var(2048).map_err(bad)?;
+        let receipt = if raw.is_empty() { None } else { Some(raw.to_vec()) };
+        let count = d.u8().map_err(bad)?;
+        if count > 4 {
+            return Err(super::refusal::LgRefusal::BadRequest);
+        }
+        let mut notes = Vec::new();
+        for _ in 0..count {
+            let id = d.fixed().map_err(bad)?;
+            let raw = d.var(65_536).map_err(bad)?;
+            if raw.len() != 65_536 {
+                return Err(super::refusal::LgRefusal::BadRequest);
+            }
+            notes.push((id, raw.to_vec()));
+        }
+        d.finish().map_err(bad)?;
+        Ok(Self {
+            created_ms,
+            kind,
+            join_pk_id,
+            key_package,
+            sealed,
+            request_nonce,
+            reply_hpke_pk,
+            request_signature,
+            request_hash,
+            receipt,
+            notes,
+        })
     }
 }
 

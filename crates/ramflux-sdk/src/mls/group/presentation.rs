@@ -31,6 +31,7 @@ pub(crate) struct WarningRow {
 pub(super) struct Publication {
     pub id: u64,
     pub event: GroupEvent,
+    pub identity: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -92,6 +93,24 @@ impl Store {
     }
 
     pub(super) fn queue_event(&self, group: &[u8; 32], event: GroupEvent) -> Result<(), SdkError> {
+        self.queue_event_identity(group, event, None)
+    }
+
+    pub(super) fn queue_event_named(
+        &self,
+        group: &[u8; 32],
+        event: GroupEvent,
+        identity: String,
+    ) -> Result<(), SdkError> {
+        self.queue_event_identity(group, event, Some(identity))
+    }
+
+    fn queue_event_identity(
+        &self,
+        group: &[u8; 32],
+        event: GroupEvent,
+        identity: Option<String>,
+    ) -> Result<(), SdkError> {
         let mut groups = self.publication_groups()?;
         if !groups.contains(group) {
             groups.push(*group);
@@ -106,7 +125,7 @@ impl Store {
             .unwrap_or(0)
             .checked_add(1)
             .ok_or_else(|| host::fail("internal", "group event sequence exhausted"))?;
-        rows.push(Publication { id, event });
+        rows.push(Publication { id, event, identity });
         self.write("rf/lg/event-sequence", group, &id)?;
         self.write(PUBLICATIONS, group, &rows)
     }

@@ -69,10 +69,25 @@ impl<'a> MutationIntent<'a> {
         Ok(Some(Live(id)))
     }
 
-    /// Only a send may resume a durable Pending row: its intent fingerprint has matched, and the
-    /// caller already holds the live entry, so no other execution of this key exists here.
+    /// Only explicitly receipt-backed commands resume a matched operation. The live guard
+    /// still serializes each key; their durable SDK state reconciles effects before resubmission.
     fn resumable(&self) -> bool {
-        self.method == "conversation.send"
+        self.method == "conversation.send" || self.group_receipt()
+    }
+    fn group_receipt(&self) -> bool {
+        matches!(
+            self.method,
+            "group.join"
+                | "group.join.cancel"
+                | "group.requests.decline"
+                | "group.role.set"
+                | "group.owner.transfer"
+                | "group.dissolve"
+        )
+    }
+    fn progressive(&self, body: &Value) -> bool {
+        matches!(self.method, "group.join" | "group.join.cancel")
+            && body.get("state").and_then(Value::as_str) == Some("pending")
     }
 
     pub(crate) fn lookup(&self, db: &AccountDb) -> Result<Option<Value>, SdkError> {
@@ -86,11 +101,19 @@ impl<'a> MutationIntent<'a> {
             {
                 Err(SdkError::ObjectErased)
             }
+            OperationLookup::Completed(body) if self.progressive(&body) => Ok(None),
             OperationLookup::Completed(body) => Ok(Some(body)),
             OperationLookup::Pending if self.resumable() => Ok(None),
             OperationLookup::Pending => {
                 Err(StorageError::OperationReconciliationRequired { key: key.to_owned() }.into())
             }
+            OperationLookup::Mismatch if self.group_receipt() => Err(SdkError::LocalBusRefused {
+                code: "operation_conflict".to_owned(),
+                message: "operation_id reused with different input".to_owned(),
+                body: Box::new(
+                    serde_json::json!({"reason_code":"operation_conflict","details":{}}),
+                ),
+            }),
             OperationLookup::Mismatch => Err(StorageError::EventIdConflict(key.to_owned()).into()),
         }
     }
@@ -98,10 +121,12 @@ impl<'a> MutationIntent<'a> {
         let (Some(key), Some(fingerprint)) = (self.key, self.fingerprint.as_deref()) else {
             return Ok(None);
         };
-        if self.resumable()
-            && matches!(db.lookup_operation(key, fingerprint)?, OperationLookup::Pending)
-        {
-            return Ok(None);
+        if self.resumable() {
+            match db.lookup_operation(key, fingerprint)? {
+                OperationLookup::Pending => return Ok(None),
+                OperationLookup::Completed(body) if self.progressive(&body) => return Ok(None),
+                _ => {}
+            }
         }
         db.reserve_operation(key, fingerprint, self.method).map_err(SdkError::from)
     }

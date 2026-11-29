@@ -193,15 +193,6 @@ impl GroupEngine<'_> {
         admin::approve(&parts, group_id, request_id, now_ms).await
     }
 
-    pub(crate) async fn decline(
-        &self,
-        group_id: &[u8; 32],
-        request_id: &str,
-    ) -> Result<(), SdkError> {
-        open_parts!(self, store, parts);
-        admin::decline(&parts, group_id, request_id).await
-    }
-
     async fn require_current(&self, group_id: &[u8; 32], now_ms: u64) -> Result<(), SdkError> {
         self.push_events(self.apply(group_id, now_ms).await?);
         let store = self.store_handle()?;

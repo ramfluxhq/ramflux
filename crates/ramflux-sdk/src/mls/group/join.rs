@@ -33,7 +33,7 @@ const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 const PENDING_CAP: usize = 100;
 const RETRY_AFTER_S: u64 = 10;
 
-fn hpke_config() -> HpkeConfig {
+pub(super) fn hpke_config() -> HpkeConfig {
     HpkeConfig(HpkeKemType::DhKem25519, HpkeKdfType::HkdfSha256, HpkeAeadType::AesGcm128)
 }
 
@@ -49,54 +49,8 @@ pub(crate) fn pending_outcome(row: &PendingRow) -> super::JoinOutcome {
     }
 }
 
-fn map_host(status: &str, leaf_cap: u32, retry_after_s: Option<u64>) -> super::JoinOutcome {
-    let code = status_code(status);
-    let params = match code {
-        "group_full" => json!({ "leaf_cap": leaf_cap }),
-        "rate_limited" => retry_params(retry_after_s),
-        "internal" => json!({ "host_code": status }),
-        _ => Value::Null,
-    };
-    let reason = if code == "join_key_stale" { "join_key_stale" } else { code };
-    refused(reason, params)
-}
-
-fn host_retry_after_s(retry_at_ms: Option<u64>, now_ms: u64) -> Option<u64> {
-    retry_at_ms.map(|at| at.saturating_sub(now_ms).div_ceil(1000))
-}
-
-fn host_refusal(status: &str, retry_at_ms: Option<u64>, now_ms: u64) -> super::JoinOutcome {
-    map_host(status, ramflux_crypto::large_group::LEAF_CAP, host_retry_after_s(retry_at_ms, now_ms))
-}
-
 fn retry_params(secs: Option<u64>) -> Value {
     secs.map_or(Value::Null, |retry| json!({ "retry_after_s": retry }))
-}
-
-fn reseal_cap(mapped: super::JoinOutcome) -> super::JoinOutcome {
-    if let super::JoinOutcome::Refused { reason, .. } = &mapped
-        && reason == "join_key_stale"
-    {
-        return refused("rate_limited", json!({ "retry_after_s": RETRY_AFTER_S }));
-    }
-    mapped
-}
-
-fn welcome_status(
-    reply: &crate::gateway::GroupHostReply,
-    row: &PendingRow,
-    now_ms: u64,
-) -> Option<super::JoinOutcome> {
-    if reply.status == "ok" {
-        return None;
-    }
-    if reply.status == "not_found" {
-        if row.expires_at <= now_ms {
-            return Some(refused("request_expired", json!({"expired_at": row.expires_at})));
-        }
-        return Some(pending_outcome(row));
-    }
-    Some(host_refusal(&reply.status, reply.retry_at_ms, now_ms))
 }
 
 struct IdentityMaterial {
@@ -355,6 +309,7 @@ async fn send_attempts(
     store: &Store,
     group: Option<&GroupRow>,
     now_ms: u64,
+    ticket: &mut PendingRow,
 ) -> Result<crate::gateway::GroupHostReply, SdkError> {
     let mut used = 0_u8;
     loop {
@@ -371,7 +326,11 @@ async fn send_attempts(
             auth: Vec::new(),
             join_pk_id,
             sealed,
+            request_nonce: ticket.request_nonce,
+            reply_hpke_pk: ramflux_crypto::X25519KeyPair::from_seed(ticket.reply_hpke_sk).public,
+            request_signature: [0; 64],
         };
+        request.sign(&group_id, &ticket.seed);
         if kind.token_bucket().is_some() {
             let bind = join_bind(&request);
             let group = group.ok_or_else(|| fail("not_member", "group"))?;
@@ -382,6 +341,12 @@ async fn send_attempts(
             request.auth = secret.bind(&bind).to_bytes().to_vec();
         } else {
             request.auth = auth_of(&join_pk_id);
+        }
+        ticket.last_submit_ms = now_ms;
+        ticket.request_hash = request.request_hash(&group_id);
+        ticket.submission = request.encode();
+        if !matches!(save_pending(store, ticket.clone())?, super::JoinOutcome::Pending { .. }) {
+            return Err(fail("rate_limited", "pending join capacity"));
         }
         let reply = post_join(
             endpoint,
@@ -416,15 +381,18 @@ async fn send_attempts(
 }
 
 fn save_pending(store: &Store, row: PendingRow) -> Result<super::JoinOutcome, SdkError> {
-    let mut rows = store.pending()?;
-    rows.retain(|item| item.group_id != row.group_id);
-    if rows.len() >= PENDING_CAP {
-        return Ok(refused("rate_limited", Value::Null));
-    }
-    let outcome = pending_outcome(&row);
-    rows.push(row);
-    store.put_pending(&rows)?;
-    Ok(outcome)
+    store.project(|pending| {
+        let mut rows = pending.pending()?;
+        rows.retain(|item| item.group_id != row.group_id);
+        if rows.len() >= PENDING_CAP {
+            return Ok(refused("rate_limited", Value::Null));
+        }
+        let outcome = pending_outcome(&row);
+        super::join_operation::bind_pending(pending, &row)?;
+        rows.push(row);
+        pending.put_pending(&rows)?;
+        Ok(outcome)
+    })
 }
 
 pub(crate) async fn join_invite(
@@ -449,11 +417,9 @@ pub(crate) async fn join_invite(
     }
     let existing =
         store.pending()?.into_iter().find(|row| row.link == link && row.group_id == parts.group_id);
-    if let Some(row) = existing {
-        if row.expires_at <= now_ms {
-            return Ok(refused("request_expired", json!({ "expired_at": row.expires_at })));
-        }
-        return Ok(pending_outcome(&row));
+    if let Some(mut row) = existing {
+        super::join_operation::attach(store, &mut row, link)?;
+        return save_pending(store, row);
     }
     if store.pending()?.len() >= PENDING_CAP {
         return Ok(refused("rate_limited", Value::Null));
@@ -485,6 +451,15 @@ pub(crate) async fn join_invite(
             &ack,
         ))
     };
+    let mut ticket = fresh_pending(
+        &minted,
+        parts.group_id,
+        parts.host_node_id.clone(),
+        link.to_owned(),
+        mention,
+        now_ms,
+    )?;
+    super::join_operation::attach(store, &mut ticket, link)?;
     let reply = match send_attempts(
         &parts.host_node_id,
         &root,
@@ -499,32 +474,23 @@ pub(crate) async fn join_invite(
         store,
         None,
         now_ms,
+        &mut ticket,
     )
     .await
     {
         Ok(reply) => reply,
-        Err(error) => return Ok(outcome_err(&error, "internal")),
+        Err(error) => {
+            return if store.pending()?.iter().any(|p| p.request_id == ticket.request_id) {
+                Ok(pending_outcome(&ticket))
+            } else {
+                Ok(outcome_err(&error, "internal"))
+            };
+        }
     };
     if reply.status != "ok" {
-        return Ok(reseal_cap(host_refusal(&reply.status, reply.retry_at_ms, now_ms)));
+        return Ok(pending_outcome(&ticket));
     }
-    let request_id = format!("{:016x}", u128::from_be_bytes(super::host::random_bytes::<16>()?));
-    save_pending(
-        store,
-        PendingRow {
-            request_id,
-            group_id: parts.group_id,
-            host_node_id: parts.host_node_id,
-            reason: "awaiting_member_online".to_owned(),
-            requested_at: now_ms,
-            expires_at: parts.expires_at.min(now_ms.saturating_add(DAY_MS)),
-            p: minted.p,
-            seed: minted.seed,
-            key_package: minted.key_package,
-            link: link.to_owned(),
-            mention_key: mention,
-        },
-    )
+    Ok(pending_outcome(&ticket))
 }
 
 fn mint_with_store(mls: &Mls<SqlMlsKv>, store: &Store) -> Result<Minted, SdkError> {
@@ -610,6 +576,14 @@ pub(crate) async fn join_member_kind(
             &ack,
         ))
     };
+    let mut ticket = fresh_pending(
+        &minted,
+        *group_id,
+        group.host_node_id.clone(),
+        String::new(),
+        mention,
+        now_ms,
+    )?;
     let reply = match send_attempts(
         &group.host_node_id,
         &root,
@@ -624,31 +598,23 @@ pub(crate) async fn join_member_kind(
         store,
         Some(&group),
         now_ms,
+        &mut ticket,
     )
     .await
     {
         Ok(reply) => reply,
-        Err(error) => return Ok(outcome_err(&error, "internal")),
+        Err(error) => {
+            return if store.pending()?.iter().any(|p| p.request_id == ticket.request_id) {
+                Ok(pending_outcome(&ticket))
+            } else {
+                Ok(outcome_err(&error, "internal"))
+            };
+        }
     };
     if reply.status != "ok" {
-        return Ok(host_refusal(&reply.status, reply.retry_at_ms, now_ms));
+        return Ok(pending_outcome(&ticket));
     }
-    save_pending(
-        store,
-        PendingRow {
-            request_id: format!("{:016x}", u128::from_be_bytes(super::host::random_bytes::<16>()?)),
-            group_id: *group_id,
-            host_node_id: group.host_node_id.clone(),
-            reason: "awaiting_member_online".to_owned(),
-            requested_at: now_ms,
-            expires_at: now_ms.saturating_add(DAY_MS),
-            p: minted.p,
-            seed: minted.seed,
-            key_package: minted.key_package,
-            link: String::new(),
-            mention_key: mention,
-        },
-    )
+    Ok(pending_outcome(&ticket))
 }
 
 pub(crate) async fn welcome_poll(
@@ -665,37 +631,16 @@ pub(crate) async fn welcome_poll(
         return Ok(refused("not_found", Value::Null));
     };
     let root = data_root(client)?;
-    let signed = ramflux_crypto::large_group::SignedReq::sign(
-        "welcome.get",
-        group_id,
-        &row.seed,
-        Vec::new(),
-    );
-    let reply =
-        ident_call(&row.host_node_id, &root, *group_id, "welcome.get", &signed.encode()).await?;
-    if let Some(outcome) = welcome_status(&reply, &row, now_ms) {
-        return Ok(outcome);
-    }
-    let bytes = reply_bytes(&reply)?;
+    let result = super::join_result::poll(client, store, &row, now_ms).await?;
+    let bytes = match result {
+        super::join_result::Poll::Pending => return Ok(pending_outcome(&row)),
+        super::join_result::Poll::Terminal(outcome) => return Ok(outcome),
+        super::join_result::Poll::Welcome(bytes) => bytes,
+    };
     let (mut group, commit_seq, blob_ref, total, size) =
         welcome_bootstrap(store, &row, &bytes, now_ms)?;
     let welcome = fetch_welcome(store, &group, &root, &row, blob_ref, total, size, now_ms).await?;
-    let read_body =
-        ramflux_crypto::large_group::ReadRequest { from_seq: commit_seq, limit: 1 }.encode();
-    let read = super::session::member_op(
-        &row.host_node_id,
-        super::session::MemberContext { root: &root, store },
-        *group_id,
-        "read",
-        &read_body,
-        || super::commit::open_frame(store, &group, &root, now_ms, &row.seed),
-    )
-    .await?;
-    if read.status != "ok" {
-        return Ok(host_refusal(&read.status, read.retry_at_ms, now_ms));
-    }
-    let page = ramflux_crypto::large_group::ReadReply::decode(&reply_bytes(&read)?)
-        .map_err(|error| fail("bad_request", error.to_string()))?;
+    let page = read_add_page(store, &group, &root, &row, commit_seq, now_ms).await?;
     let accepted = page
         .entries
         .iter()
@@ -703,7 +648,13 @@ pub(crate) async fn welcome_poll(
             entry.seq == commit_seq
                 && entry.envelope.header.kind == ramflux_crypto::large_group::EnvKind::Commit
                 && entry.envelope.header.welcome_ref == Some(blob_ref)
-                && entry.envelope.header.added_p.contains(&row.p)
+                && entry
+                    .envelope
+                    .header
+                    .added_p
+                    .iter()
+                    .zip(&entry.envelope.header.added_nonces)
+                    .any(|(p, nonce)| *p == row.p && *nonce == row.request_nonce)
         })
         .ok_or_else(|| fail("policy_rejected", "Welcome does not match its accepted Add"))?;
     let replacement_join_key = accepted.envelope.header.join_pk_new;
@@ -721,9 +672,7 @@ pub(crate) async fn welcome_poll(
     group.owner_p = authority.owner_p;
     group.authority_hash = authority.hash;
     group.ban_set_hash = accepted.envelope.header.ban_set_hash;
-    store.write("rf/lg/admin-chain", &group.group_id, &page.admin_chain)?;
     group.owner_seed = row.seed;
-    store.put_group(&group)?;
     let staged = mls.join_group(&welcome, &page.genesis).map_err(SdkError::from)?;
     let joined = staged.output();
     if joined.group_id != group_id.to_vec() {
@@ -750,15 +699,22 @@ pub(crate) async fn welcome_poll(
     group.join_sk = [0; 32];
     super::authority::verify_head(&group, accepted)?;
     let checkpoint = store.staging();
+    checkpoint.write("rf/lg/admin-chain", group_id, &page.admin_chain)?;
     checkpoint.write("rf/lg/head-cursor", group_id, &(accepted.seq, accepted.head))?;
+    checkpoint.write("rf/lg/admin-chain", group_id, &page.admin_chain)?;
     checkpoint.put_group_progress(&group)?;
     checkpoint.put_retired(group_id, &[])?;
     super::ban_policy::barrier(&checkpoint, group_id)?;
     super::roster::reset(&checkpoint, group_id)?;
-    let mut pending = store.pending()?;
-    pending.retain(|item| &item.group_id != group_id);
-    checkpoint.put_pending(&pending)?;
-    checkpoint.commit_staged(mls, group_id, staged)?;
+    client.account_db()?.join_write(|| {
+        super::join_result::finish(
+            client,
+            &checkpoint,
+            &row,
+            &super::JoinOutcome::Joined { group_id: *group_id },
+        )?;
+        checkpoint.commit_staged(mls, group_id, staged)
+    })?;
     Ok(super::JoinOutcome::Joined { group_id: *group_id })
 }
 
@@ -785,7 +741,9 @@ fn welcome_bootstrap(
     if genesis.group_id() != *group_id || genesis.host_node_id != row.host_node_id {
         return Err(fail("policy_rejected", "Welcome genesis binding"));
     }
-    let mut group = store.group(group_id)?.unwrap_or_else(|| placeholder_group(row, now_ms));
+    let existing = store.group(group_id)?;
+    let fresh = existing.is_none();
+    let mut group = existing.unwrap_or_else(|| placeholder_group(row, now_ms));
     group.genesis = bootstrap;
     group.token_root_pk = genesis.token_root_pk;
     group.te = te;
@@ -795,7 +753,9 @@ fn welcome_bootstrap(
     group.owner_seed = row.seed;
     group.mention_key = row.mention_key;
     group.admin = false;
-    store.put_group(&group)?;
+    if fresh {
+        store.put_group(&group)?;
+    }
     Ok((group, commit_seq, blob_ref, total, size))
 }
 
@@ -985,17 +945,14 @@ pub(super) fn prepare_device(
     if host.is_empty() || host.len() > 256 {
         return Err(fail("bad_request", "host node"));
     }
-    let held = store
-        .pending()?
-        .into_iter()
-        .find(|row| row.group_id == group_id && row.expires_at > now_ms);
+    let held = store.pending()?.into_iter().find(|row| row.group_id == group_id);
     let minted = if let Some(row) = &held {
         Minted { p: row.p, seed: row.seed, key_package: row.key_package.clone() }
     } else {
         mint_with_store(mls, store)?
     };
     let id = identity_of(client)?;
-    let mention_key = if let Some(row) = held {
+    let mention_key = if let Some(row) = &held {
         row.mention_key
     } else {
         store.group(&group_id)?.map_or_else(super::host::random_bytes, |row| Ok(row.mention_key))?
@@ -1013,68 +970,212 @@ pub(super) fn prepare_device(
     };
     let response = json!({ "p": b64(&minted.p), "key_package": b64(&minted.key_package),
         "roster": b64(&super::roster::raw(&entry)), "group_id": b64(&group_id) });
-    let outcome = save_pending(
-        store,
-        PendingRow {
-            request_id: format!("{:032x}", u128::from_be_bytes(super::host::random_bytes()?)),
-            group_id,
-            host_node_id: host.to_owned(),
-            reason: "awaiting_member_online".to_owned(),
-            requested_at: now_ms,
-            expires_at: now_ms.saturating_add(DAY_MS),
-            p: minted.p,
-            seed: minted.seed,
-            key_package: minted.key_package,
-            link: String::new(),
-            mention_key,
-        },
-    )?;
+    let ticket = if let Some(row) = held {
+        row
+    } else {
+        fresh_pending(&minted, group_id, host.to_owned(), String::new(), mention_key, now_ms)?
+    };
+    let outcome = save_pending(store, ticket)?;
+
     if let super::JoinOutcome::Refused { reason, .. } = outcome {
         return Err(fail("queue_full", reason));
     }
     Ok(response)
 }
 
-pub(super) async fn submit_device(
-    parts: &super::Parts<'_>,
+/// Source authorizes the own-device proof; the target then seals and signs its exact request.
+pub(super) fn prepare_device_proof(
     group: &GroupRow,
     key_package: &[u8],
     mut opened: OpenedRoster,
-    now_ms: u64,
-) -> Result<(), SdkError> {
+) -> Result<Value, SdkError> {
     roster_checks(&group.group_id, &opened, blake3::hash(&group.join_pk).as_bytes())?;
-    if ramflux_mls::key_package_signature_key(key_package)
-        .map_err(|error| fail("bad_request", error.to_string()))?
-        != opened.p
-    {
+    if ramflux_mls::key_package_signature_key(key_package).map_err(SdkError::from)? != opened.p {
         return Err(fail("policy_rejected", "device KeyPackage pseudonym"));
     }
     opened.member_proof = join_proof_sign(&group.owner_seed, &opened.p).to_vec();
-    let raw = super::roster::raw(&opened);
-    let plain_of = |public: &[u8; 32]| {
-        if public != &group.join_pk {
-            return Err(fail("rate_limited", "commit:10"));
+    Ok(
+        json!({"state":"needs_target_signature","group_id":b64(&group.group_id),"roster":b64(&super::roster::raw(&opened)),"join_pk":b64(&group.join_pk)}),
+    )
+}
+
+pub(super) fn sign_device_request(
+    client: &crate::RamfluxClient,
+    store: &Store,
+    gid: &[u8; 32],
+    join_pk: &[u8; 32],
+    raw: &[u8],
+) -> Result<Value, SdkError> {
+    let mut row = store
+        .pending()?
+        .into_iter()
+        .find(|r| r.group_id == *gid)
+        .ok_or_else(|| fail("request_not_found", "device preparation"))?;
+    let opened = parse_opened(raw)?;
+    let identity = identity_of(client)?;
+    if opened.p != row.p
+        || opened.credential != credential_bytes(&identity, &row.p)?
+        || opened.device_chain != identity.chain
+        || opened.mention_key != row.mention_key
+        || opened.role != super::host::ROLE_MEMBER
+        || opened.ai_flag != identity.ai_flag
+        || opened.member_proof.len() != 64
+    {
+        return Err(fail("policy_rejected", "device request changed target identity"));
+    }
+    roster_checks(gid, &opened, blake3::hash(join_pk).as_bytes())?;
+    let input_hash = *blake3::hash(raw).as_bytes();
+    if !row.submission.is_empty() {
+        if store.read::<[u8; 32]>("rf/lg/device-join-plaintext", gid)? != Some(input_hash) {
+            return Err(fail("operation_conflict", "device join input changed"));
         }
-        Ok(raw.clone())
+        return Ok(json!({"state":"signed","join_request":b64(&row.submission)}));
+    }
+    let mut request = JoinRequest {
+        kind: JoinKind::OwnDevice,
+        key_package: row.key_package.clone(),
+        auth: vec![0; 68],
+        join_pk_id: *blake3::hash(join_pk).as_bytes(),
+        sealed: seal(join_pk, raw)?,
+        request_nonce: row.request_nonce,
+        reply_hpke_pk: X25519KeyPair::from_seed(row.reply_hpke_sk).public,
+        request_signature: [0; 64],
     };
-    let reply = send_attempts(
+    request.sign(gid, &row.seed);
+    row.request_hash = request.request_hash(gid);
+    row.submission = request.encode();
+    let transaction = store.staging();
+    transaction.write("rf/lg/device-join-plaintext", gid, &input_hash)?;
+    save_pending(&transaction, row.clone())?;
+    transaction.commit_projection()?;
+    Ok(json!({"state":"signed","join_request":b64(&row.submission)}))
+}
+
+pub(super) async fn submit_signed_device(
+    parts: &super::Parts<'_>,
+    group: &GroupRow,
+    mut request: JoinRequest,
+    expected: &OpenedRoster,
+    now: u64,
+) -> Result<(), SdkError> {
+    let p = ramflux_mls::key_package_signature_key(&request.key_package).map_err(SdkError::from)?;
+    request
+        .verify(&group.group_id, &p)
+        .map_err(|_| fail("policy_rejected", "device request signature"))?;
+    if request.kind != JoinKind::OwnDevice
+        || request.join_pk_id != *blake3::hash(&group.join_pk).as_bytes()
+    {
+        return Err(fail("policy_rejected", "device request scope"));
+    }
+    let opened = parse_opened(&open_sealed(&group.join_sk, &request.sealed)?)?;
+    roster_checks(&group.group_id, &opened, &request.join_pk_id)?;
+    if opened.p != p
+        || opened.p != expected.p
+        || opened.credential != expected.credential
+        || opened.device_chain != expected.device_chain
+        || opened.mention_key != expected.mention_key
+        || opened.role != super::host::ROLE_MEMBER
+    {
+        return Err(fail("policy_rejected", "device sealed target identity"));
+    }
+    let proof: [u8; 64] = opened
+        .member_proof
+        .as_slice()
+        .try_into()
+        .map_err(|_| fail("policy_rejected", "device proof"))?;
+    ramflux_crypto::large_group::join_proof_verify(
+        &super::display::our_p(&group.owner_seed),
+        &p,
+        &proof,
+    )
+    .map_err(|_| fail("policy_rejected", "device source proof"))?;
+    let mut tokens =
+        take(parts.store, group, &parts.root, TokenBucket::Commit, 1, now, &group.owner_seed)
+            .await?;
+    request.auth = tokens
+        .pop()
+        .ok_or_else(|| fail("rate_limited", "commit"))?
+        .bind(&join_bind(&request))
+        .to_bytes()
+        .to_vec();
+    let reply = post_join(
         &group.host_node_id,
         &parts.root,
         group.group_id,
         true,
-        JoinKind::OwnDevice,
-        key_package,
-        |_| Vec::new(),
-        group.join_pk,
-        &plain_of,
+        &request.encode(),
         Some(&group.owner_seed),
         parts.store,
         Some(group),
-        now_ms,
+        now,
     )
     .await?;
     if reply.status != "ok" {
         return Err(fail(status_code(&reply.status), reply.status));
     }
     Ok(())
+}
+
+fn fresh_pending(
+    minted: &Minted,
+    group_id: [u8; 32],
+    host_node_id: String,
+    link: String,
+    mention_key: [u8; 32],
+    now: u64,
+) -> Result<PendingRow, SdkError> {
+    let request_id = format!("{:032x}", u128::from_be_bytes(super::host::random_bytes::<16>()?));
+    Ok(PendingRow {
+        request_id,
+        join_operations: Vec::new(),
+        cancel_operations: Vec::new(),
+        group_id,
+        host_node_id,
+        reason: "awaiting_member_online".to_owned(),
+        requested_at: now,
+        expires_at: now.saturating_add(DAY_MS),
+        p: minted.p,
+        seed: minted.seed,
+        key_package: minted.key_package.clone(),
+        link,
+        mention_key,
+        request_nonce: super::host::random_bytes()?,
+        reply_hpke_sk: super::host::random_bytes()?,
+        request_hash: [0; 32],
+        submission: Vec::new(),
+        last_submit_ms: now,
+        phase: super::store::JoinPhase::AwaitingResult,
+        cancel_id: None,
+        cancel_bytes: Vec::new(),
+        desired_reason: None,
+        verified_note_hash: None,
+        verified_set_hash: None,
+        verified_head_seq: None,
+    })
+}
+
+async fn read_add_page(
+    store: &Store,
+    group: &GroupRow,
+    root: &std::path::Path,
+    row: &PendingRow,
+    commit_seq: u64,
+    now_ms: u64,
+) -> Result<ramflux_crypto::large_group::ReadReply, SdkError> {
+    let read_body =
+        ramflux_crypto::large_group::ReadRequest { from_seq: commit_seq, limit: 1 }.encode();
+    let read = super::session::member_op(
+        &row.host_node_id,
+        super::session::MemberContext { root, store },
+        group.group_id,
+        "read",
+        &read_body,
+        || super::commit::open_frame(store, group, root, now_ms, &row.seed),
+    )
+    .await?;
+    if read.status != "ok" {
+        return Err(fail(status_code(&read.status), read.status));
+    }
+    ramflux_crypto::large_group::ReadReply::decode(&reply_bytes(&read)?)
+        .map_err(|error| fail("bad_request", error.to_string()))
 }

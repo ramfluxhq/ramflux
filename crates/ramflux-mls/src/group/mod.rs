@@ -591,7 +591,7 @@ impl<K: MlsKv> Mls<K> {
         group_id: Option<[u8; GROUP_ID_BYTES]>,
     ) -> Result<Staged<'_, K, CreateOutput>, MlsError> {
         let signer = LeafSigner::generate(self.crypto.crypto())?;
-        self.create_signed(kind, tier, binding, group_id, signer)
+        self.create_signed(kind, tier, binding, group_id, &signer)
     }
 
     /// Create a product group whose immutable genesis owner is its actual MLS signing leaf.
@@ -609,7 +609,7 @@ impl<K: MlsKv> Mls<K> {
             Some(tier),
             None,
             Some(group_id),
-            LeafSigner::from_secret(seed)?,
+            &LeafSigner::from_secret(seed)?,
         )
     }
 
@@ -619,7 +619,7 @@ impl<K: MlsKv> Mls<K> {
         tier: Option<Tier>,
         binding: Option<&RfConversation>,
         group_id: Option<[u8; GROUP_ID_BYTES]>,
-        signer: LeafSigner,
+        signer: &LeafSigner,
     ) -> Result<Staged<'_, K, CreateOutput>, MlsError> {
         let leaf_cap = match (kind.is_device_kind(), tier) {
             (true, None) => LEAF_CAP,
@@ -632,15 +632,15 @@ impl<K: MlsKv> Mls<K> {
             }
         };
         let op = self.begin()?;
-        let credential_with_key = self.credential_for(kind, &signer)?;
-        Self::store_signer(&op, &signer)?;
+        let credential_with_key = self.credential_for(kind, signer)?;
+        Self::store_signer(&op, signer)?;
         let group_id = match group_id {
             Some(id) => id.to_vec(),
             None => self.crypto.crypto().random_vec(GROUP_ID_BYTES).map_err(MlsError::mls)?,
         };
         let group = MlsGroup::new_with_group_id(
             &op.provider,
-            &signer,
+            signer,
             &config::create_config(kind, binding)?,
             GroupId::from_slice(&group_id),
             credential_with_key,

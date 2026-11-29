@@ -372,20 +372,20 @@ pub(super) fn evidence_for(
 /// Advisory only: this result never consumes a pending request or deletes a KeyPackage. The
 /// shared join state machine must durably reconcile its signed cancellation with Add's CAS.
 pub(super) fn verify_evidence(
-    store: &Store,
-    group: &GroupRow,
+    genesis: &[u8],
+    authority: &[Vec<u8>],
     evidence: &ramflux_crypto::large_group::BanEvidence,
     set: &ramflux_crypto::large_group::ActiveBanSet,
     poll_nonce: &[u8; 16],
     own_anchor: &str,
 ) -> Result<bool, SdkError> {
-    let genesis = ramflux_crypto::large_group::Genesis::decode(&group.genesis).map_err(reject)?;
-    set.verify(&genesis.host_head_pk, &group.group_id, poll_nonce).map_err(reject)?;
+    let installed = ramflux_crypto::large_group::Genesis::decode(genesis).map_err(reject)?;
+    set.verify(&installed.host_head_pk, &installed.group_id(), poll_nonce).map_err(reject)?;
     let record = Proof {
         receipt: host::b64(&evidence.receipt.encode().map_err(reject)?),
         credential_binding: host::b64(&evidence.credential_binding),
     };
-    let verified = record.verify(store, group)?;
+    let verified = record.verify_prefix(genesis, authority)?;
     Ok(verified.subject.anchor == own_anchor
         && verified.receipt.body.ban_log_seq <= set.head_seq
         && set.ids.binary_search(&verified.receipt.body.ban_id).is_ok())

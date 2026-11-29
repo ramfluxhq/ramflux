@@ -63,6 +63,20 @@ impl Proof {
     }
 
     pub(super) fn verify(&self, store: &Store, group: &GroupRow) -> Result<Verified, SdkError> {
+        let genesis = Genesis::decode(&group.genesis).map_err(reject)?;
+        if genesis.group_id() != group.group_id {
+            return Err(reject("ban proof genesis binding"));
+        }
+        let chain: Vec<Vec<u8>> =
+            store.read("rf/lg/admin-chain", &group.group_id)?.unwrap_or_default();
+        self.verify_prefix(&group.genesis, &chain)
+    }
+
+    pub(super) fn verify_prefix(
+        &self,
+        genesis: &[u8],
+        chain: &[Vec<u8>],
+    ) -> Result<Verified, SdkError> {
         if self.receipt.len() > 4 * ramflux_crypto::large_group::MAX_BAN_RECEIPT_BYTES.div_ceil(3)
             || self.credential_binding.len() > 4 * MAX_BAN_BINDING_BYTES.div_ceil(3)
         {
@@ -74,8 +88,9 @@ impl Proof {
             return Err(reject("ban binding bound"));
         }
         let receipt = BanReceipt::decode(&receipt_bytes).map_err(reject)?;
-        let genesis = Genesis::decode(&group.genesis).map_err(reject)?;
-        receipt.verify(&genesis.host_head_pk, &group.group_id).map_err(reject)?;
+        let installed = Genesis::decode(genesis).map_err(reject)?;
+        let group_id = installed.group_id();
+        receipt.verify(&installed.host_head_pk, &group_id).map_err(reject)?;
         let mut input = LgReader::new(&binding);
         if input.var(DOMAIN.len()).map_err(reject)? != DOMAIN {
             return Err(reject("ban binding domain"));
@@ -84,7 +99,7 @@ impl Proof {
             .map_err(reject)?;
         let join_pk_id = input.fixed().map_err(reject)?;
         let opened = join::parse_opened(input.var(MAX_BAN_BINDING_BYTES).map_err(reject)?)?;
-        join::roster_checks(&group.group_id, &opened, &join_pk_id)?;
+        join::roster_checks(&group_id, &opened, &join_pk_id)?;
         let by_p = input.fixed().map_err(reject)?;
         let appended = input.u64().map_err(reject)?;
         let envelope =
@@ -96,10 +111,8 @@ impl Proof {
         let EnvAuth::AdminSig(signature) = &header.auth else {
             return Err(reject("ban evidence signature"));
         };
-        let chain: Vec<Vec<u8>> =
-            store.read("rf/lg/admin-chain", &group.group_id)?.unwrap_or_default();
-        let authority = super::authority::state(group, &chain, Some(body.authority_hash))?;
-        if header.group_id != group.group_id
+        let authority = super::join_result::authority(genesis, chain, Some(body.authority_hash))?;
+        if header.group_id != group_id
             || header.post_id != body.ban_id
             || header.authority_hash != body.authority_hash
             || authority.role(&by_p) == host::ROLE_MEMBER

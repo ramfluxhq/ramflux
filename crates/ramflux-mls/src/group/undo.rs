@@ -121,7 +121,7 @@ impl<K: MlsKv> Mls<K> {
         for preimage in &mut checkpoint.rows {
             match preimage.value.take() {
                 Some(value) => {
-                    rows.put(&preimage.label, preimage.key.clone(), Zeroizing::new(value))?
+                    rows.put(&preimage.label, preimage.key.clone(), Zeroizing::new(value))?;
                 }
                 None => rows.delete(&preimage.label, preimage.key.clone())?,
             }

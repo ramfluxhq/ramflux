@@ -46,6 +46,11 @@ pub struct PendingJoin {
     pub requested_at: u64,
     /// Host expiry time of the queued request, in milliseconds.
     pub expires_at: u64,
+    pub request_nonce: [u8; 16],
+    pub reply_hpke_pk: [u8; 32],
+    pub request_signature: [u8; 64],
+    pub request_hash: [u8; 32],
+    pub receipt: Option<Vec<u8>>,
 }
 
 /// What `welcome.get` returns: where to pull the Welcome from.
@@ -99,12 +104,21 @@ impl LargeGroupHost {
             return Err(LgRefusal::SessionScope);
         }
         let p = key_package_signature_key(&req.key_package)?;
+        req.verify(gid, &p).map_err(|_| LgRefusal::Unauthorized)?;
         if !self.join_bucket_take(gid, now) {
             return Err(LgRefusal::JoinRateLimited);
         }
         self.settle(store, now, gid)?;
         self.run(store, now, |cx| {
             let mut head = cx.head(gid)?;
+            if let Some((_, saved)) = cx.find_join(gid, &p)? {
+                if saved.request_nonce == req.request_nonce
+                    && saved.request_hash == req.request_hash(gid)
+                {
+                    return Ok(queue_of(req.kind));
+                }
+                return Err(LgRefusal::OperationConflict);
+            }
             // An invite's row and proof come first (nothing is stored here, no use is counted
             // until the request is queued); only then may a stale key be answered with the
             // current one. A group id alone, a revoked, expired or used-up link learns no key.
@@ -149,6 +163,12 @@ impl LargeGroupHost {
                 join_pk_id: req.join_pk_id,
                 key_package: req.key_package.clone(),
                 sealed: req.sealed.clone(),
+                request_nonce: req.request_nonce,
+                reply_hpke_pk: req.reply_hpke_pk,
+                request_signature: req.request_signature,
+                request_hash: req.request_hash(gid),
+                receipt: None,
+                notes: Vec::new(),
             };
             cx.tx.put(LgTable::Join, &key(gid, &[&[queue], &p]), &row.encode())?;
             if queue == QUEUE_MEMBER {
@@ -180,89 +200,63 @@ impl LargeGroupHost {
             leaf.ok_or(LgRefusal::Unauthorized)?;
             let genesis = ramflux_crypto::large_group::Genesis::decode(&head.genesis)?;
             let outsider_allowed = !genesis.approval || cx.admin_role(&gid, &req.p)?.is_some();
+            if !req.body.is_empty() {
+                let p = req.body.as_slice().try_into().map_err(|_| LgRefusal::BadRequest)?;
+                let (k, mut row) = cx.find_join(&gid, &p)?.ok_or(LgRefusal::NotFound)?;
+                let queue = *k.get(32).ok_or(LgRefusal::Internal)?;
+                if queue == QUEUE_OUTSIDER && !outsider_allowed {
+                    return Err(LgRefusal::Forbidden);
+                }
+                cx.expire_join_row(&gid, &p, &mut row)?;
+                cx.tx.put(LgTable::Join, &k, &row.encode())?;
+                return Ok(vec![pending_view(p, queue, row)]);
+            }
             let mut found = Vec::new();
             for queue in [QUEUE_MEMBER, QUEUE_OUTSIDER] {
                 if queue == QUEUE_OUTSIDER && !outsider_allowed {
                     continue;
                 }
-                let prefix = key(&gid, &[&[queue]]);
-                for (row_key, value) in cx.tx.scan(LgTable::Join, &prefix, &prefix, PENDING_PAGE)? {
-                    let row = JoinRow::decode(&value)?;
-                    if super::check::join_expired(row.created_ms, cx.now) {
-                        continue;
-                    }
-                    let p: [u8; 32] = row_key
-                        .get(prefix.len()..)
-                        .and_then(|tail| tail.try_into().ok())
-                        .ok_or(LgRefusal::Internal)?;
-                    found.push(PendingJoin {
-                        p,
-                        queue,
-                        kind: row.kind,
-                        join_pk_id: row.join_pk_id,
-                        key_package: row.key_package,
-                        sealed: row.sealed,
-                        requested_at: row.created_ms,
-                        expires_at: row.created_ms.saturating_add(super::check::JOIN_TTL_MS),
-                    });
-                }
+                found.extend(cx.pending_page(&gid, queue)?);
             }
             Ok(found)
         })
     }
+}
 
-    /// `welcome.get`: a joiner (P-signed, op `welcome.get`, empty body) learns where its Welcome
-    /// is; the host finds it by `P` and nothing else is asked. The host counts the joiner as
-    /// served; the row and blob go once every joiner was served (after a short grace) or after 7
-    /// days.
-    ///
-    /// # Errors
-    /// `unauthorized`, `not_found`, `bad_request` (a body).
-    pub fn welcome_get(
-        &self,
-        store: &RouterRedbStore,
-        now: u64,
-        req: &SignedReq,
-    ) -> LgResult<WelcomeInfo> {
-        req.verify("welcome.get").map_err(|_| LgRefusal::Unauthorized)?;
-        if !req.body.is_empty() {
-            return Err(LgRefusal::BadRequest);
+impl Cx<'_> {
+    pub(super) fn welcome_info(&self, gid: &[u8; 32], p: &[u8; 32]) -> LgResult<WelcomeInfo> {
+        let index = self.tx.get(LgTable::Welcome, &welcome_index_key(gid, p))?;
+        let seq_bytes: [u8; 8] = index
+            .ok_or(LgRefusal::NotFound)?
+            .as_slice()
+            .try_into()
+            .map_err(|_| LgRefusal::Internal)?;
+        let welcome_key = welcome_row_key(gid, u64::from_be_bytes(seq_bytes));
+        let bytes = self.tx.get(LgTable::Welcome, &welcome_key)?.ok_or(LgRefusal::NotFound)?;
+        let mut row = WelcomeRow::decode(&bytes)?;
+        if !row.joiners.contains(p) {
+            return Err(LgRefusal::Unauthorized);
         }
-        let gid = req.gid;
-        self.run(store, now, |cx| {
-            let index = cx.tx.get(LgTable::Welcome, &welcome_index_key(&gid, &req.p))?;
-            let seq_bytes: [u8; 8] = index
-                .ok_or(LgRefusal::NotFound)?
-                .as_slice()
-                .try_into()
-                .map_err(|_| LgRefusal::Internal)?;
-            let welcome_key = welcome_row_key(&gid, u64::from_be_bytes(seq_bytes));
-            let bytes = cx.tx.get(LgTable::Welcome, &welcome_key)?.ok_or(LgRefusal::NotFound)?;
-            let mut row = WelcomeRow::decode(&bytes)?;
-            if !row.joiners.contains(&req.p) {
-                return Err(LgRefusal::Unauthorized);
+        if let Some(index) = row.remaining.iter().position(|candidate| candidate == p) {
+            row.remaining.swap_remove(index);
+            if row.remaining.is_empty() {
+                row.drained_ms = self.now;
             }
-            if let Some(index) = row.remaining.iter().position(|p| *p == req.p) {
-                row.remaining.swap_remove(index);
-                if row.remaining.is_empty() {
-                    row.drained_ms = cx.now;
-                }
-                cx.tx.put(LgTable::Welcome, &welcome_key, &row.encode())?;
-            }
-            let meta = cx
-                .tx
-                .get(LgTable::Blob, &key(&gid, &[&[2], &row.blob_ref]))?
-                .map(|bytes| BlobMeta::decode(&bytes))
-                .transpose()?
-                .ok_or(LgRefusal::NotFound)?;
-            Ok(WelcomeInfo {
-                commit_seq: u64::from_be_bytes(seq_bytes),
-                blob_ref: row.blob_ref,
-                total: meta.total,
-                bytes: meta.bytes,
-                genesis: cx.head(&gid)?.genesis,
-                te: cx.head(&gid)?.te,
-            })
+            self.tx.put(LgTable::Welcome, &welcome_key, &row.encode())?;
+        }
+        let meta = self
+            .tx
+            .get(LgTable::Blob, &key(gid, &[&[2], &row.blob_ref]))?
+            .map(|bytes| BlobMeta::decode(&bytes))
+            .transpose()?
+            .ok_or(LgRefusal::NotFound)?;
+        Ok(WelcomeInfo {
+            commit_seq: u64::from_be_bytes(seq_bytes),
+            blob_ref: row.blob_ref,
+            total: meta.total,
+            bytes: meta.bytes,
+            genesis: self.head(gid)?.genesis,
+            te: self.head(gid)?.te,
         })
     }
 }
@@ -377,6 +371,54 @@ impl Cx<'_> {
             }
         }
         Ok(())
+    }
+}
+
+fn pending_view(p: [u8; 32], queue: u8, row: JoinRow) -> PendingJoin {
+    PendingJoin {
+        p,
+        queue,
+        kind: row.kind,
+        join_pk_id: row.join_pk_id,
+        key_package: row.key_package,
+        sealed: row.sealed,
+        requested_at: row.created_ms,
+        expires_at: row.created_ms.saturating_add(super::check::JOIN_TTL_MS),
+        request_nonce: row.request_nonce,
+        reply_hpke_pk: row.reply_hpke_pk,
+        request_signature: row.request_signature,
+        request_hash: row.request_hash,
+        receipt: row.receipt,
+    }
+}
+impl Cx<'_> {
+    fn pending_page(&self, gid: &[u8; 32], queue: u8) -> LgResult<Vec<PendingJoin>> {
+        let prefix = key(gid, &[&[queue]]);
+        let mut start = prefix.clone();
+        let mut found = Vec::new();
+        for _ in 0..10 {
+            let rows = self.tx.scan(LgTable::Join, &prefix, &start, PENDING_PAGE)?;
+            let Some((last, _)) = rows.last() else {
+                break;
+            };
+            start.clone_from(last);
+            start.push(0);
+            for (k, bytes) in rows {
+                let row = JoinRow::decode(&bytes)?;
+                if row.receipt.is_some() || super::check::join_expired(row.created_ms, self.now) {
+                    continue;
+                }
+                let p = k
+                    .get(prefix.len()..)
+                    .and_then(|p| p.try_into().ok())
+                    .ok_or(LgRefusal::Internal)?;
+                found.push(pending_view(p, queue, row));
+                if found.len() >= PENDING_PAGE {
+                    return Ok(found);
+                }
+            }
+        }
+        Ok(found)
     }
 }
 

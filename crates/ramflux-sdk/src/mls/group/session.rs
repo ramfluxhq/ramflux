@@ -153,7 +153,7 @@ pub(crate) fn status_code(status: &str) -> &'static str {
         "role_unchanged" => "role_unchanged",
         "owner_must_transfer" => "owner_must_transfer",
         "forbidden" => "forbidden",
-        "limit" => "authority_limit",
+        "limit" | "authority_limit" => "authority_limit",
         "stale" => "stale",
         "not_owner" => "not_owner",
         "member_not_found" => "member_not_found",

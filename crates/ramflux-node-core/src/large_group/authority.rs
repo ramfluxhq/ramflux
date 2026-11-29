@@ -70,12 +70,12 @@ impl LargeGroupHost {
                 };
             }
             let signer = cx.admin_role(&gid, &request.p)?.ok_or(LgRefusal::Unauthorized)?;
-            if !cx.pset(&gid, &request.p)?.is_some_and(|member| !member.leaving) {
+            if cx.pset(&gid, &request.p)?.is_none_or(|member| member.leaving) {
                 return Err(LgRefusal::Unauthorized);
             }
             let mut head = cx.head(&gid)?;
             head.require_active()?;
-            cx.check_prefix(&gid, &head, env)?;
+            Cx::check_prefix(&gid, &head, env)?;
             if env.header.epoch != head.epoch {
                 return Err(LgRefusal::Stale { epoch: head.epoch });
             }
@@ -134,12 +134,7 @@ impl LargeGroupHost {
 }
 
 impl Cx<'_> {
-    pub(super) fn check_prefix(
-        &self,
-        gid: &[u8; 32],
-        head: &HeadRow,
-        env: &Envelope,
-    ) -> LgResult<()> {
+    pub(super) fn check_prefix(gid: &[u8; 32], head: &HeadRow, env: &Envelope) -> LgResult<()> {
         if env.header.authority_hash != head.authority_hash
             || env.header.ban_set_hash != self.ban_set_hash(gid)?
         {
