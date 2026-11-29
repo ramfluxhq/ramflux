@@ -6,13 +6,17 @@
 use super::super::*;
 
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct CallActionRekeyAck {
+pub struct CallActionSdp {
     #[prost(uint64, tag = "1")]
     pub generation: u64,
     #[prost(string, tag = "2")]
-    pub base_key: ::prost::alloc::string::String,
+    pub sdp_type: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub sdp: ::prost::alloc::string::String,
+    #[prost(string, tag = "4")]
+    pub fingerprint: ::prost::alloc::string::String,
 }
-impl serde::Serialize for CallActionRekeyAck {
+impl serde::Serialize for CallActionSdp {
     #[allow(deprecated)]
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
     where
@@ -23,34 +27,48 @@ impl serde::Serialize for CallActionRekeyAck {
         if self.generation != 0 {
             len += 1;
         }
-        if !self.base_key.is_empty() {
+        if !self.sdp_type.is_empty() {
+            len += 1;
+        }
+        if !self.sdp.is_empty() {
+            len += 1;
+        }
+        if !self.fingerprint.is_empty() {
             len += 1;
         }
         let mut struct_ser =
-            serializer.serialize_struct("ramflux.message.v1.CallActionRekeyAck", len)?;
+            serializer.serialize_struct("ramflux.message.v1.CallActionSdp", len)?;
         if self.generation != 0 {
             #[allow(clippy::needless_borrow)]
             #[allow(clippy::needless_borrows_for_generic_args)]
             struct_ser
                 .serialize_field("generation", ToString::to_string(&self.generation).as_str())?;
         }
-        if !self.base_key.is_empty() {
-            struct_ser.serialize_field("baseKey", &self.base_key)?;
+        if !self.sdp_type.is_empty() {
+            struct_ser.serialize_field("sdpType", &self.sdp_type)?;
+        }
+        if !self.sdp.is_empty() {
+            struct_ser.serialize_field("sdp", &self.sdp)?;
+        }
+        if !self.fingerprint.is_empty() {
+            struct_ser.serialize_field("fingerprint", &self.fingerprint)?;
         }
         struct_ser.end()
     }
 }
-impl<'de> serde::Deserialize<'de> for CallActionRekeyAck {
+impl<'de> serde::Deserialize<'de> for CallActionSdp {
     #[allow(deprecated)]
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        const FIELDS: &[&str] = &["generation", "base_key", "baseKey"];
+        const FIELDS: &[&str] = &["generation", "sdp_type", "sdpType", "sdp", "fingerprint"];
         #[allow(clippy::enum_variant_names)]
         enum GeneratedField {
             Generation,
-            BaseKey,
+            SdpType,
+            Sdp,
+            Fingerprint,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -73,7 +91,9 @@ impl<'de> serde::Deserialize<'de> for CallActionRekeyAck {
                     {
                         match value {
                             "generation" => Ok(GeneratedField::Generation),
-                            "baseKey" | "base_key" => Ok(GeneratedField::BaseKey),
+                            "sdpType" | "sdp_type" => Ok(GeneratedField::SdpType),
+                            "sdp" => Ok(GeneratedField::Sdp),
+                            "fingerprint" => Ok(GeneratedField::Fingerprint),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -83,16 +103,18 @@ impl<'de> serde::Deserialize<'de> for CallActionRekeyAck {
         }
         struct GeneratedVisitor;
         impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
-            type Value = CallActionRekeyAck;
+            type Value = CallActionSdp;
             fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("struct ramflux.message.v1.CallActionRekeyAck")
+                formatter.write_str("struct ramflux.message.v1.CallActionSdp")
             }
-            fn visit_map<V>(self, mut map_: V) -> std::result::Result<CallActionRekeyAck, V::Error>
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<CallActionSdp, V::Error>
             where
                 V: serde::de::MapAccess<'de>,
             {
                 let mut generation__ = None;
-                let mut base_key__ = None;
+                let mut sdp_type__ = None;
+                let mut sdp__ = None;
+                let mut fingerprint__ = None;
                 let mut seen_fields__ = std::collections::HashSet::new();
                 while let Some(k) = map_.next_key()? {
                     if !seen_fields__.insert(std::mem::discriminant(&k)) {
@@ -107,22 +129,36 @@ impl<'de> serde::Deserialize<'de> for CallActionRekeyAck {
                                 map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0,
                             );
                         }
-                        GeneratedField::BaseKey => {
-                            if base_key__.is_some() {
-                                return Err(serde::de::Error::duplicate_field("baseKey"));
+                        GeneratedField::SdpType => {
+                            if sdp_type__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("sdpType"));
                             }
-                            base_key__ = Some(map_.next_value()?);
+                            sdp_type__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Sdp => {
+                            if sdp__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("sdp"));
+                            }
+                            sdp__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Fingerprint => {
+                            if fingerprint__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("fingerprint"));
+                            }
+                            fingerprint__ = Some(map_.next_value()?);
                         }
                     }
                 }
-                Ok(CallActionRekeyAck {
+                Ok(CallActionSdp {
                     generation: generation__.unwrap_or_default(),
-                    base_key: base_key__.unwrap_or_default(),
+                    sdp_type: sdp_type__.unwrap_or_default(),
+                    sdp: sdp__.unwrap_or_default(),
+                    fingerprint: fingerprint__.unwrap_or_default(),
                 })
             }
         }
         deserializer.deserialize_struct(
-            "ramflux.message.v1.CallActionRekeyAck",
+            "ramflux.message.v1.CallActionSdp",
             FIELDS,
             GeneratedVisitor,
         )

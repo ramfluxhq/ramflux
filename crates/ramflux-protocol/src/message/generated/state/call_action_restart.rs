@@ -5,12 +5,12 @@
 #[allow(unused_imports)]
 use super::super::*;
 
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct CallActionReady {
-    #[prost(message, optional, tag = "1")]
-    pub consent: ::core::option::Option<VoiceLeaseConsent>,
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CallActionRestart {
+    #[prost(uint64, tag = "1")]
+    pub generation: u64,
 }
-impl serde::Serialize for CallActionReady {
+impl serde::Serialize for CallActionRestart {
     #[allow(deprecated)]
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
     where
@@ -18,27 +18,30 @@ impl serde::Serialize for CallActionReady {
     {
         use serde::ser::SerializeStruct;
         let mut len = 0;
-        if self.consent.is_some() {
+        if self.generation != 0 {
             len += 1;
         }
         let mut struct_ser =
-            serializer.serialize_struct("ramflux.message.v1.CallActionReady", len)?;
-        if let Some(v) = self.consent.as_ref() {
-            struct_ser.serialize_field("consent", v)?;
+            serializer.serialize_struct("ramflux.message.v1.CallActionRestart", len)?;
+        if self.generation != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser
+                .serialize_field("generation", ToString::to_string(&self.generation).as_str())?;
         }
         struct_ser.end()
     }
 }
-impl<'de> serde::Deserialize<'de> for CallActionReady {
+impl<'de> serde::Deserialize<'de> for CallActionRestart {
     #[allow(deprecated)]
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        const FIELDS: &[&str] = &["consent"];
+        const FIELDS: &[&str] = &["generation"];
         #[allow(clippy::enum_variant_names)]
         enum GeneratedField {
-            Consent,
+            Generation,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -60,7 +63,7 @@ impl<'de> serde::Deserialize<'de> for CallActionReady {
                         E: serde::de::Error,
                     {
                         match value {
-                            "consent" => Ok(GeneratedField::Consent),
+                            "generation" => Ok(GeneratedField::Generation),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -70,34 +73,36 @@ impl<'de> serde::Deserialize<'de> for CallActionReady {
         }
         struct GeneratedVisitor;
         impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
-            type Value = CallActionReady;
+            type Value = CallActionRestart;
             fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("struct ramflux.message.v1.CallActionReady")
+                formatter.write_str("struct ramflux.message.v1.CallActionRestart")
             }
-            fn visit_map<V>(self, mut map_: V) -> std::result::Result<CallActionReady, V::Error>
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<CallActionRestart, V::Error>
             where
                 V: serde::de::MapAccess<'de>,
             {
-                let mut consent__ = None;
+                let mut generation__ = None;
                 let mut seen_fields__ = std::collections::HashSet::new();
                 while let Some(k) = map_.next_key()? {
                     if !seen_fields__.insert(std::mem::discriminant(&k)) {
                         return Err(serde::de::Error::custom("duplicate ProtoJSON field or alias"));
                     }
                     match k {
-                        GeneratedField::Consent => {
-                            if consent__.is_some() {
-                                return Err(serde::de::Error::duplicate_field("consent"));
+                        GeneratedField::Generation => {
+                            if generation__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("generation"));
                             }
-                            consent__ = map_.next_value()?;
+                            generation__ = Some(
+                                map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0,
+                            );
                         }
                     }
                 }
-                Ok(CallActionReady { consent: consent__ })
+                Ok(CallActionRestart { generation: generation__.unwrap_or_default() })
             }
         }
         deserializer.deserialize_struct(
-            "ramflux.message.v1.CallActionReady",
+            "ramflux.message.v1.CallActionRestart",
             FIELDS,
             GeneratedVisitor,
         )

@@ -43,7 +43,7 @@ pub(super) fn prune(store: &Store, group: &mut GroupRow, now_ms: u64) -> Result<
         group.join_sk = [0; 32];
     }
     store.put_retired(&group.group_id, &retired)?;
-    store.put_group_merged(group)
+    store.put_group_progress(group)
 }
 
 pub(super) fn prepare(
@@ -137,5 +137,5 @@ fn install(
     }
     group.join_pk = public;
     group.join_sk = secret;
-    parts.store.put_group_merged(group)
+    parts.store.put_group_progress(group)
 }

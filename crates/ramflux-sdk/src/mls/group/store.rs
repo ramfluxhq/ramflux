@@ -287,10 +287,12 @@ impl Store {
 
     pub(crate) fn commit_staged<T>(
         &self,
+        mls: &ramflux_mls::Mls<crate::mls::SqlMlsKv>,
+        group_id: &[u8; 32],
         staged: ramflux_mls::Staged<'_, crate::mls::SqlMlsKv, T>,
     ) -> Result<T, SdkError> {
         let writes = self.take_writes();
-        staged
+        let output = staged
             .commit(move |tx| {
                 for write in writes {
                     let (sql, params) = match write {
@@ -312,7 +314,9 @@ impl Store {
                 }
                 Ok(())
             })
-            .map_err(super::host::kv_err)
+            .map_err(super::host::kv_err)?;
+        crate::mls::epoch_event::emit(group_id, mls);
+        Ok(output)
     }
 
     pub(crate) fn note_accepted(
@@ -345,8 +349,19 @@ impl Store {
         self.note_index(&row.group_id)
     }
 
-    /// Write `row`, keeping a higher `open_spent` already stored by `open_frame`.
-    pub(crate) fn put_group_merged(&self, row: &GroupRow) -> Result<(), SdkError> {
+    /// Write `row`, then tell call subscribers about the group before returning.
+    pub(crate) fn put_group_merged(
+        &self,
+        mls: &ramflux_mls::Mls<crate::mls::SqlMlsKv>,
+        row: &GroupRow,
+    ) -> Result<(), SdkError> {
+        self.put_group_progress(row)?;
+        crate::mls::epoch_event::emit(&row.group_id, mls);
+        Ok(())
+    }
+
+    /// Persist projections while preserving token spending. Staged writes notify after commit.
+    pub(crate) fn put_group_progress(&self, row: &GroupRow) -> Result<(), SdkError> {
         let mut row = row.clone();
         if let Some(fresh) = self.group(&row.group_id)?
             && fresh.open_spent > row.open_spent

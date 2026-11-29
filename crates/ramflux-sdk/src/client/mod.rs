@@ -138,6 +138,8 @@ pub struct RamfluxClient {
     /// The one in-process media session for this account writer. Boxed so an empty
     /// account does not carry the session in every moved client future.
     pub(crate) in_process_media: Option<Box<call::media_owner::OwnedMedia>>,
+    /// This account's voice peer connections. Not shared with other accounts.
+    pub(crate) voice: std::sync::Arc<call::voice_link::VoiceHub>,
     pub(crate) media_connection_generation: std::cell::RefCell<Option<String>>,
     pub(crate) media_reservation: call::media_owner::AudioReservation,
     // One account-owned plan crosses the synchronous receive transaction's commit boundary.
@@ -192,6 +194,7 @@ impl Default for RamfluxClient {
             media_ownership: crate::bus::protocol::MediaOwnership::External,
             media_ownership_bound: false,
             in_process_media: None,
+            voice: call::voice_link::VoiceHub::new(),
             media_reservation: std::cell::RefCell::default(),
             media_connection_generation: std::cell::RefCell::default(),
             voice_transition: std::cell::RefCell::new(None),

@@ -128,8 +128,16 @@ policies! {
     "call.media.open" => ("call", true, true, false, false),
     "call.media.set_muted" => ("call", true, true, false, false),
     "call.media.status" => ("call", true, true, false, false),
-    "call.media.session" => ("call", true, true, false, false),
+
     "call.reject" => ("call", true, true, false, false),
+
+    "call.transport.close" => ("call", true, false, false, false),
+
+
+    "call.transport.push_frame" => ("call", true, true, false, false),
+    "call.transport.push_pcm" => ("call", true, true, false, false),
+    "call.transport.status" => ("call", false, true, false, false),
+    "call.transport.take_pcm" => ("call", false, true, false, false),
     "card.session.dispose" => ("card", false, true, false, false),
     "card.session.event" => ("card", true, true, false, false),
     "card.session.open" => ("card", false, true, false, false),
@@ -314,8 +322,6 @@ policies! {
 // Search and daemon shutdown stay unavailable. Username methods and the
 // profile alias are executable. The master phrase is not a bus field.
 pub(super) const DENIED_METHODS: &[&str] = &[
-    // Generic media-key export is refused before admission, regardless of export permission.
-    "call.media.session",
     "daemon.stop",
     "search.cancel",
     "search.cursor.close",
@@ -347,7 +353,7 @@ pub(super) const CONTACT_VERIFY_CAS_RESPONSE_TYPE: &str =
     "ramflux.message.v1.ContactSafetyVerifyResult";
 /// blake3 of the generated message descriptor set.
 pub(super) const CONTACT_VERIFY_CAS_DESCRIPTOR: &str =
-    "955405e8b563f8b43d71e1e26784fdc41b6ccd2b9a0529c47e6ee2681a8d1f58";
+    "9da14bcf02083ee3ae3689f8798a5d16dc1301e67c5cab54e9e78ec0b44956e2";
 /// Immutable product commit whose tree contains this CAS policy and descriptor.
 pub(super) const CONTACT_VERIFY_CAS_PRODUCT_PIN: &str = "c9e4165492264d3ce9d89555ec69d589d0a796dc";
 

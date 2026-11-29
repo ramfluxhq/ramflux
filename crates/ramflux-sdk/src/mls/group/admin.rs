@@ -43,7 +43,7 @@ pub(crate) async fn leave(
     }
     let _ = stage_leave_proposal(parts, &group, now_ms).await;
     group.member = false;
-    parts.store.put_group_merged(&group)?;
+    parts.store.put_group_merged(parts.mls, &group)?;
     Ok(())
 }
 
@@ -136,7 +136,7 @@ pub(crate) async fn set_named(
         group.approval = approval;
     }
     group.log_seq = group.log_seq.max(seq);
-    parts.store.put_group_merged(&group)?;
+    parts.store.put_group_merged(parts.mls, &group)?;
     Ok(seq)
 }
 
@@ -389,7 +389,7 @@ pub(super) async fn remove_leaf(
     group.log_seq = group.log_seq.max(seq);
     drop_roster(parts, &group.group_id, &target)?;
     super::roster::prune(parts.store, &group.group_id, &[Removal { p: target, ground }])?;
-    parts.store.put_group_merged(group)?;
+    parts.store.put_group_merged(parts.mls, group)?;
     super::rotation::publish(parts, group, now_ms).await?;
     Ok(seq)
 }

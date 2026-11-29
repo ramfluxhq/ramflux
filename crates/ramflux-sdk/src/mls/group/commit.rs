@@ -498,6 +498,7 @@ pub(crate) fn merge_own(
             let merged = staged.commit_plain().map_err(kv_err)?;
             group.epoch = merged.epoch;
             group.last_commit_ms = now_ms;
+            crate::mls::epoch_event::emit(&group.group_id, parts.mls);
             Ok(())
         }
         Err(ramflux_mls::MlsError::NotFound(_)) => Ok(()),
@@ -592,7 +593,7 @@ pub(crate) async fn admit(
     }
     super::roster::activate(parts.store, &group.group_id, &[added_p])?;
     assign_added_leaves(parts, &group.group_id, &[added_p])?;
-    parts.store.put_group_merged(group)?;
+    parts.store.put_group_merged(parts.mls, group)?;
     super::rotation::publish(parts, group, now_ms).await?;
     super::roster::publish_snapshot(parts, group, now_ms).await?;
     Ok(receipt.log_seq)
@@ -670,7 +671,7 @@ pub(crate) async fn elect(
         admit(parts, group, &row.key_package, &opened, row.kind, row.join_pk_id, now_ms).await?;
         return Ok(());
     }
-    parts.store.put_group_merged(group)?;
+    parts.store.put_group_merged(parts.mls, group)?;
     Ok(())
 }
 

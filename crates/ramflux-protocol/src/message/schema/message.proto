@@ -528,23 +528,17 @@ message CallEndpoint {
   string device_id = 3;
 }
 message CallActionInvite {
-  string base_key = 1;
-  // Layer 6 (CALLS-VIDEO-V1): absent on voice-only invites.
+  reserved 1;
+  // Layer 6 (CALLS-VIDEO-V1): absent on voice-only invites. Call media keys are not on the wire.
   CallVideoOffer video_offer = 2;
 }
 message CallActionRinging {
 
 }
 message CallActionAnswer {
-  string base_key = 1;
+  reserved 1;
   // Layer 6 (CALLS-VIDEO-V1): an explicit decline is a selection with accepted = false.
   CallVideoSelection video_selection = 2;
-}
-message CallActionAck {
-  VoicePeerAllocation allocation = 1;
-}
-message CallActionReady {
-  VoiceLeaseConsent consent = 1;
 }
 message CallActionReject {
 
@@ -564,13 +558,20 @@ message CallActionFailed {
 message CallActionAnsweredElsewhere {
 
 }
-message CallActionRekey {
+message CallActionSdp {
   uint64 generation = 1;
-  string base_key = 2;
+  string sdp_type = 2;
+  string sdp = 3;
+  string fingerprint = 4;
 }
-message CallActionRekeyAck {
+message CallActionIce {
   uint64 generation = 1;
-  string base_key = 2;
+  string mid = 2;
+  uint32 mline_index = 3;
+  string candidate = 4;
+}
+message CallActionRestart {
+  uint64 generation = 1;
 }
 // Video offer carried in the caller's Invite; no key material (CALLS-VIDEO-V1).
 message CallVideoOffer {
@@ -591,31 +592,31 @@ message CallVideoSelection {
   uint32 packet_format = 6;
   bool receive_enabled = 7;
 }
-// Video track state. base_key is the sender's fresh 32-byte video base key, present only
-// on the first start (revision 1 onward while enabled); later state controls carry none.
+// Video track state. Media keys are derived from the DM exporter, never carried here.
 message CallActionVideoTrack {
   uint64 revision = 1;
   bool enabled = 2;
   uint32 max_rung = 3;
-  string base_key = 4;
+  reserved 4;
 }
 message CallAction {
+  // 4 and 5 were relay allocation ack and consent. 12 and 13 were per-call rekey.
+  reserved 4, 5, 12, 13;
   oneof value {
     CallActionInvite invite = 1;
     CallActionRinging ringing = 2;
     CallActionAnswer answer = 3;
-    CallActionAck ack = 4;
-    CallActionReady ready = 5;
     CallActionReject reject = 6;
     CallActionBusy busy = 7;
     CallActionHangup hangup = 8;
     CallActionTimeout timeout = 9;
     CallActionFailed failed = 10;
     CallActionAnsweredElsewhere answered_elsewhere = 11;
-    CallActionRekey rekey = 12;
-    CallActionRekeyAck rekey_ack = 13;
     // Layer 6 (CALLS-VIDEO-V1).
     CallActionVideoTrack video_track = 14;
+    CallActionSdp sdp = 15;
+    CallActionIce ice = 16;
+    CallActionRestart restart = 17;
   }
 }
 message CallControl {

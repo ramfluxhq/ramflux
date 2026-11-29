@@ -3,11 +3,8 @@
 
 //! RAM-only call secrets, endpoint selection and authenticated transition rules.
 use crate::SdkError;
-use ramflux_protocol::{
-    CallAction, CallControl, CallEndpoint, CallRow, VoiceAllocation, VoiceCallFailureReason,
-};
+use ramflux_protocol::{CallAction, CallControl, CallEndpoint, CallRow, VoiceCallFailureReason};
 use std::collections::BTreeMap;
-use zeroize::Zeroizing;
 
 #[derive(Clone, PartialEq)]
 struct PeerMedia {
@@ -31,20 +28,11 @@ pub(crate) struct LiveCall {
     pub callee: CallEndpoint,
     pub invited: Vec<CallEndpoint>,
     pub local: CallEndpoint,
-    pub send_key: Zeroizing<[u8; 32]>,
-    pub receive_key: Option<Zeroizing<[u8; 32]>>,
-    pub allocation: Option<VoiceAllocation>,
-    pub lease_offer: Option<ramflux_protocol::VoicePeerAllocation>,
-    pub lease_consent: Option<ramflux_protocol::VoiceLeaseConsent>,
-    pub next_lease_refresh: i64,
     pub retry_at: i64,
     pub retry_attempts: u32,
     pub release_until: u64,
-    pub media_taken: bool,
-    pub(crate) allocation_credentials: Option<[u8; 32]>,
     pub pending: Vec<CallControl>,
     media_loss: Option<(VoiceCallFailureReason, u64)>,
-    offer_keys: BTreeMap<CallEndpoint, Zeroizing<[u8; 32]>>,
     peer_keys: BTreeMap<CallEndpoint, String>,
     peer_media: BTreeMap<CallEndpoint, PeerMedia>,
     next_seq: u64,
@@ -65,8 +53,6 @@ pub(crate) struct LiveCall {
     pub(crate) video: super::video_signaling::VideoTrackPeer,
     /// Caller: the offer it attached. Callee: the offer received on its Invite.
     pub(crate) video_offer: Option<ramflux_protocol::VideoOffer>,
-    /// This device's video send key for the selected peer (memory only, never persisted).
-    pub(crate) video_send_key: Option<Zeroizing<[u8; 32]>>,
     #[cfg(feature = "test-support")]
     pub(crate) last_control_error: Option<String>,
 }
@@ -112,12 +98,6 @@ fn person_reason(current: Option<&str>, answered: bool, body: &CallAction) -> &'
 pub(super) fn invalid(message: &str) -> SdkError {
     SdkError::InboundRejected(format!("voice call: {message}"))
 }
-pub(super) fn decode_key(text: &str) -> Result<Zeroizing<[u8; 32]>, SdkError> {
-    let bytes = Zeroizing::new(
-        ramflux_protocol::decode_base64url(text).map_err(|_| invalid("invalid media key"))?,
-    );
-    Ok(Zeroizing::new(bytes.as_slice().try_into().map_err(|_| invalid("media key length"))?))
-}
 impl LiveCall {
     pub(crate) fn pin_peer(&mut self, peer: CallEndpoint, key: String) -> Result<(), SdkError> {
         if !ramflux_protocol::decode_base64url(&key).is_ok_and(|k| k.len() == 32)
@@ -149,17 +129,11 @@ impl LiveCall {
             return Err(invalid("too many callee devices"));
         }
         let callee = invited.first().cloned().ok_or_else(|| invalid("no callable peer device"))?;
-        let key = Zeroizing::new(ramflux_crypto::random_32()?);
-        let mut call = Self::new(id, conversation, (local.clone(), callee), local, key, now);
+        let mut call = Self::new(id, conversation, (local.clone(), callee), local, now);
         call.invited = invited;
         call.video_offer = video.then(|| super::video_signaling::offer(true));
         for peer in call.invited.clone() {
-            let key = Zeroizing::new(ramflux_crypto::random_32()?);
-            let body = CallAction::Invite {
-                base_key: ramflux_protocol::encode_base64url(key.as_ref()),
-                video_offer: call.video_offer.clone(),
-            };
-            call.offer_keys.insert(peer.clone(), key);
+            let body = CallAction::Invite { video_offer: call.video_offer.clone() };
             let mut control = call.control(body, now)?;
             control.callee = peer;
             call.pending.push(control);
@@ -171,7 +145,7 @@ impl LiveCall {
         local: CallEndpoint,
         now: i64,
     ) -> Result<Self, SdkError> {
-        let CallAction::Invite { base_key, video_offer } = &control.body else {
+        let CallAction::Invite { video_offer } = &control.body else {
             return Err(invalid("unknown call"));
         };
         if let Some(offer) = video_offer {
@@ -185,18 +159,15 @@ impl LiveCall {
         {
             return Err(invalid("invalid or expired invite"));
         }
-        let key = Zeroizing::new(ramflux_crypto::random_32()?);
         let mut call = Self::new(
             control.call_id.clone(),
             control.conversation_id.clone(),
             (control.caller.clone(), control.callee.clone()),
             local,
-            key,
             control.created_at,
         );
         call.ring_deadline = now.min(control.created_at).saturating_add(45);
         call.video_offer.clone_from(video_offer);
-        call.receive_key = Some(decode_key(base_key)?);
         call.seen.insert(control.sender.clone(), control.seq);
         call.call_ref.clone_from(&control.call_ref);
         call.call_start.clone_from(&control.call_start);
@@ -213,7 +184,6 @@ impl LiveCall {
         conversation: String,
         endpoints: (CallEndpoint, CallEndpoint),
         local: CallEndpoint,
-        key: Zeroizing<[u8; 32]>,
         now: i64,
     ) -> Self {
         let (origin, target) = endpoints;
@@ -242,23 +212,13 @@ impl LiveCall {
             callee: target,
             local,
             invited: Vec::new(),
-            send_key: key,
-            receive_key: None,
-            allocation: None,
-            lease_offer: None,
-            lease_consent: None,
-            next_lease_refresh: 0,
             retry_at: 0,
             retry_attempts: 0,
             release_until: 0,
-            media_taken: false,
-            allocation_credentials: None,
             pending: Vec::new(),
             media_loss: None,
-            offer_keys: BTreeMap::new(),
             video: super::video_signaling::VideoTrackPeer::default(),
             video_offer: None,
-            video_send_key: None,
             peer_keys: BTreeMap::new(),
             peer_media: BTreeMap::new(),
             next_seq: 1,
@@ -364,7 +324,7 @@ impl LiveCall {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub(crate) fn allow_media(&mut self) {
         let peers = if self.local == self.caller {
             self.invited.clone()
@@ -427,10 +387,7 @@ impl LiveCall {
         }
         let continue_action = matches!(
             body,
-            CallAction::Ack { .. }
-                | CallAction::Ready { .. }
-                | CallAction::Rekey { .. }
-                | CallAction::RekeyAck { .. }
+            CallAction::Sdp { .. } | CallAction::Ice { .. } | CallAction::Restart { .. }
         );
         !(continue_action && (!self.media_held || self.gateway_answered))
     }
@@ -482,18 +439,12 @@ impl LiveCall {
             None => None,
         };
         let accepted = video_selection.as_ref().is_some_and(|selection| selection.accepted);
-        let answer = self.control(
-            CallAction::Answer {
-                base_key: ramflux_protocol::encode_base64url(self.send_key.as_ref()),
-                video_selection,
-            },
-            now,
-        )?;
+        let answer = self.control(CallAction::Answer { video_selection }, now)?;
         self.pending.push(answer);
         if accepted {
             self.queue_video_track(now)?;
         }
-        self.set_state("connecting", now)?;
+        self.set_state("active", now)?;
         self.held_answer = HeldAnswer::None;
         Ok(())
     }
@@ -502,15 +453,8 @@ impl LiveCall {
     /// settled and accepted. Never called for a declined selection.
     fn queue_video_track(&mut self, now: i64) -> Result<(), SdkError> {
         let offer = self.video_offer.clone().ok_or_else(|| invalid("video track without offer"))?;
-        let key = super::video_signaling::fresh_key()?;
-        let body = super::video_signaling::initial_track(offer.max_rung, &key);
+        let body = super::video_signaling::initial_track(offer.max_rung);
         self.video.negotiate(true);
-        tracing::info!(
-            call_id = %self.row.call_id,
-            key_commit = %super::video_signaling::key_commit(&key),
-            "video send key queued for the selected peer"
-        );
-        self.video_send_key = Some(key);
         let control = self.control(body, now)?;
         self.pending.push(control);
         Ok(())
@@ -533,12 +477,7 @@ impl LiveCall {
         Ok(())
     }
 
-    fn apply_answer(
-        &mut self,
-        control: &CallControl,
-        base_key: &str,
-        now: i64,
-    ) -> Result<bool, SdkError> {
+    fn apply_answer(&mut self, control: &CallControl, now: i64) -> Result<bool, SdkError> {
         if self.expired(now) {
             self.expire(now)?;
             return Ok(false);
@@ -550,14 +489,8 @@ impl LiveCall {
             // The first answer already queued an authenticated terminal notice for siblings.
             return Ok(false);
         }
-        self.receive_key = Some(decode_key(base_key)?);
-        self.send_key = self
-            .offer_keys
-            .remove(&control.callee)
-            .ok_or_else(|| invalid("answer has no fresh offer key"))?;
-        self.offer_keys.clear();
         self.select_callee(control.callee.clone());
-        self.set_state("connecting", now)?;
+        self.set_state("active", now)?;
         for loser in
             self.invited.clone().into_iter().filter(|peer| peer != &self.callee).collect::<Vec<_>>()
         {
@@ -595,27 +528,16 @@ impl LiveCall {
         self.seen.insert(c.sender.clone(), c.seq);
         match &c.body {
             CallAction::Ringing if self.row.state == "outgoing_ringing" => {}
-            CallAction::Answer { base_key, video_selection } if self.local == self.caller => {
+            CallAction::Answer { video_selection } if self.local == self.caller => {
                 // Only the selecting answer may settle video; a sibling's answer must not.
                 if self.row.state == "outgoing_ringing" {
                     self.negotiate_video(video_selection.as_ref())?;
                 }
-                let selected = self.apply_answer(c, base_key, now)?;
+                let selected = self.apply_answer(c, now)?;
                 if selected && self.video.is_negotiated() {
                     self.queue_video_track(now)?;
                 }
                 return Ok(selected);
-            }
-            CallAction::Ack { allocation }
-                if self.local == self.callee
-                    && matches!(self.row.state.as_str(), "connecting" | "active") =>
-            {
-                self.acknowledge_offer(allocation, now)?;
-            }
-            CallAction::Ready { consent }
-                if self.local == self.caller && self.row.state == "active" =>
-            {
-                self.remember_consent(consent)?;
             }
             CallAction::AnsweredElsewhere if self.local == self.callee => {
                 self.finish("answered_elsewhere", c.created_at)?;
@@ -655,14 +577,30 @@ impl LiveCall {
                 };
                 self.finish(reason, c.created_at)?;
             }
-            CallAction::VideoTrack { revision, max_rung, base_key, .. }
+            CallAction::VideoTrack { revision, max_rung, .. }
                 if matches!(self.row.state.as_str(), "connecting" | "active") =>
             {
                 let peer = if self.local == self.caller { &self.callee } else { &self.caller };
                 if &c.sender != peer {
                     return Err(invalid("video track from a device that is not selected"));
                 }
-                self.video.admit(*revision, *max_rung, base_key.as_deref())?;
+                self.video.admit(*revision, *max_rung)?;
+            }
+            CallAction::Sdp { generation, .. }
+            | CallAction::Ice { generation, .. }
+            | CallAction::Restart { generation }
+                if matches!(self.row.state.as_str(), "connecting" | "active") =>
+            {
+                ramflux_protocol::check_media_control(&c.body).map_err(invalid)?;
+                let current = self.row.media_generation;
+                let restart = matches!(c.body, CallAction::Restart { .. });
+                let expected = if restart { current.saturating_add(1) } else { current };
+                if *generation != expected {
+                    return Ok(false);
+                }
+                if restart {
+                    self.row.media_generation = expected;
+                }
             }
             _ => return Err(invalid("control invalid for current state")),
         }
@@ -749,30 +687,16 @@ impl LiveCall {
             }
             return Ok(false);
         }
-        if self.row.state == "active"
-            && self.allocation.as_ref().is_some_and(|a| a.expires_at <= now.unsigned_abs())
-        {
-            self.fail(VoiceCallFailureReason::MediaLeaseExpired, now)?;
-            return Ok(true);
-        }
         Ok(false)
     }
-    pub(crate) fn lease_refused(
+    pub(crate) fn relay_unavailable(
         &mut self,
         reason: VoiceCallFailureReason,
         now: i64,
     ) -> Result<(), SdkError> {
         if self.row.state == "active" && reason == VoiceCallFailureReason::RelayUnavailable {
             if self.media_loss.is_none() {
-                let deadline =
-                    self.allocation.as_ref().map_or(now.unsigned_abs(), |a| a.expires_at);
-                self.media_loss = Some((reason, deadline));
-                self.allocation = None;
-                self.send_key = Zeroizing::new([0; 32]);
-                self.receive_key = None;
-                self.lease_offer = None;
-                self.lease_consent = None;
-                self.next_lease_refresh = i64::MAX;
+                self.media_loss = Some((reason, now.unsigned_abs().saturating_add(10)));
             }
             self.expire_media(now)?;
             Ok(())
@@ -851,14 +775,7 @@ impl LiveCall {
                     | CallAction::AnsweredElsewhere
             )
         });
-        self.next_lease_refresh = 0;
-        self.offer_keys.clear();
-        self.send_key = Zeroizing::new([0; 32]);
-        self.receive_key = None;
-        self.release_until = self.allocation.as_ref().map_or(0, |a| a.expires_at);
-        self.allocation = None;
-        self.lease_offer = None;
-        self.lease_consent = None;
+        self.release_until = 0;
         self.media_loss = None;
         Ok(())
     }
@@ -901,10 +818,7 @@ mod resolution_gate {
             sender: caller,
             seq: 1,
             created_at: now,
-            body: ramflux_protocol::CallAction::Invite {
-                base_key: ramflux_protocol::encode_base64url([7_u8; 32]),
-                video_offer: None,
-            },
+            body: ramflux_protocol::CallAction::Invite { video_offer: None },
             call_ref,
             signature: String::new(),
         }

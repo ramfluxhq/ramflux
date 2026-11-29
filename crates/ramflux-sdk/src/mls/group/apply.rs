@@ -50,7 +50,7 @@ pub(crate) async fn apply(
             }
             group.applied_seq = entry.seq;
             group.log_seq = page.last_seq;
-            parts.store.put_group_merged(&group)?;
+            parts.store.put_group_progress(&group)?;
             if entry.envelope.header.kind == EnvKind::Commit {
                 tracing::debug!(
                     log_seq = entry.seq,
@@ -74,7 +74,7 @@ pub(crate) async fn apply(
         group.leaf_count =
             u32::try_from(status.leaves).map_err(|_| fail("internal", "leaf count"))?;
     }
-    parts.store.put_group_merged(&group)?;
+    parts.store.put_group_progress(&group)?;
     // Replaying a backlog must never produce commits or application posts.
     if group.applied_seq < group.log_seq || group.removed {
         return Ok(events);
@@ -97,7 +97,7 @@ async fn retry_entry(
             && parse_void_payload(&row.envelope.payload).ok() == Some(entry.seq)
     }) {
         group.applied_seq = entry.seq;
-        parts.store.put_group_merged(group)?;
+        parts.store.put_group_progress(group)?;
         return Ok(());
     }
     let mut refetched = retry
@@ -119,7 +119,7 @@ async fn retry_entry(
         parts.store.write("rf/lg/rejected-commit", &group.group_id, &rejected)?;
         group.log_seq = retry_head;
         commit::push_warning(group, "head_commit_rejected");
-        parts.store.put_group_merged(group)?;
+        parts.store.put_group_progress(group)?;
         if gate
             && rejected.is_some_and(|(_, since)| now_ms.saturating_sub(since) < 24 * 60 * 60 * 1000)
         {
@@ -161,13 +161,13 @@ pub(crate) async fn maintain(
     group.te = dec.u32().map_err(|error| fail("bad_request", error.to_string()))?;
     if epoch != group.epoch || log_seq != group.applied_seq {
         group.log_seq = log_seq;
-        parts.store.put_group_merged(&group)?;
+        parts.store.put_group_progress(&group)?;
         return Ok(());
     }
     if let Err(error) = resubmit(parts, &mut group, now_ms).await
         && !soft(&error)
     {
-        parts.store.put_group_merged(&group)?;
+        parts.store.put_group_merged(parts.mls, &group)?;
         return Err(error);
     }
     if parts.store.outbox(&group.group_id)?.is_some() {
@@ -189,10 +189,10 @@ pub(crate) async fn maintain(
     if let Err(error) = commit::elect(parts, &mut group, now_ms).await
         && !soft(&error)
     {
-        parts.store.put_group_merged(&group)?;
+        parts.store.put_group_merged(parts.mls, &group)?;
         return Err(error);
     }
-    parts.store.put_group_merged(&group)?;
+    parts.store.put_group_progress(&group)?;
     super::rotation::publish(parts, &mut group, now_ms).await?;
     super::display::flush_pending(parts, group_id, now_ms).await;
     Ok(())
@@ -328,8 +328,8 @@ fn apply_one(
                     }
                     group.applied_seq = entry.seq;
                     group.log_seq = group.log_seq.max(entry.seq);
-                    pending.put_group_merged(group)?;
-                    pending.commit_staged(staged)?;
+                    pending.put_group_progress(group)?;
+                    pending.commit_staged(parts.mls, &group.group_id, staged)?;
                     if header.kind == EnvKind::Commit && !group.removed {
                         commit::assign_added_leaves(parts, &group.group_id, &header.added_p)?;
                     }
@@ -361,7 +361,7 @@ fn apply_own(
         group.applied_seq = entry.seq;
         group.log_seq = group.log_seq.max(entry.seq);
         note_sent(parts, group, header.post_id, entry.seq, entry.appended_at_ms)?;
-        parts.store.put_group_merged(group)?;
+        parts.store.put_group_progress(group)?;
         return Ok(true);
     }
     if let Some(out) = parts.store.outbox(&group.group_id)? {
@@ -377,14 +377,14 @@ fn apply_own(
                 group.epoch = staged.output().epoch;
                 group.last_commit_ms = now_ms;
                 project_commit(&projected, group, entry, now_ms, events)?;
-                pending.put_group_merged(group)?;
-                pending.commit_staged(staged)?;
+                pending.put_group_progress(group)?;
+                pending.commit_staged(parts.mls, &group.group_id, staged)?;
             } else {
-                pending.put_group_merged(group)?;
+                pending.put_group_progress(group)?;
                 // No MLS receive state changes for already sealed own applications.
                 parts.store.clear_outbox(&group.group_id)?;
                 note_sent(parts, group, header.post_id, entry.seq, entry.appended_at_ms)?;
-                parts.store.put_group_merged(group)?;
+                parts.store.put_group_progress(group)?;
             }
             return Ok(true);
         }

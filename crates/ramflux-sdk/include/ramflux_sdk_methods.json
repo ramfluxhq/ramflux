@@ -893,10 +893,10 @@
       "show_once": false
     },
     {
-      "bridge_allowed": false,
+      "bridge_allowed": true,
       "capability": "call",
       "key_export": false,
-      "name": "call.media.session",
+      "name": "call.reject",
       "secret_input": true,
       "secret_output": true,
       "show_once": false
@@ -905,8 +905,44 @@
       "bridge_allowed": true,
       "capability": "call",
       "key_export": false,
-      "name": "call.reject",
+      "name": "call.transport.close",
       "secret_input": true,
+      "secret_output": false,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "call",
+      "key_export": false,
+      "name": "call.transport.push_frame",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "call",
+      "key_export": false,
+      "name": "call.transport.push_pcm",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "call",
+      "key_export": false,
+      "name": "call.transport.status",
+      "secret_input": false,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "call",
+      "key_export": false,
+      "name": "call.transport.take_pcm",
+      "secret_input": false,
       "secret_output": true,
       "show_once": false
     },
@@ -1167,7 +1203,7 @@
       "capability": "contact.verify.cas",
       "contract": "CONTACT-VERIFY-CAS-01",
       "key_export": false,
-      "message_descriptor_blake3": "955405e8b563f8b43d71e1e26784fdc41b6ccd2b9a0529c47e6ee2681a8d1f58",
+      "message_descriptor_blake3": "9da14bcf02083ee3ae3689f8798a5d16dc1301e67c5cab54e9e78ec0b44956e2",
       "name": "contact.verify",
       "product_pin": "c9e4165492264d3ce9d89555ec69d589d0a796dc",
       "request_type": "ramflux.message.v1.ContactSafetyVerifyRequest",

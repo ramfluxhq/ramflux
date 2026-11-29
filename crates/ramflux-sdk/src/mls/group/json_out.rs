@@ -460,7 +460,7 @@ async fn seed_owner(
     super::roster::activate(&store, group_id, &[opened.p])?;
     super::commit::assign_added_leaves(&parts, group_id, &[opened.p])?;
     group.log_seq = seq;
-    store.put_group_merged(&group)
+    store.put_group_progress(&group)
 }
 
 fn invite_value(invite: &super::InviteRecord, list: bool) -> Value {

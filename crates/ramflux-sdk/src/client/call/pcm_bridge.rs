@@ -21,8 +21,6 @@
 //! stays safe because every shared field is an atomic.
 
 use crate::client::call::media_contract::PCM_FRAME_SAMPLES;
-use ramflux_media::codec::Frame;
-use ramflux_media::{Capture, Playback};
 use std::sync::atomic::{AtomicBool, AtomicI16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -345,14 +343,6 @@ pub(crate) fn bind_client(token: u64, client: u64) -> bool {
     true
 }
 
-/// Open or close the callbacks for `token` from the engine's authority and OS gate.
-pub(crate) fn set_open(token: u64, open: bool) {
-    let _control = control();
-    if SLOT.published.load(Ordering::SeqCst) && SLOT.token.load(Ordering::SeqCst) == token {
-        SLOT.open.store(open, Ordering::SeqCst);
-    }
-}
-
 /// Unpublish first: no new callback passes after this returns. Then remember the token.
 pub(crate) fn retire(token: u64) {
     let _control = control();
@@ -389,41 +379,27 @@ pub(crate) fn drain(token: u64, deadline: Duration) -> bool {
     true
 }
 
-/// Engine-side capture: the sender worker takes frames from the capture ring.
-pub(crate) struct PcmCapture;
-
-impl Capture for PcmCapture {
-    fn next_frame(&mut self, timeout: Duration) -> Option<Frame> {
-        let deadline = Instant::now().checked_add(timeout)?;
-        let mut frame = [0_i16; FRAME];
-        loop {
-            if let Some(tag) = SLOT.capture.pop(capture_storage(), &mut frame)
-                && tag == SLOT.epoch.load(Ordering::SeqCst)
-            {
-                return Some(frame);
-            }
-            if Instant::now() >= deadline {
-                return None;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
+/// One captured frame for the voice pump. `None` when the ring is empty or the epoch is stale.
+pub(crate) fn pop_capture(token: u64) -> Option<[i16; FRAME]> {
+    if !SLOT.published.load(Ordering::SeqCst) || SLOT.token.load(Ordering::SeqCst) != token {
+        return None;
     }
-
-    fn discard_pending(&mut self) {
-        let mut frame = [0_i16; FRAME];
-        while SLOT.capture.pop(capture_storage(), &mut frame).is_some() {}
-    }
+    let mut frame = [0_i16; FRAME];
+    let tag = SLOT.capture.pop(capture_storage(), &mut frame)?;
+    if tag == SLOT.epoch.load(Ordering::SeqCst) { Some(frame) } else { None }
 }
 
-/// Engine-side render: the playout worker feeds decoded frames to the render ring.
-pub(crate) struct PcmPlayback;
-
-impl Playback for PcmPlayback {
-    fn play(&mut self, frame: &Frame) {
-        let epoch = SLOT.epoch.load(Ordering::SeqCst);
-        if !SLOT.render.push(render_storage(), epoch, frame) {
-            SLOT.render_drops.fetch_add(1, Ordering::Relaxed);
-        }
+/// Queue one decoded frame for the render callback. Drops it when the ring is full.
+pub(crate) fn push_render(token: u64, frame: &[i16]) -> bool {
+    if !SLOT.published.load(Ordering::SeqCst) || SLOT.token.load(Ordering::SeqCst) != token {
+        return false;
+    }
+    let epoch = SLOT.epoch.load(Ordering::SeqCst);
+    if SLOT.render.push(render_storage(), epoch, frame) {
+        true
+    } else {
+        SLOT.render_drops.fetch_add(1, Ordering::Relaxed);
+        false
     }
 }
 
@@ -459,6 +435,13 @@ pub(crate) fn set_generation(token: u64, generation: u64, open: bool) -> bool {
     SLOT.fenced.store(generation, Ordering::SeqCst);
     SLOT.open.store(open, Ordering::SeqCst);
     true
+}
+
+/// Whether host callbacks are admitted for `token`.
+pub(crate) fn is_open(token: u64) -> bool {
+    SLOT.published.load(Ordering::SeqCst)
+        && SLOT.token.load(Ordering::SeqCst) == token
+        && SLOT.open.load(Ordering::SeqCst)
 }
 
 /// Whether the epoch fence of `generation` has completed for `token`.

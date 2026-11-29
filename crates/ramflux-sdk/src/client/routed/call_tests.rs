@@ -311,7 +311,6 @@ async fn a_signed_invite_stays_held_without_a_correlated_gateway_decision() -> R
                 recipient.row.state, "incoming_ringing",
                 "refusal mutated the incoming state"
             );
-            assert!(recipient.allocation.is_none(), "held call acquired relay credentials");
             assert!(
                 !recipient.pending.iter().any(|c| matches!(c.body, CallAction::Answer { .. })),
                 "refused answer queued a control"

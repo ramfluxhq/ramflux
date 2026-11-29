@@ -215,7 +215,7 @@ async fn issue(
         }
         let mut current = super::commit::load_group(store, &group.group_id)?;
         current.te = te;
-        store.put_group_merged(&current)?;
+        store.put_group_progress(&current)?;
         return Err(fail("token_epoch_stale", "token epoch refreshed"));
     }
     if reply.status != "ok" {

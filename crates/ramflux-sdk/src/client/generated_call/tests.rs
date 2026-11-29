@@ -3,11 +3,10 @@
 
 use super::*;
 use ramflux_protocol::message::{
-    Call, CallAction, CallActionAck, CallActionAnswer, CallActionAnsweredElsewhere, CallActionBusy,
-    CallActionFailed, CallActionHangup, CallActionInvite, CallActionReady, CallActionReject,
-    CallActionRekey, CallActionRekeyAck, CallActionRinging, CallActionTimeout, CallControl,
-    CallEndpoint, QualifiedDevice, VoiceAllocationRequest, VoiceLeaseConsent, VoicePeerAllocation,
-    call_action, content,
+    Call, CallAction, CallActionAnswer, CallActionAnsweredElsewhere, CallActionBusy,
+    CallActionFailed, CallActionHangup, CallActionIce, CallActionInvite, CallActionReject,
+    CallActionRestart, CallActionRinging, CallActionSdp, CallActionTimeout, CallControl,
+    CallEndpoint, QualifiedDevice, VoiceAllocationRequest, VoiceLeaseConsent, call_action, content,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -75,43 +74,39 @@ fn round_trip(action: call_action::Value, event_id: &[u8]) -> TestResult {
 }
 
 #[test]
-fn all_thirteen_call_actions_and_native_lease_fields_round_trip() -> TestResult {
+fn call_actions_and_native_lease_fields_round_trip() -> TestResult {
     let actions = vec![
-        call_action::Value::Invite(CallActionInvite { base_key: "k0".into(), video_offer: None }),
+        call_action::Value::Invite(CallActionInvite { video_offer: None }),
         call_action::Value::Ringing(CallActionRinging {}),
-        call_action::Value::Answer(CallActionAnswer {
-            base_key: "k1".into(),
-            video_selection: None,
-        }),
-        call_action::Value::Ack(CallActionAck {
-            allocation: Some(VoicePeerAllocation {
-                lease_id: "lease-1".into(),
-                endpoint: "ep".into(),
-                expires_at: 9,
-                hard_expires_at: 10,
-            }),
-        }),
-        call_action::Value::Ready(CallActionReady { consent: Some(lease()) }),
+        call_action::Value::Answer(CallActionAnswer { video_selection: None }),
         call_action::Value::Reject(CallActionReject {}),
         call_action::Value::Busy(CallActionBusy {}),
         call_action::Value::Hangup(CallActionHangup {}),
         call_action::Value::Timeout(CallActionTimeout {}),
         call_action::Value::Failed(CallActionFailed {}),
         call_action::Value::AnsweredElsewhere(CallActionAnsweredElsewhere {}),
-        call_action::Value::Rekey(CallActionRekey { generation: 2, base_key: "k2".into() }),
-        call_action::Value::RekeyAck(CallActionRekeyAck { generation: 2, base_key: "k2".into() }),
+        call_action::Value::Sdp(CallActionSdp {
+            generation: 1,
+            sdp_type: "offer".into(),
+            sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=fingerprint:sha-256 AA:BB\r\n".into(),
+            fingerprint: "sha-256 AA:BB".into(),
+        }),
+        call_action::Value::Ice(CallActionIce {
+            generation: 1,
+            mid: "0".into(),
+            mline_index: 0,
+            candidate: "candidate:1 1 udp 1 192.0.2.1 9 typ host".into(),
+        }),
+        call_action::Value::Restart(CallActionRestart { generation: 2 }),
     ];
-    assert_eq!(actions.len(), 13);
+    assert_eq!(actions.len(), 14);
     for (index, action) in actions.into_iter().enumerate() {
         round_trip(action, format!("call-{index}").as_bytes())?;
     }
     RamfluxClient::validate_generated_voice_lease(&lease(), "call-1")?;
     assert!(RamfluxClient::validate_generated_voice_lease(&lease(), "other").is_err());
 
-    let signed = control(call_action::Value::Invite(CallActionInvite {
-        base_key: "k0".into(),
-        video_offer: None,
-    }));
+    let signed = control(call_action::Value::Invite(CallActionInvite { video_offer: None }));
     RamfluxClient::authorize_generated_call_action_signer("alice", &signed)?;
     let mut forged = signed.clone();
     forged.signature.clear();

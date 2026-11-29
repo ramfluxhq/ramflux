@@ -709,13 +709,13 @@ pub(crate) async fn welcome_poll(
     group.join_pk = replacement_join_key.unwrap_or(genesis.join_pk_0);
     group.join_sk = [0; 32];
     let checkpoint = store.staging();
-    checkpoint.put_group_merged(&group)?;
+    checkpoint.put_group_progress(&group)?;
     checkpoint.put_retired(group_id, &[])?;
     super::roster::reset(&checkpoint, group_id)?;
     let mut pending = store.pending()?;
     pending.retain(|item| &item.group_id != group_id);
     checkpoint.put_pending(&pending)?;
-    checkpoint.commit_staged(staged)?;
+    checkpoint.commit_staged(mls, group_id, staged)?;
     Ok(super::JoinOutcome::Joined { group_id: *group_id })
 }
 
