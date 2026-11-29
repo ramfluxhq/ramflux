@@ -153,6 +153,7 @@ fn samples() -> Result<Vec<Control>, SdkError> {
         agent_sync()?,
         own_layer_renewal()?,
         own_device_label()?,
+        avatar_author()?,
         control_from_payload(control::Payload::BlockSync(
             ramflux_protocol::message::BlockDecisionSync {
                 owner_anchor: "owner".into(),
@@ -161,6 +162,12 @@ fn samples() -> Result<Vec<Control>, SdkError> {
             },
         ))?,
     ])
+}
+
+fn avatar_author() -> Result<Control, SdkError> {
+    control_from_payload(control::Payload::Avatar(ramflux_protocol::message::AvatarAuthor {
+        signed_record_json: b"{}".to_vec(),
+    }))
 }
 
 fn own_device_label() -> Result<Control, SdkError> {
@@ -300,11 +307,11 @@ fn friend() -> Result<Control, SdkError> {
 }
 
 fn round_trip_all_operations() -> TestResult {
-    assert_eq!(CONTROLS.len(), 20);
+    assert_eq!(CONTROLS.len(), 21);
     let operations: BTreeSet<u32> = CONTROLS.iter().map(|binding| binding.operation).collect();
     let tags: BTreeSet<u32> = CONTROLS.iter().map(|binding| binding.tag).collect();
-    assert_eq!(operations, (1..=20).collect());
-    assert_eq!(tags, (16..=35).collect());
+    assert_eq!(operations, (1..=21).collect());
+    assert_eq!(tags, (16..=36).collect());
     let mut events = stream();
     let mut seen = BTreeSet::new();
     for (index, control) in samples()?.into_iter().enumerate() {
@@ -342,7 +349,7 @@ fn round_trip_all_operations() -> TestResult {
         );
         RamfluxClient::validate_generated_control(&decoded_control)?;
     }
-    assert_eq!(seen.len(), 20);
+    assert_eq!(seen.len(), 21);
     Ok(())
 }
 

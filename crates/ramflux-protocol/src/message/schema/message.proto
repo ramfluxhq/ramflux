@@ -263,6 +263,7 @@ enum ControlOperation {
   CONTROL_BLOCK_SYNC = 19;
   CONTROL_OWN_LAYER_RENEWAL = 18;
   CONTROL_OWN_DEVICE_LABEL = 20;
+  CONTROL_AVATAR = 21;
 }
 message Control {
   ControlOperation operation = 1;
@@ -291,7 +292,13 @@ message Control {
     OwnLayerRenewal own_layer_renewal = 34;
     // Private own-device label. Never a field of the public device set.
     OwnDeviceLabel own_device_label = 35;
+    // Signed personal avatar record. The image stays in the encrypted object.
+    AvatarAuthor avatar = 36;
   }
+}
+// Canonical signed AuthorRecord JSON, at most 8192 bytes. No image bytes.
+message AvatarAuthor {
+  bytes signed_record_json = 1;
 }
 // Signed own-device label carried only between the account's own devices.
 // signed_record_json is the canonical signed record, at most 1024 bytes.
@@ -1580,6 +1587,8 @@ message SelfSync {
   MessageRef pin = 4;
   bool mute = 5;
   uint64 revision = 6;
+  // One bounded avatar-forward chunk. Empty for every other operation.
+  bytes avatar_forward = 7;
 }
 message RatchetHeader {
   bytes session_id = 1;

@@ -191,6 +191,10 @@ async fn dispatch_routed_request(
         | "username.resolve"
         | "username.contact.add"
         | "profile.update" => super::username_directory::dispatch(request, state).await,
+        "profile.avatar.set"
+        | "profile.avatar.remove"
+        | "profile.avatar.get"
+        | "contact.avatar.get" => crate::bus::avatar::dispatch(request, state).await,
         method if method.starts_with("node.") => {
             crate::bus::dispatch::node::dispatch_node_bus_request(request, state).await
         }

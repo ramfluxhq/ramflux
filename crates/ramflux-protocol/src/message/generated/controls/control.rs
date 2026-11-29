@@ -11,7 +11,7 @@ pub struct Control {
     pub operation: i32,
     #[prost(
         oneof = "control::Payload",
-        tags = "16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35"
+        tags = "16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36"
     )]
     pub payload: ::core::option::Option<control::Payload>,
 }
@@ -60,6 +60,9 @@ pub mod control {
         /// Private own-device label. Never a field of the public device set.
         #[prost(message, tag = "35")]
         OwnDeviceLabel(super::OwnDeviceLabel),
+        /// Signed personal avatar record. The image stays in the encrypted object.
+        #[prost(message, tag = "36")]
+        Avatar(super::AvatarAuthor),
     }
 }
 impl serde::Serialize for Control {
@@ -143,6 +146,9 @@ impl serde::Serialize for Control {
                 control::Payload::OwnDeviceLabel(v) => {
                     struct_ser.serialize_field("ownDeviceLabel", v)?;
                 }
+                control::Payload::Avatar(v) => {
+                    struct_ser.serialize_field("avatar", v)?;
+                }
             }
         }
         struct_ser.end()
@@ -193,6 +199,7 @@ impl<'de> serde::Deserialize<'de> for Control {
             "ownLayerRenewal",
             "own_device_label",
             "ownDeviceLabel",
+            "avatar",
         ];
         #[allow(clippy::enum_variant_names)]
         enum GeneratedField {
@@ -217,6 +224,7 @@ impl<'de> serde::Deserialize<'de> for Control {
             BlockSync,
             OwnLayerRenewal,
             OwnDeviceLabel,
+            Avatar,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -277,6 +285,7 @@ impl<'de> serde::Deserialize<'de> for Control {
                             "ownDeviceLabel" | "own_device_label" => {
                                 Ok(GeneratedField::OwnDeviceLabel)
                             }
+                            "avatar" => Ok(GeneratedField::Avatar),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -475,6 +484,14 @@ impl<'de> serde::Deserialize<'de> for Control {
                             payload__ = map_
                                 .next_value::<::std::option::Option<_>>()?
                                 .map(control::Payload::OwnDeviceLabel);
+                        }
+                        GeneratedField::Avatar => {
+                            if payload__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("avatar"));
+                            }
+                            payload__ = map_
+                                .next_value::<::std::option::Option<_>>()?
+                                .map(control::Payload::Avatar);
                         }
                     }
                 }

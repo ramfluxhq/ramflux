@@ -303,6 +303,10 @@ policies! {
     "username.resolve" => ("username", false, true, false, false),
     "username.contact.add" => ("username", true, true, false, false),
     "profile.update" => ("profile", true, true, false, false),
+    "profile.avatar.set" => ("profile", true, false, false, false),
+    "profile.avatar.remove" => ("profile", false, false, false, false),
+    "profile.avatar.get" => ("profile", false, true, false, false),
+    "contact.avatar.get" => ("contact", false, true, false, false),
 }
 
 // Search and daemon shutdown stay unavailable. Username methods and the

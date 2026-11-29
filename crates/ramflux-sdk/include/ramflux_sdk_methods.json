@@ -2462,6 +2462,42 @@
       "secret_input": true,
       "secret_output": true,
       "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "profile",
+      "key_export": false,
+      "name": "profile.avatar.set",
+      "secret_input": true,
+      "secret_output": false,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "profile",
+      "key_export": false,
+      "name": "profile.avatar.remove",
+      "secret_input": false,
+      "secret_output": false,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "profile",
+      "key_export": false,
+      "name": "profile.avatar.get",
+      "secret_input": false,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "contact",
+      "key_export": false,
+      "name": "contact.avatar.get",
+      "secret_input": false,
+      "secret_output": true,
+      "show_once": false
     }
   ],
   "policy_version": 2
