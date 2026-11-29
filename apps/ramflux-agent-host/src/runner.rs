@@ -112,6 +112,7 @@ impl<E: EngineProvider> AgentHost<E> {
     pub async fn start(&mut self, bus: &mut impl AgentBus) -> Result<()> {
         self.owner_account =
             participant::identity(bus, &mut self.state, &self.config.account_id).await?;
+        self.engine.bridge_online_after_unlock(crate::bus::now_ms()).await?;
         let topics = json!([
             "message.received",
             "group.message.received",
@@ -172,6 +173,10 @@ impl<E: EngineProvider> AgentHost<E> {
         if self.state.cursor.is_some_and(|cursor| seq <= cursor) {
             return Ok(());
         }
+        if event.method == "account.locked" {
+            let account = self.config.account_id.clone();
+            self.engine.bridge_control(&account, "agent_offline", now_ms, seq).await?;
+        }
         if event.method == "account.locked"
             || event.method == "identity.device_branch.revoked"
                 && event.body["device_id"] == self.state.device_id
@@ -203,8 +208,8 @@ impl<E: EngineProvider> AgentHost<E> {
             participant::identity(bus, &mut self.state, &self.config.account_id).await?;
         }
         if event.method == "message.updated" {
-            // An edit is not a new turn. Only a deleted row erases the PRX session.
-            self.erase_deleted_message(event).await?;
+            // An edit is not a new turn. Only a deleted row erases the provider copy.
+            self.erase_deleted_message(bus, event, now_ms).await?;
         }
         if matches!(event.method.as_str(), "message.received" | "group.message.received") {
             self.message(bus, event, seq, now_ms).await?;
@@ -213,7 +218,7 @@ impl<E: EngineProvider> AgentHost<E> {
             self.surface_action(bus, event, seq).await?;
         }
         if matches!(event.method.as_str(), "conversation.changed" | "group.changed") {
-            self.cancel_removed_conversations(bus).await?;
+            self.cancel_removed_conversations(bus, seq, now_ms).await?;
         }
         crate::runner_run_approval::forward(bus, &mut self.engine, event).await?;
         self.state.cursor = Some(seq);
@@ -230,9 +235,7 @@ impl<E: EngineProvider> AgentHost<E> {
         let conversation_id = participant::field(metadata, "conversation_id")?;
         let message_id = participant::field(metadata, "message_id")?;
         if metadata["deleted"] == true {
-            // One everyone-delete clears the whole PRX session, every agent included.
-            self.engine.erase_history(conversation_id).await?;
-            return Ok(());
+            return self.forget_message(bus, conversation_id, message_id, now_ms).await;
         }
         participant::identity(bus, &mut self.state, &self.config.account_id).await?;
         let Some(conversation) =
@@ -251,10 +254,24 @@ impl<E: EngineProvider> AgentHost<E> {
             eprintln!("agent host skipped a message older than the PRX dedup window");
             return Ok(());
         }
-        if self.engine.dm_text_only() {
-            if conversation["group_id"].is_string() {
+        let text = message["text"].as_str().ok_or(Error::MalformedField("text"))?;
+        let sender_display_name = participant::sender_display_name(bus, &message).await?;
+        let chat_kind = if conversation["group_id"].is_string() { "group" } else { "direct" };
+        let mentioned = participant::mentions_self(bus, &self.state, &message).await?;
+        if self.engine.dm_text_only() && chat_kind == "group" && !self.engine.bridge_lifecycle() {
+            return Ok(());
+        }
+        if chat_kind == "group" && self.engine.bridge_lifecycle() {
+            let anchor = participant::self_anchor(bus, &self.state).await?;
+            if !crate::bridge::map_in::group_forward(
+                mentioned,
+                crate::bridge::map_in::reply_author(&message),
+                &anchor,
+            ) {
                 return Ok(());
             }
+        }
+        if self.engine.dm_text_only() {
             if message
                 .pointer("/content/message/media")
                 .and_then(serde_json::Value::as_array)
@@ -275,10 +292,21 @@ impl<E: EngineProvider> AgentHost<E> {
             }
             self.engine.set_sender(participant::bridge_sender(bus, &message).await?)?;
         }
-        let text = message["text"].as_str().ok_or(Error::MalformedField("text"))?;
-        let sender_display_name = participant::sender_display_name(bus, &message).await?;
-        let chat_kind = if conversation["group_id"].is_string() { "group" } else { "direct" };
-        let mentioned = participant::mentions_self(bus, &self.state, &message).await?;
+        if self.engine.bridge_lifecycle() {
+            let count = self.member_count(bus, &conversation).await?;
+            let title = conversation["title"].as_str().filter(|title| !title.is_empty());
+            let wire_kind = if chat_kind == "group" { "group" } else { "dm" };
+            let wire_mentioned = if wire_kind == "group" { true } else { mentioned };
+            let chat = crate::bridge::map_in::chat_body(
+                wire_kind,
+                conversation_id,
+                title,
+                count,
+                wire_mentioned,
+            )?;
+            self.engine
+                .set_inbound_facts(chat, crate::bridge::map_in::reply_message_id(&message))?;
+        }
         let events = self
             .engine
             .submit(
@@ -295,13 +323,107 @@ impl<E: EngineProvider> AgentHost<E> {
         self.handle_engine_events(bus, events, seq, now_ms).await
     }
 
-    async fn erase_deleted_message(&mut self, event: &LocalBusFrame) -> Result<()> {
+    async fn erase_deleted_message(
+        &mut self,
+        bus: &mut impl AgentBus,
+        event: &LocalBusFrame,
+        now_ms: u64,
+    ) -> Result<()> {
         let metadata = &event.body["message"];
-        if metadata["deleted"] != true {
+        if metadata["deleted"] == true {
+            let conversation_id = participant::field(metadata, "conversation_id")?;
+            let message_id = participant::field(metadata, "message_id")?;
+            return self.forget_message(bus, conversation_id, message_id, now_ms).await;
+        }
+        if event.body.get("message").is_none() {
+            let Some(conversation_id) = event.body["conversation_id"].as_str() else {
+                return Ok(());
+            };
+            let Some(message_id) = event.body["message_id"].as_str() else { return Ok(()) };
+            if conversation_id.is_empty() || message_id.is_empty() {
+                return Ok(());
+            }
+            return self.forget_message(bus, conversation_id, message_id, now_ms).await;
+        }
+        Ok(())
+    }
+
+    async fn forget_message(
+        &mut self,
+        bus: &mut impl AgentBus,
+        conversation_id: &str,
+        message_id: &str,
+        now_ms: u64,
+    ) -> Result<()> {
+        if self.engine.bridge_lifecycle() {
+            match self.deletion_actor(bus, conversation_id, message_id).await? {
+                Some(sender) => {
+                    self.engine
+                        .delete_message(conversation_id, message_id, &sender, now_ms)
+                        .await?;
+                }
+                None => eprintln!("agent host skipped a bridge delete without a sender"),
+            }
             return Ok(());
         }
-        let conversation_id = participant::field(metadata, "conversation_id")?;
         self.engine.erase_history(conversation_id).await
+    }
+
+    async fn deletion_actor(
+        &mut self,
+        bus: &mut impl AgentBus,
+        conversation_id: &str,
+        message_id: &str,
+    ) -> Result<Option<serde_json::Value>> {
+        let detail = bus
+            .request(
+                "message.read",
+                serde_json::json!({"conversation_id":conversation_id,"message_id":message_id}),
+                None,
+            )
+            .await?;
+        let Some(message) = detail.get("message").filter(|row| row.is_object()) else {
+            return Ok(None);
+        };
+        let author = message.get("author");
+        let has_principal = author
+            .and_then(|row| row.get("account_anchor"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|id| !id.is_empty());
+        let has_device = author
+            .and_then(|row| row.get("device_id"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|id| !id.is_empty());
+        if !has_principal || !has_device {
+            return Ok(None);
+        }
+        Ok(Some(participant::bridge_sender(bus, message).await?))
+    }
+
+    async fn member_count(
+        &mut self,
+        bus: &mut impl AgentBus,
+        conversation: &serde_json::Value,
+    ) -> Result<u32> {
+        let len = if let Some(group) = conversation["group_id"].as_str() {
+            let membership =
+                bus.request("group.members", serde_json::json!({"group_id":group}), None).await?;
+            membership
+                .get("members")
+                .and_then(serde_json::Value::as_array)
+                .map(Vec::len)
+                .ok_or(Error::State)?
+        } else {
+            conversation
+                .get("participants")
+                .and_then(serde_json::Value::as_array)
+                .map(Vec::len)
+                .ok_or(Error::State)?
+        };
+        if len == 0 || len > 100_000 {
+            return Err(Error::Limit);
+        }
+        u32::try_from(len).map_err(|_| Error::Limit)
     }
 
     pub(crate) async fn handle_engine_events(
@@ -434,11 +556,22 @@ impl<E: EngineProvider> AgentHost<E> {
         Ok(())
     }
 
-    async fn cancel_removed_conversations(&mut self, bus: &mut impl AgentBus) -> Result<()> {
+    async fn cancel_removed_conversations(
+        &mut self,
+        bus: &mut impl AgentBus,
+        seq: u64,
+        now_ms: u64,
+    ) -> Result<()> {
         let conversations = self.engine.active_conversations();
         for conversation_id in conversations {
             if participant::conversation(bus, &self.state, &conversation_id).await?.is_none() {
-                self.engine.erase_history(&conversation_id).await?;
+                if self.engine.bridge_lifecycle() {
+                    self.engine
+                        .bridge_control(&conversation_id, "agent_revoked", now_ms, seq)
+                        .await?;
+                } else {
+                    self.engine.erase_history(&conversation_id).await?;
+                }
                 self.engine.cancel(&conversation_id).await?;
                 self.state.approvals.remove(&conversation_id);
             }
@@ -485,7 +618,15 @@ impl<E: EngineProvider> AgentHost<E> {
             if text.is_empty() || text.len() > crate::config::MAX_TEXT_BYTES {
                 return Err(Error::Limit);
             }
-            participant::reply_outputs(bus, &self.state, &conversation, &message, text, self.engine.reply_index(conversation_id, message_id)?).await?
+            participant::reply_outputs(
+                bus,
+                &self.state,
+                &conversation,
+                &message,
+                text,
+                self.engine.reply_index(conversation_id, message_id)?,
+            )
+            .await?
         } else {
             if !matches!(intents.first(), Some(Intent::CreateSurface(_))) {
                 return Err(Error::State);

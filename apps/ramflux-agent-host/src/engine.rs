@@ -232,7 +232,9 @@ pub trait EngineProvider {
     /// Stable output ordinal within one input turn.
     /// # Errors
     /// Returns a checkpoint error when the engine cannot read its output journal.
-    fn reply_index(&self, _conversation: &str, _message: &str) -> Result<usize> { Ok(0) }
+    fn reply_index(&self, _conversation: &str, _message: &str) -> Result<usize> {
+        Ok(0)
+    }
     /// Atomically transfer a durable engine event into the runner's exact write-ahead output.
     /// # Errors
     /// Returns a checkpoint failure; false requests the ordinary runner save path.
@@ -352,6 +354,57 @@ pub trait EngineProvider {
         &'a mut self,
         _conversation_id: &'a str,
     ) -> impl Future<Output = Result<()>> + 'a {
+        async { Ok(()) }
+    }
+    /// Bridge engines record deletion and presence on the socket. Other engines do not.
+    fn bridge_lifecycle(&self) -> bool {
+        false
+    }
+    /// Chat projection consumed by the next `submit`. Engines that ignore it return success.
+    ///
+    /// # Errors
+    /// Rejects a projection this engine cannot store.
+    fn set_inbound_facts(
+        &mut self,
+        _chat: serde_json::Value,
+        _reply_to: Option<String>,
+    ) -> Result<()> {
+        Ok(())
+    }
+    /// Queue `inbound.message_deleted`. The default engine has no bridge socket.
+    ///
+    /// # Errors
+    /// Rejects a sender or checkpoint the bridge cannot store.
+    fn delete_message<'a>(
+        &'a mut self,
+        _conversation_id: &'a str,
+        _message_id: &'a str,
+        _deleted_by: &'a serde_json::Value,
+        _now_ms: u64,
+    ) -> impl Future<Output = Result<()>> + 'a {
+        async { Ok(()) }
+    }
+    /// Queue `inbound.control`. `agent_offline` waits out the request budget before returning.
+    ///
+    /// # Errors
+    /// Rejects an unknown kind or a checkpoint failure.
+    fn bridge_control<'a>(
+        &'a mut self,
+        _conversation_id: &'a str,
+        _kind: &'a str,
+        _now_ms: u64,
+        _seq: u64,
+    ) -> impl Future<Output = Result<()>> + 'a {
+        async { Ok(()) }
+    }
+    /// Queue `agent_online` when offline is still the newest presence row.
+    ///
+    /// # Errors
+    /// Rejects a checkpoint failure.
+    fn bridge_online_after_unlock(
+        &mut self,
+        _now_ms: u64,
+    ) -> impl Future<Output = Result<()>> + '_ {
         async { Ok(()) }
     }
     /// Post one owner decision for a PRX run approval.
