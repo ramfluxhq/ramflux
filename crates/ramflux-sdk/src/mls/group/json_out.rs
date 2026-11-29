@@ -291,7 +291,7 @@ impl GroupEngine<'_> {
         group_id: Option<[u8; 32]>,
         now_ms: u64,
     ) -> Result<Value, SdkError> {
-        self.poll(group_id.into_iter().collect(), group_id.is_none(), now_ms).await?;
+        Box::pin(self.poll(group_id.into_iter().collect(), group_id.is_none(), now_ms)).await?;
         let store = self.store_handle()?;
         let ids = group_id.map_or_else(|| store.index_ids(), |id| Ok(vec![id]))?;
         let mut groups = Vec::new();

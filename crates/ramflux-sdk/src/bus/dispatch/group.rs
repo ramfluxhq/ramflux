@@ -36,7 +36,7 @@ async fn drive(
     let engine = GroupEngine::new(&account.client, runtime);
     let body = &request.body;
     let method = request.method.as_str();
-    let result = async {
+    let result = Box::pin(async {
         Ok(match method {
             "group.attachment.get" => attachment_get(&engine, body, now_ms).await?,
             "group.create" => create(&engine, body, now_ms).await?,
@@ -79,7 +79,7 @@ async fn drive(
                 opt_u64(body, "before_log_seq"),
                 opt_u32(body, "limit"),
             )?,
-            "group.refresh" => engine.refresh_json(opt_gid(body)?, now_ms).await?,
+            "group.refresh" => Box::pin(engine.refresh_json(opt_gid(body)?, now_ms)).await?,
             "group.mark_read" => engine.mark_read_json(&gid(body)?, req_u64(body, "log_seq")?)?,
             "group.message.delete" => {
                 engine.delete_json(&gid(body)?, req_str(body, "post_id")?, now_ms).await?
@@ -118,7 +118,7 @@ async fn drive(
             }
             _ => return Err(SdkError::LocalBus(format!("unsupported local bus method: {method}"))),
         })
-    }
+    })
     .await;
     crate::mls::group::journal_events(&account.client, &engine.take_events())?;
     result

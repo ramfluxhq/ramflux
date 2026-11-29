@@ -154,7 +154,7 @@ pub(crate) async fn poll_account(
     let engine = GroupEngine::new(&account.client, runtime);
     let now = now_ms()?;
     engine.drain_owner_controls(now).await?;
-    let outcome = engine.poll(notices, foreground, now).await;
+    let outcome = Box::pin(engine.poll(notices, foreground, now)).await;
     journal_events(&account.client, &engine.take_events())?;
     outcome
 }
