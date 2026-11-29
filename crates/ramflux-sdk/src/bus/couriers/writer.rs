@@ -42,6 +42,24 @@ impl Writer {
     pub(crate) async fn fatal(&self, error: SdkError) {
         let _ = self.sender.send(AccountWork::Fatal { generation: self.generation, error }).await;
     }
+    pub(crate) async fn prepare_mls_receive(
+        &self,
+        entry: crate::GatewayInboxEntry,
+    ) -> Result<(), SdkError> {
+        if super::super::connection_manager::session_host::priority_exchange_active() {
+            return Err(SdkError::PriorityWriterAccess);
+        }
+        let (reply, response) = oneshot::channel();
+        self.sender
+            .send(AccountWork::PrepareMlsReceive {
+                generation: self.generation,
+                entry: Box::new(entry),
+                reply,
+            })
+            .await
+            .map_err(|_| stopped())?;
+        response.await.map_err(|_| stopped())?
+    }
     pub(crate) async fn apply<T: Send + 'static>(
         &self,
         step: impl FnOnce(&mut LocalBusAccountState) -> Result<T, SdkError> + Send + 'static,

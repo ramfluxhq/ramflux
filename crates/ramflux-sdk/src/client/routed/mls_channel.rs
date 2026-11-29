@@ -14,9 +14,9 @@ use super::{
 };
 use crate::client::identity_authority::HeadUse;
 use crate::mls::MlsRuntime;
-use crate::mls::channel::{outer_header, seal_once};
+use crate::mls::channel::{OuterHeader, outer_header, seal_once};
 use crate::mls::lifecycle::note_sealed;
-use crate::mls::order::{ConvStore, Scope};
+use crate::mls::order::{self, CatchUpOutcome, ConvStore, Scope};
 use ramflux_mls::{MlsError, ReceivedMessage};
 use zeroize::Zeroizing;
 
@@ -57,6 +57,66 @@ impl RamfluxClient {
     fn dm_scope(&self, peer_anchor: &str) -> Result<Scope, SdkError> {
         let own = self.own_account_anchor()?;
         if own == peer_anchor { Ok(Scope::own(&own)) } else { Scope::dm(&own, peer_anchor) }
+    }
+
+    pub(crate) fn future_routed_mls_epoch(
+        &self,
+        entry: &crate::GatewayInboxEntry,
+    ) -> Result<Option<(OuterHeader, u64)>, SdkError> {
+        self.authenticated_envelope_sender(HeadUse::NewAuthorization, entry)?;
+        let packet = super::decode(&entry.envelope)?;
+        let header = outer_header(&packet.ciphertext.ciphertext)?;
+        let runtime = MlsRuntime::open_for(self, &[])?;
+        let local_epoch = runtime.mls().status(&header.group_id)?.epoch;
+        Ok((header.epoch > local_epoch).then_some((header, local_epoch)))
+    }
+
+    /// Bring an authenticated future-epoch application into the accepted commit window before
+    /// any decrypt preview consumes its sender ratchet. An unavailable log keeps the inbox held.
+    pub(crate) async fn prepare_routed_mls_epoch(
+        &self,
+        engine: &mut impl GatewaySessionAccess,
+        entry: &crate::GatewayInboxEntry,
+    ) -> Result<(), SdkError> {
+        let Some((header, local_epoch)) = self.future_routed_mls_epoch(entry)? else {
+            return Ok(());
+        };
+        let peer = self.mls_group_peer(&header.group_id)?;
+        let own = self.own_account_anchor()?;
+        let remote = self.authenticated_device_identity(HeadUse::NewAuthorization, entry)?;
+        if remote.root_commitment() != own && remote.root_commitment() != peer {
+            return Err(invalid("MLS signing root is outside the conversation"));
+        }
+        let scope = self.dm_scope(&peer)?;
+        let runtime = MlsRuntime::open_for(self, &[&peer])?;
+        let store = ConvStore::new(runtime.mls().kv());
+        let state = store.get(&scope.conversation_id)?.ok_or_else(no_group)?;
+        if state.group_id != header.group_id {
+            // Retained old groups keep their original read-only window; a current group's log
+            // must never be applied to an envelope naming a different group.
+            return Ok(());
+        }
+        let caught = order::catch_up(engine, runtime.mls(), &store, &scope).await?;
+        if matches!(caught, CatchUpOutcome::Removed) {
+            return Err(SdkError::Mls {
+                code: "removed",
+                detail: "this device was removed by the accepted commit log".into(),
+            });
+        }
+        let caught_up_epoch = runtime.mls().status(&header.group_id)?.epoch;
+        tracing::debug!(
+            inbox_seq = entry.inbox_seq,
+            local_epoch,
+            message_epoch = header.epoch,
+            caught_up_epoch,
+            "MLS receive epoch catch-up"
+        );
+        if !matches!(caught, CatchUpOutcome::Current { .. }) || caught_up_epoch < header.epoch {
+            return Err(SdkError::InboundPending(
+                "MLS application awaits its accepted commit epoch".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// The sender's gate before sealing (the part of the old pair selection that is not about the

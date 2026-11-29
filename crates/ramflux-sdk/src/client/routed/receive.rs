@@ -115,6 +115,7 @@ impl RamfluxClient {
         entry: &GatewayInboxEntry,
         native_prepared: bool,
     ) -> Result<Opened, SdkError> {
+        self.prepare_routed_mls_epoch(engine, entry).await?;
         let mut opened = if native_prepared {
             self.require_pair_device_active(
                 &self.local_device_identity(&engine.config().device_id)?,
