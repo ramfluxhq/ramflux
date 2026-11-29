@@ -202,14 +202,15 @@ pub(in crate::bus) async fn send_account(
     ))
     .await;
     account.client.attachment_binding = None;
-    finish_delivery(&account.client, &intent, &sending, sent?)
+    let deliveries = sent?;
+    finish_delivery(&account.client, &intent, &sending, &deliveries)
 }
 
 fn finish_delivery(
     client: &RamfluxClient,
     intent: &Intent,
     sending: &Sending<'_>,
-    deliveries: Vec<Value>,
+    deliveries: &[Value],
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let (operation, message_id, account_id) =
         (sending.operation, sending.message_id, sending.account_id);
@@ -229,11 +230,17 @@ fn finish_delivery(
             complete_intent(client, operation)?;
             super::conversation_pending::complete(client, operation, &intent.conversation_id)?;
         } else {
-            super::conversation_pending::bind_delivery(client, operation, &intent.conversation_id, event_id)?;
+            super::conversation_pending::bind_delivery(
+                client,
+                operation,
+                &intent.conversation_id,
+                event_id,
+            )?;
         }
         if submitted && !intent.prepares.is_empty() {
             // The allocated identity owns both imports and private retry material.
-            let ids: Vec<String> = intent.prepares.iter().map(|item| item.prepare_id.clone()).collect();
+            let ids: Vec<String> =
+                intent.prepares.iter().map(|item| item.prepare_id.clone()).collect();
             let actual = event_id.ok_or(SdkError::ReplayMismatch)?;
             super::attachment_prepare::note_admitted(client, account_id, &ids, actual)?;
         }
