@@ -125,7 +125,11 @@ async fn retry_entry(
         if entry.envelope.header.kind == EnvKind::Commit {
             presentation::warning(group, "head_commit_rejected", json!({"log_seq":entry.seq}));
         } else if entry.envelope.header.kind == EnvKind::Post {
-            presentation::warning(group, "undecryptable", json!({"count":1,"from_log_seq":entry.seq}));
+            presentation::warning(
+                group,
+                "undecryptable",
+                json!({"count":1,"from_log_seq":entry.seq}),
+            );
         }
         parts.store.put_group_progress(group)?;
         if gate
@@ -146,7 +150,7 @@ pub(crate) async fn maintain(
 ) -> Result<(), SdkError> {
     let mut group = commit::load_group(parts.store, group_id)?;
     require_member(&group)?;
-    if group.warnings.iter().any(|row|row.code == "fork_alarm") {
+    if group.warnings.iter().any(|row| row.code == "fork_alarm") {
         return Err(fail("host_unusual", "verified host equivocation"));
     }
     super::rotation::prune(parts.store, &mut group, now_ms)?;
@@ -281,7 +285,7 @@ fn apply_one(
     match header.kind {
         EnvKind::Leave | EnvKind::Void | EnvKind::Roll => {
             let pending = parts.store.staging();
-            let projected = Parts { mls:parts.mls,store:&pending,root:parts.root.clone() };
+            let projected = Parts { mls: parts.mls, store: &pending, root: parts.root.clone() };
             record_plain(&projected, group, entry, now_ms, events)?;
             group.applied_seq = entry.seq;
             note_head(&pending, group, entry)?;
@@ -368,10 +372,11 @@ fn apply_own(
 ) -> Result<bool, SdkError> {
     let header = &entry.envelope.header;
     if parts.store.accepted(&group.group_id, entry.seq)? == Some(*blake3::hash(encoded).as_bytes())
-        && (header.kind != EnvKind::Commit || parts.mls.status(&group.group_id)?.epoch > header.epoch)
+        && (header.kind != EnvKind::Commit
+            || parts.mls.status(&group.group_id)?.epoch > header.epoch)
     {
         let pending = parts.store.staging();
-        let projected = Parts { mls:parts.mls,store:&pending,root:parts.root.clone() };
+        let projected = Parts { mls: parts.mls, store: &pending, root: parts.root.clone() };
         if header.kind == EnvKind::Commit {
             project_commit(&projected, group, entry, now_ms)?;
         } else if header.kind == EnvKind::State {
@@ -404,7 +409,9 @@ fn apply_own(
                 pending.put_group_progress(group)?;
                 pending.commit_staged(parts.mls, &group.group_id, staged)?;
             } else {
-                if header.kind == EnvKind::State { project_own_state(&projected, group, entry, events)?; }
+                if header.kind == EnvKind::State {
+                    project_own_state(&projected, group, entry, events)?;
+                }
                 note_head(&pending, group, entry)?;
                 pending.put_group_progress(group)?;
                 pending.commit_projection()?;
@@ -419,8 +426,15 @@ fn apply_own(
     Ok(false)
 }
 
-fn note_head(store: &super::store::Store, group: &mut GroupRow, entry: &ramflux_crypto::large_group::LogView) -> Result<(), SdkError> {
-    if store.read::<(u64,u64)>("rf/lg/rejected-commit", &group.group_id)?.is_some_and(|(seq,_)| seq <= entry.seq) {
+fn note_head(
+    store: &super::store::Store,
+    group: &mut GroupRow,
+    entry: &ramflux_crypto::large_group::LogView,
+) -> Result<(), SdkError> {
+    if store
+        .read::<(u64, u64)>("rf/lg/rejected-commit", &group.group_id)?
+        .is_some_and(|(seq, _)| seq <= entry.seq)
+    {
         store.remove("rf/lg/rejected-commit", &group.group_id)?;
         presentation::clear_warning(group, "head_commit_rejected");
         presentation::clear_warning(group, "undecryptable");
@@ -430,8 +444,12 @@ fn note_head(store: &super::store::Store, group: &mut GroupRow, entry: &ramflux_
     store.put_view(&group.group_id, &view)
 }
 
-fn project_own_state(parts: &Parts<'_>, group: &mut GroupRow,
-    entry: &ramflux_crypto::large_group::LogView, events: &mut Vec<GroupEvent>) -> Result<(), SdkError> {
+fn project_own_state(
+    parts: &Parts<'_>,
+    group: &mut GroupRow,
+    entry: &ramflux_crypto::large_group::LogView,
+    events: &mut Vec<GroupEvent>,
+) -> Result<(), SdkError> {
     let mut key = group.group_id.to_vec();
     key.extend_from_slice(&entry.envelope.header.post_id);
     if let Some(plaintext) = parts.store.read::<Vec<u8>>("rf/lg/own-state", &key)? {
@@ -442,22 +460,30 @@ fn project_own_state(parts: &Parts<'_>, group: &mut GroupRow,
     Ok(())
 }
 
-fn project_commit(parts: &Parts<'_>, group: &mut GroupRow,
-    entry: &ramflux_crypto::large_group::LogView, now_ms: u64,
+fn project_commit(
+    parts: &Parts<'_>,
+    group: &mut GroupRow,
+    entry: &ramflux_crypto::large_group::LogView,
+    now_ms: u64,
 ) -> Result<(), SdkError> {
     let header = &entry.envelope.header;
     let mut key = group.group_id.to_vec();
     key.extend_from_slice(&entry.seq.to_be_bytes());
-    let before = parts.store.read::<Vec<super::store::RosterEntry>>("rf/lg/accepted-roster", &key)?
+    let before = parts
+        .store
+        .read::<Vec<super::store::RosterEntry>>("rf/lg/accepted-roster", &key)?
         .map_or_else(|| parts.store.roster(&group.group_id), Ok)?;
     if let Some(public) = header.join_pk_new {
         super::rotation::note_public(parts.store, group, public, entry.appended_at_ms)?;
     }
     group.last_commit_ms = now_ms;
-    let mut retired: Vec<super::store::RosterEntry> = parts.store.read("rf/lg/retired-roster", &group.group_id)?.unwrap_or_default();
+    let mut retired: Vec<super::store::RosterEntry> =
+        parts.store.read("rf/lg/retired-roster", &group.group_id)?.unwrap_or_default();
     for row in before.iter().filter(|row| header.removed.iter().any(|removal| removal.p == row.p)) {
         retired.retain(|old| old.p != row.p);
-        if retired.len() >= 3000 { retired = retired.into_iter().skip(1).collect(); }
+        if retired.len() >= 3000 {
+            retired = retired.into_iter().skip(1).collect();
+        }
         retired.push(row.clone());
     }
     parts.store.write("rf/lg/retired-roster", &group.group_id, &retired)?;
@@ -475,19 +501,43 @@ fn project_commit(parts: &Parts<'_>, group: &mut GroupRow,
     Ok(())
 }
 
-fn service_event(parts: &Parts<'_>, group: &GroupRow, entry: &ramflux_crypto::large_group::LogView,
-    event: GroupEvent) -> Result<(), SdkError> {
-    parts.store.service(group, ServiceRow {log_seq:entry.seq,appended_at:entry.appended_at_ms,
-        kind:event.kind,body:event.body.ok_or_else(|| fail("internal", "service event body"))?})
+fn service_event(
+    parts: &Parts<'_>,
+    group: &GroupRow,
+    entry: &ramflux_crypto::large_group::LogView,
+    event: GroupEvent,
+) -> Result<(), SdkError> {
+    parts.store.service(
+        group,
+        ServiceRow {
+            log_seq: entry.seq,
+            appended_at: entry.appended_at_ms,
+            kind: event.kind,
+            body: event.body.ok_or_else(|| fail("internal", "service event body"))?,
+        },
+    )
 }
 
-pub(super) fn signed_admin(group: &GroupRow, entry: &ramflux_crypto::large_group::LogView,
-    roster: &[super::store::RosterEntry]) -> Result<Value, SdkError> {
-    let ramflux_crypto::large_group::EnvAuth::AdminSig(signature) = &entry.envelope.header.auth else {
+pub(super) fn signed_admin(
+    group: &GroupRow,
+    entry: &ramflux_crypto::large_group::LogView,
+    roster: &[super::store::RosterEntry],
+) -> Result<Value, SdkError> {
+    let ramflux_crypto::large_group::EnvAuth::AdminSig(signature) = &entry.envelope.header.auth
+    else {
         return Err(fail("policy_rejected", "service requires admin signature"));
     };
-    for row in roster.iter().filter(|row| row.p == group.owner_p || row.role == super::host::ROLE_ADMIN) {
-        if ramflux_crypto::large_group::verify_envelope_sig(&row.p, &entry.envelope.header, &entry.envelope.payload, signature).is_ok() {
+    for row in
+        roster.iter().filter(|row| row.p == group.owner_p || row.role == super::host::ROLE_ADMIN)
+    {
+        if ramflux_crypto::large_group::verify_envelope_sig(
+            &row.p,
+            &entry.envelope.header,
+            &entry.envelope.payload,
+            signature,
+        )
+        .is_ok()
+        {
             return Ok(presentation::member(row, group));
         }
     }
@@ -506,8 +556,12 @@ fn record_plain(
             super::roster::verify_void(parts.store, group, &entry.envelope)?;
             let voided = parse_void_payload(&entry.envelope.payload).unwrap_or(entry.seq);
             let by = signed_admin(group, entry, &parts.store.roster(&group.group_id)?)?;
-            service_event(parts, group, entry, events::void_event(
-                &group.group_id, voided, entry.envelope.header.epoch, Some(&by)))?;
+            service_event(
+                parts,
+                group,
+                entry,
+                events::void_event(&group.group_id, voided, entry.envelope.header.epoch, Some(&by)),
+            )?;
             presentation::clear_warning(group, "head_commit_rejected");
         }
         EnvKind::Roll => {
@@ -524,11 +578,20 @@ fn record_plain(
         }
         EnvKind::Leave => {
             super::roster::record_leave(parts.store, group, &entry.envelope)?;
-            let p: [u8;32] = entry.envelope.payload.as_slice().try_into()
+            let p: [u8; 32] = entry
+                .envelope
+                .payload
+                .as_slice()
+                .try_into()
                 .map_err(|_| fail("policy_rejected", "leave subject"))?;
             let row = presentation::subject(parts.store, group, &p)?;
-            presentation::membership(parts.store, group, entry,
-                vec![presentation::change(&row, group, "left")], None)?;
+            presentation::membership(
+                parts.store,
+                group,
+                entry,
+                &[presentation::change(&row, group, "left")],
+                None,
+            )?;
         }
         _ => {}
     }
@@ -785,20 +848,33 @@ fn apply_state(
                 group.approval = approval;
             }
             let roster = parts.store.roster(&group.group_id)?;
-            let author = roster.iter().find(|row|row.leaf == Some(sender_leaf))
-                .ok_or_else(||fail("policy_rejected","settings service author"))?;
+            let author = roster
+                .iter()
+                .find(|row| row.leaf == Some(sender_leaf))
+                .ok_or_else(|| fail("policy_rejected", "settings service author"))?;
             let by = presentation::member(author, group);
-            service_event(parts, group, entry, events::settings_event(&group.group_id, name, approval, Some(&by)))?;
+            service_event(
+                parts,
+                group,
+                entry,
+                events::settings_event(&group.group_id, name, approval, Some(&by)),
+            )?;
         }
         Some("ban") => {
             require_state_admin(parts, group, sender_leaf)?;
             let text = value.get("p").and_then(Value::as_str);
             apply_ban(parts, group, text)?;
             if let Some(p) = text.and_then(|text| b64_fixed::<32>(text).ok()) {
-                let retired: Vec<super::store::RosterEntry> = parts.store.read("rf/lg/retired-roster", &group.group_id)?.unwrap_or_default();
+                let retired: Vec<super::store::RosterEntry> =
+                    parts.store.read("rf/lg/retired-roster", &group.group_id)?.unwrap_or_default();
                 if let Some(subject) = retired.iter().find(|row| row.p == p) {
-                    presentation::membership(parts.store, group, entry,
-                        vec![presentation::change(subject, group, "banned")], Some(leaf_author(parts, group, sender_leaf)))?;
+                    presentation::membership(
+                        parts.store,
+                        group,
+                        entry,
+                        &[presentation::change(subject, group, "banned")],
+                        Some(&leaf_author(parts, group, sender_leaf)),
+                    )?;
                 }
             }
         }

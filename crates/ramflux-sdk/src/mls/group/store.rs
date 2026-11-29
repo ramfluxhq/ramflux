@@ -282,7 +282,8 @@ impl Store {
     }
 
     pub(super) fn commit_projection(&self) -> Result<(), SdkError> {
-        self.kv.commit_batch(self.take_writes(), false, |_| Ok::<(), ramflux_mls::MlsKvError>(()))
+        self.kv
+            .commit_batch(self.take_writes(), false, |_| Ok::<(), ramflux_mls::MlsKvError>(()))
             .map_err(|error| match error {
                 ramflux_storage::MlsKvCommitError::Storage(error) => storage_err(error),
                 ramflux_storage::MlsKvCommitError::Caller(error) => super::host::kv_err(error),
@@ -382,7 +383,9 @@ impl Store {
         }
         let mut row = row.clone();
         if row.removed || !row.member {
-            row.warnings.retain(|warning| !matches!(warning.code.as_str(), "host_ip_visible" | "admission_needs_online"));
+            row.warnings.retain(|warning| {
+                !matches!(warning.code.as_str(), "host_ip_visible" | "admission_needs_online")
+            });
         }
         if let Some(fresh) = self.group(&row.group_id)? {
             row.open_spent = row.open_spent.max(fresh.open_spent);

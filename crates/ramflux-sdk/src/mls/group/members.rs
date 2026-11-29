@@ -87,7 +87,8 @@ fn activity_of(parts: &Parts<'_>, group: &GroupRow) -> Result<u64, SdkError> {
         .filter_map(|row| row.appended_at)
         .max()
         .unwrap_or(0);
-    let service = parts.store.services(&group.group_id)?.iter().map(|row|row.appended_at).max().unwrap_or(0);
+    let service =
+        parts.store.services(&group.group_id)?.iter().map(|row| row.appended_at).max().unwrap_or(0);
     Ok(group.last_commit_ms.max(group.created_at_ms).max(hist).max(service))
 }
 
@@ -123,7 +124,10 @@ pub(crate) enum TimelineRow {
 
 impl TimelineRow {
     fn sequence(&self) -> Option<u64> {
-        match self { Self::Post(row) => row.log_seq, Self::Service(row) => Some(row.log_seq) }
+        match self {
+            Self::Post(row) => row.log_seq,
+            Self::Service(row) => Some(row.log_seq),
+        }
     }
 }
 
@@ -140,24 +144,36 @@ pub(crate) fn history_page(
     if after.is_some() && before.is_some() {
         return Err(fail("bad_request", "history direction"));
     }
-    let mut rows = parts.store.history(group_id)?.into_iter().map(TimelineRow::Post).collect::<Vec<_>>();
+    let mut rows =
+        parts.store.history(group_id)?.into_iter().map(TimelineRow::Post).collect::<Vec<_>>();
     rows.extend(parts.store.services(group_id)?.into_iter().map(TimelineRow::Service));
     let mut pending = Vec::new();
     rows.retain(|row| {
         let Some(seq) = row.sequence() else { return false };
-        seq >= group.floor_seq && after.is_none_or(|cursor| seq > cursor)
+        seq >= group.floor_seq
+            && after.is_none_or(|cursor| seq > cursor)
             && before.is_none_or(|cursor| seq < cursor)
     });
     if before.is_none() {
-        pending = parts.store.history(group_id)?.into_iter()
+        pending = parts
+            .store
+            .history(group_id)?
+            .into_iter()
             .filter(|row| row.log_seq.is_none() && row.state == "pending")
-            .map(TimelineRow::Post).collect();
+            .map(TimelineRow::Post)
+            .collect();
     }
     rows.sort_by_key(TimelineRow::sequence);
     let more = rows.len() > limit;
-    if after.is_some() { rows.truncate(limit); }
-    else if more { let skip = rows.len().saturating_sub(limit); rows = rows.into_iter().skip(skip).collect(); }
-    if !more { rows.extend(pending); }
+    if after.is_some() {
+        rows.truncate(limit);
+    } else if more {
+        let skip = rows.len().saturating_sub(limit);
+        rows = rows.into_iter().skip(skip).collect();
+    }
+    if !more {
+        rows.extend(pending);
+    }
     Ok((rows, group.floor_seq, group.log_seq, more))
 }
 

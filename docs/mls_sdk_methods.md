@@ -73,6 +73,8 @@ Common: `log_seq`, `appended_at`, `kind`.
 | `settings` | `name?, approval?, by` — no `push` |
 | `void` | `voided_log_seq, epoch, by` |
 
+C1 exception: `role_changed` is emitted only as a `group.event` membership event on the ordered account journal, with the full change row and Author `by`. The admin chain has no group-log entry, so this event has no group `log_seq` or `appended_at` and is not stored in `group.history`. Use the account journal's `seq` for ordering, replay, and duplicate suppression. Persisted role-change service rows require a later host admin-log protocol extension.
+
 In the beta, the removed device receives `change: removed` even when the administrator used `group.member.ban`. Ban intent is carried in a subsequent state that the removed device cannot decrypt. Remaining members may receive the later `banned` row. This does not promise a stable-anchor ban or a new removal-ground value.
 
 `by` is an Author `{anchor, display, display_source, ai_flag, is_me}`. It is omitted when the committer is the subject (`left`, own `device_added` / `device_removed`, `joined` by `own_device` / `rejoin`) or only the automatic admitter. It is present for `removed`, `banned`, `role_changed`, approval-on `joined`, `settings`, and `void`. Service rows have no `author`.
@@ -148,7 +150,7 @@ For account subscriptions, `group.event` always follows the account journal in o
 
 In-log roster credentials carry the required v2 device certificate, signed with the existing MLS leaf-certificate signer over the group pseudonym. Both admission and snapshot display verify this binding and the pure device chain; a copied public chain cannot be rebound to a different pseudonym.
 
-Group service rows (`membership`, `settings`, `void`) share the history cursor and preserve their original `log_seq` and `appended_at`. Their projection and pending journal publication are committed with the applied entry. Message and service rows use the same paging direction; pending sends appear after the newest retained rows, and on the final forward page. Replaying an already applied entry does not append a second service row.
+Group service rows (`membership`, `settings`, `void`) share the history cursor and preserve their original `log_seq` and `appended_at`. Their projection and pending journal publication are committed with the applied entry. Message and service rows use the same paging direction; pending sends appear after the newest retained rows, and on the final forward page. Replaying an already applied entry does not append a second service row. Applying a new service row prunes service projections older than the protocol's thirty-day retention window; there is no lifetime service-row count quota.
 
 Pending-request times are host receipt and expiry times in milliseconds, not the observer's first poll time. The `join.pending` host reply carries `requested_at u64, expires_at u64` after each row's sealed roster; the SDK and host must update together. There is no older reply format fallback. Pending request events use the host pseudonym-based request id; `join_result` names the joiner's local request id.
 

@@ -174,7 +174,9 @@ impl<'a> GroupEngine<'a> {
         now_ms: u64,
     ) -> Result<JoinOutcome, SdkError> {
         let store = self.store_handle()?;
-        if let Some(row) = store.pending()?.iter().find(|row| &row.group_id == group_id && row.expires_at > now_ms) {
+        if let Some(row) =
+            store.pending()?.iter().find(|row| &row.group_id == group_id && row.expires_at > now_ms)
+        {
             return Ok(join::pending_outcome(row));
         }
         join::join_member_kind(
@@ -231,9 +233,11 @@ impl<'a> GroupEngine<'a> {
         let store = self.store_handle()?;
         if store.pending()?.iter().any(|row| &row.group_id == group_id && row.expires_at > now_ms)
             && let Some(group) = store.group(group_id)?
-            && group.member && !group.removed {
+            && group.member
+            && !group.removed
+        {
             let pending = store.staging();
-            presentation::catch_up(&pending,&group)?;
+            presentation::catch_up(&pending, &group)?;
             pending.commit_projection()?;
             return Ok(Vec::new());
         }
@@ -241,9 +245,16 @@ impl<'a> GroupEngine<'a> {
             Parts { mls: self.runtime.mls(), store: &store, root: join::data_root(self.client)? };
         match apply::apply(&parts, group_id, now_ms).await {
             Ok(events) => Ok(events),
-            Err(SdkError::Mls { code: code @ ("pruned" | "gate_rejected" | "apply_failed" | "state_lost"), .. }) => {
+            Err(SdkError::Mls {
+                code: code @ ("pruned" | "gate_rejected" | "apply_failed" | "state_lost"),
+                ..
+            }) => {
                 let mut group = commit::load_group(&store, group_id)?;
-                presentation::warning(&mut group, "rejoin_needed", serde_json::json!({"reason":code}));
+                presentation::warning(
+                    &mut group,
+                    "rejoin_needed",
+                    serde_json::json!({"reason":code}),
+                );
                 store.put_group_progress(&group)?;
                 match self.rejoin(group_id, now_ms).await? {
                     JoinOutcome::Pending { .. } => Ok(vec![events::body_event(

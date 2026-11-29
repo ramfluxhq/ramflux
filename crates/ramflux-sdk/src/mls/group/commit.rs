@@ -58,7 +58,6 @@ pub(crate) fn require_member(group: &GroupRow) -> Result<(), SdkError> {
     }
 }
 
-
 pub(crate) fn remember_outbox(
     store: &Store,
     group: &GroupRow,
@@ -102,9 +101,16 @@ pub(crate) async fn open_frame(
     let privacy = store.privacy(&row.group_id)?;
     if issued && privacy.te == token.te && privacy.roll_appended_at_ms != 0 {
         let elapsed = u64::try_from(started.elapsed().as_millis())
-            .map_err(|_|fail("internal","token response elapsed time"))?;
-        if ramflux_crypto::large_group::late_reply(privacy.roll_appended_at_ms,now_ms.saturating_add(elapsed)) {
-            super::presentation::warning(&mut row,"host_unusual",serde_json::json!({"kind":"late_reply"}));
+            .map_err(|_| fail("internal", "token response elapsed time"))?;
+        if ramflux_crypto::large_group::late_reply(
+            privacy.roll_appended_at_ms,
+            now_ms.saturating_add(elapsed),
+        ) {
+            super::presentation::warning(
+                &mut row,
+                "host_unusual",
+                serde_json::json!({"kind":"late_reply"}),
+            );
         }
     }
     store.put_group_progress(&row)?;
@@ -910,7 +916,15 @@ pub(crate) fn parse_pending(bytes: &[u8]) -> Result<Vec<QueuedJoin>, SdkError> {
         if expires_at < requested_at {
             return Err(fail("bad_request", "pending request lifetime"));
         }
-        rows.push(QueuedJoin { p, join_pk_id, key_package, sealed, kind, requested_at, expires_at });
+        rows.push(QueuedJoin {
+            p,
+            join_pk_id,
+            key_package,
+            sealed,
+            kind,
+            requested_at,
+            expires_at,
+        });
     }
     finish_dec(&dec)?;
     Ok(rows)

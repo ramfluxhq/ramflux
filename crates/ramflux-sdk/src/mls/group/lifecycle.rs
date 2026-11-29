@@ -182,7 +182,9 @@ pub(crate) fn journal_events(
     client: &RamfluxClient,
     events: &[events::GroupEvent],
 ) -> Result<(), SdkError> {
-    for event in events { persist_event(client, event, None)?; }
+    for event in events {
+        persist_event(client, event, None)?;
+    }
     let store = Store::open(client.account_db()?.mls_kv());
     let mut slot = None;
     let runtime = client.mls_runtime(&mut slot)?;
@@ -200,11 +202,18 @@ pub(crate) fn journal_events(
     Ok(())
 }
 
-fn persist_event(client: &RamfluxClient, event: &events::GroupEvent, publication: Option<u64>) -> Result<(), SdkError> {
+fn persist_event(
+    client: &RamfluxClient,
+    event: &events::GroupEvent,
+    publication: Option<u64>,
+) -> Result<(), SdkError> {
     let encoded = serde_json::to_vec(event)?;
-    let identity = publication.map_or_else(||blake3::hash(&encoded).to_hex().to_string(), |id|id.to_string());
+    let identity = publication
+        .map_or_else(|| blake3::hash(&encoded).to_hex().to_string(), |id| id.to_string());
     let key = format!("mls-group-event/{}/{}", event.group_id, identity);
-    if client.account_db()?.load_actor_state::<JournaledEvent>(&key)?.is_some() { return Ok(()); }
+    if client.account_db()?.load_actor_state::<JournaledEvent>(&key)?.is_some() {
+        return Ok(());
+    }
     client
         .account_db()?
         .persist_actor_state(&key, &JournaledEvent { event: event.clone(), at_ms: now_ms()? })?;
@@ -229,12 +238,12 @@ impl GroupEngine<'_> {
             match outcome {
                 JoinOutcome::Pending { .. } => {
                     let staged = store.staging();
-                    super::presentation::join_waiting(&staged,&row.group_id,true)?;
+                    super::presentation::join_waiting(&staged, &row.group_id, true)?;
                     staged.commit_projection()?;
                 }
                 JoinOutcome::Joined { group_id } => {
                     let staged = store.staging();
-                    super::presentation::join_waiting(&staged,&group_id,false)?;
+                    super::presentation::join_waiting(&staged, &group_id, false)?;
                     staged.commit_projection()?;
                     if let Some(mut group) = store.group(&group_id)? {
                         for code in ["rejoin_needed", "undecryptable", "head_commit_rejected"] {
@@ -250,9 +259,16 @@ impl GroupEngine<'_> {
                     let mut pending = store.pending()?;
                     pending.retain(|entry| entry.request_id != row.request_id);
                     let staged = store.staging();
-                    super::presentation::join_waiting(&staged,&row.group_id,false)?;
-                    if row.link.is_empty() && reason == "request_expired" && let Some(mut group) = staged.group(&row.group_id)? {
-                        super::presentation::warning(&mut group,"rejoin_needed",json!({"reason":"welcome_expired"}));
+                    super::presentation::join_waiting(&staged, &row.group_id, false)?;
+                    if row.link.is_empty()
+                        && reason == "request_expired"
+                        && let Some(mut group) = staged.group(&row.group_id)?
+                    {
+                        super::presentation::warning(
+                            &mut group,
+                            "rejoin_needed",
+                            json!({"reason":"welcome_expired"}),
+                        );
                         staged.put_group_progress(&group)?;
                     }
                     staged.put_pending(&pending)?;
@@ -283,12 +299,15 @@ impl GroupEngine<'_> {
             }
         }
         self.poll_welcomes(&store, &mut ids, now_ms).await?;
+        // Role changes update the signed admin chain without a log-growth notice.
+        let opened =
+            session::held_groups(&join::data_root(self.client)?, store.session_owner()?).await;
         for id in store.index_ids()? {
             let Some(group) = store.group(&id)? else { continue };
             if !group.member || group.removed {
                 continue;
             }
-            if foreground || group.applied_seq < group.log_seq {
+            if foreground || group.applied_seq < group.log_seq || opened.contains(&id) {
                 ids.push(id);
             }
         }
@@ -299,9 +318,16 @@ impl GroupEngine<'_> {
                 Ok(events) => self.events.borrow_mut().extend(events),
                 Err(SdkError::Mls { code: "pruned", .. }) => {
                     match self.rejoin(&id, now_ms).await? {
-                        JoinOutcome::Pending { .. } => self.events.borrow_mut().push(
-                            events::body_event("catch_up", &id, self.info_json(&id, now_ms)?.get("catch_up").cloned().ok_or_else(||host::fail("internal","catch-up view"))?),
-                        ),
+                        JoinOutcome::Pending { .. } => {
+                            self.events.borrow_mut().push(events::body_event(
+                                "catch_up",
+                                &id,
+                                self.info_json(&id, now_ms)?
+                                    .get("catch_up")
+                                    .cloned()
+                                    .ok_or_else(|| host::fail("internal", "catch-up view"))?,
+                            ));
+                        }
                         JoinOutcome::Refused { reason, .. } => {
                             return Err(host::fail("rejoin_needed", reason));
                         }
@@ -315,8 +341,14 @@ impl GroupEngine<'_> {
         }
         for id in store.index_ids()? {
             let Some(group) = store.group(&id)? else { continue };
-            if !group.member || group.removed { continue; }
-            let parts = Parts { mls:self.runtime.mls(),store:&store,root:join::data_root(self.client)? };
+            if !group.member || group.removed {
+                continue;
+            }
+            let parts = Parts {
+                mls: self.runtime.mls(),
+                store: &store,
+                root: join::data_root(self.client)?,
+            };
             if let Err(error) = self.poll_requests(&parts, &group, now_ms).await {
                 let mut view = store.view(&id)?;
                 view.pending = None;

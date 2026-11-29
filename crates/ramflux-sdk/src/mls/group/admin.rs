@@ -44,15 +44,20 @@ pub(crate) async fn leave(
     let receipt = commit::parse_receipt(&reply_bytes(&reply)?)?;
     let pending = parts.store.staging();
     let subject = super::presentation::subject(&pending, &group, &p)?;
-    pending.service(&group, super::presentation::ServiceRow {
-        log_seq:receipt.log_seq, appended_at:receipt.appended_at_ms, kind:"membership".to_owned(),
-        body:json!({"changes":[super::presentation::change(&subject,&group,"left")]}),
-    })?;
+    pending.service(
+        &group,
+        super::presentation::ServiceRow {
+            log_seq: receipt.log_seq,
+            appended_at: receipt.appended_at_ms,
+            kind: "membership".to_owned(),
+            body: json!({"changes":[super::presentation::change(&subject,&group,"left")]}),
+        },
+    )?;
     group.member = false;
     group.log_seq = group.log_seq.max(receipt.log_seq);
     pending.put_group_progress(&group)?;
     pending.commit_projection()?;
-    crate::mls::epoch_event::emit(&group.group_id,parts.mls);
+    crate::mls::epoch_event::emit(&group.group_id, parts.mls);
     let _ = stage_leave_proposal(parts, &group, now_ms).await;
     Ok(())
 }

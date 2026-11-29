@@ -262,11 +262,13 @@ impl GroupEngine<'_> {
         let group = super::commit::load_group(&store, group_id)?;
         let mine = display::our_p(&group.owner_seed);
         let roster = store.roster(group_id)?;
-        let posts: Vec<Value> =
-            rows.iter().map(|row| match row {
+        let posts: Vec<Value> = rows
+            .iter()
+            .map(|row| match row {
                 members::TimelineRow::Post(row) => Ok(history_value(self, &roster, row, mine)),
                 members::TimelineRow::Service(row) => enrich_service(self, row.json()?),
-            }).collect::<Result<_,SdkError>>()?;
+            })
+            .collect::<Result<_, SdkError>>()?;
         Ok(json!({
             "posts": posts,
             "floor_log_seq": floor,
@@ -524,9 +526,18 @@ fn info_value(
     let agents = roster.iter().filter(|row| row.ai_flag != 0).count();
     let view = parts.store.view(&group.group_id)?;
     let pending_requests = if group.admin {
-        view.pending.as_ref().map(|rows| rows.iter().filter(|row|
-            row.get("expires_at").and_then(Value::as_u64).is_some_and(|expiry| expiry > now_ms)).count())
-    } else { None };
+        view.pending.as_ref().map(|rows| {
+            rows.iter()
+                .filter(|row| {
+                    row.get("expires_at")
+                        .and_then(Value::as_u64)
+                        .is_some_and(|expiry| expiry > now_ms)
+                })
+                .count()
+        })
+    } else {
+        None
+    };
     let head_commit_log_seq = view.head_commit_log_seq.filter(|seq| *seq == group.log_seq);
     Ok(json!({
         "group_id": b64(&group.group_id),
@@ -605,7 +616,8 @@ fn activity_of(parts: &Parts<'_>, group: &GroupRow) -> Result<u64, SdkError> {
         .filter_map(|row| row.appended_at)
         .max()
         .unwrap_or(0);
-    let service = parts.store.services(&group.group_id)?.iter().map(|row|row.appended_at).max().unwrap_or(0);
+    let service =
+        parts.store.services(&group.group_id)?.iter().map(|row| row.appended_at).max().unwrap_or(0);
     Ok(group.last_commit_ms.max(group.created_at_ms).max(hist).max(service))
 }
 
@@ -799,23 +811,31 @@ fn queue_reason(raw: &str) -> &'static str {
     }
 }
 
-pub(super) fn enrich_service(engine: &GroupEngine<'_>, mut value: Value) -> Result<Value,SdkError> {
-    fn enrich(engine: &GroupEngine<'_>, author: &mut Value) -> Result<(),SdkError> {
+pub(super) fn enrich_service(
+    engine: &GroupEngine<'_>,
+    mut value: Value,
+) -> Result<Value, SdkError> {
+    fn enrich(engine: &GroupEngine<'_>, author: &mut Value) -> Result<(), SdkError> {
         let is_me = author.get("is_me").and_then(Value::as_bool).unwrap_or(false);
         let anchor = author.get("anchor").and_then(Value::as_str).unwrap_or("");
         let contact = if is_me { None } else { contact_name(engine.client, anchor) };
         let local = is_me.then(|| local_name(engine.client)).flatten();
         let name = local.as_deref().or_else(|| author.get("display").and_then(Value::as_str));
         let resolved = resolve_display(contact.as_deref(), name, is_me);
-        let object = author.as_object_mut().ok_or_else(||fail("internal","service author object"))?;
-        object.insert("display".to_owned(),json!(resolved.display));
-        object.insert("display_source".to_owned(),json!(resolved.display_source));
+        let object =
+            author.as_object_mut().ok_or_else(|| fail("internal", "service author object"))?;
+        object.insert("display".to_owned(), json!(resolved.display));
+        object.insert("display_source".to_owned(), json!(resolved.display_source));
         Ok(())
     }
     if let Some(rows) = value.get_mut("changes").and_then(Value::as_array_mut) {
-        for row in rows { enrich(engine, row)?; }
+        for row in rows {
+            enrich(engine, row)?;
+        }
     }
-    if let Some(by) = value.get_mut("by") { enrich(engine, by)?; }
+    if let Some(by) = value.get_mut("by") {
+        enrich(engine, by)?;
+    }
     Ok(value)
 }
 
