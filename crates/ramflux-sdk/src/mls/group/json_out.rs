@@ -87,9 +87,18 @@ impl GroupEngine<'_> {
     pub(crate) fn info_json(&self, group_id: &[u8; 32], now_ms: u64) -> Result<Value, SdkError> {
         open_parts!(self, store, parts);
         let group = super::commit::load_group(&store, group_id)?;
-        super::commit::require_member(&group)?;
+        let state = super::commit::departure_state(&group);
+        if state.is_none() {
+            super::commit::require_member(&group)?;
+        }
         let activity = activity_of(&parts, &group)?;
-        info_value(self, &parts, &group, activity, now_ms)
+        let mut info = info_value(self, &parts, &group, activity, now_ms)?;
+        if let Some(state) = state {
+            info.as_object_mut()
+                .ok_or_else(|| fail("internal", "group info"))?
+                .insert("state".to_owned(), json!(state));
+        }
+        Ok(info)
     }
 
     pub(crate) fn members_json(
@@ -258,9 +267,10 @@ impl GroupEngine<'_> {
         limit: Option<u32>,
     ) -> Result<Value, SdkError> {
         open_parts!(self, store, parts);
+        let group = super::commit::load_group(&store, group_id)?;
+        let state = super::commit::departure_state(&group);
         let (rows, floor, last, more) =
             members::history_page(&parts, group_id, after, before, limit)?;
-        let group = super::commit::load_group(&store, group_id)?;
         let mine = display::our_p(&group.owner_seed);
         let roster = store.roster(group_id)?;
         let posts: Vec<Value> = rows
@@ -270,12 +280,18 @@ impl GroupEngine<'_> {
                 members::TimelineRow::Service(row) => enrich_service(self, row.json()?),
             })
             .collect::<Result<_, SdkError>>()?;
-        Ok(json!({
+        let mut body = json!({
             "posts": posts,
             "floor_log_seq": floor,
             "last_log_seq": last,
             "more": more,
-        }))
+        });
+        if let Some(state) = state {
+            body.as_object_mut()
+                .ok_or_else(|| fail("internal", "group history"))?
+                .insert("state".to_owned(), json!(state));
+        }
+        Ok(body)
     }
 
     pub(crate) async fn refresh_json(

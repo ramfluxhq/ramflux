@@ -10,7 +10,7 @@ Tier is always 1000. `group_id` is 32 bytes, hex or base64url as the rest of the
 |---|---|---|---|
 | `group.create` | `{name, tier: 1000, approval: bool}` | `{group_id, invite: {invite_id, link, max_uses, uses_left, expires_at}}` | `tier_unavailable{allowed:[1000]}`, `host_unreachable` |
 | `group.list` | `{cursor?, limit?}` | `{groups[info row], cursor?}` order `last_activity_at` desc, then `group_id` | — |
-| `group.info` | `{group_id}` | one info row | `not_member{group_id}` |
+| `group.info` | `{group_id}` | one info row; a left or removed account also gets `state: left\|removed` | `not_member{group_id}` only when this account has no local row |
 | `group.members` | `{group_id, cursor?, limit?}` | `{rows[{anchor, display, display_source, role, ai_flag, devices: string[], is_me}], cursor?}` | `not_member` |
 | `group.invite.create` | `{group_id, max_uses?: 100, ttl_s?: 604800}` | `{invite_id, link, max_uses, uses_left, expires_at}` | `not_member`, `rate_limited`, `host_unreachable` |
 | `group.invite.revoke` | `{group_id, invite_id}` | `{state: revoked}` | `unknown_invite`, `not_member` |
@@ -22,7 +22,7 @@ Tier is always 1000. `group_id` is 32 bytes, hex or base64url as the rest of the
 | `group.requests.decline` | `{group_id, request_id}` | `{state: declined}` | `not_admin`, `request_not_found` |
 | `group.send` | `{group_id, text? \| media? \| card_json?, reply_to?, mentions?}` | `{post_id, state, params}` | `not_member`, `too_large{max_bytes}`, `attachment_too_large{max_bytes: 16777216}`, `too_many_attachments{max: 10}`, `rejoin_needed{reason}`, `rate_limited` |
 | `group.attachment.get` | `{group_id, attachment_id, offset?:0, limit?:524288}` | `{attachment_id, data, offset, size, next_offset}` (`data`: base64url range; `limit`: 1..524288) | `not_member`, `not_found`, `expired`, `host_unreachable` |
-| `group.history` | `{group_id, after_log_seq? \| before_log_seq?, limit?}` | `{posts[history row], floor_log_seq, last_log_seq, more}` | `not_member` |
+| `group.history` | `{group_id, after_log_seq? \| before_log_seq?, limit?}` | `{posts[history row], floor_log_seq, last_log_seq, more}`; a left or removed account also gets `state: left\|removed` and only rows through that log position | `not_member` only when this account has no local row |
 | `group.refresh` | `{group_id?}` | `{groups[{group_id, last_log_seq, new_posts}]}` | `host_unreachable`, `not_member` |
 | `group.mark_read` | `{group_id, log_seq}` | `{read_log_seq, unread, unread_mentions}` | `not_member` |
 | `group.message.delete` | `{group_id, post_id}` | `{post_id, state: deleted, log_seq}` or `{post_id, state: queued \| delayed_privacy, params}` | `message_not_found`, `not_author`, `rate_limited` |
@@ -81,7 +81,7 @@ In the beta, the removed device receives `change: removed` even when the adminis
 
 Own unsent posts sit after the appended rows on the newest page, and on an `after_log_seq` page whose `more` is false. They are `{log_seq: null, appended_at: null, post_id, kind, author, body, reply_to?, mentions[], state: pending, send{state, params}}`. `rate_limited` and `failed` are not stored.
 
-`more` means more rows in the requested direction. A group leaves `group.list` when this device's leaf leaves. `group.info`, `group.history`, and `group.send` then return `not_member`.
+`more` means more rows in the requested direction. A group leaves `group.list` when this device's leaf leaves. `group.send` then returns `not_member`. `group.info` and `group.history` stay local: they return the stored snapshot and the rows through the leave or removal log position, with `state: left` or `state: removed`, and they do not open a network read. `not_member` remains only when no local group row exists. A ban is `state: removed` on this account.
 
 ## 5. Send states
 
