@@ -4,10 +4,13 @@
 //! Notify-to-federation handoff contract for central push, plus the push state file.
 //! Frames on the Unix socket and in the state file are `u32be length || JSON`.
 use serde::{Deserialize, Serialize};
-use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+#[cfg(unix)]
+use std::io::Read;
+use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 use crate::NodeCoreError;
@@ -17,6 +20,7 @@ pub const HANDOFF_VERSION: u8 = 1;
 pub const MAX_HANDOFF_FRAME: usize = 40 * 1024;
 pub const MAX_WAKES: usize = 32;
 /// Total time bound of one blocking handoff exchange.
+#[cfg(unix)]
 const HANDOFF_TOTAL: Duration = Duration::from_secs(12);
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -179,7 +183,8 @@ pub fn read_push_central_state(path: &Path) -> Result<Option<PushCentralState>, 
         .map_err(|error| invalid(format!("parse push state: {error}")))
 }
 
-/// Writes the state file atomically: temporary file (mode 0600), fsync, rename.
+/// Writes the state file atomically: temporary file, fsync, rename.
+/// Unix creates that temporary file with mode 0600.
 /// # Errors
 /// Returns a configuration error when the file cannot be written.
 pub fn write_push_central_state(
@@ -190,12 +195,7 @@ pub fn write_push_central_state(
         .map_err(|error| invalid(format!("encode push state: {error}")))?;
     let tmp = path.with_extension("tmp");
     let renamed = (|| -> std::io::Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
+        let mut file = open_state_file(&tmp)?;
         file.write_all(&bytes)?;
         file.sync_all()?;
         std::fs::rename(&tmp, path)
@@ -213,10 +213,24 @@ pub fn write_push_central_state(
     }
 }
 
+/// Opens the state file. Unix mode bits are 0600; Windows has no `OpenOptions::mode`.
+fn open_state_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
 /// Blocking client used by notify: connect, one request, one reply, 12 s total bound.
+/// The carrier is a Unix socket. Other platforms return a typed refusal.
 /// # Errors
 /// Returns an error when the request is oversized, the socket is unreachable, the exchange
-/// times out, or the reply is not a valid frame.
+/// times out, the reply is not a valid frame, or the platform has no Unix socket.
+#[cfg(unix)]
 pub fn exchange_handoff(
     socket: &Path,
     request: &HandoffRequest,
@@ -248,6 +262,17 @@ pub fn exchange_handoff(
         .map_err(|error| invalid(format!("parse handoff reply: {error}")))
 }
 
+/// # Errors
+/// Always returns a configuration error: this platform has no Unix handoff socket.
+#[cfg(not(unix))]
+pub fn exchange_handoff(
+    _socket: &Path,
+    _request: &HandoffRequest,
+) -> Result<HandoffReply, NodeCoreError> {
+    Err(invalid("push handoff socket is unsupported on this platform".into()))
+}
+
+#[cfg(unix)]
 fn write_frame(stream: &mut UnixStream, body: &[u8]) -> Result<(), NodeCoreError> {
     let len = u32::try_from(body.len()).map_err(|_| invalid("handoff frame too long".into()))?;
     stream
@@ -256,6 +281,7 @@ fn write_frame(stream: &mut UnixStream, body: &[u8]) -> Result<(), NodeCoreError
         .map_err(|error| invalid(format!("write handoff: {error}")))
 }
 
+#[cfg(unix)]
 fn read_frame(stream: &mut UnixStream) -> Result<Vec<u8>, NodeCoreError> {
     let mut header = [0_u8; 4];
     stream
