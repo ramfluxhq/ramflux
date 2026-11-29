@@ -18,6 +18,9 @@ pub(super) fn validate(state_path: &Path, account: &str, workspace: &Path) -> Re
     super::runtime::check_dir(&parent, false)?;
     let workspace = std::fs::canonicalize(workspace)
         .map_err(|_| super::refused("host_workspace_invalid", "PRX workspace is unavailable"))?;
+    if !workspace.is_dir() {
+        return Err(super::refused("host_workspace_invalid", "PRX workspace must be a directory"));
+    }
     let mut name = String::with_capacity(64);
     let hash = Sha256::digest(account.as_bytes());
     for byte in hash.as_slice() {
