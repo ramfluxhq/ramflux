@@ -336,7 +336,7 @@ async fn contact02_r2_expiry_between_admission_and_projection_cannot_publish_con
     message(&mut state, "expiry-race").await?;
     let entry = frames(&directory)?.into_iter().next().ok_or_else(|| invalid("message"))?;
     let client = account(&state, "bob")?;
-    let mut opened = client.open_routed(&entry, "bob")?;
+    let mut opened = client.open_routed_for_apply(&entry, "bob")?;
     opened.routing.message_id = client.projection_id(&entry)?;
     client.contact_route_gate(&entry, &opened.routing, &opened.body)?;
     let source = root(&state, "alice")?;
@@ -393,7 +393,7 @@ async fn contact02_r2_budget_backpressure_keeps_gateway_ciphertext_and_redrives_
             )?);
         }
     }
-    let (mut dm, conversation) = known_peer_traffic(&mut state, &directory).await?;
+    let (mut dm, conversation) = Box::pin(known_peer_traffic(&mut state, &directory)).await?;
     dm.inbox_seq = 2;
     *directory.incoming.lock().map_err(|_| invalid("inbox"))? = vec![entry.clone(), dm];
     crate::bus::sync_driver::run(state.accounts.get_mut("bob").ok_or_else(|| invalid("bob"))?)
@@ -744,9 +744,18 @@ async fn known_peer_traffic(
     let receiver = bus_state.accounts.get("bob").ok_or_else(|| invalid("receiver"))?;
     receiver.client.persist_observed_identity_directory_now(&manifest)?;
     receiver.client.establish_friend_link("known-peer", &source_root, &peer_root)?;
+    {
+        let source = bus_state.accounts.get_mut("carol").ok_or_else(|| invalid("source"))?;
+        source.client.persist_observed_identity_directory_now(&bob_manifest)?;
+        source.client.establish_friend_link("known-peer", &source_root, &peer_root)?;
+    }
+    let carol = bus_state.accounts.remove("carol").ok_or_else(|| invalid("source"))?;
+    {
+        let bob = bus_state.accounts.get("bob").ok_or_else(|| invalid("receiver"))?;
+        crate::client::native_test_support::mls::ensure_dm(&carol.client, &bob.client, 0)?;
+    }
+    bus_state.accounts.insert("carol".into(), carol);
     let source = bus_state.accounts.get_mut("carol").ok_or_else(|| invalid("source"))?;
-    source.client.persist_observed_identity_directory_now(&bob_manifest)?;
-    source.client.establish_friend_link("known-peer", &source_root, &peer_root)?;
     let device = bob_manifest.devices.first().ok_or_else(|| invalid("peer device"))?;
     let message = GatewayDirectMessage {
         conversation_id: conversation.clone(),

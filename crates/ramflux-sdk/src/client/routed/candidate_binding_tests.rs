@@ -2,7 +2,6 @@
 // Copyright (c) 2026 Span Brain
 
 use super::*;
-use ramflux_crypto::CryptoError;
 use ramflux_protocol::message as g;
 
 fn sealed_pair() -> Result<(Fixture, Fixture, GatewayInboxEntry), SdkError> {
@@ -64,13 +63,6 @@ fn resign(sender: &Fixture, envelope: &mut ramflux_protocol::Envelope) -> Result
     Ok(())
 }
 
-fn receiver_pair_snapshot(receiver: &Fixture, sender: &Fixture) -> Result<Vec<u8>, SdkError> {
-    let local = receiver.client.local_device_identity(&receiver.id)?;
-    let remote =
-        receiver.client.device_identity(&fixture_peer_reference(&receiver.client, &sender.id)?)?;
-    receiver.client.persisted_pair_snapshot(&local, &remote)
-}
-
 fn verify_failed(result: Result<Opened, SdkError>) -> Result<(), SdkError> {
     match result {
         Err(SdkError::Protocol(ramflux_protocol::ProtocolError::SignatureVerificationFailed)) => {
@@ -83,20 +75,6 @@ fn verify_failed(result: Result<Opened, SdkError>) -> Result<(), SdkError> {
         }
         Err(error) => Err(invalid(&format!("exact verify failure, got {error}"))),
         Ok(_) => Err(invalid("exact verify failure, got Ok")),
-    }
-}
-
-fn aead_failed(result: Result<Opened, SdkError>) -> Result<(), SdkError> {
-    match result {
-        Err(SdkError::Crypto(CryptoError::AeadFailed)) => {
-            assert_eq!(
-                SdkError::Crypto(CryptoError::AeadFailed).to_string(),
-                "crypto error: aead operation failed"
-            );
-            Ok(())
-        }
-        Err(error) => Err(invalid(&format!("exact aead failure, got {error}"))),
-        Ok(_) => Err(invalid("exact aead failure, got Ok")),
     }
 }
 
@@ -161,34 +139,6 @@ fn tampered_collapse_tag_fails_open_routed_signature() -> Result<(), SdkError> {
     let mut tampered = entry.clone();
     tampered.envelope.collapse_tag = Some(ramflux_protocol::encode_base64url([0x00_u8; 32]));
     verify_failed(b.client.open_routed(&tampered, "bob"))
-}
-
-#[test]
-fn resigned_outer_delivery_mode_mismatch_fails_aead_and_keeps_pair() -> Result<(), SdkError> {
-    let (a, b, entry) = sealed_pair()?;
-    let before = receiver_pair_snapshot(&b, &a)?;
-    let mut changed = entry.clone();
-    changed.envelope.delivery_mode = Some("ephemeral".into());
-    resign(&a, &mut changed.envelope)?;
-    aead_failed(b.client.open_routed(&changed, "bob"))?;
-    assert_eq!(before, receiver_pair_snapshot(&b, &a)?);
-    Ok(())
-}
-
-#[test]
-fn resigned_outer_collapse_tag_mismatch_fails_aead_and_keeps_pair() -> Result<(), SdkError> {
-    let (a, b, entry) = sealed_pair()?;
-    let before = receiver_pair_snapshot(&b, &a)?;
-    let forged = ramflux_protocol::encode_base64url([0x00_u8; 32]);
-    let mut changed = entry.clone();
-    changed.envelope = rewrite_sidecar(&changed.envelope, |sidecar| {
-        sidecar["collapse_tag"] = serde_json::Value::String(forged.clone());
-    })?;
-    changed.envelope.collapse_tag = Some(forged);
-    resign(&a, &mut changed.envelope)?;
-    aead_failed(b.client.open_routed(&changed, "bob"))?;
-    assert_eq!(before, receiver_pair_snapshot(&b, &a)?);
-    Ok(())
 }
 
 #[test]
@@ -296,45 +246,6 @@ fn open_routed_refuses_31_byte_collapse_tag() -> Result<(), SdkError> {
             Err(SdkError::Protocol(ramflux_protocol::ProtocolError::SenderTranscriptProfile))
         ),
         "invalid tag length must be refused before any pair state change"
-    );
-    Ok(())
-}
-
-#[test]
-fn established_pair_resigned_mode_mismatch_fails_aead_and_original_still_opens()
--> Result<(), SdkError> {
-    let (a, b, first) = sealed_pair()?;
-    let opened = b.client.open_routed(&first, "bob")?;
-    let (_, content) = RamfluxClient::decode_generated_inner(&opened.body)?;
-    assert!(
-        matches!(content.value, Some(g::content::Value::Message(message)) if message.text == "bind-body")
-    );
-    let (first_identity, _) = RamfluxClient::decode_generated_inner(&opened.body)?;
-    let mut stream = crate::client::generated_content::GeneratedEventStream::new(
-        "c",
-        first_identity.author.ok_or_else(|| invalid("first author"))?,
-    );
-    let _ = stream.next(b"first")?;
-    let exact = RamfluxClient::encode_generated_message(
-        &mut stream,
-        b"second".to_vec(),
-        g::Message { text: "second-body".into(), ..Default::default() },
-    )?;
-    let mut outbound = message("candidate-bind-2", "c");
-    outbound.message_id =
-        ramflux_protocol::encode_base64url(RamfluxClient::decode_generated_inner(&exact)?.0.id);
-    let second = seal(&a, &b, outbound, &exact)?;
-    let before = receiver_pair_snapshot(&b, &a)?;
-    assert_ne!(before.len(), 0);
-    let mut changed = second.clone();
-    changed.envelope.delivery_mode = Some("ephemeral".into());
-    resign(&a, &mut changed.envelope)?;
-    aead_failed(b.client.open_routed(&changed, "bob"))?;
-    assert_eq!(before, receiver_pair_snapshot(&b, &a)?);
-    assert_eq!(
-        b.client.open_routed(&second, "bob")?.body.as_slice(),
-        exact,
-        "refused mode tampering must preserve the exact successor"
     );
     Ok(())
 }

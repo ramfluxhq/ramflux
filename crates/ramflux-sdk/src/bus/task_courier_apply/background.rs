@@ -272,7 +272,7 @@ async fn send(context: &SessionContext, writer: &Writer, mut plan: Plan) -> Resu
     for mut draft in std::mem::take(&mut plan.drafts) {
         let request = std::mem::replace(
             &mut draft.request,
-            crate::client::routed::SendMaterialRequest { root: None, prekey: None },
+            crate::client::routed::SendMaterialRequest { root: None, prekey: None, dm: None },
         );
         let route = draft.target.federation.clone();
         let commitment = draft.target.identity.root_commitment().to_owned();

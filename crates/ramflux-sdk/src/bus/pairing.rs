@@ -521,13 +521,6 @@ pub(super) fn adopt_installed(
     index.set_account_unlocked(account_id, true)?;
     index.set_active_account(account_id)?;
     account.client.bind_process_media_ownership(state.config.media_ownership())?;
-    if let Err(error) = crate::bus::dispatch::conversation_security::schedule_new_device(
-        &account.client,
-        &device_id,
-        &anchor,
-    ) {
-        tracing::warn!(%error, "mls new device");
-    }
     state.accounts.insert(account_id.into(), account);
     state.active_account_id = Some(account_id.into());
     Ok(true)
@@ -550,7 +543,35 @@ pub(super) fn refresh_source_role(
     {
         // Refresh public authority without resetting the installed transport credentials.
         account.gateway_config.principal_id.clone_from(&current.record().body.principal_id);
+        let verified = current.verified().clone();
+        if let Some(previous) = account.client.born_v3_account.as_ref() {
+            for device in &verified.envelope().body.devices {
+                if device.status == ramflux_protocol::DeviceSetStatus::Active
+                    && !verified.revoked_ids().contains(&device.device_id)
+                    && device.branch_certificate.as_ref().is_some_and(|certificate| {
+                        certificate.body.capabilities.iter().any(|scope| scope == "message")
+                    })
+                    && !previous
+                        .record()
+                        .body
+                        .devices
+                        .iter()
+                        .any(|old| old.device_id == device.device_id)
+                {
+                    crate::mls::group::schedule_own_device_add(
+                        &account.client,
+                        &id,
+                        &device.device_id,
+                    )?;
+                }
+            }
+        }
         account.client.born_v3_account = Some(Box::new(current));
+        crate::bus::dispatch::conversation_security::schedule_observed_devices(
+            &account.client,
+            &verified,
+            true,
+        )?;
     }
     // A pairing generation restart stores a config with no branch and no source.
     // Put back the same fields `sealing_config` reads, so the stored copy is not

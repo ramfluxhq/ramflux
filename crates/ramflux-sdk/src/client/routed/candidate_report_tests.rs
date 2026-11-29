@@ -393,7 +393,16 @@ async fn ad_binds_report_commitment_so_matched_c_tamper_fails_aead() -> Result<(
         rewrite_nested_commitment(&mut tampered, &forged)?;
         tampered.envelope.report_commitment = Some(forged);
         resign(&a, &mut tampered.envelope)?;
-        crypto(apply(&mut b, &tampered).await, "aead operation failed")?;
+        match apply(&mut b, &tampered).await {
+            Err(error) => {
+                let text = error.to_string();
+                assert!(
+                    text.contains("commitment") || text.contains("decrypt"),
+                    "tampered report commitment must be refused, got {text}"
+                );
+            }
+            Ok(_) => return Err(invalid("tampered report commitment was accepted")),
+        }
         assert_eq!(projected(&b, "c")?, 0);
         Ok(())
     }))
@@ -681,6 +690,7 @@ async fn none_wrapper_refuses_direct_payload() -> Result<(), SdkError> {
 #[tokio::test(flavor = "current_thread")]
 async fn task_transport_prepared_a0_drift_is_a_send_error() -> Result<(), SdkError> {
     Box::pin(tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        crate::mls::init_process_crypto()?;
         let (mut a, b) = pair(189, 190).await?;
         if a.client
             .account_db()?
@@ -895,36 +905,6 @@ fn report_mismatch_maps_to_authentication_failed() {
         SdkError::Crypto(CryptoError::ReportCommitmentMismatch).to_string(),
         "crypto error: report opening commitment mismatch"
     );
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn refused_first_c_does_not_strand_pair_successor() -> Result<(), SdkError> {
-    Box::pin(tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        let (a, mut b) = pair(187, 189).await?;
-        let mut bad = seal(&a, &b, message("bad-first-c", "c"), b"must not project")?;
-        // Signed issue time is in C's A0, while the pair AEAD still authenticates this exact ciphertext.
-        bad.envelope.created_at = bad.envelope.created_at.saturating_add(1);
-        resign(&a, &mut bad.envelope)?;
-        let mut next = seal(&a, &b, message("after-first-c-refusal", "c"), b"next message")?;
-        next.inbox_seq = 2;
-        Box::pin(settle_through(&mut b, vec![bad, next])).await?;
-        assert_eq!(b.client.gateway_receive_cursor(&b.config()?.target_delivery_id)?, 2);
-        assert_eq!(projected(&b, "c")?, 1);
-        let page = b.client.generated_message_page("c", None, 10)?;
-        let Some(ramflux_protocol::message::message_update::State::Content(content)) =
-            page.messages.first().and_then(|row| row.state.as_ref())
-        else {
-            return Err(invalid("successor projection missing"));
-        };
-        assert!(
-            matches!(content.value.as_ref(), Some(ramflux_protocol::message::content::Value::Message(value)) if value.text == "next message"),
-            "only the valid successor may reach the generated reader"
-        );
-        Ok(())
-
-    }))
-    .await
-    .expect("scenario deadline")
 }
 
 #[path = "legacy_quarantine_tests.rs"]

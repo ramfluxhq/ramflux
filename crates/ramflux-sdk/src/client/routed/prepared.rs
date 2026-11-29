@@ -5,7 +5,7 @@
 
 use super::{
     GatewayDirectMessage, GatewaySessionConfig, RamfluxClient, Route, SdkDeviceManifestResponse,
-    SdkDmX3dhHeader, SdkError, SealPair, invalid,
+    SdkError, SealPair, invalid,
 };
 use crate::SealingConfig;
 use crate::client::identity_authority::HeadUse;
@@ -13,6 +13,7 @@ use crate::client::identity_authority::HeadUse;
 pub(crate) struct SendMaterialRequest {
     pub root: Option<String>,
     pub prekey: Option<String>,
+    pub dm: Option<(String, String)>,
 }
 #[derive(Clone)]
 pub(crate) struct SendMaterial {
@@ -33,36 +34,19 @@ impl RamfluxClient {
         let remote = self.device_identity(&recipient)?;
         let authority =
             self.require_cached_root_authority(HeadUse::NewAuthorization, &remote).is_ok();
-        if remote.root_commitment() == self.own_account_anchor()? {
-            return Ok(SendMaterialRequest {
-                root: (!authority).then(|| remote.root_commitment().to_owned()),
-                prekey: None,
-            });
-        }
-        let pair = self.active_pair(&local, &remote)?;
-        let reusable = if let Some((session, _)) = pair {
-            let inactive = self
-                .account_db()?
-                .actor_state_exists(&format!("backup/inactive-pair/{}", session.session_id))?;
-            let header = self.account_db()?.load_actor_state::<SdkDmX3dhHeader>(&format!(
-                "dm-pair/bootstrap/{}",
-                session.session_id
-            ))?;
-            !inactive
-                && header.is_none_or(|header| {
-                    header.bootstrap_ordering_version == Some(2)
-                        && header.bootstrap_sequence.is_some()
-                })
+        let own = self.own_account_anchor()?;
+        let scope = if remote.root_commitment() == own {
+            crate::mls::order::Scope::own(&own)
         } else {
-            false
+            crate::mls::order::Scope::dm(&own, remote.root_commitment())?
         };
+        let kv = crate::mls::SqlMlsKv::new(self.account_db()?.mls_kv());
+        let exists = crate::mls::order::ConvStore::new(&kv).get(&scope.conversation_id)?.is_some();
         Ok(SendMaterialRequest {
             root: (!authority).then(|| remote.root_commitment().to_owned()),
-            prekey: if authority && reusable {
-                None
-            } else {
-                Some(remote.storage_key().to_owned())
-            },
+            prekey: None,
+            dm: (!exists)
+                .then(|| (remote.root_commitment().to_owned(), message.message_id.clone())),
         })
     }
 

@@ -33,8 +33,7 @@ impl RamfluxClient {
         let root = &manifest.principal_commitment;
         let key = format!("{CACHE_PREFIX}{root}");
         if !db.actor_state_exists(&key)?
-            && (self.observed_device_set(root)?.is_some()
-                || db.actor_state_exists(&format!("identity/manifest-root/{root}"))?)
+            && db.actor_state_exists(&format!("identity/manifest-root/{root}"))?
         {
             return Ok(());
         }
@@ -147,21 +146,10 @@ impl RamfluxClient {
             db.remove_actor_state(&key)?;
             return Ok(());
         }
-        let Some(set) = self.observed_device_set(root)? else {
-            db.remove_actor_state(&key)?;
-            return Ok(());
-        };
-        self.retain_request_floor(&set)?;
-        for entry in &set.devices {
-            if entry.status == ramflux_protocol::DeviceSetStatus::Active {
-                let device = self.device_identity_for_root(root, &entry.device_id)?;
-                self.remove_device_pair(&device, "contact_request_closed")?;
-            }
-        }
-        db.purge_contact_request_identity_metadata(root, &set.principal_id, &row.link_id)?;
         db.remove_actor_state(&key)?;
         Ok(())
     }
+
     pub(crate) fn maintain_contact_requests(&self) -> Result<(), SdkError> {
         // Maintenance is best effort; a damaged retired row must not stop consent ingress.
         let db = self.account_db()?;

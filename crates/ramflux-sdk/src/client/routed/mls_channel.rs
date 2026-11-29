@@ -87,7 +87,14 @@ impl RamfluxClient {
             )
             .await?;
         }
-        Ok(())
+        let remote = self.device_identity(&recipient)?;
+        crate::bus::dispatch::conversation_security::ensure_dm(
+            self,
+            engine,
+            remote.root_commitment(),
+            &message.message_id,
+        )
+        .await
     }
 
     pub(super) fn mls_group_peer(&self, group_id: &[u8]) -> Result<String, SdkError> {
@@ -252,6 +259,15 @@ impl RamfluxClient {
         remote: &ramflux_crypto::RootQualifiedDeviceRef,
         message: &[u8],
     ) -> Result<OpenedMessage, SdkError> {
+        self.open_shared_captured(remote, message, None)
+    }
+
+    pub(super) fn open_shared_captured(
+        &self,
+        remote: &ramflux_crypto::RootQualifiedDeviceRef,
+        message: &[u8],
+        capture: Option<crate::mls::ReceiveCapture>,
+    ) -> Result<OpenedMessage, SdkError> {
         let header = outer_header(message)?;
         let peer = self.mls_group_peer(&header.group_id)?;
         let own = self.own_account_anchor()?;
@@ -259,7 +275,9 @@ impl RamfluxClient {
             return Err(invalid("MLS signing root is outside the conversation"));
         }
         let scope = self.dm_scope(&peer)?;
-        let runtime = MlsRuntime::open_for(self, &[&peer])?;
+        let kv = crate::mls::SqlMlsKv::new(self.account_db()?.mls_kv());
+        let kv = if let Some(capture) = capture { kv.capturing(capture) } else { kv };
+        let runtime = MlsRuntime::open_on(self, &[&peer], kv)?;
         let mls = runtime.mls();
         let state = ConvStore::new(mls.kv()).get(&scope.conversation_id)?.ok_or_else(no_group)?;
         let now = u64::try_from(crate::time::now_unix_timestamp()).unwrap_or(0);

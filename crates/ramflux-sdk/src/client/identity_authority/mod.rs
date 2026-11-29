@@ -25,6 +25,7 @@ pub(crate) use custody_directory::native_fingerprint as native_authority_fingerp
 mod device_identity;
 pub(crate) mod device_namespace;
 mod directory;
+mod message_roster;
 mod owned;
 mod profile;
 pub(crate) mod profile_read;
@@ -34,7 +35,7 @@ pub(crate) mod registration;
 mod verified_roster;
 mod verify;
 use crate::{RamfluxClient, SdkError};
-use ramflux_protocol::{PrincipalKind, SignedDeviceSetRecord};
+use ramflux_protocol::PrincipalKind;
 pub(crate) use verified_roster::VerifiedLayerRoster;
 pub(crate) use verify::{ready_manifest, verify_manifest, verify_manifest_authority};
 pub(crate) fn invalid(reason: &str) -> SdkError {
@@ -57,16 +58,10 @@ impl RamfluxClient {
         let Some(commitment) = identity["contact_identity_commitment"].as_str() else {
             return Ok(None);
         };
-        if let Some(authority) =
-            self.current_custody_authority(commitment, crate::custody::network_now()?)?
-        {
-            return Ok((authority.envelope().body.principal_id == principal)
-                .then_some(authority.envelope().body.principal_kind));
-        }
-        let record = self
-            .account_db()?
-            .load_actor_state::<SignedDeviceSetRecord>(&record_key(commitment))?;
-        Ok(record.filter(|r| r.principal_id == principal).map(|r| r.principal_kind))
+        Ok(self
+            .current_custody_authority(commitment, crate::custody::network_now()?)?
+            .filter(|authority| authority.envelope().body.principal_id == principal)
+            .map(|authority| authority.envelope().body.principal_kind))
     }
     /// Returns a signed kind only after the user verified this contact's current safety material.
     /// # Errors
@@ -125,63 +120,14 @@ impl RamfluxClient {
         purpose: HeadUse,
         identity: &ramflux_crypto::RootQualifiedDeviceRef,
     ) -> Result<(), SdkError> {
-        let device = identity.storage_key();
-        let raw = identity.device_id();
         let db = self.account_db()?;
         if db.load_actor_state::<bool>(&Self::device_revocation_key(identity))?.unwrap_or(false) {
             return Err(invalid("device is locally fenced by a pending root revocation"));
         }
         let now = u64::try_from(crate::time::now_unix_timestamp())
             .map_err(|_| invalid("invalid authority clock"))?;
-        if self.require_custody_device(purpose, identity, now)? {
-            return Ok(());
-        }
-        let row =
-            db.client_record("device", device)?.ok_or_else(|| invalid("device metadata absent"))?;
-        let commitment = row["principal_commitment"]
-            .as_str()
-            .ok_or_else(|| invalid("legacy device has no root authority"))?;
-        let record = db
-            .load_actor_state::<SignedDeviceSetRecord>(&record_key(commitment))?
-            .ok_or_else(|| invalid("legacy device is read-only; refresh root-bound manifest"))?;
-        let signing =
-            row["signing_public_key"].as_str().ok_or_else(|| invalid("device key unavailable"))?;
-        let agreement: [u8; 32] = serde_json::from_value(row["x25519_identity_public"].clone())?;
-        let keys = ramflux_crypto::device_key_commitments(
-            signing,
-            &ramflux_protocol::encode_base64url(agreement),
-        )?;
-        if record.principal_id != row["principal_id"]
-            || !record.devices.iter().any(|e| {
-                e.device_id == raw
-                    && e.status == ramflux_protocol::DeviceSetStatus::Active
-                    && e.signing_key_commitment == keys.0
-                    && e.agreement_key_commitment == keys.1
-                    && row["device_epoch"] == e.device_epoch
-            })
-        {
-            return Err(invalid("device key is revoked or superseded"));
-        }
-        let now = crate::time::now_unix_timestamp();
-        let material = db.load_actor_state::<crate::prekey::SdkDeviceManifestResponse>(
-            &format!("identity/manifest-root/{}", identity.root_commitment()),
-        )?;
-        let issued = row["proof_issued_at"].as_i64().or_else(|| {
-            material.as_ref().and_then(|manifest| {
-                manifest
-                    .devices
-                    .iter()
-                    .find(|entry| entry.device_id == raw)
-                    .and_then(|entry| entry.branch_proof.as_ref().map(|proof| proof.issued_at))
-            })
-        });
-        let issued = issued.ok_or_else(|| {
-            SdkError::InboundPending(
-                "cached proof material timestamp unavailable; refresh manifest".into(),
-            )
-        })?;
-        if !ramflux_crypto::branch_proof_material_is_ready(issued, now) {
-            return Err(SdkError::InboundPending("cached device material is not ready".into()));
+        if !self.require_custody_device(purpose, identity, now)? {
+            return Err(SdkError::InboundPending("custody device authority unavailable".into()));
         }
         Ok(())
     }

@@ -55,6 +55,31 @@ impl Fixture {
         let account = create_with_device(&root.0, id, device, vault.as_ref(), now)?;
         Self::finish_creation(root, vault, id, device, account.record().clone()).await
     }
+
+    /// The same custody account as [`Self::with_device`], without an async branch load.
+    pub(crate) fn blocking(id: &str, device: &str) -> TestResult<Self> {
+        let root = Root::new()?;
+        let vault = Arc::new(TestVault::default());
+        let now = crate::custody::network_now()?;
+        let account = create_with_device(&root.0, id, device, vault.as_ref(), now)?;
+        let record = account.record().clone();
+        let mut client = RamfluxClient::new();
+        client.open_account_index(&root.0)?;
+        client.bind_device_unlock(
+            std::path::Path::new(&root.0),
+            vault.as_ref(),
+            id,
+            crate::client::device_unlock::DeviceSecret::Create,
+        )?;
+        client.seal_new_account_data(
+            id,
+            &record.body.account_anchor,
+            b"native fixture data passphrase",
+        )?;
+        client.unlock_account(id, b"native fixture data passphrase")?;
+        client.initialize_born_v3_branch_for_fixture(device, vault.as_ref())?;
+        Self::ready(client, root, vault, id, device, record)
+    }
     async fn finish_creation(
         root: Root,
         vault: Arc<TestVault>,
@@ -276,5 +301,6 @@ mod named;
 pub(crate) mod sibling_erasure;
 
 pub(crate) mod bus;
+pub(crate) use super::mls_test_fixture as mls;
 pub(crate) mod pairing_history;
 pub(crate) mod router;

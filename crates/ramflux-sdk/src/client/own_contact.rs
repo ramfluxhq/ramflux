@@ -117,45 +117,21 @@ impl RamfluxClient {
     }
     fn own_contact_roster(&self) -> Result<Option<(u64, usize, String)>, SdkError> {
         let own = self.read_device_identity()?.ok_or(SdkError::IdentityRootMissing)?;
-        if let Some(record) =
-            self.current_custody_authority(own.root_commitment(), crate::custody::network_now()?)?
-        {
-            let body = &record.envelope().body;
-            let active = body
-                .devices
-                .iter()
-                .filter(|device| {
-                    device.status == ramflux_protocol::DeviceSetStatus::Active
-                        && !record.revoked_ids().contains(&device.device_id)
-                        && device.branch_certificate.as_ref().is_some_and(|certificate| {
-                            certificate.body.capabilities.iter().any(|scope| scope == "message")
-                        })
-                })
-                .count();
-            return Ok(Some((
-                body.device_set_epoch,
-                active,
-                ramflux_protocol::custody::object_hash(record.envelope())?,
-            )));
-        }
-        self.observed_device_set(own.root_commitment())?
-            .map(|set| {
-                let active = set
-                    .devices
-                    .iter()
-                    .filter(|device| device.status == ramflux_protocol::DeviceSetStatus::Active)
-                    .count();
+        let authority = self
+            .current_custody_authority(own.root_commitment(), crate::custody::network_now()?)?
+            .ok_or(SdkError::IdentityRootMissing)?;
+        let principal = authority.envelope().body.principal_id.as_str();
+        self.custody_message_roster(own.root_commitment(), principal)?
+            .map(|roster| {
                 Ok((
-                    set.device_set_epoch,
-                    active,
-                    ramflux_protocol::hash_base64url(
-                        "ramflux.sdk.own_contact.roster.v1",
-                        &ramflux_protocol::canonical_json_bytes(&set)?,
-                    ),
+                    roster.authority.envelope().body.device_set_epoch,
+                    roster.devices.len(),
+                    ramflux_protocol::custody::object_hash(roster.authority.envelope())?,
                 ))
             })
             .transpose()
     }
+
     #[cfg(test)]
     pub(super) fn own_history_contacts(&self) -> Result<Vec<String>, SdkError> {
         let own = self.owned_device_identity()?;
@@ -445,121 +421,98 @@ pub(crate) fn contact_peer<'a>(
 mod tests {
     use super::*;
     type TestResult = Result<(), Box<dyn std::error::Error>>;
-    pub(super) fn client(
-        path: &std::path::Path,
-        principal: &str,
-        root_seed: u8,
-    ) -> Result<RamfluxClient, SdkError> {
-        let mut client = RamfluxClient::new();
-        client.create_identity_root(principal, [root_seed; 32]);
-        client.create_device_branch(principal, "shared", 1, [root_seed + 1; 32]);
-        client.open_account_index(path)?;
-        client.create_account(principal, principal)?;
-        client.unlock_account(principal, b"own-contact-test")?;
-        Ok(client)
-    }
-    #[test]
-    fn sibling_acceptance_supplies_the_pinned_root_but_never_replaces_a_pin_or_local_block()
+    use crate::client::native_test_support::Fixture;
+    #[tokio::test(flavor = "current_thread")]
+    async fn sibling_acceptance_supplies_the_pinned_root_but_never_replaces_a_pin_or_local_block()
     -> TestResult {
-        let path = ramflux_test_support::TestPath::new()
-            .expect("test: allocate fixture directory")
-            .child(format!(
-                "rf-own-contact-{}-{}",
-                std::process::id(),
-                ramflux_protocol::encode_base64url(&ramflux_crypto::random_32()?[..8])
-            ));
-        let own = client(&path.join("own"), "bob", 1)?;
-        let peer = client(&path.join("peer"), "alice", 3)?;
-        let impostor = client(&path.join("impostor"), "alice", 5)?;
-        let manifest = crate::client::identity_authority::test_support::public_manifest(&peer)?;
-        let own_root = own.owned_device_identity()?.root_commitment().to_owned();
-        own.establish_friend_link("accepted", &own_root, &manifest.principal_commitment)?;
-        let link = own.account_db()?.friend_link("accepted")?;
-        let packet = |manifest: SdkDeviceManifestResponse,
-                      link: ramflux_storage::FriendLinkRecord|
-         -> Result<Vec<u8>, SdkError> { Contact { manifest, link }.bytes() };
-        assert!(own.account_db()?.client_record("identity", "alice")?.is_none());
-        assert!(own.receive_own_contact(&packet(manifest.clone(), link.clone())?)?);
-        assert_eq!(own.trusted_recipient_root("shared")?, manifest.principal_commitment);
-        assert!(own.inbound_relationship_names_root("alice", &manifest.principal_commitment)?);
-        let forged_manifest =
-            crate::client::identity_authority::test_support::public_manifest(&impostor)?;
-        let mut forged_link = link.clone();
-        forged_link.target_id.clone_from(&forged_manifest.principal_commitment);
-        assert!(own.receive_own_contact(&packet(forged_manifest, forged_link)?).is_err());
-        assert_eq!(own.trusted_recipient_root("shared")?, manifest.principal_commitment);
-        own.block_friend_link("accepted")?;
-        own.receive_own_contact(&packet(manifest, link)?)?;
-        assert!(own.account_db()?.friend_link("accepted")?.blocked);
-        drop((own, peer, impostor));
-        Ok(())
+        crate::client::native_test_support::watchdog::within(async {
+            let own_fixture = Fixture::named("bob", "bob", "primary").await?;
+            let own = &own_fixture.client;
+            let peer_fixture = Fixture::named("alice", "alice", "shared").await?;
+            let impostor_fixture = Fixture::named("impostor", "alice", "shared").await?;
+            let manifest = peer_fixture.manifest.clone();
+            let own_root = own.owned_device_identity()?.root_commitment().to_owned();
+            own.establish_friend_link("accepted", &own_root, &manifest.principal_commitment)?;
+            let link = own.account_db()?.friend_link("accepted")?;
+            let packet = |manifest: SdkDeviceManifestResponse,
+                          link: ramflux_storage::FriendLinkRecord|
+             -> Result<Vec<u8>, SdkError> {
+                Contact { manifest, link }.bytes()
+            };
+            assert!(own.account_db()?.client_record("identity", "alice")?.is_none());
+            assert!(own.receive_own_contact(&packet(manifest.clone(), link.clone())?)?);
+            assert_eq!(own.trusted_recipient_root("shared")?, manifest.principal_commitment);
+            assert!(own.inbound_relationship_names_root("alice", &manifest.principal_commitment)?);
+            let forged_manifest = impostor_fixture.manifest.clone();
+            let mut forged_link = link.clone();
+            forged_link.target_id.clone_from(&forged_manifest.principal_commitment);
+            assert!(own.receive_own_contact(&packet(forged_manifest, forged_link)?).is_err());
+            assert_eq!(own.trusted_recipient_root("shared")?, manifest.principal_commitment);
+            own.block_friend_link("accepted")?;
+            own.receive_own_contact(&packet(manifest, link)?)?;
+            assert!(own.account_db()?.friend_link("accepted")?.blocked);
+            Ok(())
+        })
+        .await?
     }
-    #[test]
-    fn sibling_link_id_collision_cannot_replace_a_different_blocked_relationship() -> TestResult {
-        let path = ramflux_test_support::TestPath::new()
-            .expect("test: allocate fixture directory")
-            .child(format!(
-                "rf-contact-collision-{}",
-                ramflux_protocol::encode_base64url(&ramflux_crypto::random_32()?[..8])
-            ));
-        let own = client(&path.join("own"), "bob", 1)?;
-        let peer = client(&path.join("peer"), "alice", 3)?;
-        let other = client(&path.join("other"), "carol", 5)?;
-        let manifest = crate::client::identity_authority::test_support::public_manifest(&peer)?;
-        let other_manifest =
-            crate::client::identity_authority::test_support::public_manifest(&other)?;
-        let own_root = own.owned_device_identity()?.root_commitment().to_owned();
-        own.establish_friend_link("collision", &own_root, &other_manifest.principal_commitment)?;
-        own.block_friend_link("collision")?;
-        let before = own.account_db()?.friend_link("collision")?;
-        let mut link = before.clone();
-        link.target_id.clone_from(&manifest.principal_commitment);
-        link.blocked = false;
-        link.state = "accepted".into();
-        link.capability_revoked_at = None;
-        let packet = Contact { manifest, link }.bytes()?;
-        assert!(own.receive_own_contact(&packet).is_err());
-        assert_eq!(own.account_db()?.friend_link("collision")?, before);
-        drop((own, peer, other));
-        Ok(())
+    #[tokio::test(flavor = "current_thread")]
+    async fn sibling_link_id_collision_cannot_replace_a_different_blocked_relationship()
+    -> TestResult {
+        crate::client::native_test_support::watchdog::within(async {
+            let own_fixture = Fixture::named("bob", "bob", "primary").await?;
+            let own = &own_fixture.client;
+            let peer_fixture = Fixture::named("alice", "alice", "shared").await?;
+            let other_fixture = Fixture::named("carol", "carol", "shared").await?;
+            let manifest = peer_fixture.manifest.clone();
+            let other_manifest = other_fixture.manifest.clone();
+            let own_root = own.owned_device_identity()?.root_commitment().to_owned();
+            own.establish_friend_link(
+                "collision",
+                &own_root,
+                &other_manifest.principal_commitment,
+            )?;
+            own.block_friend_link("collision")?;
+            let before = own.account_db()?.friend_link("collision")?;
+            let mut link = before.clone();
+            link.target_id.clone_from(&manifest.principal_commitment);
+            link.blocked = false;
+            link.state = "accepted".into();
+            link.capability_revoked_at = None;
+            let packet = Contact { manifest, link }.bytes()?;
+            assert!(own.receive_own_contact(&packet).is_err());
+            assert_eq!(own.account_db()?.friend_link("collision")?, before);
+            Ok(())
+        })
+        .await?
     }
-    #[test]
-    fn contacts_accepted_before_activation_are_backfilled_once_per_own_set() -> TestResult {
-        let path = ramflux_test_support::TestPath::new()
-            .expect("test: allocate fixture directory")
-            .child(format!(
-                "rf-contact-backfill-{}",
-                ramflux_protocol::encode_base64url(&ramflux_crypto::random_32()?[..8])
-            ));
-        let own = client(&path.join("own"), "bob", 1)?;
-        let peer = client(&path.join("peer"), "alice", 3)?;
-        let mut sibling = client(&path.join("sibling"), "bob", 1)?;
-        sibling.create_device_branch("bob", "second", 1, [8; 32]);
-        let manifest = crate::client::identity_authority::test_support::public_manifest(&peer)?;
-        let mut set = crate::client::identity_authority::test_support::public_manifest(&own)?;
-        own.persist_identity_directory(&set)?;
-        own.persist_identity_directory(&manifest)?;
-        let own_root = own.owned_device_identity()?.root_commitment().to_owned();
-        own.establish_friend_link("before-activation", &own_root, &manifest.principal_commitment)?;
-        own.stage_own_contact(&manifest, "before-activation")?;
-        assert_eq!(own.account_db()?.actor_state_usage("own-device/send/")?.0, 0);
-        // A second signed active entry becomes visible after the contact was accepted.
-        let second = crate::client::identity_authority::test_support::public_manifest(&sibling)?
-            .devices
-            .remove(0);
-        set.devices.push(second);
-        crate::client::identity_authority::test_support::sign_manifest(
-            own.identity_root.as_ref().ok_or("root")?,
-            &mut set,
-            2,
-        )?;
-        own.persist_identity_directory(&set)?;
-        assert_eq!(own.stage_contact_backfill_batch()?, 0); // Restriction pass precedes acceptances.
-        assert_eq!(own.stage_contact_backfill_batch()?, 1);
-        assert_eq!(own.stage_contact_backfill_batch()?, 0);
-        assert_eq!(own.account_db()?.actor_state_usage("own-device/send/")?.0, 1);
-        drop((own, peer, sibling));
-        Ok(())
+    #[tokio::test(flavor = "current_thread")]
+    async fn contacts_accepted_before_activation_are_backfilled_once_per_own_set() -> TestResult {
+        crate::client::native_test_support::watchdog::within(async {
+            let mut own_fixture = Fixture::named("bob", "bob", "primary").await?;
+            let own = &own_fixture.client;
+            let peer_fixture = Fixture::named("alice", "alice", "shared").await?;
+            let manifest = peer_fixture.manifest.clone();
+            let set = own_fixture.manifest.clone();
+            own.persist_identity_directory(&set)?;
+            own.persist_identity_directory(&manifest)?;
+            let own_root = own.owned_device_identity()?.root_commitment().to_owned();
+            own.establish_friend_link(
+                "before-activation",
+                &own_root,
+                &manifest.principal_commitment,
+            )?;
+            own.stage_own_contact(&manifest, "before-activation")?;
+            assert_eq!(own.account_db()?.actor_state_usage("own-device/send/")?.0, 0);
+            // Enrollment advances the real custody roster after contact acceptance.
+            let _sibling_fixture = own_fixture.enroll_sibling("backfill-sibling", "second").await?;
+            let own = &own_fixture.client;
+            assert_eq!(own.stage_contact_backfill_batch()?, 0); // Restriction pass precedes acceptances.
+            assert_eq!(own.stage_contact_backfill_batch()?, 1);
+            assert_eq!(own.stage_contact_backfill_batch()?, 0);
+            assert_eq!(own.account_db()?.actor_state_usage("own-device/send/")?.0, 1);
+            Ok(())
+        })
+        .await?
     }
 }
 

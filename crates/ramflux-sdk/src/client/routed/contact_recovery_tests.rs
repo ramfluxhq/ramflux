@@ -27,6 +27,15 @@ async fn lying_lookup()
     let origin = Origin::new(&d).await?;
     let vault = b.vault.clone();
     let bob_root = b.root.0.clone();
+    a.client.stage_candidate_pins(
+        fake.manifest.custody.as_ref().ok_or_else(|| invalid("custody"))?,
+        &fake.manifest.principal_commitment,
+    )?;
+    fake.client.stage_candidate_pins(
+        a.manifest.custody.as_ref().ok_or_else(|| invalid("custody"))?,
+        &a.manifest.principal_commitment,
+    )?;
+    crate::client::native_test_support::mls::ensure_dm(&a.client, &fake.client, 0)?;
     let mut s = born_state(&mut a, &mut b, &d)?;
     s.config.custody_vault = Some(vault);
     s.config.data_root.clone_from(&bob_root);

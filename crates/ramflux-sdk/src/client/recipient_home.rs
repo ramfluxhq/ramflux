@@ -375,7 +375,9 @@ pub(crate) async fn seal_member(
     if (foreign.is_some() || caller.is_some())
         && let Some(base) = directory_base(client, seal.commitment, caller, true).await?
     {
-        client.seal_routed_federated_as(engine, seal.message, seal.body, Some(&base), seal.route)
+        client
+            .seal_routed_federated_as(engine, seal.message, seal.body, Some(&base), seal.route)
+            .await
     } else {
         client.seal_routed_as(engine, seal.message, seal.body, seal.route).await
     }

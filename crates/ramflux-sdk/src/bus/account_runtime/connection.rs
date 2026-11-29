@@ -290,19 +290,7 @@ impl AccountRuntime {
         // retry cannot hold the account borrow the other arms use.
         let work = match work {
             AccountWork::GroupPoll { generation, notices, foreground, reply } => {
-                let current =
-                    self.groups.as_ref().is_some_and(|groups| groups.generation == generation)
-                        && !reply.is_closed();
-                if current
-                    && let Some(account) = self.state.accounts.get_mut(&self.id)
-                    && let Err(error) =
-                        Box::pin(crate::mls::group::poll_account(account, notices, foreground))
-                            .await
-                {
-                    tracing::debug!(%error, "group lifecycle deferred");
-                }
-                let _ = reply.send(());
-                return Ok(current);
+                return Ok(self.apply_group_poll(generation, notices, foreground, reply).await);
             }
             AccountWork::Directory(work) => {
                 self.apply_directory_pausing(*work).await?;
@@ -321,6 +309,12 @@ impl AccountRuntime {
             AccountWork::Fatal { generation, error } => {
                 if generation == handle.generation() {
                     return Err(error);
+                }
+            }
+            AccountWork::EnsureDm { generation, anchor, manifest, reply } => {
+                if generation == handle.generation() && !reply.is_closed() {
+                    let result = Self::apply_mls_prepare(account, anchor, manifest).await;
+                    let _ = reply.send(result);
                 }
             }
             AccountWork::Courier(work) => {
@@ -386,6 +380,49 @@ impl AccountRuntime {
             }
         }
         Ok(publish_networking)
+    }
+
+    async fn apply_group_poll(
+        &mut self,
+        generation: u64,
+        notices: Vec<[u8; 32]>,
+        foreground: bool,
+        reply: tokio::sync::oneshot::Sender<()>,
+    ) -> bool {
+        let current = self.groups.as_ref().is_some_and(|groups| groups.generation == generation)
+            && !reply.is_closed();
+        if current
+            && let Some(account) = self.state.accounts.get_mut(&self.id)
+            && let Err(error) =
+                Box::pin(crate::mls::group::poll_account(account, notices, foreground)).await
+        {
+            tracing::debug!(%error, "group lifecycle deferred");
+        }
+        let _ = reply.send(());
+        current
+    }
+
+    async fn apply_mls_prepare(
+        account: &mut LocalBusAccountState,
+        anchor: Option<(String, String)>,
+        manifest: Option<Box<crate::prekey::SdkDeviceManifestResponse>>,
+    ) -> Result<(), SdkError> {
+        let Some((anchor, operation)) = anchor else {
+            return crate::bus::dispatch::conversation_security::on_unlock(account).await;
+        };
+        if let Some(manifest) = manifest {
+            account.client.accept_fetched_device_manifest(*manifest, &anchor, "mls-prepare")?;
+        }
+        let mut engine = account.session_client().await?;
+        let result = crate::bus::dispatch::conversation_security::ensure_dm(
+            &account.client,
+            &mut engine,
+            &anchor,
+            &operation,
+        )
+        .await;
+        account.apply_session_metadata(engine);
+        result
     }
 
     /// The contact courier's production pass. Durable queue updates and the submit

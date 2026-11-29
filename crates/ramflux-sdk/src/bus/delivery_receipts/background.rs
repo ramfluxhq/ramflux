@@ -506,7 +506,11 @@ pub(crate) async fn test_fetch_material(
         message,
         body: Vec::new(),
         config: crate::bus::connection_manager::SessionMetadata::sealing_config_for(&config)?,
-        request: Some(SendMaterialRequest { root: None, prekey: Some("receipt-peer".into()) }),
+        request: Some(SendMaterialRequest {
+            root: None,
+            prekey: Some("receipt-peer".into()),
+            dm: None,
+        }),
     };
     fetch_material(context, &mut plan).await
 }

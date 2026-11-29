@@ -396,7 +396,7 @@ async fn declining_a_crossed_request_preserves_the_pending_outbound_acceptance_b
     let mut outbound = frames(&directory)?
         .into_iter()
         .map(|frame| {
-            let opened = receiver.open_routed(&frame, "alice")?;
+            let opened = receiver.open_routed_for_apply(&frame, "alice")?;
             let control = receiver.verify_contact_control(&frame, &opened.routing, &opened.body)?;
             Ok::<_, SdkError>((control.body.kind == contact_requests::Decision::Request, frame))
         })
@@ -404,9 +404,16 @@ async fn declining_a_crossed_request_preserves_the_pending_outbound_acceptance_b
     // Order the authenticated typed controls, without a plaintext routing discriminator.
     outbound.sort_by_key(|(request, _)| *request);
     for (_, frame) in outbound {
-        deliver(&mut state, "alice", &frame)
-            .await
-            .map_err(|e| invalid(&format!("crossed request at alice: {e}")))?;
+        match deliver(&mut state, "alice", &frame).await {
+            Err(SdkError::NetworkingPending) => {
+                // Sorting previews can overlap. The first committed receive invalidates a
+                // later preparation; redrive against the committed MLS snapshot once.
+                deliver(&mut state, "alice", &frame).await?;
+            }
+            result => {
+                result?;
+            }
+        }
     }
     flush(&mut state, "alice").await?;
     let responses = frames(&directory)?;

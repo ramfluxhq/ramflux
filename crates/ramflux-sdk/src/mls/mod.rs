@@ -15,6 +15,7 @@ pub(crate) mod order;
 use std::sync::{Arc, OnceLock};
 
 pub use kv_adapter::SqlMlsKv;
+pub(crate) use kv_adapter::{ReceiveCapture, ReceiveWrites};
 use ramflux_mls::{CryptoHandle, Mls, MlsError};
 
 use self::authority::SdkAuthority;
@@ -98,6 +99,14 @@ impl MlsRuntime {
     /// As [`Self::open`].
     pub fn open_for(client: &RamfluxClient, peers: &[&str]) -> Result<Self, SdkError> {
         let kv = SqlMlsKv::new(client.account_db()?.mls_kv());
+        Self::open_on(client, peers, kv)
+    }
+
+    pub(crate) fn open_on(
+        client: &RamfluxClient,
+        peers: &[&str],
+        kv: SqlMlsKv,
+    ) -> Result<Self, SdkError> {
         let authority = Arc::new(SdkAuthority::default());
         // Own head first; further heads are refreshed by the engine on the card's triggers.
         if let Ok(anchor) = client.own_account_anchor() {
