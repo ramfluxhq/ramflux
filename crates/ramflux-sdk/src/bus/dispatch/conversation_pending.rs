@@ -72,13 +72,16 @@ pub(super) fn queue(
 pub(super) fn bind_delivery(
     client: &RamfluxClient,
     operation: &str,
+    conversation: &str,
     event: Option<&str>,
 ) -> Result<(), SdkError> {
     let Some(event) = event else { return Ok(()) };
     let db = client.account_db()?;
     let key = key(operation);
     db.write_transaction(|| {
-        if db.actor_state_exists(&key)? {
+        if db.message_is_deleted(event)? {
+            complete(client, operation, conversation)?;
+        } else if db.actor_state_exists(&key)? {
             // Either the pending UI identity or its allocated event may retire the payload.
             db.bind_message_container_reference(event, &key)?;
         }
