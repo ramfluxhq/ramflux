@@ -131,6 +131,8 @@ pub struct MemberSummary {
     pub device_id: Option<String>,
     /// True when the directory's current record of the account shows the device revoked.
     pub revoked: bool,
+    /// AI marker from the device chain verified when this leaf was admitted.
+    pub ai_flag: bool,
 }
 
 /// A joined group.
@@ -483,13 +485,15 @@ impl<K: MlsKv> Mls<K> {
             };
             members.push(MemberSummary {
                 leaf: member.index.u32(),
-                pseudonym_pk: match identity {
-                    MemberIdentity::Pseudonym { pseudonym_pk } => Some(pseudonym_pk),
+                pseudonym_pk: match &identity {
+                    MemberIdentity::Pseudonym { pseudonym_pk } => Some(*pseudonym_pk),
                     _ => None,
                 },
                 root_commitment,
                 device_id,
                 revoked,
+                ai_flag: matches!(&identity, MemberIdentity::Device(device)
+                    if device.principal_kind != ramflux_protocol::PrincipalKind::Human),
             });
         }
         Ok(members)

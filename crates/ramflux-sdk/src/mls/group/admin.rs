@@ -41,9 +41,19 @@ pub(crate) async fn leave(
     if reply.status != "ok" {
         return Err(host_error(&reply.status, reply.retry_at_ms, group.log_seq));
     }
-    let _ = stage_leave_proposal(parts, &group, now_ms).await;
+    let receipt = commit::parse_receipt(&reply_bytes(&reply)?)?;
+    let pending = parts.store.staging();
+    let subject = super::presentation::subject(&pending, &group, &p)?;
+    pending.service(&group, super::presentation::ServiceRow {
+        log_seq:receipt.log_seq, appended_at:receipt.appended_at_ms, kind:"membership".to_owned(),
+        body:json!({"changes":[super::presentation::change(&subject,&group,"left")]}),
+    })?;
     group.member = false;
-    parts.store.put_group_merged(parts.mls, &group)?;
+    group.log_seq = group.log_seq.max(receipt.log_seq);
+    pending.put_group_progress(&group)?;
+    pending.commit_projection()?;
+    crate::mls::epoch_event::emit(&group.group_id,parts.mls);
+    let _ = stage_leave_proposal(parts, &group, now_ms).await;
     Ok(())
 }
 
@@ -181,8 +191,8 @@ pub(crate) async fn requests(
             "anchor": anchor,
             "self_name": opened.self_name,
             "ai_flag": opened.ai_flag == 1,
-            "requested_at": Value::Null,
-            "expires_at": Value::Null,
+            "requested_at": row.requested_at,
+            "expires_at": row.expires_at,
         }));
     }
     Ok(out)
@@ -415,6 +425,9 @@ pub(super) async fn admin_state(
     let sig = sign_envelope(&group.owner_seed, &header, &output.message);
     header.auth = EnvAuth::AdminSig(sig);
     header.check().map_err(|error| fail("internal", error.to_string()))?;
+    let mut plain_key = group.group_id.to_vec();
+    plain_key.extend_from_slice(&header.post_id);
+    parts.store.write("rf/lg/own-state", &plain_key, &plaintext)?;
     let bytes = Envelope { header, payload: output.message }.encode();
     commit::remember_outbox(parts.store, group, bytes.clone(), "state", now_ms)?;
     let reply =

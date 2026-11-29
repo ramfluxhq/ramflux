@@ -42,6 +42,10 @@ pub struct PendingJoin {
     pub key_package: Vec<u8>,
     /// The sealed roster entry.
     pub sealed: Vec<u8>,
+    /// Host receipt time of the queued request, in milliseconds.
+    pub requested_at: u64,
+    /// Host expiry time of the queued request, in milliseconds.
+    pub expires_at: u64,
 }
 
 /// What `welcome.get` returns: where to pull the Welcome from.
@@ -197,6 +201,8 @@ impl LargeGroupHost {
                         join_pk_id: row.join_pk_id,
                         key_package: row.key_package,
                         sealed: row.sealed,
+                        requested_at: row.created_ms,
+                        expires_at: row.created_ms.saturating_add(super::check::JOIN_TTL_MS),
                     });
                 }
             }

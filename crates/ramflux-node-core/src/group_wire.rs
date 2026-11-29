@@ -31,7 +31,7 @@
 //! | `welcome.get` | ident | `SignedReq` (empty inner body) | `commit_seq u64, blob_ref[32], total u32, bytes u64, var genesis, te u32` |
 //! | `submit`, `leave`, `void` | ident | `Envelope` (admin or P signature) | as member `submit` |
 //! | `admin` | ident | `SignedReq` | empty |
-//! | `join.pending` | ident | `SignedReq` | `count u32` then per row `p[32], queue u8, kind u8, join_pk_id[32], var key_package, var sealed` |
+//! | `join.pending` | ident | `SignedReq` | `count u32` then per row `p[32], queue u8, kind u8, join_pk_id[32], var key_package, var sealed, requested_at u64, expires_at u64` |
 //! | `invite.put` | ident | `SignedReq` (body = invite spec) | empty |
 //! | `invite.revoke` | ident | `SignedReq` (body = invite id) | empty |
 

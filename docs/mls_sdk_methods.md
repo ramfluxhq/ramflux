@@ -46,11 +46,13 @@ There is no `account.profile.set`. The local display name is the existing `profi
 
 ## 2. Info row
 
-`{group_id, name, tier, members, leaves, agents, approval, my_role, host_node, push, catch_up{state: idle|running|rejoining, done, total}, privacy_delay: null | {send_after: ms|null}, quota{post, commit}, last_log_seq, last_activity_at, unread, unread_mentions, read_log_seq, last_post?, warnings[{code, params}]}`
+`{group_id, name, tier, members, leaves, agents, approval, my_role, host_node, push, catch_up{state: idle|running|rejoining, done, total}, privacy_delay: null | {send_after: ms|null}, quota{post, commit}, pending_requests, head_commit_log_seq, last_log_seq, last_activity_at, unread, unread_mentions, read_log_seq, last_post?, warnings[{code, params}]}`
 
 `quota.post` and `quota.commit` are `{limit, remaining, first_day, resets_at?}`. `privacy_delay: null` means under 50 leaves. `{send_after: null}` means the delay applies and a send now goes at once. `{send_after: t}` means a send now waits until `t`.
 
 `unread` counts posts by others with `log_seq > read_log_seq` and state `visible`. `unread_mentions` counts those that mention me or reply to me. `last_post` is `{log_seq, kind, author, snippet, appended_at}` with `snippet` at most 100 characters, text only, otherwise null. `read_log_seq` is device-local and monotonic. A lower `group.mark_read` is ignored.
+
+`pending_requests` is the count of unexpired requests in the latest successful admin-only snapshot, or null when unavailable or this device is not an admin. `head_commit_log_seq` is the current log head only when it is an applied, verified commit, otherwise null; it is not the most recent commit before later posts.
 
 `my_role` is `owner` | `admin` | `member`. `members` is the roster count. `leaves` is the leaf count. `agents` is the count of rows with `ai_flag: true`.
 
@@ -70,6 +72,8 @@ Common: `log_seq`, `appended_at`, `kind`.
 | `membership` | `changes[{change: joined\|left\|removed\|banned\|role_changed\|device_added\|device_removed, anchor, display, display_source, ai_flag, is_me, role?}], by?` |
 | `settings` | `name?, approval?, by` — no `push` |
 | `void` | `voided_log_seq, epoch, by` |
+
+In the beta, the removed device receives `change: removed` even when the administrator used `group.member.ban`. Ban intent is carried in a subsequent state that the removed device cannot decrypt. Remaining members may receive the later `banned` row. This does not promise a stable-anchor ban or a new removal-ground value.
 
 `by` is an Author `{anchor, display, display_source, ai_flag, is_me}`. It is omitted when the committer is the subject (`left`, own `device_added` / `device_removed`, `joined` by `own_device` / `rejoin`) or only the automatic admitter. It is present for `removed`, `banned`, `role_changed`, approval-on `joined`, `settings`, and `void`. Service rows have no `author`.
 
@@ -143,3 +147,9 @@ Group events are committed to the account journal and sent to every live connect
 For account subscriptions, `group.event` always follows the account journal in order, even if omitted from the topic list. Live group fan-out is used only for account-bound connections without an active journal follower. This keeps new live events from overtaking replay.
 
 In-log roster credentials carry the required v2 device certificate, signed with the existing MLS leaf-certificate signer over the group pseudonym. Both admission and snapshot display verify this binding and the pure device chain; a copied public chain cannot be rebound to a different pseudonym.
+
+Group service rows (`membership`, `settings`, `void`) share the history cursor and preserve their original `log_seq` and `appended_at`. Their projection and pending journal publication are committed with the applied entry. Message and service rows use the same paging direction; pending sends appear after the newest retained rows, and on the final forward page. Replaying an already applied entry does not append a second service row.
+
+Pending-request times are host receipt and expiry times in milliseconds, not the observer's first poll time. The `join.pending` host reply carries `requested_at u64, expires_at u64` after each row's sealed roster; the SDK and host must update together. There is no older reply format fallback. Pending request events use the host pseudonym-based request id; `join_result` names the joiner's local request id.
+
+Warning events are state transitions. A changed active warning includes its parameters and `cleared: false`; removing it emits the previous parameters with `cleared: true`. `fork_alarm.params.head_n` is the log index at which two different host-signed heads were verified; a membership gate refusal is not a fork proof. DM security and device-change rows derive `ai_flag` from the admitted device chain, and device-change events name the actual affected scope's hex conversation id, including after recovery.

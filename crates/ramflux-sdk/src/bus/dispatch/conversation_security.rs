@@ -1202,7 +1202,7 @@ fn member_json(member: &ramflux_mls::MemberSummary) -> Value {
     json!({
         "anchor": member.root_commitment.clone().unwrap_or_default(),
         "device_id": member.device_id.clone().unwrap_or_default(),
-        "ai_flag": false,
+        "ai_flag": member.ai_flag,
     })
 }
 
@@ -1487,13 +1487,17 @@ async fn add_device_to_scope(
     match lifecycle::add_devices(engine, runtime.mls(), &store, scope, &one, now).await? {
         CommitOutcome::Accepted { extra: welcome, .. } => {
             fan_welcome(client, engine, &add.anchor, &welcome).await?;
+            let added = runtime.mls().status(&state.group_id)?.members.iter()
+                .filter(|member| member.root_commitment.as_deref() == Some(add.anchor.as_str())
+                    && member.device_id.as_deref() == Some(add.device_id.as_str()))
+                .map(member_json).collect::<Vec<_>>();
             store_event(
                 client,
                 "devices-changed",
                 &hex(&scope.conversation_id),
                 json!({
                     "conversation_id": hex(&scope.conversation_id),
-                    "added": [{ "anchor": add.anchor, "device_id": add.device_id, "ai_flag": false }],
+                    "added": added,
                     "removed": [],
                 }),
             )?;
@@ -1539,26 +1543,38 @@ fn note_recovery_if_marked(account: &LocalBusAccountState) {
     if !take_recovery_marker(&root, &id) {
         return;
     }
-    let anchor = account.client.own_account_anchor().unwrap_or_default();
-    let device = account
-        .client
-        .device_branch
-        .as_ref()
-        .map(|branch| branch.device_id.clone())
-        .unwrap_or_default();
-    note_error(
-        store_event(
-            &account.client,
-            "devices-changed",
-            &id,
-            json!({
-                "conversation_id": anchor,
-                "added": [{ "anchor": anchor, "device_id": device, "ai_flag": false }],
-                "removed": [],
-            }),
-        ),
-        "mls devices-changed",
-    );
+    let result = (|| -> Result<(), SdkError> {
+        let anchor = account.client.own_account_anchor()?;
+        let device = account.client.device_branch.as_ref()
+            .ok_or(SdkError::IdentityRootMissing)?.device_id.clone();
+        let db = account.client.account_db()?;
+        let mut awaiting_admission = false;
+        for key in db.actor_state_keys(SCOPE_PREFIX)? {
+            let Some(row) = db.load_actor_state::<ScopeRow>(&key)? else { continue };
+            let Some(scope) = scope_of_row(&row) else { continue };
+            let peers = scope.anchors.iter().map(String::as_str).collect::<Vec<_>>();
+            let runtime = crate::mls::MlsRuntime::open_for(&account.client, &peers)?;
+            let Some(state) = ConvStore::new(runtime.mls().kv()).get(&scope.conversation_id)? else { continue };
+            if state.removed { continue; }
+            let added = runtime.mls().status(&state.group_id)?.members.iter()
+                .filter(|member| member.root_commitment.as_deref() == Some(anchor.as_str())
+                    && member.device_id.as_deref() == Some(device.as_str()))
+                .map(member_json).collect::<Vec<_>>();
+            if added.is_empty() { awaiting_admission = true; continue; }
+            let conversation_id = hex(&scope.conversation_id);
+            let body = json!({"conversation_id":conversation_id,"added":added,"removed":[]});
+            let event_key = format!("{EVENT_PREFIX}devices-changed/{conversation_id}");
+            if load_event(&account.client,&event_key)?.as_ref() != Some(&body) {
+                store_event(&account.client,"devices-changed",&conversation_id,body)?;
+            }
+        }
+        if awaiting_admission { mark_recovery_marker(&root, &id)?; }
+        Ok(())
+    })();
+    if result.is_err() {
+        note_error(mark_recovery_marker(&root,&id),"mls recovery event retry");
+    }
+    note_error(result, "mls devices-changed");
 }
 
 fn drain_open_strangers(client: &RamfluxClient) -> Result<(), SdkError> {

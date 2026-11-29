@@ -182,25 +182,29 @@ pub(crate) fn journal_events(
     client: &RamfluxClient,
     events: &[events::GroupEvent],
 ) -> Result<(), SdkError> {
-    for event in events {
-        persist_event(client, event)?;
+    for event in events { persist_event(client, event, None)?; }
+    let store = Store::open(client.account_db()?.mls_kv());
+    let mut slot = None;
+    let runtime = client.mls_runtime(&mut slot)?;
+    let engine = GroupEngine::new(client, runtime);
+    for id in store.publication_groups()? {
+        for publication in store.publications(&id)? {
+            let mut event = publication.event;
+            if let Some(body) = event.body.take() {
+                event.body = Some(super::json_out::enrich_service(&engine, body)?);
+            }
+            persist_event(client, &event, Some(publication.id))?;
+        }
+        store.clear_publications(&id)?;
     }
     Ok(())
 }
 
-fn persist_event(client: &RamfluxClient, event: &events::GroupEvent) -> Result<(), SdkError> {
-    let key = format!(
-        "mls-group-event/{}/{}/{}",
-        event.group_id,
-        event.kind,
-        event
-            .log_seq
-            .map(|seq| seq.to_string())
-            .or_else(|| event.post.as_ref()?.get("log_seq")?.as_u64().map(|seq| seq.to_string()))
-            .or_else(|| event.body.as_ref()?.get("request_id")?.as_str().map(str::to_owned))
-            .or_else(|| event.post_id.clone())
-            .unwrap_or_default()
-    );
+fn persist_event(client: &RamfluxClient, event: &events::GroupEvent, publication: Option<u64>) -> Result<(), SdkError> {
+    let encoded = serde_json::to_vec(event)?;
+    let identity = publication.map_or_else(||blake3::hash(&encoded).to_hex().to_string(), |id|id.to_string());
+    let key = format!("mls-group-event/{}/{}", event.group_id, identity);
+    if client.account_db()?.load_actor_state::<JournaledEvent>(&key)?.is_some() { return Ok(()); }
     client
         .account_db()?
         .persist_actor_state(&key, &JournaledEvent { event: event.clone(), at_ms: now_ms()? })?;
@@ -223,8 +227,21 @@ impl GroupEngine<'_> {
                 }
             };
             match outcome {
-                JoinOutcome::Pending { .. } => {}
+                JoinOutcome::Pending { .. } => {
+                    let staged = store.staging();
+                    super::presentation::join_waiting(&staged,&row.group_id,true)?;
+                    staged.commit_projection()?;
+                }
                 JoinOutcome::Joined { group_id } => {
+                    let staged = store.staging();
+                    super::presentation::join_waiting(&staged,&group_id,false)?;
+                    staged.commit_projection()?;
+                    if let Some(mut group) = store.group(&group_id)? {
+                        for code in ["rejoin_needed", "undecryptable", "head_commit_rejected"] {
+                            super::presentation::clear_warning(&mut group, code);
+                        }
+                        store.put_group_progress(&group)?;
+                    }
                     self.events.borrow_mut().push(events::body_event("join_result", &group_id,
                         json!({ "request_id": row.request_id, "group_id": host::b64(&group_id), "state": "joined" })));
                     ids.push(group_id);
@@ -232,9 +249,16 @@ impl GroupEngine<'_> {
                 JoinOutcome::Refused { reason, params } => {
                     let mut pending = store.pending()?;
                     pending.retain(|entry| entry.request_id != row.request_id);
-                    store.put_pending(&pending)?;
-                    self.events.borrow_mut().push(events::body_event("join_result", &row.group_id,
-                        json!({ "request_id": row.request_id, "group_id": host::b64(&row.group_id), "state": "refused", "reason": reason, "params": params })));
+                    let staged = store.staging();
+                    super::presentation::join_waiting(&staged,&row.group_id,false)?;
+                    if row.link.is_empty() && reason == "request_expired" && let Some(mut group) = staged.group(&row.group_id)? {
+                        super::presentation::warning(&mut group,"rejoin_needed",json!({"reason":"welcome_expired"}));
+                        staged.put_group_progress(&group)?;
+                    }
+                    staged.put_pending(&pending)?;
+                    staged.queue_event(&row.group_id, events::body_event("join_result", &row.group_id,
+                        json!({ "request_id": row.request_id, "group_id": host::b64(&row.group_id), "state": "refused", "reason": reason, "params": params })))?;
+                    staged.commit_projection()?;
                 }
             }
         }
@@ -276,7 +300,7 @@ impl GroupEngine<'_> {
                 Err(SdkError::Mls { code: "pruned", .. }) => {
                     match self.rejoin(&id, now_ms).await? {
                         JoinOutcome::Pending { .. } => self.events.borrow_mut().push(
-                            events::body_event("catch_up", &id, json!({"state":"rejoining"})),
+                            events::body_event("catch_up", &id, self.info_json(&id, now_ms)?.get("catch_up").cloned().ok_or_else(||host::fail("internal","catch-up view"))?),
                         ),
                         JoinOutcome::Refused { reason, .. } => {
                             return Err(host::fail("rejoin_needed", reason));
@@ -287,6 +311,17 @@ impl GroupEngine<'_> {
                 Err(error) => {
                     tracing::debug!(group_id = %host::b64(&id), %error, "group replay deferred");
                 }
+            }
+        }
+        for id in store.index_ids()? {
+            let Some(group) = store.group(&id)? else { continue };
+            if !group.member || group.removed { continue; }
+            let parts = Parts { mls:self.runtime.mls(),store:&store,root:join::data_root(self.client)? };
+            if let Err(error) = self.poll_requests(&parts, &group, now_ms).await {
+                let mut view = store.view(&id)?;
+                view.pending = None;
+                store.put_view(&id, &view)?;
+                tracing::debug!(%error, "group request snapshot deferred");
             }
         }
         // Admission is distinct from replay. The next scheduler turn performs it only on

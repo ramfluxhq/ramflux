@@ -245,7 +245,9 @@ fn ident(
                     .u8(row.kind)
                     .fixed(&row.join_pk_id)
                     .var(&row.key_package)
-                    .var(&row.sealed);
+                    .var(&row.sealed)
+                    .u64(row.requested_at)
+                    .u64(row.expires_at);
             }
             Ok(enc.finish())
         }
