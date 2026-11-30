@@ -175,7 +175,7 @@ async fn cancel(
         },
     )
     .await?;
-    finish(display, result)
+    finish_with_cancel(display, result, action == "cancel")
 }
 
 pub(super) struct DeviceFace {
@@ -314,7 +314,7 @@ async fn begin_request<T: PairingWire + serde::Serialize>(
 }
 
 fn invalid() -> RfError {
-    RfError::Message("Invalid pairing response or invitation.".into())
+    RfError::PairingMessage("Invalid pairing response or invitation.")
 }
 async fn invoke<T: PairingWire + serde::Serialize>(
     bus: &mut PairingBusClient,
@@ -338,6 +338,14 @@ async fn invoke<T: PairingWire + serde::Serialize>(
     Ok(result)
 }
 fn finish(display: &sas::Display<'_>, result: LocalResult) -> Result<(), RfError> {
+    finish_with_cancel(display, result, false)
+}
+
+fn finish_with_cancel(
+    display: &sas::Display<'_>,
+    result: LocalResult,
+    requested_cancel: bool,
+) -> Result<(), RfError> {
     let terminal = match &result.outcome {
         Outcome::Update { value }
             if matches!(
@@ -371,16 +379,28 @@ fn finish(display: &sas::Display<'_>, result: LocalResult) -> Result<(), RfError
             );
         }
     }
-    show(display, result)
+    show_with_cancel(display, result, requested_cancel)
 }
 
-fn show(display: &sas::Display<'_>, mut result: LocalResult) -> Result<(), RfError> {
+fn show(display: &sas::Display<'_>, result: LocalResult) -> Result<(), RfError> {
+    show_with_cancel(display, result, false)
+}
+
+fn show_with_cancel(
+    display: &sas::Display<'_>,
+    mut result: LocalResult,
+    requested_cancel: bool,
+) -> Result<(), RfError> {
     if matches!(result.outcome, Outcome::Begin { .. }) {
         return Err(invalid());
     }
     sas::display(display, &mut result)?;
-    let exit = output::outcome(&result);
+    let cancelled = requested_cancel && output::cancelled(&result);
+    let exit = if cancelled { 0 } else { output::outcome(&result) };
     output::print(&serde_json::to_value(result)?)?;
+    if cancelled {
+        eprintln!("Pairing cancelled.");
+    }
     if exit == 0 { Ok(()) } else { Err(RfError::PairingExit { code: exit }) }
 }
 fn read_invitation(path: &Path) -> Result<InviteToken, RfError> {
@@ -396,8 +416,8 @@ fn read_invitation(path: &Path) -> Result<InviteToken, RfError> {
         || metadata.permissions().mode() & 0o077 != 0
         || metadata.uid() != rustix::process::geteuid().as_raw()
     {
-        return Err(RfError::Message(
-            "Invitation must be a same-user private regular file.".into(),
+        return Err(RfError::PairingMessage(
+            "Invitation must be a same-user private regular file.",
         ));
     }
     let mut bytes = Zeroizing::new(Vec::with_capacity(InviteToken::LIMIT + 1));
