@@ -192,7 +192,11 @@ pub(super) async fn call(
 ) -> Result<serde_json::Value, SdkError> {
     let (outbound, _) = mpsc::channel(64);
     let mut connection = LocalBusConnectionState::new(88, outbound);
-    connection.attended_account_id = Some("alice".into());
+    connection.attended_account_id = account.map(str::to_owned);
+    if account.is_none() {
+        // Daemon-scoped restore jobs use an explicitly attended frontend too.
+        supervisor.daemon_attended.borrow_mut().insert(connection.connection_id);
+    }
     Ok(supervisor
         .request(
             LocalBusFrame::request(method, account.map(str::to_owned), "account", method, body),
