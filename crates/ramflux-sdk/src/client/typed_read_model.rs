@@ -69,6 +69,60 @@ impl Serialize for PaddedSequence {
     }
 }
 
+impl RamfluxClient {
+    /// Resolve notification and preview attribution from the authenticated original identity.
+    /// Missing authors and redacted placeholders expose no author. This never uses the current
+    /// conversation peer, an Edit's author, or a bridge's asserted classification.
+    /// # Errors
+    /// Returns storage/custody errors or rejects an identity inconsistent with its message row.
+    pub(crate) fn original_message_author(
+        &self,
+        message_id: &str,
+    ) -> Result<Option<AuthorView>, SdkError> {
+        let db = self.account_db()?;
+        db.read_snapshot(|| {
+            let Some(row) = db.client_message_metadata(message_id)? else {
+                return Ok(None);
+            };
+            if row.get("deleted").and_then(serde_json::Value::as_bool) != Some(false)
+                || db.actor_state_exists(&format!("routed/unsupported/{message_id}"))?
+            {
+                return Ok(None);
+            }
+            let Some(identity) = db.load_actor_state::<g::EventIdentity>(&format!(
+                "routed/generated-identity/{message_id}"
+            ))?
+            else {
+                return Ok(None);
+            };
+            if identity.author.is_none() {
+                return Ok(None);
+            }
+            g::identity::verify(&identity).map_err(|_| {
+                SdkError::InboundRejected("invalid stored original identity".into())
+            })?;
+            if ramflux_protocol::encode_base64url(&identity.id) != message_id
+                || row.get("conversation_id").and_then(serde_json::Value::as_str)
+                    != Some(identity.conversation_id.as_str())
+            {
+                return Err(SdkError::InboundRejected(
+                    "original identity does not match message".into(),
+                ));
+            }
+            identity.author.map(|author| self.verified_author_view(author)).transpose()
+        })
+    }
+
+    fn verified_author_view(&self, author: g::QualifiedDevice) -> Result<AuthorView, SdkError> {
+        Ok(AuthorView {
+            ai_flag: self.verified_classification_for_anchor(&author.account_anchor)?.as_flag(),
+            account_anchor: author.account_anchor,
+            device_id: author.device_id,
+            device_epoch: author.device_epoch,
+        })
+    }
+}
+
 /// One message as a client renders it.
 #[derive(Clone, Debug, Serialize)]
 pub struct MessageView {
@@ -471,17 +525,7 @@ impl RamfluxClient {
         let mut view = MessageView {
             id: id.clone(),
             conversation_id: identity.conversation_id,
-            author: match identity.author {
-                Some(author) => Some(AuthorView {
-                    ai_flag: self
-                        .verified_classification_for_anchor(&author.account_anchor)?
-                        .as_flag(),
-                    account_anchor: author.account_anchor,
-                    device_id: author.device_id,
-                    device_epoch: author.device_epoch,
-                }),
-                None => None,
-            },
+            author: identity.author.map(|author| self.verified_author_view(author)).transpose()?,
             mentions: Vec::new(),
             reply_author: None,
             device_sequence: PaddedSequence(identity.device_sequence),
