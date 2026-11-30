@@ -218,6 +218,10 @@ async fn build(
             &json!({"kind":"direct","group_id":null,"participants":[ACCOUNT,"peer"],"participant_roots":[own.principal_commitment,remote.principal_commitment]}),
         )?;
     }
+    crate::client::native_test_support::mls::ensure_dm_cohort(
+        &sibling.client,
+        &[&source.client, &peer.client],
+    )?;
     bus::seed_pair(&source.client, &sibling.client)?;
     // The receive path joins the seed engine only when a directory endpoint is configured.
     // Every directory answer is already cached, so nothing is dialled.
@@ -273,6 +277,32 @@ fn own_copy(
             })),
         },
     )?;
+    // A same-DM own copy must reuse a genuine original seal; it cannot mint a fresh
+    // ciphertext from a handcrafted OwnSentMessage after the fact.
+    let recipient = remote.devices.first().ok_or("peer device")?;
+    let message_to_peer = GatewayDirectMessage {
+        conversation_id: conversation.into(),
+        message_id: message.clone(),
+        envelope_id: "incoming-sibling-envelope".into(),
+        source_principal_id: config.principal_id.clone(),
+        sender_id: config.device_id.clone(),
+        recipient_device_id: Some(recipient.device_id.clone()),
+        recipient_principal_commitment: Some(remote.principal_commitment.clone()),
+        target_delivery_id: recipient.target_delivery_id.clone(),
+        encrypted_body: Vec::new(),
+        created_at: now_unix_timestamp(),
+        ttl: 300,
+    };
+    let original = sibling_client.seal_generated_routed_prepared(
+        &crate::bus::connection_manager::SessionMetadata::sealing_config_for(&config)?,
+        &message_to_peer,
+        &exact,
+        crate::client::routed::Route::direct(),
+        SendMaterial {
+            manifest: Some((remote.principal_commitment.clone(), remote.clone())),
+            bundle: Some(recipient.prekey_bundle.clone()),
+        },
+    )?;
     let body = g::OwnSentMessage {
         envelope_id: "incoming-sibling-envelope".into(),
         message_id: message.clone(),
@@ -314,6 +344,12 @@ fn own_copy(
         return Err("test: one sibling envelope required".into());
     };
     let envelope = envelope.clone();
+    let copy: crate::dm::SdkDmEncryptedEnvelope =
+        serde_json::from_slice(&ramflux_protocol::decode_base64url(&envelope.encrypted_payload)?)?;
+    assert_eq!(
+        copy.ciphertext.ciphertext, original.packet.ciphertext.ciphertext,
+        "the fixture own copy must reuse the original DM ciphertext"
+    );
     Ok((
         GatewayInboxEntry {
             forwarded: false,

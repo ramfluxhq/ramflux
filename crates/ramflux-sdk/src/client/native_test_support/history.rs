@@ -95,6 +95,7 @@ async fn native_sibling_history_preserves_first_hand_origin_resends_and_revokes_
     let peer = Fixture::new("native-history-original-peer").await?;
     let (original, retained, conversation) =
         Box::pin(receive_first_hand(&mut source, &peer)).await?;
+    super::mls::ensure_dm(&source.client, &sibling.client, 0)?;
     source.client.start_generated_history_transfer(&sibling.config.device_id)?;
     let prepared =
         source.client.prepare_generated_history_delivery(&source.config)?.ok_or("history plan")?;
@@ -187,6 +188,7 @@ async fn history_preserves_created_at() -> TestResult {
     let (original, _, conversation) = Box::pin(receive_first_hand(&mut source, &peer)).await?;
     let id = ramflux_protocol::encode_base64url(&original.id);
     let authored_at = source.client.direct_message_by_id(&id)?.ok_or("source row")?.created_at;
+    super::mls::ensure_dm(&source.client, &sibling.client, 0)?;
     source.client.start_generated_history_transfer(&sibling.config.device_id)?;
     let prepared =
         source.client.prepare_generated_history_delivery(&source.config)?.ok_or("history plan")?;

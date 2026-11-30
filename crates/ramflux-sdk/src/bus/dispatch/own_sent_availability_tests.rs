@@ -4,7 +4,7 @@
 //! Auxiliary copies never take availability from primary sends or precede their confirmation.
 use super::*;
 use crate::bus::runtime_tests;
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::Arc;
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 struct Fixture {
     source: LocalBusAccountState,
@@ -17,12 +17,13 @@ struct Fixture {
 impl Fixture {
     async fn new(name: &str) -> TestResult<Self> {
         let root = runtime_tests::root(name);
-        let mut source = runtime_tests::account(
-            &root.join("source"),
+        let mut source = crate::client::native_test_support::Fixture::blocking_with_principal_at(
+            ramflux_test_support::TestPath::new()?,
             "sender",
-            None,
-            Arc::new(AtomicBool::new(false)),
-        )?;
+            "device-sender",
+            "sender",
+        )?
+        .into_bus();
         let (sibling, config, receiver, directory) =
             super::own_tests::sibling_fixture(&root, &mut source).await?;
         Ok(Self { source, sibling, config, receiver, directory, _root: root })

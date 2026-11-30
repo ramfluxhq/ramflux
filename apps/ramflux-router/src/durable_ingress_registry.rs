@@ -15,6 +15,16 @@ enum Class {
 }
 
 const DURABLE_INGRESS: &[(&str, Class)] = &[
+    (
+        "cross_node_forward/attachment_reader.rs:attachment_reader",
+        Class::NonIngress("bounded attachment reader HTTP client; no message envelope custody"),
+    ),
+    (
+        "router_runtime.rs:forward_attachment_reader",
+        Class::NonIngress(
+            "delegates a bounded attachment reader hop; no message envelope admission",
+        ),
+    ),
     ("router_engine.rs:submit_envelope_with_source", Class::Ingress),
     ("router_engine.rs:submit_envelope_mesh_with_source", Class::Ingress),
     ("router_engine.rs:submit_envelope_mesh_async_with_source", Class::Ingress),
@@ -127,7 +137,7 @@ fn durable_ingress_registry_refuses_marked_envelopes() -> Result<(), Box<dyn std
     let edge_count = DURABLE_INGRESS.iter().filter(|(_, class)| *class == Class::Edge).count();
     let non_ingress_count =
         DURABLE_INGRESS.iter().filter(|(_, class)| matches!(class, Class::NonIngress(_))).count();
-    assert_eq!((ingress_count, edge_count, non_ingress_count), (24, 6, 16));
+    assert_eq!((ingress_count, edge_count, non_ingress_count), (24, 6, 18));
     for (entry, class) in DURABLE_INGRESS {
         if let Class::NonIngress(reason) = class {
             assert!(!reason.is_empty(), "{entry} needs a NonIngress reason");

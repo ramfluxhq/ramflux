@@ -209,7 +209,8 @@ fn roster_rules_refuse_empty_and_direct_upgrade() {
     let high = device("peer-anchor", "new", 1, 4, 6);
     assert_eq!(targets::choose_targets(MediaScope::Dm, &[low, high]).unwrap().len(), 1);
     assert!(preflight::manifest_capability(&[1]).is_err());
-    assert!(preflight::manifest_capability(&[]).is_ok());
+    assert!(preflight::manifest_capability(&[]).is_err(), "an absent shared file key is refused");
+    assert!(preflight::manifest_capability(&[7; 32]).is_ok(), "a 32-byte shared file key is valid");
 }
 
 #[test]

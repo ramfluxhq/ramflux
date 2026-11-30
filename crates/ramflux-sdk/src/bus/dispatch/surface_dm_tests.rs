@@ -239,6 +239,8 @@ pub(super) async fn peer_fixture_devices(
             &json!({"contact_identity_commitment":own.principal_commitment}),
         )?;
     }
+    let clients = peers.iter().map(|peer| &peer.client).collect::<Vec<_>>();
+    crate::client::native_test_support::mls::ensure_dm_cohort(&source.client, &clients)?;
     for peer in &peers {
         bus::seed_pair(&source.client, &peer.client)?;
     }
