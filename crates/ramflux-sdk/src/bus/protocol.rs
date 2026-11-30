@@ -247,6 +247,8 @@ pub struct LocalBusDeviceRecord {
     pub target_delivery_id: String,
     pub capability_scope: Vec<String>,
     pub is_local: bool,
+    /// True only when this row is the verified roster primary device.
+    pub is_primary: bool,
     /// Private name. Null until this account sets one.
     #[serde(default)]
     pub label: Option<String>,

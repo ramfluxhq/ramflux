@@ -375,6 +375,128 @@ impl RamfluxClient {
     ) -> Result<ConversationProjection, SdkError> {
         Ok(self.account_db()?.conversation_projection(conversation_id, Some(reader))?)
     }
+
+    /// Account-wide list with `peer` on direct conversations.
+    ///
+    /// `peer.anchor` is the other stored root. `peer.ai_flag` comes from current
+    /// signed custody. A group row has no `peer`.
+    ///
+    /// # Errors
+    /// Returns storage or custody errors. A missing root is a null peer, not an error.
+    pub fn conversation_list_rows(&self) -> Result<Vec<serde_json::Value>, SdkError> {
+        let mut rows = Vec::new();
+        for summary in self.conversation_list()? {
+            let mut row = serde_json::to_value(&summary)?;
+            if let Some(peer) = self.direct_list_peer(&summary.conversation_id)? {
+                row["peer"] = peer;
+            }
+            rows.push(row);
+        }
+        Ok(rows)
+    }
+
+    /// Derive the reserved direct conversation id. No directory lookup and no network.
+    ///
+    /// # Errors
+    /// Refuses a body other than `{peer_anchor}` and a root `dm_scope` rejects.
+    pub fn conversation_dm_id(
+        &self,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, SdkError> {
+        let fields = body
+            .as_object()
+            .ok_or_else(|| crate::bindings::invalid("conversation.dm.id requires peer_anchor"))?;
+        if fields.len() != 1 {
+            return Err(crate::bindings::invalid("conversation.dm.id requires peer_anchor"));
+        }
+        let Some(peer_anchor) = fields.get("peer_anchor").and_then(serde_json::Value::as_str)
+        else {
+            return Err(crate::bindings::invalid("conversation.dm.id requires peer_anchor"));
+        };
+        let own = self.own_account_anchor()?;
+        let conversation_id = ramflux_protocol::message::dm_scope::derive(&own, peer_anchor)
+            .map_err(dm_scope_error)?;
+        Ok(serde_json::json!({ "conversation_id": conversation_id }))
+    }
+
+    fn direct_list_peer(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Option<serde_json::Value>, SdkError> {
+        let saved = self.account_db()?.client_record("conversation", conversation_id)?;
+        if !is_direct_conversation(conversation_id, saved.as_ref()) {
+            return Ok(None);
+        }
+        let own = match self.own_account_anchor() {
+            Ok(anchor) => anchor,
+            Err(SdkError::IdentityRootMissing) => return Ok(Some(unknown_peer())),
+            Err(error) => return Err(error),
+        };
+        let Some(anchor) = saved.as_ref().and_then(|row| peer_anchor(row, &own)) else {
+            return Ok(Some(unknown_peer()));
+        };
+        Ok(Some(serde_json::json!({
+            "anchor": anchor,
+            "ai_flag": self.verified_classification_for_anchor(&anchor)?.as_flag(),
+        })))
+    }
+}
+
+fn unknown_peer() -> serde_json::Value {
+    serde_json::json!({ "anchor": null, "ai_flag": null })
+}
+
+fn is_direct_conversation(conversation_id: &str, saved: Option<&serde_json::Value>) -> bool {
+    let Some(saved) = saved else {
+        return conversation_id.starts_with(ramflux_protocol::message::dm_scope::PREFIX);
+    };
+    if saved.get("group_id").and_then(serde_json::Value::as_str).is_some_and(|id| !id.is_empty()) {
+        return false;
+    }
+    saved.get("kind").and_then(serde_json::Value::as_str) == Some("direct")
+        || conversation_id.starts_with(ramflux_protocol::message::dm_scope::PREFIX)
+}
+
+fn peer_anchor(row: &serde_json::Value, own: &str) -> Option<String> {
+    if let Some(peer) = other_root(row.get("participant_roots"), own) {
+        return Some(peer);
+    }
+    let route = row
+        .pointer("/direct_route/recipient_principal_commitment")
+        .and_then(serde_json::Value::as_str)
+        .filter(|anchor| !anchor.is_empty() && *anchor != own)?;
+    Some(route.to_owned())
+}
+
+fn other_root(roots: Option<&serde_json::Value>, own: &str) -> Option<String> {
+    let mut peer = None;
+    for value in roots.and_then(serde_json::Value::as_array)? {
+        let Some(root) = value.as_str().filter(|root| !root.is_empty() && *root != own) else {
+            continue;
+        };
+        if peer.is_some() {
+            return None;
+        }
+        peer = Some(root.to_owned());
+    }
+    peer
+}
+
+fn dm_scope_error(error: ramflux_protocol::message::dm_scope::DmScopeError) -> SdkError {
+    crate::bindings::invalid(match error {
+        ramflux_protocol::message::dm_scope::DmScopeError::Anchor => {
+            "invalid canonical root anchor"
+        }
+        ramflux_protocol::message::dm_scope::DmScopeError::EqualRoots => {
+            "ordinary DM requires two distinct roots"
+        }
+        ramflux_protocol::message::dm_scope::DmScopeError::WrongPair => {
+            "reserved DM conversation belongs to another root pair"
+        }
+        ramflux_protocol::message::dm_scope::DmScopeError::ReservedGroup => {
+            "group conversation cannot use the reserved dm namespace"
+        }
+    })
 }
 
 #[cfg(test)]

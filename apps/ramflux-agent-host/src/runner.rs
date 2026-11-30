@@ -4,10 +4,13 @@
 use crate::checkpoint::Pending;
 use crate::{
     AgentBus, Checkpoint, CheckpointStore, Config, ConversationInput, EngineEvent, EngineInput,
-    EngineProvider, Error, Intent, Result, participant,
+    EngineProvider, Error, InboundDisposition, Intent, Result, participant,
 };
 use ramflux_sdk::{LocalBusFrame, LocalBusFrameKind};
 use serde_json::json;
+use std::collections::VecDeque;
+
+const DEFERRED_EVENT_CAP: usize = 32;
 
 pub struct AgentHost<E> {
     pub(crate) config: Config,
@@ -17,6 +20,8 @@ pub struct AgentHost<E> {
     pub(crate) store: std::sync::Arc<CheckpointStore>,
     pub(crate) state: Checkpoint,
     pub(crate) held_owner: Vec<crate::runner_retry::HeldOwner>,
+    /// Events that arrived while a submit retry still owns an earlier bus sequence.
+    deferred_events: VecDeque<LocalBusFrame>,
 }
 struct IntentDelivery<'a> {
     conversation_id: &'a str,
@@ -58,7 +63,15 @@ impl<E: EngineProvider> AgentHost<E> {
             return Err(Error::State);
         }
         engine.attach_checkpoint(std::sync::Arc::clone(&store))?;
-        Ok(Self { config, owner_account: None, engine, store, state, held_owner: Vec::new() })
+        Ok(Self {
+            config,
+            owner_account: None,
+            engine,
+            store,
+            state,
+            held_owner: Vec::new(),
+            deferred_events: VecDeque::new(),
+        })
     }
     pub(crate) fn save_state(&mut self) -> Result<()> {
         self.state.engine = self.engine.checkpoint()?;
@@ -71,6 +84,16 @@ impl<E: EngineProvider> AgentHost<E> {
             self.store.save(&self.state)?;
         }
         Ok(())
+    }
+    pub(crate) fn commit_submission_seqs(&mut self) -> Result<()> {
+        let committed = self.engine.take_committed_seqs();
+        if committed.is_empty() {
+            return Ok(());
+        }
+        for seq in committed {
+            self.state.cursor = Some(self.state.cursor.map_or(seq, |cursor| cursor.max(seq)));
+        }
+        self.save_state()
     }
     #[must_use]
     pub const fn checkpoint(&self) -> &Checkpoint {
@@ -236,6 +259,10 @@ impl<E: EngineProvider> AgentHost<E> {
             self.cancel_removed_conversations(bus, seq, now_ms).await?;
         }
         crate::runner_run_approval::forward(bus, &mut self.engine, event).await?;
+        if self.engine.cursor_held(seq) {
+            self.save_state()?;
+            return Ok(());
+        }
         self.state.cursor = Some(seq);
         self.save_state()
     }
@@ -273,6 +300,11 @@ impl<E: EngineProvider> AgentHost<E> {
         let sender_display_name = participant::sender_display_name(bus, &message).await?;
         let chat_kind = if conversation["group_id"].is_string() { "group" } else { "direct" };
         let mentioned = participant::mentions_self(bus, &self.state, &message).await?;
+        if self.engine.inbound_disposition(conversation_id, message_id)
+            == InboundDisposition::Settled
+        {
+            return Ok(());
+        }
         if self.engine.dm_text_only() && chat_kind == "group" && !self.engine.bridge_lifecycle() {
             return Ok(());
         }
@@ -337,6 +369,7 @@ impl<E: EngineProvider> AgentHost<E> {
                 now_ms,
             )
             .await?;
+        self.engine.bind_submission_seq(conversation_id, message_id, seq);
         self.save_state()?;
         self.handle_engine_events(bus, events, seq, now_ms).await
     }
@@ -774,6 +807,8 @@ impl<E: EngineProvider> AgentHost<E> {
         bus: &mut impl AgentBus,
         owner: &mut Option<O>,
     ) -> Result<()> {
+        // A reconnect replays from the cursor, so a previous attempt's buffer must not apply twice.
+        self.deferred_events.clear();
         let mut tick =
             tokio::time::interval(std::time::Duration::from_millis(self.config.poll_interval_ms));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -782,7 +817,7 @@ impl<E: EngineProvider> AgentHost<E> {
         loop {
             tokio::select! {
                 event = bus.next_event() => {
-                    self.apply(bus, event?, crate::bus::now_ms()).await?;
+                    self.accept_bus_event(bus, event?).await?;
                 }
                 event = owner_event(owner) => {
                     if let Some(frame) = event {
@@ -811,10 +846,47 @@ impl<E: EngineProvider> AgentHost<E> {
                     if self.engine.job_poll_ready() {
                         self.poll(bus, now_ms).await?;
                     } else {
+                        // A parked submit still retries here. Job status stays on its own gap.
                         self.poll_with(bus, now_ms, false).await?;
                     }
+                    self.drain_deferred(bus).await?;
                 }
             }
+        }
+    }
+
+    async fn accept_bus_event(
+        &mut self,
+        bus: &mut impl AgentBus,
+        event: LocalBusFrame,
+    ) -> Result<()> {
+        if event.seq.is_some_and(|seq| self.engine.defer_while_held(seq)) {
+            if self.deferred_events.len() >= DEFERRED_EVENT_CAP {
+                self.deferred_events.clear();
+                eprintln!("agent host deferred event queue is full; reconnecting to replay");
+                return Err(Error::Bus);
+            }
+            self.deferred_events.push_back(event);
+            return Ok(());
+        }
+        self.apply(bus, event, crate::bus::now_ms()).await?;
+        self.drain_deferred(bus).await
+    }
+
+    async fn drain_deferred(&mut self, bus: &mut impl AgentBus) -> Result<()> {
+        loop {
+            let blocked = self
+                .deferred_events
+                .front()
+                .and_then(|event| event.seq)
+                .is_some_and(|seq| self.engine.defer_while_held(seq));
+            if blocked {
+                return Ok(());
+            }
+            let Some(event) = self.deferred_events.pop_front() else {
+                return Ok(());
+            };
+            self.apply(bus, event, crate::bus::now_ms()).await?;
         }
     }
 }

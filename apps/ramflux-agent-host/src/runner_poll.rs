@@ -44,10 +44,13 @@ impl<E: EngineProvider> AgentHost<E> {
         let seq = self.state.cursor.unwrap_or(0);
         let provider_events = if jobs || self.engine.is_bridge() {
             self.engine.poll_with_bus(bus, now_ms).await?
+        } else if self.engine.has_parked_submit() {
+            self.engine.poll_parked(now_ms).await?
         } else {
             Vec::new()
         };
         self.save_engine_state_if_changed()?;
+        self.commit_submission_seqs()?;
         self.handle_engine_events(bus, provider_events, seq, now_ms).await?;
         for note in self.engine.take_stop_notices()? {
             let conversation =

@@ -31,6 +31,23 @@ impl Supervisor {
             None
         }
     }
+    pub(super) fn close_locked_account(
+        &self,
+        id: &str,
+        signing_out: bool,
+        actor_open: bool,
+    ) -> Result<(), SdkError> {
+        if signing_out {
+            self.app_fences.sign_out(id)?;
+            return Ok(());
+        }
+        if actor_open {
+            self.app_fences.note_opened(id)?;
+        }
+        self.app_fences.transition(id, true, true, "manual")?;
+        Ok(())
+    }
+
     pub(super) async fn finish_hard_app_lock(&self, id: &str) -> Result<(), SdkError> {
         let _drained = Arc::clone(&self.app_fences.delivery).write_owned().await;
         let request = LocalBusFrame::request(
