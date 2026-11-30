@@ -22,7 +22,7 @@ pub enum MlsError {
     /// The message could not be decrypted (including replays).
     #[error("decrypt failed")]
     DecryptFailed,
-    /// The Welcome has no encrypted group secret matching a local KeyPackage.
+    /// The Welcome has no encrypted group secret matching a local `KeyPackage`.
     #[error("welcome is not for this device")]
     WelcomeNotForDevice,
     /// The directory has no head for the account anchor, or its head is older than the credential

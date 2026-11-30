@@ -1039,6 +1039,8 @@ async fn fetch_foreign(
 ) -> Result<Vec<FetchedKeyPackage>, SdkError> {
     let key = format!("mls-foreign-kp/{anchor}");
     if let Some(row) = client.account_db()?.load_actor_state::<ForeignKp>(&key)? {
+        // A prefetched one-time package belongs to one establishment attempt only.
+        client.account_db()?.remove_actor_state(&key)?;
         return Ok(row.packages);
     }
     let base = crate::client::recipient_home::required_public_base(client, anchor, None).await?;
@@ -1068,7 +1070,9 @@ pub(crate) async fn cache_foreign_key_packages(
     if ConvStore::new(&kv).get(&scope.conversation_id)?.is_some() {
         return Ok(());
     }
-    fetch_foreign(client, anchor, timeout).await?;
+    if !client.account_db()?.actor_state_exists(&format!("mls-foreign-kp/{anchor}"))? {
+        fetch_foreign(client, anchor, timeout).await?;
+    }
     Ok(())
 }
 
@@ -1092,6 +1096,18 @@ async fn establish_dm(
     request: EstablishSend<'_>,
 ) -> Result<HeldOrReady, SdkError> {
     let EstablishSend { scope, anchor, conversation, operation, kind } = request;
+    if kind == EstablishKind::ReEstablish {
+        // A previous group may already have consumed the cached peer packages.
+        for root in &scope.anchors {
+            let key = format!("mls-foreign-kp/{root}");
+            let db = client.account_db()?;
+            tracing::debug!(
+                cache_present = db.actor_state_exists(&key)?,
+                "MLS scope replacement refreshes key packages"
+            );
+            db.remove_actor_state(&key)?;
+        }
+    }
     let now = now_u64();
     let mut packages = match fetch_packages(client, engine, anchor).await? {
         FetchOutcome::NotYetAvailable => {
@@ -1153,6 +1169,9 @@ fn establish_result(
     let prepared = match outcome {
         EstablishOutcome::Established { welcome, forgotten, .. } => {
             remember_scope(client, scope, now)?;
+            for root in &scope.anchors {
+                client.account_db()?.remove_actor_state(&format!("mls-foreign-kp/{root}"))?;
+            }
             if !welcome.is_empty() {
                 for target in &scope.anchors {
                     queue_welcome(client, target, &welcome)?;
