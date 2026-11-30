@@ -32,17 +32,34 @@ impl BackupJobs {
             .map(|row| row.job_id)
             .collect::<std::collections::BTreeSet<_>>();
         state.accounts.retain(|id, _| current.contains(id));
+        if state.scopes.get(job).and_then(Option::as_deref).is_some_and(|scope| scope != account) {
+            return Err(super::service::refused("root_conflict"));
+        }
         state.accounts.insert(job.into(), account.into());
         Ok(())
     }
 
-    pub(super) fn app_job_visible(
+    pub(super) fn job_account(&self, id: &str) -> Result<Option<String>, SdkError> {
+        let state = self.state.lock().map_err(|_| super::service::refused("interrupted"))?;
+        let row = state.registry.job(id)?;
+        Ok(state
+            .accounts
+            .get(id)
+            .cloned()
+            .or_else(|| row.archive.as_ref().map(|preview| preview.local_account_id.clone()))
+            .or_else(|| {
+                row.installed_account.as_ref().map(|account| account.local_account_id.clone())
+            }))
+    }
+
+    pub(super) fn scoped_job_visible(
         &self,
         id: &str,
+        scope: Option<&str>,
         fences: &crate::bus::app_lock_fence::Fences,
     ) -> Result<bool, SdkError> {
         let state = self.state.lock().map_err(|_| crate::bus::app_lock_fence::locked())?;
-        let row = state.registry.job(id)?;
+        let Ok(row) = state.registry.job(id) else { return Ok(false) };
         let account = state
             .accounts
             .get(id)
@@ -51,21 +68,26 @@ impl BackupJobs {
             .or_else(|| {
                 row.installed_account.as_ref().map(|account| account.local_account_id.as_str())
             });
+        let owner = account.or_else(|| state.scopes.get(id).and_then(Option::as_deref));
+        if scope.is_some_and(|scope| owner != Some(scope)) {
+            return Ok(false);
+        }
         match account {
             Some(account) => Ok(!fences.epoch(account)?.blocks_access()),
             None => Ok(!fences.any_locked()?),
         }
     }
 
-    pub(super) fn app_visible_jobs(
+    pub(super) fn scoped_visible_jobs(
         &self,
+        scope: Option<&str>,
         fences: &crate::bus::app_lock_fence::Fences,
     ) -> Result<serde_json::Value, SdkError> {
         let jobs =
             self.state.lock().map_err(|_| crate::bus::app_lock_fence::locked())?.registry.jobs();
         let mut visible = Vec::new();
         for row in jobs {
-            if self.app_job_visible(&row.job_id, fences)? {
+            if self.scoped_job_visible(&row.job_id, scope, fences)? {
                 visible.push(row);
             }
         }

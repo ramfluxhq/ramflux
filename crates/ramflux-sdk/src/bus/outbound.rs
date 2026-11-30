@@ -165,6 +165,13 @@ impl LocalBusOutbound {
         }
     }
 
+    /// Bind a daemon job frame to its account's lock epoch without changing its daemon cursor.
+    pub(in crate::bus) fn for_backup_job(&self, account: Option<&str>) -> Result<Self, SdkError> {
+        let mut outbound = self.clone();
+        outbound.access = self.fences.as_ref().map(|fences| fences.token(account)).transpose()?;
+        Ok(outbound)
+    }
+
     fn generation(&self, frame: &LocalBusFrame) -> Option<u64> {
         if !self.generations {
             return None;

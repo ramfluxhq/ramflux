@@ -136,6 +136,19 @@ impl AccountRuntime {
         Ok(())
     }
 
+    fn journal_backup_job(
+        &self,
+        row: &crate::backup::BackupJob,
+        reply: tokio::sync::oneshot::Sender<Result<(), SdkError>>,
+    ) {
+        if !reply.is_closed() {
+            let result = local_bus_account(&self.state, &self.id)
+                .and_then(|account| account.client.account_db())
+                .and_then(|db| super::super::backup_jobs::account_events::journal(db, row));
+            let _ = reply.send(result);
+        }
+    }
+
     async fn apply_private(
         &mut self,
         backup: super::super::actor::PrivateCommand,
@@ -215,6 +228,9 @@ impl AccountRuntime {
                     let result = self.capture_backup();
                     let _ = reply.send(result);
                 }
+            }
+            super::super::actor::PrivateCommand::JournalBackup { row, reply } => {
+                self.journal_backup_job(&row, reply);
             }
             #[cfg(feature = "c-abi")]
             super::super::actor::PrivateCommand::ReleaseFiles { reply } => {

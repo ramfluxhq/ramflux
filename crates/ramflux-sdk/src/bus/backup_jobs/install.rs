@@ -89,9 +89,7 @@ impl BackupJobs {
             return Err(refused("interrupted"));
         }
         let (row, staging) = state.registry.install(id, now())?;
-        state.head += 1;
-        let seq = state.head;
-        state.events.push_back((seq, row.clone()));
+        state.record(row.clone())?;
         Ok((row, staging))
     }
     pub(crate) fn install_generation(

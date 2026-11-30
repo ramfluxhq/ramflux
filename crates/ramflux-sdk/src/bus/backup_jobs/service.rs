@@ -31,6 +31,9 @@ pub(super) struct State {
     pub head: u64,
     pub cancelling: std::collections::BTreeSet<String>,
     pub accounts: std::collections::BTreeMap<String, String>,
+    pub scopes: std::collections::BTreeMap<String, Option<String>>,
+    pub pending: super::account_events::Pending,
+    pub changed: Arc<tokio::sync::Notify>,
     progress: std::collections::BTreeMap<String, ProgressMark>,
 }
 #[derive(Clone)]
@@ -76,6 +79,9 @@ impl BackupJobs {
                 head: 0,
                 cancelling: std::collections::BTreeSet::default(),
                 accounts: std::collections::BTreeMap::default(),
+                scopes: std::collections::BTreeMap::default(),
+                pending: std::collections::BTreeMap::default(),
+                changed: Arc::default(),
                 progress: std::collections::BTreeMap::default(),
             })),
             root,
@@ -99,60 +105,11 @@ impl BackupJobs {
             return Err(refused("interrupted"));
         }
         let row = update(&mut state.registry)?;
-        crate::diag::events::backup_job(&row, None);
-        state.head = state.head.checked_add(1).ok_or_else(|| refused("interrupted"))?;
-        let seq = state.head;
-        state.events.push_back((seq, row.clone()));
-        while state.events.len() > 1024 {
-            state.events.pop_front();
-        }
+        state.record(row.clone())?;
         Ok(row)
     }
     pub(super) fn fail_install(&self, id: &str, error: &SdkError) {
-        let failure = match error {
-            SdkError::ObjectErased => BackupFailure::new(BackupFailureCode::ObjectErased),
-            SdkError::Storage(ramflux_storage::StorageError::ObjectIdentityConflict) => {
-                BackupFailure::new(BackupFailureCode::ObjectIdentityConflict)
-            }
-            SdkError::Storage(ramflux_storage::StorageError::ObjectOwnershipUnverified {
-                ..
-            }) => BackupFailure::new(BackupFailureCode::ObjectOwnershipUnverified),
-            SdkError::Storage(
-                ramflux_storage::StorageError::SchemaResetRequired { .. }
-                | ramflux_storage::StorageError::RawWireResetRequired,
-            ) => BackupFailure::new(BackupFailureCode::SchemaResetRequired),
-            SdkError::Storage(ramflux_storage::StorageError::AccountSchemaTooNew { .. }) => {
-                BackupFailure::new(BackupFailureCode::UnsupportedVersion)
-            }
-            SdkError::RestoreSetupRequired => {
-                let mut failure = BackupFailure::new(BackupFailureCode::RestoreSetupRequired);
-                failure.message = Some(error.to_string().into_boxed_str());
-                failure
-            }
-            SdkError::NetworkingPending => BackupFailure::new(BackupFailureCode::NetworkingPending),
-            SdkError::LocalBusRefused { body, .. } => body
-                .get("failure")
-                .and_then(|value| serde_json::from_value(value.clone()).ok())
-                .or_else(|| {
-                    body.get("reason_code")
-                        .and_then(|value| {
-                            serde_json::from_value::<BackupFailureCode>(value.clone()).ok()
-                        })
-                        .map(BackupFailure::new)
-                })
-                .unwrap_or_else(|| BackupFailure::new(BackupFailureCode::Interrupted)),
-            SdkError::Storage(ramflux_storage::StorageError::AuthorizationRejected) => {
-                BackupFailure::new(BackupFailureCode::AuthorizationRejected)
-            }
-            SdkError::Storage(error) if error.is_insufficient_space() => {
-                BackupFailure::new(BackupFailureCode::InsufficientSpace)
-            }
-            SdkError::Storage(error) => super::workers::storage_error(error),
-            SdkError::Io(error) if error.kind() == std::io::ErrorKind::StorageFull => {
-                BackupFailure::new(BackupFailureCode::InsufficientSpace)
-            }
-            _ => BackupFailure::new(BackupFailureCode::Interrupted),
-        };
+        let failure = super::failure::project(error);
         self.fail(id, failure);
     }
     #[cfg(test)]
@@ -215,19 +172,7 @@ impl BackupJobs {
                         }
                     }
                 }
-                Err(_) => service.fail(
-                    &id,
-                    BackupFailure::new(
-                        if service
-                            .cancellation(&id)
-                            .is_ok_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
-                        {
-                            BackupFailureCode::Interrupted
-                        } else {
-                            BackupFailureCode::Unreadable
-                        },
-                    ),
-                ),
+                Err(error) => service.fail(&id, super::failure::project(&error)),
             }
         }))?;
         Ok(row)
@@ -251,28 +196,14 @@ impl BackupJobs {
         }))?;
         Ok(row)
     }
-    pub(super) fn fail(&self, id: &str, mut failure: BackupFailure) {
-        if failure.code == BackupFailureCode::InsufficientSpace
-            && failure.needed_bytes.is_none()
-            && let Ok(available) = fs2::available_space(&self.root)
-        {
-            failure.available_bytes = Some(available);
-            failure.needed_bytes = Some(available.saturating_add(2 * 1024 * 1024));
-        }
-        let check = failure.code;
+    pub(super) fn fail(&self, id: &str, failure: BackupFailure) {
         let discard = {
             let Ok(mut state) = self.state.lock() else { return };
             if state.cancelling.contains(id) {
                 return;
             }
             let Ok((row, staging)) = state.registry.fail(id, failure, now()) else { return };
-            crate::diag::events::backup_job(&row, Some(check));
-            state.head += 1;
-            let seq = state.head;
-            state.events.push_back((seq, row));
-            while state.events.len() > 1024 {
-                state.events.pop_front();
-            }
+            let _ = state.record(row);
             staging
         };
         drop(discard);
@@ -302,9 +233,7 @@ impl BackupJobs {
         };
         drop(staging);
         let mut state = self.state.lock().map_err(|_| refused("interrupted"))?;
-        state.head += 1;
-        let seq = state.head;
-        state.events.push_back((seq, row.clone()));
+        state.record(row.clone())?;
         Ok(row)
     }
     #[cfg(test)]
@@ -356,9 +285,7 @@ impl BackupJobs {
             let Ok(mut state) = self.state.lock() else { return };
             let expired = state.registry.expire(now());
             for (row, _) in &expired {
-                state.head += 1;
-                let seq = state.head;
-                state.events.push_back((seq, row.clone()));
+                let _ = state.record(row.clone());
             }
             while state.events.len() > 1024 {
                 state.events.pop_front();
@@ -426,9 +353,7 @@ impl BackupJobs {
         let Ok(row) = state.registry.progress(id, progress) else { return };
         state.progress.retain(|key, _| key == id);
         state.progress.insert(id.into(), ProgressMark { category, items, done, total, at });
-        state.head += 1;
-        let seq = state.head;
-        state.events.push_back((seq, row));
+        let _ = state.record(row);
         while state.events.len() > 1024 {
             state.events.pop_front();
         }

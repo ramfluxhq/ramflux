@@ -311,7 +311,7 @@ fn completed_operations_retain_credit_until_explicit_release() {
 fn subscription_cancel_is_dispatched_and_allows_replacement() {
     let fixture = Fixture::open();
     let request = serde_json::to_vec(&json!({"sdk_api":"backup","method":"bus.subscribe",
-        "body":{"topics":["account.backup.job.changed"]},"deadline_ms":deadline()}))
+        "body":{"topics":["account.backup.job.changed"],"attended_frontend":true},"deadline_ms":deadline()}))
     .expect("test: backup subscription");
     let mut subscription = 0;
     assert_eq!(
@@ -697,7 +697,7 @@ fn daemon_stop_is_refused_before_supervisor_admission() {
 #[test]
 fn stale_event_reset_cannot_clear_a_replacement_subscription() {
     let fixture = Fixture::open();
-    let body = json!({"topics":["account.backup.job.changed"]});
+    let body = json!({"topics":["account.backup.job.changed"],"attended_frontend":true});
     let first = fixture.submit_body("subscription.open", &body, deadline());
     let first_reply = fixture.result(first);
     let first_generation = first_reply["subscription_generation"]
