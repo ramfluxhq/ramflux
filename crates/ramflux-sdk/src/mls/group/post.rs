@@ -34,7 +34,8 @@ pub(crate) async fn submit_application(
     now_ms: u64,
 ) -> Result<SendState, SdkError> {
     let group = commit::load_group(parts.store, group_id)?;
-    require_member(&group)?;
+    super::ownership::require_active(&group)?;
+    super::ban_policy::require_ready(parts.store, group_id)?;
     let post_id = random_bytes()?;
     deliver(
         parts,
@@ -62,7 +63,8 @@ pub(crate) async fn delete_own(
     now_ms: u64,
 ) -> Result<SendState, SdkError> {
     let group = commit::load_group(parts.store, group_id)?;
-    require_member(&group)?;
+    super::ownership::require_active(&group)?;
+    super::ban_policy::require_ready(parts.store, group_id)?;
     let rows = parts.store.history(group_id)?;
     let Some(row) = rows.iter().find(|row| row.post_id == post_id && row.is_me) else {
         return Err(fail("not_found", "post"));
@@ -398,7 +400,7 @@ fn store_pending(
             post_id: b64(post_id),
             kind: kind_name.to_owned(),
             body: history_body(parts, group, post_id, kind_name, content)?,
-            author_p: b64(&group.owner_p),
+            author_p: b64(&super::display::our_p(&group.owner_seed)),
             is_me: true,
             state: "pending".to_owned(),
             send: Some(json!({ "state": "delayed_privacy", "send_after": send_after })),
@@ -429,7 +431,7 @@ fn store_queued(
             post_id: b64(post_id),
             kind: kind_name.to_owned(),
             body: history_body(parts, group, post_id, kind_name, content)?,
-            author_p: b64(&group.owner_p),
+            author_p: b64(&super::display::our_p(&group.owner_seed)),
             is_me: true,
             state: "pending".to_owned(),
             send: Some(json!({ "state": "queued", "reason": error.to_string() })),
@@ -461,7 +463,7 @@ fn store_sent(
             post_id: b64(post_id),
             kind: kind_name.to_owned(),
             body: history_body(parts, group, post_id, kind_name, content)?,
-            author_p: b64(&group.owner_p),
+            author_p: b64(&super::display::our_p(&group.owner_seed)),
             is_me: true,
             state: "sent".to_owned(),
             send: Some(json!({ "state": "sent" })),
@@ -570,6 +572,8 @@ pub(crate) async fn send_tracked(
 ) -> Result<TrackedSend, SdkError> {
     let group = commit::load_group(parts.store, group_id)?;
     require_member(&group)?;
+    super::ownership::require_active(&group)?;
+    super::ban_policy::require_ready(parts.store, group_id)?;
     let post_id = match &body {
         Outbound::Native(draft) => draft.post_id,
         _ => random_bytes::<16>()?,

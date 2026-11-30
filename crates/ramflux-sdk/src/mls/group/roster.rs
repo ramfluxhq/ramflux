@@ -14,7 +14,7 @@ use super::{
 };
 use crate::SdkError;
 
-const ADMISSIONS: &str = "rf/lg/admissions";
+pub(super) const ADMISSIONS: &str = "rf/lg/admissions";
 const HEADERS: &str = "rf/lg/policy-header";
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -176,7 +176,10 @@ pub(super) fn verify(
     join::roster_checks(&group.group_id, &opened, &entry.join_pk_id)?;
     let kind = JoinKind::from_code(entry.kind)
         .map_err(|e| host::fail("policy_rejected", e.to_string()))?;
-    if opened.p != group.owner_p && opened.role != host::ROLE_MEMBER {
+    let existing = store.roster(&group.group_id)?.iter().any(|row| row.p == opened.p);
+    // Original credential bindings survive ownership changes. Existing roles come from the
+    // ordered authority prefix; only a new leaf is forbidden to choose an initial admin role.
+    if !existing && opened.p != group.owner_p && opened.role != host::ROLE_MEMBER {
         return Err(host::fail("policy_rejected", "new leaves cannot choose an admin role"));
     }
     if kind != JoinKind::Invite {
@@ -262,29 +265,37 @@ pub(super) fn cache_tree(parts: &Parts<'_>, id: &[u8; 32]) -> Result<(), SdkErro
 
 pub(super) async fn publish_snapshot(
     parts: &Parts<'_>,
-    group: &GroupRow,
+    group: &mut GroupRow,
     now_ms: u64,
 ) -> Result<(), SdkError> {
-    let rows: Vec<Admission> = parts.store.read(ADMISSIONS, &group.group_id)?.unwrap_or_default();
-    let roster = parts.store.roster(&group.group_id)?;
-    let entries: Vec<Value> = rows
-        .iter()
-        .filter_map(|entry| {
-            let mut opened = join::parse_opened(&entry.raw).ok()?;
-            let member = roster.iter().find(|member| member.p == opened.p)?;
-            opened.self_name.clone_from(&member.self_name);
-            Some(json!({ "join_kind": entry.kind, "join_pk_id": host::b64(&entry.join_pk_id),
-            "roster": host::b64(&raw(&opened)), "leaf": member.leaf, "role": member.role }))
-        })
-        .collect();
-    let chain: Vec<Vec<u8>> =
-        parts.store.read("rf/lg/admin-chain", &group.group_id)?.unwrap_or_default();
-    let body = json!({ "kind": "snapshot", "admin_chain": chain.iter().map(|row| host::b64(row)).collect::<Vec<_>>(),
-        "join_pk": host::b64(&group.join_pk), "join_sk": host::b64(&group.join_sk),
-        "entries": entries, "bans": parts.store.bans(&group.group_id)? }).to_string().into_bytes();
+    if !group.member || group.removed || group.dissolved_seq.is_some() {
+        return Ok(());
+    }
+    // Own Add historically merges before projection. Catch it up before naming the snapshot's
+    // accepted cursor, so its proof set, roster and authority all describe one applied prefix.
+    super::apply::apply(parts, &group.group_id, now_ms).await?;
+    *group = commit::load_group(parts.store, &group.group_id)?;
+    if !group.member
+        || group.removed
+        || group.dissolved_seq.is_some()
+        || group.applied_seq < group.log_seq
+        || parts.store.outbox(&group.group_id)?.is_some()
+    {
+        return Ok(());
+    }
+    // A received removal can precede its encrypted join-key State. Keep this work due while
+    // that key is unavailable; ordinary current-member sends may continue.
+    if ramflux_crypto::X25519KeyPair::from_seed(group.join_sk).public != group.join_pk {
+        return Ok(());
+    }
+    let body = snapshot_body(parts.store, group)?;
     let seq = commit::publish_state(parts, group, &body, now_ms).await?;
     parts.store.write("rf/lg/snapshot-seq", &group.group_id, &seq)?;
     parts.store.remove("rf/lg/snapshot-due", &group.group_id)
+}
+
+pub(super) fn snapshot_body(store: &Store, group: &GroupRow) -> Result<Vec<u8>, SdkError> {
+    super::policy_snapshot::encode(store, group)
 }
 
 pub(super) fn apply_snapshot(
@@ -292,7 +303,9 @@ pub(super) fn apply_snapshot(
     group: &mut GroupRow,
     value: &Value,
     now_ms: u64,
+    expected_ban_hash: &[u8; 32],
 ) -> Result<(), SdkError> {
+    super::ban_policy::install(parts.store, group, value, expected_ban_hash)?;
     let entries = value
         .get("entries")
         .and_then(Value::as_array)
@@ -331,6 +344,7 @@ pub(super) fn apply_snapshot(
             tree.iter().find(|(p, _)| p == &opened.p).map(|(_, leaf)| *leaf).ok_or_else(|| {
                 host::fail("policy_rejected", "snapshot pseudonym is not in the MLS tree")
             })?;
+        super::ban_policy::admit(parts.store, group, &opened)?;
         let mut row = join::roster_entry(&opened)?;
         row.leaf = Some(leaf);
         row.role = if row.p == group.owner_p {
@@ -382,45 +396,26 @@ fn snapshot_admins(group: &GroupRow, value: &Value) -> Result<Vec<[u8; 32]>, Sdk
                 .and_then(host::b64_bytes)
         })
         .collect::<Result<Vec<_>, _>>()?;
-    verify_admin_chain(group, &chain)
+    let authority = super::authority::state(group, &chain, Some(group.authority_hash))?;
+    let basis = value
+        .get("policy_seq")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| host::fail("policy_rejected", "snapshot cursor"))?;
+    if authority.log_seq > basis {
+        return Err(host::fail(
+            "policy_rejected",
+            "snapshot authority is newer than its accepted cursor",
+        ));
+    }
+    Ok(authority.roles.into_keys().collect())
 }
 
 pub(super) fn verify_admin_chain(
     group: &GroupRow,
     chain: &[Vec<u8>],
 ) -> Result<Vec<[u8; 32]>, SdkError> {
-    if chain.len() > 64 {
-        return Err(host::fail("bad_request", "admin chain bound"));
-    }
-    let mut admins = vec![group.owner_p];
-    let mut previous = group.group_id;
-    for bytes in chain {
-        let mut dec = ramflux_crypto::large_group::LgReader::new(bytes);
-        if host::read_fixed::<32>(&mut dec)? != previous {
-            return Err(host::fail("policy_rejected", "admin chain link"));
-        }
-        let signed =
-            ramflux_crypto::large_group::SignedReq::decode(host::read_var(&mut dec, 16 * 1024)?)
-                .map_err(|error| host::fail("policy_rejected", error.to_string()))?;
-        host::finish_dec(&dec)?;
-        signed.verify("admin").map_err(|error| host::fail("policy_rejected", error.to_string()))?;
-        if signed.gid != group.group_id || !admins.contains(&signed.p) {
-            return Err(host::fail("policy_rejected", "admin chain authority"));
-        }
-        let mut body = ramflux_crypto::large_group::LgReader::new(&signed.body);
-        let action = body.u8().map_err(|error| host::fail("bad_request", error.to_string()))?;
-        let target = host::read_fixed(&mut body)?;
-        host::finish_dec(&body)?;
-        match action {
-            1 if signed.p == group.owner_p && !admins.contains(&target) => admins.push(target),
-            2 if target != group.owner_p && admins.contains(&target) => {
-                admins.retain(|p| p != &target);
-            }
-            _ => return Err(host::fail("policy_rejected", "admin chain action")),
-        }
-        previous = *blake3::hash(bytes).as_bytes();
-    }
-    Ok(admins)
+    let authority = super::authority::state(group, chain, Some(group.authority_hash))?;
+    Ok(authority.roles.into_keys().collect())
 }
 
 pub(crate) struct GroupPolicy {
@@ -480,7 +475,8 @@ impl CommitPolicy for GroupPolicy {
             return Err(denied("unlisted Add"));
         }
         let entry = admission(&store, &group.group_id, &p).map_err(|error| sdk(&error))?;
-        verify(&store, &group, &entry).map_err(|error| sdk(&error))?;
+        let opened = verify(&store, &group, &entry).map_err(|error| sdk(&error))?;
+        super::ban_policy::admit(&store, &group, &opened).map_err(|error| sdk(&error))?;
         if entry.kind == JoinKind::Invite.code() && group.approval {
             let author = pseudonym(committer)?;
             if author != group.owner_p
@@ -519,7 +515,7 @@ impl CommitPolicy for GroupPolicy {
             .ok_or_else(|| denied("unlisted Remove"))?;
         let rows = store.roster(&group.group_id).map_err(|error| sdk(&error))?;
         match removal.ground {
-            RemoveGround::Admin
+            RemoveGround::Admin | RemoveGround::Ban
                 if author == group.owner_p
                     || rows.iter().any(|row| row.p == author && row.role == host::ROLE_ADMIN) =>
             {
@@ -575,6 +571,39 @@ impl CommitPolicy for GroupPolicy {
         let (store, group, header) = self.context(ctx)?;
         let mut actual_adds = added.iter().map(pseudonym).collect::<Result<Vec<_>, _>>()?;
         let mut actual_removes = removed.iter().map(pseudonym).collect::<Result<Vec<_>, _>>()?;
+        if header.authority_hash != group.authority_hash {
+            return Err(denied("commit authority prefix"));
+        }
+        if let ramflux_crypto::large_group::Lifecycle::Transfer(record) = &header.lifecycle {
+            record.verify(&group.group_id).map_err(|_| denied("transfer signature"))?;
+            let authority =
+                super::authority::current(&store, &group).map_err(|error| sdk(&error))?;
+            let target = store.roster(&group.group_id).map_err(|error| sdk(&error))?;
+            let leaves: Vec<[u8; 32]> = store
+                .read("rf/lg/leaves", &group.group_id)
+                .map_err(|error| sdk(&error))?
+                .unwrap_or_default();
+            if pseudonym(committer)? != authority.owner_p
+                || record.body.old_owner_p != authority.owner_p
+                || record.body.previous_hash != authority.hash
+                || record.body.expected_epoch != ctx.epoch
+                || record.body.authority_seq
+                    != u64::try_from(authority.count)
+                        .map_err(|_| denied("authority count"))?
+                        .checked_add(1)
+                        .ok_or_else(|| denied("authority count"))?
+                || !added.is_empty()
+                || !removed.is_empty()
+                || !target.iter().any(|row| row.p == record.body.new_owner_p && row.leaf.is_some())
+                || leaves.contains(&record.body.new_owner_p)
+            {
+                return Err(denied("transfer authority or membership"));
+            }
+        }
+        if header.removed.iter().any(|r| r.ground == RemoveGround::Ban) {
+            let rows = store.roster(&group.group_id).map_err(|e| sdk(&e))?;
+            super::ban_policy::verify_batch(&group, &rows, &header).map_err(|e| sdk(&e))?;
+        }
         let mut expected_adds = header.added_p;
         let mut expected_removes: Vec<_> = header.removed.iter().map(|row| row.p).collect();
         actual_adds.sort_unstable();
@@ -607,7 +636,8 @@ impl RosterPolicy for GroupPolicy {
         let (store, group, _) = self.context(ctx)?;
         let entry =
             admission(&store, &group.group_id, &pseudonym(member)?).map_err(|error| sdk(&error))?;
-        verify(&store, &group, &entry).map_err(|error| sdk(&error))?;
+        let opened = verify(&store, &group, &entry).map_err(|error| sdk(&error))?;
+        super::ban_policy::admit(&store, &group, &opened).map_err(|error| sdk(&error))?;
         Ok(())
     }
 

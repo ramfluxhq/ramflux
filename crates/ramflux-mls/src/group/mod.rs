@@ -15,6 +15,7 @@ pub mod context;
 pub mod conversation;
 pub(crate) mod gate;
 pub mod policy;
+pub mod undo;
 
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -169,9 +170,20 @@ pub struct CommitOutput {
     pub message: Vec<u8>,
 }
 
+/// Authenticated context of a policy-accepted MLS commit.
+#[derive(Clone, Debug)]
+pub struct AuthenticatedCommit {
+    pub aad: Vec<u8>,
+    pub committer: MemberIdentity,
+    pub added: Vec<MemberIdentity>,
+    pub removed: Vec<MemberIdentity>,
+}
+
 /// The epoch after [`Mls::merge_own`] applied a staged own commit.
 #[derive(Debug)]
 pub struct MergeOutput {
+    /// Authenticated sender, AAD and accepted membership delta.
+    pub authenticated: Box<AuthenticatedCommit>,
     /// Epoch the group is in after the merge.
     pub epoch: u64,
 }
@@ -215,6 +227,8 @@ pub enum ReceivedMessage {
     },
     /// A commit that was merged.
     Commit {
+        /// Policy-accepted authenticated context before merging.
+        authenticated: Box<AuthenticatedCommit>,
         /// New epoch.
         epoch: u64,
         /// True when the commit removed this member.
@@ -236,10 +250,11 @@ pub enum ReceivedMessage {
 
 /// The own commit operations the facade routes through the gate.
 #[derive(Clone, Copy)]
-enum OwnOp {
+enum OwnOp<'a> {
     Update,
     CommitPending,
     Remove(u32),
+    RemoveMany(&'a [u32]),
 }
 
 pub(crate) struct Loaded {
@@ -575,6 +590,37 @@ impl<K: MlsKv> Mls<K> {
         binding: Option<&RfConversation>,
         group_id: Option<[u8; GROUP_ID_BYTES]>,
     ) -> Result<Staged<'_, K, CreateOutput>, MlsError> {
+        let signer = LeafSigner::generate(self.crypto.crypto())?;
+        self.create_signed(kind, tier, binding, group_id, &signer)
+    }
+
+    /// Create a product group whose immutable genesis owner is its actual MLS signing leaf.
+    ///
+    /// # Errors
+    /// Rejects an invalid seed or a provider/storage failure.
+    pub fn create_owned_group(
+        &self,
+        tier: Tier,
+        group_id: [u8; GROUP_ID_BYTES],
+        seed: &[u8; 32],
+    ) -> Result<Staged<'_, K, CreateOutput>, MlsError> {
+        self.create_signed(
+            GroupKind::Group,
+            Some(tier),
+            None,
+            Some(group_id),
+            &LeafSigner::from_secret(seed)?,
+        )
+    }
+
+    fn create_signed(
+        &self,
+        kind: GroupKind,
+        tier: Option<Tier>,
+        binding: Option<&RfConversation>,
+        group_id: Option<[u8; GROUP_ID_BYTES]>,
+        signer: &LeafSigner,
+    ) -> Result<Staged<'_, K, CreateOutput>, MlsError> {
         let leaf_cap = match (kind.is_device_kind(), tier) {
             (true, None) => LEAF_CAP,
             (false, Some(tier)) => tier.leaf_cap(),
@@ -586,16 +632,15 @@ impl<K: MlsKv> Mls<K> {
             }
         };
         let op = self.begin()?;
-        let signer = LeafSigner::generate(self.crypto.crypto())?;
-        let credential_with_key = self.credential_for(kind, &signer)?;
-        Self::store_signer(&op, &signer)?;
+        let credential_with_key = self.credential_for(kind, signer)?;
+        Self::store_signer(&op, signer)?;
         let group_id = match group_id {
             Some(id) => id.to_vec(),
             None => self.crypto.crypto().random_vec(GROUP_ID_BYTES).map_err(MlsError::mls)?,
         };
         let group = MlsGroup::new_with_group_id(
             &op.provider,
-            &signer,
+            signer,
             &config::create_config(kind, binding)?,
             GroupId::from_slice(&group_id),
             credential_with_key,
@@ -896,10 +941,31 @@ impl<K: MlsKv> Mls<K> {
         self.own_commit(group_id, OwnOp::Remove(leaf), meta)
     }
 
+    /// Remove one bounded batch in a single ordinary MLS commit, with authenticated data.
+    ///
+    /// No proposal from the pending store is consumed for a large-group batch.
+    ///
+    /// # Errors
+    /// An empty batch, more than 100 leaves, duplicate or absent leaves, gate rejections,
+    /// an unknown group, or a provider/storage failure. Nothing is staged on rejection.
+    pub fn remove_many_with(
+        &self,
+        group_id: &[u8],
+        leaves: &[u32],
+        meta: CommitMeta<'_>,
+    ) -> Result<Staged<'_, K, CommitOutput>, MlsError> {
+        if leaves.is_empty() || leaves.len() > ramflux_crypto::large_group::MAX_REMOVED {
+            return Err(MlsError::PolicyRejected(
+                "removal batch must contain 1 to 100 leaves".into(),
+            ));
+        }
+        self.own_commit(group_id, OwnOp::RemoveMany(leaves), meta)
+    }
+
     fn own_commit(
         &self,
         group_id: &[u8],
-        operation: OwnOp,
+        operation: OwnOp<'_>,
         meta: CommitMeta<'_>,
     ) -> Result<Staged<'_, K, CommitOutput>, MlsError> {
         let op = self.begin()?;
@@ -911,6 +977,10 @@ impl<K: MlsKv> Mls<K> {
             OwnOp::CommitPending => gate.stage_commit_pending(&mut loaded.group, &signer, meta)?,
             OwnOp::Remove(leaf) => {
                 gate.stage_remove(&mut loaded.group, &signer, LeafNodeIndex::new(leaf), meta)?
+            }
+            OwnOp::RemoveMany(leaves) => {
+                let leaves: Vec<_> = leaves.iter().copied().map(LeafNodeIndex::new).collect();
+                gate.stage_remove_many(&mut loaded.group, &signer, &leaves, meta)?
             }
         };
         let output = CommitOutput {
@@ -930,8 +1000,10 @@ impl<K: MlsKv> Mls<K> {
         if loaded.group.pending_commit().is_none() {
             return Err(MlsError::NotFound("pending commit".to_owned()));
         }
+        let authenticated =
+            op.gate(loaded.kind).own_commit_context(&loaded.group, loaded.leaf_cap)?;
         let epoch = op.gate(loaded.kind).merge_staged_own(&mut loaded.group)?;
-        op.finish(MergeOutput { epoch })
+        op.finish(MergeOutput { epoch, authenticated: Box::new(authenticated) })
     }
 
     /// Drop a staged own commit. `true` when one was dropped, `false` when the group had none.
@@ -943,6 +1015,7 @@ impl<K: MlsKv> Mls<K> {
         let mut loaded = Self::load(&op, group_id)?;
         let dropped = loaded.group.pending_commit().is_some();
         loaded.group.clear_pending_commit(op.provider.storage()).map_err(MlsError::mls)?;
+        op.provider.mls_storage().rows().delete(gate::OWN_AAD, group_id.to_vec())?;
         op.finish(dropped)
     }
 

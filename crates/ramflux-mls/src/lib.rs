@@ -48,8 +48,9 @@ pub use group::context::{CommitCtx, CommitMeta, WelcomeCtx};
 pub use group::conversation::{ConversationRole, ExpectedPrincipals, RfConversation};
 pub use group::policy::{CommitPolicy, DenyAllRoster, PermissiveCommitPolicy, RosterPolicy};
 pub use group::{
-    AddOutput, CommitOutput, CreateOutput, JoinOutput, KeyPackageOutput, MemberSummary,
-    MergeOutput, Mls, ReceivedMessage, SendOutput, StatusOutput, Tier, key_package_signature_key,
+    AddOutput, AuthenticatedCommit, CommitOutput, CreateOutput, JoinOutput, KeyPackageOutput,
+    MemberSummary, MergeOutput, Mls, ReceivedMessage, SendOutput, StatusOutput, Tier,
+    key_package_signature_key,
 };
 pub use provider::{CryptoHandle, RfMlsProvider};
 pub use storage::kv::{MlsKv, MlsKvError, RowStats, Staged, WriteBatch, WriteOp};

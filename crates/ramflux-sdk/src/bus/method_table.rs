@@ -300,7 +300,6 @@ methods! {
     ];
     LocalMutation(Always) => Actor: [
         "group.mark_read",
-        "group.requests.decline",
     ];
     NeedsNetwork(Always) => Actor: [
         "group.catch_up",
@@ -308,14 +307,19 @@ methods! {
         "group.invite.create",
         "group.invite.revoke",
         "group.join",
+        "group.join.cancel",
+        "group.requests.decline",
         "group.leave",
         "group.member.ban",
         "group.member.remove",
+        "group.member.unban",
         "group.message.delete",
         "group.refresh",
         "group.requests.approve",
         "group.requests.list",
         "group.role.set",
+        "group.owner.transfer",
+        "group.dissolve",
         "group.send",
         "group.settings.set",
         "group.void",

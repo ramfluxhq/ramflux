@@ -21,11 +21,9 @@ const TOKENS: &str = "rf/lg/tokens";
 const PRIVACY_U: &str = "rf/lg/privacy_u";
 pub(crate) const INDEX: &str = "rf/lg/index";
 pub(crate) const ROSTER: &str = "rf/lg/roster";
-pub(crate) const BAN: &str = "rf/lg/ban";
 pub(crate) const ROUTE: &str = "rf/lg/route";
 pub(crate) const PUSH: &str = "rf/lg/push";
 pub(crate) const FAN: &str = "rf/lg/fan";
-pub(crate) const DECLINED: &str = "rf/lg/declined";
 
 const UPSERT: &str = "INSERT INTO mls_kv(label,key,value) VALUES(?1,?2,?3) \
     ON CONFLICT(label,key) DO UPDATE SET value=excluded.value";
@@ -41,6 +39,9 @@ pub(crate) struct GroupRow {
     pub joined_at_ms: u64,
     pub owner_seed: [u8; 32],
     pub owner_p: [u8; 32],
+    pub authority_hash: [u8; 32],
+    pub ban_set_hash: [u8; 32],
+    pub dissolved_seq: Option<u64>,
     pub join_pk: [u8; 32],
     pub join_sk: [u8; 32],
     pub mention_key: [u8; 32],
@@ -116,6 +117,8 @@ pub(crate) struct GroupFileRef {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct PendingRow {
     pub request_id: String,
+    pub join_operations: Vec<String>,
+    pub cancel_operations: Vec<String>,
     pub group_id: [u8; 32],
     pub host_node_id: String,
     pub reason: String,
@@ -126,6 +129,25 @@ pub(crate) struct PendingRow {
     pub key_package: Vec<u8>,
     pub link: String,
     pub mention_key: [u8; 32],
+    pub request_nonce: [u8; 16],
+    pub reply_hpke_sk: [u8; 32],
+    pub request_hash: [u8; 32],
+    pub submission: Vec<u8>,
+    pub last_submit_ms: u64,
+    pub phase: JoinPhase,
+    pub cancel_id: Option<[u8; 16]>,
+    pub cancel_bytes: Vec<u8>,
+    pub desired_reason: Option<String>,
+    pub verified_note_hash: Option<[u8; 32]>,
+    pub verified_set_hash: Option<[u8; 32]>,
+    pub verified_head_seq: Option<u64>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) enum JoinPhase {
+    AwaitingResult,
+    NoteVerified,
+    CancelRequested,
+    Reconciling,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -260,6 +282,20 @@ impl Store {
         }
     }
 
+    /// Join an existing projection overlay, or commit these writes as one projection.
+    pub(super) fn project<T>(
+        &self,
+        write: impl FnOnce(&Self) -> Result<T, SdkError>,
+    ) -> Result<T, SdkError> {
+        if self.overlay.is_some() {
+            return write(self);
+        }
+        let pending = self.staging();
+        let output = write(&pending)?;
+        pending.commit_projection()?;
+        Ok(output)
+    }
+
     pub(super) fn commit_projection(&self) -> Result<(), SdkError> {
         self.kv
             .commit_batch(self.take_writes(), false, |_| Ok::<(), ramflux_mls::MlsKvError>(()))
@@ -338,6 +374,12 @@ impl Store {
     }
 
     pub(crate) fn put_group(&self, row: &GroupRow) -> Result<(), SdkError> {
+        if let Some(fresh) = self.group(&row.group_id)?
+            && fresh.dissolved_seq.is_some()
+            && fresh.dissolved_seq != row.dissolved_seq
+        {
+            super::ownership::require_active(&fresh)?;
+        }
         self.write(GROUP, &row.group_id, row)?;
         self.note_index(&row.group_id)
     }
@@ -367,6 +409,9 @@ impl Store {
             });
         }
         if let Some(fresh) = self.group(&row.group_id)? {
+            if fresh.dissolved_seq.is_some() && row.dissolved_seq != fresh.dissolved_seq {
+                return Err(fail("group_dissolved", "stale group completion after dissolution"));
+            }
             row.open_spent = row.open_spent.max(fresh.open_spent);
             super::presentation::warning_changes(self, &fresh, &row)?;
         }
@@ -446,11 +491,7 @@ impl Store {
         self.write(PRIVACY_U, group, row)
     }
 
-    pub(super) fn read<T: for<'de> Deserialize<'de>>(
-        &self,
-        label: &str,
-        key: &[u8],
-    ) -> Result<Option<T>, crate::SdkError> {
+    fn bytes(&self, label: &str, key: &[u8]) -> Result<Option<Vec<u8>>, SdkError> {
         let raw = if let Some(overlay) = &self.overlay {
             let rows = overlay.borrow();
             let pending = rows.iter().rev().find_map(|row| match row {
@@ -464,6 +505,28 @@ impl Store {
         } else {
             self.kv.get(label, key).map_err(storage_err)?.map(|v| v.to_vec())
         };
+        Ok(raw)
+    }
+
+    pub(super) fn read_bytes(
+        &self,
+        label: &str,
+        key: &[u8],
+        max: usize,
+    ) -> Result<Option<Vec<u8>>, SdkError> {
+        let value = self.bytes(label, key)?;
+        if value.as_ref().is_some_and(|bytes| bytes.len() > max) {
+            return Err(fail("internal", "stored binary row exceeds bound"));
+        }
+        Ok(value)
+    }
+
+    pub(super) fn read<T: for<'de> Deserialize<'de>>(
+        &self,
+        label: &str,
+        key: &[u8],
+    ) -> Result<Option<T>, crate::SdkError> {
+        let raw = self.bytes(label, key)?;
         match raw {
             None => Ok(None),
             Some(bytes) => {
@@ -482,6 +545,15 @@ impl Store {
     ) -> Result<(), crate::SdkError> {
         let bytes =
             serde_json::to_vec(value).map_err(|error| fail("internal", error.to_string()))?;
+        self.write_bytes(label, key, bytes)
+    }
+
+    pub(super) fn write_bytes(
+        &self,
+        label: &str,
+        key: &[u8],
+        bytes: Vec<u8>,
+    ) -> Result<(), SdkError> {
         if let Some(overlay) = &self.overlay {
             overlay.borrow_mut().push(MlsKvWrite::Put {
                 label: label.to_owned(),
@@ -531,14 +603,6 @@ impl Store {
         self.write(ROSTER, group, &rows)
     }
 
-    pub(crate) fn bans(&self, group: &[u8; 32]) -> Result<Vec<[u8; 32]>, SdkError> {
-        Ok(self.read(BAN, group)?.unwrap_or_default())
-    }
-
-    pub(crate) fn put_bans(&self, group: &[u8; 32], rows: &[[u8; 32]]) -> Result<(), SdkError> {
-        self.write(BAN, group, &rows)
-    }
-
     pub(crate) fn route_of(&self, group: &[u8; 32]) -> Result<Option<LocalRoute>, SdkError> {
         self.read(ROUTE, group)
     }
@@ -565,14 +629,6 @@ impl Store {
 
     pub(crate) fn put_fan(&self, group: &[u8; 32], row: &FanStamp) -> Result<(), SdkError> {
         self.write(FAN, group, row)
-    }
-
-    pub(crate) fn declined(&self, group: &[u8; 32]) -> Result<Vec<String>, SdkError> {
-        Ok(self.read(DECLINED, group)?.unwrap_or_default())
-    }
-
-    pub(crate) fn put_declined(&self, group: &[u8; 32], rows: &[String]) -> Result<(), SdkError> {
-        self.write(DECLINED, group, &rows)
     }
 
     pub(super) fn remove(&self, label: &str, key: &[u8]) -> Result<(), crate::SdkError> {

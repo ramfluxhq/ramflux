@@ -3,9 +3,12 @@
 
 //! Group-host cryptographic core (MLS-SPEC r1.1 section 2; reused from LARGE-GROUP-01 P1): genesis
 //! v2 and `group_id`, POPRF posting tokens in four buckets, the host-signed head chain, the
-//! `rf-lg-env-v1` envelope, join kinds, the commit election order and the pure host and client
+//! `rf-lg-env-v2` envelope, join kinds, the commit election order and the pure host and client
 //! rules. MLS itself lives in `ramflux-mls`; this module holds only what the host may see.
 
+mod authority;
+mod ban;
+mod ban_set;
 mod codec;
 mod error;
 mod head;
@@ -17,6 +20,11 @@ mod rules;
 mod token;
 mod wire;
 
+pub use ban::{
+    BanEvidence, BanId, BanReceipt, BanReceiptBody, MAX_ACTIVE_BAN_PROOF_BYTES, MAX_ACTIVE_BANS,
+    MAX_BAN_BINDING_BYTES, MAX_BAN_RECEIPT_BYTES, MAX_POLICY_SNAPSHOT_BYTES,
+};
+pub use ban_set::{ACTIVE_BAN_SET_BYTES, ACTIVE_BAN_SLOT_BYTES, ActiveBanSet, active_ban_set_hash};
 pub use codec::{Dec as LgReader, Enc as LgWriter};
 pub use error::LgError;
 pub use head::{Seen, SeenVerdict, classify_seen, host_head_sign, host_head_verify, next_head};
@@ -43,5 +51,12 @@ pub use wire::{
     RemoveGround, RollPayload, SignedReq, TAG_SLOTS, admin_chain_head, blob_put_body,
     invite_proof_message, join_bind, join_proof_sign, join_proof_verify, key_ack_message,
     key_ack_sign, key_ack_verify, op_bind, parse_void_payload, sign_envelope, verify_envelope_sig,
-    void_payload,
+    verify_envelope_sig_digest, void_payload,
 };
+
+pub use authority::{
+    AUTHORITY_LIMIT, AdminReceipt, AuthorityChange, AuthorityLink, AuthorityState, Lifecycle,
+    RoleRequest, TransferBody, TransferRecord, empty_ban_set_hash,
+};
+
+pub mod join_decision;

@@ -15,8 +15,9 @@
 /// content type.
 pub(crate) const MAX_OUTER_HEADER_BYTES: usize = 64;
 
-/// Largest `authenticated_data` the parser returns.
-pub(crate) const MAX_AUTHENTICATED_DATA_BYTES: usize = 16 * 1024;
+/// Bounded envelope fields plus all4096 opaque revocation identifiers in one ordered State.
+pub(crate) const MAX_AUTHENTICATED_DATA_BYTES: usize =
+    16 * 1024 + ramflux_crypto::large_group::ACTIVE_BAN_SLOT_BYTES;
 
 const MLS10: u16 = 1;
 const WIRE_FORMAT_PRIVATE_MESSAGE: u16 = 2;
@@ -194,6 +195,7 @@ mod tests {
 
     #[test]
     fn refuses_non_minimal_missing_and_oversized_data() {
+        const OVERSIZED_AAD: usize = MAX_AUTHENTICATED_DATA_BYTES + 1;
         assert_eq!(
             parse_private_message(&message(&[0x40, 0x03], b"abc")),
             Err(MlsHeaderError::NonMinimal),
@@ -204,12 +206,14 @@ mod tests {
             Err(MlsHeaderError::Truncated),
             "a length past the message"
         );
-        let mut huge = vec![0x80, 0, 0x40, 0x01];
-        huge.extend_from_slice(&vec![0_u8; 16_385]);
+        let huge = vec![0_u8; OVERSIZED_AAD];
+        let prefix = (u32::try_from(OVERSIZED_AAD).expect("test: named AAD bound fits u32")
+            | 0x8000_0000)
+            .to_be_bytes();
         assert_eq!(
-            parse_private_message(&message(&huge[..4], &huge[4..])),
+            parse_private_message(&message(&prefix, &huge)),
             Err(MlsHeaderError::AuthenticatedDataTooLarge),
-            "over 16 KiB"
+            "one byte beyond the configured AAD bound must be refused"
         );
         assert!(parse_private_message(&message(&[], b"")[..18]).is_err(), "no field at all");
         assert_eq!(

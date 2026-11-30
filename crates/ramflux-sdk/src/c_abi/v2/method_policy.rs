@@ -218,11 +218,13 @@ policies! {
     "group.invite.revoke" => ("group", true, true, false, false),
     "group.join" => ("group", true, true, false, false),
     "group.join.pending" => ("group", false, true, false, false),
+    "group.join.cancel" => ("group", true, true, false, false),
     "group.leave" => ("group", true, true, false, false),
     "group.list" => ("group", false, true, false, false),
     "group.mark_read" => ("group", true, true, false, false),
     "group.member.ban" => ("group", true, true, false, false),
     "group.member.remove" => ("group", true, true, false, false),
+    "group.member.unban" => ("group", true, true, false, false),
     "group.members" => ("group", false, true, false, false),
     "group.message.delete" => ("group", true, true, false, false),
     "group.refresh" => ("group", false, true, false, false),
@@ -230,6 +232,8 @@ policies! {
     "group.requests.decline" => ("group", true, true, false, false),
     "group.requests.list" => ("group", false, true, false, false),
     "group.role.set" => ("group", true, true, false, false),
+    "group.owner.transfer" => ("group", true, true, false, false),
+    "group.dissolve" => ("group", true, true, false, false),
     "group.send" => ("group", true, true, false, false),
     "group.settings.set" => ("group", true, true, false, false),
     "group.void" => ("group", true, true, false, false),
@@ -352,9 +356,9 @@ pub(super) const CONTACT_VERIFY_CAS_RESPONSE_TYPE: &str =
     "ramflux.message.v1.ContactSafetyVerifyResult";
 /// blake3 of the generated message descriptor set.
 pub(super) const CONTACT_VERIFY_CAS_DESCRIPTOR: &str =
-    "9da14bcf02083ee3ae3689f8798a5d16dc1301e67c5cab54e9e78ec0b44956e2";
+    "95576f2e51837ac0a9e2077c55156076e4955fd487c142157876eacc9740bf51";
 /// Immutable product commit whose tree contains this CAS policy and descriptor.
-pub(super) const CONTACT_VERIFY_CAS_PRODUCT_PIN: &str = "f03dd9cc5111902581aec13caf617e3c270a892a";
+pub(super) const CONTACT_VERIFY_CAS_PRODUCT_PIN: &str = "246048915397bb41ec45f48f028729b5890554fe";
 
 pub(super) fn loaded_cas_descriptor_matches(descriptor_hex: &str) -> bool {
     let mut rows = METHOD_POLICIES.iter().filter(|row| row.name == "contact.verify");
@@ -370,7 +374,7 @@ pub(super) fn loaded_cas_descriptor_matches(descriptor_hex: &str) -> bool {
         && CONTACT_VERIFY_CAS_CONTRACT == "CONTACT-VERIFY-CAS-01"
         && CONTACT_VERIFY_CAS_REQUEST_TYPE == "ramflux.message.v1.ContactSafetyVerifyRequest"
         && CONTACT_VERIFY_CAS_RESPONSE_TYPE == "ramflux.message.v1.ContactSafetyVerifyResult"
-        && CONTACT_VERIFY_CAS_PRODUCT_PIN == "f03dd9cc5111902581aec13caf617e3c270a892a"
+        && CONTACT_VERIFY_CAS_PRODUCT_PIN == "246048915397bb41ec45f48f028729b5890554fe"
 }
 
 #[cfg(test)]

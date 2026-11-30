@@ -147,7 +147,7 @@ pub(super) fn caption(
 }
 
 pub(super) fn pending(store: &Store, group: &[u8; 32]) -> Result<Vec<PendingMedia>, SdkError> {
-    require_member(&load_group(store, group)?)?;
+    require_access(store, group)?;
     let mut out: Vec<PendingMedia> = Vec::new();
     let recent: Vec<[u8; 16]> = store
         .history(group)?
@@ -210,7 +210,7 @@ pub(super) fn pending_post(
     group: &[u8; 32],
     post: &[u8; 16],
 ) -> Result<Option<PendingMedia>, SdkError> {
-    require_member(&load_group(store, group)?)?;
+    require_access(store, group)?;
     if !needs_metadata(store, group, post)? {
         return Ok(None);
     }
@@ -255,7 +255,7 @@ pub(super) fn install(
     expected: &PendingMedia,
     bundle: GroupMediaBundle,
 ) -> Result<(), SdkError> {
-    require_member(&load_group(store, &expected.group_id)?)?;
+    require_access(store, &expected.group_id)?;
     if store.read::<bool>(FENCED, &key(&expected.group_id, &expected.post_id))?.unwrap_or(false) {
         return Err(fail("attachment_revoked", "post"));
     }
@@ -292,7 +292,7 @@ pub(super) fn bundle(
     group: &[u8; 32],
     post: &[u8; 16],
 ) -> Result<(Locator, GroupMediaBundle), SdkError> {
-    require_member(&load_group(store, group)?)?;
+    require_access(store, group)?;
     if store.read::<bool>(FENCED, &key(group, post))?.unwrap_or(false) {
         return Err(fail("attachment_revoked", "post"));
     }
@@ -365,7 +365,7 @@ pub(super) fn restore_projection(
 }
 
 pub(super) fn gate(store: &Store, group: &[u8; 32], post: &[u8; 16]) -> Result<(), SdkError> {
-    require_member(&load_group(store, group)?)?;
+    require_access(store, group)?;
     if store.read::<bool>(FENCED, &key(group, post))?.unwrap_or(false) {
         return Err(fail("attachment_revoked", "post"));
     }
@@ -474,4 +474,11 @@ fn key(group: &[u8; 32], post: &[u8; 16]) -> Vec<u8> {
 
 fn load(store: &Store, group: &[u8; 32], post: &[u8; 16]) -> Result<Option<MediaRow>, SdkError> {
     store.read(MEDIA, &key(group, post))
+}
+
+fn require_access(store: &Store, group: &[u8; 32]) -> Result<(), SdkError> {
+    let row = load_group(store, group)?;
+    require_member(&row)?;
+    super::ownership::require_active(&row)?;
+    super::ban_policy::require_ready(store, group)
 }

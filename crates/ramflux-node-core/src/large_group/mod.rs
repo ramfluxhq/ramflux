@@ -7,6 +7,8 @@
 //! gateway (G4) authenticates sessions and passes `now_ms` and the session's `group_id`; every
 //! function here is one transaction on the `lg_*` tables.
 
+mod authority;
+pub mod ban;
 pub mod blobs;
 pub(crate) mod check;
 pub mod entries;
@@ -20,3 +22,5 @@ pub mod roll;
 pub mod route;
 pub mod rows;
 pub mod wakes;
+
+mod join_decision;

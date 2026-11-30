@@ -16,6 +16,7 @@ pub(in crate::bus) mod contact_resolution;
 pub(crate) mod conversation_delivery;
 pub(crate) mod conversation_journal;
 pub(crate) mod conversation_mutation;
+mod conversation_pending;
 pub(crate) mod conversation_security;
 pub(in crate::bus) mod conversation_send;
 pub mod daemon;

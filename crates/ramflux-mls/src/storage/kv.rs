@@ -113,8 +113,8 @@ pub trait MlsKv {
 /// An operation output that is released only after its state reached the database. It holds the
 /// account's operation lock, so no other operation can start between staging and commit.
 pub struct Staged<'k, K: MlsKv, T> {
-    kv: &'k K,
-    batch: WriteBatch,
+    pub(crate) kv: &'k K,
+    pub(crate) batch: WriteBatch,
     output: T,
     _operation: MutexGuard<'k, ()>,
 }

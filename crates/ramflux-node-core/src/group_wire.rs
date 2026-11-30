@@ -14,10 +14,10 @@
 //! | op | session | request body | reply body |
 //! |---|---|---|---|
 //! | `open` (gateway only, from `GroupOpen`) | member | `nonce[32] || token[68]` | empty |
-//! | `status` | member | empty | `epoch u64, log_seq u64, te u32, floor_seq u64, head[32]` |
+//! | `status` | member | empty | `epoch u64, log_seq u64, te u32, floor_seq u64, head[32], var terminal_proof` |
 //! | `read` | member | `from_seq u64, limit u32` | `ReadReply` |
 //! | `blob.get` | member | `blob_ref[32], idx u32` | chunk bytes |
-//! | `submit` | member | `Envelope` (token auth) | `log_seq u64, appended_at u64, head[32], sig[64]` |
+//! | `submit` | member | `Envelope` (token auth) | `log_seq u64, appended_at u64, head[32], sig[64], var ban_receipt` |
 //! | `blob.put` | member | `blob_ref[32], idx u32, total u32, total_bytes u64, var auth, var chunk` | `received u32, complete u8` |
 //! | `route.register` | member | `rt[16], var sealed, mention_key[32], mode u8, del_hash[32]` | empty |
 //! | `join` | both | `JoinRequest` (kind decides the session) | queue `u8` |
@@ -25,10 +25,13 @@
 //! | `create.prepare` | ident (zero group) | empty | `prep_id[16], host_head_pk[32], token_root_pk[32]` |
 //! | `create` | ident (zero group) | `prep_id[16], var genesis, owner_sig[64]` | `group_id[32]` |
 //! | `tokens` | ident | `SignedReq` | `TokenReply` |
-//! | `welcome.get` | ident | `SignedReq` (empty inner body) | `commit_seq u64, blob_ref[32], total u32, bytes u64, var genesis, te u32` |
+//! | `welcome.get` | ident | `SignedReq` (inner `request_nonce[16], poll_nonce[16]`) | `JoinPollReply` (uniform complete active set and signed outcome) |
 //! | `submit`, `leave`, `void` | ident | `Envelope` (admin or P signature) | as member `submit` |
-//! | `admin` | ident | `SignedReq` | empty |
-//! | `join.pending` | ident | `SignedReq` | `count u32` then per row `p[32], queue u8, kind u8, join_pk_id[32], var key_package, var sealed, requested_at u64, expires_at u64` |
+//! | `admin` | ident | `Envelope` (Admin=9, signed request payload) | signed `AdminReceipt` |
+//! | `join.pending` | ident | `SignedReq` (inner empty or target `p[32]`) | count, bounded request rows with nonce/reply key/signature/hash and optional signed outcome |
+//! | `join.decide` | ident | `SignedReq` over target, nonce, authority hash, decision id and opaque reply | signed immutable outcome |
+//! | `join.cancel` | ident | `SignedReq` over nonce, cancel id and original request hash | signed immutable outcome |
+//! | `join.note` | member | target, nonce, note id, fixed 65536-byte ciphertext and bound commit token | empty |
 //! | `invite.put` | ident | `SignedReq` (body = invite spec) | empty |
 //! | `invite.revoke` | ident | `SignedReq` (body = invite id) | empty |
 
@@ -49,8 +52,17 @@ pub const SESSION_UPLOADS_MAX: usize = 64;
 /// The scope of `create.prepare` and `create`: the group does not exist yet.
 pub const CREATE_SCOPE: [u8; 32] = [0; 32];
 
-const MEMBER_OPS: &[&str] =
-    &["status", "read", "subscribe", "blob.get", "submit", "blob.put", "route.register", "join"];
+const MEMBER_OPS: &[&str] = &[
+    "status",
+    "read",
+    "subscribe",
+    "blob.get",
+    "submit",
+    "blob.put",
+    "route.register",
+    "join.note",
+    "join",
+];
 const IDENT_OPS: &[&str] = &[
     "route.delete",
     "create.prepare",
@@ -63,6 +75,8 @@ const IDENT_OPS: &[&str] = &[
     "admin",
     "join",
     "join.pending",
+    "join.decide",
+    "join.cancel",
     "invite.put",
     "invite.revoke",
 ];

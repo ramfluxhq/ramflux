@@ -74,13 +74,7 @@ async fn routes(
         .account_db()?
         .client_record("conversation", &identity.conversation_id)?
         .ok_or_else(|| AdapterError::new(Code::TargetNotFound, "conversation absent"))?;
-    let principal = account
-        .client
-        .device_branch
-        .as_ref()
-        .ok_or(SdkError::IdentityRootMissing)?
-        .principal_id
-        .clone();
+    let principal = account.client.direct_local_principal()?;
     let (peer, root) = super::conversation_send::peer_root(account, &thread, &principal)?;
     let engine = account.session_client().await?;
     let manifest = account

@@ -11,7 +11,7 @@ use ramflux_crypto::large_group::{
     TAG_SLOTS, TIER_1000, Token, TokenBucket, TokenSecret, blob_put_body, election_delay_ms,
     election_order, op_bind, post_padded_len,
 };
-use ramflux_mls::{CommitMeta, GroupKind, Tier, key_package_signature_key};
+use ramflux_mls::{CommitMeta, Tier, key_package_signature_key};
 
 use super::host::{
     CHUNK_BYTES, GENESIS_SIG_DOMAIN, OPEN_PER_DAY_PLACEHOLDER, b64, blob_put_chunk, chunk_count,
@@ -26,9 +26,10 @@ use super::{InviteRecord, Parts};
 use crate::SdkError;
 use crate::gateway::GatewayClientFrame;
 
-pub(crate) struct Receipt {
+pub(crate) struct AppendReceipt {
     pub log_seq: u64,
     pub appended_at_ms: u64,
+    pub ban_receipt: Vec<u8>,
 }
 
 pub(crate) struct QueuedJoin {
@@ -39,6 +40,10 @@ pub(crate) struct QueuedJoin {
     pub kind: ramflux_crypto::large_group::JoinKind,
     pub requested_at: u64,
     pub expires_at: u64,
+    pub request_nonce: [u8; 16],
+    pub reply_hpke_pk: [u8; 32],
+    pub request_hash: [u8; 32],
+    pub outcome: Option<ramflux_crypto::large_group::join_decision::JoinOutcomeReceipt>,
 }
 
 pub(crate) struct SealedCommit {
@@ -202,11 +207,11 @@ pub(crate) async fn create(
     }
     let mls_out = parts
         .mls
-        .create_with(GroupKind::Group, Some(Tier::Members1000), None, Some(group_id))
+        .create_owned_group(Tier::Members1000, group_id, &owner_seed)
         .map_err(SdkError::from)?
         .commit_plain()
         .map_err(kv_err)?;
-    if mls_out.group_id.as_slice() != group_id.as_slice() {
+    if mls_out.group_id.as_slice() != group_id.as_slice() || mls_out.leaf_sig_pk != owner_p {
         return Err(fail("internal", "mls group id"));
     }
     let row = GroupRow {
@@ -218,6 +223,9 @@ pub(crate) async fn create(
         joined_at_ms: now_ms,
         owner_seed,
         owner_p,
+        authority_hash: group_id,
+        ban_set_hash: ramflux_crypto::large_group::empty_ban_set_hash(&group_id),
+        dissolved_seq: None,
         join_pk,
         join_sk,
         mention_key: random_bytes()?,
@@ -239,6 +247,7 @@ pub(crate) async fn create(
         removed: false,
         last_commit_ms: 0,
     };
+    super::ban_policy::initialize(parts.store, &group_id)?;
     parts.store.put_group(&row)?;
     Ok(super::CreateResult { group_id })
 }
@@ -270,7 +279,7 @@ pub(crate) async fn invite_put(
     now_ms: u64,
 ) -> Result<InviteRecord, SdkError> {
     let group = load_group(parts.store, group_id)?;
-    require_member(&group)?;
+    super::ownership::require_active(&group)?;
     if !(1..=100).contains(&max_uses) {
         return Err(fail("bad_request", "max_uses must be 1..=100"));
     }
@@ -322,7 +331,7 @@ pub(crate) async fn invite_revoke(
     invite_id: &[u8; 16],
 ) -> Result<(), SdkError> {
     let group = load_group(parts.store, group_id)?;
-    require_member(&group)?;
+    super::ownership::require_active(&group)?;
     let mut rows = parts.store.invites(group_id)?;
     let Some(index) = rows.iter().position(|row| row.invite_id == *invite_id) else {
         return Err(fail("unknown_invite", String::new()));
@@ -367,8 +376,8 @@ pub(crate) async fn submit(
     body: &[u8],
     bucket: &str,
     now_ms: u64,
-) -> Result<Receipt, SdkError> {
-    require_member(group)?;
+) -> Result<AppendReceipt, SdkError> {
+    super::ownership::require_active(group)?;
     let envelope =
         Envelope::decode(body).map_err(|error| fail("bad_request", error.to_string()))?;
     let reply = if matches!(envelope.header.auth, EnvAuth::AdminSig(_) | EnvAuth::PSig(_)) {
@@ -385,6 +394,22 @@ pub(crate) async fn submit(
         .await?
     };
     if reply.status != "ok" {
+        let is_ban = envelope
+            .header
+            .removed
+            .iter()
+            .any(|row| row.ground == ramflux_crypto::large_group::RemoveGround::Ban);
+        if (is_ban || envelope.header.kind == EnvKind::State) && definitive_refusal(&reply.status) {
+            let pending = parts.store.staging();
+            pending.clear_outbox(&group.group_id)?;
+            if is_ban {
+                super::ban::clear_prepared_blob(&pending, &group.group_id)?;
+                let staged = parts.mls.discard_own(&group.group_id)?;
+                pending.commit_staged(parts.mls, &group.group_id, staged)?;
+            } else {
+                pending.commit_projection()?;
+            }
+        }
         let code = status_code(&reply.status);
         if code == "rate_limited" {
             let retry = reply.retry_at_ms.map(|at| at.saturating_sub(now_ms).div_ceil(1000));
@@ -401,14 +426,44 @@ pub(crate) async fn submit(
     Ok(receipt)
 }
 
-pub(super) fn parse_receipt(bytes: &[u8]) -> Result<Receipt, SdkError> {
+pub(super) fn definitive_refusal(status: &str) -> bool {
+    matches!(
+        status,
+        "stale"
+            | "authority_conflict"
+            | "ban_capacity"
+            | "paced"
+            | "quota"
+            | "unauthorized"
+            | "forbidden"
+            | "not_found"
+            | "owner_unremovable"
+            | "commit_bad_removes"
+            | "commit_bad_adds"
+            | "leaf_cap"
+            | "blob_missing"
+            | "header_mismatch"
+            | "bad_request"
+            | "group_dissolved"
+            | "operation_conflict"
+            | "session_scope"
+            | "token_spent"
+            | "token_epoch_stale"
+    )
+}
+
+pub(super) fn parse_receipt(bytes: &[u8]) -> Result<AppendReceipt, SdkError> {
     let mut dec = LgReader::new(bytes);
     let log_seq = dec.u64().map_err(|error| fail("bad_request", error.to_string()))?;
     let appended_at_ms = dec.u64().map_err(|error| fail("bad_request", error.to_string()))?;
     let _head = read_fixed::<32>(&mut dec)?;
     let _sig = read_fixed::<64>(&mut dec)?;
+    let ban_receipt = dec
+        .var(ramflux_crypto::large_group::MAX_BAN_RECEIPT_BYTES)
+        .map_err(|error| fail("bad_request", error.to_string()))?
+        .to_vec();
     finish_dec(&dec)?;
-    Ok(Receipt { log_seq, appended_at_ms })
+    Ok(AppendReceipt { log_seq, appended_at_ms, ban_receipt })
 }
 
 pub(crate) fn seal_application(
@@ -453,6 +508,7 @@ pub(crate) fn seal_commit(
     added_p: [u8; 32],
     key_package: &[u8],
     secrets: Option<&[TokenSecret; 4]>,
+    request_nonce: [u8; 16],
 ) -> Result<SealedCommit, SdkError> {
     let mut header = header_of(
         group,
@@ -468,6 +524,7 @@ pub(crate) fn seal_commit(
         None,
         [[0u8; 16]; TAG_SLOTS],
     );
+    header.added_nonces = vec![request_nonce];
     let admission = super::roster::admission(parts.store, &group.group_id, &added_p)?;
     let removed = if let Some((old, leaf, ground)) =
         super::roster::replacement(parts.store, group, &admission)?
@@ -558,10 +615,12 @@ pub(crate) async fn admit(
     kind: ramflux_crypto::large_group::JoinKind,
     join_pk_id: [u8; 32],
     now_ms: u64,
+    request_nonce: [u8; 16],
 ) -> Result<u64, SdkError> {
     if parts.store.outbox(&group.group_id)?.is_some() {
         return Err(fail("queued", "pending group submission"));
     }
+    super::ban_policy::admit(parts.store, group, opened)?;
     let added_p = opened.p;
     let admission =
         super::roster::Admission { kind: kind.code(), join_pk_id, raw: super::roster::raw(opened) };
@@ -603,7 +662,7 @@ pub(crate) async fn admit(
             .await?,
         )?)
     };
-    let sealed = seal_commit(parts, group, added_p, key_package, secrets.as_ref())?;
+    let sealed = seal_commit(parts, group, added_p, key_package, secrets.as_ref(), request_nonce)?;
     if let Err(error) = put_welcome(parts, group, &sealed.welcome, now_ms).await {
         discard_quiet(parts, &group.group_id);
         return Err(error);
@@ -697,7 +756,7 @@ pub(crate) async fn elect(
     if reply.status != "ok" {
         return Ok(());
     }
-    let queued = parse_pending(&reply_bytes(&reply)?)?;
+    let queued = parse_pending(&reply_bytes(&reply)?, &group.group_id)?;
     let retired = parts.store.retired(&group.group_id)?;
     for row in queued {
         if !join_key_known(group, &retired, &row.join_pk_id, now_ms) {
@@ -724,11 +783,18 @@ pub(crate) async fn elect(
             tracing::warn!("invalid queued group admission rejected");
             continue;
         }
-        if parts.store.bans(&group.group_id)?.contains(&opened.p) {
-            continue;
+        // Every verified request uses the same note operation before admission policy branches.
+        if let Err(error) =
+            Box::pin(super::join_result::emit_inspection_note(parts, group, &row, &opened, now_ms))
+                .await
+        {
+            tracing::debug!(%error, "generic join note deferred");
         }
-        let declined = parts.store.declined(&group.group_id)?;
-        if declined.iter().any(|item| item == &b64(&opened.p)) {
+        if super::ban_policy::banned(
+            parts.store,
+            &group.group_id,
+            &super::join::credential_anchor(&opened.credential)?,
+        )? {
             continue;
         }
         if group.approval
@@ -740,7 +806,17 @@ pub(crate) async fn elect(
         if !election_ready(group, &roster, &opened, row.kind, now_ms)? {
             continue;
         }
-        admit(parts, group, &row.key_package, &opened, row.kind, row.join_pk_id, now_ms).await?;
+        admit(
+            parts,
+            group,
+            &row.key_package,
+            &opened,
+            row.kind,
+            row.join_pk_id,
+            now_ms,
+            row.request_nonce,
+        )
+        .await?;
         return Ok(());
     }
     parts.store.put_group_merged(parts.mls, group)?;
@@ -862,8 +938,13 @@ fn header_of(
     del_hash: Option<[u8; 32]>,
     tags: [[u8; 16]; TAG_SLOTS],
 ) -> EnvHeader {
+    let added_nonces = vec![[0; 16]; added_p.len()];
     EnvHeader {
         group_id: group.group_id,
+        authority_hash: group.authority_hash,
+        ban_set_hash: group.ban_set_hash,
+        revoke_ban_ids: Vec::new(),
+        lifecycle: ramflux_crypto::large_group::Lifecycle::None,
         kind,
         epoch: group.epoch,
         post_id,
@@ -873,6 +954,7 @@ fn header_of(
         blob_ref: None,
         welcome_ref,
         added_p,
+        added_nonces,
         removed: Vec::new(),
         join_pk_new: None,
         auth,
@@ -952,7 +1034,10 @@ pub(crate) fn open_with_keys(
     Err(fail("host_unusual", "join key"))
 }
 
-pub(crate) fn parse_pending(bytes: &[u8]) -> Result<Vec<QueuedJoin>, SdkError> {
+pub(crate) fn parse_pending(
+    bytes: &[u8],
+    group_id: &[u8; 32],
+) -> Result<Vec<QueuedJoin>, SdkError> {
     let mut dec = LgReader::new(bytes);
     let count = dec.u32().map_err(|error| fail("bad_request", error.to_string()))?;
     if count > 200 {
@@ -974,6 +1059,35 @@ pub(crate) fn parse_pending(bytes: &[u8]) -> Result<Vec<QueuedJoin>, SdkError> {
         if expires_at < requested_at {
             return Err(fail("bad_request", "pending request lifetime"));
         }
+        let request_nonce = read_fixed(&mut dec)?;
+        let reply_hpke_pk = read_fixed(&mut dec)?;
+        let request_signature = read_fixed(&mut dec)?;
+        let request_hash = read_fixed(&mut dec)?;
+        let receipt = read_var(&mut dec, 2048)?;
+        let outcome = if receipt.is_empty() {
+            None
+        } else {
+            Some(
+                ramflux_crypto::large_group::join_decision::JoinOutcomeReceipt::decode(receipt)
+                    .map_err(|e| fail("policy_rejected", e.to_string()))?,
+            )
+        };
+        let request = ramflux_crypto::large_group::JoinRequest {
+            kind,
+            key_package: key_package.clone(),
+            auth: Vec::new(),
+            join_pk_id,
+            sealed: sealed.clone(),
+            request_nonce,
+            reply_hpke_pk,
+            request_signature,
+        };
+        request
+            .verify(group_id, &p)
+            .map_err(|_| fail("policy_rejected", "pending reply-key signature"))?;
+        if request.request_hash(group_id) != request_hash {
+            return Err(fail("policy_rejected", "pending request hash"));
+        }
         rows.push(QueuedJoin {
             p,
             join_pk_id,
@@ -982,6 +1096,10 @@ pub(crate) fn parse_pending(bytes: &[u8]) -> Result<Vec<QueuedJoin>, SdkError> {
             kind,
             requested_at,
             expires_at,
+            request_nonce,
+            reply_hpke_pk,
+            request_hash,
+            outcome,
         });
     }
     finish_dec(&dec)?;
@@ -1004,7 +1122,7 @@ pub(crate) async fn fetch_pending(
     if reply.status != "ok" {
         return Err(fail(status_code(&reply.status), reply.status));
     }
-    parse_pending(&reply_bytes(&reply)?)
+    parse_pending(&reply_bytes(&reply)?, &group.group_id)
 }
 
 /// State can exceed one frame (a full roster); ciphertext then lives in the host blob store.
@@ -1047,6 +1165,60 @@ pub(super) async fn publish_state(
     let result = submit(parts, group, &bytes, "commit", now_ms).await?;
     parts.store.clear_outbox(&group.group_id)?;
     Ok(result.log_seq)
+}
+
+pub(super) async fn fetch_request(
+    parts: &Parts<'_>,
+    group: &GroupRow,
+    request_id: &str,
+) -> Result<QueuedJoin, SdkError> {
+    let p: [u8; 32] = super::host::b64_fixed(request_id)?;
+    let request = SignedReq::sign("join.pending", &group.group_id, &group.owner_seed, p.to_vec());
+    let reply = ident_call(
+        &group.host_node_id,
+        &parts.root,
+        group.group_id,
+        "join.pending",
+        &request.encode(),
+    )
+    .await?;
+    if reply.status == "not_found" {
+        return Err(fail("request_not_found", request_id));
+    }
+    if reply.status != "ok" {
+        return Err(fail(status_code(&reply.status), reply.status));
+    }
+    let row = parse_pending(&reply_bytes(&reply)?, &group.group_id)?
+        .into_iter()
+        .find(|r| r.p == p)
+        .ok_or_else(|| fail("request_not_found", request_id))?;
+    if let Some(receipt) = &row.outcome {
+        let genesis =
+            Genesis::decode(&group.genesis).map_err(|e| fail("policy_rejected", e.to_string()))?;
+        receipt
+            .verify(&genesis.host_head_pk)
+            .map_err(|e| fail("policy_rejected", e.to_string()))?;
+        if receipt.group_id != group.group_id
+            || receipt.pending_p != row.p
+            || receipt.request_nonce != row.request_nonce
+            || receipt.request_hash != row.request_hash
+        {
+            return Err(fail("policy_rejected", "request decision binding"));
+        }
+        let state = match receipt.decision {
+            ramflux_crypto::large_group::join_decision::JoinDecision::Joined { .. } => "joined",
+            ramflux_crypto::large_group::join_decision::JoinDecision::Refused { .. } => "refused",
+            ramflux_crypto::large_group::join_decision::JoinDecision::Cancelled { .. } => {
+                "cancelled"
+            }
+            ramflux_crypto::large_group::join_decision::JoinDecision::Expired { .. } => "expired",
+            ramflux_crypto::large_group::join_decision::JoinDecision::Dissolved { .. } => {
+                "group_dissolved"
+            }
+        };
+        return Err(fail("request_decided", state));
+    }
+    Ok(row)
 }
 
 #[cfg(test)]

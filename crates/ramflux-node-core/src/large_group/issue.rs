@@ -116,11 +116,20 @@ impl Cx<'_> {
         let keys = self.host.group_keys(gid)?;
         let spent = verify_token_binding(&keys.root, gid, bucket, token, bind)
             .map_err(|_| LgRefusal::Unauthorized)?;
+        if bucket != TokenBucket::Open {
+            head.require_active()?;
+        }
         let row_key = key(gid, &[&token.te.to_be_bytes(), &spent]);
         if self.tx.get(LgTable::Spent, &row_key)?.is_some() {
             return Err(LgRefusal::TokenSpent);
         }
         self.tx.put(LgTable::Spent, &row_key, &[])?;
+        if head.dissolved_seq != 0
+            && bucket == TokenBucket::Open
+            && let Some(old) = head.te.checked_sub(2)
+        {
+            self.tx.delete_prefix(LgTable::Spent, &key(gid, &[&old.to_be_bytes()]), 4096)?;
+        }
         head.spent_count = head.spent_count.saturating_add(1);
         head.evals = head.evals.saturating_add(1);
         Ok(())
@@ -184,8 +193,13 @@ impl LargeGroupHost {
         self.settle(store, now, &gid)?;
         self.run(store, now, |cx| {
             let mut head = cx.head(&gid)?;
-            let leaf = cx.pset(&gid, &req.p)?.filter(|row| !row.leaving);
+            let leaf = cx.pset(&gid, &req.p)?.filter(|row| {
+                !row.leaving || (bucket == TokenBucket::Open && head.dissolved_seq != 0)
+            });
             let leaf = leaf.ok_or(LgRefusal::Unauthorized)?;
+            if bucket != TokenBucket::Open {
+                head.require_active()?;
+            }
             let cache_key = key(&gid, &[&[REPLY_CACHE], blake3::hash(&req.body).as_bytes()]);
             if let Some(cached) = cx.tx.get(LgTable::Tokens, &cache_key)? {
                 return TokenReply::decode(&cached);

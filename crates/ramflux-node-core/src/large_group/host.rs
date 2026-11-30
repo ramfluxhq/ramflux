@@ -14,21 +14,20 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use ramflux_crypto::large_group::{
-    EnvHeader, Genesis, LgReader as Dec, LgTokenRootKey, LgWriter as Enc, LogView, ReadReply,
-    SignedReq, Token, TokenBucket, admin_chain_head, host_head_sign, next_head, op_bind,
-    random_array,
+    EnvHeader, Genesis, LgTokenRootKey, LgWriter as Enc, LogView, ReadReply, SignedReq, Token,
+    TokenBucket, host_head_sign, next_head, op_bind, random_array,
 };
 
 use super::check::{COMMIT_CAP_24H_DEFAULT, JoinBucket};
 use super::key_file::{self, HostKeys};
 use super::refusal::{LgRefusal, LgResult};
-use super::rows::{HeadRow, InviteRow, LogRow, PsetRow, ROLE_ADMIN, ROLE_MEMBER, ROLE_OWNER, key};
+use super::rows::{HeadRow, InviteRow, LogRow, PsetRow, ROLE_OWNER, key};
 use crate::RouterRedbStore;
 use crate::router_store::lg_store::{LgTable, LgTx, LgWrite};
 
 const GENESIS_SIG_DOMAIN: &[u8] = b"rf-lg-genesis-sig-v1";
-const ADMIN_SET: u8 = 1;
-const ADMIN_CHAIN: u8 = 2;
+pub(super) const ADMIN_SET: u8 = 1;
+pub(super) const ADMIN_CHAIN: u8 = 2;
 /// Most admin-chain entries (the read reply carries at most 64).
 const ADMIN_CHAIN_MAX: usize = 64;
 const READ_PAGE_MAX: usize = 64;
@@ -90,6 +89,8 @@ pub struct GroupStatus {
     pub floor_seq: u64,
     /// Head chain value at `log_seq`.
     pub head: [u8; 32],
+    /// Complete signed terminal evidence; empty while active.
+    pub terminal: Vec<u8>,
 }
 
 /// Loaded keys of one group.
@@ -226,6 +227,11 @@ impl LargeGroupHost {
             }
             key_file::promote(&self.key_dir, &prep, &key_file::group_name(&gid))?;
             let mut head = HeadRow {
+                authority_hash: gid,
+                owner_p: genesis.owner_p_pub,
+                dissolved_seq: 0,
+                closure: Vec::new(),
+                transfer_undo_role: u8::MAX,
                 genesis: genesis_bytes.to_vec(),
                 epoch: 0,
                 log_seq: 0,
@@ -272,7 +278,7 @@ impl LargeGroupHost {
     /// `not_found` for an unknown group.
     #[allow(clippy::unused_self, reason = "uniform host API")]
     pub fn status(&self, store: &RouterRedbStore, gid: &[u8; 32]) -> LgResult<GroupStatus> {
-        store.lg_read(|view| view.get(LgTable::Head, gid))?.map_or(
+        let mut status = store.lg_read(|view| view.get(LgTable::Head, gid))?.map_or(
             Err(LgRefusal::NotFound),
             |bytes| {
                 let head = HeadRow::decode(&bytes)?;
@@ -282,9 +288,20 @@ impl LargeGroupHost {
                     te: head.te,
                     floor_seq: head.floor_seq,
                     head: head.last_head,
+                    terminal: Vec::new(),
                 })
             },
-        )
+        )?;
+        let head = store
+            .lg_read(|view| view.get(LgTable::Head, gid))?
+            .ok_or(LgRefusal::NotFound)
+            .and_then(|bytes| HeadRow::decode(&bytes))?;
+        if head.dissolved_seq != 0 {
+            let mut proof = self.read(store, head.last_appended_ms, gid, head.floor_seq, 1)?;
+            proof.entries.clear();
+            status.terminal = proof.encode();
+        }
+        Ok(status)
     }
 
     /// A page of the log from `from_seq` (at most 64 entries and about 512 KiB) with the genesis,
@@ -311,10 +328,10 @@ impl LargeGroupHost {
                 Ok(head) => head,
                 Err(refusal) => return Ok(Err(refusal)),
             };
-            if head.floor_seq > 0 && from_seq < head.floor_seq {
+            if head.dissolved_seq == 0 && head.floor_seq > 0 && from_seq < head.floor_seq {
                 return Ok(Err(LgRefusal::Pruned { floor_seq: head.floor_seq }));
             }
-            let start = key(gid, &[&from_seq.max(1).to_be_bytes()]);
+            let start = key(gid, &[&from_seq.max(head.floor_seq).max(1).to_be_bytes()]);
             let mut entries = Vec::new();
             let mut bytes = 0_usize;
             for (row_key, value) in view.scan(LgTable::Log, gid, &start, limit)? {
@@ -323,7 +340,26 @@ impl LargeGroupHost {
                 }
                 bytes = bytes.saturating_add(value.len());
                 match log_view(&row_key, &value) {
-                    Ok(entry) => entries.push(entry),
+                    Ok(mut entry) => {
+                        if entry
+                            .envelope
+                            .header
+                            .removed
+                            .iter()
+                            .any(|r| r.ground == ramflux_crypto::large_group::RemoveGround::Ban)
+                        {
+                            let Some(receipt) = view.get(
+                                LgTable::Ban,
+                                &super::ban::receipt_key(gid, &entry.envelope.header.post_id),
+                            )?
+                            else {
+                                return Ok(Err(LgRefusal::Internal));
+                            };
+                            entry.ban_receipt = receipt;
+                            bytes = bytes.saturating_add(entry.ban_receipt.len());
+                        }
+                        entries.push(entry);
+                    }
                     Err(refusal) => return Ok(Err(refusal)),
                 }
             }
@@ -333,75 +369,26 @@ impl LargeGroupHost {
                 .into_iter()
                 .map(|(_, value)| value)
                 .collect();
+            let closure = if head.dissolved_seq == 0 {
+                None
+            } else {
+                match log_view(&key(gid, &[&head.dissolved_seq.to_be_bytes()]), &head.closure) {
+                    Ok(entry) => Some(entry),
+                    Err(refusal) => return Ok(Err(refusal)),
+                }
+            };
             Ok(Ok(ReadReply {
+                closure,
                 genesis: head.genesis,
                 te: head.te,
                 epoch: head.epoch,
                 last_seq: head.log_seq,
+                floor_seq: head.floor_seq,
                 now_ms: now,
                 admin_chain,
                 entries,
             }))
         })?
-    }
-
-    /// Promote (`action` 1, owner only) or demote (`action` 2, an admin) `target`. Writes one
-    /// admin-chain entry `prev_head ‖ request`; the owner is never demoted.
-    ///
-    /// # Errors
-    /// `unauthorized`, `forbidden`, `owner_unremovable`, `not_found`, `limit` (chain full).
-    pub fn admin(&self, store: &RouterRedbStore, now: u64, req: &SignedReq) -> LgResult<()> {
-        req.verify("admin").map_err(|_| LgRefusal::Unauthorized)?;
-        let mut dec = Dec::new(&req.body);
-        let action = dec.u8().map_err(|_| LgRefusal::BadRequest)?;
-        let target: [u8; 32] = dec.fixed().map_err(|_| LgRefusal::BadRequest)?;
-        dec.finish().map_err(|_| LgRefusal::BadRequest)?;
-        let gid = req.gid;
-        self.run(store, now, |cx| {
-            cx.head(&gid)?;
-            let signer = cx.admin_role(&gid, &req.p)?.ok_or(LgRefusal::Unauthorized)?;
-            let target_role = cx.admin_role(&gid, &target)?;
-            let in_group = cx.pset(&gid, &target)?;
-            match action {
-                1 => {
-                    if signer != ROLE_OWNER || in_group.is_none() || target_role.is_some() {
-                        return Err(LgRefusal::Forbidden);
-                    }
-                    cx.tx.put(
-                        LgTable::Admin,
-                        &key(&gid, &[&[ADMIN_SET], &target]),
-                        &[ROLE_ADMIN],
-                    )?;
-                }
-                2 => {
-                    if target_role == Some(ROLE_OWNER) {
-                        return Err(LgRefusal::OwnerUnremovable);
-                    }
-                    if target_role != Some(ROLE_ADMIN) {
-                        return Err(LgRefusal::Forbidden);
-                    }
-                    cx.tx.del(LgTable::Admin, &key(&gid, &[&[ADMIN_SET], &target]))?;
-                }
-                _ => return Err(LgRefusal::BadRequest),
-            }
-            let chain = cx.admin_chain(&gid)?;
-            if chain.len() >= ADMIN_CHAIN_MAX {
-                return Err(LgRefusal::Limit);
-            }
-            let mut entry = Enc::default();
-            entry.fixed(&admin_chain_head(&gid, &chain)).var(&req.encode());
-            let index = u32::try_from(chain.len()).map_err(|_| LgRefusal::Internal)?;
-            cx.tx.put(
-                LgTable::Admin,
-                &key(&gid, &[&[ADMIN_CHAIN], &index.to_be_bytes()]),
-                &entry.finish(),
-            )?;
-            if let Some(mut row) = in_group {
-                row.role = if action == 1 { ROLE_ADMIN } else { ROLE_MEMBER };
-                cx.tx.put(LgTable::Pset, &key(&gid, &[&target]), &row.encode())?;
-            }
-            Ok(())
-        })
     }
 
     /// Store an invite (spec 2.4: at most 100 uses, at most 7 days). An admin signs on an ident
@@ -492,7 +479,7 @@ impl InviteSpec {
     }
 }
 
-fn log_view(row_key: &[u8], value: &[u8]) -> LgResult<LogView> {
+pub(super) fn log_view(row_key: &[u8], value: &[u8]) -> LgResult<LogView> {
     let seq_bytes: [u8; 8] =
         row_key.get(32..40).and_then(|bytes| bytes.try_into().ok()).ok_or(LgRefusal::Internal)?;
     let row = LogRow::decode(value)?;
@@ -500,7 +487,9 @@ fn log_view(row_key: &[u8], value: &[u8]) -> LgResult<LogView> {
         seq: u64::from_be_bytes(seq_bytes),
         appended_at_ms: row.appended_ms,
         head: row.head,
+        previous_head: row.previous_head,
         host_sig: row.sig,
+        ban_receipt: Vec::new(),
         envelope: ramflux_crypto::large_group::Envelope::decode(&row.envelope)?,
     })
 }
@@ -612,6 +601,7 @@ impl Cx<'_> {
             epoch: envelope.header.epoch,
             appended_ms: appended,
             head: new_head,
+            previous_head: head.last_head,
             sig,
             envelope: envelope.encode(),
         };
@@ -638,7 +628,15 @@ impl Cx<'_> {
                 if req.gid != *gid || req.body != body {
                     return Err(LgRefusal::Unauthorized);
                 }
-                self.admin_role(gid, &req.p)?.map(|_| ()).ok_or(LgRefusal::Unauthorized)
+                self.admin_role(gid, &req.p)?.ok_or(LgRefusal::Unauthorized)?;
+                if self.pset(gid, &req.p)?.is_none_or(|member| member.leaving) {
+                    return Err(LgRefusal::Unauthorized);
+                }
+                head.require_active()?;
+                if head.transfer_undo_role != u8::MAX {
+                    LargeGroupHost::invalidate_void(head);
+                }
+                Ok(())
             }
             Authority::Token(token) => {
                 let bind = op_bind(op, gid, body);

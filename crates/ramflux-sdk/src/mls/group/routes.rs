@@ -115,6 +115,12 @@ pub(crate) async fn delete_route(parts: &Parts<'_>, group: &GroupRow) -> Result<
     parts.store.clear_route(&group.group_id)
 }
 
+/// Retiring a terminal group's own route never delays durable closure acceptance indefinitely.
+pub(super) async fn cleanup_closed(parts: &Parts<'_>, group: &GroupRow) {
+    let deadline = std::time::Duration::from_secs(1);
+    let _ = tokio::time::timeout(deadline, delete_route(parts, group)).await;
+}
+
 pub(crate) async fn delete_routes_before_remove(parts: &Parts<'_>) -> Result<(), SdkError> {
     for id in parts.store.index_ids()? {
         let Some(group) = parts.store.group(&id)? else {
