@@ -44,6 +44,73 @@ pub(crate) fn ensure_dm(
     ensure_pair(a, b, &anchor_a, &anchor_b, now)
 }
 
+/// Create an already-established fixture conversation with every peer device in ONE Add.
+/// Existing members must not miss later fixture-only commits. Cold-bootstrap cases do not call this.
+#[cfg(test)]
+pub(crate) fn ensure_dm_cohort(
+    creator: &RamfluxClient,
+    peers: &[&RamfluxClient],
+) -> Result<(), SdkError> {
+    if peers.is_empty() || peers.len() > 8 {
+        return Err(SdkError::LocalBus("test: DM cohort must contain one to eight devices".into()));
+    }
+    init_process_crypto()?;
+    let own = creator.own_account_anchor()?;
+    let roots = peers
+        .iter()
+        .map(|peer| peer.own_account_anchor())
+        .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
+    let mut others = roots.iter().filter(|anchor| **anchor != own);
+    let remote = others.next().ok_or_else(no_identity)?.clone();
+    if others.next().is_some() {
+        return Err(SdkError::LocalBus("test: DM cohort crosses more than two accounts".into()));
+    }
+    let scope = Scope::dm(&own, &remote)?;
+    let peer_scope = Scope::dm(&remote, &own)?;
+    if live_group(creator, &scope)?.is_some() {
+        return Err(SdkError::LocalBus(
+            "test: a DM cohort must be installed before any pair group".into(),
+        ));
+    }
+    let mut runtimes = Vec::with_capacity(peers.len());
+    let mut packages = Vec::with_capacity(peers.len());
+    for peer in peers {
+        if live_group(peer, &peer_scope)?.is_some() {
+            return Err(SdkError::LocalBus("test: a cohort peer already has a DM group".into()));
+        }
+        let peer_root = peer.own_account_anchor()?;
+        let opposite = if peer_root == own { &remote } else { &own };
+        let runtime = MlsRuntime::open_for(peer, &[opposite])?;
+        packages.push(
+            runtime
+                .mls()
+                .key_package(GroupKind::Dm, false)?
+                .commit_plain()
+                .map_err(kv_error)?
+                .bytes,
+        );
+        runtimes.push(runtime);
+    }
+    let runtime = MlsRuntime::open_for(creator, &[&remote])?;
+    let group = derived_id(MLS_KIND_DM, &scope.conversation_id)?;
+    let binding = RfConversation::dm(&own, &remote)?;
+    runtime
+        .mls()
+        .create_with(GroupKind::Dm, None, Some(&binding), Some(group))?
+        .commit_plain()
+        .map_err(kv_error)?;
+    let added = runtime.mls().add(&group, &packages)?.commit_plain().map_err(kv_error)?;
+    runtime.mls().merge_own(&group)?.commit_plain().map_err(kv_error)?;
+    let expected = ExpectedPrincipals::dm(&remote, &own)?;
+    for peer in &runtimes {
+        join_welcome(peer.mls(), &added.welcome, &expected)?;
+        sync_generation(runtime.mls(), peer.mls(), &group)?;
+        record(peer, &peer_scope, &group, 0)?;
+    }
+    record(&runtime, &scope, &group, 0)?;
+    Ok(())
+}
+
 /// `ensure_dm` for a pair install that may still be a non-custody fixture, or may not have the
 /// peer directory yet. A later seal calls [`ensure_dm`] again after the directory is stored.
 ///

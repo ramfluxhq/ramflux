@@ -4,9 +4,9 @@
 //! Signer isolation, fair holdback and requester recovery under adversarial task churn.
 use super::*;
 use ramflux_protocol::TaskCancel;
-fn register(f: &Fixture, id: &str, seed: u8) -> Result<RamfluxClient, SdkError> {
-    let peer = client(&f.root.join(id), id, seed)?;
-    f.human.persist_identity_directory(&super::own::manifest(&peer)?)?;
+fn register(f: &Fixture, id: &str, seed: u8) -> Result<TaskClient, SdkError> {
+    let peer = client(f.root.child(id), id, seed)?;
+    f.human.persist_observed_identity_directory_now(&super::own::manifest(&peer)?)?;
     Ok(peer)
 }
 fn peer_start(id: &str, conversation: &str, source: &str, assignee: &str) -> TaskEventBody {
@@ -105,7 +105,7 @@ fn cancel_on(
 }
 fn verify_independent_requester_capacity(
     f: &Fixture,
-) -> Result<RamfluxClient, Box<dyn std::error::Error>> {
+) -> Result<TaskClient, Box<dyn std::error::Error>> {
     let other = register(f, "other", 81)?;
     f.human.account_db()?.persist_client_record(
         "conversation",
@@ -194,10 +194,8 @@ fn an_assignees_updates_beyond_the_signer_byte_budget_cannot_spend_the_requester
     assert!(f.human.task_history("thread", "task-1")?.events.is_empty());
     assert_eq!(f.human.task_get(Some("thread"), "task-1")?["compacted"], true);
     let mut reopened = RamfluxClient::new();
-    reopened.create_identity_root("human", [61; 32]);
-    reopened.create_device_branch("human", "human-device", 1, [62; 32]);
     reopened.open_account_index(f.root.join("human"))?;
-    reopened.unlock_account("human", b"task-test-secret")?;
+    reopened.unlock_account("human", b"native fixture data passphrase")?;
     let revision =
         reopened.task_get(Some("thread"), "task-1")?["version"].as_u64().ok_or("revision")?;
     assert!(

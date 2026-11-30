@@ -38,12 +38,13 @@ fn context(bytes: &[u8]) -> Result<SurfaceControl, SdkError> {
 #[tokio::test]
 async fn context_marker_requires_confirmation_and_failure_restores_context() -> TestResult {
     let root = runtime_tests::root("context-confirmation");
-    let mut source = runtime_tests::account(
-        &root.join("source"),
+    let mut source = crate::client::native_test_support::Fixture::blocking_with_principal_at(
+        ramflux_test_support::TestPath::new()?,
         "sender",
-        None,
-        Arc::new(AtomicBool::new(false)),
-    )?;
+        "device-sender",
+        "sender",
+    )?
+    .into_bus();
     let (mut sibling, config, receiver, directory) = sibling_fixture(&root, &mut source).await?;
     let create = super::super::dm_tests::create_carrier(&source.client)?;
     assert!(source.client.queue_surface_own_copy(&create, None)?);
@@ -108,12 +109,13 @@ async fn context_marker_requires_confirmation_and_failure_restores_context() -> 
 #[tokio::test]
 async fn confirmed_context_is_scoped_to_the_prepared_active_target_set() -> TestResult {
     let root = runtime_tests::root("context-target-set");
-    let mut source = runtime_tests::account(
-        &root.join("source"),
+    let mut source = crate::client::native_test_support::Fixture::blocking_with_principal_at(
+        ramflux_test_support::TestPath::new()?,
         "sender",
-        None,
-        Arc::new(AtomicBool::new(false)),
-    )?;
+        "device-sender",
+        "sender",
+    )?
+    .into_bus();
     let (sibling, _, _, directory) = sibling_fixture(&root, &mut source).await?;
     let carrier = super::super::dm_tests::create_carrier(&source.client)?;
     let body = source.client.surface_control_packet(&carrier, ControlKind::Own, None)?.bytes()?;
@@ -145,12 +147,13 @@ async fn confirmed_context_is_scoped_to_the_prepared_active_target_set() -> Test
 #[tokio::test]
 async fn a_dead_prepared_target_is_parked_while_a_live_sibling_gets_the_next_copy() -> TestResult {
     let root = runtime_tests::root("own-target-parking");
-    let mut source = runtime_tests::account(
-        &root.join("source"),
+    let mut source = crate::client::native_test_support::Fixture::blocking_with_principal_at(
+        ramflux_test_support::TestPath::new()?,
         "sender",
-        None,
-        Arc::new(AtomicBool::new(false)),
-    )?;
+        "device-sender",
+        "sender",
+    )?
+    .into_bus();
     let (mut sibling, config, receiver, directory) = sibling_fixture(&root, &mut source).await?;
     let create = super::super::dm_tests::create_carrier(&source.client)?;
     let mut failed = super::super::fixture::RecordingGateway::new(Arc::default());
@@ -249,12 +252,13 @@ struct SentCopy {
 }
 
 async fn authored_sent_copy(root: &Path) -> Result<SentCopy, Box<dyn std::error::Error>> {
-    let mut source = runtime_tests::account(
-        &root.join("source"),
+    let mut source = crate::client::native_test_support::Fixture::blocking_with_principal_at(
+        ramflux_test_support::TestPath::new()?,
         "sender",
-        None,
-        Arc::new(AtomicBool::new(false)),
-    )?;
+        "device-sender",
+        "sender",
+    )?
+    .into_bus();
     let (sibling, config, receiver, directory) = sibling_fixture(root, &mut source).await?;
     let gateway = super::super::fixture::RecordingGateway::new(Arc::default());
     let own = Arc::clone(&gateway.own);
@@ -462,12 +466,13 @@ async fn a_full_live_replay_window_defers_new_copies_without_consuming_the_ratch
 #[tokio::test]
 async fn a_slow_failure_parks_the_target_from_completion_instead_of_attempt_start() -> TestResult {
     let root = runtime_tests::root("own-copy-slow-failure");
-    let mut source = runtime_tests::account(
-        &root.join("source"),
+    let mut source = crate::client::native_test_support::Fixture::blocking_with_principal_at(
+        ramflux_test_support::TestPath::new()?,
         "sender",
-        None,
-        Arc::new(AtomicBool::new(false)),
-    )?;
+        "device-sender",
+        "sender",
+    )?
+    .into_bus();
     let (sibling, config, _, directory) = sibling_fixture(&root, &mut source).await?;
     let mut gateway = super::super::fixture::RecordingGateway::new(Arc::default());
     gateway.fail_own_ack = true;

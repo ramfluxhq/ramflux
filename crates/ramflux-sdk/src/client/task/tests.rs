@@ -11,18 +11,44 @@ use serde_json::json;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 struct Fixture {
-    human: RamfluxClient,
-    agent: RamfluxClient,
+    human: TaskClient,
+    agent: TaskClient,
     root: ramflux_test_support::TestPath,
 }
-fn client(root: &std::path::Path, id: &str, seed: u8) -> Result<RamfluxClient, SdkError> {
-    let mut c = RamfluxClient::new();
-    c.create_identity_root(id, [seed; 32]);
-    c.create_device_branch(id, &format!("{id}-device"), 1, [seed + 1; 32]);
-    c.open_account_index(root)?;
-    c.create_account(id, id)?;
-    c.unlock_account(id, b"task-test-secret")?;
-    Ok(c)
+struct TaskClient(Box<crate::bus::state::LocalBusAccountState>);
+impl std::ops::Deref for TaskClient {
+    type Target = RamfluxClient;
+    fn deref(&self) -> &Self::Target {
+        &self.0.client
+    }
+}
+impl std::ops::DerefMut for TaskClient {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0.client
+    }
+}
+fn client(
+    root: ramflux_test_support::TestPath,
+    id: &str,
+    _seed: u8,
+) -> Result<TaskClient, SdkError> {
+    let native = crate::client::native_test_support::Fixture::blocking_with_principal_at(
+        root,
+        id,
+        &format!("{id}-device"),
+        id,
+    )
+    .map_err(|error| SdkError::LocalBus(format!("task native fixture: {error}")))?;
+    Ok(TaskClient(Box::new(native.into_bus())))
+}
+async fn sibling(
+    owner: &mut TaskClient,
+    id: &str,
+    device: &str,
+) -> Result<TaskClient, Box<dyn std::error::Error>> {
+    Ok(TaskClient(Box::new(
+        crate::client::native_test_support::bus::sibling(&mut owner.0, id, device).await?,
+    )))
 }
 impl Fixture {
     fn new() -> Result<Self, SdkError> {
@@ -34,16 +60,10 @@ impl Fixture {
                 std::process::id(),
                 NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             ));
-        let human = client(&root.join("human"), "human", 61)?;
-        let agent = client(&root.join("agent"), "agent", 71)?;
+        let human = client(root.child("human"), "human", 61)?;
+        let agent = client(root.child("agent"), "agent", 71)?;
         for (local, remote) in [(&human, &agent), (&agent, &human)] {
-            let d = remote.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?;
-            let r = remote.identity_root.as_ref().ok_or(SdkError::IdentityRootMissing)?;
-            let commitment = crate::identity_root_public_key_commitment(
-                &ramflux_protocol::encode_base64url(r.signing_key.verifying_key().to_bytes()),
-            )?;
-            local.account_db()?.persist_client_record("device",&d.device_id,&json!({"principal_id":d.principal_id,"principal_commitment":commitment,"signing_public_key":ramflux_protocol::encode_base64url(d.signing_key.verifying_key().to_bytes())}))?;
-            local.persist_identity_directory(&own::manifest(remote)?)?;
+            local.persist_observed_identity_directory_now(&own::manifest(remote)?)?;
             local.account_db()?.persist_client_record(
                 "conversation",
                 "thread",
@@ -51,12 +71,6 @@ impl Fixture {
             )?;
         }
         Ok(Self { human, agent, root })
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        self.human = RamfluxClient::new();
-        self.agent = RamfluxClient::new();
     }
 }
 fn sign(

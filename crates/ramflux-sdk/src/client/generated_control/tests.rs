@@ -285,7 +285,7 @@ fn round_trip_all_operations() -> TestResult {
         );
         RamfluxClient::validate_generated_control(&decoded_control)?;
     }
-    assert_eq!(seen.len(), 15);
+    assert_eq!(seen.len(), 16);
     Ok(())
 }
 

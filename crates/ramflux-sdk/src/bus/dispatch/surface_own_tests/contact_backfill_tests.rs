@@ -16,12 +16,13 @@ async fn parked_contact_is_retried_after_schedule_and_delivered_from_slow_gatewa
 
 async fn slow_contact(park: bool) -> TestResult {
     let root = runtime_tests::root(if park { "parked-slow-contact" } else { "slow-contact" });
-    let mut source = runtime_tests::account(
-        &root.join("source"),
+    let mut source = crate::client::native_test_support::Fixture::blocking_with_principal_at(
+        ramflux_test_support::TestPath::new()?,
         "sender",
-        None,
-        Arc::new(AtomicBool::new(false)),
-    )?;
+        "device-sender",
+        "sender",
+    )?
+    .into_bus();
     let (mut sibling, config, receiver, directory, peer) =
         sibling_fixture_with_peer(&root, &mut source, false).await?;
     let peer_identity = peer.client.owned_device_identity()?;

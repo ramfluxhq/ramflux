@@ -358,7 +358,7 @@ mod tests {
             segment_digests: vec![[3; 32]],
             key_slots: slots.clone(),
             relay_origin: "https://relay.example".into(),
-            read_capability: Vec::new(),
+            read_capability: vec![7; 32],
             expires_at: 4_000_000_000,
             retention_class: "relay_retained.v1".into(),
         };

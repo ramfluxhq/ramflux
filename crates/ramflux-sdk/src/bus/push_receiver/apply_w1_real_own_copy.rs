@@ -80,8 +80,8 @@ pub(super) async fn open(
     Box::pin(build(activate)).await.map_err(|error| SdkError::LocalBus(format!("test: {error}")))
 }
 
-/// A native account holding a real peer-authored message whose sender root it has never
-/// fetched: the peer's manifest is returned, not cached, so the receive must fetch it.
+/// A native account holding a real peer-authored message without cached sender authority
+/// at receive time. MLS setup uses verified directories before that cache is removed.
 pub(super) async fn open_peer_authored(
     activate: fn(&AccountDb, &str) -> Result<(), SdkError>,
 ) -> Result<(LocalBusAccountState, ReceiveEntry, crate::SdkDeviceManifestResponse), SdkError> {
@@ -107,9 +107,10 @@ async fn build_peer_authored(
         &own.principal_commitment,
         &remote.principal_commitment,
     )?;
-    // Only the peer knows both directories; the receiver has an accepted relationship and the
-    // pair session, but no cached authority for the sender's root.
+    // A real MLS join first verifies both directories. Clear the receiver's forwardable
+    // authority only after sealing, so the receive still has to fetch the sender's head.
     peer.client.persist_observed_identity_directory_now(&own)?;
+    source.client.persist_observed_identity_directory_now(&remote)?;
     for local in [&source, &peer] {
         local.client.account_db()?.establish_friend_link(
             "test-friend",
@@ -147,6 +148,20 @@ async fn build_peer_authored(
             b"peer authored for the manifest wait",
         )
         .await?;
+    let db = source.client.account_db()?;
+    db.remove_actor_state(&format!("identity/custody/{}", remote.principal_commitment))?;
+    db.remove_actor_state(&format!("identity/manifest-root/{}", remote.principal_commitment))?;
+    db.remove_actor_state("identity/manifest/peer")?;
+    assert!(
+        source
+            .client
+            .current_custody_authority(
+                &remote.principal_commitment,
+                crate::custody::network_now()?
+            )?
+            .is_none(),
+        "the receive fixture must not retain the sender authority established during MLS setup",
+    );
     let mut config = source.gateway_config.clone();
     config.tcp_gateway_addr = Some("127.0.0.1:1".parse()?);
     let mut engine = crate::GatewaySessionEngine::with_test_transport(config, Box::new(Quiet));
@@ -218,6 +233,10 @@ async fn build(
             &json!({"kind":"direct","group_id":null,"participants":[ACCOUNT,"peer"],"participant_roots":[own.principal_commitment,remote.principal_commitment]}),
         )?;
     }
+    crate::client::native_test_support::mls::ensure_dm_cohort(
+        &sibling.client,
+        &[&source.client, &peer.client],
+    )?;
     bus::seed_pair(&source.client, &sibling.client)?;
     // The receive path joins the seed engine only when a directory endpoint is configured.
     // Every directory answer is already cached, so nothing is dialled.
@@ -273,6 +292,32 @@ fn own_copy(
             })),
         },
     )?;
+    // A same-DM own copy must reuse a genuine original seal; it cannot mint a fresh
+    // ciphertext from a handcrafted OwnSentMessage after the fact.
+    let recipient = remote.devices.first().ok_or("peer device")?;
+    let message_to_peer = GatewayDirectMessage {
+        conversation_id: conversation.into(),
+        message_id: message.clone(),
+        envelope_id: "incoming-sibling-envelope".into(),
+        source_principal_id: config.principal_id.clone(),
+        sender_id: config.device_id.clone(),
+        recipient_device_id: Some(recipient.device_id.clone()),
+        recipient_principal_commitment: Some(remote.principal_commitment.clone()),
+        target_delivery_id: recipient.target_delivery_id.clone(),
+        encrypted_body: Vec::new(),
+        created_at: now_unix_timestamp(),
+        ttl: 300,
+    };
+    let original = sibling_client.seal_generated_routed_prepared(
+        &crate::bus::connection_manager::SessionMetadata::sealing_config_for(&config)?,
+        &message_to_peer,
+        &exact,
+        crate::client::routed::Route::direct(),
+        SendMaterial {
+            manifest: Some((remote.principal_commitment.clone(), remote.clone())),
+            bundle: Some(recipient.prekey_bundle.clone()),
+        },
+    )?;
     let body = g::OwnSentMessage {
         envelope_id: "incoming-sibling-envelope".into(),
         message_id: message.clone(),
@@ -314,6 +359,12 @@ fn own_copy(
         return Err("test: one sibling envelope required".into());
     };
     let envelope = envelope.clone();
+    let copy: crate::dm::SdkDmEncryptedEnvelope =
+        serde_json::from_slice(&ramflux_protocol::decode_base64url(&envelope.encrypted_payload)?)?;
+    assert_eq!(
+        copy.ciphertext.ciphertext, original.packet.ciphertext.ciphertext,
+        "the fixture own copy must reuse the original DM ciphertext"
+    );
     Ok((
         GatewayInboxEntry {
             forwarded: false,

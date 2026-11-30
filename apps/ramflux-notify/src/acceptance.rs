@@ -294,13 +294,23 @@ fn all_provider_payloads_and_headers_exclude_message_identifiers() -> Result<(),
             "message.android.priority",
             "message.android.ttl",
             "message.data",
-            "message.data.class",
             "message.data.rf",
-            "message.data.wake_id",
             "message.token",
         ],
     );
     assert_eq!(fcm_json.pointer("/message/token").and_then(Value::as_str), Some("transport-token"));
+    let metadata: Value = serde_json::from_str(
+        fcm_json
+            .pointer("/message/data/rf")
+            .and_then(Value::as_str)
+            .ok_or(ProviderBuildError::PayloadTooLarge)?,
+    )
+    .map_err(|_| ProviderBuildError::PayloadTooLarge)?;
+    assert_exact_keys(&metadata, &["v", "c", "t", "w"]);
+    assert_eq!(metadata["v"], 1);
+    assert_eq!(metadata["c"], "call");
+    assert_eq!(metadata["t"], "AAAAAAAAAAAAAAAAAAAAAA");
+    assert_eq!(metadata["w"], id);
     let web = build_provider_parts(&input(
         WakeClass::Message,
         &id,

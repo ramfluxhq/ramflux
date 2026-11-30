@@ -59,8 +59,8 @@ async fn native_fixture()
         "agent",
     )
     .await?;
-    f.human = human;
-    f.agent = agent;
+    *f.human = human;
+    *f.agent = agent;
     for client in [&f.human, &f.agent] {
         client.account_db()?.persist_client_record(
             "conversation",

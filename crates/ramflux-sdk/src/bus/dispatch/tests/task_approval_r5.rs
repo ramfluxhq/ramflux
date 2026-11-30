@@ -10,18 +10,8 @@ fn pair(
     label: &str,
 ) -> Case<(ramflux_test_support::TestPath, LocalBusAccountState, LocalBusAccountState)> {
     let root = runtime_tests::root(label);
-    let agent = runtime_tests::account(
-        &root.join("agent"),
-        "agent",
-        None,
-        Arc::new(AtomicBool::new(false)),
-    )?;
-    let human = runtime_tests::account(
-        &root.join("human"),
-        "human",
-        None,
-        Arc::new(AtomicBool::new(false)),
-    )?;
+    let agent = native_account(root.child("agent"), "agent")?;
+    let human = native_account(root.child("human"), "human")?;
     Ok((root, agent, human))
 }
 fn open_named(
@@ -42,8 +32,8 @@ fn open_for(
     let human_id = human.client.device_branch.as_ref().ok_or("human")?.principal_id.clone();
     let agent_id = agent.client.device_branch.as_ref().ok_or("agent")?.principal_id.clone();
     for (local, remote) in [(human, agent), (agent, human)] {
-        local.client.persist_identity_directory(
-            &crate::client::identity_authority::test_support::public_manifest(&remote.client)?,
+        local.client.persist_observed_identity_directory_now(
+            &crate::client::task::tests::own::manifest(&remote.client)?,
         )?;
         local.client.account_db()?.persist_client_record(
             "conversation",

@@ -34,74 +34,74 @@ fn request(f: &Fixture) -> Result<Packet, SdkError> {
     f.agent.account_db()?.persist_actor_state(&key("approval_source", &packet.id()?), &packet)?;
     Ok(packet)
 }
-#[test]
-fn a_requesters_second_device_reads_the_remote_approval_and_returns_a_task_bound_signed_decision()
+#[tokio::test(flavor = "current_thread")]
+async fn a_requesters_second_device_reads_the_remote_approval_and_returns_a_task_bound_signed_decision()
 -> TestResult {
-    let f = Fixture::new()?;
-    open(&f, "task")?;
-    let packet = request(&f)?;
-    f.human.accept_task_approval(&packet)?;
-    let mut sibling = client(&f.root.join("human2"), "human", 61)?;
-    sibling.create_device_branch("human", "human2-device", 1, [65; 32]);
-    // The same-root history carries the task and verified peer device key, never an executable grant.
-    super::own::manifests(&f)?;
-    sibling.import_own_task_packets(&f.human.own_task_packets("human2-device")?)?;
-    sibling.accept_task_approval(&packet)?;
-    let rows = sibling.task_remote_approvals()?;
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["task_binding"]["task_id"], "task");
-    let id = rows[0]["approval_id"].as_str().ok_or("approval id")?;
-    assert_eq!(sibling.canonical_task_approval_decision(id, "thread", "task", "step")?, "approval");
-    assert!(sibling.canonical_task_approval_decision(id, "thread", "other", "step").is_err());
-    assert!(
-        sibling
-            .account_db()?
-            .journal_after(0, 128)?
-            .iter()
-            .any(|row| row.topic == "mcp.approval.request")
-    );
-    let decision = sibling.decide_task_approval(id, true)?;
-    assert_eq!(decision["decision_id"], "approval");
-    assert_eq!(sibling.task_remote_approvals()?, Vec::<Value>::new());
-    let jobs = sibling.account_db()?.task_record_page::<approval::Job>(
-        "task/approval_decision_out/",
-        "task/approval_decision_out/",
-        10,
-    )?;
-    let reply = &jobs[0].1.packet;
-    let d = sibling.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?;
-    let mut manifest = super::own::manifest(&f.human)?;
-    manifest.devices.extend(super::own::manifest(&sibling)?.devices);
-    crate::client::identity_authority::test_support::sign_manifest(
-        f.human.identity_root.as_ref().ok_or(SdkError::IdentityRootMissing)?,
-        &mut manifest,
-        2,
-    )?;
-    for local in [&f.agent, &f.human] {
-        local.persist_identity_directory(&manifest)?;
-        local.accept_task_approval(reply)?;
-        local.accept_task_approval(reply)?;
-    }
-    assert_eq!(f.human.task_remote_approvals()?, Vec::<Value>::new());
-    let Payload::Decision { grant_signature: Some(signature), request, .. } = &reply.payload else {
-        return Err("decision missing".into());
-    };
-    ramflux_crypto::verify_device_branch_signature(
-        &ramflux_protocol::encode_base64url(d.signing_key.verifying_key().to_bytes()),
-        &request.grant_body,
-        signature,
-    )?;
-    let mut changed = reply.clone();
-    if let Payload::Decision { request, .. } = &mut changed.payload {
-        request.binding.opening_revision += 1;
-    }
-    assert!(f.agent.accept_task_approval(&changed).is_err());
-    assert!(
-        f.human.decide_task_approval(id, false).is_err(),
-        "another device cannot replace the first decision"
-    );
-    drop(sibling);
-    Ok(())
+    crate::client::native_test_support::watchdog::within(async {
+        let mut f = Fixture::new()?;
+        open(&f, "task")?;
+        let packet = request(&f)?;
+        f.human.accept_task_approval(&packet)?;
+        let sibling = sibling(&mut f.human, "human2", "human2-device").await?;
+        // The same-root history carries the task and verified peer device key, never an executable grant.
+        super::own::manifests(&f)?;
+        sibling.import_own_task_packets(&f.human.own_task_packets("human2-device")?)?;
+        sibling.accept_task_approval(&packet)?;
+        let rows = sibling.task_remote_approvals()?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["task_binding"]["task_id"], "task");
+        let id = rows[0]["approval_id"].as_str().ok_or("approval id")?;
+        assert_eq!(
+            sibling.canonical_task_approval_decision(id, "thread", "task", "step")?,
+            "approval"
+        );
+        assert!(sibling.canonical_task_approval_decision(id, "thread", "other", "step").is_err());
+        assert!(
+            sibling
+                .account_db()?
+                .journal_after(0, 128)?
+                .iter()
+                .any(|row| row.topic == "mcp.approval.request")
+        );
+        let decision = sibling.decide_task_approval(id, true)?;
+        assert_eq!(decision["decision_id"], "approval");
+        assert_eq!(sibling.task_remote_approvals()?, Vec::<Value>::new());
+        let jobs = sibling.account_db()?.task_record_page::<approval::Job>(
+            "task/approval_decision_out/",
+            "task/approval_decision_out/",
+            10,
+        )?;
+        let reply = &jobs[0].1.packet;
+        let d = sibling.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?;
+        let manifest = super::own::manifest(&f.human)?;
+        for local in [&f.agent, &f.human] {
+            local.persist_observed_identity_directory_now(&manifest)?;
+            local.accept_task_approval(reply)?;
+            local.accept_task_approval(reply)?;
+        }
+        assert_eq!(f.human.task_remote_approvals()?, Vec::<Value>::new());
+        let Payload::Decision { grant_signature: Some(signature), request, .. } = &reply.payload
+        else {
+            return Err("decision missing".into());
+        };
+        ramflux_crypto::verify_device_branch_signature(
+            &ramflux_protocol::encode_base64url(d.signing_key.verifying_key().to_bytes()),
+            &request.grant_body,
+            signature,
+        )?;
+        let mut changed = reply.clone();
+        if let Payload::Decision { request, .. } = &mut changed.payload {
+            request.binding.opening_revision += 1;
+        }
+        assert!(f.agent.accept_task_approval(&changed).is_err());
+        assert!(
+            f.human.decide_task_approval(id, false).is_err(),
+            "another device cannot replace the first decision"
+        );
+        drop(sibling);
+        Ok(())
+    })
+    .await?
 }
 #[test]
 fn requester_approval_is_a_durable_pending_resolution_after_writer_restart() -> TestResult {
@@ -118,7 +118,7 @@ fn requester_approval_is_a_durable_pending_resolution_after_writer_restart() -> 
     assert_eq!(before["task_id"], "task");
     assert_eq!(before["state"], "awaiting_executor");
     drop(f.human.active_account_db.take());
-    f.human.unlock_account("human", b"task-test-secret")?;
+    f.human.unlock_account("human", b"native fixture data passphrase")?;
     let restored = &f.human;
     assert_eq!(restored.task_get(Some("thread"), "task")?["pending_resolution"], before);
     let view = restored.task_get(Some("thread"), "task")?;
@@ -184,7 +184,7 @@ fn r5_pending_resolution_names_its_step_across_restart_and_executor_timeout() ->
     assert!(project(&f.human, &c)?.pending);
     assert_eq!(f.human.task_get(Some("thread"), "task")?["pending_resolution"]["step_id"], "step");
     drop(f.human.active_account_db.take());
-    f.human.unlock_account("human", b"task-test-secret")?;
+    f.human.unlock_account("human", b"native fixture data passphrase")?;
     assert_eq!(f.human.task_get(Some("thread"), "task")?["pending_resolution"]["step_id"], "step");
     f.human.release_local_task_slots(crate::time::now_unix_timestamp() + 61)?;
     let pending = f.human.task_get(Some("thread"), "task")?["pending_resolution"].clone();
