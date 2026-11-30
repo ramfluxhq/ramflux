@@ -1288,10 +1288,11 @@ fn establish_result(
             }
         }
         EstablishOutcome::RateLimited { retry_after } if kind == EstablishKind::ReEstablish => {
-            return Err(SdkError::Mls {
-                code: "rate_limited",
-                detail: format!("scope recovery is rate limited; retry after {retry_after}s"),
-            });
+            return Err(crate::bindings::AdapterError::new(
+                crate::bindings::GeneratedErrorCode::RateLimited,
+                format!("scope recovery is rate limited; retry after {retry_after}s"),
+            )
+            .into());
         }
         EstablishOutcome::RateLimited { .. }
         | EstablishOutcome::LostRace(ReconcileOutcome::UnknownScope) => {
