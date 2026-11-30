@@ -84,9 +84,8 @@ pub(crate) async fn fan_self_name(
     now_ms: u64,
 ) -> Result<(), SdkError> {
     let cleaned = clean_self_name(name)?;
-    let Some(cleaned) = cleaned else {
-        return Ok(());
-    };
+    // An empty string on the profile wire clears the optional roster name.
+    let wire_name = cleaned.as_deref().unwrap_or_default();
     for id in parts.store.index_ids()? {
         let Some(group) = parts.store.group(&id)? else {
             continue;
@@ -97,24 +96,25 @@ pub(crate) async fn fan_self_name(
         let mine = our_p(&group.owner_seed);
         let mut rows = parts.store.roster(&id)?;
         let current = rows.iter().find(|row| row.p == mine).and_then(|row| row.self_name.clone());
-        if current.as_deref() == Some(cleaned.as_str()) {
-            continue;
-        }
-        remember_name(&mut rows, &mine, &cleaned, &group.mention_key);
-        parts.store.put_roster(&id, &rows)?;
         let mut stamp = parts.store.fan(&id)?;
-        if stamp.last_post_ms != 0 && now_ms.saturating_sub(stamp.last_post_ms) < FAN_GAP_MS {
-            stamp.pending = Some(cleaned.clone());
-            parts.store.put_fan(&id, &stamp)?;
+        if current.as_deref() == cleaned.as_deref()
+            && stamp.pending.as_deref().is_none_or(|pending| pending == wire_name)
+        {
             continue;
         }
-        if post_profile(parts, &id, &cleaned, now_ms).await.is_ok() {
+        // Keep the publication intent durable before updating the local cache.
+        stamp.pending = Some(wire_name.to_owned());
+        parts.store.put_fan(&id, &stamp)?;
+        remember_name(&mut rows, &mine, wire_name, &group.mention_key);
+        parts.store.put_roster(&id, &rows)?;
+        if stamp.last_post_ms != 0 && now_ms.saturating_sub(stamp.last_post_ms) < FAN_GAP_MS {
+            continue;
+        }
+        if post_profile(parts, &id, wire_name, now_ms).await.is_ok() {
             stamp.last_post_ms = now_ms;
             stamp.pending = None;
-        } else {
-            stamp.pending = Some(cleaned.clone());
+            parts.store.put_fan(&id, &stamp)?;
         }
-        parts.store.put_fan(&id, &stamp)?;
     }
     Ok(())
 }
@@ -129,6 +129,19 @@ pub(crate) async fn flush_pending(parts: &Parts<'_>, group_id: &[u8; 32], now_ms
     };
     if stamp.last_post_ms != 0 && now_ms.saturating_sub(stamp.last_post_ms) < FAN_GAP_MS {
         return;
+    }
+    let Ok(group) = commit::load_group(parts.store, group_id) else { return };
+    if require_member(&group).is_err() {
+        return;
+    }
+    let mine = our_p(&group.owner_seed);
+    let Ok(mut rows) = parts.store.roster(group_id) else { return };
+    let cached = rows.iter().find(|row| row.p == mine).and_then(|row| row.self_name.as_deref());
+    if cached != (!name.is_empty()).then_some(name.as_str()) {
+        remember_name(&mut rows, &mine, &name, &group.mention_key);
+        if parts.store.put_roster(group_id, &rows).is_err() {
+            return;
+        }
     }
     if post_profile(parts, group_id, &name, now_ms).await.is_err() {
         return;
@@ -156,14 +169,15 @@ async fn post_profile(
 }
 
 fn remember_name(rows: &mut Vec<RosterEntry>, p: &[u8; 32], name: &str, mention: &[u8; 32]) {
+    let self_name = (!name.is_empty()).then(|| name.to_owned());
     if let Some(row) = rows.iter_mut().find(|row| row.p == *p) {
-        row.self_name = Some(name.to_owned());
+        row.self_name = self_name;
         return;
     }
     rows.push(RosterEntry {
         p: *p,
         anchor: String::new(),
-        self_name: Some(name.to_owned()),
+        self_name,
         role: 0,
         ai_flag: 0,
         mention_key: *mention,
