@@ -186,7 +186,7 @@ async fn dispatch_routed_request(
         method if method.starts_with("debug.mls.group.") => {
             crate::mls::group::debug_dispatch(request, state).await
         }
-        method if method.starts_with("debug.mls.") => {
+        method if method.starts_with("debug.mls.") || method == "debug.call.key_state" => {
             crate::bus::dispatch::debug_mls::dispatch(request, state).await
         }
         "username.mutate"

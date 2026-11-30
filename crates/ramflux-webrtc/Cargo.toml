@@ -7,6 +7,10 @@ license.workspace = true
 repository.workspace = true
 description = "WebRTC voice transport: Opus, RFC 9605 SFrame, and GCC"
 
+[features]
+# Identifier snapshots for local debug builds, never raw key material.
+itest-mls-debug = []
+
 [dependencies]
 async-trait = "0.1.89"
 bytes.workspace = true

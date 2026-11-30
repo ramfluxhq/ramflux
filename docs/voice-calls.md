@@ -1,5 +1,9 @@
 # One-to-one voice calls
 
+On the MLS voice path, see [installed key diagnostics](voice-key-state.md) for
+the current key source, trust domain and debug readback, and
+[epoch failures](voice-epoch-failures.md) for retirement and explicit recovery.
+
 An account starts a call from an existing direct conversation:
 
 ```sh
@@ -19,8 +23,9 @@ call ID, conversation, both root-qualified endpoints, sequence, timestamp and ac
 The fresh receiver can establish its direct context; later call controls cannot
 create unrelated conversations on an established pair. Existing contexts must bind
 the same two participants. Current root-signed device authority and accepted contact
-checks apply. The first answering device wins; each invited device has a separate
-caller key, and losing devices receive `answered_elsewhere`. Ringing expires at 45 s.
+checks apply. The first answering device wins; losing devices receive
+`answered_elsewhere`. The MLS exporter trust domain includes all members of the
+current DM group. Ringing expires at 45 s.
 
 The caller becomes active after authenticating the answer and allocating its lease.
 It sends only a public lease offer to the callee. The callee signs consent binding
@@ -55,11 +60,13 @@ peer-supplied endpoint.
 ## Public client contract
 
 Methods are `call.invite {conversation_id}`, `call.answer|reject|hangup {call_id}`,
-`call.list {}`, and `call.media.session {call_id}`. Mutation replies and `call.changed`
+`call.list {}`, and the in-process `call.media.*` methods. Mutation replies and
+`call.changed`
 events use whole public rows: `call_id`, `conversation_id`, `peer_id`, `direction`,
 `state`, `end_reason`, optional `failure_reason`, `seq`, `created_at`, `answered_at`,
-`ended_at`, and reserved `media_generation: 0`. Times are Unix seconds. Direction
-is `outgoing` or `incoming`.
+`ended_at`, and `media_generation`, which advances on installed epoch changes
+and ICE restart signaling. Times are Unix seconds. Direction is `outgoing` or
+`incoming`.
 States are `outgoing_ringing`, `incoming_ringing`, `connecting`, `active`, `ended`.
 End reasons are `completed`, `cancelled`, `declined`, `busy`, `timeout`,
 `answered_elsewhere`, `failed`, `missed`.
@@ -73,44 +80,25 @@ Public rows, timeline entries and journal bodies never contain media keys, token
 rebind keys or private allocations. Terminal calls delete their control-sequence
 receipts; retained public terminal records prevent resurrection.
 
-## Private media-engine handoff
+## Media ownership and key installation
 
-Only `call.media.session` returns these fields. Pass them directly to the media
-engine; do not log, journal or persist them:
+The SDK owns the WebRTC voice transport and installs current-DM exporter
+material internally. Call controls carry signed descriptions and candidates,
+not media base keys. Native clients use `call.media.open`, `call.media.status`
+and the remaining in-process media controls; they do not copy raw keys into
+an external engine. The older raw `call.media.session`/`call.media.keys`
+handout model is not exposed by this voice path.
 
-```text
-relay: {endpoint: "host:port", token: base64url(32 bytes),
-        lease_id: base64url(16 bytes), side: 0|1, rebind_key: base64url(32 bytes)}
-sframe: {cipher_suite: 5,
-         send: {kid, base_key: base64url(32 bytes)},
-         receive: {kid, base_key: base64url(32 bytes)}}
-```
+The profile is Opus 48 kHz mono, 20 ms, RFC 9605 SFrame suite 5. Send-tuple
+ownership prevents a second sender from restarting at counter zero for the
+same call, group, epoch, leaf and stream. Committed epochs switch the sender
+and apply the documented receive grace. See [installed key diagnostics](voice-key-state.md)
+for the context, KID layout, trust implications and readback contract.
 
-The relay fields `lease_id`, `side`, `rebind_key` are additive desktop media fields.
-Side 0 is caller; side 1 is callee. Each engine receives only its own fields.
-The media profile is Opus 48 kHz mono, 20 ms, minimal RTP with payload type 111.
-[SFrame RFC 9605](https://www.rfc-editor.org/rfc/rfc9605.html) suite 5 is
-`AES_256_GCM_SHA512_128`; the RTP header is authenticated metadata. KIDs are 0 for
-caller-to-callee and 1 for the reverse direction; counters begin at zero per fresh
-key and the receive replay window has 128 counters
-(`REPLAY_WINDOW` in `crates/ramflux-media/src/sframe.rs`).
-That crate is the platform-independent engine: the host implements `Capture`
-and `Playback` for one 20 ms mono PCM frame (`[i16; 960]` at 48 kHz). It does
-not open a microphone or a speaker.
-
-Key handoff is once per call, excluded from generic operation-response caching.
-Each SFrame key starts exactly once at counter zero. An engine restart or lost
-handoff requires a new call, protecting both nonce uniqueness and receive replay
-state. Daemon restart retires unfinished calls as `failed` and never reconstructs
-old keys. Device/key change also ends the call as `failed`; fresh-call keys satisfy
-v1 rekeying. Live handoff and KID increments are deferred.
-
-The daemon call commit omits encrypted control payloads from replay receipts and
-stores commitment metadata instead of raw call envelopes in its local event log.
-Consumed ratchet message keys are removed before saving the advanced snapshot.
-Ciphertext omission also matters because reusable private X3DH prekeys can otherwise
-reconstruct bootstrap decryption. This is not post-compromise secrecy for independent
-wire captures plus those reusable private keys, or explicit raw SDK archival.
+Public rows, journal bodies and generic operation receipts contain no media
+keys. Daemon restart retires unfinished calls and never reconstructs an old
+sender. Source loss or an installation failure permanently retires the
+transport; a fresh call ID is required by the current recovery contract.
 
 ## UDP source binding and HMAC rebinding
 

@@ -49,6 +49,7 @@ macro_rules! methods {
 }
 
 methods! {
+    LocalRead(Always) => Actor: ["debug.call.key_state"];
     LocalRead(Always) => Reader: ["search.query", "search.index.status"];
     LocalRead(Always) => Supervisor: ["search.cancel", "search.cursor.close", "search.index.rebuild.cancel"];
     LocalRead(Always) => Reader: ["attachment.limits", "attachment.transfer.list"];

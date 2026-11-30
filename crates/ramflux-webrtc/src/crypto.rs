@@ -84,6 +84,18 @@ struct Prior {
     until: Instant,
 }
 
+/// A snapshot of installed key identifiers, without any key material.
+#[cfg(feature = "itest-mls-debug")]
+#[derive(Debug, Eq, PartialEq)]
+pub struct KeyState {
+    /// The epoch installed for sending and current reception.
+    pub epoch: u64,
+    /// The single installed audio sender KID.
+    pub kids_send: Vec<u64>,
+    /// Current and unexpired grace-period receive KIDs, sorted and deduplicated.
+    pub kids_recv: Vec<u64>,
+}
+
 pub(crate) struct FrameCrypto {
     send: EncryptionKey,
     send_kid: u64,
@@ -139,6 +151,18 @@ impl FrameCrypto {
         let tolerance = Tolerance::try_new(REPLAY_TOLERANCE).map_err(Error::from)?;
         self.replay = ReplayAttackProtectionStore::new(tolerance);
         Ok(())
+    }
+
+    #[cfg(feature = "itest-mls-debug")]
+    pub(crate) fn key_state(&mut self) -> KeyState {
+        self.expire_prior();
+        let mut kids_recv: Vec<_> = self.receive.keys().copied().collect();
+        if let Some(prior) = &self.prior {
+            kids_recv.extend(prior.keys.keys().copied());
+        }
+        kids_recv.sort_unstable();
+        kids_recv.dedup();
+        KeyState { epoch: self.epoch, kids_send: vec![self.send_kid], kids_recv }
     }
 
     pub(crate) const fn send_kid(&self) -> u64 {

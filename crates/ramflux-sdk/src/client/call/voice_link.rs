@@ -10,6 +10,8 @@
 
 mod hub;
 pub(crate) use hub::VoiceHub;
+#[cfg(feature = "itest-mls-debug")]
+pub(crate) use hub::key_state::read as debug_key_state;
 use hub::{Phase, Startup};
 use std::collections::VecDeque;
 
