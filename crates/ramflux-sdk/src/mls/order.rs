@@ -1369,12 +1369,28 @@ async fn finish_establish<K: MlsKv>(
             Ok(EstablishOutcome::RateLimited { retry_after })
         }
         SubmitOutcome::RateLimited { retry_after } => {
-            lost_or_adopted(access, mls, store, scope, row, now, Some(retry_after)).await
+            lost_or_adopted(
+                access,
+                mls,
+                store,
+                scope,
+                row,
+                EstablishResolution { now, limited: Some(retry_after) },
+            )
+            .await
         }
         SubmitOutcome::GroupTaken
         | SubmitOutcome::ScopeTaken { .. }
         | SubmitOutcome::Replaced { .. } => {
-            lost_or_adopted(access, mls, store, scope, row, now, None).await
+            lost_or_adopted(
+                access,
+                mls,
+                store,
+                scope,
+                row,
+                EstablishResolution { now, limited: None },
+            )
+            .await
         }
         SubmitOutcome::Refused(code) => {
             abandon_establish(mls, store, &scope.conversation_id, &row.group_id)?;
@@ -1391,15 +1407,20 @@ async fn finish_establish<K: MlsKv>(
     }
 }
 
+struct EstablishResolution {
+    now: u64,
+    limited: Option<u64>,
+}
+
 async fn lost_or_adopted<K: MlsKv>(
     access: &mut impl MlsFrameAccess,
     mls: &Mls<K>,
     store: &ConvStore<'_, K>,
     scope: &Scope,
     row: &EstablishRow,
-    now: u64,
-    limited: Option<u64>,
+    resolution: EstablishResolution,
 ) -> Result<EstablishOutcome, SdkError> {
+    let EstablishResolution { now, limited } = resolution;
     let named = status(access, scope).await?;
     match keep_stage(&named, &row.group_id) {
         StageKeep::NotYetAvailable => Ok(EstablishOutcome::NotYetAvailable),
