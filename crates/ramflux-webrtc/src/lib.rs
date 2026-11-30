@@ -21,6 +21,8 @@ mod tracks;
 pub use connection::{
     DescriptionKind, MAX_SDP, SessionDescription, TransportStatus, VoiceTransport,
 };
+#[cfg(feature = "itest-mls-debug")]
+pub use crypto::KeyState;
 pub use crypto::{CallMaterial, MAX_FRAME};
 pub use error::Error;
 pub use factory::TransportConfig;

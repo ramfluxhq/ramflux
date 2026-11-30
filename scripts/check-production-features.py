@@ -25,6 +25,8 @@ def check(metadata):
         if node["id"].split("#")[-1].startswith("ramflux-mls") or "ramflux-mls" in node["id"]:
             if "itest-mls-debug" in node["features"]:
                 raise ValueError("production graph enables forbidden ramflux-mls itest-mls-debug")
+        if "ramflux-webrtc" in node["id"] and "itest-mls-debug" in node["features"]:
+            raise ValueError("production graph enables forbidden ramflux-webrtc itest-mls-debug")
 
 
 def check_tree(graph):
@@ -38,6 +40,7 @@ def check_tree(graph):
         forbidden = {
             "ramflux-sdk": ("itest-memory-vault", "test-support", "itest-mls-debug"),
             "ramflux-mls": ("itest-mls-debug",),
+            "ramflux-webrtc": ("itest-mls-debug",),
             "ramflux-node-core": ("durability-test-hooks", "itest-http"),
             "ramflux-gateway": ("itest-http",),
             "ramflux-storage": ("durability-test-hooks",),

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Span Brain
 
-//! Hidden `rf debug mls ...` commands over the SDK's `debug.mls.*` bus methods (MLS-0c). Built
+//! Hidden `rf debug mls ...` and `rf debug call ...` commands over the SDK's `debug.mls.*` bus methods (MLS-0c). Built
 //! only with `itest-mls-debug`. Blobs are passed as file paths.
 
 use clap::{Args, Subcommand};
@@ -18,6 +18,26 @@ pub(crate) struct DebugCommand {
 pub(crate) enum DebugAction {
     /// MLS foundation debug driver.
     Mls(MlsCommand),
+    /// Inspect installed call keys without exposing key material.
+    Call(DebugCallCommand),
+}
+
+#[derive(Args)]
+pub(crate) struct DebugCallCommand {
+    /// Account owning the active call.
+    #[arg(long, global = true, allow_hyphen_values = true)]
+    pub(crate) account: Option<String>,
+    #[command(subcommand)]
+    pub(crate) action: DebugCallAction,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum DebugCallAction {
+    /// Print the installed epoch, KIDs, truncated digest and media generation.
+    KeyState {
+        #[arg(long)]
+        call: String,
+    },
 }
 
 #[derive(Args)]

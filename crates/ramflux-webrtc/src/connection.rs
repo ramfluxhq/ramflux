@@ -285,6 +285,18 @@ impl VoiceTransport {
         Ok(())
     }
 
+    /// Snapshots the installed epoch and live key identifiers under the crypto lock.
+    /// This does not derive keys, reset counters or reveal key material.
+    ///
+    /// # Errors
+    /// Media was retired, or the crypto lock is poisoned.
+    #[cfg(feature = "itest-mls-debug")]
+    pub fn key_state(&self) -> Result<crate::KeyState, Error> {
+        let mut crypto = lock(&self.inner.crypto)?;
+        self.ensure_media_active()?;
+        Ok(crypto.key_state())
+    }
+
     /// Permanently fences media on every clone without waiting for peer shutdown.
     ///
     /// Use when an epoch cannot be installed. A fresh call must obtain fresh

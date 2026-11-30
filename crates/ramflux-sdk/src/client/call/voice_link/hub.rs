@@ -3,6 +3,9 @@
 
 //! Bounded voice startup slots, account-scoped epoch installs and send-tuple ownership.
 
+#[cfg(feature = "itest-mls-debug")]
+pub(super) mod key_state;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -41,6 +44,8 @@ struct Session {
     call_id: String,
     ticket: u64,
     bumps: u64,
+    #[cfg(feature = "itest-mls-debug")]
+    base_key_b3: [u8; 8],
 }
 
 struct Observation {
@@ -241,6 +246,8 @@ impl VoiceHub {
                 call_id: call_id.to_owned(),
                 ticket,
                 bumps: 0,
+                #[cfg(feature = "itest-mls-debug")]
+                base_key_b3: key_state::digest(keying),
             },
         );
         Ok(Box::new(Startup {
@@ -340,6 +347,10 @@ impl VoiceHub {
                 session.bumps = session.bumps.saturating_add(1);
             }
             State::Failed(_) => return Err(invalid("voice session failed")),
+        }
+        #[cfg(feature = "itest-mls-debug")]
+        {
+            session.base_key_b3 = key_state::digest(keying);
         }
         session.epoch = keying.epoch;
         Ok(())

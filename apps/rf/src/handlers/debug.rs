@@ -5,15 +5,29 @@
 
 #![allow(clippy::wildcard_imports)]
 use super::*;
-use crate::cli::{DebugAction, DebugCommand, MlsAction};
+use crate::cli::{DebugAction, DebugCallAction, DebugCommand, MlsAction};
 use serde_json::{Value, json};
 
 pub(crate) async fn handle(socket: PathBuf, command: DebugCommand) -> Result<(), RfError> {
-    let DebugAction::Mls(mls) = command.action;
-    let account = mls
-        .account
-        .ok_or_else(|| RfError::Message("--account is required for rf debug mls".into()))?;
-    let (method, body) = request(mls.action)?;
+    let (account, method, body) = match command.action {
+        DebugAction::Mls(mls) => {
+            let account = mls
+                .account
+                .ok_or_else(|| RfError::Message("--account is required for rf debug mls".into()))?;
+            let (method, body) = request(mls.action)?;
+            (account, method, body)
+        }
+        DebugAction::Call(call) => {
+            let account = call.account.ok_or_else(|| {
+                RfError::Message("--account is required for rf debug call".into())
+            })?;
+            match call.action {
+                DebugCallAction::KeyState { call: id } => {
+                    (account, "debug.call.key_state", json!({"call_id": id}))
+                }
+            }
+        }
+    };
     let mut bus = LocalBusClient::connect(&socket).await?;
     let response = bus.request(Some(account), "debug", method, body).await?;
     print_json(&response)
