@@ -81,7 +81,7 @@ async fn own_authored_current_edit_for_later_third_sibling_stays_pending_without
             "only the independently evidenced current Edit may be imported"
         );
         Box::pin(super::authored_edit_erasure::retire_and_refuse_redelivery(
-            &source, &mut third, &original, replay, &item,
+            &source, &mut third, &peer, &original, replay, &item,
         ))
         .await?;
         Ok(())

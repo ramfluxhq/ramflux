@@ -111,6 +111,66 @@ pub(crate) fn ensure_dm_cohort(
     Ok(())
 }
 
+/// Add late own siblings to an existing DM, delivering the real commit to its peer.
+#[cfg(test)]
+pub(crate) fn add_dm_cohort(
+    creator: &RamfluxClient,
+    peer: &RamfluxClient,
+    joiners: &[&RamfluxClient],
+) -> Result<(), SdkError> {
+    if joiners.is_empty() || joiners.len() > 8 {
+        return Err(SdkError::LocalBus(
+            "test: late cohort must contain one to eight devices".into(),
+        ));
+    }
+    let own = creator.own_account_anchor()?;
+    let remote = peer.own_account_anchor()?;
+    let scope = Scope::dm(&own, &remote)?;
+    let group = live_group(creator, &scope)?.ok_or_else(no_identity)?;
+    let peer_scope = Scope::dm(&remote, &own)?;
+    if live_group(peer, &peer_scope)? != Some(group) {
+        return Err(SdkError::LocalBus("test: existing DM peer has a different group".into()));
+    }
+    let mut runtimes = Vec::with_capacity(joiners.len());
+    let mut packages = Vec::with_capacity(joiners.len());
+    for joiner in joiners {
+        if joiner.own_account_anchor()? != own || live_group(joiner, &scope)?.is_some() {
+            return Err(SdkError::LocalBus(
+                "test: late sibling must have no existing DM group".into(),
+            ));
+        }
+        let runtime = MlsRuntime::open_for(joiner, &[&remote])?;
+        packages.push(
+            runtime
+                .mls()
+                .key_package(GroupKind::Dm, false)?
+                .commit_plain()
+                .map_err(kv_error)?
+                .bytes,
+        );
+        runtimes.push(runtime);
+    }
+    let source = MlsRuntime::open_for(creator, &[&remote])?;
+    let existing = MlsRuntime::open_for(peer, &[&own])?;
+    if source.mls().status(&group)?.epoch != existing.mls().status(&group)?.epoch {
+        return Err(SdkError::LocalBus("test: existing DM members must share an epoch".into()));
+    }
+    let added = source.mls().add(&group, &packages)?.commit_plain().map_err(kv_error)?;
+    source.mls().merge_own(&group)?.commit_plain().map_err(kv_error)?;
+    let accepted = existing.mls().receive(&added.commit)?.commit_plain().map_err(kv_error)?;
+    if !matches!(accepted, ramflux_mls::ReceivedMessage::Commit { .. }) {
+        return Err(SdkError::LocalBus("test: peer did not apply the late Add commit".into()));
+    }
+    let expected = ExpectedPrincipals::dm(&own, &remote)?;
+    for runtime in &runtimes {
+        join_welcome(runtime.mls(), &added.welcome, &expected)?;
+        sync_generation(source.mls(), runtime.mls(), &group)?;
+        record(runtime, &scope, &group, 0)?;
+    }
+    sync_generation(source.mls(), existing.mls(), &group)?;
+    Ok(())
+}
+
 /// `ensure_dm` for a pair install that may still be a non-custody fixture, or may not have the
 /// peer directory yet. A later seal calls [`ensure_dm`] again after the directory is stored.
 ///

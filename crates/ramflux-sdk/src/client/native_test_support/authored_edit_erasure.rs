@@ -8,17 +8,20 @@ use ramflux_protocol::message as g;
 pub(super) async fn retire_and_refuse_redelivery(
     source: &Fixture,
     target: &mut Fixture,
+    peer: &Fixture,
     original: &g::EventIdentity,
     replay: ramflux_protocol::Envelope,
     item: &g::HistoryItem,
 ) -> TestResult {
     let owner = ramflux_protocol::encode_base64url(&original.id);
-    target.client.delete_direct_message(
+    Box::pin(super::late_history::delete_from_author(
+        source,
+        peer,
+        target,
         &original.conversation_id,
         &owner,
-        "local",
-        &ramflux_protocol::encode_base64url(ramflux_crypto::random_32()?),
-    )?;
+    ))
+    .await?;
     assert_retired(target, &owner)?;
     let before =
         target.client.generated_message_changes(&original.conversation_id, 0, 100)?.next_after;
@@ -58,45 +61,4 @@ fn assert_retired(target: &Fixture, owner: &str) -> TestResult {
     assert_eq!(db.unsupported_raw_quota(None)?.raw_bytes, 0);
     assert!(db.message_content(owner)?.is_none());
     Ok(())
-}
-
-pub(super) async fn deliver_sent(
-    source: &Fixture,
-    target: &mut Fixture,
-    sent: g::OwnSentMessage,
-) -> TestResult<ramflux_protocol::Envelope> {
-    let now = crate::time::now_unix_timestamp();
-    let conversation = sent.context.as_ref().ok_or("context")?.conversation_id.clone();
-    let control = crate::client::generated_control::control_from_payload(
-        g::control::Payload::OwnMessageCopy(g::OwnMessageCopy {
-            source: Some(qualified(source)?),
-            target: Some(qualified(target)?),
-            created_at: now,
-            expires_at: now + 300,
-            payload: Some(g::own_message_copy::Payload::Sent(sent)),
-        }),
-    )?;
-    let identity = source.client.allocate_generated_identity(
-        &conversation,
-        crate::client::generated_identity::now_ms(),
-        true,
-    )?;
-    let exact = RamfluxClient::encode_generated_inner(
-        identity,
-        &g::Content { value: Some(g::content::Value::Control(control)) },
-    )?;
-    let envelope = source.seal_inner_to(target, &exact)?;
-    target.receive(envelope.clone(), 4).await?;
-    Ok(envelope)
-}
-
-fn qualified(fixture: &Fixture) -> TestResult<g::QualifiedDevice> {
-    let identity = fixture.client.owned_device_identity()?;
-    let record =
-        fixture.client.account_db()?.client_device_record(&identity)?.ok_or("current device")?;
-    Ok(g::QualifiedDevice {
-        account_anchor: identity.root_commitment().into(),
-        device_id: identity.device_id().into(),
-        device_epoch: record["device_epoch"].as_u64().ok_or("current epoch")?,
-    })
 }

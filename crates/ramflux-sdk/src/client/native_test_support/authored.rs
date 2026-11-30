@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Span Brain
 
+#![cfg(test)]
+
 //! Late siblings reject pre-Add ciphertext and import independently verified history.
 use super::*;
 use crate::client::routed::SendMaterial;
@@ -156,23 +158,20 @@ pub(super) fn capture_before_enrollment(
 ) -> TestResult<ramflux_protocol::Envelope> {
     source.client.account_db()?.write_transaction(|| {
         let envelope = source.seal_inner_to(peer, exact)?;
-        source.client.send_direct_message(
-            conversation,
-            owner,
-            &source.config.principal_id,
-            &ramflux_protocol::canonical_json_bytes(&envelope)?,
-        )?;
-        source.client.stage_own_sent_message(crate::client::own_sent_message::OwnSentInput {
-            envelope: &envelope.envelope_id,
-            conversation,
-            message: owner,
-            sender: &source.config.device_id,
-            original_recipients: &[peer.client.owned_device_identity()?.storage_key().into()],
-            peer: Some(&peer.manifest.principal_id),
-            body: exact,
-            ciphertext: &[],
-            at: envelope.created_at,
-        })?;
+        let message = crate::GatewayDirectMessage {
+            conversation_id: conversation.into(),
+            message_id: owner.into(),
+            envelope_id: envelope.envelope_id.clone(),
+            source_principal_id: source.config.principal_id.clone(),
+            sender_id: source.config.device_id.clone(),
+            recipient_device_id: Some(peer.config.device_id.clone()),
+            recipient_principal_commitment: Some(peer.client.own_account_anchor()?),
+            target_delivery_id: peer.config.target_delivery_id.clone(),
+            encrypted_body: Vec::new(),
+            created_at: envelope.created_at,
+            ttl: envelope.ttl,
+        };
+        source.client.project_authored_message(&message, exact, &[])?;
         Ok::<_, Box<dyn std::error::Error>>(envelope)
     })
 }
