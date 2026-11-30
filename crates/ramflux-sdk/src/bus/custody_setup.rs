@@ -149,7 +149,7 @@ fn empty(request: &LocalBusFrame) -> Result<(), SdkError> {
     }
     Ok(())
 }
-pub(super) fn primary_provider(
+pub(crate) fn primary_provider(
     config: &LocalBusConfig,
 ) -> std::sync::Arc<dyn crate::custody::PrimaryVault> {
     #[cfg(any(test, feature = "itest-memory-vault", feature = "c-abi"))]

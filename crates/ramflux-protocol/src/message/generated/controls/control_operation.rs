@@ -29,6 +29,7 @@ pub enum ControlOperation {
     ControlBlockSync = 19,
     ControlOwnLayerRenewal = 18,
     ControlOwnDeviceLabel = 20,
+    ControlAvatar = 21,
 }
 impl ControlOperation {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -58,6 +59,7 @@ impl ControlOperation {
             Self::ControlBlockSync => "CONTROL_BLOCK_SYNC",
             Self::ControlOwnLayerRenewal => "CONTROL_OWN_LAYER_RENEWAL",
             Self::ControlOwnDeviceLabel => "CONTROL_OWN_DEVICE_LABEL",
+            Self::ControlAvatar => "CONTROL_AVATAR",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -84,6 +86,7 @@ impl ControlOperation {
             "CONTROL_BLOCK_SYNC" => Some(Self::ControlBlockSync),
             "CONTROL_OWN_LAYER_RENEWAL" => Some(Self::ControlOwnLayerRenewal),
             "CONTROL_OWN_DEVICE_LABEL" => Some(Self::ControlOwnDeviceLabel),
+            "CONTROL_AVATAR" => Some(Self::ControlAvatar),
             _ => None,
         }
     }
@@ -116,6 +119,7 @@ impl serde::Serialize for ControlOperation {
             Self::ControlBlockSync => "CONTROL_BLOCK_SYNC",
             Self::ControlOwnLayerRenewal => "CONTROL_OWN_LAYER_RENEWAL",
             Self::ControlOwnDeviceLabel => "CONTROL_OWN_DEVICE_LABEL",
+            Self::ControlAvatar => "CONTROL_AVATAR",
         };
         serializer.serialize_str(variant)
     }
@@ -148,6 +152,7 @@ impl<'de> serde::Deserialize<'de> for ControlOperation {
             "CONTROL_BLOCK_SYNC",
             "CONTROL_OWN_LAYER_RENEWAL",
             "CONTROL_OWN_DEVICE_LABEL",
+            "CONTROL_AVATAR",
         ];
         struct GeneratedVisitor;
         impl serde::de::Visitor<'_> for GeneratedVisitor {
@@ -199,6 +204,7 @@ impl<'de> serde::Deserialize<'de> for ControlOperation {
                     "CONTROL_BLOCK_SYNC" => Ok(ControlOperation::ControlBlockSync),
                     "CONTROL_OWN_LAYER_RENEWAL" => Ok(ControlOperation::ControlOwnLayerRenewal),
                     "CONTROL_OWN_DEVICE_LABEL" => Ok(ControlOperation::ControlOwnDeviceLabel),
+                    "CONTROL_AVATAR" => Ok(ControlOperation::ControlAvatar),
                     _ => Err(serde::de::Error::unknown_variant(value, FIELDS)),
                 }
             }

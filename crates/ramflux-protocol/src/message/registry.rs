@@ -96,7 +96,7 @@ pub struct ControlBinding {
     pub body: &'static str,
 }
 /// Exact operation/payload map; field introductions are declared in `FIELD_LAYERS`.
-pub const CONTROLS: [ControlBinding; 20] = [
+pub const CONTROLS: [ControlBinding; 21] = [
     ControlBinding { operation: 1, tag: 16, body: "PairReset" },
     ControlBinding { operation: 2, tag: 17, body: "PairResetAck" },
     ControlBinding { operation: 3, tag: 18, body: "ContactControl" },
@@ -117,6 +117,7 @@ pub const CONTROLS: [ControlBinding; 20] = [
     ControlBinding { operation: 18, tag: 34, body: "OwnLayerRenewal" },
     ControlBinding { operation: 19, tag: 33, body: "BlockDecisionSync" },
     ControlBinding { operation: 20, tag: 35, body: "OwnDeviceLabel" },
+    ControlBinding { operation: 21, tag: 36, body: "AvatarAuthor" },
 ];
 
 /// Immutable descriptor shared by scanners and operation/field consumers.
