@@ -657,6 +657,20 @@ impl BornAccount {
         }
         Ok(super::PrimarySigningLease::new(primary, lock))
     }
+    /// Sign a personal avatar author body with the current primary lease.
+    ///
+    /// # Errors
+    /// Returns `PrimaryRequired` when this device is not the current primary, and the
+    /// transfer fence errors when publication is stopped.
+    pub(crate) fn sign_avatar_author(
+        &self,
+        vault: &dyn PrimaryVault,
+        canonical_body: &[u8],
+    ) -> Result<String, SdkError> {
+        let lease = self.primary_lease(vault, self.hosts_agent_locally()?)?;
+        Ok(lease.sign_avatar_author(canonical_body))
+    }
+
     pub(crate) fn sign_contact_card(
         &self,
         vault: &dyn PrimaryVault,
