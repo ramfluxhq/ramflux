@@ -1002,14 +1002,29 @@ fn open_kv(client: &RamfluxClient) -> Result<SqlMlsKv, SdkError> {
 
 async fn fetch_packages(
     client: &RamfluxClient,
-    engine: &mut impl crate::gateway::access::MlsFrameAccess,
+    engine: &mut impl crate::gateway::access::GatewaySessionAccess,
     anchor: &str,
 ) -> Result<FetchOutcome, SdkError> {
-    if crate::client::recipient_home::foreign_target(client, anchor)?.is_some() {
-        let packages = fetch_foreign(client, anchor, std::time::Duration::from_secs(10)).await?;
-        return Ok(FetchOutcome::Fetched(packages));
-    }
-    key_packages::fetch(engine, anchor).await
+    Box::pin(client.cache_verified_device_manifest(engine.config(), anchor, "mls-key-packages"))
+        .await?;
+    let authority = client
+        .current_custody_authority(anchor, crate::custody::network_now()?)?
+        .ok_or(SdkError::NetworkingPending)?;
+    let roster = client
+        .custody_message_roster(anchor, &authority.envelope().body.principal_id)?
+        .ok_or(SdkError::NetworkingPending)?;
+    let outcome = if crate::client::recipient_home::foreign_target(client, anchor)?.is_some() {
+        FetchOutcome::Fetched(
+            fetch_foreign(client, anchor, std::time::Duration::from_secs(10)).await?,
+        )
+    } else {
+        key_packages::fetch(engine, anchor).await?
+    };
+    let FetchOutcome::Fetched(mut packages) = outcome else { return Ok(outcome) };
+    // A home can retain packages published before a device was revoked. Selecting only its
+    // current message roster avoids poisoning the whole Add; MLS still verifies each package.
+    packages.retain(|package| roster.devices.contains(&package.device_id));
+    Ok(FetchOutcome::Fetched(packages))
 }
 
 async fn fetch_foreign(
