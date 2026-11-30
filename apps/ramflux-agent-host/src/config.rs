@@ -54,11 +54,12 @@ pub struct BridgeConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync: Option<PrxConfig>,
 }
-#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum BridgeAuthorization {
     #[default]
     Full,
+    Supervised,
 }
 impl EngineConfig {
     #[must_use]

@@ -8,14 +8,14 @@ use crate::client::agent_activity::{self, approval_expired};
 use crate::prelude::*;
 use serde_json::{Value, json};
 
-pub(crate) fn dispatch(
+pub(crate) async fn dispatch(
     request: &LocalBusFrame,
     state: &mut LocalBusDaemonState,
 ) -> Result<LocalBusDispatchResult, SdkError> {
     match request.method.as_str() {
         "agent.progress" => progress(request, state),
         "agent.approval.publish" => publish(request, state),
-        "agent.approval.decide" => decide(request, state),
+        "agent.approval.decide" => decide(request, state).await,
         "agent.approval.list" => list(request, state),
         other => Err(SdkError::LocalBus(format!("unsupported local bus method: {other}"))),
     }
@@ -91,12 +91,13 @@ fn publish(
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let account_id = request_account_id(request)?.to_owned();
     let record = approval_record(&request.body, "prx")?;
+    let record = super::agent_approval::prepare(request, state, record)?;
     let id = required(&record, "approval_id")?;
     let state_kind = format!("agent-approval/{id}");
     finish(state, &account_id, &state_kind, record.clone(), record)
 }
 
-fn decide(
+async fn decide(
     request: &LocalBusFrame,
     state: &mut LocalBusDaemonState,
 ) -> Result<LocalBusDispatchResult, SdkError> {
@@ -137,6 +138,10 @@ fn decide(
             Some("expired"),
         ));
     }
+    let mut record = existing;
+    if super::agent_approval::decide_bound(request, state, &account_id, &mut record).await? {
+        return finish(state, &account_id, &state_kind, record.clone(), record);
+    }
     if decision == "approved" {
         super::notification_class::require_approved_proof(
             &local_bus_account(state, &account_id)?.client,
@@ -145,7 +150,6 @@ fn decide(
             &request.body,
         )?;
     }
-    let mut record = existing;
     record["status"] = json!("decided");
     record["decision"] = json!(decision);
     record["source"] = json!("owner");
@@ -158,6 +162,16 @@ fn list(
     state: &mut LocalBusDaemonState,
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let client = client(request, state)?;
+    if request.body.get("approval_id").is_some() {
+        let id = required(&request.body, "approval_id")?;
+        let row =
+            client.account_db()?.load_actor_state::<Value>(&format!("agent-approval/{id}"))?;
+        return Ok(local_bus_ok(json!({"approvals":row.into_iter().collect::<Vec<_>>()})));
+    }
+    let include_decided = match request.body.get("include_decided") {
+        None => false,
+        Some(value) => value.as_bool().ok_or_else(|| field_invalid("include_decided"))?,
+    };
     let mut approvals = Vec::new();
     for key in client.account_db()?.actor_state_keys("agent-approval/")? {
         if approvals.len() >= 256 {
@@ -166,7 +180,7 @@ fn list(
         let Some(row) = client.account_db()?.load_actor_state::<Value>(&key)? else {
             continue;
         };
-        if row.get("status").and_then(Value::as_str) == Some("pending") {
+        if include_decided || row.get("status").and_then(Value::as_str) == Some("pending") {
             approvals.push(row);
         }
     }
@@ -298,7 +312,8 @@ fn approval_record(body: &Value, source: &str) -> Result<Value, SdkError> {
         return Err(field_invalid("status"));
     }
     let decision = optional(body, "decision");
-    if status == "decided" && !decision.is_some_and(decision_token) {
+    if status == "decided" && !decision.is_some_and(decision_token) && body.get("outcome").is_none()
+    {
         return Err(field_invalid("decision"));
     }
     let approval_id = required(body, "approval_id")?;
@@ -352,7 +367,7 @@ fn copy_label(record: &mut Value, body: &Value, key: &str) {
     }
 }
 
-fn preview_text(body: &Value, key: &str, max: usize) -> Result<String, SdkError> {
+pub(super) fn preview_text(body: &Value, key: &str, max: usize) -> Result<String, SdkError> {
     let Some(text) = body.get(key).and_then(Value::as_str) else {
         return Ok(String::new());
     };
@@ -416,7 +431,12 @@ fn field_invalid(key: &str) -> SdkError {
     }
 }
 
-fn refused(code: &str, approval_id: &str, decision: Option<&str>, cause: Option<&str>) -> SdkError {
+pub(super) fn refused(
+    code: &str,
+    approval_id: &str,
+    decision: Option<&str>,
+    cause: Option<&str>,
+) -> SdkError {
     SdkError::LocalBusRefused {
         code: code.into(),
         message: code.into(),

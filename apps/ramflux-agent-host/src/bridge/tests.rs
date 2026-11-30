@@ -36,6 +36,17 @@ fn store()
     store.save(&Checkpoint { account_id: "agent".into(), ..Checkpoint::default() })?;
     Ok((dir, store))
 }
+fn policy() -> ramflux_protocol::message::AgentRecord {
+    ramflux_protocol::message::AgentRecord {
+        lifecycle: "U".into(),
+        config: Some(ramflux_protocol::message::AgentConfigData {
+            autonomy: "full".into(),
+            enabled: Some(true),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
 fn turn() -> Turn {
     Turn {
         id: "m.input".into(),
@@ -294,6 +305,7 @@ async fn bridge_socket_round_trip_and_host_restart_replay() -> TestResult {
         });
         let mut engine = BridgeEngine::new(&config, "agent")?;
         engine.attach_checkpoint(Arc::clone(&store))?;
+        engine.configure_authorization(&policy())?;
         engine.set_sender(json!({"principal_id":"human-root","device_id":"human-device","kind":"human","trust":"unverified","is_self":false,"timestamp_ms":1}))?;
         engine.submit(EngineInput { conversation: ConversationInput { conversation_id: "dm", message_id: "input", text: "[IMAGE:literal]" }, sender_display_name: "Human", chat_kind: "direct", mentioned: false }, 1).await?;
         first_rx.await?;
@@ -305,6 +317,7 @@ async fn bridge_socket_round_trip_and_host_restart_replay() -> TestResult {
         restarted.restore(Some(&saved))?;
         resume_tx.send(()).map_err(|()| "resume")?;
         restarted.attach_checkpoint(Arc::clone(&store))?;
+        restarted.configure_authorization(&policy())?;
         recovered_rx.await?;
         assert!(restarted.poll(2).await?.is_empty(), "a ping response must not invent a terminal failure before P0's asynchronous status arrives");
         final_tx.send(()).map_err(|()| "release final")?;
@@ -381,6 +394,7 @@ async fn bridge_second_connection_is_a_fatal_typed_refusal() -> TestResult {
         });
         let mut engine = BridgeEngine::new(&config, "agent")?;
         engine.attach_checkpoint(store)?;
+        engine.configure_authorization(&policy())?;
         peer.await??;
         assert!(matches!(engine.poll(1).await, Err(Error::BridgeRefused { code: -32004 })), "transport refusal id zero must be recognised before correlation");
         engine.shutdown().await;
@@ -588,6 +602,7 @@ async fn bridge_unknown_input_ack_retries_exact_body_and_accepts_duplicate() -> 
         });
         let mut engine = BridgeEngine::new(&config, "agent")?;
         engine.attach_checkpoint(store)?;
+        engine.configure_authorization(&policy())?;
         engine.set_sender(json!({"principal_id":"human","device_id":"device","kind":"human","trust":"unverified","is_self":false}))?;
         engine.submit(EngineInput { conversation: ConversationInput { conversation_id: "dm", message_id: "input", text: "question" }, sender_display_name: "Human", chat_kind: "direct", mentioned: false }, 1).await?;
         done_rx.await?;
@@ -642,7 +657,8 @@ fn bridge_same_message_id_in_two_dms_keeps_reply_scope_separate() -> TestResult 
 }
 
 #[tokio::test]
-async fn bridge_unsupported_approval_cancels_without_claiming_a_human_decision() -> TestResult {
+async fn bridge_pending_approval_closes_cancelled_without_claiming_a_human_decision() -> TestResult
+{
     tokio::time::timeout(TEST_DEADLINE, async {
         let (dir, store) = store()?;
         let path = dir.path().join("bridge.sock");
@@ -650,6 +666,7 @@ async fn bridge_unsupported_approval_cancels_without_claiming_a_human_decision()
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
         let config = BridgeConfig { sync: None, socket: path, authorization: BridgeAuthorization::Full };
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let (asked_tx, asked_rx) = tokio::sync::oneshot::channel();
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
         let peer = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.map_err(|_| Error::State)?;
@@ -658,10 +675,11 @@ async fn bridge_unsupported_approval_cancels_without_claiming_a_human_decision()
             hello(&mut reader, &mut writer).await?;
             let input = read(&mut reader).await?;
             send(&mut writer, json!({"jsonrpc":"2.0","id":input.id,"result":{"ok":true}})).await?;
-            send(&mut writer, wire::request(&Id::String("ask".into()), "approval.request", json!({"conversation_id":"dm","turn_id":"m.input","approval_id":"ask","tool_name":"tool","arguments_redacted":{},"args_hash":"redacted","risk":"high","expires_at_ms":null}))).await?;
-            assert!(read(&mut reader).await?.result.is_some(), "an unsupported approval ask still needs a durable transport result");
+            send(&mut writer, wire::request(&Id::String("ask".into()), "approval.request", json!({"conversation_id":"dm","turn_id":"m.input","approval_id":"ask","tool_name":"tool","arguments_redacted":{},"args_hash":"0000000000000000000000000000000000000000000000000000000000000000","risk":"high","expires_at_ms":null}))).await?;
+            assert!(read(&mut reader).await?.result.is_some(), "an approval ask needs a durable transport result");
+            asked_tx.send(()).map_err(|()| Error::State)?;
             let cancel = read(&mut reader).await?;
-            assert_eq!(cancel.method.as_deref(), Some("turn.cancel"), "unsupported approval must stop the turn, never manufacture an approval.decision");
+            assert_eq!(cancel.method.as_deref(), Some("turn.cancel"), "cancellation must never manufacture an approval.decision");
             assert_eq!(cancel.params.as_ref().and_then(|value| value.get("turn_id")), Some(&json!("m.input")), "cancellation must target the initiating turn only");
             send(&mut writer, json!({"jsonrpc":"2.0","id":cancel.id,"result":{"ok":true}})).await?;
             send(&mut writer, wire::request(&Id::String("cancelled".into()), "turn.status", json!({"conversation_id":"dm","turn_id":"m.input","state":"failed","error":{"code":"cancelled"}}))).await?;
@@ -672,13 +690,23 @@ async fn bridge_unsupported_approval_cancels_without_claiming_a_human_decision()
         });
         let mut engine = BridgeEngine::new(&config, "agent")?;
         engine.attach_checkpoint(store)?;
+        engine.configure_authorization(&policy())?;
         engine.set_sender(json!({"principal_id":"human","device_id":"device","kind":"human","trust":"unverified","is_self":false}))?;
         engine.submit(EngineInput { conversation: ConversationInput { conversation_id: "dm", message_id: "input", text: "question" }, sender_display_name: "Human", chat_kind: "direct", mentioned: false }, 1).await?;
+        asked_rx.await?;
+        let asks = engine.poll(2).await?;
+        assert!(matches!(asks.as_slice(), [EngineEvent::ApprovalRequired { decision_id, .. }] if decision_id == "ask"), "a valid request must await fresh human authority");
+        for event in &asks { engine.acknowledge(event)?; }
+        engine.cancel("dm").await?;
         done_rx.await?;
-        let events = engine.poll(2).await?;
-        assert!(matches!(events.as_slice(), [EngineEvent::VisibleFailure { reason: crate::EngineFailure::Rejected, .. }]), "unsupported approval must yield one typed refusal, not an invented human grant or an indefinite wait");
+        let events = loop {
+            let events = engine.poll(3).await?;
+            if !events.is_empty() { break events; }
+            tokio::task::yield_now().await;
+        };
+        assert!(matches!(events.as_slice(), [EngineEvent::ApprovalResolved { outcome: crate::EngineApprovalOutcome::Cancelled, reason, error_code, decided_at, decider, .. }] if reason == "cancelled" && error_code.as_deref() == Some("cancelled") && *decided_at > 0 && decider.is_none()), "terminal failure must close the pending card once with its exact error code, closure time and no fabricated human decider");
         for event in &events { engine.acknowledge(event)?; }
-        assert!(engine.poll(3).await?.is_empty(), "late cancellation status must not produce a second notice");
+        assert!(engine.poll(4).await?.is_empty(), "late cancellation status must not produce a second notice");
         engine.shutdown().await;
         stop_tx.send(()).map_err(|()| "stop peer")?;
         peer.await??;
@@ -762,6 +790,7 @@ async fn bridge_restart_closes_only_started_known_admissions_after_later_turn_fr
         let mut engine = BridgeEngine::new(&config, "agent")?;
         engine.restore(Some(&state.value()?))?;
         engine.attach_checkpoint(Arc::clone(&store))?;
+        engine.configure_authorization(&policy())?;
         first_rx.await?;
         let saved = State::restore(&store.load()?.engine.ok_or("journal")?, "agent")?;
         for (conversation, message, terminal) in [
@@ -883,6 +912,7 @@ async fn bridge_every_progress_request_gets_one_result_in_arrival_order() -> Tes
         let config = BridgeConfig { sync: None, socket: path, authorization: BridgeAuthorization::Full };
         let mut engine = BridgeEngine::new(&config, "agent")?;
         engine.attach_checkpoint(store)?;
+        engine.configure_authorization(&policy())?;
         engine.set_sender(json!({"principal_id":"human","device_id":"device","kind":"human","trust":"unverified","is_self":false}))?;
         engine.submit(EngineInput { conversation: ConversationInput { conversation_id: "dm", message_id: "input", text: "question" }, sender_display_name: "Human", chat_kind: "direct", mentioned: false }, 1).await?;
         done_rx.await?;

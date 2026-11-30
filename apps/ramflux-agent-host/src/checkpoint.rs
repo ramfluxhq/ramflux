@@ -47,7 +47,7 @@ pub(crate) struct ApprovalBridge {
     pub pending_tool: String,
     pub grant_id: String,
     pub approval_id: String,
-    pub deadline_ms: u64,
+    pub deadline_ms: Option<u64>,
     pub phase: ApprovalPhase,
 }
 #[derive(Clone, Deserialize, Serialize)]

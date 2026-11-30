@@ -125,6 +125,9 @@ impl BridgeEngine {
         now_ms: u64,
         files: Option<attach::TurnFiles>,
     ) -> Result<Vec<EngineEvent>> {
+        if self.task.is_none() {
+            return Err(Error::Config);
+        }
         if input.conversation.text.len() > crate::config::MAX_TEXT_BYTES {
             return Err(Error::EngineRejected);
         }
@@ -214,21 +217,86 @@ impl Drop for BridgeEngine {
 }
 impl EngineProvider for BridgeEngine {
     fn attach_checkpoint(&mut self, store: Arc<CheckpointStore>) -> Result<()> {
-        tokio::runtime::Handle::try_current().map_err(|_| Error::State)?;
         let objects = Arc::new(Objects::create(store.state_path(), &self.account)?);
         let journal = Arc::new(Journal::new(self.restored.clone(), store)?);
-        self.task = Some(tokio::spawn(conn::run(
-            self.config.clone(),
-            self.account.clone(),
-            Arc::clone(&journal),
-            Arc::clone(&objects),
-        )));
         self.objects = Some(objects);
         self.journal = Some(journal);
         Ok(())
     }
     fn is_bridge(&self) -> bool {
         true
+    }
+    fn signed_bridge_approvals(&self) -> bool {
+        true
+    }
+    fn configure_authorization(
+        &mut self,
+        record: &ramflux_protocol::message::AgentRecord,
+    ) -> Result<()> {
+        let policy = (|| {
+            let policy = record.config.as_ref().ok_or(Error::Config)?;
+            if record.lifecycle != "U" || policy.enabled != Some(true) {
+                return Err(Error::Unauthorized);
+            }
+            match policy.autonomy.as_str() {
+                "full" => Ok(crate::BridgeAuthorization::Full),
+                "supervised" => Ok(crate::BridgeAuthorization::Supervised),
+                _ => Err(Error::Config),
+            }
+        })();
+        if self.task.is_some()
+            && policy
+                .as_ref()
+                .is_ok_and(|authorization| *authorization == self.config.authorization)
+        {
+            return Ok(());
+        }
+        if let Some(task) = self.task.take() {
+            task.abort();
+            self.journal()?.disconnected()?;
+        }
+        let authorization = policy?;
+        let runtime = tokio::runtime::Handle::try_current().map_err(|_| Error::State)?;
+        self.config.authorization = authorization;
+        self.task = Some(runtime.spawn(conn::run(
+            self.config.clone(),
+            self.account.clone(),
+            Arc::clone(self.journal()?),
+            Arc::clone(self.objects.as_ref().ok_or(Error::State)?),
+        )));
+        Ok(())
+    }
+    fn approval_result(&self, scope: (&str, &str, &str)) -> Result<Option<bool>> {
+        self.journal()?.approval_result(scope)
+    }
+    fn decide_task<'a>(
+        &'a mut self,
+        scope: (&'a str, &'a str, &'a str),
+        approved: bool,
+        task: &'a Value,
+        grants: &'a Value,
+        now_ms: u64,
+    ) -> impl std::future::Future<Output = Result<()>> + 'a {
+        let result = self
+            .journal()
+            .and_then(|journal| journal.choose_task(scope, approved, task, grants, now_ms));
+        std::future::ready(result)
+    }
+    fn decide<'a>(
+        &'a mut self,
+        conversation: &'a str,
+        message: &'a str,
+        decision: &'a str,
+        approved: bool,
+        _now_ms: u64,
+    ) -> impl std::future::Future<Output = Result<()>> + 'a {
+        let result = if approved {
+            Err(Error::Unauthorized)
+        } else {
+            self.journal()
+                .and_then(|journal| journal.cancel_approval((conversation, message, decision)))
+        };
+        std::future::ready(result)
     }
     fn dm_text_only(&self) -> bool {
         true
@@ -350,13 +418,17 @@ impl EngineProvider for BridgeEngine {
         input: EngineInput<'_>,
         now_ms: u64,
     ) -> impl std::future::Future<Output = Result<Vec<EngineEvent>>> {
-        std::future::ready(self.stage_input(&input, now_ms, None))
+        std::future::ready(if self.task.is_none() {
+            Err(Error::Config)
+        } else {
+            self.stage_input(&input, now_ms, None)
+        })
     }
-    fn poll(
-        &mut self,
-        _now_ms: u64,
-    ) -> impl std::future::Future<Output = Result<Vec<EngineEvent>>> {
-        std::future::ready(attach::events(self.journal()))
+    fn poll(&mut self, now_ms: u64) -> impl std::future::Future<Output = Result<Vec<EngineEvent>>> {
+        std::future::ready(self.journal().and_then(|journal| {
+            journal.refresh_approvals(now_ms)?;
+            attach::events(Ok(journal))
+        }))
     }
     fn restore(&mut self, state: Option<&Value>) -> Result<()> {
         if self.journal.is_some() {
@@ -400,7 +472,19 @@ impl EngineProvider for BridgeEngine {
                     self.journal()?.complete(conversation_id, message_id)
                 }
             }
-            EngineEvent::ApprovalRequired { .. } => Err(Error::State),
+            EngineEvent::ApprovalResolved { conversation_id, message_id, decision_id, .. } => {
+                self.journal()?.update(|state| {
+                    state.approvals.acknowledge_resolution((
+                        conversation_id,
+                        message_id,
+                        decision_id,
+                    ))
+                })
+            }
+            EngineEvent::ApprovalRequired { decision_id, .. } => self.journal()?.update(|state| {
+                state.approvals.acknowledge(decision_id);
+                Ok(())
+            }),
         }
     }
     fn active_conversations(&self) -> Vec<String> {
@@ -456,7 +540,7 @@ impl EngineProvider for BridgeEngine {
                         files.abort();
                     }
                 }
-                state.turns.retain(|_, turn| turn.conversation != conversation);
+                state.cancel(conversation);
                 Ok(())
             })
         }))

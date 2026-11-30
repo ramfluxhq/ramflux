@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Span Brain
 
 //! One supervised, account-scoped PRX dialogue connection and its durable reply journal.
+mod approval;
 mod conn;
 mod diagnostics;
 mod engine;
