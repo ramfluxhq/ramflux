@@ -57,7 +57,7 @@ impl State {
                 {
                     output.failure = Some(crate::EngineFailure::ProviderFailure {
                         code: code.into(),
-                        message: super::super::progress::cap(&wire::inert_text(message)),
+                        message: super::super::progress::failure_note(message),
                     });
                 }
             }

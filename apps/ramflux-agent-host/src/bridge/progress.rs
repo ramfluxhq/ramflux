@@ -58,7 +58,7 @@ fn status_body(body: &mut Value, params: &Value) -> Option<()> {
             failure_body(body, code);
             body["error_code"] = json!(code);
             if let Some(message) = params.pointer("/error/message").and_then(Value::as_str) {
-                body["error_message"] = json!(cap(&wire::inert_text(message)));
+                body["error_message"] = json!(failure_note(message));
             }
         }
         _ => body["kind"] = json!("final"),
@@ -183,6 +183,20 @@ fn text_ok(value: &str) -> bool {
     value
         .chars()
         .all(|character| matches!(character, '\n' | '\r' | '\t') || !character.is_control())
+}
+
+pub(super) fn failure_note(text: &str) -> String {
+    let text: String = cap(text)
+        .chars()
+        .map(|character| {
+            if character.is_control() && !matches!(character, '\n' | '\r' | '\t') {
+                '\u{fffd}'
+            } else {
+                character
+            }
+        })
+        .collect();
+    cap(&wire::inert_text(&text))
 }
 
 pub(super) fn cap(text: &str) -> String {
