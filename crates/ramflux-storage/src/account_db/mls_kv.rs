@@ -95,6 +95,18 @@ pub struct MlsKvStore {
     connection: crate::database::Connection,
 }
 
+/// A weak database-worker identity; it does not keep account keys or a generation lease alive.
+#[derive(Clone)]
+pub struct MlsKvIdentity(crate::database::WorkerIdentity);
+
+impl MlsKvIdentity {
+    /// Whether `store` uses this same worker, rather than a reopened account generation.
+    #[must_use]
+    pub fn matches(&self, store: &MlsKvStore) -> bool {
+        self.0.matches(&store.connection)
+    }
+}
+
 impl AccountDb {
     /// A handle for the MLS key-value storage on this account database.
     #[must_use]
@@ -104,6 +116,27 @@ impl AccountDb {
 }
 
 impl MlsKvStore {
+    /// Identify this worker without retaining the unlocked database or its generation lease.
+    #[must_use]
+    pub fn identity(&self) -> MlsKvIdentity {
+        MlsKvIdentity(self.connection.identity())
+    }
+
+    /// Observe changed group keys after their durable outer transaction commits.
+    /// Nested flushes coalesce into one observer; rollback discards it. When no outer
+    /// transaction exists, the observer runs synchronously on the caller thread.
+    /// An uncertain outer COMMIT reports [`crate::MlsCommitOutcome::Uncertain`];
+    /// intentional rollback discards the observer without calling it.
+    ///
+    /// # Errors
+    /// Returns a database error for untracked transactions or unavailable commit ownership.
+    pub fn after_group_keys_commit(
+        &self,
+        action: impl FnOnce(crate::MlsCommitOutcome) + Send + 'static,
+    ) -> Result<(), StorageError> {
+        Ok(self.connection.after_mls_commit(action)?)
+    }
+
     /// Whether `other` talks to the same database worker.
     #[must_use]
     pub fn same_database(&self, other: &Self) -> bool {
