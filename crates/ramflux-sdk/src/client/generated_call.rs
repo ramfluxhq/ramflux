@@ -39,6 +39,14 @@ fn validate_call_summary(summary: &g::CallSummary) -> Result<(), SdkError> {
     if answered && !completed {
         return Err(refused("only a completed call summary names the answering device"));
     }
+    if summary.outcome == g::CallSummaryOutcome::IdentityChangePending as i32
+        && (summary.answered_at.is_some()
+            || summary.duration_seconds != 0
+            || !summary.ringing_device_ids.is_empty()
+            || summary.failure != g::CallSummaryFailure::Unspecified as i32)
+    {
+        return Err(refused("identity-refused summary cannot claim ringing, answer or failure"));
+    }
     let failed = summary.outcome == g::CallSummaryOutcome::Failed as i32;
     let known_failure = g::CallSummaryFailure::try_from(summary.failure)
         .is_ok_and(|failure| failure != g::CallSummaryFailure::Unspecified);

@@ -60,6 +60,10 @@ pub(crate) struct LiveCall {
 /// One outcome for every device of the person. A device that lost the answer still records
 /// `completed` once the hangup names the call's end.
 pub(crate) fn revise_person_row(row: &mut CallRow, control: &CallControl) -> bool {
+    // A refused invitation cannot acquire a different outcome after identity acceptance.
+    if row.end_reason.as_deref() == Some("identity_change_pending") {
+        return false;
+    }
     let reason = person_reason(row.end_reason.as_deref(), row.answered_at.is_some(), &control.body);
     if row.end_reason.as_deref() == Some(reason) && row.ended_at == Some(control.created_at) {
         return false;
