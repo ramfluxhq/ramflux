@@ -19,6 +19,8 @@ pub struct ResolvedUsername {
     pub receipt: w::DirectoryReceipt,
     pub home_epoch: u64,
     pub reach: Option<ramflux_protocol::account_reach::ReachRecord>,
+    /// Verified class of the directory device set. Not the profile's display kind.
+    pub ai_flag: Option<bool>,
     #[serde(skip)]
     pub(crate) floor: UsernameFloor,
 }
@@ -245,6 +247,12 @@ pub(crate) fn observe_resolution(
         receipt: *receipt,
         home_epoch: home.epoch(),
         reach: reach.map(|record| *record),
+        ai_flag: crate::VerifiedClassification::from_custody_kinds(
+            native.principal_kind,
+            native.master_certificate.body.principal_kind,
+            native.profile.kind,
+        )
+        .as_flag(),
         floor,
     })
 }

@@ -132,6 +132,9 @@ impl AccountRuntime {
         if !crate::bus::method_table::account_requires_network(&command.request, account) {
             return Ok(None);
         }
+        if account.client.account_db()?.authority_refresh_pending()? {
+            return Err(SdkError::PairingCode("PublicationPending"));
+        }
         let intent = MutationIntent::new(&command.request)?;
         if intent.lookup(account.client.account_db()?)?.is_some()
             || command.request.method == "object.fetch"

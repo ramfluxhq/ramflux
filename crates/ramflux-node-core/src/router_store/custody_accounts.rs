@@ -327,6 +327,23 @@ impl RouterRedbStore {
     pub fn custody_publication_write_count(&self) -> u64 {
         self.custody_publication_writes.load(std::sync::atomic::Ordering::Relaxed)
     }
+    pub(crate) fn custody_account_state(
+        &self,
+        anchor: &str,
+    ) -> Result<Option<CustodyAccountState>, NodeCoreError> {
+        let tx = self.db.begin_read().map_err(error)?;
+        let table = tx.open_table(ACCOUNTS).map_err(error)?;
+        table
+            .get(anchor)
+            .map_err(error)?
+            .map(|value| {
+                if value.value().len() > 16 * 1024 * 1024 {
+                    return Err(capacity());
+                }
+                ramflux_protocol::parse_i_json(value.value()).map_err(error)
+            })
+            .transpose()
+    }
     pub(crate) fn load_custody_accounts(
         &self,
         registry: &mut IdentityRegistry,

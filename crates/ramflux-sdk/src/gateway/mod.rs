@@ -30,7 +30,9 @@ mod custody;
 #[path = "submit_tests.rs"]
 mod submit_tests;
 pub use custody::GatewayCustodyConfig;
-pub(crate) use custody::{connect_proof, discover_node, proof_network_config};
+pub(crate) use custody::{
+    connect_proof, discover_node, proof_network_config, publish_branch_renewal,
+};
 
 #[cfg(all(test, feature = "http-connect-proxy", not(windows)))]
 mod proxy_tests;

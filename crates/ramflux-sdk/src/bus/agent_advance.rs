@@ -325,7 +325,9 @@ impl Supervisor {
         self.lock_retired_agent_sessions(&store).await?;
         let mut steps =
             SupervisorSteps { supervisor: self, human: human.to_owned(), store: store.clone() };
-        advance_all(&mut steps, &store, now).await
+        let outcomes = advance_all(&mut steps, &store, now).await?;
+        self.maintain_agent_hosts().await;
+        Ok(outcomes)
     }
 
     /// Close an open session of an agent whose stored lifecycle is retired (`X`). The next

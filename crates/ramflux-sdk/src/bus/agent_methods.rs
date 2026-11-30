@@ -60,7 +60,22 @@ pub(super) async fn respond(
     // that is the first request on a supervisor would otherwise wait for the actor forever.
     supervisor.start_event_router();
     match apply(request, supervisor).await {
-        Ok(result) => super::custody_response::success(request, result),
+        Ok(result) => {
+            let prx = supervisor.config.prx_client();
+            if crate::prx_owner::hierarchy_advertised(prx.as_deref()).await {
+                let mut value =
+                    serde_json::to_value(&result).map_err(|_| SdkError::CustodySetupInvalid)?;
+                if let Some(account_id) = request.account_id.as_deref() {
+                    crate::agent_record::stamp(
+                        &mut value,
+                        &stored_records(supervisor, account_id)?,
+                    );
+                }
+                super::custody_response::success(request, value)
+            } else {
+                super::custody_response::success(request, result)
+            }
+        }
         Err(error) => super::custody_response::error(request, &error),
     }
 }
@@ -108,10 +123,28 @@ async fn apply(
         _ => None,
     };
     let reads_record = matches!(call, AgentCall::Record(_));
+    let prx = supervisor.config.prx_client();
+    if let AgentCall::Create(body) = &call
+        && let Some(parent) = body.parent.as_deref()
+    {
+        if parent.is_empty() {
+            return Err(crate::agent_record::parent_invalid());
+        }
+        if !crate::prx_owner::hierarchy_advertised(prx.as_deref()).await {
+            return Err(crate::agent_record::unavailable());
+        }
+    }
+    if let Some(anchor) = mutation_anchor(&call) {
+        let children =
+            crate::agent_record::children_of(&stored_records(supervisor, &account_id)?, anchor);
+        if !children.is_empty() {
+            return Err(crate::agent_record::referenced(&children));
+        }
+    }
     let publish = config_publish(&call);
     if let Some(publish) = &publish {
         // PRX must accept the tool names before anything is saved locally.
-        publish.precheck(supervisor.config.prx.as_deref()).await?;
+        publish.precheck(prx.as_deref()).await?;
     }
     let purge = purge_anchor(&call);
     if let AgentCall::Delete(mutation) = &call {
@@ -123,8 +156,10 @@ async fn apply(
         prove_node_retirement(supervisor, &actor, &account_id, &call).await?;
     }
     let result = actor.agent_call(call).await?;
+    // A completed local retirement/disable/delete must stop its participant even when PRX fails.
+    supervisor.maintain_agent_hosts().await;
     if let Err(error) = crate::prx_owner::after_agent(
-        supervisor.config.prx.as_deref(),
+        prx.as_deref(),
         &supervisor.config.data_root,
         publish.as_ref(),
         purge.as_deref(),
@@ -133,13 +168,13 @@ async fn apply(
     .await
     {
         if publish.is_some() {
-            abandon_create(supervisor, &actor, &result, &error).await;
+            abandon_create(&actor, &result, &error, prx.as_deref()).await;
         }
         return Err(error);
     }
     let result = super::agent_directory::attach_hosted(&actor, list_limit, result).await?;
     let result = if reads_record {
-        crate::prx_owner::fill_revision(supervisor.config.prx.as_deref(), result).await
+        crate::prx_owner::fill_revision(prx.as_deref(), result).await
     } else {
         result
     };
@@ -157,18 +192,16 @@ async fn apply(
 /// Undoes a create that PRX refused: PRX copy (best effort), phone plan, vault items and request
 /// file. Failures are logged; the caller still gets the PRX error.
 async fn abandon_create(
-    supervisor: &Supervisor,
     actor: &AccountActor,
     result: &g::AgentConfigResult,
     cause: &SdkError,
+    prx: Option<&ramflux_prx_client::PrxClient>,
 ) {
     let Some(g::agent_config_result::Value::Custody(status)) = &result.value else {
         return;
     };
     let request_id = status.request_id.clone();
-    if let (Some(client), Some(anchor)) =
-        (supervisor.config.prx.as_deref(), status.agent_anchor.as_deref())
-    {
+    if let (Some(client), Some(anchor)) = (prx, status.agent_anchor.as_deref()) {
         crate::prx_owner::abandon_publish(client, anchor).await;
     }
     match actor.agent_call(AgentCall::AbandonCreate(request_id.clone())).await {
@@ -186,6 +219,22 @@ fn config_publish(call: &AgentCall) -> Option<crate::prx_owner::ConfigPublish> {
         return None;
     };
     crate::prx_owner::ConfigPublish::of(body)
+}
+
+fn stored_records(
+    supervisor: &Supervisor,
+    account_id: &str,
+) -> Result<Vec<crate::agent_record::StoredAgentRecord>, SdkError> {
+    let directory =
+        supervisor.config.data_root.join("custody_accounts").join(account_id).join("agent_record");
+    crate::agent_record::AgentRecordStore::at(directory).records()
+}
+
+fn mutation_anchor(call: &AgentCall) -> Option<&str> {
+    match call {
+        AgentCall::Delete(body) | AgentCall::Retire(body) => Some(body.agent_anchor.as_str()),
+        _ => None,
+    }
 }
 
 fn purge_anchor(call: &AgentCall) -> Option<String> {

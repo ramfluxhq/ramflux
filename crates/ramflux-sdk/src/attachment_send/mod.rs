@@ -44,6 +44,7 @@ mod seal_job;
 #[cfg(test)]
 mod section10;
 pub(crate) mod send_journal;
+pub(crate) mod send_reconcile;
 mod store;
 mod targets;
 mod thumbnail;
@@ -56,7 +57,8 @@ pub(crate) use bus::{
 };
 pub(crate) use codes::{
     CODE_AUTHORITY_UNAVAILABLE, CODE_CANCELLED, CODE_DUPLICATE, CODE_LAYOUT_INVALID,
-    CODE_MANIFEST_TOO_LARGE, CODE_SEAL_FAILED, CODE_STREAM_CLOSED, Refusal, because, refusal_for,
+    CODE_MANIFEST_TOO_LARGE, CODE_SEAL_FAILED, CODE_STREAM_CLOSED, Refusal, because, home_unpinned,
+    refusal_for,
 };
 pub use digest::PlaintextDigester;
 pub(crate) use grant_wrap::{load as grants_of, stored_media};

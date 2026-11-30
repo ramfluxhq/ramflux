@@ -967,3 +967,7 @@ CallActionVideoTrack	enabled	2	6
 CallActionVideoTrack	max_rung	3	6
 CallActionVideoTrack	base_key	4	6
 CallAction	video_track	14	6
+AgentCreate	parent	7	7
+AgentMetadata	parent	9	7
+AgentRecord	parent	13	7
+AgentRecord	children	14	7

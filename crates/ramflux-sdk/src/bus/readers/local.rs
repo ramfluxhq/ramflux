@@ -238,6 +238,8 @@ fn native_status(
                 crate::bus::couriers::layer_publish::LAST_ERROR_KEY,
             )?
             .flatten();
+        status["branch_lease"] =
+            crate::bus::account_runtime::branch_lease::status(&native, client.account_db()?, now)?;
         status["layer_declaration"] =
             crate::bus::couriers::layer_publish::status_view(&native, now, last_error.as_deref());
         let reason = native.networking_view(now);
