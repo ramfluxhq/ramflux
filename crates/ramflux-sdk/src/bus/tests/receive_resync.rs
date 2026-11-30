@@ -460,6 +460,13 @@ fn reply_to_courier(
     frame: GatewayClientFrame,
 ) -> Case {
     let response = match frame {
+        // Recovery can cross the native grant renewal deadline on a loaded runner.
+        // This scripted gateway grants the same bounded lease as the live gateway.
+        GatewayClientFrame::GrantRenew => GatewayServerFrame::GrantRenewed {
+            expires_at: crate::gateway::helpers::gateway_heartbeat_now()
+                .checked_add(ramflux_node_core::NATIVE_SESSION_GRANT_SECONDS)
+                .ok_or("fixture native grant expiry overflow")?,
+        },
         GatewayClientFrame::Submit { submit } => GatewayServerFrame::Deliver {
             entry: GatewayInboxEntry {
                 forwarded: false,
@@ -520,7 +527,8 @@ async fn recover(state: &mut Recovery) -> Case<BTreeSet<String>> {
                     }
                     frame @ (GatewayClientFrame::Submit { .. }
                         | GatewayClientFrame::OwnDeviceFanout { .. }
-                        | GatewayClientFrame::PrekeyFetch { .. }) => reply_to_courier(io, gateway, frame)?,
+                        | GatewayClientFrame::PrekeyFetch { .. }
+                        | GatewayClientFrame::GrantRenew) => reply_to_courier(io, gateway, frame)?,
                     other => return Err(format!("unexpected recovery frame {}", serde_json::to_value(other)?["frame_type"]).into()),
                 }
             }
