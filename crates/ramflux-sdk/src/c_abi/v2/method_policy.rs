@@ -164,6 +164,7 @@ policies! {
     "conversation.directory" => ("conversation", false, true, false, false),
     "conversation.disappearing.expire" => ("conversation", true, true, false, false),
     "conversation.disappearing.set" => ("conversation", true, true, false, false),
+    "conversation.dm.id" => ("conversation", false, true, false, false),
     "conversation.list" => ("conversation", false, true, false, false),
     "conversation.mute" => ("conversation", true, true, false, false),
     "daemon.status" => ("daemon", false, false, false, false),

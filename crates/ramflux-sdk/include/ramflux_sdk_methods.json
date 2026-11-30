@@ -1225,6 +1225,15 @@
       "bridge_allowed": true,
       "capability": "conversation",
       "key_export": false,
+      "name": "conversation.dm.id",
+      "secret_input": false,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "conversation",
+      "key_export": false,
       "name": "conversation.list",
       "secret_input": false,
       "secret_output": true,
