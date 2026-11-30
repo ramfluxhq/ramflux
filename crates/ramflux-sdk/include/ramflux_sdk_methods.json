@@ -293,6 +293,15 @@
       "bridge_allowed": true,
       "capability": "account",
       "key_export": false,
+      "name": "account.presence.note",
+      "secret_input": false,
+      "secret_output": false,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "account",
+      "key_export": false,
       "name": "account.recover.begin",
       "secret_input": true,
       "secret_output": true,
@@ -490,6 +499,15 @@
     {
       "bridge_allowed": true,
       "capability": "agent",
+      "key_export": false,
+      "name": "agent.turn.stop",
+      "secret_input": false,
+      "secret_output": false,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "agent",
       "key_export": true,
       "name": "agent.create",
       "secret_input": false,
@@ -627,6 +645,15 @@
       "capability": "account",
       "key_export": false,
       "name": "attachment.import.cancel",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "account",
+      "key_export": false,
+      "name": "attachment.import.export",
       "secret_input": true,
       "secret_output": true,
       "show_once": false
@@ -1203,9 +1230,9 @@
       "capability": "contact.verify.cas",
       "contract": "CONTACT-VERIFY-CAS-01",
       "key_export": false,
-      "message_descriptor_blake3": "95576f2e51837ac0a9e2077c55156076e4955fd487c142157876eacc9740bf51",
+      "message_descriptor_blake3": "d8f69ecfbd95d3989de237811dcbc06627596deccb78dce3a33baa9b736fb9f8",
       "name": "contact.verify",
-      "product_pin": "246048915397bb41ec45f48f028729b5890554fe",
+      "product_pin": "adf7d1109c82e183fe20c021dc5cd7db556e5171",
       "request_type": "ramflux.message.v1.ContactSafetyVerifyRequest",
       "response_type": "ramflux.message.v1.ContactSafetyVerifyResult",
       "secret_input": true,
@@ -1236,6 +1263,15 @@
       "key_export": false,
       "name": "conversation.disappearing.set",
       "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "conversation",
+      "key_export": false,
+      "name": "conversation.dm.id",
+      "secret_input": false,
       "secret_output": true,
       "show_once": false
     },
@@ -1360,6 +1396,15 @@
       "bridge_allowed": true,
       "capability": "device",
       "key_export": false,
+      "name": "device.pair.compare",
+      "secret_input": false,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "device",
+      "key_export": false,
       "name": "device.pair.confirm",
       "secret_input": true,
       "secret_output": true,
@@ -1424,6 +1469,15 @@
       "capability": "device",
       "key_export": false,
       "name": "device.refresh",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "device",
+      "key_export": false,
+      "name": "device.rename",
       "secret_input": true,
       "secret_output": true,
       "show_once": false
@@ -2126,6 +2180,15 @@
       "capability": "node",
       "key_export": false,
       "name": "node.set_enabled",
+      "secret_input": false,
+      "secret_output": false,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "notification",
+      "key_export": false,
+      "name": "notification.items",
       "secret_input": false,
       "secret_output": false,
       "show_once": false
