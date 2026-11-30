@@ -408,6 +408,7 @@ impl AccountRuntime {
         #[cfg(test)]
         let receive_gate_hook = self.receive_gate_hook.take();
         let command_timeout = self.timeouts.command;
+        self.publish_live_sends();
         let (dispatched, stopping, cancelled, preempted) = self
             .ordinary_dispatch(
                 &command,
@@ -473,6 +474,13 @@ impl AccountRuntime {
             }
         }
         self.defer_initial_receive(command, reply)
+    }
+
+    fn publish_live_sends(&mut self) {
+        let live = self.attachment_sends.operation_ids();
+        if let Some(account) = self.state.accounts.get_mut(&self.id) {
+            account.attachment_send.live = live;
+        }
     }
 
     async fn ordinary_dispatch(

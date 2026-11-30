@@ -5,9 +5,12 @@
 //!
 //! The record lives at `conversation-send/<operation-hash>` (the namespace retention and
 //! capacity already bound). It carries the phase so a send parked off the account actor can
-//! be resumed or reported after a restart. Private request content is never stored here.
+//! be resumed or reported after a restart. A send that names prepares also keeps the
+//! fingerprinted request body here, inside the encrypted account database. That body is
+//! removed on completion, when every prepare is retired, and when the record expires.
 
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 /// Where the operation stands. Transitions only move forward, except a retryable failure,
 /// which leaves the record Pending in its last durable phase.
@@ -44,13 +47,38 @@ pub(crate) struct SendRecord {
     /// An owner pause is a separate `UserPause` row and is not cleared here.
     #[serde(default)]
     pub(crate) paused: bool,
+    /// The caller's operation id, kept only while the private intent is stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) operation_id: Option<String>,
+    /// Canonical request body that was fingerprinted. Present only for an unfinished prepare send.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) intent: Option<StoredIntent>,
+    #[serde(default)]
     pub(crate) client_message_id: String,
+    #[serde(default)]
     pub(crate) conversation_id: String,
+    #[serde(default)]
     pub(crate) prepare_ids: Vec<String>,
+    #[serde(default)]
     pub(crate) message_id: Option<String>,
+    #[serde(default)]
     pub(crate) deliveries: Vec<SendDelivery>,
+    #[serde(default)]
     pub(crate) cancelled: bool,
+    #[serde(default)]
     pub(crate) response: Option<serde_json::Value>,
+}
+
+/// The fingerprinted `conversation.send` body. The text is wiped when this value is dropped.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct StoredIntent {
+    pub(crate) body: String,
+}
+
+impl Drop for StoredIntent {
+    fn drop(&mut self) {
+        self.body.zeroize();
+    }
 }
 
 /// A target's last durable submission attempt. Failed attempts may have remote effects.
@@ -72,6 +100,8 @@ impl SendRecord {
             completed_at: None,
             phase: SendPhase::Reserved,
             paused: false,
+            operation_id: None,
+            intent: None,
             client_message_id: String::new(),
             conversation_id: String::new(),
             prepare_ids: Vec::new(),
@@ -81,6 +111,77 @@ impl SendRecord {
             response: None,
         }
     }
+}
+
+impl SendPhase {
+    /// Wire name for an unfinished send. A completed send is not listed.
+    #[must_use]
+    pub(crate) fn pending_name(self) -> Option<&'static str> {
+        match self {
+            Self::Reserved => Some("reserved"),
+            Self::Preparing => Some("preparing"),
+            Self::Uploading => Some("uploading"),
+            Self::Wrapping => Some("wrapping"),
+            Self::Delivering => Some("delivering"),
+            Self::Sent => None,
+        }
+    }
+}
+
+/// The prepare hard limit, in seconds. A stored prepare intent is not expired before this.
+pub(crate) fn prepare_hard_secs() -> i64 {
+    i64::try_from(super::meta::HARD).unwrap_or(86_400)
+}
+
+/// Drops the private body. The fingerprint receipt stays so a same-key replay still matches.
+pub(crate) fn wipe_intent(record: &mut SendRecord) {
+    record.intent.take();
+    record.operation_id.take();
+}
+
+/// Prepare ids named by a stored body. A body that is not the send shape contributes none.
+pub(crate) fn prepare_ids(body: &str) -> Vec<String> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let Some(rows) = value.get("prepares").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter_map(|row| row.get("prepare_id").and_then(serde_json::Value::as_str))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Removes the private intent once every named prepare is retired. An empty prepare list is
+/// already finished and is removed as well.
+///
+/// # Errors
+/// Returns the caller's retirement check or a storage error.
+pub(crate) fn retire_intent(
+    client: &crate::RamfluxClient,
+    operation: &str,
+    mut retired: impl FnMut(&str) -> Result<bool, crate::SdkError>,
+) -> Result<(), crate::SdkError> {
+    let db = client.account_db()?;
+    db.write_transaction(|| {
+        let key = key(operation);
+        let Some(mut record) = db.load_actor_state::<SendRecord>(&key)? else {
+            return Ok(());
+        };
+        let Some(intent) = record.intent.as_ref() else {
+            return Ok(());
+        };
+        let ids = prepare_ids(&intent.body);
+        for id in &ids {
+            if !retired(id)? {
+                return Ok(());
+            }
+        }
+        wipe_intent(&mut record);
+        db.persist_actor_state(&key, &record)?;
+        Ok(())
+    })
 }
 
 /// Durable owner pause for one prepare. Separate from [`SendRecord::paused`].

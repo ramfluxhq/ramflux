@@ -448,7 +448,10 @@ fn prepares_present(body: &Value) -> bool {
     body.get("prepares").and_then(Value::as_array).is_some_and(|rows| !rows.is_empty())
 }
 
-fn complete_intent(client: &RamfluxClient, operation: &str) -> Result<(), SdkError> {
+pub(in crate::bus) fn complete_intent(
+    client: &RamfluxClient,
+    operation: &str,
+) -> Result<(), SdkError> {
     let db = client.account_db()?;
     db.write_transaction(|| {
         let key = send_journal::key(operation);
@@ -458,6 +461,7 @@ fn complete_intent(client: &RamfluxClient, operation: &str) -> Result<(), SdkErr
         receipt.completed = true;
         receipt.phase = send_journal::SendPhase::Sent;
         receipt.completed_at = Some(now_unix_timestamp());
+        send_journal::wipe_intent(&mut receipt);
         db.persist_actor_state(&key, &receipt)?;
         Ok(())
     })
@@ -586,7 +590,11 @@ fn take_paused(client: &RamfluxClient, operation: &str) -> Result<bool, SdkError
     })
 }
 
-fn reserve_intent(client: &RamfluxClient, operation: &str, body: &Value) -> Result<(), SdkError> {
+pub(in crate::bus) fn reserve_intent(
+    client: &RamfluxClient,
+    operation: &str,
+    body: &Value,
+) -> Result<(), SdkError> {
     let key = send_journal::key(operation);
     let canonical = zeroize::Zeroizing::new(ramflux_protocol::canonical_json_bytes(body)?);
     let fingerprint =
@@ -612,12 +620,49 @@ fn reserve_intent(client: &RamfluxClient, operation: &str, body: &Value) -> Resu
             return Ok(());
         }
         super::conversation_journal::capacity(client, "conversation-send/")?;
-        let expires_at = super::conversation_journal::expiry(client, now)?;
+        let expires_at = intent_expiry(client, now, prepares_present(body))?;
         let mut record = send_journal::SendRecord::admitted(fingerprint, expires_at);
         send_reconcile::initialize(client, operation, body, &mut record)?;
+        if prepares_present(body) {
+            record.operation_id = Some(operation.to_owned());
+            record.intent = Some(send_journal::StoredIntent { body: intent_body(&canonical)? });
+        }
         db.persist_actor_state(&key, &record)?;
         Ok(())
     })
+}
+
+/// The allocated id `conversation.send` returns as `client_message_id`.
+pub(in crate::bus) fn client_message_id(
+    account_id: &str,
+    operation: &str,
+) -> Result<String, SdkError> {
+    Ok(ramflux_crypto::blake3_256_base64url(
+        "ramflux.conversation.send.v1",
+        &ramflux_protocol::canonical_json_bytes(&(account_id, operation))?,
+    ))
+}
+
+const INTENT_LIMIT: usize = 512 * 1024;
+
+fn intent_body(canonical: &[u8]) -> Result<String, SdkError> {
+    if canonical.len() > INTENT_LIMIT {
+        return Err(invalid("conversation.send intent is too large", "intent_too_large"));
+    }
+    std::str::from_utf8(canonical)
+        .map(str::to_owned)
+        .map_err(|_| invalid("conversation.send intent is not utf-8", "intent_encoding"))
+}
+
+/// A prepare send outlives a short content TTL. Its record is not deleted before the 24 h
+/// prepare hard limit.
+fn intent_expiry(client: &RamfluxClient, now: i64, prepares: bool) -> Result<i64, SdkError> {
+    let ttl = super::conversation_journal::expiry(client, now)?;
+    if !prepares {
+        return Ok(ttl);
+    }
+    let hard = send_journal::prepare_hard_secs();
+    Ok(ttl.max(now.saturating_add(hard)))
 }
 
 #[cfg(test)]

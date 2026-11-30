@@ -52,8 +52,8 @@ pub(crate) mod transfer;
 pub(crate) mod upload;
 
 pub(crate) use bus::{
-    AuthorityPin, authority, dispatch, open_store, plane_for, transfer_body, transfer_list,
-    unix_now,
+    AuthorityPin, authority, dispatch, open_store, phase_name, plane_for, transfer_body,
+    transfer_list, unix_now,
 };
 pub(crate) use codes::{
     CODE_AUTHORITY_UNAVAILABLE, CODE_CANCELLED, CODE_DUPLICATE, CODE_LAYOUT_INVALID,
@@ -64,6 +64,8 @@ pub use digest::PlaintextDigester;
 pub(crate) use grant_wrap::{load as grants_of, stored_media};
 pub(crate) use handles::{read_import, remember_sent};
 pub(crate) use hooks::Binding;
+#[cfg(test)]
+pub(crate) use meta::Intent;
 pub(crate) use meta::{MAX_ATTACHMENTS, Phase, Recipient, Row};
 pub(crate) use plane::{OwnerCall, Plane, ReadCall, RegisterCall, RetireCall, UploadQuery};
 pub(crate) use publish::{PublishInput, upload_all, wrap_all};

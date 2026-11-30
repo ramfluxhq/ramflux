@@ -440,5 +440,9 @@ crates/ramflux-sdk/src/client/agent_activity/approval.rs | binding | 1 | E | exc
 crates/ramflux-sdk/src/bus/dispatch/agent_approval.rs | decode_claim | 1 | E | excluded=typed local bus binding reference; actual native source and argument commitment are verified before storage
 crates/ramflux-sdk/src/custody/pairing/refresh_owner.rs | decode | 1 | E | excluded=bounded encrypted device-local repair metadata; candidate authority is independently verified before use
 crates/ramflux-sdk/src/bus/account_runtime/branch_lease.rs | load_status | 1 | E | excluded=bounded device-local retry scheduling metadata; no authority capability or portable payload
+crates/ramflux-sdk/src/attachment_send/store.rs | rows_for_operation | 1 | E | excluded=account-local prepare metadata; not signed Envelope/Ack/Nack ingress
+crates/ramflux-sdk/src/bus/dispatch/conversation_send_status.rs | status | 1 | E | excluded=local bus status request; target type is outside Envelope/Ack/Nack containment closure
+crates/ramflux-sdk/src/bus/dispatch/conversation_send_pending.rs | intent_view | 1 | E | excluded=account-local unfinished-send intent; not signed Envelope/Ack/Nack ingress
+crates/ramflux-sdk/src/attachment_send/send_journal.rs | prepare_ids | 1 | E | excluded=account-local unfinished-send intent; not signed Envelope/Ack/Nack ingress
 crates/ramflux-sdk/src/bus/dispatch/contact.rs | fence_avatar | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/bus/dispatch/contact.rs | fence_avatar | 2 | E | excluded=target type is outside Envelope/Ack/Nack containment closure

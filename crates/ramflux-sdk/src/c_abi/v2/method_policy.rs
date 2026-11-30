@@ -245,6 +245,8 @@ policies! {
     "message.receive" => ("message", true, true, false, false),
     "message.submit" => ("raw_message", true, true, false, false),
     "conversation.send" => ("conversation", true, true, false, false),
+    "conversation.send.pending" => ("conversation", false, true, false, false),
+    "conversation.send.status" => ("conversation", false, true, false, false),
     // Body requires `expected_revision` (the observed base). The bus refuses a missing base.
     "conversation.edit" => ("conversation", true, true, false, false),
     "conversation.react" => ("conversation", true, true, false, false),
