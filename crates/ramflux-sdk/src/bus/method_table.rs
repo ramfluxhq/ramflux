@@ -58,7 +58,7 @@ methods! {
     LocalRead(Always) => Actor: ["account.config.get", "diag.residue", "call.media.status"];
     LocalMutation(Always) => Actor: ["call.media.open", "call.media.set_muted", "call.media.audio_active", "call.media.audio_route", "call.media.close"];
     LocalRead(Always) => Actor: ["call.transport.status"];
-    LocalMutation(Always) => Actor: ["call.transport.push_pcm", "call.transport.push_frame", "call.transport.take_pcm", "call.transport.close", "call.transport.status"];
+    LocalMutation(Always) => Actor: ["call.transport.push_pcm", "call.transport.push_frame", "call.transport.take_pcm", "call.transport.close"];
     NeedsNetwork(RelaySelected) => Actor: ["object.put", "object.put.finish", "object.delete"];
     NeedsNetwork(AuthorityFromNode) => Actor: ["attachment.enable"];
     LocalFirst(Always) => Actor: ["object.get", "object.get.begin", "username.mutate", "profile.update", "account.reach.set"];
