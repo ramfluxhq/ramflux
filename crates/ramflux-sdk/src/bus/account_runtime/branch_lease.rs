@@ -92,6 +92,11 @@ impl State {
         self.retry_floor = self.next;
         delay.as_millis().try_into().unwrap_or(u64::MAX)
     }
+    fn deferred(&mut self) {
+        // Another writer or an older directory response is not a failed renewal.
+        self.next = Some(Instant::now() + STEP);
+        self.retry_floor = None;
+    }
     fn succeeded(&mut self, delay: u64) {
         self.failures = 0;
         self.retry_floor = None;
@@ -133,7 +138,12 @@ fn note(
     delay_ms: u64,
     now: u64,
 ) -> Result<(), SdkError> {
-    account.client.account_db()?.persist_actor_state(
+    let db = account.client.account_db()?;
+    if reason.is_none() && delay_ms == 0 && db.branch_lease_status_bytes()?.is_none() {
+        // Current lease health is derived from authority; no failure record needs clearing.
+        return Ok(());
+    }
+    db.persist_actor_state(
         STATUS_KEY,
         &Status {
             reason: reason.map(str::to_owned),
@@ -189,19 +199,26 @@ struct Sweep {
     current: CustodyAuthority,
     drained: Option<custody::pairing::refresh_owner::DrainedRefreshOwner>,
 }
+enum SweepOutcome {
+    Completed(bool),
+    Deferred,
+}
+
+// None defers to an existing writer or a directory view behind installed authority.
 fn publication_priority(
     account: &crate::bus::state::LocalBusAccountState,
     local: &crate::GatewayCustodyConfig,
     current: &CustodyAuthority,
     now: u64,
-) -> Result<bool, SdkError> {
+) -> Result<Option<bool>, SdkError> {
     let db = account.client.account_db()?;
     let stored = custody::load_data_account(&local.account_root, &local.account_id, now)?;
-    // Reject a foreign/stale directory view before it can drain a healthy current session.
-    if current.publication.record.body.account_anchor != stored.record().body.account_anchor
-        || current.publication.record.body.device_set_epoch < stored.record().body.device_set_epoch
-    {
+    // A foreign head is invalid; a stale read merely defers before any session drain.
+    if current.publication.record.body.account_anchor != stored.record().body.account_anchor {
         return Err(SdkError::PairingCode("HeadChanged"));
+    }
+    if current.publication.record.body.device_set_epoch < stored.record().body.device_set_epoch {
+        return Ok(None);
     }
     // Existing publications retain priority; do not repeatedly stop their courier merely
     // because an unrelated branch is due. A higher observed head uses guarded supersession.
@@ -214,7 +231,7 @@ fn publication_priority(
                 )
             })
         {
-            return Err(SdkError::PairingCode("PublicationPending"));
+            return Ok(None);
         }
         if let Some(head) = db.pairing_head()? {
             let candidate = custody::pairing::publication::decode_head_candidate(&head.candidate)?;
@@ -238,7 +255,7 @@ fn publication_priority(
                 head.kind.as_str(),
                 "head_update" | "layer_update" | "revoke" | "branch_renewal"
             ) {
-                return Err(SdkError::PairingCode("PublicationPending"));
+                return Ok(None);
             }
             if head.kind != "branch_renewal"
                 && head.state != "acknowledged"
@@ -253,7 +270,7 @@ fn publication_priority(
                     .and_then(|d| d.branch_certificate.as_ref())
                     .is_some_and(|c| c.body.expires_at > now)
             {
-                return Err(SdkError::PairingCode("PublicationPending"));
+                return Ok(None);
             }
         }
     }
@@ -272,13 +289,18 @@ fn publication_priority(
                 })
                 .filter_map(|d| d.branch_certificate.as_ref())
                 .any(|c| ramflux_crypto::custody::branch_renewal_due(&c.body, now));
-    Ok(db.authority_refresh_pending()?
-        || db.pairing_head()?.is_some_and(|head| head.kind == "branch_renewal")
-        || custody::pairing::install_store::list_pending(&local.account_root, &local.account_id)?
+    Ok(Some(
+        db.authority_refresh_pending()?
+            || db.pairing_head()?.is_some_and(|head| head.kind == "branch_renewal")
+            || custody::pairing::install_store::list_pending(
+                &local.account_root,
+                &local.account_id,
+            )?
             .iter()
             .any(|row| row.install_purpose == "authority_refresh")
-        || object_hash(stored.record())? != object_hash(&current.publication.record)?
-        || primary_due)
+            || object_hash(stored.record())? != object_hash(&current.publication.record)?
+            || primary_due,
+    ))
 }
 
 fn cleanup_ordinary(
@@ -332,9 +354,15 @@ impl AccountRuntime {
         .await
         .map_err(|_| SdkError::PairingCode("PublishTimeout"))
         .and_then(|result| result);
-        let Some(account) = self.state.accounts.get_mut(&self.id) else { return outcome };
+        let Some(account) = self.state.accounts.get_mut(&self.id) else {
+            return outcome.map(|outcome| matches!(outcome, SweepOutcome::Completed(true)));
+        };
         match outcome {
-            Ok(active) => {
+            Ok(SweepOutcome::Deferred) => {
+                account.branch_lease.deferred();
+                Ok(false)
+            }
+            Ok(SweepOutcome::Completed(active)) => {
                 let now = custody::network_now()?;
                 let delay = account
                     .client
@@ -362,8 +390,8 @@ impl AccountRuntime {
         &mut self,
         config: crate::GatewaySessionConfig,
         anchor: String,
-    ) -> Result<bool, SdkError> {
-        let Some(local) = config.custody.clone() else { return Ok(false) };
+    ) -> Result<SweepOutcome, SdkError> {
+        let Some(local) = config.custody.clone() else { return Ok(SweepOutcome::Completed(false)) };
         let response: Option<crate::prekey::SdkDeviceManifestResponse> = tokio::time::timeout(
             STEP,
             crate::prekey::sdk_gateway_get_json(
@@ -373,7 +401,7 @@ impl AccountRuntime {
         )
         .await
         .map_err(|_| SdkError::PairingCode("PublishTimeout"))??;
-        let Some(response) = response else { return Ok(false) };
+        let Some(response) = response else { return Ok(SweepOutcome::Deferred) };
         if response.principal_commitment != anchor {
             return Err(SdkError::PairingCode("HeadChanged"));
         }
@@ -384,15 +412,18 @@ impl AccountRuntime {
         };
         let now = custody::network_now()?;
         let _ = ramflux_crypto::custody::verify_publication(&current, now)?;
-        let drain = if let Some(account) = self.state.accounts.get(&self.id) {
+        let priority = if let Some(account) = self.state.accounts.get(&self.id) {
             publication_priority(account, &local, &current, now)?
         } else {
-            false
+            Some(false)
         };
+        let Some(drain) = priority else { return Ok(SweepOutcome::Deferred) };
         if drain {
             self.drain_authority_refresh().await;
         }
-        let Some(account) = self.state.accounts.get_mut(&self.id) else { return Ok(false) };
+        let Some(account) = self.state.accounts.get_mut(&self.id) else {
+            return Ok(SweepOutcome::Completed(false));
+        };
         let drained = if drain {
             Some(custody::pairing::refresh_owner::DrainedRefreshOwner::after_runtime_drain(
                 account,
@@ -402,9 +433,9 @@ impl AccountRuntime {
         };
         let sweep = Sweep { config, local, current, drained };
         if let Some(result) = self.adopt_native(&sweep)? {
-            return Ok(result);
+            return Ok(SweepOutcome::Completed(result));
         }
-        Box::pin(self.renew_native(sweep)).await
+        Box::pin(self.renew_native(sweep)).await.map(SweepOutcome::Completed)
     }
     fn adopt_native(&mut self, sweep: &Sweep) -> Result<Option<bool>, SdkError> {
         let Sweep { local, current, drained, .. } = sweep;
