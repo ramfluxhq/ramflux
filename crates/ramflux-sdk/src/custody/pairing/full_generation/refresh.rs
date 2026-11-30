@@ -112,3 +112,55 @@ pub(crate) fn preserve(
     }
     Ok(expected)
 }
+
+/// Recheck the actual selected full generation and its completed baseline receipt. Decoding a
+/// manifest alone never creates a completed G; the install and adoption must bind its nonce/root.
+pub(crate) fn validate_handover(
+    root: &Path,
+    target: &Install,
+    adoption: &AdoptionRow,
+    installed: Option<&Install>,
+) -> Result<(), SdkError> {
+    if adoption.full_generation_nonce.is_none() && adoption.full_initial_union_root.is_none() {
+        if has_selected(root, &target.account_id)? {
+            return Err(pending());
+        }
+        return Ok(());
+    }
+    require(root, target, adoption)?;
+    let baseline = installed.ok_or_else(pending)?;
+    if baseline.state != "installed" {
+        return Err(pending());
+    }
+    if baseline.full_transfer.is_some() {
+        super::require_selected_full_generation(root, baseline, &activate::adoption(baseline)?)?;
+    } else {
+        let expected = expected(root, baseline)?;
+        if expected.full_generation_nonce != adoption.full_generation_nonce
+            || expected.full_initial_union_root != adoption.full_initial_union_root
+        {
+            return Err(pending());
+        }
+    }
+    Ok(())
+}
+
+/// Complete B receipt independent of an authority file a legitimate recovery already advanced.
+/// The actual selected manifest, installed owner and actual DB adoption must all agree.
+pub(crate) fn baseline(
+    root: &Path,
+    install: &Install,
+    actual: &AdoptionRow,
+) -> Result<(), SdkError> {
+    if install.state != "installed" {
+        return Err(pending());
+    }
+    if install.full_transfer.is_some() {
+        if activate::adoption(install)? != *actual {
+            return Err(pending());
+        }
+        super::require_selected_full_generation(root, install, actual)
+    } else {
+        require(root, install, actual)
+    }
+}

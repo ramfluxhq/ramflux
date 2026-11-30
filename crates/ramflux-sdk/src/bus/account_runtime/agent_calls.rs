@@ -304,32 +304,19 @@ impl AccountRuntime {
     /// # Errors
     /// Storage or installation errors leave the marker for a retry.
     fn settle_primary_admission(&mut self) -> Result<(), SdkError> {
-        let Some(account) = self.state.accounts.get(&self.id) else {
-            return Err(SdkError::AccountDbNotUnlocked);
-        };
-        let Some(custody) = account.gateway_config.custody.as_ref() else {
-            return Ok(());
-        };
-        let root = custody.account_root.clone();
-        let id = custody.account_id.clone();
-        let vault = std::sync::Arc::clone(&custody.vault);
-        let now = crate::custody::network_now()?;
         let account =
             self.state.accounts.get_mut(&self.id).ok_or(SdkError::AccountDbNotUnlocked)?;
-        let repaired = {
-            let db = account.client.account_db()?;
-            crate::custody::pairing::activate::settle_interrupted_refresh(
-                &root,
-                db,
-                vault.as_ref(),
-                &id,
-                now,
+        let Some(custody) = account.gateway_config.custody.as_ref() else { return Ok(()) };
+        if account.client.account_db()?.authority_refresh_pending()?
+            || crate::custody::pairing::install_store::list_pending(
+                &custody.account_root,
+                &custody.account_id,
             )?
-        };
-        if repaired {
-            let index_root = account.client.account_index()?.root().to_path_buf();
-            account.client.born_v3_account =
-                Some(Box::new(crate::custody::load_account(&index_root, &id, now)?));
+            .iter()
+            .any(|row| row.install_purpose == "authority_refresh")
+        {
+            account.branch_lease.wake();
+            return Err(SdkError::PairingCode("PublicationPending"));
         }
         Ok(())
     }

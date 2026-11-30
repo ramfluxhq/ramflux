@@ -74,3 +74,8 @@ mod component_tests;
 mod prove_tests;
 #[cfg(test)]
 mod tests;
+
+pub(crate) mod branch_renewal;
+pub(crate) mod refresh_owner;
+
+pub(crate) mod lease_wake;

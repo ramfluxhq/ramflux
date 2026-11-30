@@ -210,7 +210,16 @@ pub(crate) fn matches_generation_install(
 }
 fn matches_authority_owners(account: &BornAccount, install: &Install) -> Result<bool, SdkError> {
     Ok(object_hash(account.record())?.as_str() == install.record_hash.as_deref().unwrap_or("")
-        && account.local_account_id() == install.account_id
+        && matches_local_install_owners(account, install)?)
+}
+
+// Local key locators only. A completed DB/generation receipt is still required for refresh;
+// these fields never prove that the installed authority is current for ordinary admission.
+pub(crate) fn matches_local_install_owners(
+    account: &BornAccount,
+    install: &Install,
+) -> Result<bool, SdkError> {
+    Ok(account.local_account_id() == install.account_id
         && account.local_device_id()? == install.recipient_ref.device_id
         && account.record().body.account_anchor == install.account_anchor
         && account.branch_vault_ref() == install.branch_vault_ref

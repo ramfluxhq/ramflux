@@ -86,14 +86,23 @@ pub(super) fn unlock(
     drop(secret);
     // A crash inside a layer head's local installation is repaired before admission, so the
     // pending marker never leaves the account locked out.
-    crate::bus::couriers::layer_publish::repair_on_unlock(
+    let repair = crate::bus::couriers::layer_publish::repair_on_unlock(
         &mut client,
         &root,
         id,
         repair_vault.as_ref(),
-    )?;
-    refresh_after_recovery(&mut client, &root, id, repair_vault.as_ref())?;
-    if !crate::custody::pairing::recipient::ordinary_session_admitted(&client, id)? {
+    );
+    if let Err(error) = repair
+        && !maintenance_only(&client, &root, id, repair_vault.as_ref())?
+    {
+        return Err(error);
+    }
+    if !client.account_db()?.authority_refresh_pending()? {
+        refresh_after_recovery(&mut client, &root, id, repair_vault.as_ref())?;
+    }
+    if !crate::custody::pairing::recipient::ordinary_session_admitted(&client, id)?
+        && !maintenance_only(&client, &root, id, repair_vault.as_ref())?
+    {
         return Err(SdkError::PairingCode("PublicationPending"));
     }
     let native = client.born_v3_account.as_ref().ok_or(SdkError::CustodySetupInvalid)?;
@@ -135,6 +144,28 @@ pub(super) fn unlock(
     admit_native_account(state, id, client, anchor, device, delivery)
 }
 
+fn maintenance_only(
+    client: &RamfluxClient,
+    root: &std::path::Path,
+    id: &str,
+    vault: &dyn crate::custody::PrimaryVault,
+) -> Result<bool, SdkError> {
+    // A staged recipient has data but no native authority to maintain yet.
+    if client.born_v3_account.is_none() {
+        return Ok(false);
+    }
+    let now = crate::custody::network_now()?;
+    let account = crate::custody::load_data_account(root, id, now)?;
+    Ok(crate::custody::pairing::refresh_owner::validate_maintenance_source(
+        root,
+        client.account_db()?,
+        &account,
+        vault,
+        now,
+    )
+    .is_ok())
+}
+
 /// A recovery replaces the device id and vault refs, so the installed marker and adoption row the
 /// account carried before still name the old owners and admission would refuse for good. The
 /// recovered record is the proof: refresh the authority owners from it through the ordinary
@@ -151,6 +182,9 @@ fn refresh_after_recovery(
     let Some(account) = client.born_v3_account.as_ref() else {
         return Ok(());
     };
+    if client.account_db()?.authority_refresh_pending()? {
+        return Ok(());
+    }
     if !account.recovery_publication_pending(root)? {
         return Ok(());
     }

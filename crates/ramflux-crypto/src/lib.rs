@@ -24,9 +24,10 @@ mod group_state;
 mod report_opening;
 mod report_receipt;
 pub use group_state::{
-    GroupChangeRequestInput, GroupStateCreateInput, GroupStateRelation, NativeGroupChangeApply,
-    VerifiedGroupState, accept_group_transfer, advance_group_state, advance_native_group_state,
-    advance_native_group_state_with_order, apply_group_change_request,
+    GroupChangeRequestInput, GroupStateAdvanceInput, GroupStateCreateInput, GroupStateRelation,
+    NativeGroupChangeApply, VerifiedGroupState, accept_group_transfer, advance_group_state,
+    advance_native_group_state, advance_native_group_state_with_order,
+    advance_native_group_state_with_order_at, apply_group_change_request,
     apply_native_group_change_request, apply_native_group_change_request_with_order,
     certify_group_state_actor, certify_native_group_state_actor, change_already_applied,
     create_group_state, create_native_group_state, group_change_request_hash,
