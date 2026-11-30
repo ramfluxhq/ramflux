@@ -67,13 +67,13 @@ crates/ramflux-sdk/src/bus/dispatch/call_bot.rs | hydrate_local_bot_records | 1 
 crates/ramflux-sdk/src/bus/dispatch/call_bot.rs | hydrate_local_bot_records | 2 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/bus/dispatch/call_lease_outcome.rs | apply | 1 | E | excluded=test-support call-state fixture; strict wire decode before response adapter, not production ingress
 crates/ramflux-sdk/src/bus/dispatch/contact.rs | contact_safety_request | 1 | D | admitted-before-persist; stored row is not an ingress decoder
-crates/ramflux-sdk/src/bus/dispatch/contact.rs | dispatch_contact_bus_request | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
-crates/ramflux-sdk/src/bus/dispatch/contact.rs | dispatch_contact_bus_request | 2 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
-crates/ramflux-sdk/src/bus/dispatch/contact.rs | dispatch_contact_bus_request | 3 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
-crates/ramflux-sdk/src/bus/dispatch/contact.rs | dispatch_contact_bus_request | 4 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
-crates/ramflux-sdk/src/bus/dispatch/contact.rs | dispatch_contact_bus_request | 5 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
-crates/ramflux-sdk/src/bus/dispatch/contact.rs | dispatch_contact_bus_request | 6 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
-crates/ramflux-sdk/src/bus/dispatch/contact.rs | dispatch_contact_bus_request | 7 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
+crates/ramflux-sdk/src/bus/dispatch/contact.rs | dispatch_contact_recorded | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
+crates/ramflux-sdk/src/bus/dispatch/contact.rs | dispatch_contact_recorded | 2 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
+crates/ramflux-sdk/src/bus/dispatch/contact.rs | dispatch_contact_recorded | 3 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
+crates/ramflux-sdk/src/bus/dispatch/contact.rs | dispatch_contact_recorded | 4 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
+crates/ramflux-sdk/src/bus/dispatch/contact.rs | dispatch_contact_recorded | 5 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
+crates/ramflux-sdk/src/bus/dispatch/contact.rs | dispatch_contact_recorded | 6 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
+crates/ramflux-sdk/src/bus/dispatch/contact.rs | dispatch_contact_recorded | 7 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/bus/dispatch/contact.rs | dispatch_contact_verify | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/bus/dispatch/contact.rs | provisional_safety | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/bus/dispatch/contact_resolution.rs | parse_selector | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
@@ -438,3 +438,5 @@ crates/ramflux-sdk/src/c_abi/v2/diag.rs | ramflux_v2_diag_init | 2 | E | exclude
 crates/ramflux-sdk/src/c_abi/v2/diag.rs | ramflux_v2_diag_write | 1 | E | excluded=local host diagnostics record, size-capped and validated against the field registry; no message Envelope/Ack/Nack ingress
 crates/ramflux-sdk/src/custody/pairing/refresh_owner.rs | decode | 1 | E | excluded=bounded encrypted device-local repair metadata; candidate authority is independently verified before use
 crates/ramflux-sdk/src/bus/account_runtime/branch_lease.rs | load_status | 1 | E | excluded=bounded device-local retry scheduling metadata; no authority capability or portable payload
+crates/ramflux-sdk/src/prekey/manifest.rs | deserialize | 3 | E | excluded=typed manifest metadata normalization; native signed authority is decoded strictly and verified before use; node work parameters are independently signature-checked before CPU scheduling
+crates/ramflux-sdk/src/prekey/manifest.rs | deserialize | 2 | E | excluded=typed manifest metadata normalization; native signed authority is decoded strictly and verified before use; node work parameters are independently signature-checked before CPU scheduling

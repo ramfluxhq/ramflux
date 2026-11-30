@@ -933,6 +933,7 @@ mod tests {
                 branch_authorized_event_id: format!("device.branch_authorized:{device_id}:1"),
             }],
             send_cost: None,
+            reach: None,
         };
         crate::client::identity_authority::test_support::sign_manifest(&root, &mut manifest, 1)?;
         Ok(manifest)

@@ -473,6 +473,7 @@ fn exercise_custody_ingress(
             source: &source,
         },
         control,
+        None,
         1_760_000_000,
     );
     assert_eq!(
@@ -496,6 +497,7 @@ fn exercise_custody_ingress(
             source: &source,
         },
         valid,
+        None,
         1_760_000_000,
     );
     assert_eq!(result, Err(ramflux_protocol::custody::CustodyRefusal::InvalidInput));

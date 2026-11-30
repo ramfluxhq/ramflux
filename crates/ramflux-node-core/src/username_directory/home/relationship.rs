@@ -19,6 +19,7 @@ pub struct HomeRelationship {
     pub revision: u64,
     pub accepted: Vec<String>,
     pub blocked: Vec<String>,
+    pub decisions: Vec<ramflux_protocol::account_reach::RelationshipDecision>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -51,10 +52,18 @@ impl HomeDirectory {
         expected_revision: u64,
         accepted: &[String],
         blocked: &[String],
+        decisions: &[ramflux_protocol::account_reach::RelationshipDecision],
     ) -> Result<RelationshipCommit> {
         super::super::fixed(owner)?;
         let accepted = normalize(accepted)?;
         let blocked = normalize(blocked)?;
+        require(
+            decisions.len() <= MAX_RELATIONSHIP_ROOTS
+                && decisions
+                    .iter()
+                    .all(ramflux_protocol::account_reach::RelationshipDecision::valid),
+            "relationship_decisions",
+        )?;
         require(accepted.iter().all(|peer| !blocked.contains(peer)), "relationship_overlap")?;
         let _guard = self.publication_guard()?;
         let tx = self.db.begin_write().map_err(storage)?;
@@ -68,6 +77,7 @@ impl HomeDirectory {
             && current.revision == expected_revision.saturating_add(1)
             && current.accepted == accepted
             && current.blocked == blocked
+            && current.decisions == decisions
         {
             return Ok(RelationshipCommit::Stored(current.clone()));
         }
@@ -76,13 +86,50 @@ impl HomeDirectory {
                 revision,
                 accepted: Vec::new(),
                 blocked: Vec::new(),
+                decisions: Vec::new(),
             })));
         }
         let next_revision = expected_revision
             .checked_add(1)
             .ok_or(CheckpointError::Refused("relationship_revision"))?;
-        let next = HomeRelationship { revision: next_revision, accepted, blocked };
+        let mut retained = current.map_or_else(Vec::new, |row| row.decisions);
+        for decision in decisions {
+            if let Some(old) = retained
+                .iter_mut()
+                .find(|old| old.kind == decision.kind && old.root == decision.root)
+            {
+                require(
+                    old.peers == decision.peers || decision.peers.is_empty(),
+                    "relationship_peer_rebinding",
+                )?;
+                if decision.order() > old.order() {
+                    let peers = old.peers.clone();
+                    *old = decision.clone();
+                    if old.peers.is_empty() {
+                        old.peers = peers;
+                    }
+                }
+            } else {
+                require(retained.len() < MAX_RELATIONSHIP_ROOTS, "relationship_decision_bound")?;
+                retained.push(decision.clone());
+            }
+        }
+        retained.sort_by(|a, b| (&a.kind, &a.root).cmp(&(&b.kind, &b.root)));
+        let mut effective: BTreeSet<String> = BTreeSet::new();
+        for decision in &retained {
+            if decision.state == "blocked" {
+                effective.extend(decision.peers.iter().cloned());
+            }
+        }
+        let accepted = accepted.into_iter().filter(|peer| !effective.contains(peer)).collect();
+        let next = HomeRelationship {
+            revision: next_revision,
+            accepted,
+            blocked: effective.into_iter().collect(),
+            decisions: retained,
+        };
         table.insert(storage_key(owner).as_str(), canonical(&next)?.as_slice()).map_err(storage)?;
+        super::open_account_projection::queue(&mut table, owner)?;
         drop(table);
         tx.commit().map_err(storage)?;
         Ok(RelationshipCommit::Stored(next))
@@ -122,6 +169,14 @@ fn decode(bytes: &[u8]) -> Result<HomeRelationship> {
     let row: HomeRelationship = serde_json::from_slice(bytes)?;
     let _ = normalize(&row.accepted)?;
     let _ = normalize(&row.blocked)?;
+    require(
+        row.decisions.len() <= MAX_RELATIONSHIP_ROOTS
+            && row
+                .decisions
+                .iter()
+                .all(ramflux_protocol::account_reach::RelationshipDecision::valid),
+        "relationship_decisions",
+    )?;
     Ok(row)
 }
 

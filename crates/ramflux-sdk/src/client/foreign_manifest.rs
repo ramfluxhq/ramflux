@@ -97,7 +97,7 @@ impl RamfluxClient {
         fetch_sender_manifest(gateway, origin, root).await
     }
 
-    fn remember_source_home(
+    pub(crate) fn remember_source_home(
         &self,
         root: &str,
         home: &str,

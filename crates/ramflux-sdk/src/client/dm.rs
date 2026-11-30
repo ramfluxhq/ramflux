@@ -183,13 +183,12 @@ impl RamfluxClient {
         Ok((id, entry))
     }
 
-    pub(crate) async fn send_open_text_via_gateway(
+    pub(crate) async fn seal_open_text_via_gateway(
         &self,
         engine: &mut impl GatewaySessionAccess,
         mut message: GatewayDirectMessage,
         text: &str,
-        job: crate::send_cost_job::OpenCostJob,
-    ) -> Result<GatewayInboxEntry, SdkError> {
+    ) -> Result<(GatewayDirectMessage, ramflux_protocol::Envelope), SdkError> {
         let content = ramflux_protocol::message::Content {
             value: Some(ramflux_protocol::message::content::Value::Message(
                 ramflux_protocol::message::Message { text: text.to_owned(), ..Default::default() },
@@ -198,14 +197,11 @@ impl RamfluxClient {
         message.ttl = self.content_ttl()?;
         self.resolve_message_recipient(engine.config(), &mut message).await?;
         let prepared = self.prepare_authored_content(&mut message, None, &content)?;
-        self.send_plaintext_direct_message_via_gateway_inner(
-            engine,
-            message,
-            &prepared.wire,
-            crate::client::routed::Route::direct(),
-            Some(job),
-        )
-        .await
+        let sealed = self.seal_open_message(engine, &message, &prepared.wire).await?;
+        let envelope =
+            gateway_envelope_from_sealed(&engine.sealing_config()?, &mut message, sealed, None)?;
+        self.project_authored_message(&message, &prepared.wire, &message.encrypted_body)?;
+        Ok((message, envelope))
     }
 
     pub(crate) async fn send_plaintext_direct_message_without_franking(

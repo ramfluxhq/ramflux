@@ -550,6 +550,27 @@ impl RamfluxClient {
         if route.kind == Kind::Direct {
             Box::pin(self.ensure_contact_request_before_direct(engine, message)).await?;
         }
+        self.seal_admitted_routed(engine, message, body, route).await
+    }
+
+    pub(crate) async fn seal_open_message(
+        &self,
+        engine: &mut impl GatewaySessionAccess,
+        message: &GatewayDirectMessage,
+        body: &[u8],
+    ) -> Result<SealedRouted, SdkError> {
+        // Only the verified username/reply outbox calls this. Destination reach/work admission
+        // remains mandatory; opening a conversation does not manufacture contact consent.
+        self.seal_admitted_routed(engine, message, body, Route::direct()).await
+    }
+
+    async fn seal_admitted_routed(
+        &self,
+        engine: &mut impl GatewaySessionAccess,
+        message: &GatewayDirectMessage,
+        body: &[u8],
+        route: Route,
+    ) -> Result<SealedRouted, SdkError> {
         let recipient = Self::qualified_recipient(message)?;
         // Only user content (a direct send) forces a fresh authority fetch; pair resets and
         // other control sends keep the cached-authority gate of their existing authorization.

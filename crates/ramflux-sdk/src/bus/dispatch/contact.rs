@@ -11,12 +11,33 @@ pub(crate) async fn dispatch_contact_bus_request(
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let account_id = request_account_id(request)?;
     let pin = state.config.username_directory.clone();
+    if let Some(pin) = &state.config.username_directory {
+        crate::username_directory::validate_center(pin)?;
+        local_bus_account(state, account_id)?
+            .client
+            .account_db()?
+            .persist_actor_state("reach/center", pin)?;
+    }
+
     let response = dispatch_contact_recorded(request, state).await?;
-    if mirrors_relationship(request.method.as_str())
-        && let Some(pin) = pin.as_ref()
+    if matches!(
+        request.method.as_str(),
+        "contact.accept"
+            | "contact.add"
+            | "contact.card.import"
+            | "contact.remove"
+            | "contact.reject"
+            | "contact.block"
+            | "contact.unblock"
+            | "contact.decline"
+            | "contact.requests.decline"
+    ) && let Some(pin) = pin.as_ref()
     {
-        let account = local_bus_account(state, account_id)?;
-        crate::bus::username_directory::relationship::report(account, pin).await?;
+        crate::bus::username_directory::relationship::report(
+            local_bus_account(state, account_id)?,
+            pin,
+        )
+        .await?;
     }
     Ok(response)
 }
@@ -121,21 +142,6 @@ async fn dispatch_contact_recorded(
         }
         other => Err(SdkError::LocalBus(format!("unsupported local bus method: {other}"))),
     }
-}
-
-fn mirrors_relationship(method: &str) -> bool {
-    matches!(
-        method,
-        "contact.accept"
-            | "contact.add"
-            | "contact.card.import"
-            | "contact.remove"
-            | "contact.reject"
-            | "contact.block"
-            | "contact.unblock"
-            | "contact.decline"
-            | "contact.requests.decline"
-    )
 }
 
 fn contact_safety_request(

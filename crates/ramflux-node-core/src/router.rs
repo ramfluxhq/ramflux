@@ -457,29 +457,56 @@ impl RouterCore {
         send_cost: Option<&ramflux_protocol::send_cost::SendCost>,
         now: u64,
     ) -> Result<Option<&'static str>, NodeCoreError> {
-        let keys = {
+        let recipient = {
             let control = lock_unpoisoned(&self.control);
-            control
-                .mvp1_identities
-                .identity_keys_for_target_delivery_id(&envelope.target_delivery_id)
-        };
-        let mut matched = None;
-        for key in &keys {
-            if let Some(policy) = store.open_account_policy(key)? {
-                matched = Some((key.clone(), policy));
-                break;
+            let registry = &control.mvp1_identities;
+            let Some(device) = registry.resolve_device_selector(&envelope.target_delivery_id)
+            else {
+                return Ok(Some("recipient_policy_unavailable"));
+            };
+            let Some((_, authority)) = registry.custody_authority(device.root_commitment(), now)?
+            else {
+                return Ok(Some("recipient_policy_unavailable"));
+            };
+            let certificate = authority
+                .envelope()
+                .body
+                .devices
+                .iter()
+                .find(|entry| entry.device_id == device.device_id());
+            let Some(certificate) = certificate else {
+                return Ok(Some("recipient_policy_unavailable"));
+            };
+            let reference = ramflux_protocol::custody::DeviceRef {
+                account_anchor: device.root_commitment().to_owned(),
+                device_id: device.device_id().to_owned(),
+                device_epoch: certificate.device_epoch,
+            };
+            if authority.authorize(&reference, "message", now).is_err() {
+                return Ok(Some("recipient_policy_unavailable"));
             }
-        }
-        let Some((recipient, policy)) = matched else {
-            return Ok(None);
+            device.root_commitment().to_owned()
+        };
+        let Some(policy) = store.open_account_policy(&recipient)? else {
+            return Ok(Some("recipient_policy_unavailable"));
         };
         let work_ok =
             send_cost.map(|cost| self.send_cost_accepts(envelope, cost, source, &recipient, now));
         let ids = [source.root_commitment(), envelope.source_principal_id.as_str()];
-        Ok(match crate::open_account::decide(&policy, &ids, &recipient, work_ok) {
-            crate::open_account::OpenAdmit::Pass => None,
-            crate::open_account::OpenAdmit::Refuse(code) => Some(code),
-        })
+        Ok(
+            match crate::open_account::decide(
+                &policy,
+                &ids,
+                &recipient,
+                work_ok,
+                ramflux_crypto::send_cost::sealed_envelope_preimage(envelope)
+                    .map_err(|error| NodeCoreError::InvalidConfiguration(error.to_string()))?
+                    .len(),
+            ) {
+                crate::open_account::OpenAdmit::Pass => None,
+                crate::open_account::OpenAdmit::Refuse(code) => Some(code),
+            },
+        )
     }
 
     fn send_cost_accepts(

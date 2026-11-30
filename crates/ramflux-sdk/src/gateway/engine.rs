@@ -68,7 +68,7 @@ impl GatewaySessionClientTransport {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct GatewayDirectMessage {
     pub conversation_id: String,
     pub message_id: String,

@@ -77,6 +77,7 @@ mod native_safety;
 #[cfg(test)]
 pub(crate) mod native_test_support;
 pub mod object;
+mod open_conversations;
 mod own_contact;
 pub(crate) mod own_device_copy;
 mod own_device_group_pins;

@@ -65,11 +65,17 @@ fn conversation(
     let db = client.account_db()?;
     let viewer = client.read_device_identity()?;
     let mut value = db.client_conversation_metadata(id, viewer.as_ref())?;
-    for field in ["kind", "title", "participants", "group_id", "direct_route"] {
+    for field in ["kind", "title", "participants", "group_id", "direct_route", "open_send"] {
         value[field] = saved.get(field).cloned().unwrap_or(Value::Null);
     }
     value["self_principal_id"] = own.get("principal_id").cloned().unwrap_or(Value::Null);
     attach_direct_peer(client, db, &mut value)?;
+    if let Some(placement) = client.conversation_placement(id)? {
+        value["placement"] = json!(placement);
+        value["request_id"] = json!(id);
+        value["can_reply"] = json!(true);
+        value["can_accept"] = json!(client.open_conversation_can_accept(id)?);
+    }
     if let Some(group) = value.get("group_id").and_then(Value::as_str) {
         let routes = super::super::group_delivery::directory(client, group)?;
         let mut participants = std::collections::BTreeSet::new();

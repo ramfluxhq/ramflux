@@ -15,6 +15,9 @@ pub const SEND_COST_PARAMS: &str = "ramflux.send_cost.params.v1";
 pub const SEND_COST_BASE_BITS: u8 = 20;
 /// How long a published parameter set stays acceptable.
 pub const SEND_COST_LIFETIME_SECS: u64 = 3600;
+/// Largest unaccepted closed-account envelope; the SDK still authenticates its content.
+pub const CLOSED_STRANGER_MAX_BYTES: usize = 262_144;
+
 /// Largest canonical sealed envelope the size adjustment will price.
 pub const SEND_COST_MAX_ENVELOPE_BYTES: usize = 1024 * 1024;
 

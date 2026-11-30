@@ -92,6 +92,7 @@ pub(crate) fn start(
         .build()?;
     ramflux_node_core::spawn_service_worker("username-home-coordinator", move |shutdown| {
         runtime.block_on(async move {
+            let projection = tokio::spawn(owner.clone().reconcile_open_accounts(shutdown.clone()));
             let renew = Arc::clone(&owner);
             let cancel = shutdown.clone();
             let heartbeat = tokio::spawn(async move {
@@ -100,6 +101,8 @@ pub(crate) fn start(
             if let Err(error) = owner.coordinator.clone().run(shutdown).await {
                 tracing::error!(%error, "username home reconciliation stopped");
             }
+            projection.abort();
+            let _ = projection.await;
             heartbeat.abort();
             let _ = heartbeat.await;
         });
@@ -169,6 +172,7 @@ impl HomeService {
         self.directory.enrol(root)?;
         match call.request.action {
             action @ (w::NativeUsernameAction::ReplyAuthorize { .. }
+            | w::NativeUsernameAction::ReplyDelete { .. }
             | w::NativeUsernameAction::ReachGet
             | w::NativeUsernameAction::ReachSet { .. }
             | w::NativeUsernameAction::RelationshipReport { .. }) => {

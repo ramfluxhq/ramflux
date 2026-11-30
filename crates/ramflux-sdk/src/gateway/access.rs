@@ -104,7 +104,17 @@ pub trait GatewaySessionAccess: Send + sealed::ClassifiedSubmit {
         send_cost: Option<ramflux_protocol::send_cost::SendCost>,
         target_node: Option<String>,
     ) -> GatewayCallFuture<'_, GatewayInboxEntry> {
-        let _ = (send_cost, target_node);
+        if send_cost.is_some() || target_node.is_some() {
+            return Box::pin(async {
+                Err(SdkError::LocalBusRefused {
+                    code: "send_cost_transport_unsupported".into(),
+                    message: "session cannot carry addressed sender work".into(),
+                    body: Box::new(
+                        serde_json::json!({"reason_code":"send_cost_transport_unsupported"}),
+                    ),
+                })
+            });
+        }
         self.submit_envelope(envelope)
     }
     /// # Errors
@@ -244,6 +254,22 @@ impl GatewaySessionAccess for GatewaySessionEngine {
         envelope: ramflux_protocol::Envelope,
     ) -> GatewayCallFuture<'_, GatewayInboxEntry> {
         Box::pin(GatewaySessionEngine::submit_envelope(self, envelope))
+    }
+    fn submit_envelope_with_cost(
+        &mut self,
+        envelope: ramflux_protocol::Envelope,
+        send_cost: Option<ramflux_protocol::send_cost::SendCost>,
+        target_node: Option<String>,
+    ) -> GatewayCallFuture<'_, GatewayInboxEntry> {
+        Box::pin(async move {
+            let mut extras = super::engine::CallSubmitExtras::from_intent(None);
+            extras.send_cost = send_cost;
+            extras.target_node = target_node;
+            match self.submit_envelope_classified_with_intent(envelope, extras).await? {
+                Ok(entry) => Ok(entry),
+                Err(refusal) => Err(SdkError::GatewaySessionRejected(refusal.reason().to_owned())),
+            }
+        })
     }
     fn submit_ephemeral(
         &mut self,

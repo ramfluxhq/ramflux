@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Span Brain
 
 //! Ordered writer preparation and application; only owned public input crosses network waits.
-mod open_messages;
+pub(crate) mod open_messages;
 mod reach;
 mod recovery;
 pub(crate) mod relationship;
@@ -38,6 +38,7 @@ pub(super) struct Prepared {
     purpose: Purpose,
 }
 enum Purpose {
+    Relationship { generation: u64 },
     Reply { input: open_messages::Reply },
     Reach { set: bool },
     Resolve { name: String, nonce: String, add: bool, start: Option<open_messages::Start> },
@@ -73,6 +74,7 @@ pub(super) fn prepare(
     let pin =
         state.config.username_directory.clone().ok_or(w::DirectoryCode::DirectoryUnavailable)?;
     directory::validate_center(&pin)?;
+    account.client.account_db()?.persist_actor_state("reach/center", &pin)?;
     let gateway = account.sealing_config()?;
     let root = account.principal_commitment.clone();
     let (action, purpose) = match request.method.as_str() {
@@ -178,6 +180,7 @@ pub(super) async fn apply(
     let db = account.client.account_db()?;
     let now = crate::custody::network_now()?;
     match prepared.purpose {
+        Purpose::Relationship { generation } => relationship::apply(account, result, generation),
         Purpose::Reach { .. } => {
             let outcome = crate::account_reach::apply(db, &result);
             if outcome.is_ok()
@@ -187,25 +190,15 @@ pub(super) async fn apply(
             }
             outcome.map(local_bus_ok)
         }
-        Purpose::Reply { input } => open_messages::reply(account, input, result),
+        Purpose::Reply { input } => {
+            crate::reach_grants::refresh(&account.client, &prepared.gateway, &prepared.pin).await?;
+            open_messages::reply(account, input, result)
+        }
         Purpose::Resolve { name, nonce, add, start } => {
             let resolved =
                 directory::observe_resolution(db, result, &prepared.pin, &name, &nonce, now)?;
             if let Some(input) = start {
-                let queued = open_messages::start(account, &resolved, input)?;
-                let message_id = queued
-                    .response_body
-                    .get("message_id")
-                    .and_then(serde_json::Value::as_str)
-                    .ok_or(w::DirectoryCode::DirectoryUnavailable)?
-                    .to_owned();
-                open_messages::deliver(account, &resolved, &message_id).await?;
-                Ok(local_bus_ok(serde_json::json!({
-                    "conversation_id": queued.response_body["conversation_id"],
-                    "message_id": message_id,
-                    "placement": queued.response_body["placement"],
-                    "state": "submitted",
-                })))
+                open_messages::start(account, &resolved, input)
             } else if add {
                 super::dispatch::contact_resolution::add_username(state, id, &resolved).await
             } else {

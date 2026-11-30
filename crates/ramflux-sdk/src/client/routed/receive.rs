@@ -87,6 +87,10 @@ impl RamfluxClient {
         entry: &GatewayInboxEntry,
         prepared: Option<crate::prekey::SdkDeviceManifestResponse>,
     ) -> Result<crate::prekey::SdkDeviceManifestResponse, SdkError> {
+        let reference = self.inbound_device_reference(entry)?;
+        if let Some((peer, _)) = ramflux_protocol::parse_qualified_device_id(&reference)? {
+            Box::pin(crate::reach_grants::refresh_before_receive(self, config, &peer)).await?;
+        }
         if let Some(candidate) = prepared {
             self.confirm_contact_candidate_manifest(entry, &candidate)?;
             return Ok(candidate);
@@ -118,6 +122,11 @@ impl RamfluxClient {
         entry: &GatewayInboxEntry,
         native_prepared: bool,
     ) -> Result<Opened, SdkError> {
+        let reference = self.inbound_device_reference(entry)?;
+        if let Some((peer, _)) = ramflux_protocol::parse_qualified_device_id(&reference)? {
+            Box::pin(crate::reach_grants::refresh_before_receive(self, engine.config(), &peer))
+                .await?;
+        }
         let mut opened = if native_prepared {
             self.require_pair_device_active(
                 &self.local_device_identity(&engine.config().device_id)?,
@@ -612,26 +621,7 @@ impl RamfluxClient {
         manifest: &crate::prekey::SdkDeviceManifestResponse,
         local: &str,
     ) -> Result<Delivery, SdkError> {
-        // Candidate authentication supplies receipt scope without resurrecting requester caches.
-        let source =
-            Self::device_identity_from_manifest(manifest, &entry.envelope.source_device_id)?;
-        let packet = decode(&entry.envelope)?;
-        if packet.source_principal_commitment.as_deref() != Some(source.root_commitment()) {
-            return Err(invalid("contact receipt root mismatch"));
-        }
-        let device = manifest
-            .devices
-            .iter()
-            .find(|d| d.device_id == entry.envelope.source_device_id)
-            .ok_or_else(|| invalid("contact receipt device missing"))?;
-        super::verify_sender_record(
-            entry,
-            &serde_json::json!({
-                "principal_id": manifest.principal_id,
-                "signing_public_key": device.branch_public_key
-            }),
-        )?;
-        let receipt = super::committed::committed_key(&source, &entry.envelope.envelope_id)?;
+        let receipt = Self::contact_bootstrap_receipt(entry, manifest)?;
         if let Some(committed) = self.account_db()?.load_actor_state::<Committed>(&receipt)? {
             if committed.entry.envelope.payload_hash != entry.envelope.payload_hash {
                 return Err(invalid("contact envelope id reused with another payload"));
@@ -669,6 +659,11 @@ impl RamfluxClient {
                 call_control: false,
                 pair_reply: None,
             });
+        }
+        if let Some(delivery) =
+            self.commit_open_message_bootstrap(&opened, entry, manifest, &receipt)?
+        {
+            return Ok(delivery);
         }
         if first_seen {
             // A requester's root comes from the network, never from an imported card.
@@ -857,6 +852,125 @@ impl RamfluxClient {
         tx.project_message(|| self.persist_routed_projection(context))
     }
 
+    fn contact_bootstrap_receipt(
+        entry: &GatewayInboxEntry,
+        manifest: &crate::prekey::SdkDeviceManifestResponse,
+    ) -> Result<String, SdkError> {
+        // Candidate authentication supplies receipt scope without resurrecting requester caches.
+        let source =
+            Self::device_identity_from_manifest(manifest, &entry.envelope.source_device_id)?;
+        let packet = decode(&entry.envelope)?;
+        if packet.source_principal_commitment.as_deref() != Some(source.root_commitment()) {
+            return Err(invalid("contact receipt root mismatch"));
+        }
+        let device = manifest
+            .devices
+            .iter()
+            .find(|d| d.device_id == entry.envelope.source_device_id)
+            .ok_or_else(|| invalid("contact receipt device missing"))?;
+        super::verify_sender_record(
+            entry,
+            &serde_json::json!({
+                "principal_id": manifest.principal_id,
+                "signing_public_key": device.branch_public_key
+            }),
+        )?;
+        super::committed::committed_key(&source, &entry.envelope.envelope_id)
+    }
+
+    fn commit_open_message_bootstrap(
+        &self,
+        opened: &Opened,
+        entry: &GatewayInboxEntry,
+        manifest: &crate::prekey::SdkDeviceManifestResponse,
+        receipt: &str,
+    ) -> Result<Option<Delivery>, SdkError> {
+        let root = manifest.principal_commitment.as_str();
+        if opened.routing.kind == Kind::Direct
+            && self.open_direct_allowed(root, &opened.routing.conversation_id)?
+        {
+            let (_, content) = Self::decode_generated_inner(&opened.body)?;
+            if !matches!(content.value, Some(ramflux_protocol::message::content::Value::Message(ref value)) if value.media.is_empty() && value.sealed_group.is_none())
+            {
+                return Err(invalid(
+                    "open conversation bootstrap requires an authenticated text Message",
+                ));
+            }
+            self.confirm_routed_context(&opened.routing, entry)?;
+            self.remember_open_conversation(
+                root,
+                &manifest.principal_id,
+                &opened.routing.conversation_id,
+            )?;
+            let (plaintext, _, _) = self.persist_routed_projection(Commit {
+                opened,
+                entry,
+                body: &opened.body,
+                metadata: None,
+                membership: None,
+                shared_group: None,
+                local_target: None,
+                slots: &[],
+                references: Vec::new(),
+                receipt,
+                consume_erased: false,
+                contact_held: false,
+            })?;
+            let plaintext = plaintext.map(|body| crate::GatewayPlaintextDelivery {
+                entry: entry.clone(),
+                conversation_id: opened.routing.conversation_id.clone(),
+                message_id: opened.routing.message_id.clone(),
+                sender_id: entry.envelope.source_device_id.clone(),
+                plaintext_body_base64: ramflux_protocol::encode_base64url(&body),
+                attachments: Vec::new(),
+            });
+            return Ok(Some(Delivery {
+                routing: Some(opened.routing.clone()),
+                plaintext,
+                call_control: false,
+                pair_reply: None,
+            }));
+        }
+        Ok(None)
+    }
+
+    fn pending_direct_projection(
+        &self,
+        opened: &Opened,
+        entry: &GatewayInboxEntry,
+    ) -> Result<bool, SdkError> {
+        let source = self.authenticated_device_identity(HeadUse::NewAuthorization, entry)?;
+        let open_direct = opened.routing.kind == Kind::Direct
+            && self
+                .open_direct_allowed(source.root_commitment(), &opened.routing.conversation_id)?;
+        if open_direct {
+            self.remember_open_conversation(
+                source.root_commitment(),
+                &entry.envelope.source_principal_id,
+                &opened.routing.conversation_id,
+            )?;
+        }
+        if opened.routing.kind == Kind::Direct
+            && !open_direct
+            && self.friend_rejection_reason(source.root_commitment())?.is_none()
+            && !self.pending_contact_root(source.root_commitment())?
+            && !self.accepted_contact_source(
+                source.root_commitment(),
+                &entry.envelope.source_principal_id,
+            )?
+        {
+            return Err(invalid("direct message requires current root consent at commit"));
+        }
+        let pending = opened.routing.kind == Kind::Direct
+            && !open_direct
+            && self.pending_contact_root(source.root_commitment())?
+            && !self.accepted_contact_source(
+                source.root_commitment(),
+                &entry.envelope.source_principal_id,
+            )?;
+        Ok(pending)
+    }
+
     fn persist_routed_projection(&self, context: Commit<'_>) -> Result<RoutedW1Persist, SdkError> {
         let Commit {
             opened,
@@ -890,23 +1004,7 @@ impl RamfluxClient {
                 key,
             )?;
         }
-        let source = self.authenticated_device_identity(HeadUse::NewAuthorization, entry)?;
-        if opened.routing.kind == Kind::Direct
-            && self.friend_rejection_reason(source.root_commitment())?.is_none()
-            && !self.pending_contact_root(source.root_commitment())?
-            && !self.accepted_contact_source(
-                source.root_commitment(),
-                &entry.envelope.source_principal_id,
-            )?
-        {
-            return Err(invalid("direct message requires current root consent at commit"));
-        }
-        let pending = opened.routing.kind == Kind::Direct
-            && self.pending_contact_root(source.root_commitment())?
-            && !self.accepted_contact_source(
-                source.root_commitment(),
-                &entry.envelope.source_principal_id,
-            )?;
+        let pending = self.pending_direct_projection(opened, entry)?;
         let plaintext = if pending {
             self.hold_contact_routed_message(&opened.routing, entry, body, metadata, references)?;
             None

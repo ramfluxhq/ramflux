@@ -164,7 +164,9 @@ fn handle_itest_directory_request(
         ("GET", path) if is_identity_manifest_path(path) => {
             let response = handle_mvp1_device_manifest_fetch(path, router.state(), router.store())?;
             let value = match response {
-                Some(response) => with_send_cost(router.state(), serde_json::to_value(response)?),
+                Some(response) => {
+                    with_send_cost(router.state(), router.store(), serde_json::to_value(response)?)?
+                }
                 None => serde_json::Value::Null,
             };
             ramflux_node_core::write_itest_json_response(stream, "200 OK", &value)?;
@@ -1018,7 +1020,7 @@ fn handle_mesh_device_lookup(
 
         ("GET", path) if path.starts_with("/mvp1/prekey/") => {
             handle_mvp1_prekey_fetch(path, state, router.store())
-                .and_then(|r| Ok(with_send_cost(state, serde_json::to_value(r)?)))
+                .and_then(|r| with_send_cost(state, router.store(), serde_json::to_value(r)?))
         }
         ("GET", path) if path.starts_with("/mvp1/device-auth-key/") => {
             handle_mvp1_device_auth_key_fetch(path, state)
@@ -1118,7 +1120,9 @@ fn handle_mesh_general_value(
         ("GET", path) if is_identity_manifest_path(path) => {
             let response = handle_mvp1_device_manifest_fetch(path, router.state(), router.store())?;
             let value = match response {
-                Some(response) => with_send_cost(router.state(), serde_json::to_value(response)?),
+                Some(response) => {
+                    with_send_cost(router.state(), router.store(), serde_json::to_value(response)?)?
+                }
                 None => serde_json::Value::Null,
             };
             Ok(MeshResponse::json("200 OK", serde_json::to_vec(&value)?))
@@ -1503,19 +1507,29 @@ fn handle_mvp1_device_revoke(
 
 fn with_send_cost(
     state: &ramflux_node_core::RouterCore,
+    store: &ramflux_node_core::RouterRedbStore,
     mut value: serde_json::Value,
-) -> serde_json::Value {
-    let Some(params) = state.current_send_cost_parameters(ramflux_node_core::now_unix_seconds())
-    else {
-        return value;
-    };
-    let Ok(encoded) = serde_json::to_value(params) else {
-        return value;
-    };
+) -> anyhow::Result<serde_json::Value> {
+    let root = value
+        .pointer("/publication/record/body/account_anchor")
+        .or_else(|| value.get("principal_commitment"))
+        .and_then(serde_json::Value::as_str);
+    let reach = root
+        .map(|root| store.open_account_policy(root))
+        .transpose()?
+        .flatten()
+        .and_then(|policy| policy.reach);
     if let Some(object) = value.as_object_mut() {
-        object.insert("send_cost".to_owned(), encoded);
+        if let Some(params) =
+            state.current_send_cost_parameters(ramflux_node_core::now_unix_seconds())
+        {
+            object.insert("send_cost".to_owned(), serde_json::to_value(params)?);
+        }
+        if let Some(reach) = reach {
+            object.insert("reach".to_owned(), serde_json::to_value(reach)?);
+        }
     }
-    value
+    Ok(value)
 }
 
 fn handle_mvp1_prekey_publish(

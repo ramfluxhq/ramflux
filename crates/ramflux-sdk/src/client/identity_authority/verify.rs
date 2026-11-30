@@ -112,6 +112,8 @@ pub(crate) fn ready_manifest(
                 // The native projection rebuilds the manifest; the fetch-start instant belongs
                 // to the network observation and must survive it.
                 ready.fetched_after = fetched_after;
+                ready.send_cost.clone_from(&manifest.send_cost);
+                ready.reach.clone_from(&manifest.reach);
                 return ready;
             }
         }

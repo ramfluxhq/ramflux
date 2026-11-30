@@ -50,10 +50,7 @@ fn queue(client: &RamfluxClient) -> Result<Vec<Intent>, SdkError> {
                         != if intent.kind == Decision::Accept { "accepted" } else { "declined" }
             })
         };
-        if intent.expires_at <= now
-            || closed
-            || (intent.kind != Decision::Request && intent.attempts >= 8)
-        {
+        if intent.expires_at <= now || closed {
             db.remove_actor_state(&key(&intent))?;
         } else {
             retained.push(intent);
@@ -63,7 +60,7 @@ fn queue(client: &RamfluxClient) -> Result<Vec<Intent>, SdkError> {
 }
 fn claim_send_attempt(intent: &mut Intent, now: i64) {
     if intent.attempts < 8 {
-        intent.attempts += 1;
+        intent.attempts = intent.attempts.saturating_add(1).min(8);
     }
     intent.next_at = now.saturating_add((1_i64 << intent.attempts).min(60));
 }
@@ -74,7 +71,7 @@ fn enqueue(client: &RamfluxClient, intent: &Intent) -> Result<(), SdkError> {
     if db.actor_state_exists(&id)? {
         return Ok(());
     }
-    if pending.iter().filter(|row| row.attempts < 8).count() >= 128
+    if pending.len() >= 128
         || pending.iter().filter(|row| row.peer_root == intent.peer_root).count() >= 4
     {
         return Err(SdkError::InboundPending("contact delivery capacity exhausted".into()));
@@ -417,12 +414,6 @@ pub(crate) async fn flush(account: &mut LocalBusAccountState) -> Result<usize, S
             account.client.account_db()?.remove_actor_state(&id)?;
             continue;
         }
-        if intent.attempts >= 8 {
-            if intent.kind != Decision::Request {
-                account.client.account_db()?.remove_actor_state(&id)?;
-            }
-            continue;
-        }
         if intent.next_at > now {
             continue;
         }
@@ -430,7 +421,7 @@ pub(crate) async fn flush(account: &mut LocalBusAccountState) -> Result<usize, S
             continue;
         }
         attempted += 1;
-        intent.attempts += 1;
+        intent.attempts = intent.attempts.saturating_add(1).min(8);
         intent.next_at = now.saturating_add((1_i64 << intent.attempts).min(60));
         account.client.account_db()?.persist_actor_state(&id, &intent)?;
         let mut engine = account.session_client().await?;
@@ -467,7 +458,6 @@ pub(in crate::client) async fn deliver(
         own.root_commitment(),
     )
     .await?;
-    let home = crate::client::recipient_home::foreign_target(client, &intent.peer_root)?;
     let peer = client.peer_device_manifest(engine.config(), &intent.peer_root).await?;
     client.persist_fetched_identity_directory(&own_manifest)?;
     client.persist_fetched_identity_directory(&peer)?;
@@ -482,90 +472,81 @@ pub(in crate::client) async fn deliver(
     if peer.devices.len() > 64 {
         return Err(invalid("contact request device fanout exceeds budget"));
     }
-    let mut sent = 0;
-    let mut complete = !peer.devices.is_empty();
-    for device in peer.devices {
-        let recipient = (intent.peer_root.clone(), device.device_id.clone());
-        if intent.delivered.contains(&recipient) {
-            if intent.kind != Decision::Request {
-                continue;
-            }
-            let identity = client.device_identity_for_root(&intent.peer_root, &device.device_id)?;
-            if client.account_db()?.contact_request_delivered(
-                &intent.request_id,
-                &identity,
-                &material_hash(client, &identity)?,
-            )? {
-                continue;
-            }
-            intent.delivered.remove(&recipient);
+    let complete = !peer.devices.is_empty()
+        && peer.devices.iter().all(|device| {
+            intent.delivered.contains(&(intent.peer_root.clone(), device.device_id.clone()))
+        });
+    if complete {
+        return Ok((0, true));
+    }
+    crate::bus::username_directory::open_messages::enqueue_control(
+        client,
+        crate::bus::username_directory::open_messages::ControlSend {
+            source_key: key(intent),
+            request_id: intent.request_id.clone(),
+            request: intent.kind == Decision::Request,
+            peer_root: intent.peer_root.clone(),
+            principal_id: peer.principal_id,
+            conversation_id: conversation(&intent.requester_root, &intent.target_root)?,
+            body: bytes.to_vec(),
+            expires_at: intent.expires_at,
+        },
+    )?;
+    Ok((0, false))
+}
+
+impl RamfluxClient {
+    pub(crate) fn contact_control_live(&self, source: &str) -> Result<bool, SdkError> {
+        let Some(intent) = self.account_db()?.load_actor_state::<Intent>(source)? else {
+            return Ok(false);
+        };
+        let direction = if intent.kind == Decision::Request { "outbound" } else { "inbound" };
+        let state = match intent.kind {
+            Decision::Request => "pending",
+            Decision::Accept => "accepted",
+            Decision::Decline => "declined",
+        };
+        Ok(intent.expires_at > now_unix_timestamp()
+            && self
+                .account_db()?
+                .contact_request(&intent.peer_root, direction)?
+                .is_some_and(|row| row.request_id == intent.request_id && row.state == state))
+    }
+    pub(crate) fn contact_control_material(
+        &self,
+        root: &str,
+        device: &str,
+    ) -> Result<String, SdkError> {
+        material_hash(self, &self.device_identity_for_root(root, device)?)
+    }
+    pub(crate) fn contact_control_submitted(
+        &self,
+        source: &str,
+        root: &str,
+        device: &str,
+        material: &str,
+    ) -> Result<(), SdkError> {
+        let db = self.account_db()?;
+        let Some(mut intent) = db.load_actor_state::<Intent>(source)? else {
+            return Ok(());
+        };
+        if intent.peer_root != root {
+            return Err(SdkError::LocalBusPermissionDenied);
         }
-        let result = send_one(client, engine, intent, &device, &bytes, home.as_deref()).await;
-        if let Err(error) = result {
-            complete = false;
-            tracing::debug!(%error,"contact control recipient deferred");
-        } else {
+        db.write_transaction(|| {
             if intent.kind == Decision::Request {
-                let identity =
-                    client.device_identity_for_root(&intent.peer_root, &device.device_id)?;
-                client.account_db()?.mark_contact_request_delivered(
+                db.mark_contact_request_delivered(
                     &intent.request_id,
-                    &identity,
-                    &material_hash(client, &identity)?,
+                    &self.device_identity_for_root(root, device)?,
+                    material,
                     now_unix_timestamp(),
                 )?;
             }
-            intent.delivered.insert(recipient);
-            client.account_db()?.persist_actor_state(&key(intent), intent)?;
-            sent += 1;
-        }
+            intent.delivered.insert((root.into(), device.into()));
+            db.persist_actor_state(source, &intent)?;
+            Ok(())
+        })
     }
-    Ok((sent, complete))
-}
-async fn send_one(
-    client: &RamfluxClient,
-    engine: &mut impl GatewaySessionAccess,
-    intent: &Intent,
-    device: &crate::prekey::SdkDeviceManifestEntry,
-    body: &[u8],
-    target_node: Option<&str>,
-) -> Result<(), SdkError> {
-    let id =
-        format!("contact_{}", ramflux_protocol::encode_base64url(ramflux_crypto::random_32()?));
-    let mut message = GatewayDirectMessage {
-        conversation_id: conversation(&intent.requester_root, &intent.target_root)?,
-        message_id: super::generated::message_id(body, &id)?,
-        envelope_id: id,
-        source_principal_id: engine.config().principal_id.clone(),
-        sender_id: engine.config().device_id.clone(),
-        recipient_device_id: Some(device.device_id.clone()),
-        recipient_principal_commitment: Some(intent.peer_root.clone()),
-        target_delivery_id: device.target_delivery_id.clone(),
-        encrypted_body: Vec::new(),
-        created_at: now_unix_timestamp(),
-        ttl: client.content_ttl()?.min(
-            u32::try_from(intent.expires_at.saturating_sub(now_unix_timestamp()).clamp(1, TTL))
-                .map_err(|_| invalid("contact carrier lifetime is invalid"))?,
-        ),
-    };
-    let sealed = client
-        .seal_routed_as(engine, &message, body, crate::client::routed::Route::control())
-        .await?;
-    // Control carrier; no Direct report payload.
-    let envelope = crate::dm::gateway_generated_envelope_from_sealed(
-        &engine.sealing_config()?,
-        &mut message,
-        sealed,
-    )?;
-    if let Some(target) = target_node {
-        let submitted = engine.submit_classified_to(envelope, Some(target.to_owned())).await?;
-        if let Err(refusal) = submitted {
-            return Err(SdkError::GatewaySessionRejected(refusal.reason().to_owned()));
-        }
-        return Ok(());
-    }
-    engine.submit_envelope(envelope).await?;
-    Ok(())
 }
 
 pub(crate) fn status(client: &RamfluxClient, root: &str) -> Result<&'static str, SdkError> {

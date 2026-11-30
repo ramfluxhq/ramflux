@@ -10,6 +10,17 @@ const TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("open_account_p
 const MAX_BYTES: usize = 512 * 1024;
 
 impl RouterRedbStore {
+    /// Hold through the final inbox commit so an acknowledged restrictive publication fences allocation.
+    /// # Errors
+    /// Refuses poisoned admission state.
+    pub fn open_account_admission(
+        &self,
+    ) -> Result<std::sync::RwLockReadGuard<'_, ()>, NodeCoreError> {
+        self.open_account_gate
+            .read()
+            .map_err(|_| NodeCoreError::Redb("open account admission lock".into()))
+    }
+
     /// # Errors
     /// Returns a storage error, or refuses a corrupt row.
     pub fn open_account_policy(
@@ -40,7 +51,11 @@ impl RouterRedbStore {
         owner: &str,
         policy: &OpenAccountPolicy,
     ) -> Result<(), NodeCoreError> {
-        if owner.is_empty() || owner.len() > 128 {
+        let _admission = self
+            .open_account_gate
+            .write()
+            .map_err(|_| NodeCoreError::Redb("open account publication lock".into()))?;
+        if owner.is_empty() || owner.len() > 128 || policy.revision == 0 {
             return Err(NodeCoreError::Redb("open account owner".into()));
         }
         let bytes =
@@ -53,6 +68,22 @@ impl RouterRedbStore {
         {
             let mut table =
                 write.open_table(TABLE).map_err(|error| NodeCoreError::Redb(error.to_string()))?;
+            if let Some(old) =
+                table.get(owner).map_err(|error| NodeCoreError::Redb(error.to_string()))?
+            {
+                let old: OpenAccountPolicy = serde_json::from_slice(old.value())
+                    .map_err(|error| NodeCoreError::Redb(error.to_string()))?;
+                if old.revision > policy.revision {
+                    return Ok(());
+                }
+                if old.revision == policy.revision {
+                    return if &old == policy {
+                        Ok(())
+                    } else {
+                        Err(NodeCoreError::Redb("open account revision equivocation".into()))
+                    };
+                }
+            }
             table
                 .insert(owner, bytes.as_slice())
                 .map_err(|error| NodeCoreError::Redb(error.to_string()))?;
@@ -60,4 +91,21 @@ impl RouterRedbStore {
         write.commit().map_err(|error| NodeCoreError::Redb(error.to_string()))?;
         Ok(())
     }
+}
+
+/// Native publication and its initial closed policy share one durable transaction.
+pub(super) fn initialize(tx: &redb::WriteTransaction, owner: &str) -> Result<(), NodeCoreError> {
+    let mut table = tx.open_table(TABLE).map_err(|error| NodeCoreError::Redb(error.to_string()))?;
+    if table.get(owner).map_err(|error| NodeCoreError::Redb(error.to_string()))?.is_some() {
+        return Ok(());
+    }
+    let row = OpenAccountPolicy {
+        mode: Some(ramflux_protocol::account_reach::ReachMode::ContactsOnly),
+        ..Default::default()
+    };
+    let bytes = serde_json::to_vec(&row).map_err(|error| NodeCoreError::Redb(error.to_string()))?;
+    table
+        .insert(owner, bytes.as_slice())
+        .map_err(|error| NodeCoreError::Redb(error.to_string()))?;
+    Ok(())
 }

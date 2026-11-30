@@ -36,15 +36,10 @@ pub(crate) fn submit(
     store: &RouterRedbStore,
     credentials: DeliveryAuthority<'_>,
     envelope: ramflux_protocol::Envelope,
+    send_cost: Option<&ramflux_protocol::send_cost::SendCost>,
     now: u64,
 ) -> Result<CustodyServerFrame, CustodyRefusal> {
-    ramflux_protocol::ephemeral::require_durable(&envelope)
-        .map_err(|_| CustodyRefusal::InvalidInput)?;
-    crate::check_entry_bound(&envelope).map_err(|error| match error {
-        crate::NodeCoreError::PayloadTooLarge => CustodyRefusal::PayloadTooLarge,
-        _ => CustodyRefusal::InvalidInput,
-    })?;
-    candidate_size_preflight(&envelope)?;
+    preflight(&envelope)?;
     let DeliveryAuthority { source, .. } = credentials;
     verify_sender(credentials, &envelope, now)?;
     let lease = acquire_submission(router, store, &envelope, now)?;
@@ -90,6 +85,8 @@ pub(crate) fn submit(
     router
         .prepare_publication_target(store, &envelope.target_delivery_id)
         .map_err(|_| CustodyRefusal::PersistenceUnavailable)?;
+    let _policy_admission =
+        acquire_open_admission(router, store, source, &envelope, send_cost, now)?;
     let replay = envelope_replay_tuple_key(source, &envelope);
     let expiry = envelope
         .created_at
@@ -139,6 +136,31 @@ pub(crate) fn submit(
     Ok(CustodyServerFrame::Submitted { envelope_id: id, outcome: status.into() })
 }
 
+fn acquire_open_admission<'a>(
+    router: &RouterCore,
+    store: &'a RouterRedbStore,
+    source: &RootQualifiedDeviceRef,
+    envelope: &ramflux_protocol::Envelope,
+    send_cost: Option<&ramflux_protocol::send_cost::SendCost>,
+    now: u64,
+) -> Result<std::sync::RwLockReadGuard<'a, ()>, CustodyRefusal> {
+    let admission =
+        store.open_account_admission().map_err(|_| CustodyRefusal::PersistenceUnavailable)?;
+    if let Some(reason) = router
+        .open_account_refusal(store, source, envelope, send_cost, now)
+        .map_err(|_| CustodyRefusal::PersistenceUnavailable)?
+    {
+        return Err(match reason {
+            "recipient_blocked" => CustodyRefusal::RecipientBlocked,
+            "reach_closed" => CustodyRefusal::ReachClosed,
+            "send_cost_required" => CustodyRefusal::SendCostRequired,
+            "send_cost_rejected" => CustodyRefusal::SendCostRejected,
+            _ => CustodyRefusal::RecipientPolicyUnavailable,
+        });
+    }
+    Ok(admission)
+}
+
 fn verify_sender(
     credentials: DeliveryAuthority<'_>,
     envelope: &ramflux_protocol::Envelope,
@@ -182,4 +204,14 @@ fn acquire_submission(
         }
         Err(_) => Err(CustodyRefusal::PersistenceUnavailable),
     }
+}
+
+fn preflight(envelope: &ramflux_protocol::Envelope) -> Result<(), CustodyRefusal> {
+    ramflux_protocol::ephemeral::require_durable(envelope)
+        .map_err(|_| CustodyRefusal::InvalidInput)?;
+    crate::check_entry_bound(envelope).map_err(|error| match error {
+        crate::NodeCoreError::PayloadTooLarge => CustodyRefusal::PayloadTooLarge,
+        _ => CustodyRefusal::InvalidInput,
+    })?;
+    candidate_size_preflight(envelope)
 }

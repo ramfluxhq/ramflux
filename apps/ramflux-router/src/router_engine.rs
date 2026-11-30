@@ -344,6 +344,7 @@ fn prepare_submission(
         Ok(replay) => replay,
         Err(done) => return Ok(done),
     };
+    let _policy_admission = store.open_account_admission()?;
     if let Some(code) = state.open_account_refusal(
         store,
         &source,

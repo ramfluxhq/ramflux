@@ -13,7 +13,9 @@ use std::collections::BTreeSet;
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpenAccountPolicy {
+    pub revision: u64,
     pub mode: Option<ReachMode>,
+    pub reach: Option<ramflux_protocol::account_reach::ReachRecord>,
     pub accepted: BTreeSet<String>,
     pub blocked: BTreeSet<String>,
     pub reply: BTreeSet<String>,
@@ -39,6 +41,7 @@ pub fn decide(
     sender_ids: &[&str],
     recipient_root: &str,
     work_ok: Option<bool>,
+    envelope_bytes: usize,
 ) -> OpenAdmit {
     if sender_ids.iter().any(|id| policy.blocked.contains(*id)) {
         return OpenAdmit::Refuse(RECIPIENT_BLOCKED);
@@ -48,13 +51,18 @@ pub fn decide(
     {
         return OpenAdmit::Pass;
     }
-    match policy.mode {
-        None => OpenAdmit::Pass,
-        Some(ReachMode::ContactsOnly) => OpenAdmit::Refuse(REACH_CLOSED),
-        Some(ReachMode::Open) => match work_ok {
-            None => OpenAdmit::Refuse(SEND_COST_REQUIRED),
-            Some(false) => OpenAdmit::Refuse(SEND_COST_REJECTED),
-            Some(true) => OpenAdmit::Pass,
-        },
+    if policy.mode.is_none() {
+        return OpenAdmit::Refuse("recipient_policy_unavailable");
     }
+    match work_ok {
+        None => return OpenAdmit::Refuse(SEND_COST_REQUIRED),
+        Some(false) => return OpenAdmit::Refuse(SEND_COST_REJECTED),
+        Some(true) => {}
+    }
+    if policy.mode == Some(ReachMode::ContactsOnly)
+        && envelope_bytes > ramflux_protocol::send_cost::CLOSED_STRANGER_MAX_BYTES
+    {
+        return OpenAdmit::Refuse(REACH_CLOSED);
+    }
+    OpenAdmit::Pass
 }

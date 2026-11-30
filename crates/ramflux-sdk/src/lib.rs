@@ -90,6 +90,7 @@ mod account_reach;
 mod contact_card;
 mod contact_card_native;
 mod contact_identity;
+mod reach_grants;
 mod relationship_projection;
 mod send_cost_job;
 pub use contact_card::{
