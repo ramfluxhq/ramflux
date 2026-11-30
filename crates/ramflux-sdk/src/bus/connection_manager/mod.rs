@@ -23,6 +23,8 @@ mod client;
 pub(crate) use client::SessionClient;
 pub(crate) mod session_host;
 pub(crate) mod subscriptions;
+#[cfg(test)]
+pub(crate) mod test_work;
 mod worker;
 
 use super::runtime_limits::{CALL_QUEUE, RuntimeTimeouts};
@@ -336,6 +338,8 @@ pub(crate) struct SessionContext {
     pub generation: u64,
     pub cancel: watch::Receiver<bool>,
     connection: ConnectionHandle,
+    #[cfg(test)]
+    test_account_work: Option<mpsc::Sender<AccountWork>>,
 }
 
 impl SessionContext {
@@ -353,8 +357,10 @@ impl SessionContext {
         anchor: Option<(String, String)>,
         manifest: Option<crate::SdkDeviceManifestResponse>,
     ) -> Result<(), SdkError> {
-        let sender =
-            self.connection.shared.account_work.as_ref().ok_or(SdkError::NetworkingPending)?;
+        let sender = self.connection.shared.account_work.as_ref();
+        #[cfg(test)]
+        let sender = self.test_account_work.as_ref().or(sender);
+        let sender = sender.ok_or(SdkError::NetworkingPending)?;
         let (reply, response) = oneshot::channel();
         sender
             .send(AccountWork::EnsureDm {
@@ -488,7 +494,18 @@ impl ConnectionHandle {
             generation: self.generation(),
             cancel: self.stop.subscribe(),
             connection: self.clone(),
+            test_account_work: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_context_with_work(
+        &self,
+        writer: mpsc::Sender<AccountWork>,
+    ) -> SessionContext {
+        let mut context = self.test_context();
+        context.test_account_work = Some(writer);
+        context
     }
 
     #[must_use]

@@ -528,8 +528,9 @@ pub(crate) async fn test_flush(account: &mut LocalBusAccountState) -> Result<usi
         handle.stop().await;
     }
     account.ensure_gateway_live().await?;
-    let context = account.connection.as_ref().ok_or_else(stopped)?.test_context();
     let (writer, mut checkpoints) = mpsc::channel(2);
+    let context =
+        account.connection.as_ref().ok_or_else(stopped)?.test_context_with_work(writer.clone());
     let courier = run(context, writer);
     tokio::pin!(courier);
     let mut sent = 0;
@@ -559,7 +560,8 @@ pub(crate) async fn test_flush(account: &mut LocalBusAccountState) -> Result<usi
                     }
                     work @ ReceiptWork::Seal { .. } => apply(account, work),
                 },
-                _ => return Err(stopped()),
+                Some(work) => crate::bus::connection_manager::test_work::apply(account, work).await?,
+                None => return Err(stopped()),
             }
         }
     }

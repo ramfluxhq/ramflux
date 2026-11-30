@@ -53,6 +53,8 @@ impl Children {
             generation: handle.generation(),
             cancel,
             connection: handle.clone(),
+            #[cfg(test)]
+            test_account_work: None,
         };
         self.running.insert(name, tokio::spawn(factory(context)));
     }

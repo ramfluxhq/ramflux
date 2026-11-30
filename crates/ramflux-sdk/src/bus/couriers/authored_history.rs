@@ -53,9 +53,12 @@ pub(crate) async fn drive_once(
     }
     let client = account.session_client().await?;
     account.apply_session_metadata(client);
-    let context =
-        account.connection.as_ref().ok_or(SdkError::GatewaySessionNotEstablished)?.test_context();
     let (sender, mut work) = tokio::sync::mpsc::channel(2);
+    let context = account
+        .connection
+        .as_ref()
+        .ok_or(SdkError::GatewaySessionNotEstablished)?
+        .test_context_with_work(sender.clone());
     let writer = Writer::new(sender, context.generation);
     let future = pass(context, writer);
     tokio::pin!(future);
@@ -63,10 +66,11 @@ pub(crate) async fn drive_once(
         tokio::select! {
             result = &mut future => return result,
             work = work.recv() => {
-                let Some(crate::bus::connection_manager::AccountWork::Courier(checkpoint)) = work else {
-                    return Err(SdkError::GatewaySessionNotEstablished);
-                };
-                checkpoint.apply(account);
+                match work {
+                    Some(crate::bus::connection_manager::AccountWork::Courier(checkpoint)) => checkpoint.apply(account),
+                    Some(work) => crate::bus::connection_manager::test_work::apply(account, work).await?,
+                    None => return Err(SdkError::GatewaySessionNotEstablished),
+                }
             }
         }
     }
