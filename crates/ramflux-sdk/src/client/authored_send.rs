@@ -194,6 +194,35 @@ impl RamfluxClient {
         Ok((operation, transport))
     }
 
+    /// The generated message id stored for this send, if `prepare_authored_content` has
+    /// allocated one. `client_message_id` is the id the send used before allocation.
+    ///
+    /// # Errors
+    /// Returns identity or storage errors. A missing alias is `Ok(None)`.
+    pub(crate) fn allocated_message_id(
+        &self,
+        conversation_id: &str,
+        group: Option<&str>,
+        client_message_id: &str,
+    ) -> Result<Option<String>, SdkError> {
+        let own = self.owned_device_identity()?;
+        let message = crate::gateway::engine::GatewayDirectMessage {
+            conversation_id: conversation_id.to_owned(),
+            message_id: client_message_id.to_owned(),
+            envelope_id: String::new(),
+            source_principal_id: String::new(),
+            sender_id: String::new(),
+            recipient_device_id: None,
+            recipient_principal_commitment: None,
+            target_delivery_id: String::new(),
+            encrypted_body: Vec::new(),
+            created_at: 0,
+            ttl: 0,
+        };
+        let (operation, _) = self.authored_operation_keys(&message, group, &own)?;
+        Ok(self.account_db()?.load_actor_state(&operation)?)
+    }
+
     pub(crate) fn ensure_authored_direct_context(
         &self,
         message: &GatewayDirectMessage,

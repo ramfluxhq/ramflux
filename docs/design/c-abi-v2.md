@@ -500,6 +500,25 @@ send stays parked after the app connection closes; the client replays
 private intent is deleted on completion, when cancel retires every prepare,
 or at expiry, which is not earlier than the prepare 24 hour hard limit.
 
+`conversation.send.status` reads that operation without replaying it. Body is
+`{operation_id}`. The response is
+`{phase, delivered, effects, cancelled, message_id, attachments}`.
+`phase` is `uncommitted`, `committed`, `granted`, `admitted`, `delivering`,
+`cleaning`, `completed`, or `failed`. `uncommitted`, `committed`, `granted`,
+and `admitted` apply while the journal is before `Delivering`. `delivering` is
+that journal phase when no target is `submitted` and no prepare is fenced or
+`cleaning`. `delivered` is `true` when a target is `submitted` and the allocated
+message id exists and no prepare is fenced, `false` when that id was never
+allocated or any prepare is fenced, and `null` when delivery is unknown.
+`message_id` is the id `prepare_authored_content` stored at
+`message-send/operation/<hash>`, or null if that alias was never written.
+`cancelled` stays readable and does not hide the record. Each attachment is
+`{index, prepare_state}` in `prepare_ids` order; `prepare_state` is the prepare
+row's `phase_name`, or null when the row is absent. An unknown operation is `not_found` (TargetNotFound). A
+journal that is not the current receipt shape is `send_receipt_shape`. The call
+does not touch the gateway, retry the send, or write the journal or prepare
+store. It uses the same account-header app-lock fence as `conversation.send`.
+
 `message.submit` is disabled in v2 by default (PermissionDenied=12 before admission).
 Trusted diagnostic hosts can open with `allow_raw_messages:true`; its generated
 capability is `raw_message`. Native product clients use `conversation.send`.
@@ -538,6 +557,10 @@ inside the encrypted message, before any `attachment.import.*` body fetch.
 Thumbnail bytes count toward the encoded message size before upload; a valid
 thumbnail can still produce `manifest_too_large` for an oversized message.
 Then `conversation.send` the `{prepare_id}` values.
+`attachment.prepare.cancel` takes `{prepare_id, generation, expected_phase?}`.
+`expected_phase` is optional and is a `phase_name` string. When it is present and
+the row is in a different phase, the call returns `phase_changed` with `current`
+set to that phase and does not write. A row already `cleaning` stays `cleaning`.
 
 Import the peer's bytes with `attachment.import.begin`
 `{message_id, index, operation_id}`, poll `attachment.import.status`

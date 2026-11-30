@@ -24,6 +24,7 @@ pub(crate) async fn dispatch_message_bus_request(
         }
         "conversation.send" => Box::pin(super::conversation_send::send(request, state)).await,
         "conversation.send.pending" => super::conversation_send_pending::pending(request, state),
+        "conversation.send.status" => super::conversation_send_status::status(request, state),
         "message.submit" => Box::pin(dispatch_message_submit_request(request, state)).await,
         "message.receive" => dispatch_message_receive_request(request, state, connection).await,
         "message.ack" => dispatch_message_ack_request(request, state).await,
