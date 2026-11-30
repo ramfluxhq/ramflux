@@ -1368,11 +1368,13 @@ async fn finish_establish<K: MlsKv>(
         SubmitOutcome::RateLimited { retry_after } if row.flag == DmSubmitFlag::Create => {
             Ok(EstablishOutcome::RateLimited { retry_after })
         }
+        SubmitOutcome::RateLimited { retry_after } => {
+            lost_or_adopted(access, mls, store, scope, row, now, Some(retry_after)).await
+        }
         SubmitOutcome::GroupTaken
         | SubmitOutcome::ScopeTaken { .. }
-        | SubmitOutcome::Replaced { .. }
-        | SubmitOutcome::RateLimited { .. } => {
-            lost_or_adopted(access, mls, store, scope, row, now).await
+        | SubmitOutcome::Replaced { .. } => {
+            lost_or_adopted(access, mls, store, scope, row, now, None).await
         }
         SubmitOutcome::Refused(code) => {
             abandon_establish(mls, store, &scope.conversation_id, &row.group_id)?;
@@ -1396,6 +1398,7 @@ async fn lost_or_adopted<K: MlsKv>(
     scope: &Scope,
     row: &EstablishRow,
     now: u64,
+    limited: Option<u64>,
 ) -> Result<EstablishOutcome, SdkError> {
     let named = status(access, scope).await?;
     match keep_stage(&named, &row.group_id) {
@@ -1415,9 +1418,29 @@ async fn lost_or_adopted<K: MlsKv>(
             })
         }
         StageKeep::Delete => {
+            if let Some(retry_after) = limited_missing_group(mls, &named, limited)? {
+                // The refused recovery did not restore this device's lost head. Keep
+                // its staged bytes; a matching status above still adopts a lost reply.
+                return Ok(EstablishOutcome::RateLimited { retry_after });
+            }
             abandon_establish(mls, store, &scope.conversation_id, &row.group_id)?;
             Ok(EstablishOutcome::LostRace(reconcile(access, mls, store, scope, now).await?))
         }
+    }
+}
+
+fn limited_missing_group<K: MlsKv>(
+    mls: &Mls<K>,
+    named: &StatusOutcome,
+    limited: Option<u64>,
+) -> Result<Option<u64>, SdkError> {
+    let (Some(retry_after), StatusOutcome::Group { group_id, .. }) = (limited, named) else {
+        return Ok(None);
+    };
+    match mls.status(group_id) {
+        Ok(_) => Ok(None),
+        Err(MlsError::NotFound(_)) => Ok(Some(retry_after)),
+        Err(error) => Err(error.into()),
     }
 }
 
