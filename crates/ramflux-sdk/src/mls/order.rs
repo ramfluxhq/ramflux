@@ -981,7 +981,16 @@ pub(crate) async fn catch_up<K: MlsKv>(
             if entry.log_seq <= state.log_seq {
                 return Err(unexpected("since (log position went backwards)"));
             }
-            let result = apply_entry(mls, &mut state, local_epoch, entry)?;
+            let mut result = apply_entry(mls, &mut state, local_epoch, entry)?;
+            if matches!(result.applied, Applied::Failed) {
+                let Some(retried) =
+                    refetch_failed_entry(access, mls, &mut state, local_epoch, entry).await?
+                else {
+                    store.put(&scope.conversation_id, &state)?;
+                    return Ok(CatchUpOutcome::NotYetAvailable);
+                };
+                result = retried;
+            }
             match result.own {
                 Some(OwnMark::Merged) => {
                     own = OwnResolution::Merged { log_seq: entry.log_seq };
@@ -999,12 +1008,6 @@ pub(crate) async fn catch_up<K: MlsKv>(
                     return Ok(CatchUpOutcome::Removed);
                 }
                 Applied::Failed => {
-                    #[cfg(feature = "itest-mls-debug")]
-                    crate::bus::dispatch::debug_mls::observe::failed_entry(
-                        mls,
-                        &state.group_id,
-                        state.log_seq,
-                    );
                     store.put(&scope.conversation_id, &state)?;
                     return Ok(CatchUpOutcome::Forked);
                 }
@@ -1017,6 +1020,29 @@ pub(crate) async fn catch_up<K: MlsKv>(
         }
     }
     Ok(CatchUpOutcome::Current { log_seq: state.log_seq, own })
+}
+
+/// Refetch one failed ordered entry before declaring the scope forked.
+async fn refetch_failed_entry<K: MlsKv>(
+    access: &mut impl MlsFrameAccess,
+    mls: &Mls<K>,
+    state: &mut ConvState,
+    local_epoch: u64,
+    entry: &DmCommitEntry,
+) -> Result<Option<ApplyResult>, SdkError> {
+    #[cfg(feature = "itest-mls-debug")]
+    crate::bus::dispatch::debug_mls::observe::failed_entry(mls, &state.group_id, state.log_seq);
+    let request =
+        DmOrderOp::Since(DmSince { group_id: state.group_id.clone(), log_seq: state.log_seq });
+    let Some(reply) = call(access, request).await? else { return Ok(None) };
+    let DmOrderReply::Commits { entries, .. } = reply else {
+        return Err(unexpected("failed-entry refetch"));
+    };
+    let retried = entries
+        .iter()
+        .find(|candidate| candidate.log_seq == entry.log_seq)
+        .ok_or_else(|| unexpected("failed entry absent from refetch"))?;
+    apply_entry(mls, state, local_epoch, retried).map(Some)
 }
 
 /// What `status` said.

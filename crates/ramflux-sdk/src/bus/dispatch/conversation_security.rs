@@ -525,7 +525,14 @@ pub(crate) fn schedule_observed_devices(
             else {
                 continue;
             };
-            missing |= !runtime.mls().status(&state.group_id)?.members.iter().any(|member| {
+            let status = match runtime.mls().status(&state.group_id) {
+                Ok(status) => status,
+                // Public authority can be refreshed while an admitted scope is recovering.
+                // ReEstablish supplies its complete roster; an Add needs a live local group.
+                Err(ramflux_mls::MlsError::NotFound(_)) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            missing |= !status.members.iter().any(|member| {
                 member.root_commitment.as_deref() == Some(body.account_anchor.as_str())
                     && member.device_id.as_deref() == Some(device_id.as_str())
             });
@@ -711,7 +718,7 @@ async fn welcome_peers(
                 let expected_count = match joined.kind {
                     ramflux_mls::GroupKind::Own => 1,
                     ramflux_mls::GroupKind::Dm => 2,
-                    _ => return Err(not_member("welcome")),
+                    ramflux_mls::GroupKind::Group => return Err(not_member("welcome")),
                 };
                 if roots.len() != expected_count || !roots.contains(&own) || !roots.contains(sender)
                 {
