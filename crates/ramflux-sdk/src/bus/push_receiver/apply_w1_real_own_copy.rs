@@ -80,8 +80,8 @@ pub(super) async fn open(
     Box::pin(build(activate)).await.map_err(|error| SdkError::LocalBus(format!("test: {error}")))
 }
 
-/// A native account holding a real peer-authored message whose sender root it has never
-/// fetched: the peer's manifest is returned, not cached, so the receive must fetch it.
+/// A native account holding a real peer-authored message without cached sender authority
+/// at receive time. MLS setup uses verified directories before that cache is removed.
 pub(super) async fn open_peer_authored(
     activate: fn(&AccountDb, &str) -> Result<(), SdkError>,
 ) -> Result<(LocalBusAccountState, ReceiveEntry, crate::SdkDeviceManifestResponse), SdkError> {
@@ -107,9 +107,10 @@ async fn build_peer_authored(
         &own.principal_commitment,
         &remote.principal_commitment,
     )?;
-    // Only the peer knows both directories; the receiver has an accepted relationship and the
-    // pair session, but no cached authority for the sender's root.
+    // A real MLS join first verifies both directories. Clear the receiver's forwardable
+    // authority only after sealing, so the receive still has to fetch the sender's head.
     peer.client.persist_observed_identity_directory_now(&own)?;
+    source.client.persist_observed_identity_directory_now(&remote)?;
     for local in [&source, &peer] {
         local.client.account_db()?.establish_friend_link(
             "test-friend",
@@ -147,6 +148,20 @@ async fn build_peer_authored(
             b"peer authored for the manifest wait",
         )
         .await?;
+    let db = source.client.account_db()?;
+    db.remove_actor_state(&format!("identity/custody/{}", remote.principal_commitment))?;
+    db.remove_actor_state(&format!("identity/manifest-root/{}", remote.principal_commitment))?;
+    db.remove_actor_state("identity/manifest/peer")?;
+    assert!(
+        source
+            .client
+            .current_custody_authority(
+                &remote.principal_commitment,
+                crate::custody::network_now()?
+            )?
+            .is_none(),
+        "the receive fixture must not retain the sender authority established during MLS setup",
+    );
     let mut config = source.gateway_config.clone();
     config.tcp_gateway_addr = Some("127.0.0.1:1".parse()?);
     let mut engine = crate::GatewaySessionEngine::with_test_transport(config, Box::new(Quiet));
