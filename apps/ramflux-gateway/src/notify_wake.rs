@@ -12,8 +12,8 @@ use ramflux_node_core::{
     WakeDedupTerminal,
 };
 use ramflux_protocol::{
-    MESSAGE_MAX_LIFETIME_SECONDS, NOTIFY_WAKE_AUDIENCE, WakeAction, WakeClass, WakeSignatureAlg,
-    WakeV2, effective_expiry, wake_request_digest,
+    CLEAR_MAX_LIFETIME_SECONDS, MESSAGE_MAX_LIFETIME_SECONDS, NOTIFY_WAKE_AUDIENCE, WakeAction,
+    WakeClass, WakeSignatureAlg, WakeV2, effective_expiry, wake_request_digest,
 };
 
 pub(crate) struct OfflineWakeInput<'a> {
@@ -45,6 +45,14 @@ pub(crate) fn signed_offline_wake(
     )?;
     let (class, created_at, expires_at, digest) = match grant {
         CallGrant::Silent => return Ok(None),
+        CallGrant::Message
+            if ramflux_protocol::message::wake_eligibility::clears(&input.envelope.ext) =>
+        {
+            let Some(expires_at) = clear_deadline(input) else {
+                return Ok(None);
+            };
+            (WakeClass::Clear, source_created_at(input.envelope)?, expires_at, None)
+        }
         CallGrant::Message
             if ramflux_protocol::message::wake_eligibility::suppressed(&input.envelope.ext) =>
         {
@@ -224,6 +232,17 @@ fn finish_call_wake(
 fn source_expires(input: &OfflineWakeInput<'_>) -> Option<u64> {
     let created_at = u64::try_from(input.envelope.created_at).ok()?;
     created_at.checked_add(u64::from(input.envelope.ttl))
+}
+
+fn clear_deadline(input: &OfflineWakeInput<'_>) -> Option<u64> {
+    let created_at = u64::try_from(input.envelope.created_at).ok()?;
+    let source_expires = source_expires(input)?;
+    if created_at >= source_expires {
+        return None;
+    }
+    let signed = effective_expiry(source_expires, input.now, WakeClass::Clear)
+        .min(created_at.saturating_add(CLEAR_MAX_LIFETIME_SECONDS));
+    (created_at < signed && signed <= source_expires).then_some(signed)
 }
 
 fn message_deadline(input: &OfflineWakeInput<'_>) -> Option<u64> {

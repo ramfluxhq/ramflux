@@ -24,6 +24,9 @@ const NETWORK_CHUNK: u32 = 524_288;
 const GRANTS: &str = "grants.json";
 const MEDIA: &str = "media.bin";
 const INNER: &str = "inner.bin";
+// Match the account retirement association budget; historical grants can outnumber
+// the 64 current media entries after roster changes during an interrupted wrap.
+const MAX_GRANT_RECORDS: usize = 4096;
 
 pub(crate) struct WrapInput<'a> {
     pub store: &'a Store,
@@ -50,7 +53,10 @@ pub(crate) struct Wrapped {
 /// # Errors
 /// Returns a stable refusal when a grant, the Inner, or the group frame does not fit.
 pub(crate) fn wrap(input: &WrapInput<'_>) -> Result<Wrapped, Refusal> {
+    // A dropped async waiter must not let a second wrapper overwrite the first plan.
+    let _wrap = wrap_lock(input.store, &input.row.prepare_id)?;
     let mut grants = load(input.store, &input.row.prepare_id)?;
+    live(input)?;
     if let Ok(stored) = input.store.read_named(&input.row.prepare_id, MEDIA) {
         input.store.read_named(&input.row.prepare_id, INNER)?;
         let media = ramflux_protocol::message::MediaRef::decode(stored.as_slice())
@@ -58,10 +64,17 @@ pub(crate) fn wrap(input: &WrapInput<'_>) -> Result<Wrapped, Refusal> {
         let excluded = grants.into_iter().filter(|grant| grant.excluded).collect();
         return Ok(Wrapped { media, excluded });
     }
-    let (file_key, object_id) = input.store.open_secret(input.row)?;
-    plan(input, &mut grants, object_id)?;
-    save(input.store, &input.row.prepare_id, &grants)?;
+    let (file_key, _) = {
+        let _guard = input.store.lock_row(&input.row.prepare_id)?;
+        live(input)?;
+        let secret = input.store.open_secret(input.row)?;
+        plan(input, &mut grants, secret.1)?;
+        // Cancel sees either this entire durable plan or a fence that prevents the plan.
+        save(input.store, &input.row.prepare_id, &grants)?;
+        secret
+    };
     for index in 0..grants.len() {
+        live(input)?;
         if grants.get(index).ok_or(Refusal::new(CODE_SEAL_FAILED))?.excluded {
             continue;
         }
@@ -96,19 +109,45 @@ pub(crate) fn wrap(input: &WrapInput<'_>) -> Result<Wrapped, Refusal> {
     {
         return Err(Refusal::new(CODE_MANIFEST_TOO_LARGE));
     }
-    input.store.write_named(&input.row.prepare_id, MEDIA, &prost_media.encode_to_vec())?;
-    input.store.write_named(&input.row.prepare_id, INNER, &inner)?;
+    {
+        let _guard = input.store.lock_row(&input.row.prepare_id)?;
+        live(input)?;
+        input.store.write_named(&input.row.prepare_id, MEDIA, &prost_media.encode_to_vec())?;
+        input.store.write_named(&input.row.prepare_id, INNER, &inner)?;
+    }
     let excluded = grants.into_iter().filter(|grant| grant.excluded).collect();
     Ok(Wrapped { media: prost_media, excluded })
+}
+
+fn wrap_lock(store: &Store, prepare: &str) -> Result<std::fs::File, Refusal> {
+    let file =
+        crate::platform::fs::open_owner_only_no_follow(&store.dir(prepare).join("wrap.lock"))
+            .map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+    crate::platform::fs::try_lock_exclusive(&file)
+        .map_err(|_| Refusal::new(super::codes::CODE_UPLOAD_REJECTED))?;
+    Ok(file)
+}
+
+fn live(input: &WrapInput<'_>) -> Result<(), Refusal> {
+    let row = input.store.load(&input.row.prepare_id)?;
+    super::retire::barrier_prepare(&row, input.row.generation)
 }
 
 /// The grants this prepare has recorded, registered or not.
 /// # Errors
 /// Returns `seal_failed` when the file is unreadable.
 pub(crate) fn load(store: &Store, prepare_id: &str) -> Result<Vec<GrantRecord>, Refusal> {
-    match store.read_named(prepare_id, GRANTS) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| Refusal::new(CODE_SEAL_FAILED)),
-        Err(_) => Ok(Vec::new()),
+    match std::fs::read(store.dir(prepare_id).join(GRANTS)) {
+        Ok(bytes) => {
+            let grants: Vec<GrantRecord> =
+                serde_json::from_slice(&bytes).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+            if grants.len() > MAX_GRANT_RECORDS {
+                return Err(Refusal::new(CODE_LAYOUT_INVALID));
+            }
+            Ok(grants)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(_) => Err(Refusal::new(CODE_SEAL_FAILED)),
     }
 }
 
@@ -146,6 +185,9 @@ fn plan(
     for target in input.targets {
         if grants.iter().any(|grant| same_device(grant, target)) {
             continue;
+        }
+        if grants.len() >= MAX_GRANT_RECORDS {
+            return Err(Refusal::new(super::codes::CODE_RECIPIENT_LIMIT));
         }
         grants.push(new_grant(input, target, object_id)?);
     }

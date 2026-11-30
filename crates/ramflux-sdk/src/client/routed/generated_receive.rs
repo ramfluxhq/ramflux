@@ -358,6 +358,11 @@ impl RamfluxClient {
             self.apply_generated_metadata_control_once(entry, identity, bytes, || {
                 crate::mls::group::receive_own_control(self, &source, packet)
             })?;
+        } else if let Some(g::control::Payload::OwnDeviceLabel(label)) = control.payload.as_ref() {
+            let source = self.authenticated_device_identity(HeadUse::NewAuthorization, entry)?;
+            self.apply_generated_metadata_control_once(entry, identity, bytes, || {
+                self.receive_device_label(&source, label)
+            })?;
         } else if let Some(g::control::Payload::Friend(friend)) = control.payload.as_ref() {
             self.apply_generated_friend_control(entry, identity, friend, bytes)?;
         } else if let Some(g::control::Payload::RecoveryControl(recovery)) =
@@ -370,6 +375,10 @@ impl RamfluxClient {
             self.apply_generated_object_revoke(opened, entry, identity, revoke, bytes)?;
         } else if let Some(g::control::Payload::AgentSync(packet)) = control.payload.as_ref() {
             self.apply_generated_agent_sync(opened, entry, packet)?;
+        } else if let Some(g::control::Payload::BlockSync(packet)) = control.payload.as_ref() {
+            self.apply_generated_metadata_control_once(entry, identity, bytes, || {
+                self.apply_generated_block_sync(entry, packet)
+            })?;
         } else if matches!(control.operation, 8 | 10) {
             return Err(SdkError::GeneratedRefused {
                 code: crate::error::GeneratedRefusalCode::Content,
@@ -719,7 +728,7 @@ impl RamfluxClient {
 
         let control = g::Control::decode(scanned.body)
             .map_err(|_| invalid("control authority fields missing"))?;
-        if (1..=17).contains(&control.operation)
+        if (1..=21).contains(&control.operation)
             && crate::client::generated_control::validate_control_operation(&control).is_err()
         {
             return Err(SdkError::GeneratedRefused {
@@ -728,7 +737,7 @@ impl RamfluxClient {
             });
         }
 
-        if matches!(control.operation, 6 | 7 | 13 | 14 | 15 | 17) {
+        if matches!(control.operation, 6 | 7 | 13 | 14 | 15 | 17 | 18 | 19 | 20 | 21) {
             if source.root_commitment() != self.own_account_anchor()? {
                 return Err(SdkError::InboundRejected("own control requires same root".into()));
             }

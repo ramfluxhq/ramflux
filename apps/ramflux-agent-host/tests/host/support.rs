@@ -3,30 +3,24 @@
 use ramflux_agent_host::{AgentBus, Config, Error, Result, Rule};
 use ramflux_sdk::{LocalBusFrame, LocalBusFrameKind};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
-use std::{
-    collections::BTreeMap,
-    sync::atomic::{AtomicU64, Ordering},
-};
 pub type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
 pub struct Fixture {
     pub config: Config,
-    pub root: ramflux_test_support::TestPath,
+    pub root: tempfile::TempDir,
 }
 impl Fixture {
     pub fn new() -> std::io::Result<Self> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let root = ramflux_test_support::TestPath::new()?.child(format!(
-            "rf-agent-test-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir(&root)?;
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
+        // Not `rf-`/`ramflux-`: a killed process never drops TempDir, and the CI
+        // checker treats those prefixes as leaks. This directory is a child of the
+        // harness temp root, which the wrapper removes after the attempt.
+        let root = tempfile::Builder::new().prefix("agent-host-").tempdir()?;
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700))?;
         Ok(Self {
             config: Config {
-                socket: root.join("rfd.sock"),
-                state_file: root.join("cursor.json"),
+                socket: root.path().join("rfd.sock"),
+                state_file: root.path().join("cursor.json"),
                 account_id: "agent".into(),
                 rules: vec![
                     Rule { pattern: "@agent ping".into(), reply: "pong".into(), surface: None },

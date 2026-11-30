@@ -17,6 +17,10 @@ use std::future::Future;
 #[serde(rename_all = "snake_case")]
 /// Bounded failure classes safe to persist and show without provider diagnostics.
 pub enum EngineFailure {
+    AttachmentTooLarge,
+    AttachmentInvalid,
+    BridgeLost,
+    PrxRestarted,
     #[default]
     Rejected,
     Busy,
@@ -33,12 +37,28 @@ pub enum EngineFailure {
     AgentBudgetExhausted {
         retry_after_secs: Option<u64>,
     },
+    /// PRX stayed unreachable until the submit retry deadline.
+    PrxUnreachable,
+    /// The user message is over PRX's 64 KiB `message` limit. Nothing was submitted.
+    MessageTooLarge,
 }
 impl EngineFailure {
     /// Short visible status with a stable failure code and no remote response text.
     #[must_use]
     pub fn reply(&self) -> Cow<'static, str> {
         match self {
+            Self::AttachmentTooLarge => {
+                Cow::Borrowed("Attachment not delivered. [attachment_too_large]")
+            }
+            Self::AttachmentInvalid => {
+                Cow::Borrowed("Attachment not delivered. [attachment_invalid]")
+            }
+            Self::PrxRestarted => Cow::Borrowed(
+                "The agent engine restarted before the turn completed. [prx_restarted]",
+            ),
+            Self::BridgeLost => Cow::Borrowed(
+                "The agent bridge disconnected before the turn completed. [bridge_lost]",
+            ),
             Self::Rejected => {
                 Cow::Borrowed("The agent engine could not complete this request. [engine_rejected]")
             }
@@ -68,8 +88,25 @@ impl EngineFailure {
                 "agent_budget_exhausted",
                 *retry_after_secs,
             ),
+            Self::PrxUnreachable => {
+                Cow::Borrowed("The agent could not reach the engine. [prx_unreachable]")
+            }
+            Self::MessageTooLarge => Cow::Borrowed(
+                "This message is over the 64 KiB limit and was not sent. [message_too_large]",
+            ),
         }
     }
+}
+
+/// What an inbound message is relative to provider work already in the checkpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InboundDisposition {
+    /// No parked or settled turn for this message.
+    Fresh,
+    /// The turn is waiting to be accepted by PRX.
+    Parked,
+    /// PRX already accepted the turn, or the host already recorded a terminal failure.
+    Settled,
 }
 
 fn admission_reply(lead: &str, code: &str, retry_after_secs: Option<u64>) -> Cow<'static, str> {
@@ -209,6 +246,70 @@ pub struct RunApprovalPost {
 }
 
 pub trait EngineProvider {
+    /// Submit with the account bus when the provider converts authenticated media.
+    /// # Errors
+    /// Returns admission, identity or provider failures.
+    fn submit_with_bus<'a>(
+        &'a mut self,
+        _bus: &'a mut impl crate::AgentBus,
+        _identity: &'a crate::Checkpoint,
+        input: EngineInput<'a>,
+        now_ms: u64,
+    ) -> impl Future<Output = Result<Vec<EngineEvent>>> + 'a {
+        self.submit(input, now_ms)
+    }
+    /// Drive queued file conversion outside the socket reader.
+    /// # Errors
+    /// Returns identity, storage or bus failures requiring host recovery.
+    fn poll_with_bus<'a>(
+        &'a mut self,
+        _bus: &'a mut impl crate::AgentBus,
+        now_ms: u64,
+    ) -> impl Future<Output = Result<Vec<EngineEvent>>> + 'a {
+        self.poll(now_ms)
+    }
+    /// Whether this provider admits authenticated attachments.
+    fn accepts_attachments(&self) -> bool {
+        false
+    }
+    /// Attach the existing checkpoint before starting background engine work.
+    /// # Errors
+    /// Returns a durable-state or engine startup refusal.
+    fn attach_checkpoint(&mut self, _store: std::sync::Arc<crate::CheckpointStore>) -> Result<()> {
+        Ok(())
+    }
+    /// Whether this provider uses the independent bridge journal rather than HTTP job pacing.
+    fn is_bridge(&self) -> bool {
+        false
+    }
+    /// Whether this provider accepts only authenticated direct text input.
+    fn dm_text_only(&self) -> bool {
+        false
+    }
+    /// Supply the authenticated sender projection without changing rule-engine inputs.
+    /// # Errors
+    /// Rejects malformed identity context.
+    fn set_sender(&mut self, _sender: serde_json::Value) -> Result<()> {
+        Ok(())
+    }
+    /// Stable output ordinal within one input turn.
+    /// # Errors
+    /// Returns a checkpoint error when the engine cannot read its output journal.
+    fn reply_index(&self, _conversation: &str, _message: &str) -> Result<usize> {
+        Ok(0)
+    }
+    /// Atomically transfer a durable engine event into the runner's exact write-ahead output.
+    /// # Errors
+    /// Returns a checkpoint failure; false requests the ordinary runner save path.
+    fn prepare_output(
+        &mut self,
+        _conversation: &str,
+        _message: &str,
+        _state: &crate::Checkpoint,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Window in milliseconds after which the provider no longer deduplicates a resubmitted
     /// message; older messages must not be submitted again. `None` means no such limit.
     #[must_use]
@@ -254,6 +355,40 @@ pub trait EngineProvider {
     fn job_poll_ready(&self) -> bool {
         true
     }
+    /// `true` while an inbound turn is waiting to be accepted by the provider.
+    #[must_use]
+    fn has_parked_submit(&self) -> bool {
+        false
+    }
+    /// Retry parked submits without spending a job-status request.
+    ///
+    /// # Errors
+    /// Rejects corrupt provider state or exhausted bounds.
+    fn poll_parked(&mut self, _now_ms: u64) -> impl Future<Output = Result<Vec<EngineEvent>>> {
+        async { Ok(Vec::new()) }
+    }
+    /// Classify an inbound message against durable provider work.
+    #[must_use]
+    fn inbound_disposition(&self, _conversation_id: &str, _message_id: &str) -> InboundDisposition {
+        InboundDisposition::Fresh
+    }
+    /// Attach the bus sequence to a turn parked by the submit that just ran.
+    fn bind_submission_seq(&mut self, _conversation_id: &str, _message_id: &str, _seq: u64) {}
+    /// `true` while a parked submit must keep this bus sequence uncommitted.
+    #[must_use]
+    fn cursor_held(&self, _seq: u64) -> bool {
+        false
+    }
+    /// `true` when this later bus sequence should wait until the parked submit settles.
+    #[must_use]
+    fn defer_while_held(&self, _seq: u64) -> bool {
+        false
+    }
+    /// Bus sequences whose parked submits were accepted or terminally failed since the last take.
+    #[must_use]
+    fn take_committed_seqs(&mut self) -> Vec<u64> {
+        Vec::new()
+    }
     /// Apply a human-authenticated approval decision.
     ///
     /// # Errors
@@ -277,6 +412,45 @@ pub trait EngineProvider {
         _conversation_id: &'a str,
     ) -> impl Future<Output = Result<()>> + 'a {
         async { Ok(()) }
+    }
+    /// Queue a bridge `turn.cancel` for the one running turn in `conversation_id`.
+    /// `turn_id` limits the stop to that turn. A turn that has not started is left queued.
+    ///
+    /// # Errors
+    /// Rejects corrupt provider state. `Ok(false)` means nothing was running.
+    fn stop_turn<'a>(
+        &'a mut self,
+        _conversation_id: &'a str,
+        _turn_id: Option<&'a str>,
+    ) -> impl Future<Output = Result<bool>> + 'a {
+        async { Ok(false) }
+    }
+    /// Drain `agent.progress` bodies produced since the last poll.
+    ///
+    /// # Errors
+    /// Rejects corrupt provider state.
+    fn take_progress(&mut self) -> Result<Vec<serde_json::Value>> {
+        Ok(Vec::new())
+    }
+    /// `{stopped:false, reason:"no_running_turn"}` notices from `turn.cancel`.
+    ///
+    /// # Errors
+    /// Rejects corrupt provider state.
+    fn take_stop_notices(&mut self) -> Result<Vec<serde_json::Value>> {
+        Ok(Vec::new())
+    }
+    /// Forward one accepted surface action to the bridge. The default provider keeps it local.
+    ///
+    /// # Errors
+    /// Rejects an action the provider cannot address.
+    fn forward_surface_action(
+        &mut self,
+        _action: &SurfaceAction,
+        _principal: &str,
+        _device: &str,
+        _prx_surface_id: &str,
+    ) -> Result<()> {
+        Ok(())
     }
     /// Restore provider-owned durable state from the agent-host checkpoint.
     ///
@@ -316,6 +490,57 @@ pub trait EngineProvider {
         &'a mut self,
         _conversation_id: &'a str,
     ) -> impl Future<Output = Result<()>> + 'a {
+        async { Ok(()) }
+    }
+    /// Bridge engines record deletion and presence on the socket. Other engines do not.
+    fn bridge_lifecycle(&self) -> bool {
+        false
+    }
+    /// Chat projection consumed by the next `submit`. Engines that ignore it return success.
+    ///
+    /// # Errors
+    /// Rejects a projection this engine cannot store.
+    fn set_inbound_facts(
+        &mut self,
+        _chat: serde_json::Value,
+        _reply_to: Option<String>,
+    ) -> Result<()> {
+        Ok(())
+    }
+    /// Queue `inbound.message_deleted`. The default engine has no bridge socket.
+    ///
+    /// # Errors
+    /// Rejects a sender or checkpoint the bridge cannot store.
+    fn delete_message<'a>(
+        &'a mut self,
+        _conversation_id: &'a str,
+        _message_id: &'a str,
+        _deleted_by: &'a serde_json::Value,
+        _now_ms: u64,
+    ) -> impl Future<Output = Result<()>> + 'a {
+        async { Ok(()) }
+    }
+    /// Queue `inbound.control`. `agent_offline` waits out the request budget before returning.
+    ///
+    /// # Errors
+    /// Rejects an unknown kind or a checkpoint failure.
+    fn bridge_control<'a>(
+        &'a mut self,
+        _conversation_id: &'a str,
+        _kind: &'a str,
+        _now_ms: u64,
+        _seq: u64,
+    ) -> impl Future<Output = Result<()>> + 'a {
+        async { Ok(()) }
+    }
+    /// Queue `agent_online` when offline is still the newest presence row.
+    ///
+    /// # Errors
+    /// Rejects a checkpoint failure.
+    fn bridge_online_after_unlock(
+        &mut self,
+        _now_ms: u64,
+    ) -> impl Future<Output = Result<()>> + '_ {
         async { Ok(()) }
     }
     /// Post one owner decision for a PRX run approval.

@@ -44,6 +44,11 @@ async fn removed_and_blocked_contacts_arrive_before_acceptances_and_cannot_be_re
         let work = own.account_db()?.list_actor_states::<serde_json::Value>("own-device/send/")?;
         let mut staged = work
             .iter()
+            .filter(|job| {
+                !job["intent"]["conversation"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("block-sync:"))
+            })
             .map(|job| {
                 Ok((
                     job["intent"]["sequence"].as_u64().ok_or("seq")?,

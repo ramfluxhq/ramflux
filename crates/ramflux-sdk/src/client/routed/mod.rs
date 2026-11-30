@@ -280,6 +280,7 @@ fn complete_routed_seal(
             message.ttl,
         )?,
         suppress_wake: false,
+        clear_wake: false,
     };
     Ok(wake_stamp::apply(sealed, &kind, body))
 }

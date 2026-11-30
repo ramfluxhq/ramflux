@@ -83,7 +83,6 @@ pub struct JobCancel {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireRunCancel {
     run_id: String,
     status: String,
@@ -92,7 +91,6 @@ struct WireRunCancel {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireJobCancel {
     job_id: String,
     run_id: String,

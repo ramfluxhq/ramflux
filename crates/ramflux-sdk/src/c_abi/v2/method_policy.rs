@@ -61,6 +61,7 @@ policies! {
     "account.list" => ("account", false, true, false, false),
     "account.lock" => ("account", true, true, false, false),
     "account.passphrase.rotate" => ("account", true, true, false, false),
+    "account.presence.note" => ("account", false, false, false, false),
     "account.recover.begin" => ("account", true, true, false, false),
     "account.recover.cancel" => ("account", false, false, false, false),
     "account.recover.confirm" => ("account", true, true, false, false),
@@ -83,6 +84,7 @@ policies! {
     "agent.job.session" => ("agent", false, false, false, false),
     "agent.job.sessions" => ("agent", false, false, false, false),
     "agent.progress" => ("agent", false, false, false, false),
+    "agent.turn.stop" => ("agent", false, false, false, false),
     "agent.create" => ("agent", false, false, false, true),
     "agent.creation.decide" => ("agent", false, false, false, true),
     "agent.get" => ("agent", false, false, false, false),
@@ -99,6 +101,7 @@ policies! {
     "attachment.enable" => ("account", true, true, false, false),
     "attachment.import.begin" => ("account", true, true, false, false),
     "attachment.import.cancel" => ("account", true, true, false, false),
+    "attachment.import.export" => ("account", true, true, false, false),
     "attachment.import.finish" => ("account", true, true, false, false),
     "attachment.import.read" => ("account", true, true, false, false),
     "attachment.import.status" => ("account", false, true, false, false),
@@ -170,6 +173,7 @@ policies! {
     "conversation.directory" => ("conversation", false, true, false, false),
     "conversation.disappearing.expire" => ("conversation", true, true, false, false),
     "conversation.disappearing.set" => ("conversation", true, true, false, false),
+    "conversation.dm.id" => ("conversation", false, true, false, false),
     "conversation.list" => ("conversation", false, true, false, false),
     "conversation.mute" => ("conversation", true, true, false, false),
     "daemon.status" => ("daemon", false, false, false, false),
@@ -183,6 +187,7 @@ policies! {
     "device.pair.approve" => ("device", true, true, false, false),
     "device.pair.begin" => ("device", true, true, false, false),
     "device.pair.cancel" => ("device", true, true, false, false),
+    "device.pair.compare" => ("device", false, true, false, false),
     "device.pair.confirm" => ("device", true, true, false, false),
     "device.pair.join" => ("device", true, true, false, false),
     "device.pair.status" => ("device", false, true, false, false),
@@ -191,6 +196,7 @@ policies! {
     "device.push_route.test" => ("device", true, true, false, false),
     "push.keyset.get" => ("push", false, true, false, false),
     "device.refresh" => ("device", true, true, false, false),
+    "device.rename" => ("device", true, true, false, false),
     "device.revoke" => ("device", true, true, false, false),
     "device.sync.export" => ("device", true, true, false, true),
     "device.transfer.affirm" => ("device", true, true, false, false),
@@ -270,6 +276,7 @@ policies! {
     "node.remove" => ("node", false, false, false, false),
     "node.set_default" => ("node", false, false, false, false),
     "node.set_enabled" => ("node", false, false, false, false),
+    "notification.items" => ("notification", false, false, false, false),
     "object.delete" => ("object", true, true, false, false),
     "object.directory" => ("object", false, true, false, false),
     "object.fetch" => ("object", true, true, false, false),
@@ -356,7 +363,7 @@ pub(super) const CONTACT_VERIFY_CAS_RESPONSE_TYPE: &str =
     "ramflux.message.v1.ContactSafetyVerifyResult";
 /// blake3 of the generated message descriptor set.
 pub(super) const CONTACT_VERIFY_CAS_DESCRIPTOR: &str =
-    "95576f2e51837ac0a9e2077c55156076e4955fd487c142157876eacc9740bf51";
+    "d8f69ecfbd95d3989de237811dcbc06627596deccb78dce3a33baa9b736fb9f8";
 /// Immutable product commit whose tree contains this CAS policy and descriptor.
 pub(super) const CONTACT_VERIFY_CAS_PRODUCT_PIN: &str = "246048915397bb41ec45f48f028729b5890554fe";
 

@@ -336,6 +336,7 @@ fn dispatch_grant_approve(
     account_id: &str,
     body: &LocalBusMcpApprovalDecisionRequest,
 ) -> Result<LocalBusDispatchResult, SdkError> {
+    super::notification_class::gate_grant_approve(request, state, account_id)?;
     if let Some(result) = super::task_approval::decide(request, state, account_id, true)? {
         return Ok(local_bus_ok(result));
     }

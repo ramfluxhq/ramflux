@@ -31,6 +31,23 @@ impl Supervisor {
             None
         }
     }
+    pub(super) fn close_locked_account(
+        &self,
+        id: &str,
+        signing_out: bool,
+        actor_open: bool,
+    ) -> Result<(), SdkError> {
+        if signing_out {
+            self.app_fences.sign_out(id)?;
+            return Ok(());
+        }
+        if actor_open {
+            self.app_fences.note_opened(id)?;
+        }
+        self.app_fences.transition(id, true, true, "manual")?;
+        Ok(())
+    }
+
     pub(super) async fn finish_hard_app_lock(&self, id: &str) -> Result<(), SdkError> {
         let _drained = Arc::clone(&self.app_fences.delivery).write_owned().await;
         let request = LocalBusFrame::request(
@@ -71,10 +88,11 @@ impl Supervisor {
     ) -> Result<serde_json::Value, SdkError> {
         let open = self.accounts.borrow().get(id).is_some_and(super::AccountActor::is_open);
         let epoch = self.app_fences.epoch(id)?;
-        let (state, reason, remaining_ms) = epoch.snapshot();
+        let (state, reason, remaining_ms, engaged) = epoch.snapshot();
         let mut body = state_body(policy, open && !epoch.locked);
         let fields = body.as_object_mut().ok_or(SdkError::CustodySetupInvalid)?;
         fields.insert("generation".into(), epoch.generation.into());
+        fields.insert("engaged".into(), serde_json::Value::Bool(engaged));
         match reason {
             None => {
                 fields.insert("reason".into(), serde_json::Value::Null);
@@ -96,7 +114,7 @@ impl Supervisor {
         id: &str,
     ) -> Result<(), SdkError> {
         let epoch = self.app_fences.epoch(id)?;
-        let (state, reason, remaining_ms) = epoch.snapshot();
+        let (state, reason, remaining_ms, engaged) = epoch.snapshot();
         let frame = local_bus_event(
             request,
             id,
@@ -104,7 +122,7 @@ impl Supervisor {
             "account.app_lock.changed",
             serde_json::json!({
                 "state": state, "reason": reason, "generation": epoch.generation,
-                "remaining_ms": remaining_ms,
+                "remaining_ms": remaining_ms, "engaged": engaged,
             }),
         );
         self.controls.borrow_mut().retain(|connection, outbound| {
@@ -146,7 +164,13 @@ impl Supervisor {
         id: &str,
         reason: &'static str,
     ) -> Result<(), SdkError> {
+        // A close of a session that is open now authenticated this run, even when the
+        // fence never recorded a separate unlock (device wrap, activation).
+        if self.accounts.borrow().get(id).is_some_and(super::AccountActor::is_open) {
+            self.app_fences.note_opened(id)?;
+        }
         self.app_fences.transition(id, true, true, reason)?;
+        self.stop_agent_hosts_for(id).await?;
         self.close_app_subscriptions(id);
         self.backup_jobs.app_lock_account(id).await?;
         if self.config.background.load(std::sync::atomic::Ordering::Acquire) {
@@ -159,11 +183,17 @@ impl Supervisor {
             }
             self.attended.borrow_mut().retain(|_, account| account != id);
         } else {
-            self.lock_account_session(id).await?;
+            self.end_account_session(id, false).await?;
         }
         // Every transport write admitted before the epoch change must finish before acknowledgement.
         let _drained = Arc::clone(&self.app_fences.delivery).write_owned().await;
-        self.emit_app_lock_change(request, id)
+        self.emit_app_lock_change(request, id)?;
+        self.emit_session_changed(
+            id,
+            crate::bus::session_event::SessionState::Locked,
+            crate::bus::session_event::SessionReason::AppLock,
+        );
+        Ok(())
     }
     pub(super) fn close_app_subscriptions(&self, id: &str) {
         let ids = self
@@ -283,13 +313,14 @@ impl Supervisor {
     ) -> Result<(), SdkError> {
         for row in rows {
             let id = super::super::account_local::row_id(row).to_owned();
-            if self.app_fences.epoch(&id)?.blocks_access() {
+            let epoch = self.app_fences.epoch(&id)?;
+            if epoch.blocks_access() {
                 // The request header names one account. Only that locked row keeps the
-                // picker name. Every other locked row stays id and lock state.
+                // picker name. Every other locked row stays id, lock state, and engaged.
                 let name = (header_account == Some(id.as_str()))
                     .then(|| super::super::account_local::picker_display_name(row))
                     .filter(|name| !name.is_empty());
-                *row = locked_account_row(&id, detailed, name.as_deref());
+                *row = locked_account_row(&id, detailed, name.as_deref(), epoch.engaged());
             }
         }
         Ok(())
@@ -358,11 +389,16 @@ impl Supervisor {
     }
 }
 
-fn locked_account_row(id: &str, detailed: bool, display_name: Option<&str>) -> serde_json::Value {
+fn locked_account_row(
+    id: &str,
+    detailed: bool,
+    display_name: Option<&str>,
+    engaged: bool,
+) -> serde_json::Value {
     let mut row = if detailed {
-        serde_json::json!({"id": id, "state": "locked", "locked": true})
+        serde_json::json!({"id": id, "state": "locked", "locked": true, "engaged": engaged})
     } else {
-        serde_json::json!({"id": id, "locked": true})
+        serde_json::json!({"id": id, "locked": true, "engaged": engaged})
     };
     if let Some(name) = display_name
         && let Some(map) = row.as_object_mut()
@@ -425,6 +461,7 @@ fn state_body(policy: &AppLockPolicy, open: bool) -> serde_json::Value {
         "remaining_ms": 0,
         "presence_available": false,
         "generation": policy.generation,
+        "engaged": false,
     })
 }
 
@@ -437,6 +474,7 @@ fn unavailable_body() -> serde_json::Value {
         "remaining_ms": 0,
         "presence_available": false,
         "generation": 0,
+        "engaged": false,
     })
 }
 

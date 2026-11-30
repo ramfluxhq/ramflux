@@ -123,6 +123,16 @@ async fn sibling_fixture_contacts(
     Ok((sibling, config, receiver, directory, peer.peers.remove(0)))
 }
 
+fn last_recorded_copy(
+    own: &Arc<Mutex<Vec<ramflux_protocol::Envelope>>>,
+) -> Result<ramflux_protocol::Envelope, &'static str> {
+    let mut packets = own.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if packets.len() != 2 {
+        return Err("contact copy plus the block-decision sync");
+    }
+    packets.pop().ok_or("contact copy")
+}
+
 fn entry(envelope: ramflux_protocol::Envelope, sequence: u64) -> GatewayInboxEntry {
     // Inbox sequence and destination are node metadata; the sender's signed envelope stays exact.
     GatewayInboxEntry {
@@ -1045,8 +1055,8 @@ async fn restored_contact_bootstrap() -> TestResult {
     source.gateway_config.gateway_addr = "127.0.0.1:9".parse()?;
     assert_eq!(crate::bus::own_contact_backfill::drive(&source).await?, 0);
     assert_eq!(crate::bus::own_contact_backfill::drive(&source).await?, 1);
-    assert_eq!(crate::bus::own_device_copy::flush(&mut source).await?, 1);
-    let packet = own.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(0);
+    assert_eq!(crate::bus::own_device_copy::flush(&mut source).await?, 2);
+    let packet = last_recorded_copy(&own)?;
     assert!(
         crate::client::native_test_support::bus::receive_copy(
             &mut sibling.client,

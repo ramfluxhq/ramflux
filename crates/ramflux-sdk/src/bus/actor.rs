@@ -44,6 +44,10 @@ pub(super) enum AgentPrivate {
 }
 
 pub(super) enum PrivateCommand {
+    RefreshGroupImport {
+        request: Box<LocalBusFrame>,
+        reply: oneshot::Sender<Result<(), SdkError>>,
+    },
     Media {
         command: super::media::MediaCommand,
         reply: oneshot::Sender<Result<super::media::MediaResult, SdkError>>,
@@ -579,6 +583,14 @@ impl AccountActor {
     }
 
     pub(super) async fn request(&self, command: AccountCommand) -> Result<ActorResponse, SdkError> {
+        if crate::attachment_send::group_import_read(&command.request) {
+            let (reply, response) = oneshot::channel();
+            self.send_private(PrivateCommand::RefreshGroupImport {
+                request: Box::new(command.request.clone()),
+                reply,
+            })?;
+            response.await.map_err(|_| stopped())??;
+        }
         let readers = if is_reader_request(&command.request.method) {
             self.readers.lock().map_err(|_| stopped())?.clone()
         } else {

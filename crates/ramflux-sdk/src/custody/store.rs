@@ -27,7 +27,10 @@ mod race_hooks;
 mod recovery;
 #[cfg(test)]
 pub(crate) mod sibling_fixture;
-pub(crate) use publication::{accept_publication, pending_head_fence_blocks};
+pub(crate) use publication::{
+    accept_publication, pending_head_fence_blocks, remember_issued_layers,
+    remember_pending_conflict, remember_refresh_conflict, remember_refresh_observation,
+};
 pub use recovery::RecoveryCeremony;
 pub(crate) use recovery::{finish_recovery, pending_restore, previous_vault_refs};
 const MAX_STORED_AUTHORITY_BYTES: usize = 32 * 1024 * 1024;
@@ -211,6 +214,13 @@ fn escape_into(out: &mut Vec<u8>, text: &str, fail_after: Option<usize>) -> Resu
     }
     Ok(())
 }
+#[derive(Clone, Copy)]
+struct LayerPublication {
+    max_layer: u32,
+    validity: super::DeclarationValidity,
+    reserved: Option<u64>,
+}
+
 /// An authenticated local account, with no legacy root signer or active session.
 #[derive(Clone, Debug)]
 pub struct BornAccount {
@@ -237,6 +247,36 @@ pub(super) fn require_current_authority(
     })
 }
 impl BornAccount {
+    pub(crate) fn refresh_pin_floor(&self) -> AuthorityPins {
+        self.stored.pins.clone()
+    }
+    pub(crate) fn maintenance_pins(&self) -> Result<AuthorityPins, SdkError> {
+        let anchor = &self.record().body.account_anchor;
+        let range = ramflux_protocol::custody::decode_epoch(self.record().body.device_set_epoch)?.0;
+        if self.branch_pending()
+            || self.stored.pins.maximum_observed_range(anchor).is_some_and(|r| r != range)
+            || self.stored.pins.conflict_evidence(anchor, range).is_some()
+        {
+            return Err(SdkError::CustodyForkFenced);
+        }
+        Ok(self.stored.pins.clone())
+    }
+    pub(crate) fn validate_refresh_target(
+        &self,
+        authority: &ramflux_protocol::custody::CustodyAuthority,
+        now: u64,
+    ) -> Result<(), SdkError> {
+        if self.branch_pending() {
+            return Err(SdkError::PairingCode("PublicationPending"));
+        }
+        let verified = ramflux_crypto::custody::verify_publication(authority, now)?;
+        let mut pins = self.stored.pins.clone();
+        match pins.observe_with_previous(&verified, Some(self.record()))? {
+            ramflux_crypto::custody::PinOutcome::Advanced
+            | ramflux_crypto::custody::PinOutcome::Unchanged => Ok(()),
+            ramflux_crypto::custody::PinOutcome::Fenced(_) => Err(SdkError::CustodyForkFenced),
+        }
+    }
     pub(crate) fn pairing_adoption_required(&self) -> bool {
         self.stored.pairing_adoption_required
     }
@@ -278,6 +318,7 @@ impl BornAccount {
         lease: &super::PrimarySigningLease,
         branch: &super::BranchCredentials,
         validity: super::DeclarationValidity,
+        revision: u64,
     ) -> Result<ramflux_protocol::custody::Publication, SdkError> {
         self.require_current_snapshot()?;
         if self.branch_pending() || self.authority_blocked {
@@ -287,8 +328,11 @@ impl BornAccount {
             root,
             branch,
             lease,
-            ramflux_protocol::custody::MAX_MESSAGE_LAYER,
-            validity,
+            LayerPublication {
+                max_layer: ramflux_protocol::custody::MAX_MESSAGE_LAYER,
+                validity,
+                reserved: Some(revision),
+            },
         )
     }
 
@@ -305,7 +349,12 @@ impl BornAccount {
         validity: super::DeclarationValidity,
     ) -> Result<ramflux_protocol::custody::Publication, SdkError> {
         let _signing = self.require_unfenced_primary_snapshot()?;
-        self.candidate_message_layer_publication_with(root, branch, primary, max_layer, validity)
+        self.candidate_message_layer_publication_with(
+            root,
+            branch,
+            primary,
+            LayerPublication { max_layer, validity, reserved: None },
+        )
     }
 
     fn candidate_message_layer_publication_with(
@@ -313,10 +362,10 @@ impl BornAccount {
         root: &Path,
         branch: &super::BranchCredentials,
         primary: &ramflux_crypto::custody::SelfSigningKey,
-        max_layer: u32,
-        validity: super::DeclarationValidity,
+        input: LayerPublication,
     ) -> Result<ramflux_protocol::custody::Publication, SdkError> {
         use ramflux_protocol::custody::{decode_epoch, encode_epoch};
+        let LayerPublication { max_layer, validity, reserved } = input;
         let now = validity.issued_at;
         let expires_at = validity.expires_at;
         require_current_authority(&self.stored.pins, &self.verified)?;
@@ -378,7 +427,11 @@ impl BornAccount {
         let mut next = body.clone();
         let old_head = ramflux_protocol::custody::object_hash(current)?;
         let (range, revision) = decode_epoch(body.device_set_epoch)?;
-        next.device_set_epoch = encode_epoch(range, revision.checked_add(1).ok_or_else(invalid)?)?;
+        let reserved = reserved.unwrap_or(revision.checked_add(1).ok_or_else(invalid)?);
+        if reserved <= revision {
+            return Err(invalid());
+        }
+        next.device_set_epoch = encode_epoch(range, reserved)?;
         next.previous_record_hash = Some(old_head);
         next.issued_at = now;
         let updated = next
@@ -388,20 +441,7 @@ impl BornAccount {
             .ok_or_else(invalid)?;
         updated.message_layer = Some(signed);
         let record = primary.sign_record(next)?;
-        let custodian = match self.stored.custodian_publication.as_ref() {
-            Some(publication) => Some(ramflux_crypto::custody::verify_record(
-                &publication.record,
-                now,
-                publication.compacted_ids.as_deref(),
-                None,
-            )?),
-            None => self
-                .stored
-                .custodian_account_id
-                .as_deref()
-                .map(|id| load_human(root, id, now))
-                .transpose()?,
-        };
+        let custodian = self.verified_layer_custodian(root, now)?;
         let verified =
             verify_record(&record, now, self.stored.compacted_ids.as_deref(), custodian.as_ref())?;
         let mut pins = self.stored.pins.clone();
@@ -423,6 +463,27 @@ impl BornAccount {
         vault: &dyn PrimaryVault,
     ) -> Result<super::PrimarySigningLease, SdkError> {
         self.primary_lease(vault, false)
+    }
+    fn verified_layer_custodian(
+        &self,
+        root: &Path,
+        now: u64,
+    ) -> Result<Option<VerifiedRecord>, SdkError> {
+        let custodian = match self.stored.custodian_publication.as_ref() {
+            Some(publication) => Some(ramflux_crypto::custody::verify_record(
+                &publication.record,
+                now,
+                publication.compacted_ids.as_deref(),
+                None,
+            )?),
+            None => self
+                .stored
+                .custodian_account_id
+                .as_deref()
+                .map(|id| load_human(root, id, now))
+                .transpose()?,
+        };
+        Ok(custodian)
     }
     /// Hosted-agent admission without a signing lease. Call invites use it so a retired agent, or a host desktop the
     /// directory no longer lists as active, is refused before a call row exists.
@@ -464,6 +525,84 @@ impl BornAccount {
         }
         let local = self.local_device_id()?;
         Ok(body.devices.iter().any(|entry| entry.device_id == local))
+    }
+    pub(crate) fn renewal_base(
+        &self,
+        source: &super::pairing::refresh_owner::ValidatedRefreshHandover,
+        current: &ramflux_protocol::custody::CustodyAuthority,
+        vault: &dyn PrimaryVault,
+        now: u64,
+    ) -> Result<VerifiedRecord, SdkError> {
+        source.require_account(self)?;
+        source.require_native(current, now)?;
+        self.validate_refresh_target(current, now)?;
+        let verified = ramflux_crypto::custody::verify_publication(current, now)?;
+        if current.publication.record.body.master_certificate
+            != self.record().body.master_certificate
+        {
+            return Err(SdkError::PairingCode("HeadChanged"));
+        }
+        let reference = &verified.envelope().body.master_certificate.body.primary_device_ref;
+        if reference.device_id != self.local_device_id()? {
+            return Err(SdkError::PairingCode("PrimaryRequired"));
+        }
+        let device = verified
+            .envelope()
+            .body
+            .devices
+            .iter()
+            .find(|d| {
+                d.device_id == reference.device_id
+                    && d.device_epoch == reference.device_epoch
+                    && d.status == ramflux_protocol::DeviceSetStatus::Active
+                    && d.migration_state == ramflux_protocol::custody::MigrationState::Native
+            })
+            .ok_or(SdkError::PairingCode("HeadChanged"))?;
+        let certificate =
+            device.branch_certificate.as_ref().ok_or(SdkError::PairingCode("HeadChanged"))?;
+        let credentials = vault.load_branch(
+            self.branch_vault_ref(),
+            &self.record().body.principal_id,
+            reference,
+        )?;
+        if ramflux_protocol::encode_base64url(
+            credentials.signing.signing_key.verifying_key().to_bytes(),
+        ) != certificate.body.branch_signing_public_key
+            || ramflux_protocol::encode_base64url(credentials.agreement.public)
+                != certificate.body.agreement_identity_public_key
+        {
+            return Err(SdkError::CustodyVaultUnavailable);
+        }
+        Ok(verified)
+    }
+    pub(crate) fn renewal_primary_lease(
+        &self,
+        vault: &dyn PrimaryVault,
+        source: &super::pairing::refresh_owner::ValidatedRefreshHandover,
+    ) -> Result<super::PrimarySigningLease, SdkError> {
+        if self.record().body.master_certificate.body.custody_kind
+            != ramflux_protocol::custody::CustodyKind::LocalHuman
+            || self.record().body.master_certificate.body.primary_device_ref.device_id
+                != self.local_device_id()?
+            || self.stored.primary_vault_ref.is_empty()
+            || self.branch_pending()
+        {
+            return Err(SdkError::PairingCode("PrimaryRequired"));
+        }
+        source.require_account(self)?;
+        let lock = super::primary_signing::lock(&self.networking_path)?;
+        super::primary_signing::require_available(
+            &self.networking_path,
+            self.local_account_id(),
+            self.record(),
+        )?;
+        let primary = vault.load_primary(&self.stored.primary_vault_ref)?;
+        if primary.public_key()
+            != self.record().body.master_certificate.body.self_signing_public_key
+        {
+            return Err(SdkError::CustodyVaultUnavailable);
+        }
+        Ok(super::PrimarySigningLease::new(primary, lock))
     }
     fn primary_lease(
         &self,

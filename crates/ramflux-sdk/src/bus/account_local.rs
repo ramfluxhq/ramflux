@@ -48,20 +48,27 @@ pub(super) fn attach_from_state(row: &mut serde_json::Value) {
     attach_picker_fields(row, locked);
 }
 
-/// `{id, display_name, locked}` for every detail row. No secret fields.
+/// `{id, display_name, locked}` for every detail row. An app-locked source row also
+/// copies `engaged`. No secret fields.
 #[must_use]
 pub(super) fn picker(rows: &[serde_json::Value]) -> Vec<serde_json::Value> {
     rows.iter()
         .filter(|row| !row_id(row).is_empty())
         .map(|row| {
-            serde_json::json!({
+            let mut account = serde_json::json!({
                 "id": row_id(row),
                 "display_name": row
                     .get("display_name")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or(""),
                 "locked": row.get("locked").and_then(serde_json::Value::as_bool).unwrap_or(true),
-            })
+            });
+            if let Some(engaged) = row.get("engaged").and_then(serde_json::Value::as_bool)
+                && let Some(map) = account.as_object_mut()
+            {
+                map.insert("engaged".to_owned(), serde_json::Value::Bool(engaged));
+            }
+            account
         })
         .collect()
 }
@@ -147,6 +154,7 @@ pub(super) fn erase(
 ) -> Result<(), SdkError> {
     delete_secrets(root, vault, id)?;
     forget_database(index, id)?;
+    // The stopped managed host's object and pending directories are owned by this tree.
     crate::custody::remove_custody_tree(root, id)?;
     index.release_active_account(id)?;
     Ok(())

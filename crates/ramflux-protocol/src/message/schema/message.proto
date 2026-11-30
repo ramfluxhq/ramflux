@@ -231,8 +231,10 @@ enum ControlOperation {
   CONTROL_OWN_MESSAGE_COPY = 15;
   CONTROL_FRIEND = 16;
   CONTROL_AGENT_SYNC = 17;
+  CONTROL_BLOCK_SYNC = 19;
   CONTROL_OWN_LAYER_RENEWAL = 18;
-  CONTROL_OWN_GROUP = 19;
+  CONTROL_OWN_GROUP = 21;
+  CONTROL_OWN_DEVICE_LABEL = 20;
 }
 message Control {
   ControlOperation operation = 1;
@@ -255,9 +257,10 @@ message Control {
     OwnMessageCopy own_message_copy = 30;
     FriendControl friend = 31;
     AgentHostPacket agent_sync = 32;
-    // Tag 33 is reserved by a parked branch; own layer renewal takes the next free tag.
+    BlockDecisionSync block_sync = 33;
     OwnLayerRenewal own_layer_renewal = 34;
-    OwnGroupControl own_group = 35;
+    OwnGroupControl own_group = 36;
+    OwnDeviceLabel own_device_label = 35;
   }
 }
 // Account-private commands addressed to the designated group-owner device.
@@ -297,6 +300,10 @@ message OwnGroupReply {
 message OwnGroupOwner {
   string anchor = 1;
   string device_id = 2;
+}
+// Signed account-private device label. Never published in the public device set.
+message OwnDeviceLabel {
+  bytes signed_record_json = 1;
 }
 // Secondary-device request for a fresh primary-endorsed message-layer declaration (SECONDARY-LAYER-01).
 // signed_declaration_json is the canonical native SignedLayerDeclaration, at most 4096 bytes.
@@ -367,6 +374,8 @@ message AgentCreate {
   optional bool confirmed = 4;
   AgentAccessPolicy access = 5;
   string role = 6;
+  // Rf agent id of an existing top-level agent of the same owner. Absent or empty is top-level.
+  optional string parent = 7;
 }
 message AgentCreationDecide {
   string request_id = 1;
@@ -423,6 +432,9 @@ message AgentRecord {
   AgentAccessPolicy access = 10;
   string role = 11;
   EventIdentity base = 12;
+  // Rf agent id of the parent. Absent is top-level. `children` is filled on read, never stored.
+  optional string parent = 13;
+  repeated string children = 14;
 }
 
 // The owner metadata broadcast (contract 4): RF-owned persona, access and identity, ordered by the
@@ -436,6 +448,8 @@ message AgentMetadata {
   EventIdentity identity = 6;
   AgentAccessPolicy access = 7;
   string role = 8;
+  // Rf agent id of the parent. Absent is top-level. Children are derived on each device.
+  optional string parent = 9;
 }
 
 // Bus bodies of the remaining agent methods (contract 2; AGENT-IDENTITY-01 E1). ProtoJSON, closed.
@@ -1543,4 +1557,21 @@ message ContactSafetyVerifyResult {
   ContactSafetyConfirmation safety_confirmation = 1;
   string verification_state = 2;
   optional bool sibling_delivery_pending = 3;
+}
+// Block decisions replicated between the account's own devices (BLOCK-PERSIST-01).
+// Each decision is ordered by (counter, device_id): counter is a per-account Lamport value
+// advanced to the maximum seen on apply; decided_at is informational only.
+message BlockDecisionSync {
+  string owner_anchor = 1;
+  QualifiedDevice source = 2;
+  repeated BlockDecision decisions = 3;
+}
+message BlockDecision {
+  string root = 1;
+  string state = 2;
+  uint64 counter = 3;
+  string device_id = 4;
+  int64 decided_at = 5;
+  // "contact_request" (root = contact identity commitment) or "friend_link" (root = link id).
+  string kind = 6;
 }

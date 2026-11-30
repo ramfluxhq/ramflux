@@ -210,7 +210,10 @@ impl Store {
         if row.generation != generation {
             return Err(Refusal::new(CODE_STALE_GENERATION));
         }
-        row.phase = if matches!(row.phase, Phase::Committed | Phase::Granted | Phase::Admitted) {
+        row.phase = if matches!(
+            row.phase,
+            Phase::Committed | Phase::Granted | Phase::Admitted | Phase::Cleaning
+        ) {
             Phase::Cleaning
         } else {
             Phase::Fenced
@@ -507,7 +510,7 @@ impl Store {
         let need = budget::prepare_bytes(len)?;
         budget::reserve_disk(&self.root, need)?;
         row.charged = need;
-        if let Err(error) = self.copy_body(row, &mut file) {
+        if let Err(error) = self.copy_body(row, &mut file, len) {
             Self::release_charge(row);
             let _ = fs::remove_dir_all(self.dir(&row.prepare_id));
             return Err(error);
@@ -515,18 +518,21 @@ impl Store {
         Ok(())
     }
 
-    fn copy_body(&self, row: &mut Row, file: &mut File) -> Result<(), Refusal> {
-        let mut offset = 0_u64;
-        let cap = usize::try_from(CHUNK).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
-        let mut buf = vec![0_u8; cap];
-        loop {
-            let n = file.read(&mut buf).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
-            if n == 0 {
-                return Ok(());
-            }
-            accept(&self.dir(&row.prepare_id), row, offset, &buf[..n])?;
-            offset += u64::try_from(n).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+    fn copy_body(&self, row: &mut Row, file: &mut File, length: u64) -> Result<(), Refusal> {
+        // No progress is admitted until begin saves the row. Copy the bounded
+        // source once and fsync once, rather than fsyncing every network-sized
+        // chunk while holding the account actor.
+        let plain = self.dir(&row.prepare_id).join("plain.bin");
+        let mut output = File::create(&plain).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+        let copied = std::io::copy(&mut file.take(length.saturating_add(1)), &mut output)
+            .map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+        if copied != length {
+            return Err(Refusal::new(CODE_STREAM_OFFSET));
         }
+        output.sync_all().map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+        sync_parent(&plain)?;
+        row.accepted_through = copied;
+        Ok(())
     }
 
     /// # Errors
@@ -655,20 +661,36 @@ impl Store {
     }
 
     pub(super) fn save(&self, row: &Row) -> Result<(), Refusal> {
-        static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _write = WRITES.lock().map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
-        let destination = self.dir(&row.prepare_id).join("meta.json");
-        if destination.try_exists().map_err(|_| Refusal::new(CODE_SEAL_FAILED))? {
+        let _guard = self.lock_row(&row.prepare_id)?;
+        if self
+            .dir(&row.prepare_id)
+            .join("meta.json")
+            .try_exists()
+            .map_err(|_| Refusal::new(CODE_SEAL_FAILED))?
+        {
             let current = self.load(&row.prepare_id)?;
-            if current.generation > row.generation
-                || (matches!(current.phase, Phase::Cleaning | Phase::Fenced)
-                    && !matches!(row.phase, Phase::Cleaning | Phase::Fenced))
+            if row.generation < current.generation {
+                return Err(Refusal::new(CODE_STALE_GENERATION));
+            }
+            if matches!(current.phase, Phase::Cleaning | Phase::Fenced)
+                && !matches!(row.phase, Phase::Cleaning | Phase::Fenced)
             {
-                return Err(Refusal::new(super::codes::CODE_CANCELLED));
+                return Err(Refusal::new(CODE_CANCELLED));
             }
         }
         let bytes = serde_json::to_vec(row).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
-        write_atomic(&destination, &bytes)
+        write_atomic(&self.dir(&row.prepare_id).join("meta.json"), &bytes)
+    }
+
+    /// Serializes local metadata and grant planning only. Never hold this across network I/O.
+    /// # Errors
+    /// Returns `seal_failed` when the lock file cannot be opened or locked.
+    pub(super) fn lock_row(&self, prepare_id: &str) -> Result<File, Refusal> {
+        let file =
+            crate::platform::fs::open_owner_only_no_follow(&self.dir(prepare_id).join("row.lock"))
+                .map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+        crate::platform::fs::lock_exclusive(&file).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+        Ok(file)
     }
 
     fn remember(&self, row: &Row) -> Result<(), Refusal> {

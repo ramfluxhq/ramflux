@@ -60,7 +60,7 @@ pub(crate) fn review_of(status: &Value) -> Option<Value> {
 /// The bus method and the `ProtoJSON` body of one `rf agent` action. Pure: no socket, no file.
 pub(crate) fn request_of(action: AgentAction) -> Result<(&'static str, Value), RfError> {
     Ok(match action {
-        AgentAction::Create { persona, model, access, role, confirm } => {
+        AgentAction::Create { persona, model, access, role, parent, confirm } => {
             let mut config = serde_json::Map::new();
             config.insert("provider".into(), json!(model.provider));
             config.insert("model".into(), json!(model.model));
@@ -88,6 +88,11 @@ pub(crate) fn request_of(action: AgentAction) -> Result<(&'static str, Value), R
                 "access": access_value(&access),
                 "role": role,
             });
+            if let Some(parent) = parent
+                && let Some(object) = body.as_object_mut()
+            {
+                object.insert("parent".into(), json!(parent));
+            }
             confirmed(&mut body, confirm);
             ("agent.create", body)
         }
@@ -180,6 +185,13 @@ fn update_body(agent: &str, revision: Option<&str>, update: &AgentUpdateArgs) ->
     }
     if let Some(enabled) = update.enabled {
         object.insert("enabled".into(), json!(enabled));
+    }
+    if update.parent.clear_parent {
+        object.insert("parent".into(), Value::Null);
+        object.insert("confirmed".into(), json!(true));
+    } else if let Some(parent) = &update.parent.parent {
+        object.insert("parent".into(), json!(parent));
+        object.insert("confirmed".into(), json!(true));
     }
     if update.clear_limits {
         object.insert("limits".into(), json!({}));

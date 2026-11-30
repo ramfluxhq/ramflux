@@ -112,6 +112,7 @@ async fn hydrate_one(
             &mut *body,
             &|| false,
             &super::budget::Meter::default(),
+            None,
         )?;
         let bundle = GroupMediaBundle::decode(
             &body,

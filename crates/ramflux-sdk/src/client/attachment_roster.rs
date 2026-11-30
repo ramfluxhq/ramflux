@@ -45,7 +45,8 @@ impl RamfluxClient {
     /// Plans the media targets from the verified cache. `homes` maps a root commitment to its
     /// home node. The sender's own device is never a target.
     /// # Errors
-    /// Returns `authority_unavailable` when a needed verified record or home is missing, and
+    /// Returns `authority_unavailable` for a missing verified record, the same family with
+    /// reason `home_unpinned` for a missing home pin, and
     /// the `choose_targets` refusals (`peer_upgrade_required`, `recipient_empty`,
     /// `recipient_limit`).
     pub(crate) fn plan_media_roster(
@@ -93,10 +94,7 @@ impl RamfluxClient {
             )
         })?;
         let home = homes.get(root).filter(|home| !home.is_empty()).ok_or_else(|| {
-            crate::attachment_send::because(
-                CODE_AUTHORITY_UNAVAILABLE,
-                "no home node is pinned for a recipient root",
-            )
+            crate::attachment_send::home_unpinned("no home node is pinned for a recipient root")
         })?;
         for device in roster.media_devices(now) {
             out.push(MediaDevice {

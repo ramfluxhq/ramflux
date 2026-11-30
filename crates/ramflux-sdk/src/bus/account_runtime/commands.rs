@@ -145,6 +145,11 @@ impl AccountRuntime {
         request: &LocalBusFrame,
     ) -> Result<(), SdkError> {
         match backup {
+            super::super::actor::PrivateCommand::RefreshGroupImport { request, reply } => {
+                let account = local_bus_account(&self.state, &self.id)?;
+                let result = crate::attachment_send::refresh_import(account, &request).await;
+                let _ = reply.send(result);
+            }
             super::super::actor::PrivateCommand::Media { command, reply } => {
                 if !reply.is_closed() {
                     let result = self
@@ -302,6 +307,18 @@ impl AccountRuntime {
         Ok(false)
     }
 
+    /// A download admitted by this command runs off the actor; its journal is served from the loop.
+    fn park_download_worker(&mut self) {
+        if let Some(import) = self
+            .state
+            .accounts
+            .get_mut(&self.id)
+            .and_then(|account| account.attachment_send.import.take())
+        {
+            self.attachment_sends.park_import(import);
+        }
+    }
+
     async fn apply_command(&mut self, mut command: AccountCommand) -> Result<bool, SdkError> {
         if self.park_command(&mut command).await? {
             return Ok(false);
@@ -371,6 +388,7 @@ impl AccountRuntime {
                 receive_gate_hook,
             )
             .await;
+        self.park_download_worker();
         if let Some(upload) = self
             .state
             .accounts
@@ -519,7 +537,7 @@ impl AccountRuntime {
         if self.attachment_sends.take_resumed(operation) {
             return None;
         }
-        if self.attachment_sends.full() {
+        if self.attachment_sends.full(operation) {
             return Some(super::super::command_admission::unavailable(
                 "too many parked attachment sends",
             ));
@@ -540,6 +558,10 @@ impl AccountRuntime {
                 if let Some(account) = self.state.accounts.get(&self.id) {
                     super::super::dispatch::attachment_prepare::answer(account, call);
                 }
+                Ok(false)
+            }
+            super::attachment_sends::Event::ImportDone(import_id) => {
+                self.attachment_sends.finish_import(&import_id);
                 Ok(false)
             }
             super::attachment_sends::Event::Finished(operation) => {
@@ -574,6 +596,16 @@ impl AccountRuntime {
         if super::super::generated_typing::is_transient(
             &command.request.method,
             &command.request.body,
+        ) {
+            let _ = reply.send(result);
+            return false;
+        }
+        // These admissions have already persisted their local records. They emit no
+        // outbox-projected response state, and must not wait for an unrelated
+        // receive/publication backlog before returning their stable handle.
+        if matches!(
+            command.request.method.as_str(),
+            "attachment.import.begin" | "attachment.prepare.begin"
         ) {
             let _ = reply.send(result);
             return false;

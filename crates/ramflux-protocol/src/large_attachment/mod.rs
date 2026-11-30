@@ -32,7 +32,9 @@ mod format;
 pub(crate) use format::lp;
 pub use format::{FormatError, digest};
 mod layout;
-pub use layout::{MAX_MANIFEST_BYTES, PLAINTEXT_SEGMENT_BYTES, SEGMENT_BYTES, SegmentLayout};
+pub use layout::{
+    MAX_FILE_BYTES, MAX_MANIFEST_BYTES, PLAINTEXT_SEGMENT_BYTES, SEGMENT_BYTES, SegmentLayout,
+};
 
 #[cfg(test)]
 mod tests;

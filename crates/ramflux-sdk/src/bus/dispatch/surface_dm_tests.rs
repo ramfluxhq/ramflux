@@ -36,16 +36,7 @@ async fn conversation_send_derives_routes_and_seals_for_every_verified_peer_devi
         request.operation_id = Some("host-send-1".into());
         // Admission number 1,025 must recycle terminal metadata and reach the real send path.
         let now = now_unix_timestamp();
-        source.client.account_db()?.write_transaction(|| {
-            for n in 0..super::conversation_journal::LIMIT {
-                source.client.account_db()?.persist_actor_state(
-                    &format!("conversation-send/seed-{n:04}"),
-                    &json!({"fingerprint":n.to_string(),"expires_at":now+3600,
-                        "completed":n != 1023,"completed_at":now-1024+i64::from(n)}),
-                )?;
-            }
-            Ok::<_, SdkError>(())
-        })?;
+        seed_send_capacity(&source, &request.body, now)?;
 
         let response =
             crate::bus::dispatch::conversation_send::send_account(&request, &mut source).await?;
@@ -172,6 +163,35 @@ async fn two_device_peer_retries_keep_one_logical_timeline_and_safe_failed_fallb
     drop(peers);
     drop(source);
     Ok(())
+}
+
+fn seed_send_capacity(
+    source: &LocalBusAccountState,
+    body: &Value,
+    now: i64,
+) -> Result<(), SdkError> {
+    let db = source.client.account_db()?;
+    db.write_transaction(|| {
+        for n in 0..super::conversation_journal::LIMIT {
+            let mut record = crate::attachment_send::send_journal::SendRecord::admitted(
+                n.to_string(),
+                now + 3600,
+            );
+            crate::attachment_send::send_reconcile::initialize(
+                &source.client,
+                &format!("seed-{n:04}"),
+                body,
+                &mut record,
+            )?;
+            record.completed = n != 1023;
+            if record.completed {
+                record.completed_at = Some(now - 1024 + i64::from(n));
+                record.phase = crate::attachment_send::send_journal::SendPhase::Sent;
+            }
+            db.persist_actor_state(&format!("conversation-send/seed-{n:04}"), &record)?;
+        }
+        Ok(())
+    })
 }
 
 pub(super) struct PeerFixture {

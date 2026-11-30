@@ -111,7 +111,6 @@ pub struct TurnCopy {
 
 /// Authenticated source labels for private agent activity, never owner input.
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TurnOrigin {
     /// `session` for local activity; `peer` for another PRX instance.
     pub provenance: String,

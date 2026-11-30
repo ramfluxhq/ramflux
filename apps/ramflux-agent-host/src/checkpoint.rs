@@ -9,7 +9,7 @@ use std::{
     io::{Read, Write},
     path::PathBuf,
 };
-pub(crate) const MAX_STATE_BYTES: u64 = 524_288;
+pub(crate) const MAX_STATE_BYTES: u64 = 64 * 1024 * 1024;
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Checkpoint {
@@ -89,8 +89,20 @@ pub struct OutputRefusal {
 pub struct CheckpointStore {
     path: PathBuf,
     _lock: std::fs::File,
+    cached: std::sync::Mutex<Cached>,
+}
+#[derive(Default)]
+struct Cached {
+    state: Checkpoint,
+    engine_owned: bool,
 }
 impl CheckpointStore {
+    pub(crate) fn directory(&self) -> &std::path::Path {
+        self.path.parent().unwrap_or_else(|| std::path::Path::new("."))
+    }
+    pub(crate) fn state_path(&self) -> &std::path::Path {
+        &self.path
+    }
     /// # Errors
     /// Requires an existing private parent directory and exclusive ownership of this checkpoint.
     pub fn new(path: PathBuf) -> Result<Self> {
@@ -118,7 +130,7 @@ impl CheckpointStore {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return Err(Error::Storage),
         }
-        Ok(Self { path, _lock: lock })
+        Ok(Self { path, _lock: lock, cached: std::sync::Mutex::new(Cached::default()) })
     }
     /// # Errors
     /// Rejects corrupt, oversized or inaccessible checkpoints; missing state starts fresh.
@@ -133,11 +145,41 @@ impl CheckpointStore {
         if bytes.len() > usize::try_from(MAX_STATE_BYTES).map_err(|_| Error::Limit)? {
             return Err(Error::Storage);
         }
-        serde_json::from_slice(&bytes).map_err(|_| Error::Storage)
+        let state: Checkpoint = serde_json::from_slice(&bytes).map_err(|_| Error::Storage)?;
+        self.cached.lock().map_err(|_| Error::Storage)?.state = state.clone();
+        Ok(state)
     }
     /// # Errors
     /// Writes with owner-only permissions, fsync, atomic rename and a synced parent directory.
     pub fn save(&self, state: &Checkpoint) -> Result<()> {
+        let mut cached = self.cached.lock().map_err(|_| Error::Storage)?;
+        let mut next = state.clone();
+        if cached.engine_owned {
+            next.engine.clone_from(&cached.state.engine);
+        }
+        self.write(&next)?;
+        cached.state = next;
+        Ok(())
+    }
+    pub(crate) fn save_engine(&self, engine: Value) -> Result<()> {
+        let mut cached = self.cached.lock().map_err(|_| Error::Storage)?;
+        let mut next = cached.state.clone();
+        next.engine = Some(engine);
+        self.write(&next)?;
+        cached.state = next;
+        cached.engine_owned = true;
+        Ok(())
+    }
+    pub(crate) fn save_combined(&self, state: &Checkpoint, engine: Value) -> Result<()> {
+        let mut cached = self.cached.lock().map_err(|_| Error::Storage)?;
+        let mut next = state.clone();
+        next.engine = Some(engine);
+        self.write(&next)?;
+        cached.state = next;
+        cached.engine_owned = true;
+        Ok(())
+    }
+    fn write(&self, state: &Checkpoint) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         let bytes = serde_json::to_vec(state).map_err(|_| Error::Storage)?;
         if bytes.len() > usize::try_from(MAX_STATE_BYTES).map_err(|_| Error::Limit)? {

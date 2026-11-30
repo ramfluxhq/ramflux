@@ -2,20 +2,26 @@
 // Copyright (c) 2026 Span Brain
 
 //! Import handles. `begin` runs the local checks, reserves disk, and returns while a bounded
-//! worker streams the body to a staging file. Nothing is readable until the worker has
-//! checked every segment digest and the plaintext digest.
+//! worker streams the body to a staging file. A range read may return an authenticated
+//! segment before the whole file is ready. Export and a read of the whole plaintext wait
+//! for that digest.
 
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::SdkError;
+#[cfg(feature = "c-abi")]
+use crate::bus::account_runtime::attachment_sends::ImportResume;
+use crate::bus::account_runtime::attachment_sends::ParkedImport;
 use crate::bus::daemon::LocalBusDispatchResult;
 use crate::bus::dispatch::local_bus_ok;
 use crate::bus::io::request_account_id;
@@ -28,16 +34,24 @@ use super::codes::{
     CODE_LAYOUT_INVALID, CODE_NOT_GRANTEE, CODE_NOT_OWNER, CODE_NOT_READY, CODE_SEAL_FAILED,
     CODE_STALE_GENERATION, CODE_STREAM_OFFSET, Refusal,
 };
+use super::import_cache;
 use super::import_job::{self, Importer, Opened, SourcePin};
+use super::import_journal::{self, Binding, ImportPhase, ImportRecord};
 use super::meta::CHUNK;
 use super::plane::Plane;
 use super::scheduler;
 use super::store::Store;
+use super::transfer::TRANSFER_TOPIC;
+use super::upload::JournalSink;
+
+/// Progress snapshots of one download are at most this far apart (four per second).
+const EMIT_INTERVAL: Duration = Duration::from_millis(250);
 
 pub(crate) const TOMBSTONE: &str = "attachment-tombstone";
-const BINDING: &str = "attachment-import";
 pub(crate) const RETIREMENT: &str = "attachment-retirement";
 const SENT: &str = "attachment-send";
+/// Reason on a download snapshot when a cached segment failed its digest (before its refetch).
+pub(crate) const INTEGRITY_FAILED: &str = "integrity_failed";
 /// Open handles one account may hold, and the whole process.
 const HANDLES_ACCOUNT: usize = 16;
 const HANDLES_PROCESS: usize = 64;
@@ -53,7 +67,6 @@ struct Job {
     message_id: String,
     group_scope: Option<GroupScope>,
     _metadata_budget: Option<budget::MemoryPermit<'static>>,
-    index: u64,
     generation: u64,
     length: u64,
     expires_at: u64,
@@ -63,9 +76,20 @@ struct Job {
     ready: AtomicBool,
     failed: Mutex<Option<&'static str>>,
     cancelled: AtomicBool,
+    /// Set by `attachment.transfer.pause`; the worker holds before its next relay read.
+    paused: AtomicBool,
+    /// Journal sender installed before `begin` returns, so pause can publish a snapshot.
+    journal: std::sync::OnceLock<JournalSink>,
+    /// Set at shutdown: the worker stops, the cache and the Pending record are kept.
+    stop: Arc<AtomicBool>,
     finished: AtomicBool,
     meter: budget::Meter,
     privacy: Mutex<Option<ramflux_storage::PrivacyResourceRegistration>>,
+    /// Segments whose ciphertext is durable and digest-checked. Shared with range reads.
+    verified: Mutex<Vec<bool>>,
+    /// Serializes cache replacement. Taken before `verified`.
+    cache_io: Mutex<()>,
+    range: import_job::RangeKey,
 }
 
 impl Job {
@@ -108,6 +132,14 @@ pub(crate) async fn begin(
     account: &mut crate::bus::state::LocalBusAccountState,
     request: &LocalBusFrame,
 ) -> Result<LocalBusDispatchResult, SdkError> {
+    begin_with_pause(account, request, false).await
+}
+
+async fn begin_with_pause(
+    account: &mut crate::bus::state::LocalBusAccountState,
+    request: &LocalBusFrame,
+    paused: bool,
+) -> Result<LocalBusDispatchResult, SdkError> {
     let mut body: BeginBody = serde_json::from_value(request.body.clone())?;
     let scope = normalize(&mut body)?;
     if let Some(scope) = &scope {
@@ -117,53 +149,58 @@ pub(crate) async fn begin(
     super::retire::barrier(&account.client, &body.message_id)?;
     let now = bus::unix_now()?;
     reap(now);
-    if let Some(existing) = bound(&account.client, &body)?
-        && let Ok(view) = resume_existing(&id, &existing, &body)
-    {
-        let job = lookup(&existing, &id)?;
-        gate(&account.client, &job)?;
-        return Ok(view);
-    }
-    let metadata_budget = budget::memory(128 << 10)?;
+    let fingerprint = import_journal::fingerprint(&body.message_id, body.index);
+    let (resumed, import_id) = match resolve(&account.client, &id, &body, &fingerprint, now)? {
+        Resolved::Live(job, import_id) => {
+            current_gate(account, &job).await?;
+            return Ok(local_bus_ok(job_view(&import_id, &job)));
+        }
+        Resolved::Admit { resumed, import_id } => (resumed, import_id),
+    };
     let (source, source_expires) = if let Some(scope) = &scope {
         let (opened, length, expires) =
             super::group_import::open(account, &scope.group, &scope.post, body.index).await?;
-        (Source::Remote { opened: Box::new(opened), length }, expires)
+        (Source::Remote { opened: Arc::new(opened), length }, expires)
     } else {
         (Source::find(&account.client, &id, &body)?, u64::MAX)
+    };
+    let length = source.length();
+    let (generation, expires_at, revision) = match &resumed {
+        Some(record) if record.plaintext_length != length => {
+            return Err(Refusal::new(CODE_LAYOUT_INVALID).into());
+        }
+        Some(record) => (record.generation, record.expires_at, record.revision),
+        None => (1, now.saturating_add(super::meta::LEASE), 0),
     };
     let plane = if matches!(&source, Source::Remote { .. }) {
         Some(bus::plane_for(account)?)
     } else {
         None
     };
-    let length = source.length();
     let scheduler_large = length >= scheduler::LARGE_BYTES;
-    let import_id = fresh_id()?;
     let root = bus::account_dir(&account.client)?;
-    let dir = root.join("attachment-imports").join(&import_id);
-    let reserve = budget::import_bytes(length)?;
-    count_ok(&id)?;
-    budget::reserve_disk(&root, reserve)?;
-    let job = Arc::new(Job {
-        account: id.clone(),
-        message_id: body.message_id.clone(),
-        group_scope: scope,
-        _metadata_budget: Some(metadata_budget),
+    let (job, record) = open_handle(&OpenHandle {
+        account: &id,
+        message_id: &body.message_id,
+        import_id: &import_id,
+        operation_id: &body.operation_id,
         index: body.index,
-        generation: 1,
+        generation,
+        expires_at: expires_at.min(source_expires),
+        group_scope: scope.as_ref(),
+        revision,
         length,
-        expires_at: now.saturating_add(super::meta::LEASE).min(source_expires),
-        path: dir.join("body.bin"),
-        dir,
-        reserved: AtomicU64::new(reserve),
-        ready: AtomicBool::new(false),
-        failed: Mutex::new(None),
-        cancelled: AtomicBool::new(false),
-        finished: AtomicBool::new(false),
-        meter: budget::Meter::default(),
-        privacy: Mutex::new(None),
-    });
+        root: &root,
+        source: &source,
+        plane: plane.as_ref(),
+        prior: resumed.as_ref(),
+    })?;
+    job.paused.store(paused, Ordering::Release);
+    let fresh = resumed.is_none().then_some((body.operation_id.as_str(), fingerprint.as_str()));
+    if let Err(error) = admit_record(&account.client, &record, fresh) {
+        job.invalidate();
+        return Err(error);
+    }
     if let Err(error) = register_recovery_privacy(&account.client, &import_id, &job, &source) {
         job.invalidate();
         return Err(error);
@@ -172,16 +209,186 @@ pub(crate) async fn begin(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(import_id.clone(), Arc::clone(&job));
-    let task = Task { job: Arc::clone(&job), source, plane };
+    let (journal, calls) = JournalSink::channel();
+    let _ = job.journal.set(journal.clone());
+    let (done, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let stop = Arc::clone(&job.stop);
+    let task = Task {
+        job: Arc::clone(&job),
+        source,
+        plane,
+        ledger: Ledger {
+            journal,
+            record: RefCell::new(record.clone()),
+            last_emit: Cell::new(None),
+        },
+        done,
+    };
     if let Err(refusal) = scheduler::submit(&id, scheduler_large, move || task.run()) {
         remove(&import_id, &job);
         return Err(refusal.into());
     }
-    if let Err(error) = save_binding(&account.client, &body.operation_id, &import_id, &body) {
-        job.invalidate();
-        return Err(error);
+    // The worker runs off the actor; the actor serves its journal calls until it stops.
+    account.attachment_send.import = Some(ParkedImport {
+        import_id: import_id.clone(),
+        calls,
+        done: done_rx,
+        stop,
+        #[cfg(feature = "c-abi")]
+        resume: import_resume(
+            Arc::clone(&job),
+            request.clone(),
+            import_id.clone(),
+            matches!(&job.range, import_job::RangeKey::Remote { .. }),
+        ),
+    });
+    let (state, through) = progress_of(&job);
+    Ok(local_bus_ok(view(&import_id, generation, state, through, length, expires_at)))
+}
+
+/// Retires a stopped in-memory handle without deleting its durable ciphertext cache.
+/// Called only after its streaming code has returned, or after its completion barrier.
+#[cfg(feature = "c-abi")]
+fn detach_preserving_cache(import_id: &str, job: &Arc<Job>) -> Result<(), Refusal> {
+    {
+        let mut table = jobs().lock().map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+        if table.get(import_id).is_some_and(|current| !Arc::ptr_eq(current, job)) {
+            return Err(Refusal::new(CODE_CANCELLED));
+        }
+        table.remove(import_id);
     }
-    Ok(local_bus_ok(view(&import_id, 1, "pending", 0, length, job.expires_at)))
+    job.release();
+    let registration = job.privacy.lock().map_err(|_| Refusal::new(CODE_SEAL_FAILED))?.take();
+    drop(registration);
+    Ok(())
+}
+
+#[cfg(feature = "c-abi")]
+fn import_resume(
+    job: Arc<Job>,
+    request: LocalBusFrame,
+    import_id: String,
+    needs_network: bool,
+) -> ImportResume {
+    let waiting = Arc::clone(&job);
+    ImportResume {
+        discard: {
+            let job = Arc::clone(&job);
+            let import_id = import_id.clone();
+            Box::new(move || detach_preserving_cache(&import_id, &job).map_err(SdkError::from))
+        },
+        ready: Box::new(move |account| {
+            if waiting.ready.load(Ordering::Acquire)
+                || bus::unix_now().map_or(true, |now| waiting.dead(now))
+            {
+                return true;
+            }
+            !needs_network
+                || account.client.attachment_plane.is_some()
+                || account.connection.as_ref().is_some_and(|connection| {
+                    connection.snapshot().state
+                        == crate::bus::connection_manager::NetworkingState::Live
+                })
+        }),
+        run: Box::new(move |account| {
+            Box::pin(async move {
+                let result = async {
+                    gate(&account.client, &job)?;
+                    let mut body: BeginBody = serde_json::from_value(request.body.clone())?;
+                    normalize(&mut body)?;
+                    let db = account.client.account_db()?;
+                    let binding = import_journal::load_binding(db, &body.operation_id)?
+                        .ok_or(Refusal::new(CODE_CANCELLED))?;
+                    if binding.import_id != import_id {
+                        return Err(Refusal::new(CODE_DUPLICATE).into());
+                    }
+                    let record = import_journal::load_record(db, &import_id)?
+                        .ok_or(Refusal::new(CODE_CANCELLED))?;
+                    if record.generation != job.generation {
+                        return Err(Refusal::new(CODE_STALE_GENERATION).into());
+                    }
+                    import_journal::admissible(&record, bus::unix_now()?)?;
+                    let paused = job.paused.load(Ordering::Acquire);
+                    detach_preserving_cache(&import_id, &job)?;
+                    // The original binding supplies the same ID, generation, expiry, and verified bitmap.
+                    // Admission reopens the grant from the authorized message instead of retaining its key.
+                    begin_with_pause(account, &request, paused).await.map(|_| ())
+                }
+                .await;
+                if result.is_err() {
+                    if bus::unix_now().is_ok_and(|now| job.dead(now)) {
+                        job.invalidate();
+                    }
+                    let _ = detach_preserving_cache(&import_id, &job);
+                }
+                result
+            })
+        }),
+    }
+}
+
+/// What `begin` resolves to: the live handle of a resumed import, or the admission to make.
+enum Resolved {
+    Live(Arc<Job>, String),
+    Admit { resumed: Option<ImportRecord>, import_id: String },
+}
+
+/// Matches an operation to its durable import: a fresh id, a live handle, or the record to resume.
+fn resolve(
+    client: &crate::RamfluxClient,
+    account_id: &str,
+    body: &BeginBody,
+    fingerprint: &str,
+    now: u64,
+) -> Result<Resolved, SdkError> {
+    let Some(binding) = import_journal::load_binding(client.account_db()?, &body.operation_id)?
+    else {
+        return Ok(Resolved::Admit { resumed: None, import_id: fresh_id()? });
+    };
+    if binding.fingerprint != fingerprint {
+        return Err(Refusal::new(CODE_DUPLICATE).into());
+    }
+    if let Some(job) = live_job(&binding.import_id, now) {
+        if job.account != account_id {
+            return Err(Refusal::new(CODE_NOT_OWNER).into());
+        }
+        return Ok(Resolved::Live(job, binding.import_id));
+    }
+    let record = import_journal::load_record(client.account_db()?, &binding.import_id)?
+        .ok_or(Refusal::new(CODE_NOT_READY))?;
+    if record.phase == import_journal::ImportPhase::Finished {
+        // The caller already released this transfer. A later import is a new read of the
+        // source: a revoke must surface as attachment_deleted, not as this operation's duplicate.
+        return Ok(Resolved::Admit { resumed: None, import_id: fresh_id()? });
+    }
+    import_journal::admissible(&record, now)?;
+    Ok(Resolved::Admit { resumed: Some(record), import_id: binding.import_id })
+}
+
+/// Writes the durable record, and the operation binding on first admission, before a worker
+/// is scheduled.
+fn admit_record(
+    client: &crate::RamfluxClient,
+    record: &ImportRecord,
+    fresh: Option<(&str, &str)>,
+) -> Result<(), SdkError> {
+    let db = client.account_db()?;
+    // The handle and operation binding become durable together before the
+    // immediate begin reply or the first worker can observe either one.
+    db.write_transaction(|| -> Result<(), SdkError> {
+        import_journal::save_record(db, record)?;
+        if let Some((operation_id, fingerprint)) = fresh {
+            import_journal::save_binding(
+                db,
+                operation_id,
+                &Binding {
+                    import_id: record.import_id.clone(),
+                    fingerprint: fingerprint.to_owned(),
+                },
+            )?;
+        }
+        Ok(())
+    })
 }
 
 fn register_recovery_privacy(
@@ -209,7 +416,7 @@ fn register_recovery_privacy(
 /// What the worker streams from.
 enum Source {
     /// A reference this device holds an entry in.
-    Remote { opened: Box<Opened>, length: u64 },
+    Remote { opened: Arc<Opened>, length: u64 },
     /// A file this account sealed: its own prepare row and account-sealed key.
     Owned { store: Store, row: Box<super::meta::Row>, length: u64 },
     Recovered {
@@ -277,7 +484,63 @@ impl Source {
                 now: bus::unix_now()?,
             },
         )?;
-        Ok(Self::Remote { opened: Box::new(opened), length })
+        Ok(Self::Remote { opened: Arc::new(opened), length })
+    }
+}
+
+/// What the worker writes through the actor: the record, its progress snapshots and its terminal
+/// snapshot. The actor refuses a write once the stored record is no longer pending.
+struct Ledger {
+    journal: JournalSink,
+    record: RefCell<ImportRecord>,
+    last_emit: Cell<Option<Instant>>,
+}
+
+impl Ledger {
+    /// Writes the record, with a snapshot when one is due. Progress (`force` false) is published
+    /// at most once per interval; a phase change always is.
+    fn write(
+        &self,
+        phase: ImportPhase,
+        reason: Option<&str>,
+        force: bool,
+        paused: bool,
+    ) -> Result<(), Refusal> {
+        let now = Instant::now();
+        let due = force
+            || self.last_emit.get().is_none_or(|last| now.duration_since(last) >= EMIT_INTERVAL);
+        let mut current = self.record.borrow_mut();
+        current.revision = current.revision.saturating_add(1);
+        let bytes = import_journal::encode(&current).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+        let event = due.then(|| {
+            (
+                import_journal::event_source(&current),
+                import_journal::event_body(
+                    &current,
+                    phase,
+                    reason,
+                    reason == Some(INTEGRITY_FAILED),
+                    paused,
+                ),
+            )
+        });
+        let key = import_journal::record_key(&current.import_id);
+        drop(current);
+        self.journal.import(&key, bytes, event)?;
+        if due {
+            self.last_emit.set(Some(now));
+        }
+        Ok(())
+    }
+
+    /// Moves the record to a phase and publishes that change at once.
+    fn settle(&self, phase: ImportPhase, failure: Option<&str>) -> Result<(), Refusal> {
+        {
+            let mut current = self.record.borrow_mut();
+            current.phase = phase;
+            current.failure = failure.map(str::to_owned);
+        }
+        self.write(phase, failure, true, false)
     }
 }
 
@@ -285,41 +548,172 @@ struct Task {
     job: Arc<Job>,
     source: Source,
     plane: Option<Arc<dyn Plane>>,
+    ledger: Ledger,
+    done: tokio::sync::oneshot::Sender<()>,
 }
 
 impl Task {
     fn run(self) {
-        let Self { job, source, plane } = self;
-        let result = stream(&job, &source, plane.as_deref());
-        match result {
+        let Self { job, source, plane, ledger, done } = self;
+        let result = stream(&job, &source, plane.as_deref(), &ledger);
+        match result.and_then(|()| ledger.settle(ImportPhase::Ready, None)) {
             Ok(()) => job.ready.store(true, Ordering::Release),
+            Err(_)
+                if job.stop.load(Ordering::Acquire) && !job.cancelled.load(Ordering::Acquire) =>
+            {
+                // The stopped handle and its cache reservation remain counted until resume/release.
+            }
             Err(refusal) => {
+                if !job.cancelled.load(Ordering::Acquire) && refusal.code != CODE_CANCELLED {
+                    let _ = ledger.settle(ImportPhase::Failed, Some(refusal.code));
+                }
                 fail(&job, refusal.code);
-                // A failed import never leaves bytes behind and returns what it reserved.
                 let _ = fs::remove_dir_all(&job.dir);
                 job.release();
             }
         }
+        // Completion is a descriptor-close barrier, including the recovered source's DB reader.
+        drop((source, plane, ledger, job));
+        let _ = done.send(());
     }
 }
 
-fn stream(job: &Job, source: &Source, plane: Option<&dyn Plane>) -> Result<(), Refusal> {
+struct OpenHandle<'a> {
+    account: &'a str,
+    message_id: &'a str,
+    import_id: &'a str,
+    operation_id: &'a str,
+    index: u64,
+    generation: u64,
+    expires_at: u64,
+    revision: u64,
+    length: u64,
+    root: &'a Path,
+    source: &'a Source,
+    group_scope: Option<&'a GroupScope>,
+    plane: Option<&'a Arc<dyn Plane>>,
+    prior: Option<&'a ImportRecord>,
+}
+
+fn open_handle(parts: &OpenHandle<'_>) -> Result<(Arc<Job>, ImportRecord), SdkError> {
+    let dir = parts.root.join("attachment-imports").join(parts.import_id);
+    let reserve = budget::import_bytes(parts.length)?;
+    let count = import_cache::segment_count(parts.length)?;
+    let slots = usize::try_from(count).map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?;
+    let verified = match parts.prior {
+        Some(prior) if prior.verified.len() == slots => prior.verified.clone(),
+        _ => vec![false; slots],
+    };
+    let range = range_key(parts.source, parts.plane)?;
+    count_ok(parts.account)?;
+    let metadata_budget = budget::memory(128 << 10)?;
+    budget::reserve_disk(parts.root, reserve)?;
+    let job = Arc::new(Job {
+        account: parts.account.to_owned(),
+        message_id: parts.message_id.to_owned(),
+        group_scope: parts.group_scope.cloned(),
+        _metadata_budget: Some(metadata_budget),
+        generation: parts.generation,
+        length: parts.length,
+        expires_at: parts.expires_at,
+        path: dir.join("body.bin"),
+        dir,
+        reserved: AtomicU64::new(reserve),
+        ready: AtomicBool::new(false),
+        failed: Mutex::new(None),
+        cancelled: AtomicBool::new(false),
+        paused: AtomicBool::new(false),
+        journal: std::sync::OnceLock::new(),
+        finished: AtomicBool::new(false),
+        meter: budget::Meter::default(),
+        privacy: Mutex::new(None),
+        stop: Arc::new(AtomicBool::new(false)),
+        verified: Mutex::new(verified.clone()),
+        cache_io: Mutex::new(()),
+        range,
+    });
+    let record = ImportRecord {
+        import_id: parts.import_id.to_owned(),
+        generation: parts.generation,
+        message_id: parts.message_id.to_owned(),
+        index: parts.index,
+        operation_id: parts.operation_id.to_owned(),
+        plaintext_length: parts.length,
+        expires_at: parts.expires_at,
+        phase: ImportPhase::Pending,
+        revision: parts.revision.saturating_add(1),
+        verified,
+        failure: None,
+    };
+    Ok((job, record))
+}
+
+fn range_key(
+    source: &Source,
+    plane: Option<&Arc<dyn Plane>>,
+) -> Result<import_job::RangeKey, SdkError> {
+    match source {
+        Source::Remote { opened, .. } => {
+            let Some(plane) = plane else {
+                return Err(Refusal::new(CODE_NOT_GRANTEE).into());
+            };
+            Ok(import_job::RangeKey::Remote {
+                opened: Arc::clone(opened),
+                plane: Arc::clone(plane),
+            })
+        }
+        Source::Owned { store, row, .. } => Ok(import_job::RangeKey::Owned {
+            store: store.clone(),
+            row: Arc::new(row.as_ref().clone()),
+        }),
+        Source::Recovered { .. } => Ok(import_job::RangeKey::Whole),
+    }
+}
+
+fn stream(
+    job: &Job,
+    source: &Source,
+    plane: Option<&dyn Plane>,
+    ledger: &Ledger,
+) -> Result<(), Refusal> {
     fs::create_dir_all(&job.dir).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
     let part = job.dir.join("body.part");
     let file = File::create(&part).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
     let mut sink = BufWriter::with_capacity(256 * 1024, file);
     let fenced = || {
         job.cancelled.load(Ordering::Acquire)
+            || job.stop.load(Ordering::Acquire)
             || bus::unix_now().map_or(true, |now| now >= job.expires_at)
     };
     match source {
         Source::Remote { opened, .. } => {
+            let verified = ledger.record.borrow().verified.clone();
+            let checkpoint = |bits: &[bool]| checkpoint_record(job, ledger, bits);
+            let integrity = |_index: u32| {
+                ledger.write(
+                    ImportPhase::Pending,
+                    Some(INTEGRITY_FAILED),
+                    true,
+                    job.paused.load(Ordering::Acquire),
+                )
+            };
+            let paused = || job.paused.load(Ordering::Acquire);
+            let mut cache = import_job::SegmentCache {
+                dir: job.dir.as_path(),
+                verified,
+                checkpoint: &checkpoint,
+                integrity: &integrity,
+                paused: &paused,
+                io: &job.cache_io,
+                bits: &job.verified,
+            };
             import_job::stream_remote(
                 plane.ok_or(Refusal::new(CODE_NOT_GRANTEE))?,
                 opened,
                 &mut sink,
                 &fenced,
                 &job.meter,
+                Some(&mut cache),
             )?;
         }
         Source::Owned { store, row, .. } => {
@@ -340,34 +734,133 @@ fn stream(job: &Job, source: &Source, plane: Option<&dyn Plane>) -> Result<(), R
     Ok(())
 }
 
+/// Writes the bitmap with its record through the account actor. The worker writes a segment
+/// durably before it reaches here, so a set bit never names missing bytes.
+fn checkpoint_record(job: &Job, ledger: &Ledger, bits: &[bool]) -> Result<(), Refusal> {
+    let merged = {
+        let mut published = job.verified.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if published.len() == bits.len() {
+            for (dest, src) in published.iter_mut().zip(bits.iter().copied()) {
+                *dest |= src;
+            }
+            published.clone()
+        } else {
+            bits.to_vec()
+        }
+    };
+    ledger.record.borrow_mut().verified = merged;
+    ledger.write(ImportPhase::Pending, None, false, job.paused.load(Ordering::Acquire))
+}
+
+/// Pauses or resumes a download (`attachment.transfer.pause` / `resume` with `{import_id,
+/// generation}`). A paused worker makes no relay read until resumed; it still answers cancel.
 /// # Errors
-/// Returns `not_ready`, `expired`, `cancelled`, or `stream_offset`.
-pub(crate) async fn read(
-    account: &mut crate::bus::state::LocalBusAccountState,
+/// Returns `stale_generation` for another generation, `cancelled` for a cancelled import,
+/// `not_ready` once the download is complete, and `not_grantee` without a live handle.
+pub(crate) fn set_download_paused(
+    account: &str,
+    import_id: &str,
+    generation: u64,
+    paused: bool,
+) -> Result<Value, SdkError> {
+    let job = lookup(import_id, account)?;
+    if generation != job.generation {
+        return Err(Refusal::new(CODE_STALE_GENERATION).into());
+    }
+    if job.cancelled.load(Ordering::Acquire) {
+        return Err(Refusal::new(CODE_CANCELLED).into());
+    }
+    if job.ready.load(Ordering::Acquire) {
+        return Err(Refusal::new(CODE_NOT_READY).into());
+    }
+    job.paused.store(paused, Ordering::Release);
+    if let Some(journal) = job.journal.get() {
+        journal.try_pause(import_id, paused)?;
+    }
+    Ok(json!({ "import_id": import_id, "generation": generation, "paused": paused }))
+}
+
+/// Whether a live download is paused in this process. A download without a live handle is not.
+pub(crate) fn download_paused(import_id: &str) -> bool {
+    jobs()
+        .lock()
+        .ok()
+        .and_then(|table| table.get(import_id).map(|job| job.paused.load(Ordering::Acquire)))
+        .unwrap_or(false)
+}
+
+/// # Errors
+/// Returns `not_ready` when the requested segment is not available, or when the
+/// read covers the whole plaintext before the file is ready. `integrity_failed`
+/// means the ciphertext failed its digest or AEAD check and no plaintext is
+/// returned. Also `expired`, `cancelled`, and `stream_offset`.
+pub(crate) fn read(
+    client: &crate::RamfluxClient,
     request: &LocalBusFrame,
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let body: ReadBody = serde_json::from_value(request.body.clone())?;
     if body.max_bytes == 0 || body.max_bytes > CHUNK {
         return Err(Refusal::new(CODE_STREAM_OFFSET).into());
     }
-    let job = lookup(&body.import_id, request_account_id(request)?)?;
+    let account = request_account_id(request)?;
+    let job = lookup(&body.import_id, account)?;
     if body.generation != job.generation {
         return Err(Refusal::new(CODE_STALE_GENERATION).into());
     }
-    current_gate(account, &job).await?;
-    ready_or_refuse(&job)?;
+    live(client, &job)?;
+    if let Some(code) = failed_code(&job) {
+        return Err(Refusal::new(code).into());
+    }
     if body.offset > job.length {
         return Err(Refusal::new(CODE_STREAM_OFFSET).into());
     }
-    let available = job.length.saturating_sub(body.offset);
-    let take = available.min(body.max_bytes);
-    let bytes = read_at(&job.path, body.offset, take)?;
-    gate(&account.client, &job)?;
+    let take = job.length.saturating_sub(body.offset).min(body.max_bytes);
+    let bytes = if job.ready.load(Ordering::Acquire) {
+        read_at(&job.path, body.offset, take)?
+    } else if body.offset == 0 && take == job.length {
+        return Err(Refusal::new(CODE_NOT_READY).into());
+    } else {
+        read_authenticated(&job, body.offset, take)?
+    };
+    live(client, &job)?;
+    lookup(&body.import_id, account)?;
+    if let Some(code) = failed_code(&job) {
+        return Err(Refusal::new(code).into());
+    }
     Ok(local_bus_ok(json!({
         "offset": body.offset,
         "bytes": ramflux_protocol::encode_base64url(&bytes),
         "eof": body.offset.saturating_add(take) >= job.length,
     })))
+}
+
+fn read_authenticated(job: &Job, offset: u64, len: u64) -> Result<Vec<u8>, SdkError> {
+    let gate = || {
+        if job.cancelled.load(Ordering::Acquire)
+            || job.stop.load(Ordering::Acquire)
+            || job.finished.load(Ordering::Acquire)
+        {
+            return Err(Refusal::new(CODE_CANCELLED));
+        }
+        if bus::unix_now().map_err(|_| Refusal::new(CODE_EXPIRED))? >= job.expires_at {
+            return Err(Refusal::new(CODE_EXPIRED));
+        }
+        Ok(())
+    };
+    import_job::read_range(
+        &job.range,
+        &import_job::RangeRequest {
+            offset,
+            len,
+            length: job.length,
+            dir: &job.dir,
+            bits: &job.verified,
+            io: &job.cache_io,
+            meter: &job.meter,
+            gate: &gate,
+        },
+    )
+    .map_err(Into::into)
 }
 
 fn ready_or_refuse(job: &Job) -> Result<(), SdkError> {
@@ -382,22 +875,21 @@ fn ready_or_refuse(job: &Job) -> Result<(), SdkError> {
 
 /// # Errors
 /// Returns `not_owner` when the handle belongs to another account.
-pub(crate) async fn status(
-    account: &mut crate::bus::state::LocalBusAccountState,
+pub(crate) fn status(
+    client: &crate::RamfluxClient,
     request: &LocalBusFrame,
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let body: IdBody = serde_json::from_value(request.body.clone())?;
     let job = lookup(&body.import_id, request_account_id(request)?)?;
-    current_gate(account, &job).await?;
+    gate(client, &job)?;
     if let Some(code) = failed_code(&job) {
         return Err(Refusal::new(code).into());
     }
-    let ready = job.ready.load(Ordering::Acquire);
-    let through = if ready { job.length } else { 0 };
+    let (state, through) = progress_of(&job);
     Ok(local_bus_ok(view(
         &body.import_id,
         job.generation,
-        if ready { "ready" } else { "pending" },
+        state,
         through,
         job.length,
         job.expires_at,
@@ -415,20 +907,108 @@ pub(crate) async fn finish(
     current_gate(account, &job).await?;
     job.finished.store(true, Ordering::Release);
     remove(&body.import_id, &job);
+    import_journal::set_phase(
+        account.client.account_db()?,
+        &body.import_id,
+        ImportPhase::Finished,
+    )?;
     Ok(local_bus_ok(json!({"import_id": body.import_id, "state": "finished"})))
 }
 
 /// # Errors
 /// Returns `not_owner` when the handle belongs to another account.
 pub(crate) fn cancel(
-    _account: &mut crate::bus::state::LocalBusAccountState,
+    account: &mut crate::bus::state::LocalBusAccountState,
     request: &LocalBusFrame,
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let body: IdBody = serde_json::from_value(request.body.clone())?;
-    let job = lookup(&body.import_id, request_account_id(request)?)?;
-    job.cancelled.store(true, Ordering::Release);
-    remove(&body.import_id, &job);
+    match lookup(&body.import_id, request_account_id(request)?) {
+        Ok(job) => {
+            job.cancelled.store(true, Ordering::Release);
+            remove(&body.import_id, &job);
+        }
+        Err(refusal) if refusal.code == CODE_NOT_GRANTEE => {
+            // No live handle after a restart: the durable record decides, and the cache goes.
+            let db = account.client.account_db()?;
+            if import_journal::load_record(db, &body.import_id)?.is_none() {
+                return Err(refusal.into());
+            }
+            let root = bus::account_dir(&account.client)?;
+            let _ = fs::remove_dir_all(root.join("attachment-imports").join(&body.import_id));
+        }
+        Err(refusal) => return Err(refusal.into()),
+    }
+    let db = account.client.account_db()?;
+    let before = import_journal::load_record(db, &body.import_id)?;
+    import_journal::set_phase(db, &body.import_id, ImportPhase::Cancelled)?;
+    // The terminal snapshot is published once: only the first cancel of a live record emits it.
+    if let Some(mut terminal) = before.filter(|record| record.phase != ImportPhase::Cancelled) {
+        terminal.phase = ImportPhase::Cancelled;
+        terminal.revision = terminal.revision.saturating_add(1);
+        let body = import_journal::event_body(
+            &terminal,
+            ImportPhase::Cancelled,
+            Some(CODE_CANCELLED),
+            false,
+            false,
+        );
+        db.append_journal(
+            &import_journal::event_source(&terminal),
+            TRANSFER_TOPIC,
+            &body,
+            crate::time::now_unix_timestamp(),
+            None,
+        )
+        .map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+    }
     Ok(local_bus_ok(json!({"import_id": body.import_id, "state": "cancelled"})))
+}
+
+/// `attachment.import.export`: writes the whole verified plaintext to a new file at `path`.
+/// Only a live ready handle exports; a restarted account replays the import first.
+/// # Errors
+/// Returns `not_owner`, `stale_generation`, `not_ready`, `cancelled`, `expired`, or `path_refused`.
+pub(crate) fn export(
+    client: &crate::RamfluxClient,
+    request: &LocalBusFrame,
+    alive: &dyn Fn() -> Result<(), SdkError>,
+) -> Result<LocalBusDispatchResult, SdkError> {
+    let body: ExportBody = serde_json::from_value(request.body.clone())?;
+    let job = lookup(&body.import_id, request_account_id(request)?)?;
+    if body.generation != job.generation {
+        return Err(Refusal::new(CODE_STALE_GENERATION).into());
+    }
+    live(client, &job)?;
+    ready_or_refuse(&job)?;
+    super::import_export::publish(&job.path, job.length, Path::new(&body.path), &|| {
+        alive()?;
+        live(client, &job)
+    })?;
+    Ok(local_bus_ok(json!({
+        "import_id": body.import_id,
+        "generation": job.generation,
+        "plaintext_length": job.length,
+    })))
+}
+
+/// Runs on the bounded account reader pool, outside a read snapshot so export's
+/// authorization checks see deletions committed while the file is being copied.
+/// # Errors
+/// Returns the same import refusals as the actor entry points, or a retired reader error.
+pub(crate) fn read_import(
+    client: &crate::RamfluxClient,
+    request: &LocalBusFrame,
+    alive: &dyn Fn() -> Result<(), SdkError>,
+) -> Result<Value, SdkError> {
+    alive()?;
+    let result = match request.method.as_str() {
+        "attachment.import.status" => status(client, request),
+        "attachment.import.read" => read(client, request),
+        "attachment.import.export" => export(client, request, alive),
+        _ => return Err(SdkError::LocalBus("unsupported import read".to_owned())),
+    }?;
+    alive()?;
+    Ok(result.response_body)
 }
 
 /// `relay_erased` is reported only after a confirmed cleanup ACK.
@@ -458,6 +1038,32 @@ fn reap(now: u64) {
     }
 }
 
+/// The live handle for an import, if it has not died.
+fn live_job(import_id: &str, now: u64) -> Option<Arc<Job>> {
+    let table = jobs().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    table.get(import_id).filter(|job| !job.dead(now)).cloned()
+}
+
+fn job_view(import_id: &str, job: &Job) -> Value {
+    let (state, through) = progress_of(job);
+    view(import_id, job.generation, state, through, job.length, job.expires_at)
+}
+
+fn progress_of(job: &Job) -> (&'static str, u64) {
+    if job.ready.load(Ordering::Acquire) {
+        return ("ready", job.length);
+    }
+    let bits = {
+        let guard = job.verified.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.clone()
+    };
+    if bits.iter().any(|bit| *bit) {
+        ("range_ready", import_job::prefix_through(job.length, &bits))
+    } else {
+        ("pending", 0)
+    }
+}
+
 fn count_ok(account: &str) -> Result<(), Refusal> {
     let table = jobs().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mine = table.values().filter(|job| job.account == account).count();
@@ -465,26 +1071,6 @@ fn count_ok(account: &str) -> Result<(), Refusal> {
         return Err(Refusal::new(CODE_DISK_FULL));
     }
     Ok(())
-}
-
-fn resume_existing(
-    account_id: &str,
-    import_id: &str,
-    body: &BeginBody,
-) -> Result<LocalBusDispatchResult, SdkError> {
-    let job = lookup(import_id, account_id)?;
-    if job.message_id != body.message_id || job.index != body.index {
-        return Err(Refusal::new(CODE_DUPLICATE).into());
-    }
-    let ready = job.ready.load(Ordering::Acquire);
-    Ok(local_bus_ok(view(
-        import_id,
-        job.generation,
-        if ready { "ready" } else { "pending" },
-        if ready { job.length } else { 0 },
-        job.length,
-        job.expires_at,
-    )))
 }
 
 fn fail(job: &Job, code: &'static str) {
@@ -622,6 +1208,31 @@ pub(crate) fn fence_group(group: &[u8; 32]) {
     }
 }
 
+/// Refresh membership on the account actor before its reader pool copies any bytes.
+pub(crate) async fn refresh_import(
+    account: &crate::bus::state::LocalBusAccountState,
+    request: &LocalBusFrame,
+) -> Result<(), SdkError> {
+    let body: IdBody = serde_json::from_value(request.body.clone())?;
+    let job = lookup(&body.import_id, request_account_id(request)?)?;
+    current_gate(account, &job).await
+}
+
+pub(crate) fn group_import_read(request: &LocalBusFrame) -> bool {
+    if !matches!(
+        request.method.as_str(),
+        "attachment.import.status" | "attachment.import.read" | "attachment.import.export"
+    ) {
+        return false;
+    }
+    let Some(id) = request.body.get("import_id").and_then(Value::as_str) else { return false };
+    jobs()
+        .lock()
+        .ok()
+        .and_then(|table| table.get(id).map(|job| job.group_scope.is_some()))
+        .unwrap_or(false)
+}
+
 fn gate(client: &crate::RamfluxClient, job: &Job) -> Result<(), SdkError> {
     super::retire::barrier(client, &job.message_id)?;
     if let Some(scope) = &job.group_scope {
@@ -635,6 +1246,15 @@ fn gate(client: &crate::RamfluxClient, job: &Job) -> Result<(), SdkError> {
     }
     if bus::unix_now()? >= job.expires_at {
         return Err(Refusal::new(CODE_EXPIRED).into());
+    }
+    Ok(())
+}
+
+/// Owner, expiry, delete, and the suspend drain (`Job.stop`).
+fn live(client: &crate::RamfluxClient, job: &Job) -> Result<(), SdkError> {
+    gate(client, job)?;
+    if job.stop.load(Ordering::Acquire) {
+        return Err(Refusal::new(CODE_CANCELLED).into());
     }
     Ok(())
 }
@@ -659,29 +1279,6 @@ fn view(
         "plaintext_length": length,
         "expires_at": expires,
     })
-}
-
-fn bound(client: &crate::RamfluxClient, body: &BeginBody) -> Result<Option<String>, SdkError> {
-    let Some(row) = client.account_db()?.client_record(BINDING, &body.operation_id)? else {
-        return Ok(None);
-    };
-    if row.get("message_id").and_then(Value::as_str) != Some(&body.message_id)
-        || row.get("index").and_then(Value::as_u64) != Some(body.index)
-    {
-        return Err(Refusal::new(CODE_DUPLICATE).into());
-    }
-    Ok(row.get("import_id").and_then(Value::as_str).map(str::to_owned))
-}
-
-fn save_binding(
-    client: &crate::RamfluxClient,
-    operation_id: &str,
-    import_id: &str,
-    body: &BeginBody,
-) -> Result<(), SdkError> {
-    let row = json!({"import_id": import_id, "message_id": body.message_id, "index": body.index});
-    client.account_db()?.persist_client_record(BINDING, operation_id, &row)?;
-    Ok(())
 }
 
 fn read_at(path: &Path, offset: u64, len: u64) -> Result<Vec<u8>, Refusal> {
@@ -723,6 +1320,13 @@ struct IdBody {
     import_id: String,
 }
 
+#[derive(Deserialize)]
+struct ExportBody {
+    import_id: String,
+    generation: u64,
+    path: String,
+}
+
 /// Test seam: registers an open import handle so a fence can be observed.
 #[cfg(test)]
 pub(crate) fn test_register_job(import_id: &str, account: &str, message_id: &str, path: PathBuf) {
@@ -731,7 +1335,6 @@ pub(crate) fn test_register_job(import_id: &str, account: &str, message_id: &str
         message_id: message_id.to_owned(),
         group_scope: None,
         _metadata_budget: None,
-        index: 0,
         generation: 1,
         length: 0,
         expires_at: u64::MAX,
@@ -741,9 +1344,15 @@ pub(crate) fn test_register_job(import_id: &str, account: &str, message_id: &str
         ready: AtomicBool::new(true),
         failed: Mutex::new(None),
         cancelled: AtomicBool::new(false),
+        paused: AtomicBool::new(false),
+        journal: std::sync::OnceLock::new(),
         finished: AtomicBool::new(false),
         meter: budget::Meter::default(),
         privacy: Mutex::new(None),
+        stop: Arc::new(AtomicBool::new(false)),
+        verified: Mutex::new(Vec::new()),
+        cache_io: Mutex::new(()),
+        range: import_job::RangeKey::Whole,
     });
     jobs()
         .lock()

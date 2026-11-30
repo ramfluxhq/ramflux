@@ -22,6 +22,7 @@ pub(crate) fn metadata_of(record: &StoredAgentRecord) -> g::AgentMetadata {
         identity: Some(record.identity.clone()),
         access: Some(record.access.clone()),
         role: record.role.clone(),
+        parent: record.parent.clone(),
     }
 }
 
@@ -57,6 +58,7 @@ pub(crate) fn apply_metadata(
         lifecycle: if retired { LIFECYCLE_RETIRED } else { LIFECYCLE_ACTIVE }.into(),
         identity: identity.clone(),
         change_seq: 0,
+        parent: metadata.parent.clone(),
         provider: None,
         model: None,
         autonomy: None,

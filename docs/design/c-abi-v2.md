@@ -125,6 +125,34 @@ whole seconds, integer; 0 when no wait applies), `code_attempts_exhausted`
 next wait starts; 0 while a wait is active) and `code_attempts_before_exhausted`
 (attempts left before exhaustion; 0 once attempts are exhausted).
 
+The same ready body, and every `account.app_lock.changed` body, also carries
+`engaged` (boolean). It is `true` only when this daemon run authenticated the
+account and the app lock has since closed it (`manual` or `timeout`, including
+`account.lock` and `account.sign_out` while the policy is on). It is `false`
+when the account was never opened since daemon start (`cold_start`), and while
+the fence is `unlocked`, `armed`, or the policy is off. Fence admission is
+unchanged: `cold_start` still requires an unlock before the account opens.
+
+`reason` is informational. The lock epoch uses this closed set:
+
+| `reason` | Transition |
+|---|---|
+| `cold_start` | Daemon start while the policy is on. The account has not been authenticated in this run. |
+| `authenticated` | Daemon start while the policy is off, or a successful unlock (`account.unlock`, prompted unlock, recovery) while the policy is on. The fence is open. |
+| `manual` | `account.app_lock.lock`, or `account.lock` / `account.sign_out` while the policy is on. |
+| `timeout` | The lifecycle deadline reached 0 (background, `device_locked`, suspend, or a zero timeout). |
+
+`account.app_lock.configure` records `configured` and leaves the fence open.
+While a deadline is running and has not expired, `reason` is null and `state`
+is `armed`. An unreadable policy row reports `reason` `custody_unavailable`,
+`state` `unavailable`, and `engaged` false. That value is not an epoch reason.
+
+An app-locked `account.list` row carries `engaged` in both arrays. `accounts`
+is `{id, locked, engaged}` plus `display_name` when the request header names
+that account and the picker name is non-empty. `account_details` is
+`{id, state:"locked", locked, engaged}`. Rows that are not app-locked stay as
+they are.
+
 The `wrong_passphrase` refusal body carries those same two counters, read after
 the failed attempt has been counted. `reason_code` stays `wrong_passphrase`.
 After `n` counted failures the counters are `max(0, 5 - n)` and `max(0, 10 - n)`.
@@ -285,6 +313,45 @@ shutdown is unfinished. It never interrupts the supervisor or grants ownership
 to a replacement. Stop submissions and event pumps before closing; a lost reply
 still has unknown business effects.
 
+## Account session events
+
+`account.session.changed` is pushed to every live connection after the daemon
+commits the change, including this in-process connection and connections that
+never called a method on that account. It is not a journal topic. `event_poll`
+returns it before subscription frames, including when no subscription is open.
+The host does not need `bus.subscribe`.
+
+Each connection has a bounded queue of these frames, separate from the
+`account.app_lock.changed` slot. The queue holds at most one pending frame per
+account: a newer event for that account replaces the older one and leaves
+other accounts in place. When the queue is full of distinct accounts, the
+oldest account's pending frame is dropped.
+
+The body has no secrets:
+
+```json
+{
+  "local_account_id": "<id>",
+  "state": "unlocked",
+  "reason": "unlock",
+  "generation": 1
+}
+```
+
+`state` is `unlocked`, `locked`, or `removed` (the id is gone from
+`account.list`). `reason` is `lock` (`account.lock`, or a daemon close of an
+open session), `sign_out`, `unlock` (code or silent), `switch` (the silent
+open inside `account.switch`), `created` (create, or a pairing join that
+leaves the account open), `restored` (startup reopen or recovery), `removed`
+(`account.remove_local`), or `app_lock` (app-lock engage). A release that is
+part of an unlock is reported as `unlock`; `account.app_lock.changed` is
+still sent. `generation` is a decimal integer that increases by one per
+account inside this daemon process.
+
+`event_poll` returns the frame with status 0. It is not tagged as a
+subscription event, so hosts must not drop it for a subscription-generation
+mismatch.
+
 ## Events and errors
 
 The cbindgen header declares `int32_t ramflux_v2_event_reset(uint64_t handle, uint64_t subscription_generation)`.
@@ -317,7 +384,10 @@ Cancelled=25, Closed=26 and ResyncRequired=27 without changing v1. Unknown
 business error names map to Internal=16 while preserving the full typed SDK
 error frame. Attachment refusals, including `authority_unavailable`, map to
 InvalidArgument (1); the error frame still carries the stable code string.
-Native code must inspect numeric codes, not diagnostic prose.
+A missing contact or recipient home pin keeps the `authority_unavailable` family
+and reports `reason_code: "home_unpinned"`. Missing verified authority records
+remain distinct. Native code must inspect numeric codes and machine reasons,
+not diagnostic prose.
 
 Host pointers must be aligned and valid for their documented lengths. Null,
 invalid lengths, duplicate I-JSON members and invalid handles are rejected.
@@ -909,8 +979,21 @@ Resume needs no unlock prompt. An open config may set `"resume_wait_ms"` (0 to 5
 default 250) to let resume retry the data root lock (`daemon.lock`) for that long.
 The wait only polls the kernel lock; it never asks the holder to yield, unlike
 `session_lease`. When the lock is still held after the wait, resume returns
-`AccountBusy` (18) and the client stays suspended. The worker publishes the completed lifecycle state
-even if the synchronous caller times out. Normal successful suspend still cancels
+`AccountBusy` (18) and the client stays suspended. The synchronous call waits 10
+seconds. The account actor may drain attachment workers for 30. If the call
+returns `Timeout` (`lifecycle_timed_out`), the lifecycle is `suspending`: not
+`suspended`, and not `active`. It stays `suspending` until that drain finishes.
+The worker then publishes `account.suspend` with `lifecycle` `suspended` (files
+released, or admission still fenced after a failed rollback) or `active`
+(rollback reopened the owners), even if this call already returned. The bus
+refusal `ClientSuspended` carries the same `lifecycle`: `suspending` while files
+are still open, `suspended` after they are released. A new `ramflux_v2_execute`
+during `suspending` returns `AccountBusy` (18), reason `suspending`, and is not
+admitted. During `suspended` it returns status 30, reason `suspended`. A relay
+ACK for a slice already sent is still written to the local checkpoint during the
+drain. The journal queue stays bounded. A resume issued while the state is
+`suspending` waits behind the drain; if that call also times out, the worker
+still publishes the final state. Normal successful suspend still cancels
 the subscription, releases files and stops networking; resume reopens them.
 
 A live or pending call in any account makes suspend return `AccountBusy` (18),

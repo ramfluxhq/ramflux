@@ -131,6 +131,19 @@ fn refuse_closed(client: &Client) -> Result<(), CAbiError> {
     }
     Ok(())
 }
+
+/// `suspending` is not a finished suspend. `suspended` is.
+fn refuse_lifecycle(client: &Client) -> Result<(), CAbiError> {
+    match client.shared.lifecycle_phase() {
+        super::state::LIFECYCLE_SUSPENDED => {
+            Err(CAbiError::with_status(RamfluxV2Status::Suspended as i32, "suspended"))
+        }
+        super::state::LIFECYCLE_SUSPENDING => {
+            Err(CAbiError::new(RamfluxErrorCode::AccountBusy, "suspending"))
+        }
+        _ => Ok(()),
+    }
+}
 fn internal() -> CAbiError {
     CAbiError::new(RamfluxErrorCode::Internal, "bridge lock poisoned")
 }
@@ -525,10 +538,8 @@ pub extern "C" fn ramflux_v2_execute(
                 _ => OperationKind::Request,
             };
         }
+        refuse_lifecycle(&client)?;
         let mut operations = client.shared.operations.lock().map_err(|_| internal())?;
-        if client.shared.suspended.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(CAbiError::with_status(RamfluxV2Status::Suspended as i32, "suspended"));
-        }
         if operations.len() >= MAX_OPERATIONS {
             return Err(busy());
         }
@@ -713,6 +724,10 @@ pub extern "C" fn ramflux_v2_event_poll(handle: u64, out: *mut *mut RamfluxBuffe
                 super::buffer::write_buffer(out, bytes.to_vec())?;
                 return Ok(());
             }
+            if let Some(bytes) = client.shared.pop_session() {
+                super::buffer::write_buffer(out, bytes.to_vec())?;
+                return Ok(());
+            }
             let mut events = client.shared.events.lock().map_err(|_| internal())?;
             while events.queue.front().is_some_and(|event| {
                 !events.active || event.generation == 0 || event.generation != events.generation
@@ -769,7 +784,21 @@ fn is_card_code(name: &str) -> bool {
     )
 }
 
+fn hierarchy_code(name: &str) -> Option<i32> {
+    use RamfluxErrorCode as E;
+    match name {
+        "agent_parent_invalid" => Some(E::InvalidArgument as i32),
+        "agent_hierarchy_unavailable" => Some(E::UnsupportedVersion as i32),
+        "agent_referenced" => Some(E::PermissionDenied as i32),
+        _ => None,
+    }
+}
+
 pub(super) fn error_code(name: &str) -> i32 {
+    hierarchy_code(name).unwrap_or_else(|| status_code(name))
+}
+
+fn status_code(name: &str) -> i32 {
     use RamfluxErrorCode as E;
     match name {
         "InvalidArgument"
@@ -818,6 +847,7 @@ pub(super) fn error_code(name: &str) -> i32 {
         | "recipient_limit"
         | "expired"
         | "cancelled"
+        | "OperationReconciliationRequired"
         | "retirement_pending"
         | "large_attachments" => E::InvalidArgument as i32,
         name if is_card_code(name) => E::InvalidArgument as i32,

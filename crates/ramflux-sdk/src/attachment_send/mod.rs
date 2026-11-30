@@ -24,7 +24,10 @@ mod group_preflight;
 pub(crate) mod group_publish;
 mod handles;
 pub(crate) mod hooks;
+mod import_cache;
+mod import_export;
 mod import_job;
+pub(crate) mod import_journal;
 pub(crate) mod limits;
 #[cfg(test)]
 mod listener;
@@ -49,6 +52,7 @@ mod seal_job;
 #[cfg(test)]
 mod section10;
 pub(crate) mod send_journal;
+pub(crate) mod send_reconcile;
 mod store;
 mod targets;
 mod thumbnail;
@@ -61,7 +65,8 @@ pub(crate) use bus::{
 };
 pub(crate) use codes::{
     CODE_AUTHORITY_UNAVAILABLE, CODE_CANCELLED, CODE_DUPLICATE, CODE_LAYOUT_INVALID,
-    CODE_MANIFEST_TOO_LARGE, CODE_SEAL_FAILED, CODE_STREAM_CLOSED, Refusal, because, refusal_for,
+    CODE_MANIFEST_TOO_LARGE, CODE_SEAL_FAILED, CODE_STREAM_CLOSED, Refusal, because, home_unpinned,
+    refusal_for,
 };
 pub use digest::PlaintextDigester;
 pub(crate) use grant_wrap::{load as grants_of, stored_media};
@@ -82,7 +87,7 @@ pub(crate) fn stop_group_uploads(
     }
     Ok(())
 }
-pub(crate) use handles::remember_sent;
+pub(crate) use handles::{group_import_read, read_import, refresh_import, remember_sent};
 
 pub(crate) fn fence_group_post(group: &[u8; 32], post: &[u8; 16]) {
     handles::fence_message(&group_import::message_id(group, post));

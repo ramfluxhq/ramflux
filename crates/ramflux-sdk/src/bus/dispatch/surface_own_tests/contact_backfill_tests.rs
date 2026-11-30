@@ -14,6 +14,15 @@ async fn parked_contact_is_retried_after_schedule_and_delivered_from_slow_gatewa
     Box::pin(slow_contact(true)).await
 }
 
+fn assert_block_sync_queued(queued: &[serde_json::Value]) {
+    assert_eq!(queued.len(), 1);
+    assert!(
+        queued[0]["intent"]["conversation"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("block-sync:"))
+    );
+}
+
 async fn slow_contact(park: bool) -> TestResult {
     let root = runtime_tests::root(if park { "parked-slow-contact" } else { "slow-contact" });
     let mut source = runtime_tests::account(
@@ -64,7 +73,9 @@ async fn slow_contact(park: bool) -> TestResult {
         assert_eq!(crate::bus::own_contact_backfill::drive(&source).await?, 0);
         assert_eq!(source.client.account_db()?.actor_state_usage("own-contact/parked/")?.0, 1);
         assert_eq!(crate::bus::own_contact_backfill::drive(&source).await?, 0);
-        assert_eq!(source.client.account_db()?.actor_state_usage("own-device/send/")?.0, 0);
+        assert_block_sync_queued(
+            &source.client.account_db()?.list_actor_states("own-device/send/")?,
+        );
         // Advance the durable retry deadline, without changing roster or directory state.
         let mut progress: serde_json::Value = source
             .client
@@ -91,8 +102,8 @@ async fn slow_contact(park: bool) -> TestResult {
     let own = Arc::clone(&gateway.own);
     source
         .install_test_session(GatewaySessionEngine::with_test_transport(config, Box::new(gateway)));
-    assert_eq!(crate::bus::own_device_copy::flush(&mut source).await?, 1);
-    let packet = own.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(0);
+    assert_eq!(crate::bus::own_device_copy::flush(&mut source).await?, 2);
+    let packet = super::last_recorded_copy(&own)?;
     assert!(
         crate::client::native_test_support::bus::receive_copy(
             &mut sibling.client,

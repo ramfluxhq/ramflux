@@ -140,6 +140,7 @@ struct CAbiError {
     code: RamfluxErrorCode,
     message: String,
     status: Option<i32>,
+    reason_code: Option<&'static str>,
 }
 
 type CAbiResult<T> = Result<T, CAbiError>;
@@ -203,6 +204,8 @@ struct ErrorJson<'a> {
     code: i32,
     name: &'a str,
     message: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason_code: Option<&'a str>,
     retry_after_ms: Option<u64>,
     correlation_id: String,
 }
@@ -805,6 +808,7 @@ fn error_json(error: &CAbiError) -> ErrorJson<'_> {
         code: error.code as i32,
         name: error.code.name(),
         message: &error.message,
+        reason_code: error.reason_code,
         retry_after_ms: (error.code == RamfluxErrorCode::AccountBusy).then_some(1_000),
         correlation_id: format!("cabi-{}", current_millis()),
     }
@@ -890,7 +894,17 @@ fn clear_optional_out_error(out_error_json: *mut *mut RamfluxBuffer) {
 }
 
 fn map_sdk_error(error: &SdkError) -> CAbiError {
-    CAbiError::new(sdk_error_code(error), error.to_string())
+    let mut mapped = CAbiError::new(sdk_error_code(error), error.to_string());
+    if matches!(
+        error,
+        SdkError::OperationReconciliationRequired(_)
+            | SdkError::Storage(
+                ramflux_storage::StorageError::OperationReconciliationRequired { .. }
+            )
+    ) {
+        mapped.reason_code = Some("OperationReconciliationRequired");
+    }
+    mapped
 }
 
 fn transport_error_code(error: &ramflux_transport::TransportError) -> RamfluxErrorCode {
@@ -1157,11 +1171,16 @@ fn current_millis() -> u128 {
 
 impl CAbiError {
     fn new(code: RamfluxErrorCode, message: impl Into<String>) -> Self {
-        Self { code, message: message.into(), status: None }
+        Self { code, message: message.into(), status: None, reason_code: None }
     }
 
     pub(super) fn with_status(status: i32, message: impl Into<String>) -> Self {
-        Self { code: RamfluxErrorCode::Internal, message: message.into(), status: Some(status) }
+        Self {
+            code: RamfluxErrorCode::Internal,
+            message: message.into(),
+            status: Some(status),
+            reason_code: None,
+        }
     }
 }
 

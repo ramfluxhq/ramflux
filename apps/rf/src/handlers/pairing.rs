@@ -12,6 +12,8 @@ use ramflux_protocol::custody::pairing::{
     native::InviteToken,
 };
 use ramflux_sdk::custody::pairing::private_credential::PairingBusClient;
+
+pub(super) use super::terminal_provider::TerminalProvider;
 use std::{
     fs::{File, OpenOptions},
     io::{Read, Write},
@@ -50,6 +52,8 @@ async fn handle_attended(socket: PathBuf, command: PairingCommand) -> Result<(),
             lease_not_before,
             lease_expires_at,
             invitation_out,
+            device_label,
+            platform,
         } => {
             begin(
                 &mut bus,
@@ -61,6 +65,8 @@ async fn handle_attended(socket: PathBuf, command: PairingCommand) -> Result<(),
                     capabilities,
                     lease_not_before,
                     lease_expires_at,
+                    device_label,
+                    platform,
                 },
                 invitation_out,
                 &display,
@@ -68,8 +74,16 @@ async fn handle_attended(socket: PathBuf, command: PairingCommand) -> Result<(),
             .await
         }
 
-        PairingAction::Join { display_name, invitation_file } => {
-            join(&mut bus, &command.account, display_name, &invitation_file, &display).await
+        PairingAction::Join { display_name, invitation_file, device_label, platform } => {
+            join(
+                &mut bus,
+                &command.account,
+                display_name,
+                &invitation_file,
+                &display,
+                DeviceFace { label: device_label, platform },
+            )
+            .await
         }
         PairingAction::Confirm {
             operation,
@@ -164,14 +178,20 @@ async fn cancel(
     finish(display, result)
 }
 
+pub(super) struct DeviceFace {
+    pub(super) label: Option<String>,
+    pub(super) platform: Option<String>,
+}
+
 async fn join(
     bus: &mut PairingBusClient,
     account: &str,
     display_name: String,
     path: &Path,
     display: &sas::Display<'_>,
+    face: DeviceFace,
 ) -> Result<(), RfError> {
-    join_request(bus, account, ("join", display_name), path, display).await
+    join_request(bus, account, ("join", display_name), path, display, face).await
 }
 async fn join_request(
     bus: &mut PairingBusClient,
@@ -179,6 +199,7 @@ async fn join_request(
     (action, display_name): (&str, String),
     path: &Path,
     display: &sas::Display<'_>,
+    face: DeviceFace,
 ) -> Result<(), RfError> {
     let owned = registry::JoinedFile::open(path)?;
     let token = read_invitation(path)?;
@@ -192,7 +213,14 @@ async fn join_request(
         bus,
         account,
         action,
-        &Join { schema: "ramflux.pairing.Join.v2".into(), version: 2, token, display_name },
+        &Join {
+            schema: "ramflux.pairing.Join.v2".into(),
+            version: 2,
+            token,
+            display_name,
+            device_label: face.label,
+            platform: face.platform,
+        },
     )
     .await?;
     if matches!(&result.outcome, Outcome::Update { value } if value.operation_id!=expected_operation)
@@ -380,45 +408,3 @@ fn read_invitation(path: &Path) -> Result<InviteToken, RfError> {
 
 #[cfg(test)]
 mod tests;
-
-/// Secrets come exclusively from the controlling terminal, including phone-primary phrase input.
-pub(super) struct TerminalProvider;
-impl ramflux_sdk::custody::pairing::LocalCredentialProvider for TerminalProvider {
-    fn provide(
-        &self,
-        request: &ramflux_protocol::custody::pairing::local_dto::CredentialRequest,
-    ) -> Result<ramflux_sdk::custody::pairing::CredentialOutcome, ramflux_sdk::SdkError> {
-        use ramflux_sdk::custody::pairing::{CredentialOutcome, SecretUtf8};
-        let read = || -> Result<CredentialOutcome, RfError> {
-            let mut terminal = super::account_ceremony::Terminal::open()?;
-            let prompt = match request.action.as_str() {
-                "setup" => "New account code, 6 digits (hidden): ",
-                "unlock" => "Account code, 6 digits (hidden): ",
-                "phrase" => "Recovery phrase for this primary transfer (hidden): ",
-                _ => return Ok(CredentialOutcome::Refused),
-            };
-            let pass = terminal.line(prompt, true)?;
-            if request.action == "setup" {
-                ramflux_sdk::check_new_passphrase(&pass)
-                    .map_err(|error| RfError::Sdk(error.into()))?;
-            }
-            let confirmation = if request.action == "setup" {
-                let repeated = terminal.line("Repeat account code (hidden): ", true)?;
-                Some(SecretUtf8::from_bytes(repeated.as_bytes())?)
-            } else {
-                None
-            };
-            Ok(CredentialOutcome::Provided {
-                passphrase: SecretUtf8::from_bytes(pass.as_bytes())?,
-                confirmation,
-            })
-        };
-        // UI refusal/EOF/unavailable controlling terminal never falls back to stdin or env.
-        // A passphrase-policy refusal is the typed rule, not a terminal refusal.
-        match read() {
-            Ok(outcome) => Ok(outcome),
-            Err(RfError::Sdk(error @ ramflux_sdk::SdkError::PassphrasePolicy(_))) => Err(error),
-            Err(_) => Ok(CredentialOutcome::Refused),
-        }
-    }
-}

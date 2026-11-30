@@ -21,6 +21,10 @@ pub(super) async fn execute(
     // A cold account can admit a read to its mailbox before its reader pool exists.
     // Once restored, use the same read dispatcher as the warm-pool path.
     if super::readers::is_reader_request(&command.request.method) {
+        if crate::attachment_send::group_import_read(&command.request) {
+            let account = local_bus_account(state, account_id)?;
+            crate::attachment_send::refresh_import(account, &command.request).await?;
+        }
         return Ok(ActorResponse {
             body: super::readers::read_account(state, account_id, &command.request)?,
             events: Vec::new(),

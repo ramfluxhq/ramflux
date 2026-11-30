@@ -12,6 +12,10 @@ pub use account_db::backup_database::{
 pub use account_db::backup_edit_register::PARKED_EDIT_REVIEW;
 pub use account_db::backup_media::{BackupMedia, BackupMediaSegment};
 pub use account_db::backup_merge::{BackupItemRefusal, BackupMergeReport};
+pub use account_db::block_sync::{
+    BLOCK_SYNC_WINDOW_SECS, BlockDecisionRecord, KIND_CONTACT_REQUEST, KIND_FRIEND_LINK,
+    MAX_BLOCK_DECISIONS, block_decision_supersedes,
+};
 pub use account_db::local_search;
 pub use account_db::restore_floor::{FloorPolicy, admit_floor};
 mod account_erase;
@@ -133,6 +137,9 @@ pub use account_db::pairing::admission::PairingAdmissionReader;
 pub use account_db::pairing::full_reference::{FULL_STAGE_REFERENCE_KIND, FullStageReference};
 pub use account_db::pairing::journal::{AdoptionRow, FloorRow, HeadRow, LiveRow, TerminalRow};
 pub use account_db::pairing::own_sync::PairingOwnSyncJob;
+pub use account_db::pairing::refresh_owner::{
+    AUTHORITY_REFRESH_OWNER, AuthorityRefreshCommit, MAX_AUTHORITY_REFRESH_OWNER_BYTES,
+};
 pub use account_db::raw_inner::{
     KnownContentEvidence, RawInnerCopy, RawInnerCopyKind, RawInnerCopyWrite, RawInnerQuota,
     RawInnerQuotaScope, RawInnerReparseRow,

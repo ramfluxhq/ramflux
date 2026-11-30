@@ -299,7 +299,7 @@ async fn contact02_r2_start_uses_the_real_adapter_capabilities_and_keeps_manual_
 #[tokio::test]
 async fn a_real_rfd_missing_account_emits_a_typed_loss_that_stops_the_host() -> TestResult {
     let f = Fixture::new()?;
-    let config = ramflux_sdk::LocalBusConfig::new(&f.config.socket, f.root.join("daemon"));
+    let config = ramflux_sdk::LocalBusConfig::new(&f.config.socket, f.root.path().join("daemon"));
     let (shutdown, receiver) = tokio::sync::watch::channel(false);
     let daemon = tokio::spawn(ramflux_sdk::serve_local_bus_until(config, receiver));
     let flow = async {

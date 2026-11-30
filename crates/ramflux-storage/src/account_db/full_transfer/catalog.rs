@@ -78,6 +78,9 @@ pub enum CodecRule {
     SqlMacSubkeys,
     /// Closed canonical public `DeviceRef` JSON text (at most 512 bytes), not opaque JSON.
     SqlDeviceRef,
+    /// Exact fixed signing-floor namespace and closed bounded range/revision value.
+    SqlCustodyRevisionKey,
+    SqlCustodyRevision,
     /// Raw SQL byte cell with an exact semantic width; never an opaque JSON codec.
     SqlBytes {
         length: U64,
@@ -154,16 +157,7 @@ impl FamilyRule {
         }
         Ok(())
     }
-    /// Validate the compiled declaration before hashing or using its SQL projection.
-    /// # Errors
-    /// Refuses incomplete/ambiguous cells, keys, exclusions or recursive descriptors.
-    pub fn validate(&self) -> Result<(), StorageError> {
-        if !identifier(self.id, true)
-            || self.codec_version.0 == 0
-            || self.key_grammar_version.0 != 1
-        {
-            return Err(unsupported());
-        }
+    fn validate_selector(&self) -> Result<(), StorageError> {
         match self.selector {
             FamilySelector::Table(table) => {
                 if !identifier(table, false)
@@ -179,6 +173,37 @@ impl FamilyRule {
                 }
             }
         }
+        Ok(())
+    }
+    fn validate_signing_floor(&self) -> Result<(), StorageError> {
+        for field in self.codec {
+            if matches!(
+                field.codec,
+                CodecRule::SqlCustodyRevision | CodecRule::SqlCustodyRevisionKey
+            ) && (self.id != crate::account_db::pairing::issued_revision::FAMILY
+                || self.merge != MergeRule::CursorMax
+                || !matches!(
+                    (field.name, field.codec),
+                    ("state_kind", CodecRule::SqlCustodyRevisionKey)
+                        | ("state_json", CodecRule::SqlCustodyRevision)
+                ))
+            {
+                return Err(unsupported());
+            }
+        }
+        Ok(())
+    }
+    /// Validate the compiled declaration before hashing or using its SQL projection.
+    /// # Errors
+    /// Refuses incomplete/ambiguous cells, keys, exclusions or recursive descriptors.
+    pub fn validate(&self) -> Result<(), StorageError> {
+        if !identifier(self.id, true)
+            || self.codec_version.0 == 0
+            || self.key_grammar_version.0 != 1
+        {
+            return Err(unsupported());
+        }
+        self.validate_selector()?;
         let current_mac = matches!(self.selector, FamilySelector::Table("account_mac_bundle"))
             && self.id == "sql/account_mac_bundle/portable"
             && self.key == ["bundle_id"];
@@ -201,6 +226,7 @@ impl FamilyRule {
         }) {
             return Err(unsupported());
         }
+        self.validate_signing_floor()?;
         let mut remaining = 4096;
         validate_fields(self.codec, 0, &mut remaining)?;
         if self.cells.len() > 256 || self.excluded.len() > 256 || self.key.len() > 256 {
@@ -264,6 +290,8 @@ impl FamilyRule {
                     field.codec,
                     CodecRule::SqlMacSubkeys
                         | CodecRule::SqlDeviceRef
+                        | CodecRule::SqlCustodyRevisionKey
+                        | CodecRule::SqlCustodyRevision
                         | CodecRule::SqlBytes { .. }
                         | CodecRule::SqlBase64 { .. }
                         | CodecRule::SqlI64 { .. }
@@ -288,8 +316,12 @@ impl FamilyRule {
                 CodecRule::Scalar { cell_type } | CodecRule::RequiresOwner { cell_type, .. } => {
                     Some(cell_type)
                 }
-                CodecRule::SqlMacSubkeys | CodecRule::SqlBytes { .. } => Some(CellType::Bytes),
-                CodecRule::SqlBase64 { .. } | CodecRule::SqlDeviceRef => Some(CellType::Utf8),
+                CodecRule::SqlMacSubkeys
+                | CodecRule::SqlCustodyRevision
+                | CodecRule::SqlBytes { .. } => Some(CellType::Bytes),
+                CodecRule::SqlBase64 { .. }
+                | CodecRule::SqlDeviceRef
+                | CodecRule::SqlCustodyRevisionKey => Some(CellType::Utf8),
                 CodecRule::SqlI64 { .. } => Some(CellType::I64),
                 _ => None,
             };
@@ -403,7 +435,10 @@ fn validate_codec(
     }
     *remaining -= 1;
     match codec {
-        CodecRule::SqlMacSubkeys | CodecRule::SqlDeviceRef => {
+        CodecRule::SqlMacSubkeys
+        | CodecRule::SqlDeviceRef
+        | CodecRule::SqlCustodyRevision
+        | CodecRule::SqlCustodyRevisionKey => {
             if depth != 1 {
                 return Err(unsupported());
             }
@@ -589,6 +624,7 @@ mod receive;
 mod recovery;
 mod routing;
 mod runtime;
+mod signing_floor;
 mod surfaces;
 mod tail_application_local;
 mod tail_local;
@@ -600,6 +636,8 @@ pub const fn full_transfer_catalog() -> &'static [FamilyRule] {
     TABLE_CATALOG
 }
 static TABLE_CATALOG: &[FamilyRule] = &[
+    local_actor::LEASE_STATUS_RULE,
+    local_actor::REFRESH_OWNER_RULE,
     local_actor::SAFETY_RULE,
     surfaces::RULE_0,       // sql/a2ui_surface_cache
     objects::RULE_1,        // sql/account_erasure_generation
@@ -722,22 +760,23 @@ static TABLE_CATALOG: &[FamilyRule] = &[
     identity::RULE_125,     // sql/root_identity_key_upgrade
     identity::RULE_126,     // sql/runtime_account_identity
     receipts::RULE_127,     // sql/runtime_ack
-    runtime::RULE_128,      // sql/runtime_actor_state
-    objects::RULE_129,      // sql/runtime_attachment_budget
-    objects::RULE_130,      // sql/runtime_attachment_expiry
-    objects::RULE_131,      // sql/runtime_attachment_grant
-    objects::RULE_132,      // sql/runtime_attachment_reference
-    objects::RULE_133,      // sql/runtime_attachment_retirement
-    routing::RULE_134,      // sql/runtime_home_migration_job
-    routing::RULE_135,      // sql/runtime_home_migration_transition
-    receive::RULE_136,      // sql/runtime_inbox_changes
-    receive::RULE_137,      // sql/runtime_inbox_dead_letter
-    receive::RULE_138,      // sql/runtime_inbox_policy
-    receive::RULE_139,      // sql/runtime_inbox_recovery
-    receive::RULE_140,      // sql/runtime_inbox_retry
-    runtime::RULE_141,      // sql/runtime_journal
-    runtime::RULE_142,      // sql/runtime_journal_bounds
-    messages::RULE_143,     // sql/runtime_message_content
+    runtime::RULE_128,
+    signing_floor::RULE, // sql/runtime_actor_state
+    objects::RULE_129,   // sql/runtime_attachment_budget
+    objects::RULE_130,   // sql/runtime_attachment_expiry
+    objects::RULE_131,   // sql/runtime_attachment_grant
+    objects::RULE_132,   // sql/runtime_attachment_reference
+    objects::RULE_133,   // sql/runtime_attachment_retirement
+    routing::RULE_134,   // sql/runtime_home_migration_job
+    routing::RULE_135,   // sql/runtime_home_migration_transition
+    receive::RULE_136,   // sql/runtime_inbox_changes
+    receive::RULE_137,   // sql/runtime_inbox_dead_letter
+    receive::RULE_138,   // sql/runtime_inbox_policy
+    receive::RULE_139,   // sql/runtime_inbox_recovery
+    receive::RULE_140,   // sql/runtime_inbox_retry
+    runtime::RULE_141,   // sql/runtime_journal
+    runtime::RULE_142,   // sql/runtime_journal_bounds
+    messages::RULE_143,  // sql/runtime_message_content
     message_sequence::RULE,
     runtime::RULE_144,  // sql/runtime_operation
     runtime::RULE_145,  // sql/runtime_outbox

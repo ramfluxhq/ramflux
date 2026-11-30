@@ -214,6 +214,43 @@ impl FederationDiscoverySurface {
     }
 }
 
+/// Raw rotation statement from `RAMFLUX_BUILTIN_NODE_KEY_ROTATION_FILE`.
+///
+/// Unset, empty, unreadable, empty, or oversized input is not served.
+pub(crate) fn builtin_key_rotation_document() -> Option<Vec<u8>> {
+    let Ok(path) =
+        ramflux_node_core::environment::var(ramflux_protocol::BUILTIN_NODE_KEY_ROTATION_FILE_ENV)
+    else {
+        return None;
+    };
+    if path.is_empty() {
+        return None;
+    }
+    match read_rotation_file(&path) {
+        Ok(bytes) => Some(bytes),
+        Err(error) => {
+            tracing::warn!(%error, "built-in key rotation file was not served");
+            None
+        }
+    }
+}
+
+fn read_rotation_file(path: &str) -> Result<Vec<u8>, std::io::Error> {
+    let file = std::fs::File::open(path)?;
+    let limit = u64::try_from(ramflux_protocol::BUILTIN_NODE_KEY_ROTATION_MAX_BYTES)
+        .map_err(|_| std::io::Error::other("built-in key rotation limit is not a u64"))?;
+    let mut limited = std::io::Read::take(file, limit.saturating_add(1));
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut limited, &mut bytes)?;
+    if bytes.is_empty() {
+        return Err(std::io::Error::other("built-in key rotation document is empty"));
+    }
+    if bytes.len() > ramflux_protocol::BUILTIN_NODE_KEY_ROTATION_MAX_BYTES {
+        return Err(std::io::Error::other("built-in key rotation document exceeds size limit"));
+    }
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

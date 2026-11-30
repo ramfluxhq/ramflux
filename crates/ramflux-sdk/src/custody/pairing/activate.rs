@@ -61,7 +61,21 @@ pub(crate) fn install_exact(
     acknowledged_hash: &str,
     authority: &CustodyAuthority,
 ) -> Result<(), SdkError> {
-    let outcome = install_exact_inner(local, install, acknowledged_hash, authority);
+    let outcome = if install.install_purpose == "authority_refresh" {
+        if object_hash(&authority.publication.record)? != acknowledged_hash {
+            return Err(SdkError::PairingCode("HeadChanged"));
+        }
+        super::refresh_owner::refresh(
+            local.root,
+            local.db,
+            local.vault,
+            &install.account_id,
+            authority,
+            local.now,
+        )
+    } else {
+        install_exact_inner(local, install, acknowledged_hash, authority)
+    };
     INSTALL_GENERATION.fetch_add(1, Ordering::Release);
     INSTALL_SETTLED.notify_waiters();
     outcome
@@ -133,7 +147,7 @@ thread_local! {
     pub(crate) static CUT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 #[cfg(test)]
-fn cut(step: u8) -> Result<(), SdkError> {
+pub(super) fn cut(step: u8) -> Result<(), SdkError> {
     if CUT.with(|cell| cell.get() == step) {
         CUT.with(|cell| cell.set(0));
         return Err(SdkError::PairingCode("InjectedCut"));
@@ -143,7 +157,7 @@ fn cut(step: u8) -> Result<(), SdkError> {
 #[cfg(not(test))]
 #[inline]
 #[allow(clippy::unnecessary_wraps)]
-fn cut(_step: u8) -> Result<(), SdkError> {
+pub(super) fn cut(_step: u8) -> Result<(), SdkError> {
     Ok(())
 }
 
@@ -177,84 +191,15 @@ pub fn refresh_authority(
     authority: &CustodyAuthority,
     now: u64,
 ) -> Result<(), SdkError> {
-    let account = custody::load_data_account(root, account_id, now)?;
-    // A provably older native observation must not allocate an installation fence.
-    // Otherwise a rejected stale-node response can block an already installed device
-    // on its next ordinary unlock. Final installation still rechecks durable pins.
-    if authority.publication.record.body.account_anchor != account.record().body.account_anchor
-        || authority.publication.record.body.device_set_epoch
-            < account.record().body.device_set_epoch
-    {
-        return Err(SdkError::PairingCode("HeadChanged"));
-    }
-    let hash = object_hash(&authority.publication.record)?;
-    let reference = ramflux_protocol::custody::DeviceRef {
-        account_anchor: account.record().body.account_anchor.clone(),
-        device_id: account.local_device_id()?.into(),
-        device_epoch: account
-            .record()
-            .body
-            .devices
-            .iter()
-            .find(|device| device.device_id == account.local_device_id().unwrap_or(""))
-            .ok_or(SdkError::PairingCode("HeadChanged"))?
-            .device_epoch,
-    };
-    let is_primary =
-        authority.publication.record.body.master_certificate.body.primary_device_ref == reference;
-    let pending = install_store::list_pending(root, account_id)?;
-    let row = if let Some(row) = pending.iter().find(|row| {
-        row.install_purpose == "authority_refresh"
-            && row.record_hash.as_deref() == Some(hash.as_str())
-    }) {
-        row.clone()
-    } else {
-        let installed = install_store::read_installed(root, account_id)?;
-        if install_store::pending_blocks_network(&pending, installed.as_ref()) {
-            return Err(SdkError::PairingCode("PublicationPending"));
-        }
-        let row = Install {
-            schema: "ramflux.pairing.Install.v2".into(),
-            version: 2,
-            account_id: account_id.into(),
-            account_anchor: reference.account_anchor.clone(),
-            operation_id: match db.pairing_head()? {
-                Some(head) if head.state == "acknowledged" && head.candidate_hash == hash => {
-                    head.operation_id
-                }
-                Some(_) => return Err(SdkError::PairingCode("PublicationPending")),
-                None => ramflux_protocol::encode_base64url(*super::super::random()?),
-            },
-            recipient_ref: reference,
-            recipient_mode: "existing".into(),
-            install_purpose: "authority_refresh".into(),
-            record_hash: Some(hash.clone()),
-            prior_record_hash: Some(object_hash(account.record())?),
-            branch_vault_ref: account.branch_vault_ref().into(),
-            data_vault_ref: ramflux_storage::FileVaultSecretSource::owner_ref(account_id),
-            primary_vault_ref: is_primary.then(|| account.primary_vault_ref().to_owned()),
-            state: "adopt_prepared".into(),
-            cleanup_ref: None,
-            cleanup_owner_ref: None,
-            full_transfer: None,
-        };
-        custody::verify_pairing_local(&row, authority, vault, now)?;
-        install_store::write_pending(root, &row)?;
-        row
-    };
-    install_exact(&Installation { root, db, vault, now }, &row, &hash, authority)
+    super::refresh_owner::refresh(root, db, vault, account_id, authority, now)
 }
 
 /// Unlock-time recovery of ordinary authority refreshes a process death interrupted. A refresh
 /// that is not owned by a head journal row (an observation of the own native head) leaves only
 /// its pending marker; the marker fences admission, so it must be settled before the session is
-/// admitted. Two outcomes, decided by what is already durable:
-/// - the new authority file is durable (its hash is the marker's): the exact installation is
-///   completed from that file, through the same ordered steps;
-/// - it is not: no owner has changed, the marker only fenced an attempt that never took effect,
-///   so it is removed and the next observation repeats the refresh.
-///
-/// Markers owned by a head journal row are left to that head's recovery.
+/// admitted. Active handovers dispatch first; an older pending refresh must be proved by its
+/// actual selected owners before the shared installer can redo it. Missing/newer targets stay
+/// fenced until the maintenance owner independently observes a usable native head.
 ///
 /// Returns whether any marker was settled.
 ///
@@ -266,7 +211,11 @@ pub(crate) fn settle_interrupted_refresh(
     vault: &dyn custody::PrimaryVault,
     account_id: &str,
     now: u64,
+    drained: &super::refresh_owner::DrainedRefreshOwner,
 ) -> Result<bool, SdkError> {
+    if db.authority_refresh_pending()? {
+        return Ok(false);
+    }
     let head = db.pairing_head()?;
     let mut settled = false;
     for row in install_store::list_pending(root, account_id)? {
@@ -276,15 +225,19 @@ pub(crate) fn settle_interrupted_refresh(
             continue;
         }
         let account = custody::load_data_account(root, account_id, now)?;
-        if row.record_hash.as_deref() == Some(object_hash(account.record())?.as_str()) {
-            let authority = CustodyAuthority {
-                publication: account.publication(),
-                custodian_publication: account.custodian_publication(root, now)?,
-            };
-            refresh_authority(root, db, vault, account_id, &authority, now)?;
-        } else {
-            install_store::remove_pending(root, account_id, &row.operation_id)?;
+        if row.record_hash.as_deref() != Some(object_hash(account.record())?.as_str()) {
+            if super::refresh_owner::discard_unwritten_refresh(root, db, &row, now, drained)? {
+                settled = true;
+                continue;
+            }
+            // A changed I1 still needs an independently observed usable native target.
+            return Err(SdkError::PairingCode("PublicationPending"));
         }
+        let authority = CustodyAuthority {
+            publication: account.publication(),
+            custodian_publication: account.custodian_publication(root, now)?,
+        };
+        super::refresh_owner::refresh_after_drain(root, db, vault, &authority, now, drained)?;
         settled = true;
     }
     Ok(settled)

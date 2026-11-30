@@ -61,7 +61,7 @@ pub(crate) async fn dispatch_message_bus_request(
         "conversation.list" => {
             let account_id = request_account_id(request)?;
             let account = local_bus_account(state, account_id)?;
-            let conversations = account.client.conversation_list()?;
+            let conversations = account.client.conversation_list_rows()?;
             Ok(local_bus_ok(serde_json::json!({ "conversations": conversations })))
         }
         "conversation.disappearing.set" => {
@@ -564,8 +564,11 @@ async fn dispatch_message_receipt_read(
         None => None,
     };
     // Replaying an already captured receipt must not rewrite or rewind the local read cursor.
+    // A cursor that moves also commits one same-root ReadThrough. A replay whose cursor
+    // does not move publishes nothing.
     if retained_at.is_none() {
         account.client.mark_read(&body.conversation_id, &actor, &body.message_id)?;
+        account.client.commit_read_through(&body.conversation_id, &body.message_id)?;
     }
     let mut response = serde_json::json!({
         "conversation_id": body.conversation_id,

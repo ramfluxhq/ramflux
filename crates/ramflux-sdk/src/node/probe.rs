@@ -4,8 +4,8 @@
 //! Read-only discovery, transport, application, and account-session diagnostics.
 use super::{
     Duration, LocalBusDaemonState, LocalBusDispatchResult, LocalBusFrame, NodeProfile, Path,
-    SdkError, Serialize, SocketAddr, fetch_client_record, local_bus_ok, node_error,
-    now_unix_timestamp, resolve_node_addr,
+    SdkError, Serialize, SocketAddr, fetch_builtin_key_rotation, fetch_client_record, local_bus_ok,
+    node_error, now_unix_timestamp, resolve_node_addr,
 };
 use crate::bus::io::local_bus_error_body;
 use ramflux_transport::{GatewaySessionFrameSink, GatewaySessionFrameSource};
@@ -54,6 +54,23 @@ pub(crate) async fn dispatch_probe(
     let now = now_unix_timestamp().unsigned_abs();
     let url = if profile.discovery_url.is_empty() { id } else { &profile.discovery_url };
     let fetched = fetch_client_record(url).await;
+    if let Ok(record) = &fetched
+        && record.node_id == id
+        && record.node_public_key != profile.node_public_key
+    {
+        let rotation = if profile.builtin
+            && !state.nodes.shipped_builtin_key_matches(id, &record.node_public_key)
+        {
+            fetch_builtin_key_rotation(url).await
+        } else {
+            None
+        };
+        if state.nodes.apply_presented_key(record, rotation.as_ref(), now) {
+            state.nodes.save(&state.config.data_root)?;
+        }
+    }
+    let profile =
+        state.nodes.selected(Some(id), true)?.ok_or_else(|| node_error("unknown node"))?;
     let status = match &fetched {
         Ok(record) if record.node_id != id || record.node_public_key != profile.node_public_key => {
             "key_changed"
