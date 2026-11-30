@@ -74,6 +74,21 @@ pub struct WriteBatch {
     pub epoch_changed: bool,
 }
 
+impl WriteBatch {
+    /// Whether committed writes may change a group's epoch or make its keys unavailable.
+    /// Staging can also write group state; observers must compare the committed epoch.
+    #[must_use]
+    pub fn affects_group_keys(&self) -> bool {
+        self.epoch_changed
+            || self.ops.iter().any(|op| {
+                let label = match op {
+                    WriteOp::Put { label, .. } | WriteOp::Delete { label, .. } => label,
+                };
+                matches!(label.as_str(), super::LABEL_EPOCH_SECRETS | super::LABEL_GROUP_STATE)
+            })
+    }
+}
+
 /// Row statistics reported by the debug status.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RowStats {
