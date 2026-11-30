@@ -226,7 +226,11 @@ pub(crate) fn settle_interrupted_refresh(
         }
         let account = custody::load_data_account(root, account_id, now)?;
         if row.record_hash.as_deref() != Some(object_hash(account.record())?.as_str()) {
-            // The narrow refresh owner must observe a usable native target. Do not discard I1.
+            if super::refresh_owner::discard_unwritten_refresh(root, db, &row, now, drained)? {
+                settled = true;
+                continue;
+            }
+            // A changed I1 still needs an independently observed usable native target.
             return Err(SdkError::PairingCode("PublicationPending"));
         }
         let authority = CustodyAuthority {

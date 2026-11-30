@@ -195,10 +195,17 @@ fn publication_priority(
     current: &CustodyAuthority,
     now: u64,
 ) -> Result<bool, SdkError> {
+    let db = account.client.account_db()?;
+    let stored = custody::load_data_account(&local.account_root, &local.account_id, now)?;
+    // Reject a foreign/stale directory view before it can drain a healthy current session.
+    if current.publication.record.body.account_anchor != stored.record().body.account_anchor
+        || current.publication.record.body.device_set_epoch < stored.record().body.device_set_epoch
+    {
+        return Err(SdkError::PairingCode("HeadChanged"));
+    }
     // Existing publications retain priority; do not repeatedly stop their courier merely
     // because an unrelated branch is due. A higher observed head uses guarded supersession.
     {
-        let db = account.client.account_db()?;
         if db.next_pairing_own_sync()?.is_some()
             || db.pairing_live_rows()?.iter().any(|live| {
                 !matches!(
@@ -250,8 +257,6 @@ fn publication_priority(
             }
         }
     }
-    let db = account.client.account_db()?;
-    let stored = custody::load_data_account(&local.account_root, &local.account_id, now)?;
     let primary_due =
         current.publication.record.body.master_certificate.body.primary_device_ref.device_id
             == stored.local_device_id()?

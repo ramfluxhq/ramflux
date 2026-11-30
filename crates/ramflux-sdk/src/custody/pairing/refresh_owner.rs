@@ -355,15 +355,14 @@ fn validate_source_receipt(
         }
         (Some(installed), Some(actual)) if installed.state == "installed" => {
             if actual.full_generation_nonce.is_some() || installed.full_transfer.is_some() {
-                if !custody::matches_install(account, installed)?
-                    && !custody::matches_generation_install(account, installed)?
+                if !custody::matches_local_install_owners(account, installed)?
                     && !account.recovery_publication_pending(root)?
                 {
                     return Err(pending());
                 }
                 full_generation::validate_completed_refresh_baseline(root, installed, actual)
             } else if activate::adoption(installed)? == *actual
-                && (custody::matches_install(account, installed)?
+                && (custody::matches_local_install_owners(account, installed)?
                     || account.recovery_publication_pending(root)?)
             {
                 Ok(())
@@ -374,6 +373,51 @@ fn validate_source_receipt(
         _ => Err(pending()),
     }
 }
+/// Discard only an unsubmitted marker whose attempt changed none of the completed owners.
+/// Actual adoption, selected generation and installed authority must still agree exactly.
+pub(crate) fn discard_unwritten_refresh(
+    root: &Path,
+    db: &AccountDb,
+    row: &Install,
+    now: u64,
+    drained: &DrainedRefreshOwner,
+) -> Result<bool, SdkError> {
+    let id = db.local_account_id.as_str();
+    let generations = crate::bus::backup_jobs::generation_lock::GenerationLocks::for_root(root)?;
+    let _generation = generations.try_acquire(id)?.ok_or_else(pending)?;
+    let _authority = activate::authority_lock(root, id)?;
+    drained.require(root, db)?;
+    let _ = selection(root, db)?;
+    if db.authority_refresh_pending()? || db.pairing_head()?.is_some() {
+        return Ok(false);
+    }
+    let account = custody::load_data_account(root, id, now)?;
+    let mut owners = current_owners(root, db, id, now)?;
+    let Some(installed) = owners.installed.as_ref() else { return Ok(false) };
+    if owners.pending.as_ref() != Some(row)
+        || row.install_purpose != "authority_refresh"
+        || row.recipient_mode != "existing"
+        || row.full_transfer.is_some()
+        || row.state != "adopt_prepared"
+        || row.record_hash == installed.record_hash
+        || installed.record_hash.as_deref() != Some(owners.authority_hash.as_str())
+        || !custody::matches_install(&account, installed)?
+    {
+        return Ok(false);
+    }
+    let mut unchanged = row.clone();
+    unchanged.operation_id.clone_from(&installed.operation_id);
+    unchanged.state.clone_from(&installed.state);
+    unchanged.record_hash.clone_from(&installed.record_hash);
+    if unchanged != *installed {
+        return Ok(false);
+    }
+    owners.pending = None;
+    validate_source_receipt(root, db, &account, &owners)?;
+    install_store::remove_pending(root, id, &row.operation_id)?;
+    Ok(true)
+}
+
 /// The caller has independently observed the native current target or its exact Publish ACK.
 /// Capture all source operands before any pending/file write. Expired source credentials are
 /// historical only; ordinary authorization is performed exclusively against the fresh target.

@@ -24,7 +24,8 @@ pub use requests::*;
 use serde_json::{Value, json};
 pub use snapshot::{
     GroupStateCreateInput, advance_group_state, advance_native_group_state,
-    advance_native_group_state_with_order, create_group_state, create_native_group_state,
+    advance_native_group_state_with_order, advance_native_group_state_with_order_at,
+    create_group_state, create_native_group_state,
 };
 pub use transfer::{accept_group_transfer, verify_group_transfer_acceptance};
 #[derive(Clone)]

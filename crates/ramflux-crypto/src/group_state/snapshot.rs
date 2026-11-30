@@ -434,6 +434,31 @@ pub fn advance_native_group_state_with_order(
             .as_secs(),
     )
     .map_err(|_| invalid("group clock"))?;
+    advance_native_group_state_with_order_at(
+        primary,
+        branch,
+        actor,
+        previous,
+        change,
+        service_order,
+        now,
+    )
+}
+
+/// Advance native creator state with the caller's trusted current time and allocated order.
+/// The same clock must admit the branch actor and stamp its signed group event.
+///
+/// # Errors
+/// Rejects invalid time, stale state, unauthorized changes, invalid custody, or state limits.
+pub fn advance_native_group_state_with_order_at(
+    primary: &crate::custody::SelfSigningKey,
+    branch: &DeviceBranch,
+    actor: &GroupStateActor,
+    previous: &VerifiedGroupState,
+    change: GroupStateChange,
+    service_order: GroupServiceOrder,
+    now: i64,
+) -> Result<VerifiedGroupState, CryptoError> {
     advance_as_with_signer(
         CreatorSigner::Native(primary),
         branch,
@@ -442,6 +467,7 @@ pub fn advance_native_group_state_with_order(
         Apply { requester: actor, change, now, service_order },
     )
 }
+
 pub(super) struct Apply<'a> {
     pub requester: &'a GroupStateActor,
     pub change: GroupStateChange,

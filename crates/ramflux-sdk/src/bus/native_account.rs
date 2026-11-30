@@ -150,6 +150,10 @@ fn maintenance_only(
     id: &str,
     vault: &dyn crate::custody::PrimaryVault,
 ) -> Result<bool, SdkError> {
+    // A staged recipient has data but no native authority to maintain yet.
+    if client.born_v3_account.is_none() {
+        return Ok(false);
+    }
     let now = crate::custody::network_now()?;
     let account = crate::custody::load_data_account(root, id, now)?;
     Ok(crate::custody::pairing::refresh_owner::validate_maintenance_source(

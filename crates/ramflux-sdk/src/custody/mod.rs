@@ -21,9 +21,9 @@ pub use home_authorization::HomeAuthorizationRequest;
 pub use store::RecoveryCeremony;
 pub(crate) use store::load_account_after_install;
 pub(crate) use store::pairing::{
-    matches_generation_install, matches_install, verify_generation_keys,
-    verify_local as verify_pairing_local, write_authority as write_pairing_authority,
-    write_generation_authority,
+    matches_generation_install, matches_install, matches_local_install_owners,
+    verify_generation_keys, verify_local as verify_pairing_local,
+    write_authority as write_pairing_authority, write_generation_authority,
 };
 #[cfg(test)]
 pub(crate) use store::sibling_fixture::{SiblingSetup, install_sibling_fixture};

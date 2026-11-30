@@ -5,7 +5,7 @@
 use crate::client::identity_authority::HeadUse;
 use crate::prelude::*;
 use ramflux_crypto::{
-    VerifiedGroupState, advance_native_group_state_with_order, certify_native_group_state_actor,
+    VerifiedGroupState, advance_native_group_state_with_order_at, certify_native_group_state_actor,
     create_native_group_state,
 };
 use ramflux_protocol::group_state::{GroupMemberIdentity, GroupStateActor, GroupStateChange};
@@ -155,13 +155,14 @@ impl RamfluxClient {
         let state =
             self.account_db()?.write_transaction(|| -> Result<VerifiedGroupState, SdkError> {
                 let order = self.service_order_for_change(&previous, &change, &actor)?;
-                let state = advance_native_group_state_with_order(
+                let state = advance_native_group_state_with_order_at(
                     primary,
                     branch,
                     &actor,
                     &previous,
                     change.clone(),
                     order,
+                    now_unix_timestamp(),
                 )?;
                 self.account_db()?.commit_shared_group_state(&state, &actor)?;
                 self.observe_native_task_roster(&state)?;
