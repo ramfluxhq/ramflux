@@ -107,6 +107,7 @@ pub(crate) fn create_body(confirmed: Option<bool>) -> g::AgentCreate {
             allowed_humans: Vec::new(),
         }),
         role: "named".into(),
+        parent: None,
     }
 }
 
@@ -554,6 +555,7 @@ pub(crate) fn begin_again(
         display_name: plan.display_name.clone(),
         profile: plan.profile.clone(),
         primary_branch_expires_at: plan.branch_expires_at,
+        parent: plan.parent.clone(),
     };
     Ok(begin(store, vault, &input, at)?)
 }

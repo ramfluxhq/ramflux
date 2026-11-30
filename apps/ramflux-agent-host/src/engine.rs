@@ -33,6 +33,10 @@ pub enum EngineFailure {
     AgentBudgetExhausted {
         retry_after_secs: Option<u64>,
     },
+    /// PRX stayed unreachable until the submit retry deadline.
+    PrxUnreachable,
+    /// The user message is over PRX's 64 KiB `message` limit. Nothing was submitted.
+    MessageTooLarge,
 }
 impl EngineFailure {
     /// Short visible status with a stable failure code and no remote response text.
@@ -68,8 +72,25 @@ impl EngineFailure {
                 "agent_budget_exhausted",
                 *retry_after_secs,
             ),
+            Self::PrxUnreachable => {
+                Cow::Borrowed("The agent could not reach the engine. [prx_unreachable]")
+            }
+            Self::MessageTooLarge => Cow::Borrowed(
+                "This message is over the 64 KiB limit and was not sent. [message_too_large]",
+            ),
         }
     }
+}
+
+/// What an inbound message is relative to provider work already in the checkpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InboundDisposition {
+    /// No parked or settled turn for this message.
+    Fresh,
+    /// The turn is waiting to be accepted by PRX.
+    Parked,
+    /// PRX already accepted the turn, or the host already recorded a terminal failure.
+    Settled,
 }
 
 fn admission_reply(lead: &str, code: &str, retry_after_secs: Option<u64>) -> Cow<'static, str> {
@@ -253,6 +274,40 @@ pub trait EngineProvider {
     /// Engines that do not share a remote quota stay ready on every call.
     fn job_poll_ready(&self) -> bool {
         true
+    }
+    /// `true` while an inbound turn is waiting to be accepted by the provider.
+    #[must_use]
+    fn has_parked_submit(&self) -> bool {
+        false
+    }
+    /// Retry parked submits without spending a job-status request.
+    ///
+    /// # Errors
+    /// Rejects corrupt provider state or exhausted bounds.
+    fn poll_parked(&mut self, _now_ms: u64) -> impl Future<Output = Result<Vec<EngineEvent>>> {
+        async { Ok(Vec::new()) }
+    }
+    /// Classify an inbound message against durable provider work.
+    #[must_use]
+    fn inbound_disposition(&self, _conversation_id: &str, _message_id: &str) -> InboundDisposition {
+        InboundDisposition::Fresh
+    }
+    /// Attach the bus sequence to a turn parked by the submit that just ran.
+    fn bind_submission_seq(&mut self, _conversation_id: &str, _message_id: &str, _seq: u64) {}
+    /// `true` while a parked submit must keep this bus sequence uncommitted.
+    #[must_use]
+    fn cursor_held(&self, _seq: u64) -> bool {
+        false
+    }
+    /// `true` when this later bus sequence should wait until the parked submit settles.
+    #[must_use]
+    fn defer_while_held(&self, _seq: u64) -> bool {
+        false
+    }
+    /// Bus sequences whose parked submits were accepted or terminally failed since the last take.
+    #[must_use]
+    fn take_committed_seqs(&mut self) -> Vec<u64> {
+        Vec::new()
     }
     /// Apply a human-authenticated approval decision.
     ///

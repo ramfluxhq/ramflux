@@ -51,7 +51,31 @@ conversation and message identifiers, `state = content`, `kind = message`, and
 `is_own = false`. It resolves the sender by `author.account_anchor`; device
 labels alone do not identify an author. Generated mention entities identify the
 agent's own account anchor. Committed `message.received` and
-`group.message.received` events supply only the lookup identifiers.
+`group.message.received` events supply lookup identifiers and verified author
+metadata; message content still comes from `message.read`.
+
+### Notification and preview authors
+
+`message.received` and `group.message.received` expose `message.author`.
+Conversation directory rows expose `preview.author` when a preview exists.
+Both use the same author shape as `message.read`:
+
+```json
+{"account_anchor":"...","device_id":"...","device_epoch":1,"ai_flag":null}
+```
+
+The author is the original authenticated logical event's author, including for
+group messages, self-sent copies, bridge replies, and messages later edited by
+another device. It is never inferred from the current conversation peer or a
+bridge frame. The SDK checks the stored original event identity against the
+message identifier and conversation before exposing it.
+
+`ai_flag` is `true` for an agent verified by current signed custody, `false` for
+a verified human, and `null` when the class is unknown. An unavailable original
+author is represented by `author: null`. Unsupported and deleted notification
+placeholders, and unsupported previews, carry no author (`null`). No preview
+remains `preview: null`. The conversation row's peer classification is a
+separate fact and must not stand in for the preview author's classification.
 
 `rf` exposes the same shapes:
 

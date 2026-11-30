@@ -253,7 +253,7 @@ async fn missing_session_is_recreated_once() -> TestResult {
 }
 
 #[tokio::test]
-async fn request_timeout_is_a_typed_visible_failure_without_token_text() -> TestResult {
+async fn submit_timeout_parks_a_retry_without_leaking_the_token() -> TestResult {
     let server = FakePrx::start(vec![Step {
         method: hyper::Method::POST,
         path: "/api/sessions",
@@ -263,9 +263,13 @@ async fn request_timeout_is_a_typed_visible_failure_without_token_text() -> Test
     }])
     .await?;
     let (_root, mut engine) = engine(&server, 1)?;
-    assert!(matches!(submit(&mut engine).await?.as_slice(), [EngineEvent::VisibleFailure { .. }]));
+    let events = submit(&mut engine).await?;
+    assert!(events.is_empty(), "a submit timeout stays parked until PRX answers or the deadline");
+    let checkpoint = serde_json::to_string(&engine.checkpoint()?)?;
+    assert!(checkpoint.contains("\"submissions\""), "the parked turn is in the checkpoint");
+    assert!(!checkpoint.contains("test-prx-token"), "the checkpoint must not contain the bearer");
     let error = Error::EngineTimeout.to_string();
-    assert!(!error.contains("test-prx-token"));
+    assert!(!error.contains("test-prx-token"), "timeout text must not contain the bearer");
     Ok(())
 }
 

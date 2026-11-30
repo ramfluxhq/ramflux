@@ -539,6 +539,7 @@ fn config(
         enabled,
         limits: None,
         approval_wait_secs: ramflux_prx_client::DEFAULT_APPROVAL_WAIT_SECS,
+        parent_name: None,
     }
 }
 
@@ -722,6 +723,7 @@ async fn k_ac2_6_stored_credential_for_non_default_provider() {
             enabled: true,
             limits: None,
             approval_wait_secs: ramflux_prx_client::DEFAULT_APPROVAL_WAIT_SECS,
+            parent_name: None,
         };
         let rev = list_revision(&client, &caps).await;
         let outcome = client

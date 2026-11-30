@@ -1176,9 +1176,9 @@
       "capability": "contact.verify.cas",
       "contract": "CONTACT-VERIFY-CAS-01",
       "key_export": false,
-      "message_descriptor_blake3": "fabd913fb438e9731585b825c5ef39e4f042952d5731b8d77f8f030cc3a942d0",
+      "message_descriptor_blake3": "296ab9f5bcaa4dc6b5ca2811ae8baecf3e438c83eca8f9003a53b9504bb5eeb7",
       "name": "contact.verify",
-      "product_pin": "43bcbd863e836f07a08da22e0812e73f90bd9fea",
+      "product_pin": "ed0ed41271dc9f0f87ee709973e73eed00c39130",
       "request_type": "ramflux.message.v1.ContactSafetyVerifyRequest",
       "response_type": "ramflux.message.v1.ContactSafetyVerifyResult",
       "secret_input": true,
@@ -1209,6 +1209,15 @@
       "key_export": false,
       "name": "conversation.disappearing.set",
       "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "conversation",
+      "key_export": false,
+      "name": "conversation.dm.id",
+      "secret_input": false,
       "secret_output": true,
       "show_once": false
     },
