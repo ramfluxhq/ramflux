@@ -61,6 +61,7 @@ policies! {
     "account.list" => ("account", false, true, false, false),
     "account.lock" => ("account", true, true, false, false),
     "account.passphrase.rotate" => ("account", true, true, false, false),
+    "account.presence.note" => ("account", false, false, false, false),
     "account.recover.begin" => ("account", true, true, false, false),
     "account.recover.cancel" => ("account", false, false, false, false),
     "account.recover.confirm" => ("account", true, true, false, false),
@@ -83,6 +84,7 @@ policies! {
     "agent.job.session" => ("agent", false, false, false, false),
     "agent.job.sessions" => ("agent", false, false, false, false),
     "agent.progress" => ("agent", false, false, false, false),
+    "agent.turn.stop" => ("agent", false, false, false, false),
     "agent.create" => ("agent", false, false, false, true),
     "agent.creation.decide" => ("agent", false, false, false, true),
     "agent.get" => ("agent", false, false, false, false),
@@ -162,6 +164,7 @@ policies! {
     "conversation.directory" => ("conversation", false, true, false, false),
     "conversation.disappearing.expire" => ("conversation", true, true, false, false),
     "conversation.disappearing.set" => ("conversation", true, true, false, false),
+    "conversation.dm.id" => ("conversation", false, true, false, false),
     "conversation.list" => ("conversation", false, true, false, false),
     "conversation.mute" => ("conversation", true, true, false, false),
     "daemon.status" => ("daemon", false, false, false, false),
@@ -175,6 +178,7 @@ policies! {
     "device.pair.approve" => ("device", true, true, false, false),
     "device.pair.begin" => ("device", true, true, false, false),
     "device.pair.cancel" => ("device", true, true, false, false),
+    "device.pair.compare" => ("device", false, true, false, false),
     "device.pair.confirm" => ("device", true, true, false, false),
     "device.pair.join" => ("device", true, true, false, false),
     "device.pair.status" => ("device", false, true, false, false),
@@ -183,6 +187,7 @@ policies! {
     "device.push_route.test" => ("device", true, true, false, false),
     "push.keyset.get" => ("push", false, true, false, false),
     "device.refresh" => ("device", true, true, false, false),
+    "device.rename" => ("device", true, true, false, false),
     "device.revoke" => ("device", true, true, false, false),
     "device.sync.export" => ("device", true, true, false, true),
     "device.transfer.affirm" => ("device", true, true, false, false),
@@ -252,6 +257,7 @@ policies! {
     "node.remove" => ("node", false, false, false, false),
     "node.set_default" => ("node", false, false, false, false),
     "node.set_enabled" => ("node", false, false, false, false),
+    "notification.items" => ("notification", false, false, false, false),
     "object.delete" => ("object", true, true, false, false),
     "object.directory" => ("object", false, true, false, false),
     "object.fetch" => ("object", true, true, false, false),
@@ -340,9 +346,9 @@ pub(super) const CONTACT_VERIFY_CAS_RESPONSE_TYPE: &str =
     "ramflux.message.v1.ContactSafetyVerifyResult";
 /// blake3 of the generated message descriptor set.
 pub(super) const CONTACT_VERIFY_CAS_DESCRIPTOR: &str =
-    "a9950e756b0d6b039c56da2b6e0630d03cbf5d621765b429e42047ce1f3a1665";
+    "296ab9f5bcaa4dc6b5ca2811ae8baecf3e438c83eca8f9003a53b9504bb5eeb7";
 /// Immutable product commit whose tree contains this CAS policy and descriptor.
-pub(super) const CONTACT_VERIFY_CAS_PRODUCT_PIN: &str = "400f452571af0fc301cba8fb8a9bcc9c5f77cf0a";
+pub(super) const CONTACT_VERIFY_CAS_PRODUCT_PIN: &str = "145f72659f42f580b84627407e7d3dd5619716c3";
 
 pub(super) fn loaded_cas_descriptor_matches(descriptor_hex: &str) -> bool {
     let mut rows = METHOD_POLICIES.iter().filter(|row| row.name == "contact.verify");
@@ -358,7 +364,7 @@ pub(super) fn loaded_cas_descriptor_matches(descriptor_hex: &str) -> bool {
         && CONTACT_VERIFY_CAS_CONTRACT == "CONTACT-VERIFY-CAS-01"
         && CONTACT_VERIFY_CAS_REQUEST_TYPE == "ramflux.message.v1.ContactSafetyVerifyRequest"
         && CONTACT_VERIFY_CAS_RESPONSE_TYPE == "ramflux.message.v1.ContactSafetyVerifyResult"
-        && CONTACT_VERIFY_CAS_PRODUCT_PIN == "400f452571af0fc301cba8fb8a9bcc9c5f77cf0a"
+        && CONTACT_VERIFY_CAS_PRODUCT_PIN == "145f72659f42f580b84627407e7d3dd5619716c3"
 }
 
 #[cfg(test)]

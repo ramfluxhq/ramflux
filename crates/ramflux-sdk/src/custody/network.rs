@@ -589,7 +589,21 @@ impl<S: ramflux_transport::GatewaySessionTransport + Send> CustodyConnection<S> 
         }
         Ok(())
     }
+    fn require_ordinary_data_owner(&self) -> Result<(), SdkError> {
+        self.require_open_data_owner()?;
+        if let Some(reader) = &self.pairing_admission {
+            reader.require_no_refresh()?;
+        }
+        Ok(())
+    }
     pub(crate) async fn prove(
+        &mut self,
+        action: CustodyProofAction,
+    ) -> Result<CustodyServerFrame, SdkError> {
+        self.require_ordinary_data_owner()?;
+        self.prove_admitted(action).await
+    }
+    async fn prove_admitted(
         &mut self,
         action: CustodyProofAction,
     ) -> Result<CustodyServerFrame, SdkError> {
@@ -674,7 +688,7 @@ impl<S: ramflux_transport::GatewaySessionTransport + Send> CustodyConnection<S> 
         &mut self,
         action: CustodySessionAction,
     ) -> Result<CustodyServerFrame, SdkError> {
-        self.require_open_data_owner()?;
+        self.require_ordinary_data_owner()?;
         super::capacity_backoff::check(&self.capacity_key)?;
         let session = self.session.as_ref().ok_or(CustodyRefusal::SessionRequired)?;
         let clock = now()?;
@@ -822,3 +836,5 @@ mod dm_fs_v3_tests {
         Ok(())
     }
 }
+
+mod renewal;

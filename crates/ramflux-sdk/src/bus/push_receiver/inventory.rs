@@ -277,6 +277,14 @@ pub(crate) const SITES: &[WriterSite] = &[
         count: 2,
     },
     WriterSite {
+        file: "src/client/device_label.rs",
+        symbol: "set_projection_checkpoint",
+        class: WriterClass::ProductionLegacy,
+        executor: "non-receive device-label pending checkpoint",
+        hook: "none (not receive-cursor)",
+        count: 3,
+    },
+    WriterSite {
         file: "src/client/group_session.rs",
         symbol: "set_projection_checkpoint",
         class: WriterClass::ProductionLegacy,

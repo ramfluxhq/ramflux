@@ -122,6 +122,21 @@ impl RamfluxClient {
         &self,
         message_id: &str,
     ) -> Result<Vec<g::Reaction>, SdkError> {
+        Ok(self
+            .generated_visible_reaction_rows(message_id)?
+            .into_iter()
+            .map(|row| row.reaction)
+            .collect())
+    }
+
+    /// Visible reactions with the authenticated author anchor. The anchor is not a display label.
+    ///
+    /// # Errors
+    /// Returns storage or malformed stored-register errors.
+    pub(crate) fn generated_visible_reaction_rows(
+        &self,
+        message_id: &str,
+    ) -> Result<Vec<VisibleReaction>, SdkError> {
         let mut registers = self
             .account_db()?
             .message_actor_entries::<Register>(message_id, PREFIX)?
@@ -142,13 +157,19 @@ impl RamfluxClient {
                 if reaction.remove {
                     return None;
                 }
-                let count = counts.entry(order.account_anchor).or_default();
+                let anchor = order.account_anchor;
+                let count = counts.entry(anchor.clone()).or_default();
                 if *count >= MAX_VISIBLE_PER_ROOT {
                     return None;
                 }
                 *count += 1;
-                Some(reaction)
+                Some(VisibleReaction { reaction, anchor })
             })
             .collect())
     }
+}
+
+pub(crate) struct VisibleReaction {
+    pub reaction: g::Reaction,
+    pub anchor: String,
 }

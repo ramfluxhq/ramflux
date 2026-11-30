@@ -34,6 +34,8 @@ pub struct BeginInput {
     pub profile: AgentRegisterProfile,
     /// Expiry of the current primary branch certificate; the plan never outlives it.
     pub primary_branch_expires_at: u64,
+    /// Rf agent id of the parent. Absent is top-level.
+    pub parent: Option<String>,
 }
 
 /// Result of `begin`: the exact plan that the phone reviews.
@@ -401,6 +403,7 @@ fn stage_secrets(
         previous_agent_head_hash: None,
         previous_master_certificate_hash: None,
         next_range: 1,
+        parent: input.parent.clone(),
     };
     Ok(plan)
 }

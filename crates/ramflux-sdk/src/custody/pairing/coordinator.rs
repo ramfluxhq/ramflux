@@ -1770,6 +1770,16 @@ pub async fn handle_bus(
     result
 }
 
+pub(crate) async fn ceremony_role(
+    root: &std::path::Path,
+    account_id: &str,
+) -> Result<String, SdkError> {
+    let entry = registry::find(root, account_id)?;
+    let actor = entry.actor.lock().await;
+    entry.require_live()?;
+    actor.with_ceremony(|ceremony| Ok(ceremony.role.as_str().to_owned()))
+}
+
 fn bus_body<T: serde::de::DeserializeOwned>(body: serde_json::Value) -> Result<T, SdkError> {
     serde_json::from_value(body).map_err(SdkError::from)
 }

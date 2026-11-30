@@ -35,8 +35,10 @@ pub(crate) mod local_credential;
 pub mod private_credential;
 pub(crate) mod publication;
 pub(crate) mod recipient;
+pub mod sas_comparison;
 pub mod transfer_payload;
 mod transport;
+pub(crate) use coordinator::ceremony_role;
 pub use coordinator::{
     PairingActor, PairingIdentity, PairingLocalWriterService, handle_bus, install_actor,
     pairing_enabled, remove_actor, remove_actor_and_drain, validate_head_advance,
@@ -59,6 +61,7 @@ pub use recipient::{
     ordinary_networking_allowed, ordinary_session_admitted, stage_existing, stage_new,
     unadmitted_data_unlock, unlock_with_provider,
 };
+pub(crate) use sas_comparison::compare_bus;
 pub use transport::{
     FreshPairingNative, FullClaimRequest, FullPairingTransport, FullPortFuture, FullRelayRequest,
     HttpRelay, PairingConfig, PairingNative, PairingTransport, PreparedCreate, PreparedIssue,
@@ -71,3 +74,8 @@ mod component_tests;
 mod prove_tests;
 #[cfg(test)]
 mod tests;
+
+pub(crate) mod branch_renewal;
+pub(crate) mod refresh_owner;
+
+pub(crate) mod lease_wake;

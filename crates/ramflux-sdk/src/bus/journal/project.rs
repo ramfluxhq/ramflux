@@ -113,6 +113,7 @@ fn enrich_message_origin(
     message: &str,
     row: &mut Value,
 ) -> Result<(), SdkError> {
+    row["author"] = serde_json::to_value(client.original_message_author(message)?)?;
     if row.get("deleted").and_then(Value::as_bool) == Some(true) {
         return Ok(());
     }
@@ -140,6 +141,8 @@ fn activity_topic(key: &str) -> Option<&'static str> {
         Some("agent.approval")
     } else if key.starts_with("agent-progress/") {
         Some("agent.progress")
+    } else if key.starts_with("agent-turn-stop/") {
+        Some("agent.turn.stop")
     } else {
         None
     }

@@ -4,10 +4,11 @@
 //! Account access epochs shared by routing, transport delivery and native result polls.
 use crate::SdkError;
 use crate::platform::app_lock_clock::Deadline;
+use parking_lot::Mutex;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, Mutex, Weak},
+    sync::{Arc, LazyLock, Weak},
 };
 use tokio::sync::RwLock;
 
@@ -22,6 +23,8 @@ pub(crate) struct Epoch {
     pub locked: bool,
     pub reason: &'static str,
     pub deadline: Option<Deadline>,
+    /// Authenticated at least once in this daemon run. A later close keeps the bit.
+    opened: bool,
 }
 impl Epoch {
     pub(crate) fn blocks_access(&self) -> bool {
@@ -30,17 +33,29 @@ impl Epoch {
     pub(crate) fn expired(&self) -> bool {
         self.deadline.as_ref().is_some_and(|deadline| deadline.remaining().is_zero())
     }
-    /// Returns (`state`, `reason`, `remaining_ms`). `reason` is `None` while armed:
+    /// True when this run authenticated the account and the app lock has since closed it.
+    /// Unlocked, armed, disabled, and a cold start that was never opened are false.
+    #[must_use]
+    pub(crate) fn engaged(&self) -> bool {
+        self.opened && self.blocks_access()
+    }
+    /// Returns (`state`, `reason`, `remaining_ms`, `engaged`). `reason` is `None` while armed:
     /// the configure reason only describes the last state transition.
-    pub(crate) fn snapshot(&self) -> (&'static str, Option<&'static str>, u64) {
+    /// `engaged` is taken from the same read as `state`, so a deadline that expires
+    /// between two samples cannot report `locked` with `engaged` false.
+    pub(crate) fn snapshot(&self) -> (&'static str, Option<&'static str>, u64, bool) {
         if self.locked {
-            return ("locked", Some(self.reason), 0);
+            return ("locked", Some(self.reason), 0, self.opened);
         }
         let Some(deadline) = &self.deadline else {
-            return ("unlocked", Some(self.reason), 0);
+            return ("unlocked", Some(self.reason), 0, false);
         };
         let remaining = deadline.remaining_ms();
-        if remaining == 0 { ("locked", Some("timeout"), 0) } else { ("armed", None, remaining) }
+        if remaining == 0 {
+            ("locked", Some("timeout"), 0, self.opened)
+        } else {
+            ("armed", None, remaining, false)
+        }
     }
 }
 #[derive(Default)]
@@ -68,7 +83,7 @@ impl Token {
         self.with_current(|| ())
     }
     pub(crate) fn with_current<T>(&self, deliver: impl FnOnce() -> T) -> Result<T, SdkError> {
-        let state = self.owner.state.lock().map_err(|_| locked())?;
+        let state = self.owner.state.lock();
         for (id, epoch) in &state.accounts {
             let (generation, was_locked) = self.epochs.get(id).copied().unwrap_or((0, false));
             if self.affects(id)
@@ -85,7 +100,7 @@ impl Token {
 impl Fences {
     pub(crate) fn for_root(root: &Path) -> Result<Arc<Self>, SdkError> {
         let root = std::fs::canonicalize(root)?;
-        let mut roots = ROOTS.lock().map_err(|_| locked())?;
+        let mut roots = ROOTS.lock();
         roots.retain(|_, owner| owner.strong_count() != 0);
         if let Some(owner) = roots.get(&root).and_then(Weak::upgrade) {
             return Ok(owner);
@@ -94,9 +109,11 @@ impl Fences {
         roots.insert(root, Arc::downgrade(&owner));
         Ok(owner)
     }
+    // `parking_lot::Mutex::lock` does not fail. Callers still use `?`.
+    #[allow(clippy::unnecessary_wraps)]
     #[cfg(feature = "c-abi")]
     pub(crate) fn serialize<T>(&self, deliver: impl FnOnce() -> T) -> Result<T, SdkError> {
-        let state = self.state.lock().map_err(|_| locked())?;
+        let state = self.state.lock();
         // Native polls can run before the timer task is scheduled. Erase retained results
         // and queued plaintext at the deadline, under the same delivery serialization.
         for (account, epoch) in &state.accounts {
@@ -108,13 +125,15 @@ impl Fences {
         }
         Ok(deliver())
     }
+    #[allow(clippy::unnecessary_wraps)]
     #[cfg(feature = "c-abi")]
     pub(crate) fn observe(&self, observer: Weak<dyn Observer>) -> Result<(), SdkError> {
-        self.state.lock().map_err(|_| locked())?.observers.push(observer);
+        self.state.lock().observers.push(observer);
         Ok(())
     }
+    #[allow(clippy::unnecessary_wraps)]
     pub(crate) fn token(self: &Arc<Self>, account: Option<&str>) -> Result<Token, SdkError> {
-        let state = self.state.lock().map_err(|_| locked())?;
+        let state = self.state.lock();
         Ok(Token {
             owner: Arc::clone(self),
             account: account.map(str::to_owned),
@@ -136,15 +155,25 @@ impl Fences {
         token.redacted_view = redacted_view(method);
         Ok(token)
     }
-    /// Whether a request is admitted without any access token. Control methods always are.
-    /// A device-level call (no account) is too, unless `device_level_open` is false: those
-    /// methods can read, export or change a locked account, so they keep the ordinary token
-    /// and a missing account fences every account. Recovery and local removal are admitted
-    /// only when the header names an account whose epoch is closed. A missing or different
-    /// header keeps the ordinary token (`scope`), so another locked account still refuses them.
-    /// A call that names an account is never opened here.
+    /// Whether a request is admitted without an access token.
+    ///
+    /// Control methods always are. A device-level call with no account is too, when
+    /// [`device_level_open`] is true. Other no-account calls keep the ordinary token, so one
+    /// locked account fences them. `node.*` with an unlocked header, or a header this daemon
+    /// has no epoch for, is admitted the same way; a header that names a locked account is not.
+    /// `account.recover.*` with any account header is admitted: recovery of a locked account
+    /// stays open, and an unlocked or locally absent target is open too. A missing recover
+    /// header keeps the ordinary token. Local removal is admitted only for a locked account.
     pub(crate) fn open_for(&self, method: &str, account: Option<&str>) -> Result<bool, SdkError> {
         if control(method) || (account.is_none() && device_level_open(method)) {
+            return Ok(true);
+        }
+        if let Some(id) = account
+            && node_method(method)
+        {
+            return Ok(!self.epoch(id)?.blocks_access());
+        }
+        if method.starts_with("account.recover.") && account.is_some() {
             return Ok(true);
         }
         match account {
@@ -154,29 +183,25 @@ impl Fences {
     }
     /// Drops the epoch of an account whose local data was erased, so it no longer fences
     /// other accounts or global methods.
+    #[allow(clippy::unnecessary_wraps)]
     pub(crate) fn forget(&self, account: &str) -> Result<(), SdkError> {
-        self.state.lock().map_err(|_| locked())?.accounts.remove(account);
+        self.state.lock().accounts.remove(account);
         Ok(())
     }
+    #[allow(clippy::unnecessary_wraps)]
     pub(crate) fn any_locked(&self) -> Result<bool, SdkError> {
-        Ok(self.state.lock().map_err(|_| locked())?.accounts.values().any(Epoch::blocks_access))
+        Ok(self.state.lock().accounts.values().any(Epoch::blocks_access))
     }
+    #[allow(clippy::unnecessary_wraps)]
     pub(crate) fn epoch(&self, account: &str) -> Result<Epoch, SdkError> {
-        Ok(self
-            .state
-            .lock()
-            .map_err(|_| locked())?
-            .accounts
-            .get(account)
-            .cloned()
-            .unwrap_or_default())
+        Ok(self.state.lock().accounts.get(account).cloned().unwrap_or_default())
     }
     pub(crate) fn initialize(
         &self,
         account: &str,
         policy: &ramflux_storage::AppLockPolicy,
     ) -> Result<(), SdkError> {
-        let mut state = self.state.lock().map_err(|_| locked())?;
+        let mut state = self.state.lock();
         let generation = match state.accounts.get(account) {
             Some(previous) => previous.generation.checked_add(1).ok_or_else(locked)?,
             None => policy.generation,
@@ -188,6 +213,7 @@ impl Fences {
                 locked: policy.enabled,
                 reason: if policy.enabled { "cold_start" } else { "authenticated" },
                 deadline: None,
+                opened: false,
             },
         );
         if policy.enabled {
@@ -204,12 +230,16 @@ impl Fences {
         is_locked: bool,
         reason: &'static str,
     ) -> Result<Epoch, SdkError> {
-        let mut state = self.state.lock().map_err(|_| locked())?;
+        let mut state = self.state.lock();
         let epoch = state.accounts.entry(account.into()).or_default();
         epoch.generation = epoch.generation.checked_add(1).ok_or_else(locked)?;
         epoch.locked = is_locked && enabled;
         epoch.reason = reason;
         epoch.deadline = None;
+        // Opening the fence is this run's authentication. A close keeps the bit.
+        if !epoch.locked {
+            epoch.opened = true;
+        }
         let result = epoch.clone();
         if is_locked {
             state.observers.retain(|observer| {
@@ -223,12 +253,42 @@ impl Fences {
         }
         Ok(result)
     }
+    /// Sign-out keeps the locked epoch and its generation fence, and clears this run's engagement.
+    pub(crate) fn sign_out(&self, account: &str) -> Result<Epoch, SdkError> {
+        let mut state = self.state.lock();
+        let epoch = state.accounts.entry(account.into()).or_default();
+        epoch.generation = epoch.generation.checked_add(1).ok_or_else(locked)?;
+        epoch.locked = true;
+        epoch.reason = "sign_out";
+        epoch.deadline = None;
+        epoch.opened = false;
+        let result = epoch.clone();
+        state.observers.retain(|observer| {
+            if let Some(observer) = observer.upgrade() {
+                observer.locked(account);
+                true
+            } else {
+                false
+            }
+        });
+        Ok(result)
+    }
+    /// Records that this daemon run authenticated `account`. Absent epochs stay absent:
+    /// creating an unlocked epoch here would open a fence that startup never installed.
+    #[allow(clippy::unnecessary_wraps)]
+    pub(crate) fn note_opened(&self, account: &str) -> Result<(), SdkError> {
+        let mut state = self.state.lock();
+        if let Some(epoch) = state.accounts.get_mut(account) {
+            epoch.opened = true;
+        }
+        Ok(())
+    }
     pub(crate) fn deadline(
         &self,
         account: &str,
         deadline: Option<Deadline>,
     ) -> Result<(), SdkError> {
-        let mut state = self.state.lock().map_err(|_| locked())?;
+        let mut state = self.state.lock();
         if let Some(epoch) = state.accounts.get_mut(account)
             && !epoch.locked
         {
@@ -239,11 +299,11 @@ impl Fences {
         }
         Ok(())
     }
+    #[allow(clippy::unnecessary_wraps)]
     pub(crate) fn armed(&self) -> Result<Vec<(String, Epoch)>, SdkError> {
         Ok(self
             .state
             .lock()
-            .map_err(|_| locked())?
             .accounts
             .iter()
             .filter(|(_, epoch)| epoch.deadline.is_some())
@@ -271,15 +331,9 @@ pub(crate) fn scope<'a>(method: &str, account: Option<&'a str>) -> Option<&'a st
         account
     }
 }
-/// Methods that leave the lock screen of the app-locked account named in the header.
+/// Local removal leaves the lock screen of the locked account named in the header.
 fn exit_method(method: &str) -> bool {
-    matches!(
-        method,
-        "account.recover.begin"
-            | "account.recover.confirm"
-            | "account.recover.cancel"
-            | "account.remove_local"
-    )
+    method == "account.remove_local"
 }
 pub(crate) fn control(method: &str) -> bool {
     matches!(
@@ -297,12 +351,11 @@ pub(crate) fn control(method: &str) -> bool {
             | "daemon.stop"
             | "subscription.close"
             | "account.app_lock.changed"
+            | "account.session.changed"
     )
 }
 
-/// Device-level methods that do not read, export or change a locked account's data.
-/// Backup, restore and the no-account job stream are absent: they can.
-fn device_level_open(method: &str) -> bool {
+fn node_method(method: &str) -> bool {
     matches!(
         method,
         "node.list"
@@ -312,10 +365,24 @@ fn device_level_open(method: &str) -> bool {
             | "node.remove"
             | "node.set_default"
             | "node.set_enabled"
-            | "diag.export"
-            | "diag.snapshot"
-            | "agent.host.manage"
-    ) || method == "account.create"
+    )
+}
+
+/// Device-level methods that do not read, export or change a locked account's data.
+/// Backup and the no-account job stream are absent: they can.
+/// `account.restore.verify` and `account.restore.install` create a new local account
+/// and do not expose a locked account, so a call with no account header is open.
+fn device_level_open(method: &str) -> bool {
+    node_method(method)
+        || matches!(
+            method,
+            "diag.export"
+                | "diag.snapshot"
+                | "agent.host.manage"
+                | "account.restore.verify"
+                | "account.restore.install"
+        )
+        || method == "account.create"
         || method.starts_with("account.create.")
         || method.starts_with("account.custody.")
 }

@@ -192,6 +192,9 @@ pub fn ordinary_session_admitted(
     account_id: &str,
 ) -> Result<bool, SdkError> {
     let root = client.account_index()?.root();
+    if client.account_db()?.authority_refresh_pending()? {
+        return Ok(false);
+    }
     let adoption = client.account_db()?.pairing_adoption()?;
     let installed = install_store::read_installed(root, account_id)?;
     if let (Some(install), Some(adoption)) = (&installed, &adoption)

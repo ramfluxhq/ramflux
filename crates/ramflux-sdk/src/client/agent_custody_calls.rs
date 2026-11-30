@@ -205,6 +205,14 @@ impl RamfluxClient {
         }
         refuse_bad_config(config)?;
         crate::agent_record::check_access(access)?;
+        let parent = crate::agent_record::normalize_parent(body.parent.as_deref())?;
+        if let Some(id) = &parent {
+            let records = self.agent_record_store()?.records()?;
+            crate::agent_record::check_link(
+                &records,
+                &crate::agent_record::LinkCheck { agent: None, parent: Some(id), create: true },
+            )?;
+        }
         let persona_bytes = serde_json::to_vec(&serde_json::json!({
             "avatar": persona.avatar,
             "name": persona.name,
@@ -234,6 +242,7 @@ impl RamfluxClient {
                 profile_epoch: 1,
             },
             primary_branch_expires_at: primary_expiry,
+            parent,
         };
         let store = self.agent_creation_store()?;
         let outcome = begin(&store, vault, &input, now)?;

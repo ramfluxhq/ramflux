@@ -356,6 +356,7 @@ fn complete_routed_seal(
             message.ttl,
         )?,
         suppress_wake: false,
+        clear_wake: false,
     };
     let sealed = wake_stamp::apply(sealed, &kind, body);
     binding.as_ref().map(|cached| cached.persist(client, &sealed)).transpose()?;

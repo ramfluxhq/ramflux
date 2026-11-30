@@ -26,15 +26,17 @@ pub(crate) async fn handle(socket: std::path::PathBuf, command: PrxCommand) -> R
             .await
         }
         PrxAction::Bootstrap(opts) => {
-            let _ = socket;
-            crate::prx::bootstrap(crate::prx::Options {
-                state_dir: opts.state_dir,
-                provider: opts.provider,
-                model: opts.model,
-                native_tools: opts.native_tools,
-                no_native_tools: opts.no_native_tools,
-                binary: opts.binary,
-            })
+            crate::prx::bootstrap(
+                socket,
+                crate::prx::Options {
+                    state_dir: opts.state_dir,
+                    provider: opts.provider,
+                    model: opts.model,
+                    native_tools: opts.native_tools,
+                    no_native_tools: opts.no_native_tools,
+                    binary: opts.binary,
+                },
+            )
             .await
         }
         PrxAction::Status(opts) => {

@@ -86,14 +86,23 @@ pub(super) fn unlock(
     drop(secret);
     // A crash inside a layer head's local installation is repaired before admission, so the
     // pending marker never leaves the account locked out.
-    crate::bus::couriers::layer_publish::repair_on_unlock(
+    let repair = crate::bus::couriers::layer_publish::repair_on_unlock(
         &mut client,
         &root,
         id,
         repair_vault.as_ref(),
-    )?;
-    refresh_after_recovery(&mut client, &root, id, repair_vault.as_ref())?;
-    if !crate::custody::pairing::recipient::ordinary_session_admitted(&client, id)? {
+    );
+    if let Err(error) = repair
+        && !maintenance_only(&client, &root, id, repair_vault.as_ref())?
+    {
+        return Err(error);
+    }
+    if !client.account_db()?.authority_refresh_pending()? {
+        refresh_after_recovery(&mut client, &root, id, repair_vault.as_ref())?;
+    }
+    if !crate::custody::pairing::recipient::ordinary_session_admitted(&client, id)?
+        && !maintenance_only(&client, &root, id, repair_vault.as_ref())?
+    {
         return Err(SdkError::PairingCode("PublicationPending"));
     }
     let native = client.born_v3_account.as_ref().ok_or(SdkError::CustodySetupInvalid)?;
@@ -135,6 +144,28 @@ pub(super) fn unlock(
     admit_native_account(state, id, client, anchor, device, delivery)
 }
 
+fn maintenance_only(
+    client: &RamfluxClient,
+    root: &std::path::Path,
+    id: &str,
+    vault: &dyn crate::custody::PrimaryVault,
+) -> Result<bool, SdkError> {
+    // A staged recipient has data but no native authority to maintain yet.
+    if client.born_v3_account.is_none() {
+        return Ok(false);
+    }
+    let now = crate::custody::network_now()?;
+    let account = crate::custody::load_data_account(root, id, now)?;
+    Ok(crate::custody::pairing::refresh_owner::validate_maintenance_source(
+        root,
+        client.account_db()?,
+        &account,
+        vault,
+        now,
+    )
+    .is_ok())
+}
+
 /// A recovery replaces the device id and vault refs, so the installed marker and adoption row the
 /// account carried before still name the old owners and admission would refuse for good. The
 /// recovered record is the proof: refresh the authority owners from it through the ordinary
@@ -146,7 +177,14 @@ fn refresh_after_recovery(
     vault: &dyn crate::custody::PrimaryVault,
 ) -> Result<(), SdkError> {
     use crate::custody::pairing::{activate, install_store};
-    let account = client.born_v3_account.as_ref().ok_or(SdkError::CustodySetupInvalid)?;
+    // A staged pairing recipient has data and a reservation, and no born account yet.
+    // Refresh applies only to a recovered record; admission still returns PublicationPending.
+    let Some(account) = client.born_v3_account.as_ref() else {
+        return Ok(());
+    };
+    if client.account_db()?.authority_refresh_pending()? {
+        return Ok(());
+    }
     if !account.recovery_publication_pending(root)? {
         return Ok(());
     }
@@ -324,7 +362,7 @@ pub(super) fn status_at(
             });
     let reason = current.networking_view(now);
     let mut status = serde_json::json!({
-        "account_id":account_id,"local_account_id":account_id,"state":"unlocked","networking":native.state(),
+        "account_id":account_id,"local_account_id":account_id,"state":"unlocked","networking":current.state(),
         "networking_reason":reason,
         "display_name":native.record().body.profile.display_name,"principal_id":native.record().body.principal_id,
         "principal_kind":native.record().body.principal_kind,

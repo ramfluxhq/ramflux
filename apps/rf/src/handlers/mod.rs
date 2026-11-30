@@ -7,6 +7,8 @@ pub(crate) mod a2i;
 pub(crate) mod account;
 mod account_backup;
 mod account_ceremony;
+#[cfg(feature = "itest-memory-vault")]
+mod account_itest;
 pub(crate) mod admin;
 pub(crate) mod agent;
 pub(crate) mod attachment;
@@ -27,6 +29,7 @@ pub(crate) mod group;
 pub(crate) mod keychain;
 pub(crate) mod mcp;
 pub(crate) mod node;
+mod terminal_provider;
 #[cfg(not(unix))]
 pub(crate) mod centre {
     pub(crate) fn handle(_: &crate::cli::CentreCommand) -> Result<(), crate::RfError> {

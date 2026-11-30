@@ -555,6 +555,11 @@ int32_t ramflux_v2_shared_snapshot(const uint8_t *config,
  Unlocked account state, including the database key, stays in memory.
  Pending operations complete as `RAMFLUX_V2_STATUS_SUSPENDED` (30).
  A second call while already suspended returns 0.
+ The call waits 10 seconds. The actor may drain for 30. A `Timeout`
+ (`lifecycle_timed_out`) leaves the lifecycle `suspending` until that drain
+ publishes `suspended` or rolls back to `active` (`account.suspend` carries
+ `lifecycle`). A new call during `suspending` returns `AccountBusy` (18),
+ reason `suspending`. A new call during `suspended` returns 30.
  A release failure rolls back parked files and returns `StorageFailed` (8).
  Diagnostics contain `SuspendFailed` and `suspend_release_failed` or `suspend_rollback_failed`.
  Call resume after any failure, then reopen the event subscription from its cursor.
@@ -571,6 +576,7 @@ int32_t ramflux_v2_client_suspend(uint64_t handle);
  Reopen files and reconnect. Does not ask for the unlock code.
  Returns 0 when the client was not suspended.
  A data-root conflict leaves the client suspended.
+ A timeout leaves the published lifecycle unchanged until the worker finishes.
  Call off the UI thread.
  */
 int32_t ramflux_v2_client_resume(uint64_t handle);

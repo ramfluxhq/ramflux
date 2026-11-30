@@ -254,14 +254,21 @@ impl RamfluxClient {
             Some(job) => Some(crate::send_cost_job::solve(&envelope, job).await?),
             None => None,
         };
-        crate::client::recipient_home::submit_addressed(
+        crate::attachment_send::send_reconcile::delivery(self, &message, None)?;
+        let submitted = crate::client::recipient_home::submit_addressed(
             self,
             engine,
             envelope,
             message.recipient_principal_commitment.as_deref(),
             solved,
         )
-        .await
+        .await;
+        crate::attachment_send::send_reconcile::delivery(
+            self,
+            &message,
+            Some(submitted.as_ref().map(|_| ())),
+        )?;
+        submitted
     }
 
     /// # Errors

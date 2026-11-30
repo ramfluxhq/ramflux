@@ -25,6 +25,9 @@ use ramflux_storage::{BlockDecisionRecord, KIND_CONTACT_REQUEST, KIND_FRIEND_LIN
 const SEND_DOMAIN: &str = "ramflux.sdk.block_decision_sync.v1";
 /// Conversation scope prefix of the block-set packets (one per owner root).
 const SCOPE_PREFIX: &str = "block-sync:";
+/// Points at the one unsealed full-set broadcast, so later local decisions do not
+/// re-encode the growing set. Cleared when that row is sealed or gone.
+const OPEN_BROADCAST: &str = "block-sync/open-broadcast";
 /// Upper bound on decisions in one packet; a larger set is refused, never truncated.
 pub(crate) use ramflux_storage::MAX_BLOCK_DECISIONS;
 
@@ -64,9 +67,37 @@ impl RamfluxClient {
     /// # Errors
     /// Refuses a missing owner or device, an oversized set, or a failed stage.
     pub(crate) fn stage_block_decisions(&self, now: i64) -> Result<(), SdkError> {
+        // History restore applies a tombstone per link. Re-encoding the full set on every
+        // decision is quadratic and held CI past 60s at 1100 contacts. One unsealed row
+        // is enough; its bytes are rebuilt once, when the copy is sealed.
+        if self.unsealed_block_broadcast_open()? {
+            return Ok(());
+        }
+        self.enqueue_block_broadcast(now)
+    }
+
+    /// Rebuilds the queued full set from the decision tables before seal.
+    ///
+    /// Returns whether `conversation` is this account's block-set broadcast. A `true`
+    /// result means the caller must drop a plan whose stored row no longer matches.
+    /// # Errors
+    /// Same as [`Self::stage_block_decisions`].
+    pub(crate) fn refresh_block_broadcast_for_seal(
+        &self,
+        conversation: &str,
+        now: i64,
+    ) -> Result<bool, SdkError> {
+        if !conversation.starts_with(SCOPE_PREFIX) {
+            return Ok(false);
+        }
+        self.enqueue_block_broadcast(now)?;
+        Ok(true)
+    }
+
+    fn enqueue_block_broadcast(&self, now: i64) -> Result<(), SdkError> {
         let (scope, body) = self.block_set_body()?;
         let id = ramflux_protocol::hash_base64url(SEND_DOMAIN, &body);
-        own_device_copy::stage(
+        own_device_copy::stage_coalesced(
             self,
             OwnMessageInput {
                 payload_kind: OwnPayloadKind::Control,
@@ -77,7 +108,30 @@ impl RamfluxClient {
                 body: &body,
             },
             None,
-        )
+        )?;
+        let key = own_device_copy::send_key(self, &id)?;
+        self.account_db()?.persist_actor_state(OPEN_BROADCAST, &key)?;
+        Ok(())
+    }
+
+    fn unsealed_block_broadcast_open(&self) -> Result<bool, SdkError> {
+        let db = self.account_db()?;
+        let Some(key) = db.load_actor_state::<String>(OPEN_BROADCAST)? else {
+            return Ok(false);
+        };
+        let Some(work) = db.load_actor_state::<serde_json::Value>(&key)? else {
+            db.remove_actor_state(OPEN_BROADCAST)?;
+            return Ok(false);
+        };
+        let open = work["intent"]["conversation"]
+            .as_str()
+            .is_some_and(|conversation| conversation.starts_with(SCOPE_PREFIX))
+            && work.get("audience").is_none_or(serde_json::Value::is_null)
+            && work.get("generated").is_none_or(serde_json::Value::is_null);
+        if !open {
+            db.remove_actor_state(OPEN_BROADCAST)?;
+        }
+        Ok(open)
     }
 
     /// Stages the full block set to one sibling only: the pairing backfill of a new device,
