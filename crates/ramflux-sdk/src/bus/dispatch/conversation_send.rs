@@ -143,9 +143,16 @@ pub(in crate::bus) async fn send_account(
     else {
         return Err(invalid("conversation absent", "conversation_absent"));
     };
-    let local = account.client.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?;
-    let principal = local.principal_id.clone();
-    let sender = local.device_id.clone();
+    let principal = account.client.direct_local_principal()?;
+    let sender = account.client.owned_device_identity()?.device_id().to_owned();
+    if account.client.account_db()?.message_is_deleted(&message_id)? {
+        return Err(crate::bindings::AdapterError::new(
+            crate::bindings::GeneratedErrorCode::TargetDeleted,
+            "pending conversation send was deleted",
+        )
+        .into());
+    }
+    reserve_intent(&account.client, operation, &request.body)?;
     match super::conversation_security::prepare_dm(
         account,
         &intent.conversation_id,
@@ -157,10 +164,15 @@ pub(in crate::bus) async fn send_account(
     {
         super::conversation_security::PreparedSend::Ready => {}
         super::conversation_security::PreparedSend::Held { reason } => {
+            super::conversation_pending::queue(
+                &account.client,
+                request,
+                &message_id,
+                &intent.conversation_id,
+            )?;
             return Ok(held_delivery(&message_id, &intent.conversation_id, reason));
         }
     }
-    reserve_intent(&account.client, operation, &request.body)?;
     let sending = Sending {
         operation,
         message_id: &message_id,
@@ -191,11 +203,19 @@ pub(in crate::bus) async fn send_account(
     .await;
     account.client.attachment_binding = None;
     let deliveries = sent?;
+    finish_delivery(&account.client, &intent, &sending, &deliveries)
+}
+
+fn finish_delivery(
+    client: &RamfluxClient,
+    intent: &Intent,
+    sending: &Sending<'_>,
+    deliveries: &[Value],
+) -> Result<LocalBusDispatchResult, SdkError> {
+    let (operation, message_id, account_id) =
+        (sending.operation, sending.message_id, sending.account_id);
     let submitted =
         deliveries.iter().all(|delivery| delivery.get("state") == Some(&json!("submitted")));
-    if submitted {
-        complete_intent(&account.client, operation)?;
-    }
     let event_id =
         deliveries.iter().find_map(|delivery| delivery.get("message_id").and_then(Value::as_str));
     if deliveries
@@ -205,12 +225,27 @@ pub(in crate::bus) async fn send_account(
     {
         return Err(SdkError::ReplayMismatch);
     }
-    if submitted && !intent.prepares.is_empty() {
-        // The actual message id exists only now; every record the importer reads is keyed by it.
-        let ids: Vec<String> = intent.prepares.iter().map(|item| item.prepare_id.clone()).collect();
-        let actual = event_id.ok_or(SdkError::ReplayMismatch)?;
-        super::attachment_prepare::note_admitted(&account.client, account_id, &ids, actual)?;
-    }
+    client.account_db()?.write_transaction(|| {
+        if submitted {
+            complete_intent(client, operation)?;
+            super::conversation_pending::complete(client, operation, &intent.conversation_id)?;
+        } else {
+            super::conversation_pending::bind_delivery(
+                client,
+                operation,
+                &intent.conversation_id,
+                event_id,
+            )?;
+        }
+        if submitted && !intent.prepares.is_empty() {
+            // The allocated identity owns both imports and private retry material.
+            let ids: Vec<String> =
+                intent.prepares.iter().map(|item| item.prepare_id.clone()).collect();
+            let actual = event_id.ok_or(SdkError::ReplayMismatch)?;
+            super::attachment_prepare::note_admitted(client, account_id, &ids, actual)?;
+        }
+        Ok::<_, SdkError>(())
+    })?;
     let mut body = json!({"message_id":event_id,"client_message_id":message_id,"conversation_id":intent.conversation_id,
         "delivery_state":if submitted {"submitted"} else {"failed"},"deliveries":deliveries});
     if !intent.prepares.is_empty() {

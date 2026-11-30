@@ -86,7 +86,7 @@ impl RamfluxClient {
         Ok(Some(conversation))
     }
 
-    fn direct_local_principal(&self) -> Result<String, SdkError> {
+    pub(crate) fn direct_local_principal(&self) -> Result<String, SdkError> {
         if let Some(branch) = &self.device_branch {
             return Ok(branch.principal_id.clone());
         }
