@@ -21,9 +21,9 @@ pub use home_authorization::HomeAuthorizationRequest;
 pub use store::RecoveryCeremony;
 pub(crate) use store::load_account_after_install;
 pub(crate) use store::pairing::{
-    matches_generation_install, matches_install, verify_generation_keys,
-    verify_local as verify_pairing_local, write_authority as write_pairing_authority,
-    write_generation_authority,
+    matches_generation_install, matches_install, matches_local_install_owners,
+    verify_generation_keys, verify_local as verify_pairing_local,
+    write_authority as write_pairing_authority, write_generation_authority,
 };
 #[cfg(test)]
 pub(crate) use store::sibling_fixture::{SiblingSetup, install_sibling_fixture};
@@ -32,8 +32,9 @@ pub(crate) use store::{
     PublicAuthorityCache, accept_publication, account_exists, custody_vault_reference,
     export_agent_credentials, failed_setup, failed_setup_error, list_accounts,
     load_account_with_cache, load_data_account, pending_head_fence_blocks,
-    reconcile_incomplete_markers, remove_custody_tree, reserve_pairing_account,
-    retarget_agent_custodian, stored_custodian_id, with_anchor_ceremony,
+    reconcile_incomplete_markers, remember_issued_layers, remember_pending_conflict,
+    remember_refresh_conflict, remember_refresh_observation, remove_custody_tree,
+    reserve_pairing_account, retarget_agent_custodian, stored_custodian_id, with_anchor_ceremony,
 };
 pub(crate) use store::{finish_recovery, pending_restore, previous_vault_refs};
 #[cfg(feature = "c-abi")]

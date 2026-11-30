@@ -774,63 +774,12 @@ fn install_transferred_authority(
     transferred: &Envelope<DeviceSet>,
     now: u64,
 ) -> TestResult {
-    use crate::custody::pairing::{activate, install_store};
+    use crate::custody::pairing::activate;
     let db = device.client.account_db()?;
-    let account = load_account(root, id, now)?;
-    let recipient = transferred
-        .body
-        .devices
-        .iter()
-        .find(|entry| entry.device_id == account.local_device_id().unwrap_or(""))
-        .ok_or("test: transferred local device")?;
-    let recipient_ref = DeviceRef {
-        account_anchor: transferred.body.account_anchor.clone(),
-        device_id: recipient.device_id.clone(),
-        device_epoch: recipient.device_epoch,
-    };
-    let hash = object_hash(transferred)?;
-    let primary_vault_ref = if transferred.body.master_certificate.body.primary_device_ref
-        == recipient_ref
-    {
-        Some(crate::custody::custody_vault_reference(root, id, &transferred.body.account_anchor)?)
-    } else {
-        None
-    };
-    let install = install_store::Install {
-        schema: "ramflux.pairing.Install.v2".into(),
-        version: 2,
-        account_id: id.into(),
-        account_anchor: transferred.body.account_anchor.clone(),
-        operation_id: ramflux_protocol::encode_base64url(ramflux_crypto::random_32()?),
-        recipient_ref,
-        recipient_mode: "existing".into(),
-        install_purpose: "authority_refresh".into(),
-        record_hash: Some(hash.clone()),
-        prior_record_hash: Some(object_hash(account.record())?),
-        branch_vault_ref: account.branch_vault_ref().into(),
-        data_vault_ref: ramflux_storage::FileVaultSecretSource::owner_ref(id),
-        primary_vault_ref,
-        state: "adopt_prepared".into(),
-        cleanup_ref: None,
-        cleanup_owner_ref: None,
-        full_transfer: None,
-    };
     let authority = ramflux_protocol::custody::CustodyAuthority {
         publication: Publication { record: transferred.clone(), compacted_ids: None },
         custodian_publication: None,
     };
-    install_store::write_pending(root, &install)?;
-    activate::install_exact(
-        &activate::Installation { root, db, vault: vault_of(&device.client)?.as_ref(), now },
-        &install,
-        &hash,
-        &authority,
-    )
-    .map_err(|error| {
-        let head_matches = db.pairing_head().ok().flatten().map(|head| {
-            (head.state, head.operation_id == install.operation_id, head.candidate_hash == hash)
-        });
-        format!("test: ordered install: {error}; head state/op/hash agreement={head_matches:?}")
-    })?;
+    activate::refresh_authority(root, db, vault_of(&device.client)?.as_ref(), id, &authority, now)?;
     Ok(())
 }

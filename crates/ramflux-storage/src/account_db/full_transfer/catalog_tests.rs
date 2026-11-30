@@ -214,8 +214,8 @@ fn primary_transfer_full_census_every_family() -> TestResult {
     let rules = full_transfer_catalog();
     assert_eq!(
         rules.len(),
-        170,
-        "test: census counts the service body fence, drops group_pending_undecrypted, and excludes the cleanup ledger"
+        173,
+        "test: census includes signing floors and both local lease/refresh owners, counts the service body fence, and excludes undecrypted groups and cleanup"
     );
     let census = match db.inspect_full_transfer_schema(rules) {
         Ok(census) => census,
