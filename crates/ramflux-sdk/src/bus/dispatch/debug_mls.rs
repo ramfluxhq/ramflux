@@ -18,6 +18,7 @@ pub(crate) mod observe;
 #[cfg(feature = "itest-mls-debug")]
 #[path = "debug_mls_barrier.rs"]
 mod submit_barrier;
+pub(super) use submit_barrier::before_recovery;
 
 /// Route one `debug.mls.*` request.
 #[cfg_attr(not(feature = "itest-mls-debug"), allow(clippy::unused_async))]

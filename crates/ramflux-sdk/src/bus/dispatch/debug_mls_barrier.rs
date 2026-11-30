@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Span Brain
 
-//! Debug-only driver barrier after staging, before an actual ordered commit submission.
+//! Debug-only driver barriers tied to actual ordered group state.
 
 use crate::SdkError;
 use crate::gateway::access::{GatewayCallFuture, MlsFrameAccess};
@@ -26,14 +26,14 @@ fn rejected(message: impl std::fmt::Display) -> SdkError {
 }
 
 #[cfg(unix)]
-async fn arrive(path: PathBuf, request: &order::DmSubmit) -> Result<(), SdkError> {
-    if !path.is_absolute() || request.group_id.len() != 32 {
+async fn arrive(path: PathBuf, group_id: &[u8], epoch: u64) -> Result<(), SdkError> {
+    if !path.is_absolute() || group_id.len() != 32 {
         return Err(rejected("absolute socket and32-byte group id required"));
     }
     let exchange = async {
         let mut socket = tokio::net::UnixStream::connect(path).await.map_err(rejected)?;
-        socket.write_all(&request.group_id).await.map_err(rejected)?;
-        socket.write_all(&request.epoch.to_be_bytes()).await.map_err(rejected)?;
+        socket.write_all(group_id).await.map_err(rejected)?;
+        socket.write_all(&epoch.to_be_bytes()).await.map_err(rejected)?;
         let mut release = [0_u8; 1];
         socket.read_exact(&mut release).await.map_err(rejected)?;
         if release != [1] {
@@ -47,8 +47,55 @@ async fn arrive(path: PathBuf, request: &order::DmSubmit) -> Result<(), SdkError
 }
 
 #[cfg(not(unix))]
-fn arrive(_path: PathBuf, _request: &order::DmSubmit) -> GatewayCallFuture<'_, ()> {
+fn arrive(_path: PathBuf, _group_id: &[u8], _epoch: u64) -> GatewayCallFuture<'_, ()> {
     Box::pin(async { Err(rejected("staged-submit socket barrier requires Unix")) })
+}
+
+const RECOVERY_BARRIER: &str = "mls-debug/recovery-barrier";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RecoveryBarrier {
+    scope: Vec<u8>,
+    socket: PathBuf,
+}
+
+pub(super) fn arm_recovery(
+    client: &crate::RamfluxClient,
+    scope: &[u8],
+    socket: PathBuf,
+) -> Result<(), SdkError> {
+    if !socket.is_absolute() || socket.as_os_str().len() > 100 {
+        return Err(rejected("bounded absolute recovery socket required"));
+    }
+    let kv = crate::mls::SqlMlsKv::new(client.account_db()?.mls_kv());
+    if order::ConvStore::new(&kv).get(scope)?.is_none() {
+        return Err(rejected("recovery barrier requires an admitted scope"));
+    }
+    client.account_db()?.persist_actor_state(
+        RECOVERY_BARRIER,
+        &RecoveryBarrier { scope: scope.to_vec(), socket },
+    )?;
+    Ok(())
+}
+
+pub(crate) async fn before_recovery(
+    client: &crate::RamfluxClient,
+    scope: &order::Scope,
+) -> Result<(), SdkError> {
+    let db = client.account_db()?;
+    let Some(armed) = db.load_actor_state::<RecoveryBarrier>(RECOVERY_BARRIER)? else {
+        return Ok(());
+    };
+    if armed.scope != scope.conversation_id {
+        return Ok(());
+    }
+    db.remove_actor_state(RECOVERY_BARRIER)?;
+    let runtime = crate::mls::MlsRuntime::open(client)?;
+    let state = order::ConvStore::new(runtime.mls().kv())
+        .get(&scope.conversation_id)?
+        .ok_or_else(|| rejected("recovery scope disappeared"))?;
+    let epoch = runtime.mls().status(&state.group_id)?.epoch;
+    arrive(armed.socket, &state.group_id, epoch).await
 }
 
 impl<A: MlsFrameAccess + Send> MlsFrameAccess for Access<'_, A> {
@@ -81,7 +128,7 @@ impl<A: MlsFrameAccess + Send> MlsFrameAccess for Access<'_, A> {
                 && submit.flag.is_none()
                 && let Some(path) = self.socket.take()
             {
-                arrive(path, submit).await?;
+                arrive(path, &submit.group_id, submit.epoch).await?;
             }
             self.inner.dm_order(request).await
         })

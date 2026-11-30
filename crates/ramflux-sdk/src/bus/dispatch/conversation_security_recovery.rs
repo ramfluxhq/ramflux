@@ -42,6 +42,8 @@ pub(crate) async fn reestablish_known_scope(
     if state.removed {
         return Err(not_member(&conversation));
     }
+    #[cfg(feature = "itest-mls-debug")]
+    Box::pin(super::super::debug_mls::before_recovery(client, scope)).await?;
     establish_scope(client, engine, scope).await
 }
 

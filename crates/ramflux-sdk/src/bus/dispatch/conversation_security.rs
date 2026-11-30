@@ -1179,8 +1179,12 @@ async fn establish_dm(
         }
     }
     let now = now_u64();
-    let mut packages = match fetch_packages(client, engine, anchor).await? {
+    let mut packages = match fetch_packages(client, engine, anchor)
+        .await
+        .inspect_err(|error| tracing::debug!(%error, "MLS peer package acquisition deferred"))?
+    {
         FetchOutcome::NotYetAvailable => {
+            tracing::debug!("MLS peer packages not yet available");
             enqueue(client, conversation, operation, "orderer_unreachable")?;
             return Ok(HeldOrReady {
                 prepared: PreparedSend::Held { reason: "orderer_unreachable" },
@@ -1203,13 +1207,16 @@ async fn establish_dm(
         packages.retain(|package| package.device_id != own.device_id());
     } else {
         let FetchOutcome::Fetched(mut siblings) =
-            fetch_packages(client, engine, own.root_commitment()).await?
+            fetch_packages(client, engine, own.root_commitment()).await.inspect_err(
+                |error| tracing::debug!(%error, "MLS own package acquisition deferred"),
+            )?
         else {
             return Err(SdkError::NetworkingPending);
         };
         siblings.retain(|package| package.device_id != own.device_id());
         packages.extend(siblings);
     }
+    tracing::debug!(package_count = packages.len(), "MLS establishment packages selected");
     let outcome = {
         let kv = open_kv(client)?;
         let peers: Vec<&str> = scope.anchors.iter().map(String::as_str).collect();
@@ -1222,7 +1229,8 @@ async fn establish_dm(
             order::Establish { scope, key_packages: &packages, kind },
             now,
         )
-        .await?
+        .await
+        .inspect_err(|error| tracing::debug!(%error, "MLS ordered establishment deferred"))?
     };
     establish_result(client, scope, conversation, operation, kind, outcome)
 }
