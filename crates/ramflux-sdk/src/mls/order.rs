@@ -65,7 +65,7 @@ const BACKOFF_BASE_SECS: u64 = 5;
 #[allow(dead_code)]
 const BACKOFF_MAX_SECS: u64 = 900;
 /// Row label of the conversation state, keyed by scope id.
-const CONV_LABEL: &str = "mls/conv";
+pub(super) const CONV_LABEL: &str = "mls/conv";
 /// Row label of the reverse index, keyed by group id (current and old group) to the scope id.
 const CONV_GROUP_LABEL: &str = "mls/conv_group";
 /// Largest stored conversation or establish row (commit and Welcome, base64, bounded at 4 MiB).

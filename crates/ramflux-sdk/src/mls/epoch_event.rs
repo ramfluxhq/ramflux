@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Span Brain
 
-//! Epoch notices from an MLS merge. Storage emits; the call module subscribes.
+//! Key-source notices after MLS key or conversation-state writes. Storage emits; calls subscribe.
 //!
 //! The subscriber runs after the durable outer commit and before its writer phase
 //! returns. A savepoint or captured preview never publishes an exporter.
