@@ -989,12 +989,39 @@ async fn submit_welcome(
     let anchor = pending.anchor.as_str();
     let manifest =
         client.cache_verified_device_manifest(engine.config(), anchor, "mls_welcome").await?;
+    let roster = client
+        .custody_message_roster(anchor, &manifest.principal_id)?
+        .ok_or(SdkError::NetworkingPending)?;
     let own = client.owned_device_identity()?;
-    for device in manifest.devices {
+    if anchor != own.root_commitment() && roster.devices.is_empty() {
+        return Err(SdkError::NetworkingPending);
+    }
+    let now = crate::custody::network_now()?;
+    tracing::debug!(
+        directory_devices = manifest.devices.len(),
+        message_devices = roster.devices.len(),
+        "MLS Welcome recipient roster"
+    );
+    // An authority-only response proves the head but contains no prekey directory entries.
+    // Welcome recipients need current message authorization, not another prekey lookup.
+    for device in &roster.authority.envelope().body.devices {
+        if !roster.devices.contains(&device.device_id) {
+            continue;
+        }
         if anchor == own.root_commitment() && device.device_id == own.device_id() {
             continue;
         }
-        let envelope = welcome_envelope(client, &device.target_delivery_id, pending)?;
+        roster.authority.authorize(
+            &ramflux_protocol::custody::DeviceRef {
+                account_anchor: anchor.into(),
+                device_id: device.device_id.clone(),
+                device_epoch: device.device_epoch,
+            },
+            "message",
+            now,
+        )?;
+        let target = ramflux_protocol::qualified_device_id(anchor, &device.device_id)?;
+        let envelope = welcome_envelope(client, &target, pending)?;
         crate::client::recipient_home::submit_addressed(client, engine, envelope, Some(anchor))
             .await?;
     }
