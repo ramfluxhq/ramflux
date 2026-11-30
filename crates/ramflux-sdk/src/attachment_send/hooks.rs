@@ -46,6 +46,9 @@ pub(crate) fn bind_authored(
     let Some(binding) = client.attachment_binding.as_ref() else {
         return Ok(());
     };
+    if !super::send_reconcile::owns_message(client, message_id)? {
+        return Ok(());
+    }
     let db = client.account_db()?;
     let mut prepares = Vec::new();
     for reference in media.iter().filter(|reference| reference.large_manifest.is_some()) {
@@ -172,6 +175,13 @@ pub(crate) async fn deliver_pending(
 /// Startup and send-time sweep: finishes interrupted wipes and redelivers queued retirements.
 /// Best effort; a failure is retried at the next call.
 pub(crate) async fn sweep(account: &LocalBusAccountState, pin: &AuthorityPin) {
+    let source =
+        Source { authority: &pin.source, generation: pin.generation, public_key: &pin.public_key };
+    if let Err(error) =
+        retire::with_ctx(account, |ctx| retire::cancelled::resume(ctx, &source, super::unix_now()?))
+    {
+        tracing::warn!(%error, "cancelled attachment recovery deferred");
+    }
     if let Err(error) =
         retire::with_ctx(account, |ctx| retire::resume_deletes(ctx, super::unix_now()?))
     {

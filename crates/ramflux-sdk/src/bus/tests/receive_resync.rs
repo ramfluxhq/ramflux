@@ -24,6 +24,7 @@ mod work;
 // A loaded miss is reported. This cap is not raised to hide it.
 const DURABLE_RECOVERY_COMPLETION_LIMIT: Duration = Duration::from_secs(360);
 const DURABLE_RECOVERY_WATCHDOG: Duration = Duration::from_secs(420);
+const RENEWED_GRANT_SECONDS: u64 = 600;
 static DURABLE_TURN: AtomicU64 = AtomicU64::new(0);
 static DURABLE_DONE: AtomicU64 = AtomicU64::new(0);
 
@@ -460,6 +461,11 @@ fn reply_to_courier(
     frame: GatewayClientFrame,
 ) -> Case {
     let response = match frame {
+        GatewayClientFrame::GrantRenew => GatewayServerFrame::GrantRenewed {
+            expires_at: crate::custody::network_now()?
+                .checked_add(RENEWED_GRANT_SECONDS)
+                .ok_or("fixture renewal deadline overflow")?,
+        },
         GatewayClientFrame::Submit { submit } => GatewayServerFrame::Deliver {
             entry: GatewayInboxEntry {
                 forwarded: false,
@@ -520,7 +526,8 @@ async fn recover(state: &mut Recovery) -> Case<BTreeSet<String>> {
                     }
                     frame @ (GatewayClientFrame::Submit { .. }
                         | GatewayClientFrame::OwnDeviceFanout { .. }
-                        | GatewayClientFrame::PrekeyFetch { .. }) => reply_to_courier(io, gateway, frame)?,
+                        | GatewayClientFrame::PrekeyFetch { .. }
+                        | GatewayClientFrame::GrantRenew) => reply_to_courier(io, gateway, frame)?,
                     other => return Err(format!("unexpected recovery frame {}", serde_json::to_value(other)?["frame_type"]).into()),
                 }
             }

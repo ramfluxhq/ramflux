@@ -172,13 +172,19 @@ impl super::RamfluxClient {
         let issued = db.load_actor_state::<PendingLayerRenewal>(&key)?;
         let endorsed_sequence =
             row.message_layer.as_ref().map_or(0, |signed| signed.declaration.declaration_sequence);
+        let issued_out_of_window = issued.as_ref().is_some_and(|issued| {
+            issued.signed.declaration.issued_at < certificate.body.not_before
+                || issued.signed.declaration.expires_at > certificate.body.expires_at
+        });
         if let Some(issued) = &issued
             && issued.declaration_sequence > endorsed_sequence
+            && issued.signed.declaration.issued_at >= certificate.body.not_before
+            && issued.signed.declaration.expires_at <= certificate.body.expires_at
             && !renewal_due(Some(&issued.signed), now)
         {
             return Ok(());
         }
-        if !renewal_due(row.message_layer.as_ref(), now) {
+        if !issued_out_of_window && !renewal_due(row.message_layer.as_ref(), now) {
             return Ok(());
         }
         let retained = born.retained_layer_sequence(&device)?;

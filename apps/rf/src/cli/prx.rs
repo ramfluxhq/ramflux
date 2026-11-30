@@ -22,7 +22,8 @@ pub(crate) enum PrxAction {
 
 #[derive(Args)]
 pub(crate) struct PrxBootstrap {
-    /// State directory. The default is `$HOME/.local/share/ramflux/prx`.
+    /// Standalone state directory; configure rfd with its matching runtime flags.
+    /// Without this flag, bootstrap attaches the default runtime to the running rfd.
     #[arg(long)]
     pub(crate) state_dir: Option<PathBuf>,
     /// Provider id. Required only when `prx init` has not been run.

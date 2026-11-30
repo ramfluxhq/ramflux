@@ -10,7 +10,7 @@ use crate::client::native_test_support::{
 use ramflux_protocol::message as g;
 
 #[tokio::test(flavor = "current_thread")]
-async fn native_conversation_media_send_returns_real_event_and_replays_exact_packet() -> TestResult
+async fn native_conversation_media_send_returns_real_event_and_replays_stored_result() -> TestResult
 {
     watchdog::within(async {
         let (mut source, mut target, content) = Box::pin(media_pair()).await?;
@@ -44,12 +44,11 @@ async fn native_conversation_media_send_returns_real_event_and_replays_exact_pac
         assert_eq!(first["delivery_state"], "submitted", "{first}");
         assert_ne!(first["message_id"], first["client_message_id"]);
         let retry = Box::pin(send_account(&request, &mut account)).await?.response_body;
-        assert_eq!(retry["message_id"], event);
+        assert_eq!(retry, first, "completed operation must replay the entire stored result");
         let packets = captured.lock().map_err(|_| "capture poisoned")?.clone();
-        let [original, replay] = packets.as_slice() else { return Err("expected two gateway submissions".into()); };
-        assert_eq!(original, replay, "retry changed the exact sealed packet");
+        let [original] = packets.as_slice() else { return Err("completed retry must not submit another gateway packet".into()); };
         target.receive(original.clone(), 1).await?;
-        target.receive(replay.clone(), 1).await?;
+        target.receive(original.clone(), 1).await?;
         let detail = target.client.generated_message_detail(&scope, &event)?;
         assert_eq!(detail.message.text.as_deref(), Some(content.text.as_str()));
         let exact = target.client.account_db()?.message_content(&event)?.ok_or("stored Inner")?;

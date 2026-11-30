@@ -393,7 +393,9 @@ async fn local_method(
     }
     let method = incoming.frame()?.method.clone();
     if method == "agent.host.manage" {
-        return Ok(Some(super::host_manage::respond(incoming, Arc::clone(channel)).await?));
+        return Ok(Some(
+            super::host_manage::respond(incoming, Arc::clone(channel), supervisor).await?,
+        ));
     }
     if super::custody_setup::handles(&method) || super::agent_methods::handles(&method) {
         return Ok(Some(

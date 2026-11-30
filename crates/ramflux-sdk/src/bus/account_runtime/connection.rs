@@ -220,6 +220,15 @@ impl AccountRuntime {
         &mut self,
         work: AccountWork,
     ) -> Result<(), SdkError> {
+        if self.state.accounts.get(&self.id).is_some_and(|account| {
+            account
+                .client
+                .account_db()
+                .is_ok_and(|db| db.authority_refresh_pending().unwrap_or(true))
+        }) && !matches!(work, AccountWork::Failed { .. } | AccountWork::Fatal { .. })
+        {
+            return Ok(());
+        }
         // Ready courier checkpoints can starve the Send queue containing session I/O
         // and heartbeat tasks. Give that queue a turn before the next checkpoint.
         // Receive-turn arms retain their generation check without a new suspension:
@@ -343,6 +352,7 @@ impl AccountRuntime {
                 let _ = reply.send(result);
             }
             AccountWork::Connected { metadata, reply } => {
+                account.branch_lease.wake();
                 if reply.is_closed() || metadata.generation != handle.generation() {
                     return Ok(false);
                 }

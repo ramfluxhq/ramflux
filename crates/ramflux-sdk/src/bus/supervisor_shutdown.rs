@@ -161,6 +161,11 @@ impl Supervisor {
             timer.abort();
         }
         self.close_lifecycle_admission();
+        self.set_stop_phase("agent_hosts");
+        if let Err(error) = self.shutdown_agent_hosts().await {
+            tracing::warn!(%error, "agent host shutdown did not finish cleanly");
+            overran.push("agent_hosts");
+        }
         self.drain_lifecycle_tasks(&mut overran).await;
         self.set_stop_phase("backup_jobs");
         if self.backup_jobs.stop_within(Duration::from_millis(BACKUP_JOBS_MS)).await {

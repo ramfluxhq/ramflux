@@ -42,6 +42,8 @@ pub const AGENT_LIMITS_V1: &str = "agent_limits_v1";
 pub const HISTORY_ERASE_V1: &str = "history_erase_v1";
 /// `POST /api/agents/{name}/purge` after the agent has been retired.
 pub const AGENT_MEMORY_PURGE_V1: &str = "agent_memory_purge_v1";
+/// Named-agent parent, profile, skills and the sub-agent runtime. rf uses the parent link.
+pub const AGENT_HIERARCHY_V1: &str = "agent_hierarchy_v1";
 /// `GET /api/sync/snapshot`. Advertised when the daemon's store publishes the journal.
 pub const SYNC_SNAPSHOT_V1: &str = "sync_snapshot_v1";
 /// `GET /api/sync/ws`. Advertised together with `sync_snapshot_v1`.

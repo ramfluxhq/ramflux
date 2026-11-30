@@ -154,6 +154,7 @@ pub(super) fn erase(
 ) -> Result<(), SdkError> {
     delete_secrets(root, vault, id)?;
     forget_database(index, id)?;
+    // The stopped managed host's object and pending directories are owned by this tree.
     crate::custody::remove_custody_tree(root, id)?;
     index.release_active_account(id)?;
     Ok(())

@@ -239,7 +239,11 @@ async fn native_group_primary(
         super::couriers::primary::custodian_directory(&native, &account.gateway_config).await?;
     let setup = account.native_setup.as_ref().ok_or(SdkError::CustodyVaultUnavailable)?;
     let vault = super::custody_setup::primary_provider(setup);
+    #[cfg(test)]
+    let clock = crate::time::test_clock::frozen();
     tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        let _clock = clock.map(crate::time::FixedClock::set);
         native.group_operation_signer(vault.as_ref(), host.as_ref())
     })
     .await

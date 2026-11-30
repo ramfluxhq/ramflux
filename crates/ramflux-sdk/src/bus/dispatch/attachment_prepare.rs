@@ -606,7 +606,7 @@ fn text(row: &Value, field: &str) -> Result<String, SdkError> {
 }
 
 /// The home node pinned for a contact when its card was accepted. Nothing else names it: a
-/// contact with no pinned home is `authority_unavailable`, never this node by assumption.
+/// contact with no pinned home has reason `home_unpinned`, never this node by assumption.
 fn home_of(client: &RamfluxClient, principal: &str) -> Result<String, SdkError> {
     let row = client.account_db()?.client_record("identity", principal)?;
     row.as_ref()
@@ -615,10 +615,7 @@ fn home_of(client: &RamfluxClient, principal: &str) -> Result<String, SdkError> 
         .filter(|home| !home.is_empty())
         .map(str::to_owned)
         .ok_or_else(|| {
-            crate::attachment_send::because(
-                CODE_AUTHORITY_UNAVAILABLE,
-                "no home node is pinned for this contact",
-            )
+            crate::attachment_send::home_unpinned("no home node is pinned for this contact")
         })
 }
 
@@ -645,7 +642,9 @@ mod tests {
         db.persist_client_record("identity", "peer", &json!({"principal_id": "peer"}))?;
         let refused = home_of(&account.client, "peer").unwrap_err();
         assert!(
-            refused.to_string().contains("authority_unavailable"),
+            matches!(&refused, SdkError::LocalBusRefused { code, body, .. }
+                if code == CODE_AUTHORITY_UNAVAILABLE
+                    && body.get("reason_code").and_then(Value::as_str) == Some("home_unpinned")),
             "a contact without a pinned home is a typed refusal, got {refused}"
         );
         assert!(home_of(&account.client, "unknown").is_err(), "an unknown principal has no home");

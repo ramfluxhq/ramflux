@@ -44,14 +44,23 @@ impl Mirror {
                 Ok(None)
             }
             MirrorOp::Turn(copy) => {
+                if skips_rf_dialogue(&copy.session) {
+                    return Ok(None);
+                }
                 self.apply_turn(copy)?;
                 Ok(None)
             }
             MirrorOp::Started { run_id, session, agent } => {
+                if skips_rf_dialogue(session) {
+                    return Ok(None);
+                }
                 self.note_run(run_id, session, agent, RunUpdate::started())?;
                 Ok(None)
             }
             MirrorOp::Failed { run_id, session, agent, reason, retryable } => {
+                if skips_rf_dialogue(session) {
+                    return Ok(None);
+                }
                 let update = RunUpdate::failed(reason.clone(), *retryable);
                 let stored =
                     self.note_run(run_id.as_deref().unwrap_or(""), session, agent, update)?;
@@ -62,6 +71,9 @@ impl Mirror {
                 }
             }
             MirrorOp::Cancelled { run_id, session, agent } => {
+                if skips_rf_dialogue(session) {
+                    return Ok(None);
+                }
                 self.note_run(
                     run_id.as_deref().unwrap_or(""),
                     session,
@@ -234,6 +246,15 @@ impl RunUpdate {
             retryable: self.retryable,
         }
     }
+}
+
+/// HTTP dialogue sessions the host itself created (`rf-` plus 32 hex digits).
+/// Bridge progress is published from bridge frames, so these rows are not mirrored again.
+pub(super) fn skips_rf_dialogue(session: &str) -> bool {
+    let Some(hex) = session.strip_prefix("rf-") else {
+        return false;
+    };
+    hex.len() == 32 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn turn_row(copy: &TurnCopy) -> TurnRow {

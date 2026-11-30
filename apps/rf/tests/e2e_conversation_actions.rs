@@ -587,20 +587,32 @@ fn settled_stores(world: &World<'_>) -> e2e::Result<Persistence> {
     const AGREEING_CAPTURES: u32 = 4;
     let last = std::cell::RefCell::new(None::<Persistence>);
     let agreeing = std::cell::Cell::new(0_u32);
+    let detail = std::cell::RefCell::new(String::from("no capture"));
     wait_json(world.alice_d, &["account", "status", "--account", &world.alice.id], |_| {
-        let Ok(now) = capture_stores(world) else {
-            agreeing.set(0);
-            return false;
+        let now = match capture_stores(world) {
+            Ok(now) => now,
+            Err(error) => {
+                *detail.borrow_mut() = format!("storage capture failed: {error}");
+                agreeing.set(0);
+                return false;
+            }
         };
-        let same = !delivery_receipt_pending(&now)
-            && last
-                .borrow()
-                .as_ref()
-                .is_some_and(|previous| assert_same_stores(previous, &now).is_ok());
+        let comparison = if delivery_receipt_pending(&now) {
+            Err("delivery receipt outbox rows are still pending".into())
+        } else if let Some(previous) = last.borrow().as_ref() {
+            assert_same_stores(previous, &now)
+        } else {
+            Err("waiting for a preceding storage capture".into())
+        };
+        let same = comparison.is_ok();
+        if let Err(error) = comparison {
+            *detail.borrow_mut() = error.to_string().chars().take(1024).collect();
+        }
         agreeing.set(if same { agreeing.get() + 1 } else { 0 });
         *last.borrow_mut() = Some(now);
         agreeing.get() >= AGREEING_CAPTURES
-    })?;
+    })
+    .map_err(|error| format!("{error}; storage settling: {}", detail.borrow()))?;
     last.into_inner().ok_or_else(|| "no settled store capture".into())
 }
 

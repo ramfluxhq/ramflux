@@ -3,10 +3,14 @@
 
 //! Born-v3 account authority. Legacy v1/v2 signing functions remain separate.
 mod agent_master;
+mod branch_renewal;
 mod cooperative_transfer;
 mod genesis;
 mod keys;
 mod management;
+pub use branch_renewal::{
+    branch_renewal_due, verify_branch_extensions, verify_branch_renewal_only,
+};
 mod recovery;
 pub use cooperative_transfer::{
     CooperativeTransferInput, cooperative_transfer_preserving_devices,
