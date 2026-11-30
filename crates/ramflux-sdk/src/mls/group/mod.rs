@@ -9,6 +9,7 @@ mod authority;
 mod ban;
 mod ban_evidence;
 mod ban_policy;
+mod closure;
 mod commit;
 mod device;
 mod display;

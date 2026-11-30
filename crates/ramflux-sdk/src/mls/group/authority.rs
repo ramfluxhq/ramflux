@@ -72,6 +72,10 @@ pub(super) fn check_entry(
         return Err(host::fail("group_dissolved", "terminal group"));
     }
     super::ban_policy::check_prefix(store, group, entry)?;
+    verify_position(store, group, entry)
+}
+
+fn verify_position(store: &Store, group: &GroupRow, entry: &LogView) -> Result<(), SdkError> {
     verify_head(group, entry)?;
     if entry.seq
         == group.applied_seq.checked_add(1).ok_or_else(|| rejected("apply cursor overflow"))?
@@ -215,6 +219,15 @@ pub(super) fn dissolve(
     group: &mut GroupRow,
     entry: &LogView,
 ) -> Result<(), SdkError> {
+    dissolve_from(parts, group, entry, super::closure::Source::Live)
+}
+
+fn dissolve_from(
+    parts: &Parts<'_>,
+    group: &mut GroupRow,
+    entry: &LogView,
+    source: super::closure::Source,
+) -> Result<(), SdkError> {
     if group.dissolved_seq == Some(entry.seq) {
         return Ok(());
     }
@@ -228,8 +241,7 @@ pub(super) fn dissolve(
     };
     verify_envelope_sig(&group.owner_p, &entry.envelope.header, &entry.envelope.payload, signature)
         .map_err(rejected)?;
-    let author = presentation::subject(parts.store, group, &group.owner_p)?;
-    let by = presentation::member(&author, group);
+    let body = super::closure::body(parts.store, group, entry.seq, source)?;
     group.dissolved_seq = Some(entry.seq);
     group.log_seq = entry.seq;
     let mut wallet = parts.store.wallet(&group.group_id)?;
@@ -275,7 +287,7 @@ pub(super) fn dissolve(
             log_seq: entry.seq,
             appended_at: entry.appended_at_ms,
             kind: "dissolved".to_owned(),
-            body: json!({"by":by}),
+            body,
         },
     )?;
     Ok(())
@@ -292,26 +304,48 @@ pub(super) fn terminal(
     if group.dissolved_seq.is_some() {
         return Ok(());
     }
-    let authority = state(group, &page.admin_chain, Some(entry.envelope.header.authority_hash))?;
+    let header = &entry.envelope.header;
+    if page.genesis != group.genesis
+        || header.group_id != group.group_id
+        || entry.seq != page.last_seq
+        || entry.seq <= group.applied_seq
+        || header.epoch != page.epoch
+        || header.epoch < group.epoch
+    {
+        return Err(rejected("terminal certificate binding or rollback"));
+    }
+    let authority = state(group, &page.admin_chain, None)?;
+    if header.authority_hash != authority.hash {
+        return Err(rejected("terminal authority prefix"));
+    }
+    verify_position(parts.store, group, entry)?;
     let pending = parts.store.staging();
     let projected = Parts { mls: parts.mls, store: &pending, root: parts.root.clone() };
-    group.owner_p = authority.owner_p;
-    group.authority_hash = authority.hash;
-    group.admin = authority.role(&display::our_p(&group.owner_seed)) != 0;
-    let mut roster = pending.roster(&group.group_id)?;
+    // A failed certificate must not mutate the caller's live projection.
+    let mut closed = group.clone();
+    closed.owner_p = authority.owner_p;
+    closed.authority_hash = authority.hash;
+    closed.admin = authority.role(&display::our_p(&closed.owner_seed)) != 0;
+    let mut roster = pending.roster(&closed.group_id)?;
     for row in &mut roster {
         row.role = authority.role(&row.p);
     }
-    pending.put_roster(&group.group_id, &roster)?;
-    check_entry(parts.store, group, entry)?;
-    dissolve(&projected, group, entry)?;
-    group.epoch = entry.envelope.header.epoch;
-    group.applied_seq = entry.seq;
-    pending.write("rf/lg/head-cursor", &group.group_id, &(entry.seq, entry.head))?;
-    super::ownership::complete(&pending, group, entry)?;
-    pending.write("rf/lg/admin-chain", &group.group_id, &page.admin_chain)?;
-    pending.put_group_progress(group)?;
-    pending.commit_projection()
+    pending.put_roster(&closed.group_id, &roster)?;
+    dissolve_from(&projected, &mut closed, entry, super::closure::Source::Retained)?;
+    // The signed closure can cross pruned bans, but cannot reconstruct their private snapshot.
+    if closed.ban_set_hash != header.ban_set_hash {
+        super::ban_policy::freeze(&pending, &closed.group_id)?;
+        closed.ban_set_hash = header.ban_set_hash;
+    }
+    closed.epoch = header.epoch;
+    closed.applied_seq = entry.seq;
+    pending.write("rf/lg/head-cursor", &closed.group_id, &(entry.seq, entry.head))?;
+    super::ownership::complete(&pending, &closed, entry)?;
+    pending.write("rf/lg/admin-chain", &closed.group_id, &page.admin_chain)?;
+    pending.put_group_progress(&closed)?;
+    pending.commit_projection()?;
+    *group = closed;
+    Ok(())
 }
 
 pub(super) fn authenticated_transfer(

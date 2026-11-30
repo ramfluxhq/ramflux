@@ -205,7 +205,7 @@ pub(crate) fn journal_events(
         for publication in store.publications(&id)? {
             let mut event = publication.event;
             if let Some(body) = event.body.take() {
-                event.body = Some(super::json_out::enrich_service(&engine, body)?);
+                event.body = Some(super::json_out::enrich_service(&engine, body, &event.kind)?);
             }
             persist_event(
                 client,
