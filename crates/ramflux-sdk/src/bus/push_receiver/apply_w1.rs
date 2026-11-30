@@ -427,6 +427,7 @@ fn admit_mapped(
     prepared: &ReceiveEntry,
     error: SdkError,
 ) -> Result<Option<Envelope>, SdkError> {
+    tracing::debug!(inbox_seq = prepared.entry.inbox_seq, %error, "receive refusal classified");
     match failure_of(account, &error, &prepared.entry)? {
         Some(pair) => {
             let key = account.client.inbox_admission_key(&prepared.entry)?;
@@ -484,6 +485,7 @@ fn defer_routed_pending(
     entry: &GatewayInboxEntry,
     error: SdkError,
 ) -> Result<(), SdkError> {
+    tracing::debug!(inbox_seq = entry.inbox_seq, %error, "receive dependency retained");
     let (kind, code) = match failure_of(account, &error, entry)? {
         Some(pair) => pair,
         None if directory_pending(&error) => (ReceiveFailureKind::Retryable, "inbound_pending"),

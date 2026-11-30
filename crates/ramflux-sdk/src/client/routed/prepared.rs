@@ -34,19 +34,12 @@ impl RamfluxClient {
         let remote = self.device_identity(&recipient)?;
         let authority =
             self.require_cached_root_authority(HeadUse::NewAuthorization, &remote).is_ok();
-        let own = self.own_account_anchor()?;
-        let scope = if remote.root_commitment() == own {
-            crate::mls::order::Scope::own(&own)
-        } else {
-            crate::mls::order::Scope::dm(&own, remote.root_commitment())?
-        };
-        let kv = crate::mls::SqlMlsKv::new(self.account_db()?.mls_kv());
-        let exists = crate::mls::order::ConvStore::new(&kv).get(&scope.conversation_id)?.is_some();
         Ok(SendMaterialRequest {
             root: (!authority).then(|| remote.root_commitment().to_owned()),
             prekey: None,
-            dm: (!exists)
-                .then(|| (remote.root_commitment().to_owned(), message.message_id.clone())),
+            // Existing scopes still need the pre-seal lifecycle: applying fresh public
+            // authority outside the seal transaction can schedule a newly enrolled leaf's Add.
+            dm: Some((remote.root_commitment().to_owned(), message.message_id.clone())),
         })
     }
 
