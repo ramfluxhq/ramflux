@@ -37,7 +37,8 @@ pub use config::{
 };
 pub use engine::{
     ActionInput, ConversationInput, EngineApproval, EngineApprovalDecider, EngineApprovalOutcome,
-    InboundDisposition, EngineEvent, EngineFailure, EngineInput, EngineProvider, Intent, RuleEngine,
+    EngineEvent, EngineFailure, EngineInput, EngineProvider, InboundDisposition, Intent,
+    RuleEngine,
 };
 pub use provisioning::{CredentialVault, import_provisioning_bundle, unlock_provisioned_account};
 pub use prx::PrxEngine;

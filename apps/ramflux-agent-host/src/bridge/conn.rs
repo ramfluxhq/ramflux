@@ -34,6 +34,20 @@ pub(super) const REQUIRED_PEER_CAPABILITIES: [&str; 8] = [
     "bridge_approval_outcome_v1",
     "bridge_agent_runtime_v1",
 ];
+const HOST_CAPABILITIES: [&str; 5] = [
+    "bridge_v1",
+    "bridge_object_ref_v1",
+    "turn_status_provider_waiting_v1",
+    "bridge_unsolicited_turn_v1",
+    "bridge_attachment_refused_v1",
+];
+pub(super) const OPTIONAL_PEER_CAPABILITIES: [&str; 5] = [
+    "bridge_terminal_replay_v1",
+    "bridge_admission_dedupe_v1",
+    "bridge_client_ai_marker_v1",
+    "bridge_durable_approvals_v1",
+    "bridge_reply_replay_durable_v1",
+];
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 enum PendingKind {
@@ -156,6 +170,36 @@ async fn answer(writer: &mut OwnedWriteHalf, id: &Id, diagnostics: &mut Diagnost
     Ok(())
 }
 
+async fn prepare_incoming(
+    journal: &Journal,
+    frame: &Frame,
+    writer: &mut OwnedWriteHalf,
+    diagnostics: &mut Diagnostics,
+) -> Result<bool> {
+    let Some(method) = frame.method.as_deref() else {
+        return Ok(true);
+    };
+    let params = frame.params.as_ref().ok_or(Error::EngineRejected)?;
+    let late = (method.starts_with("reply.")
+        || matches!(method, "tool.event" | "attachment.refused"))
+        && journal.snapshot()?.closed(params).unwrap_or(false);
+    if late {
+        let code = (method == "reply.attachment").then_some(-32602);
+        write(writer, &wire::answer(&frame.id, code)).await?;
+        diagnostics.answered(&frame.id);
+        return Ok(false);
+    }
+    match super::unsolicited::admit(journal, method, params).await {
+        Ok(()) => Ok(true),
+        Err(Error::Unauthorized | Error::EngineRejected | Error::Limit) => {
+            write(writer, &wire::answer(&frame.id, Some(-32602))).await?;
+            diagnostics.answered(&frame.id);
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 async fn session(
     config: &BridgeConfig,
     account: &str,
@@ -166,6 +210,10 @@ async fn session(
 ) -> Result<()> {
     objects.validate()?;
     journal.files.peer_waiting();
+    journal.update(|state| {
+        state.peer_features.clear();
+        Ok(())
+    })?;
     let object_dir = objects.path().to_str().ok_or(Error::Config)?;
     let stream = connect(&config.socket).await?;
     diagnostics.connected();
@@ -180,7 +228,7 @@ async fn session(
         BridgeAuthorization::Full => "full",
         BridgeAuthorization::Supervised => "supervised",
     };
-    request(&mut writer, number, &mut pending, "bridge.hello", json!({"protocol_version":"1","agent_account_id":account,"capabilities":["bridge_v1","bridge_object_ref_v1"],"authorization":authorization,"object_dir":object_dir}), PendingKind::Hello).await?;
+    request(&mut writer, number, &mut pending, "bridge.hello", json!({"protocol_version":"1","agent_account_id":account,"capabilities":HOST_CAPABILITIES,"authorization":authorization,"object_dir":object_dir}), PendingKind::Hello).await?;
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -223,6 +271,7 @@ async fn session(
                 #[cfg(all(feature = "itest-bridge-tap", ramflux_itest, not(ramflux_production)))]
                 super::tap::record("prx_to_host", &frame.raw)?;
                 if frame.method.is_some() { diagnostics.received(&frame.id, frame.params.as_ref().ok_or(Error::EngineRejected)?); }
+                if !prepare_incoming(journal, &frame, &mut writer, diagnostics).await? { continue; }
                 if attach::dispatch(journal, &mut frame, &file_tx)? { continue; }
                 if let Some(method) = frame.method.as_deref() {
                     incoming(&mut writer, journal, diagnostics, Call { id: &frame.id, method, params: frame.params.as_ref().ok_or(Error::EngineRejected)? }).await?;
@@ -257,12 +306,14 @@ async fn send_input(
     journal: &Journal,
     diagnostics: &mut Diagnostics,
 ) -> Result<()> {
-    let next = journal
-        .snapshot()?
+    let state = journal.snapshot()?;
+    let retry = state.peer_features.contains("bridge_admission_dedupe_v1");
+    let next = state
         .turns
         .into_iter()
         .filter(|(id, turn)| {
             !turn.accepted
+                && (!turn.forwarded || retry)
                 && !turn.is_terminal()
                 && !pending
                     .values()
@@ -273,6 +324,10 @@ async fn send_input(
         if !attach::input_ready(journal, &id, &turn.request)? {
             return Ok(());
         }
+        journal.update(|state| {
+            state.turns.get_mut(&id).ok_or(Error::State)?.forwarded = true;
+            Ok(())
+        })?;
         request(
             writer,
             number,
@@ -350,6 +405,7 @@ async fn incoming(
                 | "tool.event"
                 | "approval.request"
                 | "approval.resolved"
+                | "attachment.refused"
         )
     {
         journal.refuse_reply(params)?;
@@ -452,6 +508,7 @@ async fn response(
     match item.kind {
         PendingKind::Hello => {
             validate_hello(&body, authorization)?;
+            negotiate_peer(journal, &body)?;
             eprintln!("agent bridge connected (protocol 1)");
             journal.files.peer_hello(&body);
             journal.begin_recovery()?;
@@ -511,6 +568,26 @@ async fn response(
         }
     }
     Ok(false)
+}
+
+fn negotiate_peer(journal: &Journal, body: &Value) -> Result<()> {
+    journal.update(|state| {
+        let capabilities =
+            body.get("capabilities").and_then(Value::as_array).ok_or(Error::EngineRejected)?;
+        state.peer_features = REQUIRED_PEER_CAPABILITIES
+            .iter()
+            .chain(OPTIONAL_PEER_CAPABILITIES.iter())
+            .chain(HOST_CAPABILITIES.iter())
+            .filter(|name| capabilities.iter().any(|value| value.as_str() == Some(**name)))
+            .map(|name| (*name).to_owned())
+            .collect();
+        for name in OPTIONAL_PEER_CAPABILITIES {
+            if !state.peer_features.contains(name) {
+                eprintln!("agent bridge feature off: {name}");
+            }
+        }
+        Ok(())
+    })
 }
 
 async fn send_approvals(

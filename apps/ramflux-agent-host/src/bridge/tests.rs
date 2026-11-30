@@ -55,6 +55,7 @@ fn turn() -> Turn {
         message: "input".into(),
         request: json!({"conversation_id":"dm","message_id":"input","turn_id":"m.input"}),
         accepted: true,
+        forwarded: true,
         text: String::new(),
         outputs: VecDeque::new(),
         next_output: 0,
@@ -103,7 +104,7 @@ async fn hello(
         metadata.is_dir() && metadata.permissions().mode() & 0o777 == 0o700,
         "hello must advertise a real private directory, never a symlink"
     );
-    send(writer, json!({"jsonrpc":"2.0","id":frame.id,"result":{"ok":true,"prx_version":"fixture","effective_autonomy":"full","capabilities":super::conn::REQUIRED_PEER_CAPABILITIES}})).await?;
+    send(writer, json!({"jsonrpc":"2.0","id":frame.id,"result":{"ok":true,"prx_version":"fixture","effective_autonomy":"full","capabilities":super::conn::REQUIRED_PEER_CAPABILITIES.into_iter().chain(super::conn::OPTIONAL_PEER_CAPABILITIES).collect::<Vec<_>>()}})).await?;
     let ping = read(reader).await?;
     assert_eq!(
         ping.method.as_deref(),
@@ -277,7 +278,7 @@ async fn bridge_socket_round_trip_and_host_restart_replay() -> TestResult {
             let (reader, mut writer) = socket.into_split();
             let mut reader = BufReader::new(reader);
             let greeting = read(&mut reader).await?;
-            send(&mut writer, json!({"jsonrpc":"2.0","id":greeting.id,"result":{"ok":true,"prx_version":"fixture","effective_autonomy":"full","capabilities":super::conn::REQUIRED_PEER_CAPABILITIES}})).await?;
+            send(&mut writer, json!({"jsonrpc":"2.0","id":greeting.id,"result":{"ok":true,"prx_version":"fixture","effective_autonomy":"full","capabilities":super::conn::REQUIRED_PEER_CAPABILITIES.into_iter().chain(super::conn::OPTIONAL_PEER_CAPABILITIES).collect::<Vec<_>>()}})).await?;
             // Replay comes before the ping response: no accepted input may be resubmitted.
             send(&mut writer, wire::request(&Id::String("prx-1".into()), "reply.text", reply("run:1", "one ", false))).await?;
             let mut replay_acked = false;
@@ -304,7 +305,7 @@ async fn bridge_socket_round_trip_and_host_restart_replay() -> TestResult {
             Ok::<(), Error>(())
         });
         let mut engine = BridgeEngine::new(&config, "agent")?;
-        engine.attach_checkpoint(Arc::clone(&store))?;
+        engine.attach_checkpoint(Arc::clone(&store), std::path::Path::new("/unused-rfd.sock"))?;
         engine.configure_authorization(&policy())?;
         engine.set_sender(json!({"principal_id":"human-root","device_id":"human-device","kind":"human","trust":"unverified","is_self":false,"timestamp_ms":1}))?;
         engine.submit(EngineInput { conversation: ConversationInput { conversation_id: "dm", message_id: "input", text: "[IMAGE:literal]" }, sender_display_name: "Human", chat_kind: "direct", mentioned: false }, 1).await?;
@@ -316,7 +317,7 @@ async fn bridge_socket_round_trip_and_host_restart_replay() -> TestResult {
         let mut restarted = BridgeEngine::new(&config, "agent")?;
         restarted.restore(Some(&saved))?;
         resume_tx.send(()).map_err(|()| "resume")?;
-        restarted.attach_checkpoint(Arc::clone(&store))?;
+        restarted.attach_checkpoint(Arc::clone(&store), std::path::Path::new("/unused-rfd.sock"))?;
         restarted.configure_authorization(&policy())?;
         recovered_rx.await?;
         assert!(restarted.poll(2).await?.is_empty(), "a ping response must not invent a terminal failure before P0's asynchronous status arrives");
@@ -393,7 +394,7 @@ async fn bridge_second_connection_is_a_fatal_typed_refusal() -> TestResult {
             Ok::<(), Error>(())
         });
         let mut engine = BridgeEngine::new(&config, "agent")?;
-        engine.attach_checkpoint(store)?;
+        engine.attach_checkpoint(store, std::path::Path::new("/unused-rfd.sock"))?;
         engine.configure_authorization(&policy())?;
         peer.await??;
         assert!(matches!(engine.poll(1).await, Err(Error::BridgeRefused { code: -32004 })), "transport refusal id zero must be recognised before correlation");
@@ -439,7 +440,7 @@ fn bridge_multiple_final_messages_close_only_on_terminal_status() -> TestResult 
         "final text is one message, not a terminal turn status"
     );
     assert!(
-        journal.take_progress()?.is_empty(),
+        journal.pending_progress()?.is_empty(),
         "final surface/text flags and typing-off must not publish a premature turn-final activity"
     );
     let mut checkpoint = store.load()?;
@@ -601,7 +602,7 @@ async fn bridge_unknown_input_ack_retries_exact_body_and_accepts_duplicate() -> 
             Ok::<(), Error>(())
         });
         let mut engine = BridgeEngine::new(&config, "agent")?;
-        engine.attach_checkpoint(store)?;
+        engine.attach_checkpoint(store, std::path::Path::new("/unused-rfd.sock"))?;
         engine.configure_authorization(&policy())?;
         engine.set_sender(json!({"principal_id":"human","device_id":"device","kind":"human","trust":"unverified","is_self":false}))?;
         engine.submit(EngineInput { conversation: ConversationInput { conversation_id: "dm", message_id: "input", text: "question" }, sender_display_name: "Human", chat_kind: "direct", mentioned: false }, 1).await?;
@@ -689,7 +690,7 @@ async fn bridge_pending_approval_closes_cancelled_without_claiming_a_human_decis
             Ok::<(), Error>(())
         });
         let mut engine = BridgeEngine::new(&config, "agent")?;
-        engine.attach_checkpoint(store)?;
+        engine.attach_checkpoint(store, std::path::Path::new("/unused-rfd.sock"))?;
         engine.configure_authorization(&policy())?;
         engine.set_sender(json!({"principal_id":"human","device_id":"device","kind":"human","trust":"unverified","is_self":false}))?;
         engine.submit(EngineInput { conversation: ConversationInput { conversation_id: "dm", message_id: "input", text: "question" }, sender_display_name: "Human", chat_kind: "direct", mentioned: false }, 1).await?;
@@ -789,7 +790,7 @@ async fn bridge_restart_closes_only_started_known_admissions_after_later_turn_fr
         let config = BridgeConfig { sync: None, socket: path, authorization: BridgeAuthorization::Full };
         let mut engine = BridgeEngine::new(&config, "agent")?;
         engine.restore(Some(&state.value()?))?;
-        engine.attach_checkpoint(Arc::clone(&store))?;
+        engine.attach_checkpoint(Arc::clone(&store), std::path::Path::new("/unused-rfd.sock"))?;
         engine.configure_authorization(&policy())?;
         first_rx.await?;
         let saved = State::restore(&store.load()?.engine.ok_or("journal")?, "agent")?;
@@ -911,7 +912,7 @@ async fn bridge_every_progress_request_gets_one_result_in_arrival_order() -> Tes
         });
         let config = BridgeConfig { sync: None, socket: path, authorization: BridgeAuthorization::Full };
         let mut engine = BridgeEngine::new(&config, "agent")?;
-        engine.attach_checkpoint(store)?;
+        engine.attach_checkpoint(store, std::path::Path::new("/unused-rfd.sock"))?;
         engine.configure_authorization(&policy())?;
         engine.set_sender(json!({"principal_id":"human","device_id":"device","kind":"human","trust":"unverified","is_self":false}))?;
         engine.submit(EngineInput { conversation: ConversationInput { conversation_id: "dm", message_id: "input", text: "question" }, sender_display_name: "Human", chat_kind: "direct", mentioned: false }, 1).await?;
@@ -1054,7 +1055,7 @@ fn bridge_p9_terminal_request_ids_survive_restart_and_refuse_conflicts() -> Test
         matches!(restarted.snapshot()?.events().as_slice(), [EngineEvent::Intents { intents, .. }] if intents.is_empty()),
         "agent_updated must retire softly without an extra chat error"
     );
-    let notes = restarted.take_progress()?;
+    let notes = restarted.pending_progress()?;
     assert_eq!(
         notes.len(),
         1,

@@ -158,13 +158,13 @@ fn close(
     let code = body.get("error_code").and_then(Value::as_str);
     match (reason, code) {
         (Some("host_decision" | "deadline" | "request_refused"), None) => (),
-        (
-            None,
-            Some(
-                "cancelled" | "turn_timeout" | "agent_updated" | "bridge_lost" | "prx_restarted"
-                | "turn_aborted",
-            ),
-        ) if outcome == "cancelled" => (),
+        (None, Some(code))
+            if outcome == "cancelled"
+                && !code.is_empty()
+                && code.len() <= 256
+                && code
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte)) => {}
         _ => return Err(crate::client::task::invalid("bridge closure cause invalid")),
     }
     let receipt = binding.receipt(client)?;

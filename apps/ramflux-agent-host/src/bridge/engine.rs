@@ -189,6 +189,7 @@ impl BridgeEngine {
                     message: message.into(),
                     request,
                     accepted: false,
+                    forwarded: false,
                     text: String::new(),
                     outputs: VecDeque::new(),
                     next_output: 0,
@@ -216,9 +217,20 @@ impl Drop for BridgeEngine {
     }
 }
 impl EngineProvider for BridgeEngine {
-    fn attach_checkpoint(&mut self, store: Arc<CheckpointStore>) -> Result<()> {
+    fn unsolicited(&self, conversation: &str, message: &str) -> Result<bool> {
+        Ok(self.journal()?.snapshot()?.turns.values().any(|turn| {
+            turn.conversation == conversation && turn.message == message && turn.unsolicited()
+        }))
+    }
+    fn attach_checkpoint(
+        &mut self,
+        store: Arc<CheckpointStore>,
+        socket: &std::path::Path,
+    ) -> Result<()> {
         let objects = Arc::new(Objects::create(store.state_path(), &self.account)?);
-        let journal = Arc::new(Journal::new(self.restored.clone(), store)?);
+        let mut journal = Journal::new(self.restored.clone(), store)?;
+        journal.rfd_socket = Some(socket.to_path_buf());
+        let journal = Arc::new(journal);
         self.objects = Some(objects);
         self.journal = Some(journal);
         Ok(())
@@ -326,8 +338,11 @@ impl EngineProvider for BridgeEngine {
     fn action(&mut self, _input: &crate::ActionInput<'_>) -> Result<Vec<Intent>> {
         Ok(Vec::new())
     }
-    fn take_progress(&mut self) -> Result<Vec<serde_json::Value>> {
-        self.journal()?.take_progress()
+    fn pending_progress(&mut self) -> Result<Vec<serde_json::Value>> {
+        self.journal()?.pending_progress()
+    }
+    fn acknowledge_progress(&mut self, note: &Value) -> Result<()> {
+        self.journal()?.acknowledge_progress(note)
     }
     fn take_stop_notices(&mut self) -> Result<Vec<serde_json::Value>> {
         self.journal()?.take_stop_notices()
@@ -540,8 +555,7 @@ impl EngineProvider for BridgeEngine {
                         files.abort();
                     }
                 }
-                state.cancel(conversation);
-                Ok(())
+                state.cancel(conversation)
             })
         }))
     }

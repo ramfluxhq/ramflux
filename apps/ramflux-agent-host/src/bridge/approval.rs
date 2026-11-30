@@ -332,6 +332,10 @@ impl Pending {
     }
 
     fn receipt(&mut self, result: &Value) -> Result<()> {
+        if result.get("ok").and_then(Value::as_bool) == Some(false) {
+            self.phase = Phase::Unavailable;
+            return Ok(());
+        }
         if self.phase == Phase::Unavailable {
             return Ok(());
         }
@@ -557,6 +561,9 @@ impl State {
         request: Request,
     ) -> Result<()> {
         request.validate()?;
+        if self.cards.get(&request.approval_id).is_some_and(|card| card.resolution.is_some()) {
+            return Ok(());
+        }
         if !identifier(account) || !identifier(message) {
             return Err(Error::EngineRejected);
         }
@@ -894,8 +901,7 @@ impl super::outbox::Journal {
                 return Err(Error::Unauthorized);
             }
             let turn = pending.request.turn_id.clone();
-            state.cancel_one(&super::outbox::State::key(scope.0, &turn));
-            Ok(())
+            state.cancel_one(&super::outbox::State::key(scope.0, &turn))
         })
     }
 
@@ -961,6 +967,17 @@ impl super::outbox::Journal {
                 let conversation = pending.request.conversation_id.clone();
                 let turn = pending.request.turn_id.clone();
                 state.approvals.schedule_cancel(&conversation, &turn);
+            }
+            if result.get("ok").and_then(Value::as_bool) == Some(false)
+                && let Some(pending) = state.approvals.pending.get(id)
+            {
+                let expired = pending.request.expired(crate::bus::now_ms());
+                let params = json!({"conversation_id":pending.request.conversation_id,
+                    "turn_id":pending.request.turn_id,"approval_id":id,
+                    "outcome":if expired { "expired" } else { "cancelled" },
+                    "reason":if expired { "deadline" } else { "request_refused" }});
+                state.approvals.resolve(&params)?;
+                state.approvals.release_outcomes();
             }
             Ok(())
         })

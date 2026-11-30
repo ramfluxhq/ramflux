@@ -62,7 +62,7 @@ impl<E: EngineProvider> AgentHost<E> {
         {
             return Err(Error::State);
         }
-        engine.attach_checkpoint(std::sync::Arc::clone(&store))?;
+        engine.attach_checkpoint(std::sync::Arc::clone(&store), &config.socket)?;
         Ok(Self {
             config,
             owner_account: None,
@@ -340,21 +340,7 @@ impl<E: EngineProvider> AgentHost<E> {
             }
             self.set_bridge_sender(bus, &conversation, &message).await?;
         }
-        if self.engine.bridge_lifecycle() {
-            let count = self.member_count(bus, &conversation).await?;
-            let title = conversation["title"].as_str().filter(|title| !title.is_empty());
-            let wire_kind = if chat_kind == "group" { "group" } else { "dm" };
-            let wire_mentioned = if wire_kind == "group" { true } else { mentioned };
-            let chat = crate::bridge::map_in::chat_body(
-                wire_kind,
-                conversation_id,
-                title,
-                count,
-                wire_mentioned,
-            )?;
-            self.engine
-                .set_inbound_facts(chat, crate::bridge::map_in::reply_message_id(&message))?;
-        }
+        self.set_bridge_facts(bus, conversation_id, &conversation, &message, mentioned).await?;
         let events = self
             .engine
             .submit_with_bus(
@@ -372,6 +358,31 @@ impl<E: EngineProvider> AgentHost<E> {
         self.engine.bind_submission_seq(conversation_id, message_id, seq);
         self.save_state()?;
         self.handle_engine_events(bus, events, seq, now_ms).await
+    }
+
+    async fn set_bridge_facts(
+        &mut self,
+        bus: &mut impl AgentBus,
+        conversation_id: &str,
+        conversation: &serde_json::Value,
+        message: &serde_json::Value,
+        mentioned: bool,
+    ) -> Result<()> {
+        if !self.engine.bridge_lifecycle() {
+            return Ok(());
+        }
+        let count = self.member_count(bus, conversation).await?;
+        let title = conversation["title"].as_str().filter(|title| !title.is_empty());
+        let wire_kind = if conversation["group_id"].is_string() { "group" } else { "dm" };
+        let wire_mentioned = if wire_kind == "group" { true } else { mentioned };
+        let chat = crate::bridge::map_in::chat_body(
+            wire_kind,
+            conversation_id,
+            title,
+            count,
+            wire_mentioned,
+        )?;
+        self.engine.set_inbound_facts(chat, crate::bridge::map_in::reply_message_id(message))
     }
 
     async fn set_bridge_sender(
@@ -723,9 +734,16 @@ impl<E: EngineProvider> AgentHost<E> {
             self.state.approvals.remove(conversation_id);
             return self.save_state();
         };
-        let Some(message) = crate::message_input::read(bus, conversation_id, message_id).await?
-        else {
-            return Ok(());
+        let unsolicited = self.engine.unsolicited(conversation_id, message_id)?;
+        let message = if unsolicited {
+            serde_json::Value::Null
+        } else {
+            let Some(message) =
+                crate::message_input::read(bus, conversation_id, message_id).await?
+            else {
+                return Ok(());
+            };
+            message
         };
         let plan = if matches!(intents.first(), Some(Intent::CreateSurface(_))) {
             match crate::surface_plan::SurfacePlan::new(conversation_id, &intents) {
@@ -748,15 +766,19 @@ impl<E: EngineProvider> AgentHost<E> {
             if text.is_empty() || text.len() > crate::config::MAX_TEXT_BYTES {
                 return Err(Error::Limit);
             }
-            participant::reply_outputs(
-                bus,
-                &self.state,
-                &conversation,
-                &message,
-                text,
-                self.engine.reply_index(conversation_id, message_id)?,
-            )
-            .await?
+            let index = self.engine.reply_index(conversation_id, message_id)?;
+            if unsolicited {
+                participant::unsolicited_outputs(
+                    &self.state,
+                    conversation_id,
+                    message_id,
+                    text,
+                    index,
+                )?
+            } else {
+                participant::reply_outputs(bus, &self.state, &conversation, &message, text, index)
+                    .await?
+            }
         } else {
             if !matches!(intents.first(), Some(Intent::CreateSurface(_))) {
                 return Err(Error::State);

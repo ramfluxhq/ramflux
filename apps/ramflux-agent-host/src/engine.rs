@@ -15,8 +15,13 @@ use std::future::Future;
 
 #[derive(Clone, Default, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-/// Bounded failure classes safe to persist and show without provider diagnostics.
+/// Bounded failure classes; bridge failure notes are explicitly supplied by the peer.
 pub enum EngineFailure {
+    /// A bounded bridge failure note explicitly supplied by the peer.
+    ProviderFailure {
+        code: String,
+        message: String,
+    },
     AttachmentTooLarge,
     AttachmentInvalid,
     BridgeLost,
@@ -43,10 +48,11 @@ pub enum EngineFailure {
     MessageTooLarge,
 }
 impl EngineFailure {
-    /// Short visible status with a stable failure code and no remote response text.
+    /// Short visible status, or a bounded and inert bridge failure note.
     #[must_use]
     pub fn reply(&self) -> Cow<'static, str> {
         match self {
+            Self::ProviderFailure { message, .. } => Cow::Owned(message.clone()),
             Self::AttachmentTooLarge => {
                 Cow::Borrowed("Attachment not delivered. [attachment_too_large]")
             }
@@ -275,6 +281,13 @@ pub struct RunApprovalPost {
 }
 
 pub trait EngineProvider {
+    /// Whether this output belongs to a peer-initiated turn rather than an RF input.
+    /// # Errors
+    /// Returns a checkpoint failure.
+    fn unsolicited(&self, _conversation: &str, _message: &str) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Submit with the account bus when the provider converts authenticated media.
     /// # Errors
     /// Returns admission, identity or provider failures.
@@ -304,7 +317,11 @@ pub trait EngineProvider {
     /// Attach the existing checkpoint before starting background engine work.
     /// # Errors
     /// Returns a durable-state or engine startup refusal.
-    fn attach_checkpoint(&mut self, _store: std::sync::Arc<crate::CheckpointStore>) -> Result<()> {
+    fn attach_checkpoint(
+        &mut self,
+        _store: std::sync::Arc<crate::CheckpointStore>,
+        _socket: &std::path::Path,
+    ) -> Result<()> {
         Ok(())
     }
     /// Whether this provider uses the independent bridge journal rather than HTTP job pacing.
@@ -490,9 +507,16 @@ pub trait EngineProvider {
     ///
     /// # Errors
     /// Rejects corrupt provider state.
-    fn take_progress(&mut self) -> Result<Vec<serde_json::Value>> {
+    fn pending_progress(&mut self) -> Result<Vec<serde_json::Value>> {
         Ok(Vec::new())
     }
+    /// Acknowledge one progress row only after the SDK accepted it.
+    /// # Errors
+    /// Returns a durable-state failure.
+    fn acknowledge_progress(&mut self, _note: &serde_json::Value) -> Result<()> {
+        Ok(())
+    }
+
     /// `{stopped:false, reason:"no_running_turn"}` notices from `turn.cancel`.
     ///
     /// # Errors

@@ -3,6 +3,8 @@
 
 //! Shared checkpoint transactions: inbound receipts, ordered replies and exact output handoff.
 use super::{engine::attach, progress, surface, surface::StagedCard, wire};
+#[path = "activity.rs"]
+mod activity;
 use crate::{Checkpoint, CheckpointStore, EngineEvent, EngineFailure, Error, Intent, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -42,6 +44,7 @@ pub(super) struct Turn {
     pub message: String,
     pub request: Value,
     pub accepted: bool,
+    pub forwarded: bool,
     pub text: String,
     pub outputs: VecDeque<ReplyOutput>,
     pub next_output: usize,
@@ -49,6 +52,10 @@ pub(super) struct Turn {
     pub saw_final: bool,
 }
 impl Turn {
+    pub(super) fn unsolicited(&self) -> bool {
+        self.request.get("_host_unsolicited").and_then(Value::as_bool) == Some(true)
+    }
+
     pub(super) fn attachment_notice(&mut self, reason: EngineFailure) -> Result<()> {
         self.output(String::new(), Some(reason))
     }
@@ -62,7 +69,6 @@ impl Turn {
         self.outputs.make_contiguous().sort_by_key(|output| output.index);
     }
     pub(super) fn reject_attachment(&mut self, reason: Option<EngineFailure>) -> Result<()> {
-        self.phase = TurnPhase::Terminal;
         self.text.clear();
         if let Some(reason) = reason {
             self.output(String::new(), Some(reason))?;
@@ -103,7 +109,6 @@ impl Turn {
             .unwrap_or(reason);
         self.outputs.retain(|output| output.index < boundary);
         self.text.clear();
-        self.phase = TurnPhase::Terminal;
         self.output(String::new(), Some(reason))
     }
     pub(super) fn finish(&mut self, code: &str) -> Result<()> {
@@ -166,6 +171,9 @@ pub(super) struct State {
     outbound: VecDeque<Outbound>,
     next_progress: u64,
     task_version: BTreeMap<String, u64>,
+    open_tools: BTreeMap<String, Value>,
+    #[serde(skip)]
+    pub(super) peer_features: BTreeSet<String>,
     stop_notices: VecDeque<Value>,
 
     pub(super) retired: BTreeMap<String, Retired>,
@@ -201,6 +209,8 @@ impl State {
             outbound: VecDeque::new(),
             next_progress: 0,
             task_version: BTreeMap::new(),
+            open_tools: BTreeMap::new(),
+            peer_features: BTreeSet::new(),
             stop_notices: VecDeque::new(),
             retired: BTreeMap::new(),
             recovery_armed: false,
@@ -357,7 +367,7 @@ impl State {
         self.retired
             .insert(id, Retired { conversation: conversation.into(), at_ms: crate::bus::now_ms() });
     }
-    pub(super) fn cancel(&mut self, conversation: &str) {
+    pub(super) fn cancel(&mut self, conversation: &str) -> Result<()> {
         self.approvals.cancel_conversation(conversation);
         let ids: Vec<_> = self
             .turns
@@ -366,10 +376,19 @@ impl State {
             .map(|(id, _)| id.clone())
             .collect();
         for id in ids {
-            self.cancel_one(&id);
+            self.cancel_one(&id)?;
         }
+        Ok(())
     }
-    pub(super) fn cancel_one(&mut self, id: &str) {
+    pub(super) fn cancel_one(&mut self, id: &str) -> Result<()> {
+        if let Some(turn) = self.turns.get(id).filter(|turn| !turn.is_terminal()) {
+            let params = serde_json::json!({
+                "conversation_id": turn.conversation, "turn_id": turn.id,
+                "state": "failed", "error": {"code":"cancelled"}
+            });
+            self.close_tools(&params)?;
+            self.note_activity("turn.status", &params)?;
+        }
         if let Some(turn) = self.turns.remove(id) {
             if !turn.is_terminal() {
                 self.approvals.cancel_turn(&turn.conversation, &turn.id);
@@ -379,6 +398,7 @@ impl State {
                 Retired { conversation: turn.conversation, at_ms: crate::bus::now_ms() },
             );
         }
+        Ok(())
     }
     fn scope(&self, params: &Value) -> Result<Option<&Turn>> {
         let conversation = wire::field(params, "conversation_id")?;
@@ -475,8 +495,13 @@ impl State {
             current.phase = TurnPhase::Running;
         }
         let ordinal = current.ordinal;
+        let unsolicited = current.unsolicited();
+        let mut closed = Vec::new();
         for older in self.turns.values_mut() {
             if self.recovery_armed
+                // Only user inputs share PRX's serial conversation queue.
+                && !unsolicited
+                && !older.unsolicited()
                 && older.conversation == conversation
                 && older.ordinal < ordinal
                 && older.accepted
@@ -485,7 +510,12 @@ impl State {
             {
                 older.finish("prx_restarted")?;
                 self.approvals.terminal(&older.conversation, &older.id, "prx_restarted")?;
+                closed.push(serde_json::json!({"conversation_id":older.conversation,"turn_id":older.id,"state":"failed","error":{"code":"prx_restarted"}}));
             }
+        }
+        for params in closed {
+            self.close_tools(&params)?;
+            self.note_activity("turn.status", &params)?;
         }
         Ok(())
     }
@@ -496,10 +526,10 @@ impl State {
         }
         let idx = self.next_progress;
         self.next_progress = self.next_progress.saturating_add(1);
-        if let Some(body) = progress::observe(method, params, idx) {
-            if self.progress.len() >= 64 {
-                self.progress.pop_front();
-            }
+        if let Some(mut body) = progress::observe(method, params, idx) {
+            self.decorate_activity(params, &mut body)?;
+            self.track_tool(params, &body)?;
+            // The engine byte quota bounds the queue without losing tool closures.
             self.progress.push_back(body);
         }
         if let Some(card) = surface::stage(method, params) {
@@ -532,7 +562,6 @@ impl State {
             .iter()
             .find(|(_, turn)| {
                 turn.conversation == conversation
-                    && turn.accepted
                     && turn.phase == TurnPhase::Running
                     && turn_id.is_none_or(|want| want == turn.id.as_str())
             })
@@ -550,18 +579,37 @@ impl State {
     }
 
     fn receive(&mut self, method: &str, params: &Value) -> Result<()> {
+        if (method.starts_with("reply.") || matches!(method, "tool.event" | "attachment.refused"))
+            && self.closed(params)?
+        {
+            return Ok(());
+        }
+        if method == "turn.status"
+            && params.get("state").and_then(Value::as_str) == Some("provider_waiting")
+        {
+            wire::provider_wait(params)?;
+        }
+        if method == "attachment.refused" {
+            wire::attachment_refusal(params)?;
+        }
         if method == "approval.resolved" {
             self.approvals.resolve(params)?;
             return self.observe(params);
         }
-        if method == "turn.status" && params.get("state").and_then(Value::as_str) == Some("failed")
+        if method == "turn.status"
+            && matches!(params.get("state").and_then(Value::as_str), Some("done" | "failed"))
         {
             let conversation = wire::field(params, "conversation_id")?;
             let turn = wire::field(params, "turn_id")?;
-            let code = params
-                .pointer("/error/code")
-                .and_then(Value::as_str)
-                .ok_or(Error::EngineRejected)?;
+            let code = if params.get("state").and_then(Value::as_str) == Some("failed") {
+                params
+                    .pointer("/error/code")
+                    .and_then(Value::as_str)
+                    .ok_or(Error::EngineRejected)?
+            } else {
+                "done"
+            };
+            self.close_tools(params)?;
             let known = self.approvals.terminal(conversation, turn, code)?;
             if known && !self.turns.contains_key(&Self::key(conversation, turn)) {
                 return Ok(());
@@ -593,19 +641,7 @@ impl State {
                     super::approval::Request::parse(params)?,
                 )?;
             } else if method == "turn.status" {
-                self.note_activity(method, params)?;
-                let status = params.get("state").and_then(Value::as_str).unwrap_or("unknown");
-                let turn = self.turns.get_mut(&id).ok_or(Error::State)?;
-                match status {
-                    "started" | "thinking" | "tool_running" | "awaiting_approval" => {
-                        turn.phase = TurnPhase::Running;
-                    }
-                    "done" => turn.finish("done")?,
-                    "failed" => turn.finish(
-                        params.pointer("/error/code").and_then(Value::as_str).unwrap_or("unknown"),
-                    )?,
-                    _ => turn.finish("unknown")?,
-                }
+                self.apply_status(params)?;
             } else {
                 self.note_activity(method, params)?;
             }
@@ -630,12 +666,19 @@ pub(super) struct Journal {
     pub store: Arc<CheckpointStore>,
     fault: Mutex<Option<i64>>,
     pub files: attach::Queue,
+    pub(super) rfd_socket: Option<std::path::PathBuf>,
 }
 impl Journal {
     pub(super) fn new(state: State, store: Arc<CheckpointStore>) -> Result<Self> {
         store.save_engine(state.value()?)?;
         let files = attach::Queue::new(attach::Objects::new(store.directory(), &state.account)?);
-        Ok(Self { state: Mutex::new(state), store, fault: Mutex::new(None), files })
+        Ok(Self {
+            state: Mutex::new(state),
+            store,
+            fault: Mutex::new(None),
+            files,
+            rfd_socket: None,
+        })
     }
     pub(super) fn fail(&self, code: i64) {
         if let Ok(mut fault) = self.fault.lock() {
@@ -830,8 +873,17 @@ impl Journal {
         Ok(offline.is_some_and(|off| online.is_none_or(|on| on < off)))
     }
 
-    pub(super) fn take_progress(&self) -> Result<Vec<Value>> {
-        self.update(|state| Ok(state.progress.drain(..).collect()))
+    pub(super) fn pending_progress(&self) -> Result<Vec<Value>> {
+        Ok(self.snapshot()?.progress.into_iter().collect())
+    }
+    pub(super) fn acknowledge_progress(&self, note: &Value) -> Result<()> {
+        self.update(|state| {
+            if state.progress.front() != Some(note) {
+                return Err(Error::State);
+            }
+            state.progress.pop_front();
+            Ok(())
+        })
     }
     pub(super) fn queue_cancel(&self, conversation: &str, turn_id: Option<&str>) -> Result<bool> {
         self.update(|state| {

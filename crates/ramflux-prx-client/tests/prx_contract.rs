@@ -3,7 +3,7 @@
 
 //! Contract tests against a real `prx daemon` built at the pinned commit.
 //!
-//! Ignored by default. Run with `RAMFLUX_PRX_BIN=<path to prx built at 46e829e5245238150a96802a7cea2b0f1babe778>` and
+//! Ignored by default. Run with `RAMFLUX_PRX_BIN=<path to prx built at 439a72e02de1283863f272b37af2bb237fdedadd>` and
 //! `cargo test -p ramflux-prx-client --test prx_contract -- --ignored --test-threads=1`.
 //! Every daemon gets a fresh config dir on a free loopback port and is stopped and removed
 //! at the end. The bearer token and the pairing code are never printed.
@@ -39,7 +39,7 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 /// The commit the binary must report (`GET /api/capabilities` `commit`).
-const PIN: &str = "5ac8b09a6df002014072c0de5f202ed932b0403c";
+const PIN: &str = "439a72e02de1283863f272b37af2bb237fdedadd";
 /// Overall deadline of one contract test.
 const TEST_DEADLINE: Duration = Duration::from_secs(600);
 /// Deadline of one wait (readiness, pairing code, hot reload).
@@ -564,10 +564,11 @@ async fn bounded<F: std::future::Future<Output = ()>>(body: F) {
 /// The tokens K-AC2-1 accepts at the pin. `host_bootstrap_v1` is advertised and not
 /// called. `targeted_agents_v1` is in `capabilities` while targeting is effective (the default at
 /// 6e39b396, PRX d4681e3b) and in `available` while it is off.
-const LANDED_AT_PIN: [&str; 20] = [
+const LANDED_AT_PIN: [&str; 23] = [
     CAPABILITIES_V1,
     AGENT_CATALOG_V1,
     AGENT_CRUD_V1,
+    "agent_hierarchy_v1",
     AGENT_LIMITS_V1,
     AGENT_MAIN_READBACK_V1,
     AGENT_MEMORY_PURGE_V1,
@@ -583,6 +584,8 @@ const LANDED_AT_PIN: [&str; 20] = [
     SYNC_WS_V1,
     STREAM_FRAMES_V1,
     RUN_APPROVALS_V1,
+    "run_readback_v1",
+    "tool_approval_scope_v1",
     HOST_BOOTSTRAP_V1,
     TARGETED_AGENTS_V1,
 ];

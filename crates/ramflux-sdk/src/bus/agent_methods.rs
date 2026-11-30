@@ -61,7 +61,9 @@ pub(super) async fn respond(
     supervisor.start_event_router();
     match apply(request, supervisor).await {
         Ok(result) => {
-            if crate::prx_owner::hierarchy_advertised(supervisor.config.prx.as_deref()).await {
+            if crate::prx_owner::hierarchy_advertised(supervisor.config.prx_client().as_deref())
+                .await
+            {
                 let mut value =
                     serde_json::to_value(&result).map_err(|_| SdkError::CustodySetupInvalid)?;
                 if let Some(account_id) = request.account_id.as_deref() {
@@ -122,16 +124,7 @@ async fn apply(
         _ => None,
     };
     let reads_record = matches!(call, AgentCall::Record(_));
-    if let AgentCall::Create(body) = &call
-        && let Some(parent) = body.parent.as_deref()
-    {
-        if parent.is_empty() {
-            return Err(crate::agent_record::parent_invalid());
-        }
-        if !crate::prx_owner::hierarchy_advertised(supervisor.config.prx.as_deref()).await {
-            return Err(crate::agent_record::unavailable());
-        }
-    }
+    check_parent(supervisor, &call).await?;
     if let Some(anchor) = mutation_anchor(&call) {
         let children =
             crate::agent_record::children_of(&stored_records(supervisor, &account_id)?, anchor);
@@ -186,6 +179,21 @@ async fn apply(
         }
         _ => Ok(result),
     }
+}
+
+async fn check_parent(supervisor: &Supervisor, call: &AgentCall) -> Result<(), SdkError> {
+    if let AgentCall::Create(body) = call
+        && let Some(parent) = body.parent.as_deref()
+    {
+        if parent.is_empty() {
+            return Err(crate::agent_record::parent_invalid());
+        }
+        if !crate::prx_owner::hierarchy_advertised(supervisor.config.prx_client().as_deref()).await
+        {
+            return Err(crate::agent_record::unavailable());
+        }
+    }
+    Ok(())
 }
 
 /// Undoes a create that PRX refused: PRX copy (best effort), phone plan, vault items and request

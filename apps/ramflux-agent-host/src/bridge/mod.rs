@@ -16,6 +16,7 @@ mod surface;
 mod tap;
 #[cfg(test)]
 mod tests;
+mod unsolicited;
 mod wire;
 mod wire_drain;
 pub use engine::BridgeEngine;

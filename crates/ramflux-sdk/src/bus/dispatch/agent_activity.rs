@@ -35,7 +35,7 @@ fn progress(
     let account_id = request_account_id(request)?.to_owned();
     let body = &request.body;
     let kind = required(body, "kind")?;
-    if !matches!(kind, "typing" | "delta" | "tool" | "gap" | "final") {
+    if !matches!(kind, "typing" | "delta" | "tool" | "gap" | "final" | "attachment") {
         return Err(field_invalid("kind"));
     }
     if kind == "delta" && body.get("child_run_id").and_then(Value::as_str).is_some() {
@@ -43,7 +43,10 @@ fn progress(
     }
     let activity = body.get("state").and_then(Value::as_str);
     let terminal = matches!(activity, Some("cancelled" | "interrupted"));
-    if kind == "typing" && activity.is_some_and(|state| state != "thinking") && !terminal {
+    if kind == "typing"
+        && activity.is_some_and(|state| !matches!(state, "thinking" | "provider_waiting"))
+        && !terminal
+    {
         return Ok(local_bus_ok(json!({"ignored": true})));
     }
     let run_id = required(body, "run_id")?;
@@ -68,10 +71,25 @@ fn progress(
     copy_label(&mut record, body, "cause");
     copy_label(&mut record, body, "child_run_id");
     copy_label(&mut record, body, "reason");
+    copy_reference(&mut record, body, "tool_call_id")?;
+    copy_reference(&mut record, body, "task_id")?;
+    copy_reference(&mut record, body, "turn_id")?;
+    copy_reference(&mut record, body, "input_message_id")?;
+    copy_label(&mut record, body, "error_code");
+    copy_text(&mut record, body, "error_message", 4096)?;
+    if kind == "attachment" {
+        attachment_activity(&mut record, body, activity)?;
+    }
     if kind == "typing" && !terminal {
         record["state"] = json!("thinking");
+        if activity == Some("provider_waiting") {
+            provider_wait_activity(&mut record, body)?;
+        }
     }
     if let Some(activity) = activity.filter(|state| matches!(*state, "cancelled" | "interrupted")) {
+        record["state"] = json!(activity);
+    }
+    if matches!(kind, "tool" | "final") && matches!(activity, Some("done" | "failed")) {
         record["state"] = json!(activity);
     }
     let slot = idx % u64::from(MAX_SLOTS);
@@ -83,6 +101,57 @@ fn progress(
         record,
         json!({"run_id": run_id, "idx": idx, "kind": kind}),
     )
+}
+
+fn attachment_activity(
+    record: &mut Value,
+    body: &Value,
+    activity: Option<&str>,
+) -> Result<(), SdkError> {
+    let code = required(body, "code")?;
+    if activity != Some("refused")
+        || !matches!(
+            code,
+            "attachment_size_mismatch"
+                | "attachment_digest_mismatch"
+                | "attachment_name_invalid"
+                | "attachment_file_refused"
+        )
+    {
+        return Err(field_invalid("code"));
+    }
+    record["state"] = json!("refused");
+    let object = body
+        .get("object_id")
+        .and_then(Value::as_str)
+        .filter(|value| {
+            !value.is_empty() && value.len() <= 1024 && !value.chars().any(char::is_control)
+        })
+        .ok_or_else(|| field_invalid("object_id"))?;
+    record["object_id"] = json!(object);
+    record["code"] = json!(code);
+    if let Some(index) = body.get("attachment_index") {
+        record["attachment_index"] =
+            json!(index.as_u64().ok_or_else(|| field_invalid("attachment_index"))?);
+    }
+    Ok(())
+}
+
+fn provider_wait_activity(record: &mut Value, body: &Value) -> Result<(), SdkError> {
+    let wait_ms =
+        body.get("wait_ms").and_then(Value::as_u64).ok_or_else(|| field_invalid("wait_ms"))?;
+    let retry_at =
+        body.get("retry_at").and_then(Value::as_str).ok_or_else(|| field_invalid("retry_at"))?;
+    let instant =
+        ::time::OffsetDateTime::parse(retry_at, &::time::format_description::well_known::Rfc3339)
+            .map_err(|_| field_invalid("retry_at"))?;
+    if instant.offset() != ::time::UtcOffset::UTC {
+        return Err(field_invalid("retry_at"));
+    }
+    record["state"] = json!("provider_waiting");
+    record["wait_ms"] = json!(wait_ms);
+    record["retry_at"] = json!(retry_at);
+    Ok(())
 }
 
 fn publish(
@@ -365,6 +434,17 @@ fn copy_label(record: &mut Value, body: &Value, key: &str) {
     if let Some(text) = optional(body, key) {
         record[key] = json!(text);
     }
+}
+
+fn copy_reference(record: &mut Value, body: &Value, key: &str) -> Result<(), SdkError> {
+    if let Some(value) = body.get(key) {
+        let id = value
+            .as_str()
+            .filter(|id| !id.is_empty() && id.len() <= 512 && !id.chars().any(char::is_control))
+            .ok_or_else(|| field_invalid(key))?;
+        record[key] = json!(id);
+    }
+    Ok(())
 }
 
 pub(super) fn preview_text(body: &Value, key: &str, max: usize) -> Result<String, SdkError> {

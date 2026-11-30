@@ -27,6 +27,13 @@ pub(super) fn observe(method: &str, params: &Value, idx: u64) -> Option<Value> {
         "tool.event" => tool_body(&mut body, params)?,
         "reply.task_update" => task_body(&mut body, params)?,
         "reply.surface" => stream_body(&mut body, params)?,
+        "attachment.refused" => {
+            let (object_id, code) = wire::attachment_refusal(params).ok()?;
+            body["kind"] = json!("attachment");
+            body["state"] = json!("refused");
+            body["object_id"] = json!(object_id);
+            body["code"] = json!(code);
+        }
         _ => return None,
     }
     Some(body)
@@ -36,11 +43,24 @@ fn status_body(body: &mut Value, params: &Value) -> Option<()> {
     let state = wire::field(params, "state").ok()?;
     let code = params.pointer("/error/code").and_then(Value::as_str).unwrap_or("unknown");
     match state {
+        "provider_waiting" => {
+            let waiting = wire::provider_wait(params).ok()?;
+            body["kind"] = json!("typing");
+            body["state"] = json!("provider_waiting");
+            body["wait_ms"] = json!(waiting.wait_ms);
+            body["retry_at"] = json!(waiting.retry_at);
+        }
         "started" | "thinking" | "tool_running" | "awaiting_approval" => {
             body["kind"] = json!("typing");
             body["state"] = json!("thinking");
         }
-        "failed" => failure_body(body, code),
+        "failed" => {
+            failure_body(body, code);
+            body["error_code"] = json!(code);
+            if let Some(message) = params.pointer("/error/message").and_then(Value::as_str) {
+                body["error_message"] = json!(cap(&wire::inert_text(message)));
+            }
+        }
         _ => body["kind"] = json!("final"),
     }
     Some(())
@@ -48,6 +68,7 @@ fn status_body(body: &mut Value, params: &Value) -> Option<()> {
 
 fn failure_body(body: &mut Value, code: &str) {
     body["kind"] = json!("final");
+    body["state"] = json!("failed");
     match code {
         "cancelled" => body["state"] = json!("cancelled"),
         "agent_updated" => {
@@ -87,7 +108,15 @@ fn tool_body(body: &mut Value, params: &Value) -> Option<()> {
         return None;
     }
     body["kind"] = json!("tool");
-    body["phase"] = json!(phase);
+    let cancelled =
+        phase == "failed" && params.get("summary").and_then(Value::as_str) == Some("cancelled");
+    body["phase"] = json!(if cancelled { "cancelled" } else { phase });
+    if cancelled {
+        body["state"] = json!("cancelled");
+    }
+    if let Ok(id) = wire::field(params, "tool_call_id") {
+        body["tool_call_id"] = json!(id);
+    }
     if let Ok(tool) = wire::field(params, "tool_name")
         && id_ok(tool)
     {
@@ -104,6 +133,7 @@ fn task_body(body: &mut Value, params: &Value) -> Option<()> {
         && id_ok(task)
     {
         body["tool"] = json!(task);
+        body["task_id"] = json!(task);
     }
     Some(())
 }
@@ -122,7 +152,7 @@ fn stream_body(body: &mut Value, params: &Value) -> Option<()> {
     Some(())
 }
 
-fn run_id(turn_id: &str) -> String {
+pub(super) fn run_id(turn_id: &str) -> String {
     if id_ok(turn_id) {
         return turn_id.to_owned();
     }
@@ -155,7 +185,7 @@ fn text_ok(value: &str) -> bool {
         .all(|character| matches!(character, '\n' | '\r' | '\t') || !character.is_control())
 }
 
-fn cap(text: &str) -> String {
+pub(super) fn cap(text: &str) -> String {
     if text.len() <= TEXT_CAP {
         return text.to_owned();
     }
