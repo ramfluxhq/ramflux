@@ -5,8 +5,8 @@
 use crate::client::identity_authority::HeadUse;
 use crate::prelude::*;
 use ramflux_crypto::{
-    VerifiedGroupState, advance_native_group_state_with_order_at, certify_native_group_state_actor,
-    create_native_group_state,
+    GroupStateAdvanceInput, VerifiedGroupState, advance_native_group_state_with_order_at,
+    certify_native_group_state_actor, create_native_group_state,
 };
 use ramflux_protocol::group_state::{GroupMemberIdentity, GroupStateActor, GroupStateChange};
 use serde_json::{Value, json};
@@ -160,9 +160,11 @@ impl RamfluxClient {
                     branch,
                     &actor,
                     &previous,
-                    change.clone(),
-                    order,
-                    now_unix_timestamp(),
+                    GroupStateAdvanceInput {
+                        change: change.clone(),
+                        service_order: order,
+                        now: now_unix_timestamp(),
+                    },
                 )?;
                 self.account_db()?.commit_shared_group_state(&state, &actor)?;
                 self.observe_native_task_roster(&state)?;

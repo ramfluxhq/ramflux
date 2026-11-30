@@ -439,10 +439,15 @@ pub fn advance_native_group_state_with_order(
         branch,
         actor,
         previous,
-        change,
-        service_order,
-        now,
+        GroupStateAdvanceInput { change, service_order, now },
     )
+}
+
+/// A creator change with its allocated timeline order and trusted current time.
+pub struct GroupStateAdvanceInput {
+    pub change: GroupStateChange,
+    pub service_order: GroupServiceOrder,
+    pub now: i64,
 }
 
 /// Advance native creator state with the caller's trusted current time and allocated order.
@@ -455,10 +460,9 @@ pub fn advance_native_group_state_with_order_at(
     branch: &DeviceBranch,
     actor: &GroupStateActor,
     previous: &VerifiedGroupState,
-    change: GroupStateChange,
-    service_order: GroupServiceOrder,
-    now: i64,
+    input: GroupStateAdvanceInput,
 ) -> Result<VerifiedGroupState, CryptoError> {
+    let GroupStateAdvanceInput { change, service_order, now } = input;
     advance_as_with_signer(
         CreatorSigner::Native(primary),
         branch,
