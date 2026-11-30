@@ -155,10 +155,11 @@ pub(crate) fn verified_failure_policy(
     let related =
         admitted_source.as_ref().is_some_and(|source| Some(source) == verified_source.as_ref())
             || verified_source.as_ref().is_some_and(|source| {
-                client
-                    .local_device_identity(local)
-                    .and_then(|local| client.pair_recovery_pending(&local, source))
-                    .unwrap_or(false)
+                client.friend_link_peer_is_accepted(source.root_commitment()).unwrap_or(false)
+                    || client
+                        .local_device_identity(local)
+                        .and_then(|local| client.pair_recovery_pending(&local, source))
+                        .unwrap_or(false)
             })
             || verified_principal.is_some_and(|principal| {
                 client.friend_link_peer_is_accepted(principal).unwrap_or(false)

@@ -947,6 +947,7 @@ macro_rules! sdk_invalid_argument {
             | SdkError::InvalidOfflineRetention(_)
             | SdkError::PassphrasePolicy(_)
             | SdkError::InboundPending(_)
+            | SdkError::ReceiveSnapshotChanged
             | SdkError::SenderManifestRequired { .. }
             | SdkError::FreshHeadRequired { .. }
             | SdkError::PairRecoveryRequired
