@@ -307,6 +307,7 @@ fn apply(
     fetched_after: Instant,
     outcome: Result<SdkDeviceManifestResponse, SdkError>,
 ) -> Result<bool, SdkError> {
+    let own_before = account.client.born_v3_account.as_ref().map(|native| native.record().clone());
     let result = apply_verified(account, plan, root, fetched_after, outcome);
     // A pause is not a failed fetch. Counting it would back off a root that was not applied.
     if matches!(&result, Err(SdkError::WriterPause)) {
@@ -319,9 +320,14 @@ fn apply(
         Ok(true) => {
             account.head_refresh.failures.remove(root);
             account.head_refresh.foreign_errors.remove(root);
-            let _ = crate::bus::dispatch::conversation_security::mark_custody_head_changed(
-                &account.client,
-            );
+            // A fresh observation is not a changed own head. Foreign or unchanged refreshes
+            // must not rotate every MLS scope and evict epochs still needed by offline traffic.
+            let own_after = account.client.born_v3_account.as_ref().map(|native| native.record());
+            if root == account.principal_commitment && own_before.as_ref() != own_after {
+                crate::bus::dispatch::conversation_security::mark_custody_head_changed(
+                    &account.client,
+                )?;
+            }
             Ok(true)
         }
         Ok(false) => {

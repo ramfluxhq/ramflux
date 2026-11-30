@@ -67,7 +67,15 @@ impl RamfluxClient {
         let packet = super::decode(&entry.envelope)?;
         let header = outer_header(&packet.ciphertext.ciphertext)?;
         let runtime = MlsRuntime::open_for(self, &[])?;
-        let local_epoch = runtime.mls().status(&header.group_id)?.epoch;
+        let local_epoch = match runtime.mls().status(&header.group_id) {
+            Ok(status) => status.epoch,
+            Err(MlsError::NotFound(_)) => {
+                // A sibling can receive an application before the Welcome later in its inbox.
+                // Retain the authenticated entry without blocking that dependency's delivery.
+                return Err(SdkError::InboundPending("MLS group awaits its Welcome".into()));
+            }
+            Err(error) => return Err(error.into()),
+        };
         Ok((header.epoch > local_epoch).then_some((header, local_epoch)))
     }
 
@@ -97,6 +105,15 @@ impl RamfluxClient {
             return Ok(());
         }
         let caught = order::catch_up(engine, runtime.mls(), &store, &scope).await?;
+        if matches!(caught, CatchUpOutcome::Pruned | CatchUpOutcome::Forked) {
+            crate::bus::dispatch::conversation_security::reestablish_known_scope(
+                self, engine, &scope,
+            )
+            .await?;
+            return Err(SdkError::InboundPending(
+                "MLS scope was replaced after catch-up failed".into(),
+            ));
+        }
         if matches!(caught, CatchUpOutcome::Removed) {
             return Err(SdkError::Mls {
                 code: "removed",

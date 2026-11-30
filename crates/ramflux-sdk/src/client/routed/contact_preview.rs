@@ -118,7 +118,9 @@ impl RamfluxClient {
             .remove(&binding(entry, opened.local_device.device_id())?);
         let kv = crate::mls::SqlMlsKv::new(self.account_db()?.mls_kv());
         if !kv.apply_received(writes).map_err(ramflux_mls::MlsError::from)? {
-            return Err(SdkError::NetworkingPending);
+            return Err(SdkError::InboundPending(
+                "MLS receive snapshot changed; preparation must be repeated".into(),
+            ));
         }
         Ok(())
     }

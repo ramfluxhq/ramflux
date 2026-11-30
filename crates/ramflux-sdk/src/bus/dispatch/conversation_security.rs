@@ -1036,14 +1036,20 @@ struct HeldOrReady {
     forgotten: Vec<Vec<u8>>,
 }
 
+struct EstablishSend<'a> {
+    scope: &'a Scope,
+    anchor: &'a str,
+    conversation: &'a str,
+    operation: &'a str,
+    kind: EstablishKind,
+}
+
 async fn establish_dm(
     client: &RamfluxClient,
     engine: &mut impl crate::gateway::access::GatewaySessionAccess,
-    scope: &Scope,
-    anchor: &str,
-    conversation: &str,
-    operation: &str,
+    request: EstablishSend<'_>,
 ) -> Result<HeldOrReady, SdkError> {
+    let EstablishSend { scope, anchor, conversation, operation, kind } = request;
     let now = now_u64();
     let mut packages = match fetch_packages(client, engine, anchor).await? {
         FetchOutcome::NotYetAvailable => {
@@ -1085,11 +1091,23 @@ async fn establish_dm(
             engine,
             runtime.mls(),
             &store,
-            order::Establish { scope, key_packages: &packages, kind: EstablishKind::Create },
+            order::Establish { scope, key_packages: &packages, kind },
             now,
         )
         .await?
     };
+    establish_result(client, scope, conversation, operation, kind, outcome)
+}
+
+fn establish_result(
+    client: &RamfluxClient,
+    scope: &Scope,
+    conversation: &str,
+    operation: &str,
+    kind: EstablishKind,
+    outcome: EstablishOutcome,
+) -> Result<HeldOrReady, SdkError> {
+    let now = now_u64();
     let prepared = match outcome {
         EstablishOutcome::Established { welcome, forgotten, .. } => {
             remember_scope(client, scope, now)?;
@@ -1122,6 +1140,12 @@ async fn establish_dm(
                 welcome: None,
                 forgotten: Vec::new(),
             }
+        }
+        EstablishOutcome::RateLimited { retry_after } if kind == EstablishKind::ReEstablish => {
+            return Err(SdkError::Mls {
+                code: "rate_limited",
+                detail: format!("scope recovery is rate limited; retry after {retry_after}s"),
+            });
         }
         EstablishOutcome::RateLimited { .. }
         | EstablishOutcome::LostRace(ReconcileOutcome::UnknownScope) => {
@@ -1160,6 +1184,9 @@ pub(crate) async fn ensure_dm(
         if state.removed {
             return Err(not_member(&conversation));
         }
+        if local_scope_lost(client, &scope)? {
+            return reestablish_known_scope(client, engine, &scope).await;
+        }
         remember_scope(client, &scope, now_u64())?;
         return Ok(());
     }
@@ -1175,7 +1202,18 @@ pub(crate) async fn ensure_dm(
         }
         ReconcileOutcome::UnknownScope => {}
     }
-    let held = establish_dm(client, engine, &scope, anchor, &conversation, operation).await?;
+    let held = establish_dm(
+        client,
+        engine,
+        EstablishSend {
+            scope: &scope,
+            anchor,
+            conversation: &conversation,
+            operation,
+            kind: EstablishKind::Create,
+        },
+    )
+    .await?;
     evict_forgotten(client, &held.forgotten);
     if held.welcome.is_some() {
         drain_welcomes(client, engine).await?;
@@ -1183,6 +1221,76 @@ pub(crate) async fn ensure_dm(
     match held.prepared {
         PreparedSend::Ready => Ok(()),
         PreparedSend::Held { .. } => Err(SdkError::NetworkingPending),
+    }
+}
+
+fn local_scope_lost(client: &RamfluxClient, scope: &Scope) -> Result<bool, SdkError> {
+    let runtime = crate::mls::MlsRuntime::open_for(client, &[])?;
+    let store = ConvStore::new(runtime.mls().kv());
+    let Some(state) = store.get(&scope.conversation_id)? else { return Ok(false) };
+    if state.removed {
+        return Ok(false);
+    }
+    match runtime.mls().status(&state.group_id) {
+        Ok(_) => Ok(false),
+        Err(ramflux_mls::MlsError::NotFound(_)) => Ok(true),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Re-establish only an existing, locally admitted scope; new devices wait for their Welcome.
+pub(crate) async fn reestablish_known_scope(
+    client: &RamfluxClient,
+    engine: &mut impl crate::gateway::access::GatewaySessionAccess,
+    scope: &Scope,
+) -> Result<(), SdkError> {
+    let own = client.own_account_anchor()?;
+    let conversation = if scope.kind == order::DmGroupKind::SelfGroup {
+        format!("self:{}", ramflux_protocol::encode_base64url(&scope.conversation_id))
+    } else {
+        String::from_utf8(scope.conversation_id.clone())
+            .map_err(|_| SdkError::InboundRejected("invalid MLS recovery scope".into()))?
+    };
+    let kv = open_kv(client)?;
+    let state = ConvStore::new(&kv)
+        .get(&scope.conversation_id)?
+        .ok_or_else(|| not_member(&conversation))?;
+    if state.removed {
+        return Err(not_member(&conversation));
+    }
+    let anchor = match scope.kind {
+        order::DmGroupKind::SelfGroup => own.as_str(),
+        order::DmGroupKind::Dm => scope
+            .anchors
+            .iter()
+            .find(|anchor| **anchor != own)
+            .map(String::as_str)
+            .ok_or_else(|| not_member(&conversation))?,
+    };
+    if anchor != own {
+        gate_anchor(client, anchor, "scope-recovery")?;
+    }
+    let held = establish_dm(
+        client,
+        engine,
+        EstablishSend {
+            scope,
+            anchor,
+            conversation: &conversation,
+            operation: "scope-recovery",
+            kind: EstablishKind::ReEstablish,
+        },
+    )
+    .await?;
+    evict_forgotten(client, &held.forgotten);
+    if held.welcome.is_some() {
+        drain_welcomes(client, engine).await?;
+    }
+    match held.prepared {
+        PreparedSend::Ready => Ok(()),
+        PreparedSend::Held { .. } => {
+            Err(SdkError::InboundPending("MLS scope recovery awaits the orderer or Welcome".into()))
+        }
     }
 }
 
@@ -1211,7 +1319,7 @@ pub(crate) async fn prepare_dm(
         let kv = open_kv(&account.client)?;
         ConvStore::new(&kv).get(&scope.conversation_id)?.is_some()
     };
-    if exists {
+    if exists && !local_scope_lost(&account.client, &scope)? {
         remember_scope(&account.client, &scope, now_u64())?;
         return Ok(PreparedSend::Ready);
     }
@@ -1223,8 +1331,24 @@ pub(crate) async fn prepare_dm(
         }
         Err(error) => return Err(error),
     };
-    let result =
-        establish_dm(&account.client, &mut engine, &scope, &anchor, conversation, operation).await;
+    if exists {
+        let result = reestablish_known_scope(&account.client, &mut engine, &scope).await;
+        account.apply_session_metadata(engine);
+        result?;
+        return Ok(PreparedSend::Ready);
+    }
+    let result = establish_dm(
+        &account.client,
+        &mut engine,
+        EstablishSend {
+            scope: &scope,
+            anchor: &anchor,
+            conversation,
+            operation,
+            kind: EstablishKind::Create,
+        },
+    )
+    .await;
     let held = match result {
         Ok(held) => held,
         Err(error) => {
@@ -1376,6 +1500,10 @@ async fn tick_scopes(
     let rows = scopes(&account.client)?;
     for row in &rows {
         let Some(scope) = scope_of_row(row) else { continue };
+        if local_scope_lost(&account.client, &scope)? {
+            reestablish_known_scope(&account.client, engine, &scope).await?;
+            continue;
+        }
         {
             let peers: Vec<&str> = scope.anchors.iter().map(String::as_str).collect();
             let runtime = crate::mls::MlsRuntime::open_for(&account.client, &peers)?;
@@ -1386,7 +1514,18 @@ async fn tick_scopes(
             ) {
                 continue;
             }
-            let _ = order::catch_up(engine, runtime.mls(), &store, &scope).await?;
+            match order::catch_up(engine, runtime.mls(), &store, &scope).await? {
+                order::CatchUpOutcome::Pruned => {
+                    reestablish_known_scope(&account.client, engine, &scope).await?;
+                    continue;
+                }
+                order::CatchUpOutcome::Forked => {
+                    store_fork(&account.client, &scope, now)?;
+                    reestablish_known_scope(&account.client, engine, &scope).await?;
+                    continue;
+                }
+                _ => {}
+            }
         }
         let outcome = {
             let kv = open_kv(&account.client)?;
