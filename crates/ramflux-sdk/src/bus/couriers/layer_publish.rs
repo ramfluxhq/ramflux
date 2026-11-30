@@ -320,6 +320,14 @@ pub(crate) fn prepare(account: &mut LocalBusAccountState) -> Result<Option<Box<P
     if !renewal_due(device.message_layer.as_ref(), now) {
         return secondary::prepare_next(account, &config, now);
     }
+    let issued_at = now.max(record.body.issued_at.saturating_add(1));
+    let expires_at = issued_at.saturating_add(DECLARATION_VALIDITY_SECONDS).min(certificate_expiry);
+    if expires_at < issued_at.saturating_add(MIN_REMAINING_SECONDS) {
+        tracing::warn!("layer declaration renewal blocked: branch certificate too close to expiry");
+        record_error(account, Some("LayerRenewalBlocked"));
+        // A blocked own renewal must not starve secondary endorsements behind it.
+        return secondary::prepare_next(account, &config, now);
+    }
     if record
         .body
         .devices
@@ -332,14 +340,6 @@ pub(crate) fn prepare(account: &mut LocalBusAccountState) -> Result<Option<Box<P
         .any(|c| ramflux_crypto::custody::branch_renewal_due(&c.body, now))
     {
         return Ok(None);
-    }
-    let issued_at = now.max(record.body.issued_at.saturating_add(1));
-    let expires_at = issued_at.saturating_add(DECLARATION_VALIDITY_SECONDS).min(certificate_expiry);
-    if expires_at < issued_at.saturating_add(MIN_REMAINING_SECONDS) {
-        tracing::warn!("layer declaration renewal blocked: branch certificate too close to expiry");
-        record_error(account, Some("LayerRenewalBlocked"));
-        // A blocked own renewal must not starve secondary endorsements behind it.
-        return secondary::prepare_next(account, &config, now);
     }
     let operation_id = ramflux_protocol::encode_base64url(ramflux_crypto::random_32()?);
     let validity = DeclarationValidity { issued_at, expires_at };

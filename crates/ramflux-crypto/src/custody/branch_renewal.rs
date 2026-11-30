@@ -17,9 +17,10 @@ pub fn branch_renewal_due(certificate: &BranchCertificate, now: u64) -> bool {
     now >= certificate.expires_at.saturating_sub(lead)
 }
 
-/// Validate same-reference certificate changes, including observations that skip heads.
+/// Validate lease changes, including authenticated observations that skip heads.
+/// Reissuing a certificate with unchanged lease dates is an ordinary authority transition.
 /// # Errors
-/// Rejects lease rollback, changed keys/capabilities, reused IDs or changed lease duration.
+/// Rejects lease rollback or extensions with changed keys/capabilities, reused IDs or duration.
 pub fn verify_branch_extensions(
     previous: &Envelope<DeviceSet>,
     next: &Envelope<DeviceSet>,
@@ -43,6 +44,10 @@ pub fn verify_branch_extensions(
             continue;
         };
         if before == after {
+            continue;
+        }
+        // A signed capability update can replace a certificate without renewing its lease.
+        if verify_capability_reissue(&before.body, &after.body)? {
             continue;
         }
         if old.status != DeviceSetStatus::Active
@@ -76,6 +81,24 @@ pub fn verify_branch_extensions(
     Ok(changed)
 }
 
+// An ordinary reissue may change capabilities and its signed certificate ID only.
+// Equal lease dates must never bypass the certificate's immutable identity checks.
+pub(super) fn verify_capability_reissue(
+    before: &BranchCertificate,
+    after: &BranchCertificate,
+) -> Result<bool, CryptoError> {
+    if before.not_before != after.not_before || before.expires_at != after.expires_at {
+        return Ok(false);
+    }
+    let mut fixed = after.clone();
+    fixed.capabilities.clone_from(&before.capabilities);
+    fixed.cert_id.clone_from(&before.cert_id);
+    if fixed != *before {
+        return Err(reject("branch certificate identity changed"));
+    }
+    Ok(true)
+}
+
 /// Enforce the closed renewal-only publication vocabulary on the actual current head.
 /// # Errors
 /// Rejects unrelated head mutations or a declaration signed for another device.
@@ -99,6 +122,13 @@ pub fn verify_branch_renewal_only(
             .find(|old| old.device_id == new.device_id && old.device_epoch == new.device_epoch)
             .ok_or_else(|| reject("branch renewal changed roster"))?;
         if old.branch_certificate != new.branch_certificate {
+            let (Some(before), Some(after)) = (&old.branch_certificate, &new.branch_certificate)
+            else {
+                return Err(reject("branch renewal changed certificate ownership"));
+            };
+            if verify_capability_reissue(&before.body, &after.body)? {
+                return Err(reject("branch renewal changed certificate without extension"));
+            }
             if new.message_layer != old.message_layer
                 && new.message_layer.is_some()
                 && new.device_id

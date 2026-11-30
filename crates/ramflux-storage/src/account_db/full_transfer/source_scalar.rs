@@ -203,6 +203,14 @@ fn counts(
     })
     .transpose()
 }
+pub(super) fn projection_filter(rule: &FamilyRule) -> &'static str {
+    if rule.id == crate::account_db::pairing::issued_revision::FAMILY {
+        " WHERE state_kind>='custody-issued-revision/' AND state_kind<'custody-issued-revision0'"
+    } else {
+        ""
+    }
+}
+
 fn build(
     source: &mut rusqlite::Connection,
     spool: &Connection,
@@ -223,11 +231,7 @@ fn build(
     let columns =
         rule.cells.iter().map(|cell| format!("\"{}\"", cell.name)).collect::<Vec<_>>().join(",");
     // All identifiers were validated from the local compiled catalog, never peer SQL.
-    let filter = if rule.id == crate::account_db::pairing::issued_revision::FAMILY {
-        " WHERE state_kind>='custody-issued-revision/' AND state_kind<'custody-issued-revision0'"
-    } else {
-        ""
-    };
+    let filter = projection_filter(rule);
     let mut query = source.prepare(&format!("SELECT {columns} FROM \"{table}\"{filter}"))?;
     let mut rows = query.query([])?;
     let mut total = FullScalarSourceCounts { records: 0, encoded_bytes: 0 };

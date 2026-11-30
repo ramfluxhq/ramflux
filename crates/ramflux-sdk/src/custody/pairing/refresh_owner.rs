@@ -99,9 +99,12 @@ fn fresh() -> Result<String, SdkError> {
     Ok(ramflux_protocol::encode_base64url(ramflux_crypto::random_32()?))
 }
 fn selection(root: &Path, db: &AccountDb) -> Result<Selection, SdkError> {
+    // Unlock repairs run before the supervisor marks the account active in the index.
+    // The selected live writer proves authenticated data access; a historical reader cannot.
+    let _ = db.pairing_admission_reader().renewal_head_for(root, &db.local_account_id)?;
     let selected = AccountIndex::open(root)?.account_generation_selection(&db.local_account_id)?;
     let actual = std::fs::canonicalize(&db.path)?;
-    if selected.account.account_state != "active"
+    if !matches!(selected.account.account_state.as_str(), "active" | "locked")
         || actual != std::fs::canonicalize(root.join(&selected.account.db_relative_path))?
         || std::fs::canonicalize(db.account_index_root())? != std::fs::canonicalize(root)?
     {
@@ -176,6 +179,7 @@ fn current_owners(root: &Path, db: &AccountDb, id: &str, now: u64) -> Result<Own
     })
 }
 fn target_install(
+    root: &Path,
     account: &custody::BornAccount,
     authority: &CustodyAuthority,
     head: Option<&HeadWitness>,
@@ -217,7 +221,18 @@ fn target_install(
             .body
             .primary_device_ref
             == reference)
-            .then(|| account.primary_vault_ref().to_owned()),
+            .then(|| {
+                if account.primary_vault_ref().is_empty() {
+                    custody::custody_vault_reference(
+                        root,
+                        account.local_account_id(),
+                        &reference.account_anchor,
+                    )
+                } else {
+                    Ok(account.primary_vault_ref().into())
+                }
+            })
+            .transpose()?,
         recipient_ref: reference,
         state: "adopt_prepared".into(),
         cleanup_ref: None,
@@ -444,7 +459,7 @@ fn refresh_inner(
     {
         return Err(SdkError::PairingCode("HeadChanged"));
     }
-    let target = target_install(&account, authority, owners.head.as_ref())?;
+    let target = target_install(root, &account, authority, owners.head.as_ref())?;
     custody::verify_pairing_local(&target, authority, vault, now)?;
     if let Some(previous) = &previous {
         require_actual(root, db, previous, now)?;
@@ -903,7 +918,7 @@ pub(crate) fn validate_maintenance_source(
             publication: account.publication(),
             custodian_publication: None,
         };
-        let target = target_install(account, &authority, None)?;
+        let target = target_install(root, account, &authority, None)?;
         allowed_latches(root, id, &target, owners.pending.as_ref())?;
         let receipt = full_generation::preserved_refresh_adoption(
             root,
@@ -977,7 +992,7 @@ pub(crate) fn stage_renewal(
     let next = if owners.pending.is_some()
         || matches!(&previous, Some(Slot::InstallHandover(owner)) if owner.phase != Phase::Complete)
     {
-        let mut target = target_install(&account, authority, None)?;
+        let mut target = target_install(root, &account, authority, None)?;
         target.operation_id.clone_from(&candidate.operation_id);
         custody::verify_pairing_local(&target, authority, vault, now)?;
         let old_owner = match previous {

@@ -279,6 +279,7 @@ fn observe_existing(
             && old.device_epoch == next.body.device_epoch
             && old.master_certificate_hash == next.body.master_certificate_hash
             && *old != next.body
+            && !super::branch_renewal::verify_capability_reissue(old, &next.body)?
         {
             let mut fixed = next.body.clone();
             fixed.not_before = old.not_before;

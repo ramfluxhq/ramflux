@@ -137,10 +137,14 @@ fn note(
         STATUS_KEY,
         &Status {
             reason: reason.map(str::to_owned),
-            retry_at: now
-                .saturating_mul(1000)
-                .saturating_add(delay_ms)
-                .min(ramflux_protocol::MAX_SAFE_JSON_INTEGER),
+            // No retry is scheduled on success; stable bytes keep idle sweeps write-free.
+            retry_at: if delay_ms == 0 {
+                0
+            } else {
+                now.saturating_mul(1000)
+                    .saturating_add(delay_ms)
+                    .min(ramflux_protocol::MAX_SAFE_JSON_INTEGER)
+            },
         },
     )?;
     Ok(())
