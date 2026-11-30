@@ -362,7 +362,7 @@ pub(super) fn status_at(
             });
     let reason = current.networking_view(now);
     let mut status = serde_json::json!({
-        "account_id":account_id,"local_account_id":account_id,"state":"unlocked","networking":native.state(),
+        "account_id":account_id,"local_account_id":account_id,"state":"unlocked","networking":current.state(),
         "networking_reason":reason,
         "display_name":native.record().body.profile.display_name,"principal_id":native.record().body.principal_id,
         "principal_kind":native.record().body.principal_kind,

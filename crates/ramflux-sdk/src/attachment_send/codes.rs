@@ -6,6 +6,7 @@
 use crate::SdkError;
 
 pub(crate) const CODE_PATH_REFUSED: &str = "path_refused";
+pub(crate) const CODE_ALREADY_EXISTS: &str = "already_exists";
 pub(crate) const CODE_FILE_TOO_LARGE: &str = "file_too_large";
 pub(crate) const CODE_MANIFEST_TOO_LARGE: &str = "manifest_too_large";
 pub(crate) const CODE_STREAM_CLOSED: &str = "stream_closed";
