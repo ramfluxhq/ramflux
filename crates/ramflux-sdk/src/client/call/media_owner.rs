@@ -634,6 +634,10 @@ impl RamfluxClient {
             owned.stop(GateReason::Terminal);
             return;
         }
+        if self.voice.media_failed(&owned.receipt.call_id) {
+            owned.stop(GateReason::ResyncRequired);
+            return;
+        }
         let authority_hold = match self.current_call_media_authority(call) {
             Ok(()) => None,
             Err(error) if crate::error_policy::approval_retryable(&error) => {
