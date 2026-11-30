@@ -31,6 +31,9 @@ pub(crate) fn key(operation: &str) -> String {
 pub(crate) fn prune(client: &RamfluxClient, now: i64) -> Result<(), SdkError> {
     client.account_db()?.expire_actor_states(PREFIX, now)?;
     client.account_db()?.expire_actor_states("conversation-send/", now)?;
+    client
+        .account_db()?
+        .expire_actor_states(crate::attachment_send::send_reconcile::PREPARE_OPERATION, now)?;
     client.account_db()?.expire_actor_states("conversation-intent/", now)?;
     client.account_db()?.expire_actor_states("conversation-edit-reservation/", now)?;
     Ok(())
@@ -61,6 +64,12 @@ pub(crate) fn capacity(client: &RamfluxClient, prefix: &str) -> Result<(), SdkEr
             }
         }
         if let Some((_, key)) = oldest {
+            if key.starts_with("conversation-send/")
+                && let Some(record) =
+                    db.load_actor_state::<crate::attachment_send::send_journal::SendRecord>(&key)?
+            {
+                crate::attachment_send::send_reconcile::forget_bindings(db, &record)?;
+            }
             db.remove_actor_state(&key)?;
             if let Some(suffix) = key.strip_prefix(PREFIX) {
                 db.remove_actor_state(&format!("conversation-intent/{suffix}"))?;

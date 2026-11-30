@@ -8,6 +8,8 @@ use crate::SdkError;
 use std::path::{Path, PathBuf};
 
 #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+mod object_paths;
+#[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
 pub(crate) mod participant;
 #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
 mod runtime;
@@ -102,6 +104,44 @@ pub async fn adopt(dir: &Path) -> Result<(String, PathBuf), SdkError> {
     #[cfg(not(all(unix, not(any(target_os = "android", target_os = "ios")))))]
     {
         let _ = dir;
+        Err(platform_refusal())
+    }
+}
+
+/// Check a directory and its ancestors with the PRX runtime ownership policy.
+///
+/// # Errors
+/// Refuses non-directories, foreign ownership or group/other-writable ancestors, except
+/// root-owned sticky directories such as the system temporary directory.
+pub fn validate_directory_ancestors(dir: &Path) -> Result<(), SdkError> {
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+    {
+        runtime::check_dir(dir, false)
+    }
+    #[cfg(not(all(unix, not(any(target_os = "android", target_os = "ios")))))]
+    {
+        let _ = dir;
+        Err(platform_refusal())
+    }
+}
+
+/// Fence host object storage from the actual PRX workspace before spawning or sweeping.
+///
+/// # Errors
+/// Returns typed refusals for unsafe ancestors, an invalid workspace or containment in
+/// either direction (`host_workspace_overlap`). The state parent and workspace must exist.
+pub fn validate_bridge_object_workspace(
+    state_path: &Path,
+    account: &str,
+    workspace: &Path,
+) -> Result<(), SdkError> {
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+    {
+        object_paths::validate(state_path, account, workspace)
+    }
+    #[cfg(not(all(unix, not(any(target_os = "android", target_os = "ios")))))]
+    {
+        let _ = (state_path, account, workspace);
         Err(platform_refusal())
     }
 }

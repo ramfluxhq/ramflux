@@ -227,6 +227,12 @@ impl EngineProvider for BridgeEngine {
         store: Arc<CheckpointStore>,
         socket: &std::path::Path,
     ) -> Result<()> {
+        tokio::runtime::Handle::try_current().map_err(|_| Error::State)?;
+        super::objects::validate_location(
+            store.state_path(),
+            &self.account,
+            &self.config.workspace_dir,
+        )?;
         let objects = Arc::new(Objects::create(store.state_path(), &self.account)?);
         let mut journal = Journal::new(self.restored.clone(), store)?;
         journal.rfd_socket = Some(socket.to_path_buf());

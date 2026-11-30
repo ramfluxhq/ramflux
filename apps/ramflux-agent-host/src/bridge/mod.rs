@@ -8,6 +8,7 @@ mod diagnostics;
 mod engine;
 mod hash;
 pub(crate) mod map_in;
+mod object_lifecycle;
 mod objects;
 mod outbox;
 mod progress;
@@ -20,6 +21,7 @@ mod unsolicited;
 mod wire;
 mod wire_drain;
 pub use engine::BridgeEngine;
+pub(crate) use objects::validate_location as validate_object_location;
 
 pub(crate) fn bridge_surface_id(
     snapshot: &ramflux_protocol::SurfaceSnapshot,

@@ -94,6 +94,11 @@ async fn provision(settings: &Settings, root: &Path, launch: &Launch) -> Result<
             return Ok(false);
         }
     }
+    super::super::validate_bridge_object_workspace(
+        &directory.join("bridge-state.json"),
+        &launch.account,
+        settings.workspace()?,
+    )?;
     if !initialized {
         files::write_private(&directory, "binding", marker.as_bytes())?;
     }

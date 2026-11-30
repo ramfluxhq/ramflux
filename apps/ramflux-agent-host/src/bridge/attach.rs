@@ -969,6 +969,15 @@ impl TurnFiles {
             .find(|item| item.source.object_id == object)
             .map(|item| item.source.index)
     }
+
+    pub(in crate::bridge) fn retained_objects(&self) -> impl Iterator<Item = &str> {
+        self.exports
+            .iter()
+            .map(String::as_str)
+            .chain(self.replies.values().map(|reply| reply.object_name.as_str()))
+            .filter(move |_| !self.released)
+    }
+
     fn scope(&self) -> Scope<'_> {
         Scope {
             identity: &self.identity,

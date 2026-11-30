@@ -65,6 +65,12 @@ pub enum Error {
     MalformedField(&'static str),
     #[error("invalid host configuration")]
     Config,
+    #[error("PRX workspace and bridge object directory must not overlap")]
+    BridgeWorkspaceOverlap,
+    #[error("bridge object directory or its ancestors are unsafe")]
+    BridgeObjectDirectory,
+    #[error("bridge stale-object cleanup did not complete safely")]
+    BridgeObjectCleanup,
     #[error(
         "invalid bridge socket path ({bytes} bytes): remove any NUL and shorten the full path to fit sun_path (104 bytes on macOS, 108 bytes on Linux, including the terminator)"
     )]

@@ -48,6 +48,8 @@ pub enum EngineConfig {
 #[serde(deny_unknown_fields)]
 pub struct BridgeConfig {
     pub socket: PathBuf,
+    /// PRX's actual workspace, used to fence host-owned object storage.
+    pub workspace_dir: PathBuf,
     #[serde(default)]
     pub authorization: BridgeAuthorization,
     /// Optional beta HTTP journal sync for non-bridge activity; never a dialogue fallback.
@@ -159,6 +161,11 @@ impl Config {
     pub fn validate(&self) -> Result<()> {
         if let Some(EngineConfig::Bridge { bridge }) = &self.engine {
             validate_bridge_socket(&bridge.socket)?;
+            crate::bridge::validate_object_location(
+                &self.state_file,
+                &self.account_id,
+                &bridge.workspace_dir,
+            )?;
         }
         let prx = self.engine.as_ref().and_then(|engine| match engine {
             EngineConfig::Prx { prx } => Some(prx),

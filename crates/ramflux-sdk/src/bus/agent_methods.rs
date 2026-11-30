@@ -61,9 +61,8 @@ pub(super) async fn respond(
     supervisor.start_event_router();
     match apply(request, supervisor).await {
         Ok(result) => {
-            if crate::prx_owner::hierarchy_advertised(supervisor.config.prx_client().as_deref())
-                .await
-            {
+            let prx = supervisor.config.prx_client();
+            if crate::prx_owner::hierarchy_advertised(prx.as_deref()).await {
                 let mut value =
                     serde_json::to_value(&result).map_err(|_| SdkError::CustodySetupInvalid)?;
                 if let Some(account_id) = request.account_id.as_deref() {
@@ -124,7 +123,8 @@ async fn apply(
         _ => None,
     };
     let reads_record = matches!(call, AgentCall::Record(_));
-    check_parent(supervisor, &call).await?;
+    let prx = supervisor.config.prx_client();
+    check_parent(prx.as_deref(), &call).await?;
     if let Some(anchor) = mutation_anchor(&call) {
         let children =
             crate::agent_record::children_of(&stored_records(supervisor, &account_id)?, anchor);
@@ -132,7 +132,6 @@ async fn apply(
             return Err(crate::agent_record::referenced(&children));
         }
     }
-    let prx = supervisor.config.prx_client();
     let publish = config_publish(&call);
     if let Some(publish) = &publish {
         // PRX must accept the tool names before anything is saved locally.
@@ -181,15 +180,17 @@ async fn apply(
     }
 }
 
-async fn check_parent(supervisor: &Supervisor, call: &AgentCall) -> Result<(), SdkError> {
+async fn check_parent(
+    prx: Option<&ramflux_prx_client::PrxClient>,
+    call: &AgentCall,
+) -> Result<(), SdkError> {
     if let AgentCall::Create(body) = call
         && let Some(parent) = body.parent.as_deref()
     {
         if parent.is_empty() {
             return Err(crate::agent_record::parent_invalid());
         }
-        if !crate::prx_owner::hierarchy_advertised(supervisor.config.prx_client().as_deref()).await
-        {
+        if !crate::prx_owner::hierarchy_advertised(prx).await {
             return Err(crate::agent_record::unavailable());
         }
     }

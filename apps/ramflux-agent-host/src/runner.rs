@@ -51,7 +51,11 @@ impl<E: EngineProvider> AgentHost<E> {
             || state.pending.as_ref().is_some_and(|p| {
                 !matches!(
                     p.method.as_str(),
-                    "message.submit" | "group.send" | "surface.send" | "surface.resync"
+                    "message.submit"
+                        | "conversation.send"
+                        | "group.send"
+                        | "surface.send"
+                        | "surface.resync"
                 ) || p.remaining.len() > 95
                     || p.remaining.iter().any(|o| {
                         !matches!(o.method.as_str(), "surface.send" | "message.submit")

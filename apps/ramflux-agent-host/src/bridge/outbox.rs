@@ -671,7 +671,13 @@ pub(super) struct Journal {
 impl Journal {
     pub(super) fn new(state: State, store: Arc<CheckpointStore>) -> Result<Self> {
         store.save_engine(state.value()?)?;
-        let files = attach::Queue::new(attach::Objects::new(store.directory(), &state.account)?);
+        let objects = attach::Objects::new(store.directory(), &state.account)?;
+        {
+            let retained =
+                state.files.values().flat_map(attach::TurnFiles::retained_objects).collect();
+            objects.sweep(&retained)?;
+        }
+        let files = attach::Queue::new(objects);
         Ok(Self {
             state: Mutex::new(state),
             store,

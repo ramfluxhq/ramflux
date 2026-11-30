@@ -44,6 +44,28 @@ fn child(parent: &File, name: &str) -> Result<File> {
     parent.sync_all().map_err(|_| Error::Storage)?;
     Ok(file)
 }
+
+/// Apply the launcher's object/workspace fence to standalone host startup.
+/// # Errors
+/// Refuses overlapping storage, an unavailable workspace or unsafe ancestors.
+pub(crate) fn validate_location(state_path: &Path, account: &str, workspace: &Path) -> Result<()> {
+    ramflux_sdk::prx_host::validate_bridge_object_workspace(state_path, account, workspace).map_err(
+        |error| match error {
+            ramflux_sdk::SdkError::LocalBusRefused { code, .. }
+                if code == "host_workspace_overlap" =>
+            {
+                Error::BridgeWorkspaceOverlap
+            }
+            ramflux_sdk::SdkError::LocalBusRefused { code, .. }
+                if code == "host_workspace_invalid" =>
+            {
+                Error::Config
+            }
+            _ => Error::BridgeObjectDirectory,
+        },
+    )
+}
+
 impl Objects {
     pub(super) fn create(state_path: &Path, account: &str) -> Result<Self> {
         let parent = state_path
@@ -51,6 +73,8 @@ impl Objects {
             .filter(|path| !path.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         let parent = std::fs::canonicalize(parent).map_err(|_| Error::Storage)?;
+        ramflux_sdk::prx_host::validate_directory_ancestors(&parent)
+            .map_err(|_| Error::BridgeObjectDirectory)?;
         let root = File::from(
             fs::open(
                 &parent,
