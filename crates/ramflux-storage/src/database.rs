@@ -14,8 +14,10 @@ use std::sync::{Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 mod generation_fence;
+mod mls_commit;
 mod park;
 pub(crate) use generation_fence::require_deadline as require_generation_rebase_deadline;
+pub use mls_commit::MlsCommitOutcome;
 
 type Job = Box<dyn FnOnce(Option<&mut rusqlite::Connection>) + Send>;
 
@@ -24,6 +26,16 @@ pub(crate) struct Connection {
     inner: std::sync::Arc<Worker>,
     rebase: Option<generation_fence::Permit>,
 }
+/// Worker identity without a database or generation lease.
+#[derive(Clone)]
+pub(crate) struct WorkerIdentity(std::sync::Weak<Worker>);
+
+impl WorkerIdentity {
+    pub(crate) fn matches(&self, connection: &Connection) -> bool {
+        self.0.ptr_eq(&std::sync::Arc::downgrade(&connection.inner))
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct WeakConnection {
     inner: std::sync::Weak<Worker>,
@@ -55,6 +67,7 @@ struct Worker {
     id: u64,
     path: PathBuf,
     transaction_mode: Mutex<Option<TrackedTransaction>>,
+    mls_commit: Mutex<Option<mls_commit::Pending>>,
     checkpoints: std::sync::Arc<BackgroundCheckpoint>,
     #[cfg(feature = "itest-work-budget")]
     work_probe: Mutex<Option<crate::SqlWorkProbe>>,
@@ -95,6 +108,9 @@ fn active_writers() -> &'static Mutex<BTreeMap<PathBuf, WriterOwner>> {
 }
 
 impl Connection {
+    pub(crate) fn identity(&self) -> WorkerIdentity {
+        WorkerIdentity(std::sync::Arc::downgrade(&self.inner))
+    }
     pub(crate) fn same_worker(&self, other: &Self) -> bool {
         std::sync::Arc::ptr_eq(&self.inner, &other.inner)
     }
@@ -153,6 +169,7 @@ impl Connection {
                 path,
                 search_watch: std::sync::Arc::new(Mutex::new(None)),
                 transaction_mode: Mutex::new(None),
+                mls_commit: Mutex::new(None),
                 checkpoints: started.checkpoints,
                 #[cfg(feature = "itest-work-budget")]
                 work_probe: Mutex::new(None),
@@ -684,16 +701,42 @@ impl Transaction<'_> {
 
     pub(crate) fn commit(mut self) -> Result<()> {
         if !self.is_current() {
+            self.notify_uncertain_mls_commit();
             return Err(Error::InvalidQuery);
         }
         if let Some(name) = &self.savepoint {
             self.connection.execute_batch(&format!("RELEASE SAVEPOINT {name}"))?;
         } else {
-            self.connection.execute_batch("COMMIT")?;
+            if let Err(error) = self.connection.execute_batch("COMMIT") {
+                self.notify_uncertain_mls_commit();
+                return Err(error);
+            }
             crate::writer_budget::note_durable_commit();
         }
         self.committed = true;
+        if self.savepoint.is_none() {
+            let action = self
+                .mode_registration
+                .as_ref()
+                .and_then(|mode| self.connection.take_mls_commit(mode.id));
+            // The observer reads the committed state on the caller thread. It must
+            // not see this completed transaction's mode or run on the SQLite worker.
+            drop(self.mode_registration.take());
+            drop(self.writer_registration.take());
+            if let Some(action) = action {
+                action(MlsCommitOutcome::Durable);
+            }
+        }
         Ok(())
+    }
+
+    fn notify_uncertain_mls_commit(&self) {
+        if let Some(mode) = &self.mode_registration
+            && let Some(action) = self.connection.take_mls_commit(mode.id)
+        {
+            // This observer must fence media without reading the uncertain keys.
+            action(MlsCommitOutcome::Uncertain);
+        }
     }
 }
 
@@ -759,6 +802,13 @@ impl Drop for Transaction<'_> {
             } else {
                 let _ = self.connection.execute_batch("ROLLBACK");
             }
+        }
+        if !self.committed
+            && let Some(mode) = &self.mode_registration
+        {
+            // SQLite may have rolled back itself and invalidated this guard.
+            // Its notification must still be dropped without running or leaking a handle.
+            drop(self.connection.take_mls_commit(mode.id));
         }
     }
 }

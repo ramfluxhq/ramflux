@@ -890,6 +890,7 @@ pub(crate) use ack::{AckState, PreparedAck, finish as finish_prepared_ack};
 pub(crate) fn inbound_failure_kind(error: &SdkError) -> &'static str {
     match error.directory_source() {
         SdkError::InboundPending(_)
+        | SdkError::ReceiveSnapshotChanged
         | SdkError::SenderManifestRequired { .. }
         | SdkError::FreshHeadRequired { .. } => "InboundPending",
         SdkError::InboundRejected(_) => "InboundRejected",

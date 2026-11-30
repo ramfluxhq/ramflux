@@ -232,7 +232,7 @@ enum ControlOperation {
   CONTROL_FRIEND = 16;
   CONTROL_AGENT_SYNC = 17;
   CONTROL_OWN_LAYER_RENEWAL = 18;
-  CONTROL_OWN_GROUP = 19;
+  CONTROL_OWN_GROUP = 21;
 }
 message Control {
   ControlOperation operation = 1;
@@ -257,7 +257,7 @@ message Control {
     AgentHostPacket agent_sync = 32;
     // Tag 33 is reserved by a parked branch; own layer renewal takes the next free tag.
     OwnLayerRenewal own_layer_renewal = 34;
-    OwnGroupControl own_group = 35;
+    OwnGroupControl own_group = 36;
   }
 }
 // Account-private commands addressed to the designated group-owner device.

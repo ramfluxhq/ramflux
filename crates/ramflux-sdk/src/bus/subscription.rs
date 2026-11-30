@@ -85,6 +85,8 @@ pub(super) async fn prepare_follow(
         return Err(SdkError::LocalBus("invalid subscription topics".to_owned()));
     }
     let mut query = request.clone();
+    // The opener keeps its public method; every internal page is a reader query.
+    "stream.read".clone_into(&mut query.method);
     query.body = serde_json::json!({"since_seq": body.since_seq});
     let first = readers.request(query.clone()).await?;
     let bounds: JournalBounds = serde_json::from_value(first["bounds"].clone())?;
@@ -93,7 +95,6 @@ pub(super) async fn prepare_follow(
         return Ok(None);
     }
     let cursor = body.since_seq.unwrap_or(bounds.head_seq);
-    "stream.read".clone_into(&mut query.method);
     Ok(Some(JournalFollow {
         readers,
         query,
