@@ -19,6 +19,9 @@ pub struct AgentCreate {
     pub access: ::core::option::Option<AgentAccessPolicy>,
     #[prost(string, tag = "6")]
     pub role: ::prost::alloc::string::String,
+    /// Rf agent id of an existing top-level agent of the same owner. Absent or empty is top-level.
+    #[prost(string, optional, tag = "7")]
+    pub parent: ::core::option::Option<::prost::alloc::string::String>,
 }
 impl serde::Serialize for AgentCreate {
     #[allow(deprecated)]
@@ -46,6 +49,9 @@ impl serde::Serialize for AgentCreate {
         if !self.role.is_empty() {
             len += 1;
         }
+        if self.parent.is_some() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("ramflux.message.v1.AgentCreate", len)?;
         if let Some(v) = self.persona.as_ref() {
             struct_ser.serialize_field("persona", v)?;
@@ -65,6 +71,9 @@ impl serde::Serialize for AgentCreate {
         if !self.role.is_empty() {
             struct_ser.serialize_field("role", &self.role)?;
         }
+        if let Some(v) = self.parent.as_ref() {
+            struct_ser.serialize_field("parent", v)?;
+        }
         struct_ser.end()
     }
 }
@@ -74,7 +83,8 @@ impl<'de> serde::Deserialize<'de> for AgentCreate {
     where
         D: serde::Deserializer<'de>,
     {
-        const FIELDS: &[&str] = &["persona", "host", "config", "confirmed", "access", "role"];
+        const FIELDS: &[&str] =
+            &["persona", "host", "config", "confirmed", "access", "role", "parent"];
         #[allow(clippy::enum_variant_names)]
         enum GeneratedField {
             Persona,
@@ -83,6 +93,7 @@ impl<'de> serde::Deserialize<'de> for AgentCreate {
             Confirmed,
             Access,
             Role,
+            Parent,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -110,6 +121,7 @@ impl<'de> serde::Deserialize<'de> for AgentCreate {
                             "confirmed" => Ok(GeneratedField::Confirmed),
                             "access" => Ok(GeneratedField::Access),
                             "role" => Ok(GeneratedField::Role),
+                            "parent" => Ok(GeneratedField::Parent),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -133,6 +145,7 @@ impl<'de> serde::Deserialize<'de> for AgentCreate {
                 let mut confirmed__ = None;
                 let mut access__ = None;
                 let mut role__ = None;
+                let mut parent__ = None;
                 let mut seen_fields__ = std::collections::HashSet::new();
                 while let Some(k) = map_.next_key()? {
                     if !seen_fields__.insert(std::mem::discriminant(&k)) {
@@ -175,6 +188,12 @@ impl<'de> serde::Deserialize<'de> for AgentCreate {
                             }
                             role__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::Parent => {
+                            if parent__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("parent"));
+                            }
+                            parent__ = map_.next_value()?;
+                        }
                     }
                 }
                 Ok(AgentCreate {
@@ -184,6 +203,7 @@ impl<'de> serde::Deserialize<'de> for AgentCreate {
                     confirmed: confirmed__,
                     access: access__,
                     role: role__.unwrap_or_default(),
+                    parent: parent__,
                 })
             }
         }

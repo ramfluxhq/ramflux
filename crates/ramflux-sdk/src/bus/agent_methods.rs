@@ -60,7 +60,21 @@ pub(super) async fn respond(
     // that is the first request on a supervisor would otherwise wait for the actor forever.
     supervisor.start_event_router();
     match apply(request, supervisor).await {
-        Ok(result) => super::custody_response::success(request, result),
+        Ok(result) => {
+            if crate::prx_owner::hierarchy_advertised(supervisor.config.prx.as_deref()).await {
+                let mut value =
+                    serde_json::to_value(&result).map_err(|_| SdkError::CustodySetupInvalid)?;
+                if let Some(account_id) = request.account_id.as_deref() {
+                    crate::agent_record::stamp(
+                        &mut value,
+                        &stored_records(supervisor, account_id)?,
+                    );
+                }
+                super::custody_response::success(request, value)
+            } else {
+                super::custody_response::success(request, result)
+            }
+        }
         Err(error) => super::custody_response::error(request, &error),
     }
 }
@@ -108,6 +122,23 @@ async fn apply(
         _ => None,
     };
     let reads_record = matches!(call, AgentCall::Record(_));
+    if let AgentCall::Create(body) = &call
+        && let Some(parent) = body.parent.as_deref()
+    {
+        if parent.is_empty() {
+            return Err(crate::agent_record::parent_invalid());
+        }
+        if !crate::prx_owner::hierarchy_advertised(supervisor.config.prx.as_deref()).await {
+            return Err(crate::agent_record::unavailable());
+        }
+    }
+    if let Some(anchor) = mutation_anchor(&call) {
+        let children =
+            crate::agent_record::children_of(&stored_records(supervisor, &account_id)?, anchor);
+        if !children.is_empty() {
+            return Err(crate::agent_record::referenced(&children));
+        }
+    }
     let publish = config_publish(&call);
     if let Some(publish) = &publish {
         // PRX must accept the tool names before anything is saved locally.
@@ -186,6 +217,22 @@ fn config_publish(call: &AgentCall) -> Option<crate::prx_owner::ConfigPublish> {
         return None;
     };
     crate::prx_owner::ConfigPublish::of(body)
+}
+
+fn stored_records(
+    supervisor: &Supervisor,
+    account_id: &str,
+) -> Result<Vec<crate::agent_record::StoredAgentRecord>, SdkError> {
+    let directory =
+        supervisor.config.data_root.join("custody_accounts").join(account_id).join("agent_record");
+    crate::agent_record::AgentRecordStore::at(directory).records()
+}
+
+fn mutation_anchor(call: &AgentCall) -> Option<&str> {
+    match call {
+        AgentCall::Delete(body) | AgentCall::Retire(body) => Some(body.agent_anchor.as_str()),
+        _ => None,
+    }
 }
 
 fn purge_anchor(call: &AgentCall) -> Option<String> {

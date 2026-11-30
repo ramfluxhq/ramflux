@@ -62,6 +62,10 @@ pub(super) fn map_prx(error: &PrxError) -> SdkError {
         PrxError::Api { code: ApiCode::StorageUnavailable, .. } => {
             refused("storage_unavailable", "storage_unavailable")
         }
+        PrxError::AgentReferenced { referrers } => crate::prx_owner::referenced_from_prx(referrers),
+        PrxError::Api { code: ApiCode::AgentParentInvalid, .. } => {
+            crate::agent_record::parent_invalid()
+        }
         PrxError::Unsupported { .. } => refused("prx_unsupported", "prx_unsupported"),
         PrxError::Unavailable | PrxError::Timeout => refused("prx_unavailable", "prx_unavailable"),
         _ => crate::prx_owner::rejected(error),
