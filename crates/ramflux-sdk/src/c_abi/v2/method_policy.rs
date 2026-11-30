@@ -310,6 +310,10 @@ policies! {
     "username.resolve" => ("username", false, true, false, false),
     "username.contact.add" => ("username", true, true, false, false),
     "profile.update" => ("profile", true, true, false, false),
+    "profile.avatar.set" => ("profile", true, false, false, false),
+    "profile.avatar.remove" => ("profile", false, false, false, false),
+    "profile.avatar.get" => ("profile", false, true, false, false),
+    "contact.avatar.get" => ("contact", false, true, false, false),
 }
 
 // Search and daemon shutdown stay unavailable. Username methods and the
@@ -348,9 +352,9 @@ pub(super) const CONTACT_VERIFY_CAS_RESPONSE_TYPE: &str =
     "ramflux.message.v1.ContactSafetyVerifyResult";
 /// blake3 of the generated message descriptor set.
 pub(super) const CONTACT_VERIFY_CAS_DESCRIPTOR: &str =
-    "296ab9f5bcaa4dc6b5ca2811ae8baecf3e438c83eca8f9003a53b9504bb5eeb7";
+    "5eb1832c8daa94136f65d27f3ebec8c27e706440b9d0ad95d82d7b599816ff6c";
 /// Immutable product commit whose tree contains this CAS policy and descriptor.
-pub(super) const CONTACT_VERIFY_CAS_PRODUCT_PIN: &str = "145f72659f42f580b84627407e7d3dd5619716c3";
+pub(super) const CONTACT_VERIFY_CAS_PRODUCT_PIN: &str = "a45c9acf4ee34f070f07eae14c214c242e49bd97";
 
 pub(super) fn loaded_cas_descriptor_matches(descriptor_hex: &str) -> bool {
     let mut rows = METHOD_POLICIES.iter().filter(|row| row.name == "contact.verify");
@@ -366,7 +370,7 @@ pub(super) fn loaded_cas_descriptor_matches(descriptor_hex: &str) -> bool {
         && CONTACT_VERIFY_CAS_CONTRACT == "CONTACT-VERIFY-CAS-01"
         && CONTACT_VERIFY_CAS_REQUEST_TYPE == "ramflux.message.v1.ContactSafetyVerifyRequest"
         && CONTACT_VERIFY_CAS_RESPONSE_TYPE == "ramflux.message.v1.ContactSafetyVerifyResult"
-        && CONTACT_VERIFY_CAS_PRODUCT_PIN == "145f72659f42f580b84627407e7d3dd5619716c3"
+        && CONTACT_VERIFY_CAS_PRODUCT_PIN == "a45c9acf4ee34f070f07eae14c214c242e49bd97"
 }
 
 #[cfg(test)]

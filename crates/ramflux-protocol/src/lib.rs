@@ -159,6 +159,7 @@ pub use wake_v2::{
     wake_request_digest, wake_signing_bytes,
 };
 
+pub mod avatar;
 pub mod device_label;
 mod identity_name;
 mod identity_profile;

@@ -33,6 +33,7 @@ fn payload_operation_and_tag(payload: &g::control::Payload) -> (u32, u32) {
         g::control::Payload::OwnMessageCopy(_) => (15, 30),
         g::control::Payload::OwnLayerRenewal(_) => (18, 34),
         g::control::Payload::OwnDeviceLabel(_) => (20, 35),
+        g::control::Payload::Avatar(_) => (21, 36),
         g::control::Payload::Friend(_) => (16, 31),
         g::control::Payload::AgentSync(_) => (17, 32),
         g::control::Payload::BlockSync(_) => (19, 33),
@@ -75,6 +76,15 @@ pub fn validate_control_operation(control: &g::Control) -> Result<(), SdkError> 
 /// Bounded shape of an own-layer renewal request; the primary authenticates its content on receipt.
 /// # Errors
 /// Refuses a missing primary or an empty or oversized declaration.
+fn validate_avatar_author(body: &g::AvatarAuthor) -> Result<(), SdkError> {
+    if body.signed_record_json.is_empty()
+        || body.signed_record_json.len() > ramflux_protocol::avatar::MAX_SIGNED_RECORD_BYTES
+    {
+        return Err(refused("avatar author record must be one bounded signed record"));
+    }
+    Ok(())
+}
+
 fn validate_own_device_label(body: &g::OwnDeviceLabel) -> Result<(), SdkError> {
     if body.signed_record_json.is_empty()
         || body.signed_record_json.len() > ramflux_protocol::device_label::MAX_SIGNED_RECORD_BYTES
@@ -140,6 +150,7 @@ pub fn validate_control_native(control: &g::Control) -> Result<(), SdkError> {
         Some(g::control::Payload::Friend(body)) => validate_friend(body),
         Some(g::control::Payload::AgentSync(body)) => validate_agent_sync(body),
         Some(g::control::Payload::BlockSync(body)) => validate_block_sync(body),
+        Some(g::control::Payload::Avatar(body)) => validate_avatar_author(body),
         None => Err(operation_mismatch()),
     }
 }

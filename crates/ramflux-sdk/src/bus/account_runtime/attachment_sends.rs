@@ -98,6 +98,12 @@ struct Parked {
     upload: ParkedUpload,
 }
 
+/// A send whose worker has been joined for a lock. Resume or unlock runs the same operation.
+struct Held {
+    command: AccountCommand,
+    reply: Reply,
+}
+
 /// What the loop must serve next.
 pub(super) enum Event {
     Call(JournalCall),
@@ -110,6 +116,10 @@ pub(super) struct AttachmentSends {
     parked: BTreeMap<String, Parked>,
     resumed: BTreeSet<String>,
     imports: BTreeMap<String, ParkedImport>,
+    /// Workers joined for a lock. Not running. Suspend keeps its own map.
+    held: BTreeMap<String, Held>,
+    /// Set by a lock drain. Unlock clears it. A suspend does not use this flag.
+    lifecycle_hold: bool,
     #[cfg(feature = "c-abi")]
     suspending: bool,
     #[cfg(feature = "c-abi")]
@@ -125,10 +135,51 @@ pub(super) struct AttachmentSends {
 
 impl AttachmentSends {
     pub(super) fn contains(&self, operation: &str) -> bool {
-        let found = self.parked.contains_key(operation);
+        let found = self.parked.contains_key(operation) || self.held.contains_key(operation);
         #[cfg(feature = "c-abi")]
         let found = found || self.suspended.contains_key(operation);
         found
+    }
+
+    pub(super) fn clear_lifecycle_hold(&mut self) {
+        self.lifecycle_hold = false;
+    }
+
+    pub(super) fn lifecycle_hold(&self) -> bool {
+        self.lifecycle_hold
+    }
+
+    pub(super) fn held_operations(&self) -> Vec<String> {
+        self.held.keys().cloned().collect()
+    }
+
+    /// Prepares named by a held send, in body order.
+    pub(super) fn held_prepares(&self, operation: &str) -> Vec<String> {
+        self.held
+            .get(operation)
+            .map(|held| prepares_of(&held.command).into_iter().map(str::to_owned).collect())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn keep(&mut self, operation: String, command: AccountCommand, reply: Reply) {
+        self.held.insert(operation, Held { command, reply });
+    }
+
+    pub(super) fn take_held(&mut self, operation: &str) -> Option<(AccountCommand, Reply)> {
+        let held = self.held.remove(operation)?;
+        let Held { mut command, reply } = held;
+        command.reply = None;
+        Some((command, reply))
+    }
+
+    /// Answers every held waiter. Sign-out and process shutdown use this.
+    pub(super) fn abandon(&mut self, stopped: fn() -> SdkError) {
+        self.lifecycle_hold = false;
+        for operation in self.held_operations() {
+            if let Some((_, reply)) = self.take_held(&operation) {
+                let _ = reply.send(Err(stopped()));
+            }
+        }
     }
 
     pub(super) fn active(&self) -> bool {
@@ -242,13 +293,19 @@ impl AttachmentSends {
         Poll::Pending
     }
 
-    /// Stops every download worker at shutdown and serves their journal calls until each stops,
-    /// within the drain deadline. Imports left behind stay Pending in the journal.
-    pub(super) async fn drain_imports(&mut self, account: Option<&LocalBusAccountState>) {
+    /// Stops every download worker and serves their journal calls until each stops.
+    ///
+    /// # Errors
+    /// Returns `transfer_stop_pending` when an import is still running at `deadline`. The import
+    /// id stays, so the timeout has not released it.
+    pub(super) async fn drain_imports(
+        &mut self,
+        account: Option<&LocalBusAccountState>,
+        deadline: Instant,
+    ) -> Result<(), SdkError> {
         for import in self.imports.values() {
             import.stop.store(true, Ordering::Release);
         }
-        let deadline = Instant::now() + DRAIN_DEADLINE;
         while !self.imports.is_empty() {
             match tokio::time::timeout_at(deadline, poll_fn(|cx| self.poll_imports(cx))).await {
                 Ok(Event::Call(call)) => {
@@ -260,41 +317,56 @@ impl AttachmentSends {
                 Ok(Event::Finished(_)) | Err(_) => break,
             }
         }
-        self.imports.clear();
+        if self.imports.is_empty() { Ok(()) } else { Err(still_running()) }
     }
 
-    /// Pauses the uploads of the named prepares (or of every parked send, when `only` is None),
-    /// serves their journal calls until each worker stops, and resolves their waiters with
-    /// `stopped`. The operations stay Pending, so a later same-operation send resumes them.
+    /// Stops parked uploads and serves their journal calls until each worker stops.
+    ///
+    /// # Errors
+    /// Returns `transfer_stop_pending` when a worker is still running at the deadline. The parked
+    /// entry stays, so the timeout has not released the prepare.
     pub(super) async fn drain(
         &mut self,
         account_id: &str,
         account: Option<&LocalBusAccountState>,
-        only: Option<&str>,
+        scope: DrainScope<'_>,
         stopped: fn() -> SdkError,
-    ) {
+    ) -> Result<(), SdkError> {
+        self.drain_until(account_id, account, scope, stopped, Instant::now() + DRAIN_DEADLINE).await
+    }
+
+    async fn drain_until(
+        &mut self,
+        account_id: &str,
+        account: Option<&LocalBusAccountState>,
+        scope: DrainScope<'_>,
+        stopped: fn() -> SdkError,
+        deadline: Instant,
+    ) -> Result<(), SdkError> {
+        let hold = matches!(scope, DrainScope::Hold);
+        let prepare = match scope {
+            DrainScope::Cancel(prepare) => Some(prepare),
+            DrainScope::Join | DrainScope::Hold => None,
+        };
         #[cfg(feature = "c-abi")]
-        self.discard_suspended(only);
-        if only.is_none() {
-            self.drain_imports(account).await;
+        self.discard_suspended(prepare);
+        if hold {
+            self.lifecycle_hold = true;
         }
-        let targets: Vec<String> = self
-            .parked
-            .iter()
-            .filter(|(operation, parked)| {
-                only.is_none_or(|prepare| {
-                    operation.as_str() == prepare || prepares_of(&parked.command).contains(&prepare)
-                })
-            })
-            .map(|(operation, _)| operation.clone())
-            .collect();
-        if targets.is_empty() {
-            return;
-        }
-        // A lock or suspend drain is durable: a replay after restart starts paused.
-        if only.is_none()
-            && let Some(account) = account
+        if prepare.is_none()
+            && let Err(error) = self.drain_imports(account, deadline).await
         {
+            if hold {
+                self.lifecycle_hold = false;
+            }
+            return Err(error);
+        }
+        let targets = self.targets_of(prepare);
+        if targets.is_empty() {
+            return Ok(());
+        }
+        // A lock records a lifecycle hold. It does not set the owner's pause.
+        if hold && let Some(account) = account {
             for operation in &targets {
                 let _ = super::super::dispatch::conversation_send::record_paused(
                     &account.client,
@@ -303,27 +375,10 @@ impl AttachmentSends {
                 );
             }
         }
-        // A cancel stops its uploads outright: a paused worker waits in `gate`, which only returns
-        // once its registry entry is gone, so the entry goes now and the worker ends at once.
-        let cancelling = only.is_some();
-        if cancelling {
-            for operation in &targets {
-                if let Some(parked) = self.parked.get(operation) {
-                    for prepare in prepares_of(&parked.command) {
-                        transfer::forget(account_id, prepare);
-                    }
-                }
-            }
-        }
-        let deadline = Instant::now() + DRAIN_DEADLINE;
+        self.signal_targets(account_id, &targets, prepare.is_some());
         while targets.iter().any(|operation| self.parked.contains_key(operation)) {
-            for operation in &targets {
-                if let Some(parked) = self.parked.get(operation).filter(|_| !cancelling) {
-                    for prepare in prepares_of(&parked.command) {
-                        // A worker not yet in the transfer registry is paused on the next pass.
-                        let _ = transfer::set_paused(account_id, prepare, true);
-                    }
-                }
+            if prepare.is_none() {
+                self.signal_targets(account_id, &targets, false);
             }
             match tokio::time::timeout_at(deadline, self.next()).await {
                 Ok(Event::Call(call)) => {
@@ -335,21 +390,84 @@ impl AttachmentSends {
                     if targets.contains(&operation)
                         && let Some(parked) = self.parked.remove(&operation)
                     {
-                        let _ = parked.reply.send(Err(stopped()));
+                        self.finish_stopped(operation, parked, hold, stopped);
                     }
                 }
                 Ok(Event::ImportDone(import_id)) => self.finish_import(&import_id),
-                // Past the deadline the dropped journal queues make each worker's next call
-                // fail, so it stops at its next slice boundary.
                 Err(_) => break,
             }
         }
+        // Cancel still drops a worker that missed the deadline. A lock must not: the entry still
+        // owns the prepare, and a replacement must not register over it.
+        if prepare.is_some() {
+            for operation in targets {
+                if let Some(parked) = self.parked.remove(&operation) {
+                    let _ = parked.reply.send(Err(stopped()));
+                }
+            }
+            return Ok(());
+        }
+        if targets.iter().any(|operation| self.parked.contains_key(operation)) {
+            if hold {
+                self.lifecycle_hold = false;
+            }
+            return Err(still_running());
+        }
+        Ok(())
+    }
+
+    fn targets_of(&self, prepare: Option<&str>) -> Vec<String> {
+        self.parked
+            .iter()
+            .filter(|(operation, parked)| {
+                prepare.is_none_or(|id| {
+                    operation.as_str() == id || prepares_of(&parked.command).contains(&id)
+                })
+            })
+            .map(|(operation, _)| operation.clone())
+            .collect()
+    }
+
+    fn signal_targets(&self, account_id: &str, targets: &[String], cancel: bool) {
         for operation in targets {
-            if let Some(parked) = self.parked.remove(&operation) {
-                let _ = parked.reply.send(Err(stopped()));
+            let Some(parked) = self.parked.get(operation) else { continue };
+            for prepare in prepares_of(&parked.command) {
+                if cancel {
+                    transfer::forget(account_id, prepare);
+                } else {
+                    transfer::request_stop(account_id, prepare);
+                }
             }
         }
     }
+
+    fn finish_stopped(
+        &mut self,
+        operation: String,
+        parked: Parked,
+        hold: bool,
+        stopped: fn() -> SdkError,
+    ) {
+        if hold {
+            self.held.insert(operation, Held { command: parked.command, reply: parked.reply });
+            return;
+        }
+        let _ = parked.reply.send(Err(stopped()));
+    }
+}
+
+/// How a drain treats the waiters of the workers it stops.
+pub(super) enum DrainScope<'a> {
+    /// One prepare is cancelled. A timeout still drops that prepare.
+    Cancel(&'a str),
+    /// Every transfer stops and its waiter is answered. A timeout leaves it running.
+    Join,
+    /// Every transfer stops and the same command is kept for unlock.
+    Hold,
+}
+
+fn still_running() -> SdkError {
+    SdkError::LocalBus("transfer_stop_pending".into())
 }
 
 #[cfg(feature = "c-abi")]
@@ -645,4 +763,90 @@ fn prepares_of(command: &AccountCommand) -> Vec<&str> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    fn command(prepare: &str) -> AccountCommand {
+        let (outbound, _rx) = tokio::sync::mpsc::channel(1);
+        AccountCommand {
+            admission: None,
+            private: None,
+            request: crate::LocalBusFrame::request(
+                "op-1",
+                Some("acct".into()),
+                "attachment",
+                "conversation.send",
+                serde_json::json!({"prepares":[{"prepare_id": prepare}]}),
+            ),
+            connection_id: 1,
+            topics: BTreeSet::new(),
+            attended: true,
+            nodes: None,
+            outbound: outbound.into(),
+            reply: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_upload_keeps_its_operation_until_the_worker_joins() {
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let worker = tokio::task::spawn_blocking(move || {
+            let _ = release_rx.recv();
+        });
+        let (_calls_tx, calls) = tokio::sync::mpsc::channel(1);
+        let (reply, _waiting) = oneshot::channel();
+        let mut sends = AttachmentSends::default();
+        sends.park("op-1".into(), command("prep-1"), reply, ParkedUpload { calls, worker });
+        let due = Instant::now().checked_sub(Duration::from_millis(1)).unwrap_or_else(Instant::now);
+        let stalled =
+            sends.drain_until("acct", None, DrainScope::Hold, shutdown_draining, due).await;
+        assert!(stalled.is_err(), "a drain that does not join reports the worker still running");
+        assert!(sends.parked.contains_key("op-1"), "the stalled upload is not dropped");
+        assert!(!sends.lifecycle_hold(), "a timed-out lock does not keep the hold");
+        release_tx.send(()).expect("test: release the worker");
+        sends
+            .drain_until(
+                "acct",
+                None,
+                DrainScope::Hold,
+                shutdown_draining,
+                Instant::now() + Duration::from_secs(2),
+            )
+            .await
+            .expect("test: the worker joins");
+        assert_eq!(sends.held_prepares("op-1"), vec!["prep-1".to_string()]);
+        sends.clear_lifecycle_hold();
+        let (resumed, _reply) = sends.take_held("op-1").expect("test: the same send is held");
+        assert_eq!(prepares_of(&resumed), ["prep-1"]);
+        assert!(!sends.lifecycle_hold());
+    }
+
+    #[tokio::test]
+    async fn stalled_import_keeps_its_id_until_the_worker_joins() {
+        let (done_tx, done) = oneshot::channel();
+        let (_calls_tx, calls) = tokio::sync::mpsc::channel(1);
+        let mut sends = AttachmentSends::default();
+        sends.park_import(ParkedImport {
+            import_id: "imp-1".into(),
+            calls,
+            done,
+            stop: Arc::new(AtomicBool::new(false)),
+            #[cfg(feature = "c-abi")]
+            resume: ImportResume { ready: Box::new(|_| true), run: Box::new(|_| Ok(())) },
+        });
+        let stalled = sends.drain_imports(None, Instant::now() + Duration::from_millis(30)).await;
+        assert!(stalled.is_err(), "suspend does not succeed while the import is running");
+        assert!(sends.imports.contains_key("imp-1"), "the import id stays");
+        drop(done_tx);
+        sends
+            .drain_imports(None, Instant::now() + Duration::from_secs(2))
+            .await
+            .expect("test: the import joins");
+        assert!(!sends.imports.contains_key("imp-1"));
+    }
 }

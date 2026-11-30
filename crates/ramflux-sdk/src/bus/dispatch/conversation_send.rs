@@ -80,11 +80,11 @@ async fn send_content(
     }
     let ids: Vec<String> = intent.prepares.iter().map(|item| item.prepare_id.clone()).collect();
     record_phase(&account.client, operation, send_journal::SendPhase::Preparing)?;
-    if take_paused(&account.client, operation)? {
-        // A drain paused this upload before a restart: it stays paused until the owner resumes.
-        for prepare in &ids {
-            crate::attachment_send::transfer::set_paused(account_id, prepare, true)?;
-        }
+    // A lock or suspend hold is released on the next admission of this operation. A user pause
+    // is not: the worker stays released until `attachment.transfer.resume`.
+    let _ = take_paused(&account.client, operation)?;
+    if user_pause_blocks(&account.client, account_id, &ids)? {
+        return Err(super::super::account_runtime::attachment_sends::shutdown_draining());
     }
     let outcome = super::attachment_prepare::publish_prepares(
         account,
@@ -501,6 +501,72 @@ pub(in crate::bus) fn record_phase(
     .map(|_| ())
 }
 
+/// True when the owner pause still holds. A resume mark clears the durable row first.
+pub(in crate::bus) fn user_pause_blocks(
+    client: &RamfluxClient,
+    account_id: &str,
+    prepares: &[String],
+) -> Result<bool, SdkError> {
+    for prepare in prepares {
+        if crate::attachment_send::transfer::user_pause_held(account_id, prepare) {
+            return Ok(true);
+        }
+        if crate::attachment_send::transfer::take_user_pause_resume(account_id, prepare) {
+            set_user_pause(client, prepare, false)?;
+        }
+    }
+    user_paused_prepare(client, prepares)
+}
+
+/// Writes the owner pause for prepares whose worker has already been released.
+pub(in crate::bus) fn persist_user_pauses(
+    client: &RamfluxClient,
+    account_id: &str,
+    prepares: &[String],
+) -> Result<bool, SdkError> {
+    let mut paused = false;
+    for prepare in prepares {
+        if crate::attachment_send::transfer::user_pause_held(account_id, prepare) {
+            set_user_pause(client, prepare, true)?;
+            paused = true;
+        }
+    }
+    Ok(paused)
+}
+
+/// True when any prepare of this send was paused by the owner.
+pub(in crate::bus) fn user_paused_prepare(
+    client: &RamfluxClient,
+    prepares: &[String],
+) -> Result<bool, SdkError> {
+    let db = client.account_db()?;
+    for prepare in prepares {
+        if db
+            .load_actor_state::<send_journal::UserPause>(&send_journal::user_pause_key(prepare))?
+            .is_some_and(|row| row.paused)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Records or clears the owner's pause for one prepare. Independent of a lock or suspend hold.
+pub(in crate::bus) fn set_user_pause(
+    client: &RamfluxClient,
+    prepare: &str,
+    paused: bool,
+) -> Result<(), SdkError> {
+    let db = client.account_db()?;
+    let key = send_journal::user_pause_key(prepare);
+    if paused {
+        db.persist_actor_state(&key, &send_journal::UserPause { paused: true })?;
+    } else {
+        db.remove_actor_state(&key)?;
+    }
+    Ok(())
+}
+
 /// Persists whether a lock or suspend drain stopped this operation's upload.
 pub(in crate::bus) fn record_paused(
     client: &RamfluxClient,
@@ -514,7 +580,8 @@ pub(in crate::bus) fn record_paused(
     .map(|_| ())
 }
 
-/// Reads and clears the persisted drain pause. The replay that follows starts paused.
+/// Reads and clears a lock or suspend hold. The admission that follows runs the upload again
+/// unless a user pause is still set.
 fn take_paused(client: &RamfluxClient, operation: &str) -> Result<bool, SdkError> {
     update_record(client, operation, |record| {
         let was = record.paused;

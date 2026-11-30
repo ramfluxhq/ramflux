@@ -43,8 +43,8 @@ pub(crate) struct SendRecord {
     pub(crate) completed_at: Option<i64>,
     #[serde(default)]
     pub(crate) phase: SendPhase,
-    /// Set when a lock or suspend drain stopped the upload. A replay starts paused and uploads
-    /// nothing until the owner resumes it.
+    /// Lock or suspend hold. Cleared when that lifecycle ends, so the same operation runs again.
+    /// An owner pause is a separate `UserPause` row and is not cleared here.
     #[serde(default)]
     pub(crate) paused: bool,
     /// The caller's operation id, kept only while the private intent is stored.
@@ -184,6 +184,20 @@ pub(crate) fn retire_intent(
     })
 }
 
+/// Durable owner pause for one prepare. Separate from [`SendRecord::paused`].
+#[derive(Serialize, Deserialize)]
+pub(crate) struct UserPause {
+    pub(crate) paused: bool,
+}
+
+/// Actor-state key for one prepare's owner pause.
+pub(crate) fn user_pause_key(prepare: &str) -> String {
+    format!(
+        "transfer-user-pause/{}",
+        ramflux_crypto::blake3_256_base64url("ramflux.transfer.user_pause.v1", prepare.as_bytes())
+    )
+}
+
 /// Moves the record to `next` if that is forward progress. A replay that re-runs an earlier
 /// stage never rewinds the record.
 pub(crate) fn advance(record: &mut SendRecord, next: SendPhase) {
@@ -201,4 +215,21 @@ pub(crate) fn key(operation: &str) -> String {
             operation.as_bytes()
         )
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_pause_key_is_not_the_send_record() {
+        let send = key("operation-1");
+        let pause = user_pause_key("prepare-1");
+        assert!(send.starts_with("conversation-send/"), "the send receipt keeps its namespace");
+        assert!(pause.starts_with("transfer-user-pause/"), "an owner pause is its own row");
+        assert_ne!(send, pause);
+        assert_eq!(pause, user_pause_key("prepare-1"), "the pause key is stable");
+        let record = SendRecord::admitted("fp".into(), 1);
+        assert!(!record.paused, "a new receipt is not a lifecycle hold");
+    }
 }
