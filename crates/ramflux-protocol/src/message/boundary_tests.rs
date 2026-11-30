@@ -32,10 +32,10 @@ fn every_interleaved_oneof_has_a_field_order_encoder() -> TestResult {
     let pool = descriptors()?;
     assert_eq!(
         pool.all_messages().filter(|message| !message.is_map_entry()).count(),
-        259,
-        "v3 descriptor message inventory (BlockDecision, BlockDecisionSync, OwnDeviceLabel)"
+        260,
+        "v3 descriptor message inventory (BlockDecision, BlockDecisionSync, OwnDeviceLabel, AvatarAuthor)"
     );
-    assert_eq!(pool.all_messages().count(), 260, "v3 descriptor inventory includes the map entry");
+    assert_eq!(pool.all_messages().count(), 261, "v3 descriptor inventory includes the map entry");
     let mut interleaved = Vec::new();
     for message in pool.all_messages() {
         for choice in message.oneofs().filter(|choice| !choice.is_synthetic()) {
