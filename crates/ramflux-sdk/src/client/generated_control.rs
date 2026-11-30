@@ -69,8 +69,7 @@ pub fn validate_control_operation(control: &g::Control) -> Result<(), SdkError> 
 pub(crate) fn requires_control_binding(operation: i32) -> bool {
     (1..=17).contains(&operation)
         || u32::try_from(operation)
-            .ok()
-            .is_some_and(|operation| CONTROLS.iter().any(|binding| binding.operation == operation))
+            .is_ok_and(|operation| CONTROLS.iter().any(|binding| binding.operation == operation))
 }
 
 /// Native payload checks that proto optionality does not encode.
