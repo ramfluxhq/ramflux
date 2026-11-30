@@ -53,17 +53,7 @@ fn body_of(action: GroupAction) -> Result<(String, &'static str, Value), RfError
         GroupAction::Members(GroupPage { group, cursor, limit }) => {
             scoped(group, "group.members", json!({ "cursor": cursor, "limit": limit }))
         }
-        GroupAction::Invite(invite) => match invite.action {
-            InviteAction::Create(InviteCreate { group, max_uses, ttl_s }) => scoped(
-                group,
-                "group.invite.create",
-                json!({ "max_uses": max_uses, "ttl_s": ttl_s }),
-            ),
-            InviteAction::Revoke(InviteRevoke { group, invite_id }) => {
-                scoped(group, "group.invite.revoke", json!({ "invite_id": invite_id }))
-            }
-            InviteAction::List(group) => scoped(group, "group.invite.list", json!({})),
-        },
+        GroupAction::Invite(invite) => invite_body(invite.action),
         GroupAction::Join(GroupJoin { account, link, pending }) => {
             if pending.is_some() {
                 (account, "group.join.pending", json!({}))
@@ -162,4 +152,16 @@ fn scoped(
         object.insert("group_id".to_owned(), json!(group.group_id));
     }
     (group.account, method, extra)
+}
+
+fn invite_body(action: InviteAction) -> (String, &'static str, Value) {
+    match action {
+        InviteAction::Create(InviteCreate { group, max_uses, ttl_s }) => {
+            scoped(group, "group.invite.create", json!({ "max_uses": max_uses, "ttl_s": ttl_s }))
+        }
+        InviteAction::Revoke(InviteRevoke { group, invite_id }) => {
+            scoped(group, "group.invite.revoke", json!({ "invite_id": invite_id }))
+        }
+        InviteAction::List(group) => scoped(group, "group.invite.list", json!({})),
+    }
 }

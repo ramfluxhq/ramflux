@@ -159,7 +159,7 @@ pub(crate) struct GroupSend {
     pub(crate) text: Option<String>,
     #[arg(long)]
     pub(crate) card_json: Option<String>,
-    /// Generated MediaRef JSON for already sealed, locally owned group files.
+    /// Generated `MediaRef` JSON for already sealed, locally owned group files.
     #[arg(long, requires = "operation_id", conflicts_with_all = ["prepare", "attach", "card_json"])]
     pub(crate) media: Option<String>,
     /// Stream this file through the shared attachment prepare pipeline.
