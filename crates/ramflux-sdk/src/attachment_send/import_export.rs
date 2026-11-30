@@ -3,23 +3,23 @@
 
 //! Export of a verified download to a caller-chosen path. Only whole, verified plaintext is
 //! copied, and only after the worker has marked the import ready. The copy goes to an exclusive
-//! temporary file in the destination directory, is fsynced, and is published with a hard link,
-//! which refuses to replace an existing name. The temporary name is removed on every path.
+//! temporary file in the destination directory, is fsynced, and is published with an exclusive
+//! rename, which refuses to replace an existing name. The temporary name is removed on every path.
 
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read as _, Write as _};
+use std::io::{ErrorKind, Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 
-use super::codes::{CODE_PATH_REFUSED, CODE_SEAL_FAILED, Refusal};
+use super::codes::{CODE_ALREADY_EXISTS, CODE_PATH_REFUSED, CODE_SEAL_FAILED, Refusal};
 use crate::SdkError;
 
 const COPY_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Copies exactly `length` bytes of `source` to `dest`, refusing when `dest` already exists.
 /// # Errors
-/// Returns `path_refused` for a relative, traversing, symlinked or already existing destination,
-/// and `seal_failed` when the copy or its durable publish fails.
+/// Returns `already_exists` for an existing destination, `path_refused` for an invalid path or
+/// refused rename, and `seal_failed` when the copy or directory sync fails.
 pub(crate) fn publish(
     source: &Path,
     length: u64,
@@ -29,18 +29,23 @@ pub(crate) fn publish(
     let parent = destination_parent(dest)?;
     let name = dest.file_name().ok_or(Refusal::new(CODE_PATH_REFUSED))?;
     if fs::symlink_metadata(dest).is_ok() {
-        return Err(Refusal::new(CODE_PATH_REFUSED).into());
+        return Err(Refusal::new(CODE_ALREADY_EXISTS).into());
     }
     let temp = parent.join(format!(".{}.rf-export-{}.tmp", name.to_string_lossy(), nonce()?));
     let result = copy_exact(source, &temp, length, authorize).and_then(|()| {
         authorize()?;
-        fs::hard_link(&temp, dest).map_err(|_| Refusal::new(CODE_PATH_REFUSED).into())
+        crate::platform::fs::rename_no_replace(&temp, dest).map_err(|error| {
+            Refusal::new(if error.kind() == ErrorKind::AlreadyExists {
+                CODE_ALREADY_EXISTS
+            } else {
+                CODE_PATH_REFUSED
+            })
+            .into()
+        })
     });
     let _ = fs::remove_file(&temp);
     result?;
-    File::open(&parent)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|_| Refusal::new(CODE_SEAL_FAILED).into())
+    crate::platform::fs::sync_path(&parent).map_err(|_| Refusal::new(CODE_SEAL_FAILED).into())
 }
 
 /// The destination's directory: absolute, free of `..` and `.` components, and every ancestor a

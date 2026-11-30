@@ -63,6 +63,10 @@ pub enum PrxError {
     /// The PRX build does not advertise the route's capability token.
     #[error("PRX does not advertise {token}")]
     Unsupported { token: String, available_but_off: bool },
+    /// `409 agent_referenced`: configured agents still name this agent as `parent`.
+    /// `referrers` are PRX names, sorted as PRX sent them.
+    #[error("PRX refused the purge because other agents still name this parent")]
+    AgentReferenced { referrers: Vec<String> },
 }
 
 /// Why the PRX turn runtime is not ready. `Unknown` keeps a reason this client does not know yet.
@@ -142,6 +146,8 @@ pub enum ApiCode {
     /// `400 model_capabilities_unknown`: the model is outside the catalog and is
     /// not declared. Nothing was written.
     ModelCapabilitiesUnknown,
+    /// `400 agent_parent_invalid`: the parent is not a top-level configured agent.
+    AgentParentInvalid,
     Unknown(String),
 }
 
@@ -187,6 +193,7 @@ impl ApiCode {
             "xin_task_unknown" => Self::XinTaskUnknown,
             "xin_goal_unknown" => Self::XinGoalUnknown,
             "model_capabilities_unknown" => Self::ModelCapabilitiesUnknown,
+            "agent_parent_invalid" => Self::AgentParentInvalid,
             other => Self::Unknown(other.to_owned()),
         }
     }
@@ -252,6 +259,9 @@ struct CodedBody {
     /// Present on `incarnation_mismatch`.
     #[serde(default, deserialize_with = "present")]
     current_incarnation: Option<String>,
+    /// Present on `agent_referenced`. Names, not secrets.
+    #[serde(default)]
+    referrers: Vec<String>,
 }
 
 /// Builds the rate-limit error for an HTTP 429. The body's `error.retry_after_ms` wins; the
@@ -284,6 +294,9 @@ pub fn limit_or_rate(header_seconds: Option<u64>, body: &[u8]) -> PrxError {
 /// Decodes a non-2xx body. A body that is not the coded shape is a contract violation.
 pub(crate) fn decode_api_error(status: u16, body: &[u8]) -> PrxError {
     match decode_ok::<CodedTop>(body) {
+        Ok(top) if top.error.code == "agent_referenced" => {
+            PrxError::AgentReferenced { referrers: top.error.referrers }
+        }
         Ok(top) if top.error.code == "provider_not_ready" => match top.error.reason {
             Some(reason) => {
                 PrxError::ProviderNotReady { status, reason: NotReadyReason::from_wire(&reason) }

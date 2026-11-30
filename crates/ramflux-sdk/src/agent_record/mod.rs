@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 mod apply;
 pub(crate) mod config;
 mod edit;
+mod hierarchy;
 mod policy;
 mod store;
 #[cfg(test)]
@@ -25,6 +26,10 @@ pub(crate) use apply::{apply_metadata, metadata_of};
 #[cfg(test)]
 pub(crate) use edit::seed_for_test;
 pub(crate) use edit::{edit_record, record_completed, retire};
+pub(crate) use hierarchy::{
+    LinkCheck, check_link, children_of, normalize_parent, parent_invalid, referenced, stamp,
+    unavailable,
+};
 pub(crate) use policy::{check_access, check_persona};
 pub(crate) use store::{AgentRecordStore, Changes, parse_cursor};
 
@@ -96,6 +101,9 @@ pub(crate) struct StoredAgentRecord {
     /// Change sequence of the last write of this record (AGENT-IDENTITY-01 E4, `agent.watch`). Set by
     /// `AgentRecordStore::save`; strictly increasing across the records of one owner.
     pub(crate) change_seq: u64,
+    /// Rf agent id of the parent. Absent is top-level. A file without the field stays top-level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) parent: Option<String>,
     /// The desktop's mirror of the PRX config (AGENT-MGMT-01A); PRX owns the real one. Every
     /// field is absent until it is known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -132,5 +140,11 @@ pub(crate) fn check_record(record: &StoredAgentRecord) -> Result<(), SdkError> {
         .map_err(|_| SdkError::CustodySetupInvalid)?;
     check_persona(&record.persona)?;
     check_access(&record.access)?;
+    if let Some(parent) = &record.parent {
+        crate::custody::valid_id(parent).map_err(|_| SdkError::CustodySetupInvalid)?;
+        if parent == &record.agent_anchor {
+            return Err(SdkError::CustodySetupInvalid);
+        }
+    }
     if config::record_config_ok(record) { Ok(()) } else { Err(SdkError::CustodySetupInvalid) }
 }

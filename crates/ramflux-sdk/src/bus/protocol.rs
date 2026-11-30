@@ -50,7 +50,10 @@ pub struct LocalBusConfig {
     pub(crate) test_network_command_gate:
         Option<std::sync::Arc<super::native_account_tests::local_first::NetworkGate>>,
     /// Loopback PRX client. Absent means agent limits, history erase and purge are skipped.
-    pub(crate) prx: Option<std::sync::Arc<ramflux_prx_client::PrxClient>>,
+    pub(crate) prx:
+        tokio::sync::watch::Sender<Option<std::sync::Arc<ramflux_prx_client::PrxClient>>>,
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+    pub(crate) agent_host: Option<crate::prx_host::participant::Settings>,
     /// Fixed when this config is constructed. Not a host-supplied JSON field.
     media_ownership: MediaOwnership,
     pub(crate) media_control: Option<super::media::InProcessMediaControl>,
@@ -1057,7 +1060,9 @@ impl LocalBusConfig {
             test_session_connector: None,
             #[cfg(test)]
             test_network_command_gate: None,
-            prx: None,
+            prx: tokio::sync::watch::channel(None).0,
+            #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+            agent_host: None,
             media_ownership: MediaOwnership::External,
             media_control: None,
         }
@@ -1097,7 +1102,56 @@ impl LocalBusConfig {
         let settings = ramflux_prx_client::ClientConfig::new(base_url, token_file);
         let client = ramflux_prx_client::PrxClient::new(&settings)
             .map_err(|_| crate::SdkError::PrxCall("prx_rejected"))?;
-        self.prx = Some(std::sync::Arc::new(client));
+        let client = std::sync::Arc::new(client);
+        self.prx = tokio::sync::watch::channel(Some(std::sync::Arc::clone(&client))).0;
+        #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+        {
+            self.agent_host =
+                Some(crate::prx_host::participant::Settings::bridge(token_file, client)?);
+        }
+        Ok(self)
+    }
+
+    pub(crate) fn prx_client(&self) -> Option<std::sync::Arc<ramflux_prx_client::PrxClient>> {
+        self.prx.borrow().clone()
+    }
+
+    /// Set the trusted participant executable after attaching PRX. No bus input can choose it.
+    /// # Errors
+    /// Refuses an empty path or missing PRX configuration.
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+    pub fn with_agent_host_binary(mut self, binary: PathBuf) -> Result<Self, crate::SdkError> {
+        if binary.as_os_str().is_empty() {
+            return Err(crate::prx_host::refused("field_invalid", "host binary"));
+        }
+        self.agent_host
+            .as_mut()
+            .ok_or_else(|| crate::prx_host::refused("prx_unconfigured", "host"))?
+            .binary = binary;
+        Ok(self)
+    }
+
+    /// Select the bootstrap-provided bridge socket for one hosted agent account.
+    /// # Errors
+    /// Refuses an invalid account, empty socket, over-cap map or missing PRX configuration.
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+    pub fn with_agent_host_bridge(
+        mut self,
+        account: &str,
+        socket: PathBuf,
+    ) -> Result<Self, crate::SdkError> {
+        crate::custody::valid_id(account)?;
+        let settings = self
+            .agent_host
+            .as_mut()
+            .ok_or_else(|| crate::prx_host::refused("prx_unconfigured", "host"))?;
+        if !socket.is_absolute()
+            || (!settings.bridge_sockets.contains_key(account)
+                && settings.bridge_sockets.len() >= crate::prx_host::participant::MAX_HOSTS)
+        {
+            return Err(crate::prx_host::refused("field_invalid", "bridge socket"));
+        }
+        settings.bridge_sockets.insert(account.to_owned(), socket);
         Ok(self)
     }
 }

@@ -162,6 +162,7 @@ fn build(
         enabled: enabled.unwrap_or(true),
         limits,
         approval_wait_secs: DEFAULT_APPROVAL_WAIT_SECS,
+        parent_name: None,
     })
 }
 
@@ -217,7 +218,7 @@ pub(crate) fn agent_revision(config: &AgentConfig) -> String {
         hasher.update(u64::try_from(text.len()).unwrap_or(u64::MAX).to_be_bytes());
         hasher.update(text.as_bytes());
     };
-    field("rf-agent-revision-v1");
+    field("rf-agent-revision-v2");
     field(&config.provider);
     field(&config.model);
     field(config.prompt.as_deref().map_or("-", |_| "+"));
@@ -233,6 +234,7 @@ pub(crate) fn agent_revision(config: &AgentConfig) -> String {
         (limits.max_concurrent_turns, limits.max_cost_per_day_cents)
     });
     field(&format!("{turns:?}/{cost:?}"));
+    field(config.parent_name.as_deref().unwrap_or(""));
     hasher.finalize().iter().fold(String::with_capacity(64), |mut out, byte| {
         let _ = write!(out, "{byte:02x}");
         out

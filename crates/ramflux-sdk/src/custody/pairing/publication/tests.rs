@@ -12,7 +12,7 @@ use ramflux_crypto::custody::SelfSigningKey;
 use ramflux_node_core::{CustodyPublication, RouterCore, RouterRedbStore};
 use ramflux_protocol::custody::{Device, DeviceRef, Envelope, Publication, object_hash};
 use ramflux_protocol::encode_base64url;
-use ramflux_storage::{AccountDb, AccountDbKey, AccountIndex, HeadRow};
+use ramflux_storage::{AccountDb, HeadRow};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -197,31 +197,21 @@ impl NodeHeadPersist for LossyPersist {
 
 struct Harness {
     id: String,
-    fixture: Fixture,
     db: Mutex<AccountDb>,
+    fixture: Fixture,
     persist: Arc<RouterPersist>,
-    _db_root: tempfile::TempDir,
     _router_root: tempfile::TempDir,
 }
 
 impl Harness {
     async fn open(id: &str) -> TestResult<Self> {
-        let fixture = Fixture::new(id).await?;
-        let db_root = tempfile::tempdir()?;
-        let index = AccountIndex::open(db_root.path())?;
-        index.create_account(id, "principal")?;
-        let key = AccountDbKey::derive(id, b"pair01-p09-journal");
-        let db = Mutex::new(AccountDb::open(&index, id, &key)?);
+        let mut fixture = Fixture::new(id).await?;
+        let db = Mutex::new(
+            fixture.client.active_account_db.take().ok_or("test: selected native writer")?,
+        );
         let router_root = tempfile::tempdir()?;
         let persist = RouterPersist::open(router_root.path())?;
-        Ok(Self {
-            id: id.into(),
-            fixture,
-            db,
-            persist,
-            _db_root: db_root,
-            _router_root: router_root,
-        })
+        Ok(Self { id: id.into(), fixture, db, persist, _router_root: router_root })
     }
 
     fn root(&self) -> &Path {

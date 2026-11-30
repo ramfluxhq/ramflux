@@ -784,7 +784,21 @@ fn is_card_code(name: &str) -> bool {
     )
 }
 
+fn hierarchy_code(name: &str) -> Option<i32> {
+    use RamfluxErrorCode as E;
+    match name {
+        "agent_parent_invalid" => Some(E::InvalidArgument as i32),
+        "agent_hierarchy_unavailable" => Some(E::UnsupportedVersion as i32),
+        "agent_referenced" => Some(E::PermissionDenied as i32),
+        _ => None,
+    }
+}
+
 pub(super) fn error_code(name: &str) -> i32 {
+    hierarchy_code(name).unwrap_or_else(|| status_code(name))
+}
+
+fn status_code(name: &str) -> i32 {
     use RamfluxErrorCode as E;
     match name {
         "InvalidArgument"
