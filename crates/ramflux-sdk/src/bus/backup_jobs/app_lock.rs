@@ -39,15 +39,6 @@ impl BackupJobs {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(super) fn app_job_visible(
-        &self,
-        id: &str,
-        fences: &crate::bus::app_lock_fence::Fences,
-    ) -> Result<bool, SdkError> {
-        self.scoped_job_visible(id, None, fences)
-    }
-
     pub(super) fn job_account(&self, id: &str) -> Result<Option<String>, SdkError> {
         let state = self.state.lock().map_err(|_| super::service::refused("interrupted"))?;
         let row = state.registry.job(id)?;
@@ -85,14 +76,6 @@ impl BackupJobs {
             Some(account) => Ok(!fences.epoch(account)?.blocks_access()),
             None => Ok(!fences.any_locked()?),
         }
-    }
-
-    #[cfg(test)]
-    pub(super) fn app_visible_jobs(
-        &self,
-        fences: &crate::bus::app_lock_fence::Fences,
-    ) -> Result<serde_json::Value, SdkError> {
-        self.scoped_visible_jobs(None, fences)
     }
 
     pub(super) fn scoped_visible_jobs(
