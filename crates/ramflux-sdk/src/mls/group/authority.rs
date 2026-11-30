@@ -72,6 +72,10 @@ pub(super) fn check_entry(
         return Err(host::fail("group_dissolved", "terminal group"));
     }
     super::ban_policy::check_prefix(store, group, entry)?;
+    verify_position(store, group, entry)
+}
+
+fn verify_position(store: &Store, group: &GroupRow, entry: &LogView) -> Result<(), SdkError> {
     verify_head(group, entry)?;
     if entry.seq
         == group.applied_seq.checked_add(1).ok_or_else(|| rejected("apply cursor overflow"))?
@@ -314,7 +318,7 @@ pub(super) fn terminal(
     if header.authority_hash != authority.hash {
         return Err(rejected("terminal authority prefix"));
     }
-    verify_head(group, entry)?;
+    verify_position(parts.store, group, entry)?;
     let pending = parts.store.staging();
     let projected = Parts { mls: parts.mls, store: &pending, root: parts.root.clone() };
     // A failed certificate must not mutate the caller's live projection.
