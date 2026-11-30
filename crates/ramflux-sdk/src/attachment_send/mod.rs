@@ -44,6 +44,7 @@ mod seal_job;
 #[cfg(test)]
 mod section10;
 pub(crate) mod send_journal;
+pub(crate) mod send_reconcile;
 mod store;
 mod targets;
 mod thumbnail;

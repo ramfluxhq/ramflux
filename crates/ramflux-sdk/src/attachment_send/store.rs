@@ -188,7 +188,10 @@ impl Store {
         if row.generation != generation {
             return Err(Refusal::new(CODE_STALE_GENERATION));
         }
-        row.phase = if matches!(row.phase, Phase::Committed | Phase::Granted | Phase::Admitted) {
+        row.phase = if matches!(
+            row.phase,
+            Phase::Committed | Phase::Granted | Phase::Admitted | Phase::Cleaning
+        ) {
             Phase::Cleaning
         } else {
             Phase::Fenced
@@ -603,8 +606,36 @@ impl Store {
     }
 
     pub(super) fn save(&self, row: &Row) -> Result<(), Refusal> {
+        let _guard = self.lock_row(&row.prepare_id)?;
+        if self
+            .dir(&row.prepare_id)
+            .join("meta.json")
+            .try_exists()
+            .map_err(|_| Refusal::new(CODE_SEAL_FAILED))?
+        {
+            let current = self.load(&row.prepare_id)?;
+            if row.generation < current.generation {
+                return Err(Refusal::new(CODE_STALE_GENERATION));
+            }
+            if matches!(current.phase, Phase::Cleaning | Phase::Fenced)
+                && !matches!(row.phase, Phase::Cleaning | Phase::Fenced)
+            {
+                return Err(Refusal::new(CODE_CANCELLED));
+            }
+        }
         let bytes = serde_json::to_vec(row).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
         write_atomic(&self.dir(&row.prepare_id).join("meta.json"), &bytes)
+    }
+
+    /// Serializes local metadata and grant planning only. Never hold this across network I/O.
+    /// # Errors
+    /// Returns `seal_failed` when the lock file cannot be opened or locked.
+    pub(super) fn lock_row(&self, prepare_id: &str) -> Result<File, Refusal> {
+        let file =
+            crate::platform::fs::open_owner_only_no_follow(&self.dir(prepare_id).join("row.lock"))
+                .map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+        crate::platform::fs::lock_exclusive(&file).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+        Ok(file)
     }
 
     fn remember(&self, row: &Row) -> Result<(), Refusal> {
