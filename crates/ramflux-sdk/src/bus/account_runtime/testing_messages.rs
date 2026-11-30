@@ -170,6 +170,9 @@ impl NativeCallAccount {
         content: &g::Message,
     ) -> Result<(String, String), SdkError> {
         self.client.persist_observed_identity_directory_now(&manifest)?;
+        // This no-network consumer fixture starts with an established native conversation.
+        // Cold group establishment is exercised by the ordinary account/session tests.
+        crate::client::mls_test_fixture::install_dm(&self.client, target_client)?;
         let reference = target_client.owned_device_identity()?;
         let mut message = GatewayDirectMessage {
             conversation_id: self.client.generated_direct_conversation_id(&reference)?,
