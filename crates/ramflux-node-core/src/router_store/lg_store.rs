@@ -22,7 +22,6 @@ const ROUTE: Tbl = TableDefinition::new("lg_route_v1");
 const ADMIN: Tbl = TableDefinition::new("lg_admin_v1");
 const WELCOME: Tbl = TableDefinition::new("lg_welcome_v1");
 const BAN: Tbl = TableDefinition::new("lg_ban_v1");
-const ATTACH: Tbl = TableDefinition::new("lg_attach_v1");
 
 /// The tables of the group host.
 #[derive(Clone, Copy, Debug)]
@@ -51,13 +50,10 @@ pub(crate) enum LgTable {
     Admin,
     /// Stored Welcomes.
     Welcome,
-    /// Attachment uploads, completed attachments, their age index and per-group stats (its own key
-    /// space: no commit or entry can name one, and `attach.*` never reads `Blob`).
-    Attach,
 }
 
 impl LgTable {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 12] = [
         Self::Ban,
         Self::Head,
         Self::Log,
@@ -70,7 +66,6 @@ impl LgTable {
         Self::Route,
         Self::Admin,
         Self::Welcome,
-        Self::Attach,
     ];
 
     const fn def(self) -> Tbl {
@@ -87,7 +82,6 @@ impl LgTable {
             Self::Route => ROUTE,
             Self::Admin => ADMIN,
             Self::Welcome => WELCOME,
-            Self::Attach => ATTACH,
         }
     }
 }

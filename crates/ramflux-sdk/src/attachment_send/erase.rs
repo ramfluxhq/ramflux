@@ -47,6 +47,7 @@ impl Store {
             return Err(Refusal::new(CODE_SEAL_FAILED));
         }
         let dir = self.dir(&row.prepare_id);
+        self.remove_plain_snapshot(row)?;
         match fs::remove_file(dir.join("plain.bin")) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -83,6 +84,7 @@ impl Store {
         sync_path(&dir)?;
         zero_then_remove(&dir.join("secret.bin"))?;
         zero_then_remove(&dir.join("plain.bin"))?;
+        self.remove_plain_snapshot(row)?;
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),

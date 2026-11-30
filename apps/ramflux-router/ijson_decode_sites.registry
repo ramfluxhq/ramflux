@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 # path | enclosing fn | ordinal | class | admission provenance or exclusion reason
+apps/ramflux-router/src/attachment_reader.rs | route | 1 | A | strict=parse_i_json; admission=bounded same-node gateway or federation mTLS reader handoff
+apps/ramflux-router/src/cross_node_forward/attachment_reader.rs | attachment_reader | 1 | A | strict=parse_i_json; admission=bounded same-node federation or relay mTLS reader reply
 apps/ramflux-router/src/attachment_renew_home.rs | capability_of | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 apps/ramflux-router/src/attachment_renew_home.rs | route | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 apps/ramflux-router/src/attachment_source.rs | requester_of | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure

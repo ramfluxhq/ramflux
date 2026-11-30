@@ -109,7 +109,8 @@ pub(super) fn capability_len(
 ) -> Result<usize, Refusal> {
     let grant = qualified_len(&target.account_anchor, &target.device_id, &target.home_node_id)?
         .saturating_add(owner_len)
-        .saturating_add(8 + 128 + 8 + 4 + 8 + 8);
+        // RFG2 adds one audience tag before the qualified device payload.
+        .saturating_add(8 + 128 + 1 + 8 + 4 + 8 + 8);
     let signed = 4 + 4 + grant + 4 + 64;
     let receipt = 4 + 4 + 32 + 8 + 4 + source.len() + 8 + 8;
     let container = 4 + receipt + 4 + 64;

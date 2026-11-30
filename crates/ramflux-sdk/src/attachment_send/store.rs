@@ -16,7 +16,9 @@ use super::codes::{
     CODE_FILE_TOO_LARGE, CODE_LAYOUT_INVALID, CODE_NOT_OWNER, CODE_SEAL_FAILED,
     CODE_STALE_GENERATION, CODE_STREAM_OFFSET, Refusal,
 };
-use super::meta::{CHUNK, IndexEntry, Intent, MAX_PLAINTEXT, Phase, Recipient, Row};
+use super::meta::{CHUNK, IndexEntry, Intent, MAX_PLAINTEXT, Phase, Recipient, Row, SnapshotKind};
+
+mod group_snapshot;
 use super::path_admit::open_anchored;
 use super::seal::{self, seal_key};
 
@@ -28,6 +30,15 @@ pub(crate) struct Store {
 }
 
 impl Store {
+    pub(crate) fn check_live_generation(&self, expected: &Row) -> Result<(), Refusal> {
+        let current = self.load(&expected.prepare_id)?;
+        if current.generation != expected.generation
+            || matches!(current.phase, Phase::Cleaning | Phase::Fenced)
+        {
+            return Err(Refusal::new(super::codes::CODE_CANCELLED));
+        }
+        Ok(())
+    }
     /// The account this store belongs to; transfer control is keyed by it.
     pub(crate) fn account_id(&self) -> &str {
         &self.account
@@ -60,15 +71,26 @@ impl Store {
         now: u64,
         path: Option<&Path>,
     ) -> Result<Row, Refusal> {
+        self.begin_with_kind(intent, enabled, now, path, SnapshotKind::File)
+    }
+
+    fn begin_with_kind(
+        &self,
+        intent: Intent<'_>,
+        enabled: bool,
+        now: u64,
+        path: Option<&Path>,
+        kind: SnapshotKind,
+    ) -> Result<Row, Refusal> {
         if !enabled {
             return Err(Refusal::new(CODE_DISABLED));
         }
         check_intent(&intent)?;
-        if let Some(existing) = self.find(&intent)? {
+        if let Some(existing) = self.find(&intent, kind)? {
             return self.load(&existing.prepare_id);
         }
         let prepare_id = fresh_id()?;
-        let mut row = Row::fresh(intent, prepare_id, now);
+        let mut row = Row::fresh_with_kind(intent, prepare_id, now, kind);
         let dir = self.dir(&row.prepare_id);
         fs::create_dir_all(&dir).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
         sync_dir(&self.root)?;
@@ -272,6 +294,13 @@ impl Store {
     /// # Errors
     /// Returns `digest_mismatch` after fencing.
     pub(crate) fn verify_snapshot(&self, row: &mut Row) -> Result<(), Refusal> {
+        if row.snapshot_kind == SnapshotKind::GroupBundle {
+            return if self.read_group_snapshot(row).is_ok() {
+                Ok(())
+            } else {
+                self.invalidate_snapshot(row)
+            };
+        }
         let (Some(length), Some(digest)) = (row.plaintext_length, row.plaintext_digest) else {
             return Ok(());
         };
@@ -289,10 +318,14 @@ impl Store {
         if actual == digest {
             return Ok(());
         }
+        self.invalidate_snapshot(row)
+    }
+
+    fn invalidate_snapshot(&self, row: &mut Row) -> Result<(), Refusal> {
         self.destroy_secret(row)?;
         self.remove_segments(&row.prepare_id)?;
         Self::abandon(row);
-        chunks::remove_plain(&self.dir(&row.prepare_id));
+        self.remove_plain_snapshot(row)?;
         row.phase = Phase::Fenced;
         Self::release_charge(row);
         self.save(row)?;
@@ -522,6 +555,28 @@ impl Store {
         fs::read(self.dir(prepare_id).join(name)).map_err(|_| Refusal::new(CODE_SEAL_FAILED))
     }
 
+    pub(super) fn read_named_bounded(
+        &self,
+        prepare_id: &str,
+        name: &str,
+        cap: usize,
+    ) -> Result<Vec<u8>, Refusal> {
+        let limit = u64::try_from(cap)
+            .ok()
+            .and_then(|n| n.checked_add(1))
+            .ok_or(Refusal::new(CODE_LAYOUT_INVALID))?;
+        let mut bytes = Vec::new();
+        File::open(self.dir(prepare_id).join(name))
+            .map_err(|_| Refusal::new(CODE_SEAL_FAILED))?
+            .take(limit)
+            .read_to_end(&mut bytes)
+            .map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+        if bytes.len() > cap {
+            return Err(Refusal::new(CODE_LAYOUT_INVALID));
+        }
+        Ok(bytes)
+    }
+
     #[must_use]
     pub(crate) fn plain_path(&self, prepare_id: &str) -> PathBuf {
         self.dir(prepare_id).join("plain.bin")
@@ -600,8 +655,20 @@ impl Store {
     }
 
     pub(super) fn save(&self, row: &Row) -> Result<(), Refusal> {
+        static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _write = WRITES.lock().map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+        let destination = self.dir(&row.prepare_id).join("meta.json");
+        if destination.try_exists().map_err(|_| Refusal::new(CODE_SEAL_FAILED))? {
+            let current = self.load(&row.prepare_id)?;
+            if current.generation > row.generation
+                || (matches!(current.phase, Phase::Cleaning | Phase::Fenced)
+                    && !matches!(row.phase, Phase::Cleaning | Phase::Fenced))
+            {
+                return Err(Refusal::new(super::codes::CODE_CANCELLED));
+            }
+        }
         let bytes = serde_json::to_vec(row).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
-        write_atomic(&self.dir(&row.prepare_id).join("meta.json"), &bytes)
+        write_atomic(&destination, &bytes)
     }
 
     fn remember(&self, row: &Row) -> Result<(), Refusal> {
@@ -612,6 +679,7 @@ impl Store {
             account: row.account.clone(),
             operation_id: row.operation_id.clone(),
             recipient: row.recipient.clone(),
+            snapshot_kind: row.snapshot_kind,
             file_name: row.file_name.clone(),
             mime: row.mime.clone(),
             digest: row.plaintext_digest,
@@ -620,12 +688,13 @@ impl Store {
         write_atomic(&self.root.join("index.json"), &bytes)
     }
 
-    fn find(&self, intent: &Intent<'_>) -> Result<Option<IndexEntry>, Refusal> {
+    fn find(&self, intent: &Intent<'_>, kind: SnapshotKind) -> Result<Option<IndexEntry>, Refusal> {
         for entry in self.index()? {
             if entry.operation_id != intent.operation_id {
                 continue;
             }
             let same = entry.account == intent.account
+                && entry.snapshot_kind == kind
                 && entry.recipient == intent.recipient
                 && entry.file_name == intent.file_name
                 && entry.mime == intent.mime;
@@ -674,6 +743,9 @@ fn check_intent(intent: &Intent<'_>) -> Result<(), Refusal> {
     match &intent.recipient {
         Recipient::Dm { peer } if peer.is_empty() => Err(Refusal::new(CODE_LAYOUT_INVALID)),
         Recipient::Dm { .. } => Ok(()),
+        Recipient::Group { group_id } => crate::mls::group::parse_id(group_id)
+            .map(|_| ())
+            .map_err(|_| Refusal::new(CODE_LAYOUT_INVALID)),
     }
 }
 

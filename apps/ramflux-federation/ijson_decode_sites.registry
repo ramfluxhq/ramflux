@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: BSD-3-Clause
 # path | enclosing fn | ordinal | class | admission provenance or exclusion reason
+apps/ramflux-federation/src/attachment_reader.rs | forward_checked | 1 | A | strict=parse_i_json; admission=bounded same-node router mTLS native reader request
+apps/ramflux-federation/src/attachment_reader.rs | forward_checked | 2 | A | strict=parse_i_json; admission=bounded admitted federation peer reply under pinned TLS authority
+apps/ramflux-federation/src/attachment_reader.rs | peer_checked | 1 | A | strict=parse_i_json; admission=bounded admitted federation peer mTLS native reader request
+apps/ramflux-federation/src/attachment_reader.rs | peer_checked | 2 | A | strict=parse_i_json; admission=bounded same-node router mTLS source reply
 apps/ramflux-federation/src/admin_http.rs | admin_response | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 apps/ramflux-federation/src/admin_http.rs | admin_response | 2 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 apps/ramflux-federation/src/admin_http.rs | handle_admin_mesh_observability_request | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure

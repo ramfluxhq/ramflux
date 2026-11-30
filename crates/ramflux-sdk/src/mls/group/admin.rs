@@ -60,6 +60,7 @@ pub(crate) async fn leave(
         },
     )?;
     group.member = false;
+    super::media::fence_unpublished(&pending, &group.group_id)?;
     group.log_seq = group.log_seq.max(receipt.log_seq);
     pending.put_group_progress(&group)?;
     pending.commit_projection()?;

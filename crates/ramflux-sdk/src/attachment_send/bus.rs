@@ -17,7 +17,7 @@ use super::codes::{
     CODE_SEAL_FAILED, Refusal,
 };
 use super::handles;
-use super::meta::{CHUNK, Intent, Phase, Recipient, Row};
+use super::meta::{CHUNK, Intent, Phase, Recipient, Row, SnapshotKind};
 use super::owner_wire::decode_hex;
 use super::store::Store;
 use super::upload::{self, AckRecord, journal_key};
@@ -30,17 +30,32 @@ pub(crate) async fn dispatch(
     state: &mut crate::bus::state::LocalBusDaemonState,
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let account = local_bus_account_mut(state, request_account_id(request)?)?;
+    if request.method.starts_with("attachment.prepare.")
+        && request.method != "attachment.prepare.begin"
+        && let Some(id) = request.body.get("prepare_id").and_then(Value::as_str)
+    {
+        let store = open_store(&account.client, request_account_id(request)?)?;
+        let row = store.load(id)?;
+        if row.snapshot_kind != SnapshotKind::File {
+            return Err(Refusal::new(super::codes::CODE_NOT_OWNER).into());
+        }
+        if request.method != "attachment.prepare.cancel"
+            && let Recipient::Group { group_id } = &row.recipient
+        {
+            authorize_group_prepare(account, group_id).await?;
+        }
+    }
     match request.method.as_str() {
-        "attachment.prepare.begin" => begin(account, request),
+        "attachment.prepare.begin" => begin(account, request).await,
         "attachment.prepare.chunk" => chunk(account, request),
         "attachment.prepare.finish" => finish(account, request),
         "attachment.prepare.status" => status(account, request),
         "attachment.prepare.cancel" => cancel(account, request).await,
         "attachment.prepare.renew" => renew(account, request),
-        "attachment.import.begin" => handles::begin(account, request),
-        "attachment.import.status" => handles::status(account, request),
-        "attachment.import.read" => handles::read(account, request),
-        "attachment.import.finish" => handles::finish(account, request),
+        "attachment.import.begin" => handles::begin(account, request).await,
+        "attachment.import.status" => handles::status(account, request).await,
+        "attachment.import.read" => handles::read(account, request).await,
+        "attachment.import.finish" => handles::finish(account, request).await,
         "attachment.import.cancel" => handles::cancel(account, request),
         "attachment.revoke" => revoke(account, request).await,
         "attachment.enable" => enable(account, request).await,
@@ -48,16 +63,20 @@ pub(crate) async fn dispatch(
     }
 }
 
-fn begin(
+async fn begin(
     account: &mut crate::bus::state::LocalBusAccountState,
     request: &LocalBusFrame,
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let body: BeginBody = serde_json::from_value(request.body.clone())?;
     let id = request_account_id(request)?;
+    let recipient = recipient(&body)?;
+    if let Recipient::Group { group_id } = &recipient {
+        authority(&account.client)?;
+        authorize_group_prepare(account, group_id).await?;
+    }
     let store = open_store(&account.client, id)?;
     let enabled = flag(&account.client)?;
     let now = unix_now()?;
-    let recipient = recipient(&body)?;
     let intent = Intent {
         account: id,
         operation_id: &body.operation_id,
@@ -134,7 +153,19 @@ async fn cancel(
     let body: GenerationBody = serde_json::from_value(request.body.clone())?;
     let store = open_store(&account.client, request_account_id(request)?)?;
     let before = store.load(&body.prepare_id)?;
+    if before.generation != body.generation {
+        return Err(Refusal::new(CODE_DUPLICATE).into());
+    }
+    if let Recipient::Group { group_id } = &before.recipient {
+        super::group_journal::cancel_prepare(&account.client, group_id, &body.prepare_id)?;
+    }
     let row = store.cancel(&body.prepare_id, body.generation)?;
+    if matches!(before.recipient, Recipient::Group { .. }) {
+        if let Err(error) = super::group_cleanup::sweep(account).await {
+            tracing::warn!(%error, "group attachment cleanup deferred");
+        }
+        return Ok(local_bus_ok(progress(&row)));
+    }
     // A cancel after commit retires every grant it registered, off the actor.
     if matches!(before.phase, Phase::Committed | Phase::Granted)
         && let Ok(pin) = authority(&account.client)
@@ -344,9 +375,31 @@ pub(crate) fn unix_now() -> Result<u64, SdkError> {
 
 fn recipient(body: &BeginBody) -> Result<Recipient, Refusal> {
     match body.kind.as_str() {
-        "dm" if !body.peer.is_empty() => Ok(Recipient::Dm { peer: body.peer.clone() }),
+        "dm" if !body.peer.is_empty() && body.group_id.is_none() => {
+            Ok(Recipient::Dm { peer: body.peer.clone() })
+        }
+        "group" if body.peer.is_empty() => {
+            let text = body.group_id.as_deref().ok_or(Refusal::new(CODE_LAYOUT_INVALID))?;
+            let id =
+                crate::mls::group::parse_id(text).map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?;
+            Ok(Recipient::Group { group_id: crate::mls::group::b64_id(&id) })
+        }
         _ => Err(Refusal::new(CODE_LAYOUT_INVALID)),
     }
+}
+
+async fn authorize_group_prepare(
+    account: &crate::bus::state::LocalBusAccountState,
+    group_id: &str,
+) -> Result<(), SdkError> {
+    let id = crate::mls::group::parse_id(group_id)?;
+    let now_ms = crate::push_keyset::unix_millis_now().ok_or(Refusal::new(CODE_LAYOUT_INVALID))?;
+    let mut slot = None;
+    let runtime = account.client.mls_runtime(&mut slot)?;
+    let engine = crate::mls::group::GroupEngine::new(&account.client, runtime);
+    let admitted = engine.require_media_member(&id, now_ms).await;
+    crate::mls::group::journal_events(&account.client, &engine.take_events())?;
+    admitted.map(|_| ())
 }
 
 fn progress(row: &Row) -> Value {
@@ -400,6 +453,8 @@ struct BeginBody {
     kind: String,
     #[serde(default)]
     peer: String,
+    #[serde(default)]
+    group_id: Option<String>,
     file_name: String,
     mime: String,
     #[serde(default)]
@@ -460,6 +515,9 @@ pub(crate) fn transfer_list(
     let db = client.account_db()?;
     let mut durable = Vec::new();
     for mut row in store.pending_rows()? {
+        if row.snapshot_kind != SnapshotKind::File {
+            continue;
+        }
         let Some(upload) = row.upload_id else { continue };
         let acks = db
             .load_actor_state::<AckRecord>(&journal_key(&row.prepare_id, upload))
@@ -474,6 +532,9 @@ pub(crate) fn transfer_list(
     }
     let transfers: Vec<Value> = super::transfer::listed(account, durable)
         .into_iter()
+        .filter(|row| {
+            store.load(&row.prepare_id).is_ok_and(|row| row.snapshot_kind == SnapshotKind::File)
+        })
         .map(|row| {
             json!({
                 "prepare_id": row.prepare_id,

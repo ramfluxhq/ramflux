@@ -55,6 +55,7 @@ pub(crate) fn federation_discovery_surface(
     );
     if surface.attachment_authority.is_some() {
         surface.node_capabilities.push(ramflux_node_core::ATTACHMENT_RENEWAL_CAPABILITY.into());
+        surface.node_capabilities.push(ramflux_node_core::ATTACHMENT_READER_CAPABILITY.into());
     }
     if ramflux_node_core::home_migration_enabled().unwrap_or(false) {
         surface.node_capabilities.push(ramflux_node_core::HOME_MIGRATION_CAPABILITY.into());
@@ -187,7 +188,11 @@ impl FederationDiscoverySurface {
                         && (ramflux_node_core::HOME_MIGRATION_RELEASE_GATE
                             || cap.as_str() != ramflux_node_core::HOME_MIGRATION_CAPABILITY)
                         && (self.attachment_authority.is_some()
-                            || cap.as_str() != ramflux_node_core::ATTACHMENT_RENEWAL_CAPABILITY)
+                            || !matches!(
+                                cap.as_str(),
+                                ramflux_node_core::ATTACHMENT_RENEWAL_CAPABILITY
+                                    | ramflux_node_core::ATTACHMENT_READER_CAPABILITY
+                            ))
                 })
                 .cloned()
                 .collect(),

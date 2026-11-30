@@ -302,7 +302,6 @@ methods! {
         "group.mark_read",
     ];
     NeedsNetwork(Always) => Actor: [
-        "group.attachment.get",
         "group.catch_up",
         "group.create",
         "group.invite.create",

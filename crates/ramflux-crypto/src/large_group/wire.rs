@@ -1079,7 +1079,7 @@ pub fn invite_proof_message(gid: &[u8; 32], p: &[u8; 32], join_pk_id: &[u8; 32])
 }
 
 /// What an operation's token is bound to: `BLAKE3(rf-lg-op-v1 ‖ op ‖ group_id ‖ body)`. Used by
-/// `invite.put/revoke`, `blob.put` and `attach.put` (the entry kinds bind to the envelope, the
+/// `invite.put/revoke` and `blob.put` (the entry kinds bind to the envelope, the
 /// `open` token to the session nonce).
 #[must_use]
 pub fn op_bind(op: &str, gid: &[u8; 32], body: &[u8]) -> [u8; 32] {
@@ -1094,20 +1094,6 @@ pub fn op_bind(op: &str, gid: &[u8; 32], body: &[u8]) -> [u8; 32] {
 pub fn blob_put_body(blob_ref: &[u8; 32], total: u32, total_bytes: u64) -> Vec<u8> {
     let mut enc = Enc::default();
     enc.fixed(blob_ref).u32(total).u64(total_bytes);
-    enc.finish()
-}
-
-/// The body an `attach.put` chunk-0 token covers: `blob_ref ‖ total ‖ total_bytes ‖ del_hash`
-/// (bind = `op_bind("attach.put", gid, attach_put_body(..))`).
-#[must_use]
-pub fn attach_put_body(
-    blob_ref: &[u8; 32],
-    total: u32,
-    total_bytes: u64,
-    del_hash: &[u8; 32],
-) -> Vec<u8> {
-    let mut enc = Enc::default();
-    enc.fixed(blob_ref).u32(total).u64(total_bytes).fixed(del_hash);
     enc.finish()
 }
 
@@ -1377,27 +1363,6 @@ mod tests {
         };
         let decoded = JoinRequest::decode(&request.encode()).expect("test: join decodes");
         assert_eq!(decoded, request, "join request must round trip");
-    }
-
-    #[test]
-    fn attach_put_body_binds_every_field() {
-        let base = attach_put_body(&[1; 32], 2, 1 << 20, &[3; 32]);
-        assert_eq!(base.len(), 32 + 4 + 8 + 32, "blob_ref, total, total_bytes, del_hash");
-        assert_ne!(base, attach_put_body(&[2; 32], 2, 1 << 20, &[3; 32]), "blob_ref is bound");
-        assert_ne!(base, attach_put_body(&[1; 32], 3, 1 << 20, &[3; 32]), "total is bound");
-        assert_ne!(base, attach_put_body(&[1; 32], 2, 2 << 20, &[3; 32]), "total_bytes is bound");
-        assert_ne!(base, attach_put_body(&[1; 32], 2, 1 << 20, &[4; 32]), "del_hash is bound");
-        let gid = [9; 32];
-        assert_ne!(
-            op_bind("attach.put", &gid, &base),
-            op_bind("blob.put", &gid, &base),
-            "the op name is bound"
-        );
-        assert_ne!(
-            op_bind("attach.put", &gid, &base),
-            op_bind("attach.put", &[8; 32], &base),
-            "the group is bound"
-        );
     }
 
     #[test]

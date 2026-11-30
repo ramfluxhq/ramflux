@@ -5,7 +5,6 @@
 
 mod admin;
 mod apply;
-mod attach;
 mod authority;
 mod ban;
 mod ban_evidence;
@@ -22,7 +21,9 @@ mod join_operation;
 mod join_result;
 mod json_out;
 mod lifecycle;
+mod media;
 mod members;
+pub(crate) use media::{NativePost, PendingMedia};
 mod own_control;
 mod ownership;
 pub(crate) use own_control::{receive_own_control, validate_own_control};
@@ -44,6 +45,7 @@ use serde_json::Value;
 
 pub(crate) use self::events::GroupEvent;
 pub(crate) use join::data_root;
+pub(crate) use json_out::MediaPolicy;
 pub(crate) use lifecycle::{Background, journal_events, load_event, poll_account};
 
 pub(crate) fn b64_id(bytes: &[u8]) -> String {
@@ -51,11 +53,32 @@ pub(crate) fn b64_id(bytes: &[u8]) -> String {
 }
 
 pub(crate) fn parse_id(text: &str) -> Result<[u8; 32], SdkError> {
+    if text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        let mut out = [0_u8; 32];
+        for (index, slot) in out.iter_mut().enumerate() {
+            let start = index.saturating_mul(2);
+            let pair = text
+                .get(start..start.saturating_add(2))
+                .ok_or_else(|| host::fail("bad_request", "group_id"))?;
+            *slot =
+                u8::from_str_radix(pair, 16).map_err(|_| host::fail("bad_request", "group_id"))?;
+        }
+        return Ok(out);
+    }
     host::b64_fixed(text)
 }
 
 pub(crate) fn parse_id16(text: &str) -> Result<[u8; 16], SdkError> {
     host::b64_fixed(text)
+}
+
+pub(crate) fn fence_native_post(
+    client: &crate::RamfluxClient,
+    group: &[u8; 32],
+    post: &[u8; 16],
+) -> Result<(), SdkError> {
+    let db = client.account_db()?;
+    media::fence_post(&Store::with_owner(db.mls_kv(), db.local_account_id.clone()), group, post)
 }
 use self::store::{PendingRow, Store};
 use crate::mls::{MlsRuntime, SqlMlsKv};
@@ -72,6 +95,7 @@ pub(crate) struct GroupEngine<'a> {
     client: &'a RamfluxClient,
     runtime: &'a MlsRuntime,
     events: RefCell<Vec<GroupEvent>>,
+    media_due: RefCell<std::collections::BTreeSet<[u8; 32]>>,
 }
 
 pub(crate) struct CreateResult {
@@ -103,7 +127,12 @@ pub(crate) struct InviteRecord {
 
 impl<'a> GroupEngine<'a> {
     pub(crate) fn new(client: &'a RamfluxClient, runtime: &'a MlsRuntime) -> Self {
-        Self { client, runtime, events: RefCell::new(Vec::new()) }
+        Self {
+            client,
+            runtime,
+            events: RefCell::new(Vec::new()),
+            media_due: RefCell::new(std::collections::BTreeSet::new()),
+        }
     }
 
     fn store_handle(&self) -> Result<Store, SdkError> {
@@ -224,20 +253,6 @@ impl<'a> GroupEngine<'a> {
         post::delete_own(&parts, group_id, post_id, now_ms).await
     }
 
-    pub(crate) async fn load_attachment(
-        &self,
-        group_id: &[u8; 32],
-        blob_ref: &[u8; 32],
-        offset: u64,
-        limit: u32,
-        now_ms: u64,
-    ) -> Result<(Vec<u8>, u64), SdkError> {
-        let store = self.store_handle()?;
-        let parts =
-            Parts { mls: self.runtime.mls(), store: &store, root: join::data_root(self.client)? };
-        post::load_attachment(&parts, group_id, blob_ref, offset, limit, now_ms).await
-    }
-
     pub(crate) async fn apply(
         &self,
         group_id: &[u8; 32],
@@ -252,11 +267,12 @@ impl<'a> GroupEngine<'a> {
             let pending = store.staging();
             presentation::catch_up(&pending, &group)?;
             pending.commit_projection()?;
+            crate::attachment_send::fence_group(group_id);
             return Ok(Vec::new());
         }
         let parts =
             Parts { mls: self.runtime.mls(), store: &store, root: join::data_root(self.client)? };
-        match apply::apply(&parts, group_id, now_ms).await {
+        let result = match apply::apply(&parts, group_id, now_ms).await {
             Ok(events) => {
                 if let Some(group) = store.group(group_id)?
                     && group.dissolved_seq.is_some()
@@ -287,7 +303,25 @@ impl<'a> GroupEngine<'a> {
                 }
             }
             Err(error) => Err(error),
+        };
+        let inaccessible = store.group(group_id)?.is_none_or(|group| {
+            group.dissolved_seq.is_some() || commit::require_member(&group).is_err()
+        }) || store.pending()?.iter().any(|row| &row.group_id == group_id);
+        if inaccessible {
+            crate::attachment_send::fence_group(group_id);
+            media::fence_unpublished(&store, group_id)?;
+            crate::attachment_send::group_journal::fence_group(self.client, group_id)?;
+        } else if result.is_ok() && media::has_pending(&store, group_id)? {
+            self.media_due.borrow_mut().insert(*group_id);
         }
+        if let Ok(events) = &result {
+            for event in events.iter().filter(|event| event.kind == "post_deleted") {
+                if let Some(post) = &event.post_id {
+                    crate::attachment_send::fence_group_post(group_id, &parse_id16(post)?);
+                }
+            }
+        }
+        result
     }
 
     pub(crate) fn mark_read(
@@ -316,7 +350,6 @@ pub(crate) fn rate_limited_state(detail: &str) -> SendState {
     let bucket = match parts.next() {
         Some("commit") => "commit",
         Some("open") => "open",
-        Some("attach") => "attach",
         _ => "post",
     };
     SendState::RateLimited { bucket }

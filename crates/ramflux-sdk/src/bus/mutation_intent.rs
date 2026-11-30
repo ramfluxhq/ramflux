@@ -29,6 +29,7 @@ pub(crate) struct MutationIntent<'a> {
     pub key: Option<&'a str>,
     fingerprint: Option<String>,
     method: &'a str,
+    resumes: bool,
 }
 
 impl<'a> MutationIntent<'a> {
@@ -50,7 +51,15 @@ impl<'a> MutationIntent<'a> {
                 )
             })
             .transpose()?;
-        Ok(Self { key, fingerprint, method: request.method.as_str() })
+        Ok(Self {
+            key,
+            fingerprint,
+            method: request.method.as_str(),
+            resumes: matches!(
+                request.method.as_str(),
+                "conversation.send" | "group.message.delete"
+            ) || super::publication_wait::carries_group_media(request),
+        })
     }
     /// Claims the operation for this process. A key already live here is refused, never resumed.
     /// # Errors
@@ -72,7 +81,7 @@ impl<'a> MutationIntent<'a> {
     /// Only explicitly receipt-backed commands resume a matched operation. The live guard
     /// still serializes each key; their durable SDK state reconciles effects before resubmission.
     fn resumable(&self) -> bool {
-        self.method == "conversation.send" || self.group_receipt()
+        self.resumes || self.group_receipt()
     }
     fn group_receipt(&self) -> bool {
         matches!(

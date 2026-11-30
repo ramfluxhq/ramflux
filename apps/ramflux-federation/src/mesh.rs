@@ -370,6 +370,12 @@ pub(crate) fn mesh_body_cap(_method: &str, path: &str) -> usize {
         crate::mesh_auth::ENVELOPE_BODY_LIMIT
     } else if path == crate::attachment_renewal::PEER_PATH {
         crate::attachment_renewal::MAX_BODY
+    } else if matches!(
+        path,
+        ramflux_node_core::ATTACHMENT_READER_PEER_PATH
+            | ramflux_node_core::ATTACHMENT_READER_FORWARD_PATH
+    ) {
+        ramflux_node_core::ATTACHMENT_READER_REQUEST_MAX
     } else if path == ramflux_node_core::HOME_SUBMIT_FORWARD_PATH {
         ramflux_node_core::HOME_SUBMIT_FORWARD_MAX_BYTES
     } else if path == ramflux_node_core::DM_ORDER_FORWARD_PATH
@@ -480,6 +486,25 @@ pub(crate) fn handle_mesh_request(
         }
         ("POST", crate::attachment_renewal::PEER_PATH) => {
             serve_attachment_peer(stream, context, peer_spiffe_uri, &request.body, received)?;
+        }
+        (
+            "POST",
+            ramflux_node_core::ATTACHMENT_READER_PEER_PATH
+            | ramflux_node_core::ATTACHMENT_READER_FORWARD_PATH,
+        ) => {
+            crate::attachment_reader::serve(
+                stream,
+                &crate::attachment_reader::Context {
+                    state: &context.state,
+                    store: &context.store,
+                    router: &context.router,
+                    discovery: &context.discovery,
+                },
+                peer_spiffe_uri,
+                &request.path,
+                &request.body,
+                received,
+            )?;
         }
         ("POST", "/s8/federation/envelope") => {
             context.observability.record_inbound_s8_envelope(MeshInboundTransport::Tcp);

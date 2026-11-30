@@ -172,6 +172,9 @@ pub(crate) async fn deliver_pending(
 /// Startup and send-time sweep: finishes interrupted wipes and redelivers queued retirements.
 /// Best effort; a failure is retried at the next call.
 pub(crate) async fn sweep(account: &LocalBusAccountState, pin: &AuthorityPin) {
+    if let Err(error) = super::group_cleanup::sweep(account).await {
+        tracing::warn!(%error, "group attachment retirement deferred");
+    }
     if let Err(error) =
         retire::with_ctx(account, |ctx| retire::resume_deletes(ctx, super::unix_now()?))
     {

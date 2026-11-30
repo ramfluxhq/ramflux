@@ -341,7 +341,7 @@ impl RenewalRequest {
     ) -> Result<(), FormatError> {
         let (renew, target) = self.target()?;
         let g = grant.grant();
-        if &g.grantee != requester {
+        if g.device_grantee()? != requester {
             return Err(FormatError("renewal requester"));
         }
         if renew.audience != source || target.audience != relay {

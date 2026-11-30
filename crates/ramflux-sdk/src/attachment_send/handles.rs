@@ -42,9 +42,17 @@ const SENT: &str = "attachment-send";
 const HANDLES_ACCOUNT: usize = 16;
 const HANDLES_PROCESS: usize = 64;
 
+#[derive(Clone, PartialEq, Eq)]
+struct GroupScope {
+    group: [u8; 32],
+    post: [u8; 16],
+}
+
 struct Job {
     account: String,
     message_id: String,
+    group_scope: Option<GroupScope>,
+    _metadata_budget: Option<budget::MemoryPermit<'static>>,
     index: u64,
     generation: u64,
     length: u64,
@@ -96,21 +104,34 @@ pub(crate) fn fence_message(message_id: &str) {
 
 /// # Errors
 /// Returns `not_grantee` before any body read, or another stable refusal.
-pub(crate) fn begin(
+pub(crate) async fn begin(
     account: &mut crate::bus::state::LocalBusAccountState,
     request: &LocalBusFrame,
 ) -> Result<LocalBusDispatchResult, SdkError> {
-    let body: BeginBody = serde_json::from_value(request.body.clone())?;
+    let mut body: BeginBody = serde_json::from_value(request.body.clone())?;
+    let scope = normalize(&mut body)?;
+    if let Some(scope) = &scope {
+        super::group_import::require_reader(account, &scope.group, group_now()?).await?;
+    }
     let id = request_account_id(request)?.to_owned();
     super::retire::barrier(&account.client, &body.message_id)?;
     let now = bus::unix_now()?;
     reap(now);
-    if let Some(existing) = bound(&account.client, &body.operation_id)?
+    if let Some(existing) = bound(&account.client, &body)?
         && let Ok(view) = resume_existing(&id, &existing, &body)
     {
+        let job = lookup(&existing, &id)?;
+        gate(&account.client, &job)?;
         return Ok(view);
     }
-    let source = Source::find(&account.client, &id, &body)?;
+    let metadata_budget = budget::memory(128 << 10)?;
+    let (source, source_expires) = if let Some(scope) = &scope {
+        let (opened, length, expires) =
+            super::group_import::open(account, &scope.group, &scope.post, body.index).await?;
+        (Source::Remote { opened: Box::new(opened), length }, expires)
+    } else {
+        (Source::find(&account.client, &id, &body)?, u64::MAX)
+    };
     let plane = if matches!(&source, Source::Remote { .. }) {
         Some(bus::plane_for(account)?)
     } else {
@@ -127,10 +148,12 @@ pub(crate) fn begin(
     let job = Arc::new(Job {
         account: id.clone(),
         message_id: body.message_id.clone(),
+        group_scope: scope,
+        _metadata_budget: Some(metadata_budget),
         index: body.index,
         generation: 1,
         length,
-        expires_at: now.saturating_add(super::meta::LEASE),
+        expires_at: now.saturating_add(super::meta::LEASE).min(source_expires),
         path: dir.join("body.bin"),
         dir,
         reserved: AtomicU64::new(reserve),
@@ -285,7 +308,10 @@ fn stream(job: &Job, source: &Source, plane: Option<&dyn Plane>) -> Result<(), R
     let part = job.dir.join("body.part");
     let file = File::create(&part).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
     let mut sink = BufWriter::with_capacity(256 * 1024, file);
-    let fenced = || job.cancelled.load(Ordering::Acquire);
+    let fenced = || {
+        job.cancelled.load(Ordering::Acquire)
+            || bus::unix_now().map_or(true, |now| now >= job.expires_at)
+    };
     match source {
         Source::Remote { opened, .. } => {
             import_job::stream_remote(
@@ -316,7 +342,7 @@ fn stream(job: &Job, source: &Source, plane: Option<&dyn Plane>) -> Result<(), R
 
 /// # Errors
 /// Returns `not_ready`, `expired`, `cancelled`, or `stream_offset`.
-pub(crate) fn read(
+pub(crate) async fn read(
     account: &mut crate::bus::state::LocalBusAccountState,
     request: &LocalBusFrame,
 ) -> Result<LocalBusDispatchResult, SdkError> {
@@ -328,7 +354,7 @@ pub(crate) fn read(
     if body.generation != job.generation {
         return Err(Refusal::new(CODE_STALE_GENERATION).into());
     }
-    gate(&account.client, &job)?;
+    current_gate(account, &job).await?;
     ready_or_refuse(&job)?;
     if body.offset > job.length {
         return Err(Refusal::new(CODE_STREAM_OFFSET).into());
@@ -336,6 +362,7 @@ pub(crate) fn read(
     let available = job.length.saturating_sub(body.offset);
     let take = available.min(body.max_bytes);
     let bytes = read_at(&job.path, body.offset, take)?;
+    gate(&account.client, &job)?;
     Ok(local_bus_ok(json!({
         "offset": body.offset,
         "bytes": ramflux_protocol::encode_base64url(&bytes),
@@ -355,13 +382,13 @@ fn ready_or_refuse(job: &Job) -> Result<(), SdkError> {
 
 /// # Errors
 /// Returns `not_owner` when the handle belongs to another account.
-pub(crate) fn status(
+pub(crate) async fn status(
     account: &mut crate::bus::state::LocalBusAccountState,
     request: &LocalBusFrame,
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let body: IdBody = serde_json::from_value(request.body.clone())?;
     let job = lookup(&body.import_id, request_account_id(request)?)?;
-    gate(&account.client, &job)?;
+    current_gate(account, &job).await?;
     if let Some(code) = failed_code(&job) {
         return Err(Refusal::new(code).into());
     }
@@ -379,12 +406,13 @@ pub(crate) fn status(
 
 /// # Errors
 /// Returns `not_owner` when the handle belongs to another account.
-pub(crate) fn finish(
-    _account: &mut crate::bus::state::LocalBusAccountState,
+pub(crate) async fn finish(
+    account: &mut crate::bus::state::LocalBusAccountState,
     request: &LocalBusFrame,
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let body: IdBody = serde_json::from_value(request.body.clone())?;
     let job = lookup(&body.import_id, request_account_id(request)?)?;
+    current_gate(account, &job).await?;
     job.finished.store(true, Ordering::Release);
     remove(&body.import_id, &job);
     Ok(local_bus_ok(json!({"import_id": body.import_id, "state": "finished"})))
@@ -550,8 +578,58 @@ fn lookup(import_id: &str, account: &str) -> Result<Arc<Job>, Refusal> {
     Ok(job)
 }
 
+fn normalize(body: &mut BeginBody) -> Result<Option<GroupScope>, SdkError> {
+    match (&body.group_id, &body.post_id) {
+        (Some(group), Some(post)) if body.message_id.is_empty() => {
+            let group = crate::mls::group::parse_id(group)?;
+            let post = crate::mls::group::parse_id16(post)?;
+            body.message_id = super::group_import::message_id(&group, &post);
+            if body.operation_id.is_empty() {
+                body.operation_id = format!("{}:{}", body.message_id, body.index);
+            }
+            Ok(Some(GroupScope { group, post }))
+        }
+        (None, None) if !body.message_id.is_empty() && !body.operation_id.is_empty() => Ok(None),
+        _ => Err(Refusal::new(CODE_LAYOUT_INVALID).into()),
+    }
+}
+
+async fn current_gate(
+    account: &crate::bus::state::LocalBusAccountState,
+    job: &Job,
+) -> Result<(), SdkError> {
+    if let Some(scope) = &job.group_scope
+        && let Err(error) =
+            super::group_import::require_reader(account, &scope.group, group_now()?).await
+    {
+        job.invalidate();
+        return Err(error);
+    }
+    gate(&account.client, job)
+}
+
+fn group_now() -> Result<u64, SdkError> {
+    crate::push_keyset::unix_millis_now().ok_or_else(|| Refusal::new(CODE_LAYOUT_INVALID).into())
+}
+
+pub(crate) fn fence_group(group: &[u8; 32]) {
+    let table = jobs().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    for job in table
+        .values()
+        .filter(|job| job.group_scope.as_ref().is_some_and(|scope| &scope.group == group))
+    {
+        job.invalidate();
+    }
+}
+
 fn gate(client: &crate::RamfluxClient, job: &Job) -> Result<(), SdkError> {
     super::retire::barrier(client, &job.message_id)?;
+    if let Some(scope) = &job.group_scope {
+        let mut slot = None;
+        let runtime = client.mls_runtime(&mut slot)?;
+        crate::mls::group::GroupEngine::new(client, runtime)
+            .media_handle_gate(&scope.group, &scope.post)?;
+    }
     if job.cancelled.load(Ordering::Acquire) || job.finished.load(Ordering::Acquire) {
         return Err(Refusal::new(CODE_CANCELLED).into());
     }
@@ -583,9 +661,16 @@ fn view(
     })
 }
 
-fn bound(client: &crate::RamfluxClient, operation_id: &str) -> Result<Option<String>, SdkError> {
-    let row = client.account_db()?.client_record(BINDING, operation_id)?;
-    Ok(row.and_then(|value| value.get("import_id").and_then(Value::as_str).map(str::to_owned)))
+fn bound(client: &crate::RamfluxClient, body: &BeginBody) -> Result<Option<String>, SdkError> {
+    let Some(row) = client.account_db()?.client_record(BINDING, &body.operation_id)? else {
+        return Ok(None);
+    };
+    if row.get("message_id").and_then(Value::as_str) != Some(&body.message_id)
+        || row.get("index").and_then(Value::as_u64) != Some(body.index)
+    {
+        return Err(Refusal::new(CODE_DUPLICATE).into());
+    }
+    Ok(row.get("import_id").and_then(Value::as_str).map(str::to_owned))
 }
 
 fn save_binding(
@@ -616,9 +701,13 @@ fn fresh_id() -> Result<String, Refusal> {
 
 #[derive(Deserialize)]
 struct BeginBody {
+    #[serde(default)]
     message_id: String,
     index: u64,
+    #[serde(default)]
     operation_id: String,
+    group_id: Option<String>,
+    post_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -640,6 +729,8 @@ pub(crate) fn test_register_job(import_id: &str, account: &str, message_id: &str
     let job = Arc::new(Job {
         account: account.to_owned(),
         message_id: message_id.to_owned(),
+        group_scope: None,
+        _metadata_budget: None,
         index: 0,
         generation: 1,
         length: 0,

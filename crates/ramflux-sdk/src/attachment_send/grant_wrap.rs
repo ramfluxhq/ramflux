@@ -5,25 +5,22 @@
 //! Every step is durable and idempotent: the grant ids and signed bytes are written before the
 //! first registration, a retry registers the same id, and a finished wrap is never redone.
 
-use ed25519_dalek::{Signer, SigningKey};
+use ed25519_dalek::SigningKey;
 use prost::Message as _;
 use ramflux_protocol::large_attachment::{
     MediaKeySlot, MediaManifest, MediaRef, QualifiedDevice, QualifiedOwner, SEGMENT_BYTES,
-    ScopedAttachmentGrant, SegmentLayout, digest,
+    SegmentLayout,
 };
 use ramflux_protocol::message::outer::{MAX_INNER_BYTES, MAX_UNPADDED_PLAINTEXT_BYTES};
 
-use super::codes::{
-    CODE_EXPIRED, CODE_LAYOUT_INVALID, CODE_MANIFEST_TOO_LARGE, CODE_SEAL_FAILED, Refusal,
-};
+use super::codes::{CODE_LAYOUT_INVALID, CODE_MANIFEST_TOO_LARGE, CODE_SEAL_FAILED, Refusal};
 use super::meta::{GrantRecord, Row};
-use super::plane::{self, Plane, RegisterCall};
+use super::plane::Plane;
 use super::preflight;
 use super::store::Store;
 use super::targets::MediaDevice;
 
 const NETWORK_CHUNK: u32 = 524_288;
-const READER_RIGHTS: u32 = 15;
 const GRANTS: &str = "grants.json";
 const MEDIA: &str = "media.bin";
 const INNER: &str = "inner.bin";
@@ -160,38 +157,23 @@ fn new_grant(
     target: &MediaDevice,
     object_id: [u8; 32],
 ) -> Result<GrantRecord, Refusal> {
-    let expires_at = input.row.hard_deadline;
-    if expires_at <= input.now.saturating_add(60) {
-        return Err(Refusal::new(CODE_EXPIRED));
-    }
-    let grant_id = fresh_id()?;
-    let reference_id = reference(object_id, grant_id)?;
-    let grant = ScopedAttachmentGrant {
-        grant_id,
-        reference_id,
-        object_id,
-        manifest_hash: input.relay_hash,
-        owner: input.owner.clone(),
-        grantee: grantee(target),
-        epoch: 1,
-        rights: READER_RIGHTS,
-        issued_at: input.now,
-        expires_at,
-    };
-    let signature = input
-        .owner_key
-        .sign(&grant.signing_bytes().map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?)
-        .to_bytes();
-    let signed_grant =
-        grant.signed_bytes(&signature).map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?;
+    let planned = super::grant_register::plan(super::grant_register::GrantInput {
+        owner: input.owner,
+        key: input.owner_key,
+        object: object_id,
+        manifest: input.relay_hash,
+        audience: grantee(target).into(),
+        now: input.now,
+        expires_at: input.row.hard_deadline,
+    })?;
     Ok(GrantRecord {
         account_anchor: target.account_anchor.clone(),
         device_id: target.device_id.clone(),
         device_epoch: target.device_epoch,
-        grant_id,
-        reference_id,
-        signed_grant,
-        capability: None,
+        grant_id: planned.grant_id,
+        reference_id: planned.reference_id,
+        signed_grant: planned.signed_grant,
+        capability: planned.capability,
         slot: None,
         excluded: false,
     })
@@ -199,13 +181,8 @@ fn new_grant(
 
 fn register(input: &WrapInput<'_>, grant: &mut GrantRecord) -> Result<(), Refusal> {
     let upload = input.row.upload_id.ok_or(Refusal::new(CODE_SEAL_FAILED))?;
-    let call =
-        RegisterCall { upload_id: &upload, manifest: input.manifest, grant: &grant.signed_grant };
-    plane::register_ready(&call)?;
-    let capability = input.plane.register(&call)?;
-    if capability.is_empty() || capability.len() > 8192 {
-        return Err(Refusal::new(CODE_LAYOUT_INVALID));
-    }
+    let capability =
+        super::grant_register::register(input.plane, &upload, input.manifest, &grant.signed_grant)?;
     grant.capability = Some(capability);
     Ok(())
 }
@@ -333,18 +310,4 @@ fn grantee(target: &MediaDevice) -> QualifiedOwner {
         signing_public_key: target.signing_public,
         home_node_id: target.home_node_id.clone(),
     }
-}
-
-fn reference(object_id: [u8; 32], grant_id: [u8; 32]) -> Result<[u8; 32], Refusal> {
-    let mut material = [0_u8; 64];
-    material[..32].copy_from_slice(&object_id);
-    material[32..].copy_from_slice(&grant_id);
-    digest("ramflux.attachment.reference.v1", &material)
-        .map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))
-}
-
-fn fresh_id() -> Result<[u8; 32], Refusal> {
-    let mut bytes = [0_u8; 32];
-    getrandom::fill(&mut bytes).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
-    Ok(bytes)
 }

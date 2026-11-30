@@ -9,7 +9,9 @@ compile_error!("durability-test-hooks must not be enabled in a production build"
 #[cfg(all(feature = "itest-http", any(ramflux_production, ramflux_release_profile)))]
 compile_error!("itest-http must not be enabled in release or production builds");
 
+mod attachment_reader;
 mod attachment_wire;
+pub use attachment_reader::*;
 mod authority_refusal;
 mod config;
 mod log_path;
@@ -163,7 +165,7 @@ pub use gateway_state::*;
 pub use group_dispatch::{dispatch as run_group_op, refusal_reply as group_refusal_reply};
 pub use group_wire::{
     BlobPutHead, CREATE_SCOPE as GROUP_CREATE_SCOPE, GROUP_BODY_B64_MAX, GROUP_BODY_MAX_BYTES,
-    GROUP_HOST_ROUTER_PATH, GroupDirectKind, GroupHostCall, GroupHostReply, UploadCap, UploadClass,
+    GROUP_HOST_ROUTER_PATH, GroupDirectKind, GroupHostCall, GroupHostReply, UploadCap,
     blob_put_head as group_blob_put_head, decode_b64 as group_decode_b64,
     decode_body as group_decode_body, frame_op_allowed as group_frame_op_allowed,
 };

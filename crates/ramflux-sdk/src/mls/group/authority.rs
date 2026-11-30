@@ -235,7 +235,7 @@ pub(super) fn dissolve(
     let mut wallet = parts.store.wallet(&group.group_id)?;
     wallet.post.clear();
     wallet.commit.clear();
-    wallet.attach.clear();
+    super::media::fence_unpublished(parts.store, &group.group_id)?;
     parts.store.put_wallet(&group.group_id, &wallet)?;
     let mut history = parts.store.history(&group.group_id)?;
     for row in &mut history {

@@ -265,7 +265,7 @@ pub struct HomeVerdict {
 
 /// Challenge bootstrap input: no W exists yet, so nothing here is attested.
 pub struct ChallengeMint<'a> {
-    /// Complete registered capability, `RFC1 || LP(G) || LP(sig) || LP(receipt)`.
+    /// Complete registered capability, `RFC2 || LP(G) || LP(sig) || LP(receipt)`.
     pub capability: &'a [u8],
     pub target_operation: &'a [u8],
     pub requester: &'a QualifiedOwner,
@@ -431,14 +431,15 @@ impl ScopedGrantRegistry {
             return Err(RenewalRefusal::CapabilityInvalid);
         }
         self.current(&grant, now).map_err(lease_error)?;
-        if request.requester != &g.grantee {
+        let grantee = g.device_grantee().map_err(|_| RenewalRefusal::Invalid)?;
+        if request.requester != grantee {
             return Err(RenewalRefusal::ChallengeMismatch);
         }
         let v = request.verdict;
         if request.home_node != request.peer_node
-            || request.home_node != g.grantee.home_node_id
+            || request.home_node != grantee.home_node_id
             || request.home_node != v.home_node
-            || v.account_anchor != g.grantee.account_anchor
+            || v.account_anchor != grantee.account_anchor
         {
             return Err(RenewalRefusal::HomeMismatch);
         }
@@ -559,7 +560,8 @@ impl ScopedGrantRegistry {
         if self.nonce_consumed_read(admission.requester, &admission.proof.nonce)? {
             return Err(RenewalRefusal::Replay);
         }
-        if admission.requester != &g.grantee {
+        let grantee = g.device_grantee().map_err(|_| RenewalRefusal::Invalid)?;
+        if admission.requester != grantee {
             return Err(RenewalRefusal::ChallengeMismatch);
         }
         self.lease_with_admission(admission.grant, RENEW_RIGHT, clock(), lease_error, |tx| {

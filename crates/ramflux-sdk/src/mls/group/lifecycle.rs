@@ -156,6 +156,17 @@ pub(crate) async fn poll_account(
     engine.drain_owner_controls(now).await?;
     let outcome = Box::pin(engine.poll(notices, foreground, now)).await;
     journal_events(&account.client, &engine.take_events())?;
+    let media_due = std::mem::take(&mut *engine.media_due.borrow_mut());
+    for group in media_due {
+        if let Err(error) =
+            crate::attachment_send::group_import::hydrate(account, &group, now_ms()?).await
+        {
+            tracing::debug!(%error, "group metadata fetch deferred");
+        }
+    }
+    if let Err(error) = crate::attachment_send::group_cleanup::sweep(account).await {
+        tracing::debug!(%error, "group attachment cleanup deferred");
+    }
     outcome
 }
 
@@ -270,17 +281,7 @@ impl GroupEngine<'_> {
         now_ms: u64,
     ) -> Result<(), SdkError> {
         let store = self.store_handle()?;
-        let mut caught_up_before = Vec::new();
-        for id in store.index_ids()? {
-            if let Some(group) = store.group(&id)?
-                && group.member
-                && !group.removed
-                && group.dissolved_seq.is_none()
-                && group.applied_seq == group.log_seq
-            {
-                caught_up_before.push((id, group.applied_seq));
-            }
-        }
+        let caught_up_before = caught_up_groups(&store)?;
         self.poll_welcomes(&store, &mut ids, now_ms).await?;
         // Poll open groups for log growth, including ordinary role entries.
         let opened =
@@ -363,11 +364,29 @@ impl GroupEngine<'_> {
                     store: &store,
                     root: join::data_root(self.client)?,
                 };
-                if let Err(error) = super::apply::maintain(&parts, &id, now_ms).await {
+                let mut events = Vec::new();
+                let result = super::apply::maintain(&parts, &id, now_ms, &mut events).await;
+                self.events.borrow_mut().extend(events);
+                if let Err(error) = result {
                     tracing::debug!(group_id = %host::b64(&id), %error, "group maintenance deferred");
                 }
             }
         }
         Ok(())
     }
+}
+
+fn caught_up_groups(store: &Store) -> Result<Vec<([u8; 32], u64)>, SdkError> {
+    let mut caught_up_before = Vec::new();
+    for id in store.index_ids()? {
+        if let Some(group) = store.group(&id)?
+            && group.member
+            && !group.removed
+            && group.dissolved_seq.is_none()
+            && group.applied_seq == group.log_seq
+        {
+            caught_up_before.push((id, group.applied_seq));
+        }
+    }
+    Ok(caught_up_before)
 }

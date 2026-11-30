@@ -49,11 +49,31 @@ pub(crate) struct Opened {
     layout: SegmentLayout,
     capability: Vec<u8>,
     manifest: MediaManifest,
+    reader: Option<ed25519_dalek::SigningKey>,
 }
 
 impl Opened {
     pub(super) fn recovery_key(&self) -> zeroize::Zeroizing<[u8; 32]> {
         zeroize::Zeroizing::new(*self.key)
+    }
+
+    pub(super) fn group(bound: super::group_bundle::BoundFile) -> Result<Self, Refusal> {
+        let manifest = bound.media.large_manifest;
+        let key = manifest
+            .read_capability
+            .as_slice()
+            .try_into()
+            .map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?;
+        let object_id = super::group_bundle::array(&bound.media.object_id)?;
+        Ok(Self {
+            key: zeroize::Zeroizing::new(key),
+            object_id,
+            relay_hash: manifest.manifest_id,
+            layout: manifest.layout(),
+            capability: bound.capability,
+            manifest,
+            reader: Some(bound.read_key),
+        })
     }
 }
 
@@ -119,10 +139,11 @@ pub(crate) fn open_entry(
         device_id: importer.device_id.to_owned(),
         device_epoch: importer.device_epoch,
     };
+    let device_audience = g.device_grantee().map_err(|_| Refusal::new(CODE_NOT_GRANTEE))?;
     let grantee = DeviceTarget {
-        account_anchor: g.grantee.account_anchor.clone(),
-        device_id: g.grantee.device_id.clone(),
-        device_epoch: g.grantee.device_epoch,
+        account_anchor: device_audience.account_anchor.clone(),
+        device_id: device_audience.device_id.clone(),
+        device_epoch: device_audience.device_epoch,
     };
     let recipient = DeviceTarget {
         account_anchor: slot.recipient.account_anchor.clone(),
@@ -174,6 +195,7 @@ pub(crate) fn open_entry(
         layout: manifest.layout(),
         capability: slot.read_capability.clone(),
         manifest,
+        reader: None,
     })
 }
 
@@ -202,7 +224,11 @@ pub(crate) fn stream_remote(
         }
         let _held = budget::memory_metered(2 * u64::from(SEGMENT_BYTES), meter)?;
         let cipher = fetch_segment(plane, opened, index)?;
-        let expected = opened.manifest.segment_digests[index as usize];
+        let expected = *opened
+            .manifest
+            .segment_digests
+            .get(index as usize)
+            .ok_or(Refusal::new(CODE_LAYOUT_INVALID))?;
         if segment_digest(&cipher).map_err(|_| Refusal::new(CODE_SEAL_FAILED))? != expected {
             return Err(Refusal::new(CODE_SEAL_FAILED));
         }
@@ -242,6 +268,11 @@ pub(super) fn fetch_segment(
     while offset < total {
         let length = (total - offset).min(u64::from(NETWORK_CHUNK));
         let call = ReadCall {
+            operation: ramflux_protocol::attachment_wire::AttachmentReadOperation::Get,
+            reader: opened.reader.as_ref().map(|key| super::plane::OpaqueReader {
+                key,
+                expires_at: opened.manifest.expires_at,
+            }),
             capability: &opened.capability,
             object_id: &opened.object_id,
             manifest_hash: &opened.relay_hash,
@@ -288,7 +319,7 @@ pub(crate) fn stream_owned(
         let _held = budget::memory_metered(2 * u64::from(SEGMENT_BYTES), meter)?;
         let cipher = store.read_named(&row.prepare_id, &segment_name_of(index))?;
         if segment_digest(&cipher).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?
-            != row.segment_digests[index as usize]
+            != *row.segment_digests.get(index as usize).ok_or(Refusal::new(CODE_LAYOUT_INVALID))?
         {
             return Err(Refusal::new(CODE_SEAL_FAILED));
         }

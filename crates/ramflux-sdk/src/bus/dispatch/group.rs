@@ -28,120 +28,156 @@ async fn drive(
     now_ms: u64,
 ) -> Result<Value, SdkError> {
     let account = local_bus_account_mut(state, account_id)?;
+    let network = super::super::method_table::classify(&request.method).is_some_and(|method| {
+        method.class == super::super::method_table::MethodClass::NeedsNetwork
+    });
+    if request.method == "group.message.delete" {
+        let mut slot = None;
+        let runtime = account.client.mls_runtime(&mut slot)?;
+        let engine = GroupEngine::new(&account.client, runtime);
+        let group = gid(&request.body)?;
+        let post = req_str(&request.body, "post_id")?;
+        engine.authorize_media_delete(&group, post, now_ms).await?;
+        crate::attachment_send::group_journal::request_delete(
+            &account.client,
+            &crate::mls::group::b64_id(&group),
+            post,
+        )?;
+        crate::attachment_send::fence_group_post(&group, &crate::mls::group::parse_id16(post)?);
+        engine.fence_media_post(&group, post)?;
+    }
+    if network && let Err(error) = crate::attachment_send::group_cleanup::sweep(account).await {
+        tracing::warn!(%error, "group attachment cleanup deferred");
+    }
+    if super::super::publication_wait::carries_group_media(request) {
+        return Box::pin(super::group_media::send(account, request, now_ms)).await;
+    }
+    if request.method == "group.history" {
+        let mut slot = None;
+        let runtime = account.client.mls_runtime(&mut slot)?;
+        let group = gid(&request.body)?;
+        let engine = GroupEngine::new(&account.client, runtime);
+        if engine.media_group_gate(&group).is_ok() {
+            engine.queue_media_page(
+                &group,
+                opt_u64(&request.body, "after_log_seq"),
+                opt_u64(&request.body, "before_log_seq"),
+                opt_u32(&request.body, "limit"),
+            )?;
+        }
+    }
     let config = account.gateway_config.clone();
     // `LocalBusAccountState.mls` exists only in `itest-mls-debug` builds. Production opens a
     // stack slot; the group state itself lives in the account MLS store.
     let mut runtime_slot = None;
     let runtime = account.client.mls_runtime(&mut runtime_slot)?;
     let engine = GroupEngine::new(&account.client, runtime);
-    let body = &request.body;
-    let method = request.method.as_str();
-    let result = Box::pin(async {
-        Ok(match method {
-            "group.attachment.get" => attachment_get(&engine, body, now_ms).await?,
-            "group.create" => create(&engine, body, now_ms).await?,
-            "group.list" => {
-                engine.list_json(opt_str(body, "cursor"), opt_u32(body, "limit"), now_ms)?
-            }
-            "group.info" => engine.info_json(&gid(body)?, now_ms)?,
-            "group.members" => {
-                engine.members_json(&gid(body)?, opt_str(body, "cursor"), opt_u32(body, "limit"))?
-            }
-            "group.invite.create" => invite_create(&engine, body, now_ms).await?,
-            "group.invite.revoke" => {
-                engine.invite_revoke(&gid(body)?, &id16(body, "invite_id")?, now_ms).await?;
-                json!({ "state": "revoked" })
-            }
-            "group.invite.list" => engine.invites_json(&gid(body)?)?,
-            "group.join" => join_json(&engine, request, now_ms).await?,
-            "group.join.pending" => engine.pending_json()?,
-            "group.requests.list" => {
-                engine
-                    .requests_json(
-                        &gid(body)?,
-                        opt_str(body, "cursor"),
-                        opt_u32(body, "limit"),
-                        now_ms,
-                    )
-                    .await?
-            }
-            "group.requests.approve" => {
-                let seq = engine.approve(&gid(body)?, req_id(body)?, now_ms).await?;
-                json!({ "state": "committed", "log_seq": seq })
-            }
-            "group.requests.decline" | "group.join.cancel" => {
-                private_join(&engine, request, now_ms).await?
-            }
-            "group.send" => engine.send_json(&gid(body)?, body, now_ms).await?,
-            "group.history" => engine.history_json(
-                &gid(body)?,
-                opt_u64(body, "after_log_seq"),
-                opt_u64(body, "before_log_seq"),
-                opt_u32(body, "limit"),
-            )?,
-            "group.refresh" => Box::pin(engine.refresh_json(opt_gid(body)?, now_ms)).await?,
-            "group.mark_read" => engine.mark_read_json(&gid(body)?, req_u64(body, "log_seq")?)?,
-            "group.message.delete" => {
-                engine.delete_json(&gid(body)?, req_str(body, "post_id")?, now_ms).await?
-            }
-            "group.leave" => {
-                engine.leave(&gid(body)?, now_ms).await?;
-                json!({ "state": "left" })
-            }
-            "group.member.remove" => committed(
-                engine.remove(&gid(body)?, req_str(body, "anchor")?, false, now_ms).await?,
-            ),
-            "group.member.unban" => {
-                engine.unban_json(&gid(body)?, req_str(body, "anchor")?, now_ms).await?
-            }
-            "group.member.ban" => {
-                committed(engine.remove(&gid(body)?, req_str(body, "anchor")?, true, now_ms).await?)
-            }
-            "group.role.set" | "group.owner.transfer" | "group.dissolve" => {
-                authority_dispatch(&engine, request, now_ms).await?
-            }
-            "group.settings.set" => {
-                engine.settings_json(&gid(body)?, body, &config, now_ms).await?
-            }
-            "group.catch_up" => {
-                engine
-                    .catch_up_json(
-                        &gid(body)?,
-                        body.get("skip").and_then(Value::as_bool).unwrap_or(false),
-                        now_ms,
-                    )
-                    .await?
-            }
-            "group.void" => {
-                let epoch = engine.void_head(&gid(body)?, req_u64(body, "log_seq")?).await?;
-                json!({ "state": "voided", "epoch": epoch })
-            }
-            _ => return Err(SdkError::LocalBus(format!("unsupported local bus method: {method}"))),
-        })
-    })
-    .await;
+    let result = Box::pin(invoke(&engine, request, &config, now_ms)).await;
     crate::mls::group::journal_events(&account.client, &engine.take_events())?;
+    if let Some(group) = opt_gid(&request.body)?
+        && engine.media_group_gate(&group).is_err()
+    {
+        crate::attachment_send::fence_group(&group);
+        crate::attachment_send::group_journal::fence_group(&account.client, &group)?;
+        if network && let Err(error) = crate::attachment_send::group_cleanup::sweep(account).await {
+            tracing::warn!(%error, "group attachment cleanup deferred");
+        }
+    }
+    if request.method == "group.refresh"
+        && let Ok(body) = &result
+        && let Some(groups) = body.get("groups").and_then(Value::as_array)
+    {
+        for row in groups {
+            if let Some(id) = row.get("group_id").and_then(Value::as_str) {
+                crate::attachment_send::group_import::hydrate(account, &parse_gid(id)?, now_ms)
+                    .await?;
+            }
+        }
+    }
     result
 }
 
-async fn attachment_get(
+async fn invoke(
     engine: &GroupEngine<'_>,
-    body: &Value,
+    request: &LocalBusFrame,
+    config: &crate::gateway::GatewaySessionConfig,
     now_ms: u64,
 ) -> Result<Value, SdkError> {
-    let number = |name: &str, default: u64| -> Result<u64, SdkError> {
-        body.get(name).map_or(Ok(default), |value| value.as_u64().ok_or_else(|| invalid(name)))
-    };
-    let offset = number("offset", 0)?;
-    let limit = u32::try_from(number("limit", 512 * 1024)?).map_err(|_| invalid("limit"))?;
-    let id = req_str(body, "attachment_id")?;
-    let (bytes, size) = engine
-        .load_attachment(&gid(body)?, &crate::mls::group::parse_id(id)?, offset, limit, now_ms)
-        .await?;
-    let width = u64::try_from(bytes.len()).map_err(|_| invalid("attachment length"))?;
-    let next = offset.saturating_add(width);
-    Ok(json!({ "attachment_id":id, "data":crate::mls::group::b64_id(&bytes),
-        "offset":offset, "size":size, "next_offset":(next < size).then_some(next) }))
+    let body = &request.body;
+    let method = request.method.as_str();
+    Ok(match method {
+        "group.create" => create(engine, body, now_ms).await?,
+        "group.list" => {
+            engine.list_json(opt_str(body, "cursor"), opt_u32(body, "limit"), now_ms)?
+        }
+        "group.info" => engine.info_json(&gid(body)?, now_ms)?,
+        "group.members" => {
+            engine.members_json(&gid(body)?, opt_str(body, "cursor"), opt_u32(body, "limit"))?
+        }
+        "group.invite.create" => invite_create(engine, body, now_ms).await?,
+        "group.invite.revoke" => {
+            engine.invite_revoke(&gid(body)?, &id16(body, "invite_id")?, now_ms).await?;
+            json!({ "state": "revoked" })
+        }
+        "group.invite.list" => engine.invites_json(&gid(body)?)?,
+        "group.join" => join_json(engine, request, now_ms).await?,
+        "group.join.pending" => engine.pending_json()?,
+        "group.requests.list" => {
+            engine
+                .requests_json(&gid(body)?, opt_str(body, "cursor"), opt_u32(body, "limit"), now_ms)
+                .await?
+        }
+        "group.requests.approve" => {
+            let seq = engine.approve(&gid(body)?, req_id(body)?, now_ms).await?;
+            json!({ "state": "committed", "log_seq": seq })
+        }
+        "group.requests.decline" | "group.join.cancel" => {
+            private_join(engine, request, now_ms).await?
+        }
+        "group.send" => engine.send_json(&gid(body)?, body, now_ms).await?,
+        "group.history" => engine.history_json(
+            &gid(body)?,
+            opt_u64(body, "after_log_seq"),
+            opt_u64(body, "before_log_seq"),
+            opt_u32(body, "limit"),
+        )?,
+        "group.refresh" => Box::pin(engine.refresh_json(opt_gid(body)?, now_ms)).await?,
+        "group.mark_read" => engine.mark_read_json(&gid(body)?, req_u64(body, "log_seq")?)?,
+        "group.message.delete" => {
+            engine.delete_json(&gid(body)?, req_str(body, "post_id")?, now_ms).await?
+        }
+        "group.leave" => {
+            engine.leave(&gid(body)?, now_ms).await?;
+            json!({ "state": "left" })
+        }
+        "group.member.remove" => {
+            committed(engine.remove(&gid(body)?, req_str(body, "anchor")?, false, now_ms).await?)
+        }
+        "group.member.ban" => {
+            committed(engine.remove(&gid(body)?, req_str(body, "anchor")?, true, now_ms).await?)
+        }
+        "group.member.unban" => {
+            engine.unban_json(&gid(body)?, req_str(body, "anchor")?, now_ms).await?
+        }
+        "group.role.set" | "group.owner.transfer" | "group.dissolve" => {
+            authority_dispatch(engine, request, now_ms).await?
+        }
+        "group.settings.set" => engine.settings_json(&gid(body)?, body, config, now_ms).await?,
+        "group.catch_up" => {
+            engine
+                .catch_up_json(
+                    &gid(body)?,
+                    body.get("skip").and_then(Value::as_bool).unwrap_or(false),
+                    now_ms,
+                )
+                .await?
+        }
+        "group.void" => {
+            let epoch = engine.void_head(&gid(body)?, req_u64(body, "log_seq")?).await?;
+            json!({ "state": "voided", "epoch": epoch })
+        }
+        _ => return Err(SdkError::LocalBus(format!("unsupported local bus method: {method}"))),
+    })
 }
 
 fn committed(log_seq: u64) -> Value {
@@ -277,9 +313,9 @@ fn error_body(code: &str, detail: &str) -> Value {
             "admin" | "owner" => json!({ "required": detail }),
             _ => json!({}),
         },
-        "attachment_too_large" => json!({ "max_bytes": 16_777_216 }),
+        "attachment_too_large" => json!({ "max_bytes": 4_294_967_296_u64 }),
+        "too_many_attachments" => json!({ "max": 16 }),
         "too_many_devices" => json!({"max":ramflux_crypto::large_group::MAX_REMOVED}),
-        "too_many_attachments" => json!({ "max": 10 }),
         "rejoin_needed" => json!({ "reason": detail }),
         "too_large" => u64_field(detail, "max_bytes"),
         "rate_limited" => rate_limited_details(detail),
@@ -330,16 +366,6 @@ fn opt_gid(body: &Value) -> Result<Option<[u8; 32]>, SdkError> {
 }
 
 fn parse_gid(text: &str) -> Result<[u8; 32], SdkError> {
-    if text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        let mut out = [0u8; 32];
-        for (index, slot) in out.iter_mut().enumerate() {
-            let start = index.saturating_mul(2);
-            let pair =
-                text.get(start..start.saturating_add(2)).ok_or_else(|| invalid("group_id"))?;
-            *slot = u8::from_str_radix(pair, 16).map_err(|_| invalid("group_id"))?;
-        }
-        return Ok(out);
-    }
     crate::mls::group::parse_id(text).map_err(|_| invalid("group_id"))
 }
 

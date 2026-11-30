@@ -18,7 +18,6 @@ const HISTORY: &str = "rf/lg/history";
 const PENDING: &str = "rf/lg/pending";
 const JOIN_SK: &str = "rf/lg/join_sk";
 const TOKENS: &str = "rf/lg/tokens";
-const ATTACH: &str = "rf/lg/attach";
 const PRIVACY_U: &str = "rf/lg/privacy_u";
 pub(crate) const INDEX: &str = "rf/lg/index";
 pub(crate) const ROSTER: &str = "rf/lg/roster";
@@ -97,26 +96,22 @@ pub(crate) struct HistoryRow {
     pub is_me: bool,
     pub state: String,
     pub send: Option<Value>,
-    pub attachments: Vec<AttachRef>,
+    pub attachments: Vec<GroupFileRef>,
     pub mentions: Vec<String>,
     #[serde(default)]
     pub reply_to: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct AttachRef {
-    pub blob_ref: String,
+#[serde(deny_unknown_fields)]
+pub(crate) struct GroupFileRef {
     pub state: String,
-    #[serde(default)]
     pub attachment_id: String,
-    #[serde(default)]
     pub name: String,
-    #[serde(default)]
     pub mime: String,
-    #[serde(default)]
     pub size: u64,
-    #[serde(default)]
-    pub thumb: Option<String>,
+    pub expires_at: u64,
+    pub thumb: Option<Value>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -211,7 +206,6 @@ pub(crate) struct TokenPart {
     pub input: [u8; 32],
     #[serde(with = "bytes64")]
     pub output: [u8; 64],
-    pub issued_ms: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -220,24 +214,9 @@ pub(crate) struct Wallet {
     pub post: Vec<TokenPart>,
     pub commit: Vec<TokenPart>,
     pub open: Vec<TokenPart>,
-    pub attach: Vec<TokenPart>,
     pub spent_post: u32,
     pub spent_commit: u32,
-    pub spent_attach: u32,
     pub day_start_ms: u64,
-    pub last_attach_issue_ms: u64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct AttachSecret {
-    pub blob_ref: [u8; 32],
-    pub key: [u8; 32],
-    pub object_id: [u8; 32],
-    pub del_secret: [u8; 32],
-    pub del_hash: [u8; 32],
-    pub plain_len: u64,
-    pub cipher_len: u64,
-    pub post_id: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -502,26 +481,6 @@ impl Store {
 
     pub(crate) fn put_wallet(&self, group: &[u8; 32], wallet: &Wallet) -> Result<(), SdkError> {
         self.write(TOKENS, group, wallet)
-    }
-
-    pub(crate) fn attach(
-        &self,
-        group: &[u8; 32],
-        blob_ref: &[u8; 32],
-    ) -> Result<Option<AttachSecret>, SdkError> {
-        let mut key = group.to_vec();
-        key.extend_from_slice(blob_ref);
-        self.read(ATTACH, &key)
-    }
-
-    pub(crate) fn put_attach(
-        &self,
-        group: &[u8; 32],
-        secret: &AttachSecret,
-    ) -> Result<(), SdkError> {
-        let mut key = group.to_vec();
-        key.extend_from_slice(&secret.blob_ref);
-        self.write(ATTACH, &key, secret)
     }
 
     pub(crate) fn privacy(&self, group: &[u8; 32]) -> Result<PrivacyU, SdkError> {

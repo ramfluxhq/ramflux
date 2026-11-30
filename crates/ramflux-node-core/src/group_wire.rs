@@ -19,9 +19,6 @@
 //! | `blob.get` | member | `blob_ref[32], idx u32` | chunk bytes |
 //! | `submit` | member | `Envelope` (token auth) | `log_seq u64, appended_at u64, head[32], sig[64], var ban_receipt` |
 //! | `blob.put` | member | `blob_ref[32], idx u32, total u32, total_bytes u64, var auth, var chunk` | `received u32, complete u8` |
-//! | `attach.put` | member | `blob_ref[32], idx u32, total u32, total_bytes u64, var del_hash (idx 0: 32 bytes, else empty), var auth (idx 0), var chunk` | `received u32, complete u8` |
-//! | `attach.get` | member | `blob_ref[32], idx u32` | chunk bytes |
-//! | `attach.delete` | member | `blob_ref[32], del_secret[32]` | empty |
 //! | `route.register` | member | `rt[16], var sealed, mention_key[32], mode u8, del_hash[32]` | empty |
 //! | `join` | both | `JoinRequest` (kind decides the session) | queue `u8` |
 //! | `route.delete` | ident | `rt[16], var del_secret` (exactly 32 secret bytes) | empty |
@@ -62,9 +59,6 @@ const MEMBER_OPS: &[&str] = &[
     "blob.get",
     "submit",
     "blob.put",
-    "attach.put",
-    "attach.get",
-    "attach.delete",
     "route.register",
     "join.note",
     "join",
@@ -216,50 +210,40 @@ pub fn blob_put_head(body: &[u8]) -> Option<BlobPutHead> {
     Some(BlobPutHead { blob_ref, idx, total_bytes })
 }
 
-/// Which store an upload goes to; the same `blob_ref` may be pending in both.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub enum UploadClass {
-    /// `blob.put` (group blobs: welcomes, media of the log).
-    Blob,
-    /// `attach.put` (attachment class).
-    Attach,
-}
-
-/// The pending uploads of one session against the 32 MiB cap, `blob.put` and `attach.put`
-/// together. Lives in the session task only.
+/// Pending host MLS blobs against one session's 32 MiB cap.
 #[derive(Debug, Default)]
 pub struct UploadCap {
-    pending: BTreeMap<(UploadClass, [u8; 32]), u64>,
+    pending: BTreeMap<[u8; 32], u64>,
     reserved: u64,
 }
 
 impl UploadCap {
     /// Reserves `total_bytes` for a new upload at chunk 0; `false` when it does not fit or the
     /// upload is already pending.
-    pub fn begin(&mut self, class: UploadClass, blob_ref: [u8; 32], total_bytes: u64) -> bool {
+    pub fn begin(&mut self, blob_ref: [u8; 32], total_bytes: u64) -> bool {
         let next = self.reserved.saturating_add(total_bytes);
         if next > SESSION_UPLOAD_CAP_BYTES
             || self.pending.len() >= SESSION_UPLOADS_MAX
-            || self.pending.contains_key(&(class, blob_ref))
+            || self.pending.contains_key(&blob_ref)
         {
             return false;
         }
-        self.pending.insert((class, blob_ref), total_bytes);
+        self.pending.insert(blob_ref, total_bytes);
         self.reserved = next;
         true
     }
 
     /// Releases an upload that completed or was refused.
-    pub fn finish(&mut self, class: UploadClass, blob_ref: &[u8; 32]) {
-        if let Some(bytes) = self.pending.remove(&(class, *blob_ref)) {
+    pub fn finish(&mut self, blob_ref: &[u8; 32]) {
+        if let Some(bytes) = self.pending.remove(blob_ref) {
             self.reserved = self.reserved.saturating_sub(bytes);
         }
     }
 
-    /// Whether `blob_ref` is pending in this session in `class`.
+    /// Whether `blob_ref` is pending in this session.
     #[must_use]
-    pub fn holds(&self, class: UploadClass, blob_ref: &[u8; 32]) -> bool {
-        self.pending.contains_key(&(class, *blob_ref))
+    pub fn holds(&self, blob_ref: &[u8; 32]) -> bool {
+        self.pending.contains_key(blob_ref)
     }
 }
 
@@ -269,18 +253,7 @@ mod tests {
 
     #[test]
     fn session_split_keeps_tokens_and_signatures_apart() {
-        for op in [
-            "status",
-            "read",
-            "blob.get",
-            "submit",
-            "blob.put",
-            "attach.put",
-            "attach.get",
-            "attach.delete",
-            "route.register",
-            "join",
-        ] {
+        for op in ["status", "read", "blob.get", "submit", "blob.put", "route.register", "join"] {
             assert!(frame_op_allowed(GroupDirectKind::Member, op), "member {op}");
         }
         for op in ["tokens", "welcome.get", "create", "route.delete", "invite.put", "join.pending"]
@@ -329,34 +302,19 @@ mod tests {
     fn upload_cap_reserves_declared_bytes_and_releases_them() {
         let mut cap = UploadCap::default();
         let half = SESSION_UPLOAD_CAP_BYTES / 2;
-        assert!(cap.begin(UploadClass::Blob, [1; 32], half));
-        assert!(!cap.begin(UploadClass::Blob, [1; 32], 1), "same upload twice");
-        assert!(cap.begin(UploadClass::Blob, [2; 32], half));
-        assert!(!cap.begin(UploadClass::Blob, [3; 32], 1), "cap reached");
-        cap.finish(UploadClass::Blob, &[1; 32]);
-        assert!(cap.begin(UploadClass::Blob, [3; 32], half));
-        assert!(cap.holds(UploadClass::Blob, &[3; 32]) && !cap.holds(UploadClass::Blob, &[1; 32]));
+        assert!(cap.begin([1; 32], half));
+        assert!(!cap.begin([1; 32], 1), "same upload twice");
+        assert!(cap.begin([2; 32], half));
+        assert!(!cap.begin([3; 32], 1), "cap reached");
+        cap.finish(&[1; 32]);
+        assert!(cap.begin([3; 32], half));
+        assert!(cap.holds(&[3; 32]) && !cap.holds(&[1; 32]));
         let mut many = UploadCap::default();
         for index in 0..SESSION_UPLOADS_MAX {
             let mut blob_ref = [0_u8; 32];
             blob_ref[0] = u8::try_from(index).expect("test: index fits");
-            assert!(many.begin(UploadClass::Blob, blob_ref, 1));
+            assert!(many.begin(blob_ref, 1));
         }
-        assert!(!many.begin(UploadClass::Blob, [200; 32], 1), "too many pending uploads");
-    }
-
-    #[test]
-    fn attach_and_blob_uploads_share_one_cap_but_not_one_key() {
-        let mut cap = UploadCap::default();
-        let half = SESSION_UPLOAD_CAP_BYTES / 2;
-        assert!(cap.begin(UploadClass::Blob, [4; 32], half));
-        assert!(cap.begin(UploadClass::Attach, [4; 32], half), "same ref, other class");
-        assert!(!cap.begin(UploadClass::Attach, [5; 32], 1), "declared bytes of both count");
-        assert!(cap.holds(UploadClass::Attach, &[4; 32]));
-        cap.finish(UploadClass::Attach, &[4; 32]);
-        assert!(
-            !cap.holds(UploadClass::Attach, &[4; 32]) && cap.holds(UploadClass::Blob, &[4; 32])
-        );
-        assert!(cap.begin(UploadClass::Attach, [5; 32], half));
+        assert!(!many.begin([200; 32], 1), "too many pending uploads");
     }
 }

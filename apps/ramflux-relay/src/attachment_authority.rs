@@ -232,6 +232,7 @@ impl SourceIssuer {
         let now = clock();
         let v = self.validate(request, now)?;
         let g = v.grant.grant();
+        let grantee = g.device_grantee().map_err(|_| RenewalRefusal::Invalid)?;
         let authority = self.registry.authority();
         let proof = AttachmentReplayProof {
             nonce: v.proof.nonce,
@@ -247,7 +248,7 @@ impl SourceIssuer {
                     grant: &v.grant,
                     challenge: v.attestation.challenge,
                     target_hash: v.target.hash().map_err(|_| RenewalRefusal::Invalid)?,
-                    requester: &g.grantee,
+                    requester: grantee,
                     home_node: &v.attestation.home_issuer,
                     home_epoch: v.home_epoch,
                     payload_generation: v.target.payload_generation,
@@ -277,7 +278,7 @@ impl SourceIssuer {
             grant_epoch: g.epoch,
             source_authority: authority.source.clone(),
             authority_generation: authority.generation,
-            requester_digest: requester_digest(&g.grantee).map_err(|_| RenewalRefusal::Invalid)?,
+            requester_digest: requester_digest(grantee).map_err(|_| RenewalRefusal::Invalid)?,
             rights: 1 << (v.target.op - 1),
             token_issuer: self.policy.token_issuer.clone(),
             issued_at,
@@ -319,6 +320,7 @@ impl SourceIssuer {
         )
         .map_err(|_| RenewalRefusal::CapabilityInvalid)?;
         let g = grant.grant();
+        let grantee = g.device_grantee().map_err(|_| RenewalRefusal::Invalid)?;
         let row = self.registry.lookup(&g.grant_id)?.ok_or(RenewalRefusal::CapabilityInvalid)?;
         if row.capability != ramflux_protocol::encode_base64url(&req.grant) {
             return Err(RenewalRefusal::CapabilityInvalid);
@@ -336,7 +338,7 @@ impl SourceIssuer {
         if attest.home_issuer != req.peer_node
             || attest.home_issuer != verdict.home_node
             || attest.requester.home_node_id != verdict.home_node
-            || g.grantee.home_node_id != verdict.home_node
+            || grantee.home_node_id != verdict.home_node
             || attest.requester.account_anchor != verdict.account_anchor
         {
             return Err(RenewalRefusal::HomeMismatch);
@@ -352,7 +354,7 @@ impl SourceIssuer {
         attest
             .verify(&verdict.home_node_key, &home_signature)
             .map_err(|_| RenewalRefusal::HomeMismatch)?;
-        attest.validate(&request, &grant, &g.grantee, &attest.challenge, now).map_err(|err| {
+        attest.validate(&request, &grant, grantee, &attest.challenge, now).map_err(|err| {
             if err.0 == "forward time" {
                 RenewalRefusal::Expired
             } else {
@@ -366,7 +368,7 @@ impl SourceIssuer {
         })?;
         let pop_signature: [u8; 64] =
             req.requester_signature.as_slice().try_into().map_err(|_| RenewalRefusal::Invalid)?;
-        pop.verify(&g.grantee.signing_public_key, &pop_signature)
+        pop.verify(&grantee.signing_public_key, &pop_signature)
             .map_err(|_| RenewalRefusal::Invalid)?;
         Ok(Validated {
             grant,

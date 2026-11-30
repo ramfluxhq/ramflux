@@ -178,6 +178,7 @@ pub(crate) async fn maintain(
     parts: &Parts<'_>,
     group_id: &[u8; 32],
     now_ms: u64,
+    events: &mut Vec<GroupEvent>,
 ) -> Result<(), SdkError> {
     let mut group = commit::load_group(parts.store, group_id)?;
     require_member(&group)?;
@@ -226,7 +227,7 @@ pub(crate) async fn maintain(
     if parts.store.read::<bool>("rf/lg/snapshot-due", group_id)?.unwrap_or(false) {
         super::roster::publish_snapshot(parts, &mut group, now_ms).await?;
     }
-    post::flush_delayed(parts, &group, now_ms).await?;
+    post::flush_delayed(parts, &group, now_ms, events).await?;
     if parts.store.outbox(&group.group_id)?.is_some() {
         return Ok(());
     }
@@ -417,7 +418,7 @@ fn apply_own(
         }
         group.applied_seq = entry.seq;
         group.log_seq = group.log_seq.max(entry.seq);
-        note_sent(&projected, group, header.post_id, entry.seq, entry.appended_at_ms)?;
+        note_sent(&projected, group, header.post_id, header.kind, entry.seq, entry.appended_at_ms)?;
         note_head(&pending, group, entry)?;
         pending.put_group_progress(group)?;
         pending.commit_projection()?;
@@ -428,7 +429,14 @@ fn apply_own(
             let pending = parts.store.staging();
             let projected = Parts { mls: parts.mls, store: &pending, root: parts.root.clone() };
             pending.clear_outbox(&group.group_id)?;
-            note_sent(&projected, group, header.post_id, entry.seq, entry.appended_at_ms)?;
+            note_sent(
+                &projected,
+                group,
+                header.post_id,
+                header.kind,
+                entry.seq,
+                entry.appended_at_ms,
+            )?;
             group.applied_seq = entry.seq;
             group.log_seq = group.log_seq.max(entry.seq);
             if header.kind == EnvKind::Commit {
@@ -691,6 +699,13 @@ fn record_application(
     let header = &entry.envelope.header;
     if header.kind == EnvKind::Tombstone {
         let post_id = b64(&header.post_id);
+        super::media::erase(parts.store, &group.group_id, &header.post_id)?;
+        let mut rows = parts.store.history(&group.group_id)?;
+        if let Some(row) = rows.iter_mut().find(|row| row.post_id == post_id) {
+            "deleted".clone_into(&mut row.state);
+            row.attachments.clear();
+        }
+        parts.store.put_history(&group.group_id, &rows)?;
         let post_log_seq = parts
             .store
             .history(&group.group_id)?
@@ -720,6 +735,7 @@ fn note_sent(
     parts: &Parts<'_>,
     group: &GroupRow,
     post_id: [u8; 16],
+    kind: EnvKind,
     log_seq: u64,
     appended_at: u64,
 ) -> Result<(), SdkError> {
@@ -728,9 +744,22 @@ fn note_sent(
     let Some(row) = rows.iter_mut().find(|row| row.post_id == id) else {
         return Ok(());
     };
+    if kind == EnvKind::Tombstone {
+        row.state = "deleted".into();
+        row.body.clear();
+        row.attachments.clear();
+        row.send = None;
+        super::media::mark_deleted(parts.store, &group.group_id, &id, log_seq)?;
+        return parts.store.put_history(&group.group_id, &rows);
+    }
+    if kind != EnvKind::Post || row.state == "deleted" {
+        return Ok(());
+    }
     row.log_seq = Some(log_seq);
     row.appended_at = Some(appended_at);
     "sent".clone_into(&mut row.state);
+    super::media::accept(parts.store, &group.group_id, &post_id)?;
+    super::media::restore_projection(parts.store, &group.group_id, &post_id, row)?;
     parts.store.put_history(&group.group_id, &rows)
 }
 
@@ -813,6 +842,9 @@ async fn resubmit(parts: &Parts<'_>, group: &mut GroupRow, now_ms: u64) -> Resul
     let Some(out) = parts.store.outbox(&group.group_id)? else {
         return Ok(());
     };
+    if super::media::reconcile_outbox(parts.store, group, &out)? {
+        return Ok(());
+    }
     let envelope = ramflux_crypto::large_group::Envelope::decode(&out.bytes)
         .map_err(|error| fail("internal", error.to_string()))?;
     if !matches!(envelope.header.lifecycle, ramflux_crypto::large_group::Lifecycle::None) {
@@ -1052,16 +1084,19 @@ fn store_received(
     let author_p = author.map(|row| b64(&row.p)).unwrap_or_default();
     let post_id = b64(&entry.envelope.header.post_id);
     let (body, attachments) = if frame.kind == "attachment" {
-        (
-            String::new(),
-            super::attach::receive_content(
+        (String::new(), {
+            if !frame.refs.is_empty() {
+                return Err(fail("layout_invalid", "native media refs"));
+            }
+            super::media::remember_received(
                 parts.store,
                 &group.group_id,
-                &post_id,
+                &entry.envelope.header.post_id,
+                entry.envelope.header.epoch,
                 frame.content,
-                &frame.refs,
-            )?,
-        )
+            )?;
+            Vec::new()
+        })
     } else {
         (String::from_utf8_lossy(frame.content).into_owned(), Vec::new())
     };
@@ -1086,6 +1121,9 @@ fn store_received(
         rows.push(stored);
     }
     parts.store.put_history(&group.group_id, &rows)?;
+    if frame.kind == "attachment" {
+        return Ok(());
+    }
     let author_body = leaf_author(parts, group, sender_leaf);
     events.push(events::post_event(
         &group.group_id,
@@ -1160,12 +1198,13 @@ fn project_received(
             if *removed {
                 group.removed = true;
                 group.member = false;
+                super::media::fence_unpublished(parts.store, &group.group_id)?;
             }
             project_commit(parts, group, entry, now_ms)?;
         }
         ramflux_mls::ReceivedMessage::Proposal { .. }
         | ramflux_mls::ReceivedMessage::Own { .. } => {
-            note_sent(parts, group, header.post_id, entry.seq, entry.appended_at_ms)?;
+            note_sent(parts, group, header.post_id, header.kind, entry.seq, entry.appended_at_ms)?;
         }
     }
     Ok(())

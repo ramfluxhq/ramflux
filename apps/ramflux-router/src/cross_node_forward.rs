@@ -5,6 +5,7 @@
 use ramflux_node_core::{FederatedEnvelopeForwardResponse, HomeSubmitForward, NodeCoreError};
 use ramflux_transport::{MeshHttpClient, MeshTlsConfig, RawMeshPost};
 use std::time::{Duration, Instant};
+mod attachment_reader;
 
 const FORWARD_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_REPLY_BYTES: usize = 1024 * 1024;
@@ -15,6 +16,7 @@ pub(crate) struct Client {
     endpoint: String,
     tls: MeshTlsConfig,
     http: MeshHttpClient,
+    relay_attachment_endpoint: Option<String>,
 }
 
 pub(crate) fn configure(
@@ -35,6 +37,11 @@ pub(crate) fn configure(
             service_key: config.mesh.service_key.clone().into(),
         },
         http: MeshHttpClient::new(),
+        relay_attachment_endpoint: ramflux_node_core::environment::var(
+            "RAMFLUX_RELAY_ATTACHMENT_ENDPOINT",
+        )
+        .ok()
+        .filter(|endpoint| !endpoint.is_empty()),
     })
 }
 

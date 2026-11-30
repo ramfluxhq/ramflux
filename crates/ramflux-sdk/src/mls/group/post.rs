@@ -11,10 +11,9 @@ use ramflux_crypto::large_group::{
 };
 use serde_json::{Value, json};
 
-use super::attach::{self, too_many};
-use super::commit;
+use super::commit::{self, require_member};
 use super::host::{b64, b64_fixed, fail, put_var, random_bytes};
-use super::store::{AttachRef, GroupRow, HistoryRow, PrivacyU};
+use super::store::{GroupFileRef, GroupRow, HistoryRow, PrivacyU};
 use super::tokens::take;
 use super::{Parts, SendState};
 use crate::SdkError;
@@ -70,15 +69,8 @@ pub(crate) async fn delete_own(
     let Some(row) = rows.iter().find(|row| row.post_id == post_id && row.is_me) else {
         return Err(fail("not_found", "post"));
     };
-    for attach in &row.attachments {
-        let blob = b64_fixed::<32>(&attach.blob_ref)?;
-        if let Some(secret) = parts.store.attach(group_id, &blob)? {
-            attach::delete(parts.store, &group, &parts.root, &secret, now_ms, &group.owner_seed)
-                .await?;
-        }
-    }
     if row.log_seq.is_none() {
-        mark_deleted(parts, group_id, post_id)?;
+        mark_deleted(parts, group_id, post_id, 0)?;
         return Ok(SendState::Sent { log_seq: 0 });
     }
     let id = b64_fixed::<16>(post_id)?;
@@ -103,63 +95,57 @@ pub(crate) async fn delete_own(
     match commit::submit(parts, &group, &envelope, "post", now_ms).await {
         Ok(receipt) => {
             parts.store.clear_outbox(group_id)?;
-            mark_deleted(parts, group_id, post_id)?;
+            mark_deleted(parts, group_id, post_id, receipt.log_seq)?;
             Ok(SendState::Sent { log_seq: receipt.log_seq })
         }
         Err(error) => Ok(super::send_state_of(Err(error))),
     }
 }
 
-pub(crate) async fn load_attachment(
-    parts: &Parts<'_>,
-    group_id: &[u8; 32],
-    blob_ref: &[u8; 32],
-    offset: u64,
-    limit: u32,
-    now_ms: u64,
-) -> Result<(Vec<u8>, u64), SdkError> {
-    let group = commit::load_group(parts.store, group_id)?;
-    super::ownership::require_active(&group)?;
-    super::ban_policy::require_ready(parts.store, group_id)?;
-    let secret =
-        parts.store.attach(group_id, blob_ref)?.ok_or_else(|| fail("not_found", "attachment"))?;
-    let bytes = attach::download(
-        parts.store,
-        &group,
-        &parts.root,
-        &secret,
-        offset,
-        limit,
-        now_ms,
-        &group.owner_seed,
-    )
-    .await?;
-    Ok((bytes, secret.plain_len))
-}
-
 pub(crate) async fn flush_delayed(
     parts: &Parts<'_>,
     group: &GroupRow,
     now_ms: u64,
+    events: &mut Vec<super::events::GroupEvent>,
 ) -> Result<(), SdkError> {
     let rows = parts.store.history(&group.group_id)?;
     let due: Vec<HistoryRow> = rows.into_iter().filter(|row| delayed_due(row, now_ms)).collect();
     for row in due {
         let id = b64_fixed::<16>(&row.post_id)?;
         let code = kind_code(&row.kind);
-        let mut refs = Vec::new();
-        for attach in &row.attachments {
-            refs.push(b64_fixed::<32>(&attach.blob_ref)?);
-        }
+        let refs = Vec::new();
+        let content = if row.kind == "attachment" {
+            match super::media::payload(parts.store, &group.group_id, &id, group.epoch) {
+                Ok(content) => content,
+                Err(SdkError::Mls { code: "epoch_changed", .. }) => continue,
+                Err(SdkError::Mls {
+                    code: code @ ("attachment_expired" | "attachment_revoked" | "layout_invalid"),
+                    ..
+                }) => {
+                    super::media::fail_post(parts.store, &group.group_id, &id, code)?;
+                    events.push(super::events::post_state_event(
+                        &group.group_id,
+                        &row.post_id,
+                        "failed",
+                        json!({"reason":code}),
+                        None,
+                    ));
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            row.body.as_bytes().to_vec()
+        };
         let mentions = row.mentions.clone();
         let reply = row.reply_to.clone();
-        let _ = deliver(
+        let state = deliver(
             parts,
             group,
             code,
             &row.kind,
             id,
-            row.body.as_bytes(),
+            &content,
             &refs,
             row.attachments.clone(),
             None,
@@ -170,6 +156,18 @@ pub(crate) async fn flush_delayed(
             reply.as_deref(),
         )
         .await?;
+        let quota = super::tokens::quota_view(group, &parts.store.wallet(&group.group_id)?, now_ms);
+        let (name, params) = super::json_out::state_value(&state, &quota);
+        events.push(super::events::post_state_event(
+            &group.group_id,
+            &row.post_id,
+            &name,
+            params,
+            match state {
+                SendState::Sent { log_seq } => Some(log_seq),
+                _ => None,
+            },
+        ));
     }
     Ok(())
 }
@@ -182,7 +180,7 @@ async fn deliver(
     post_id: [u8; 16],
     content: &[u8],
     refs: &[[u8; 32]],
-    attachments: Vec<AttachRef>,
+    attachments: Vec<GroupFileRef>,
     del_hash: Option<[u8; 32]>,
     now_ms: u64,
     existing: bool,
@@ -221,18 +219,7 @@ async fn deliver(
         )?;
     }
     let envelope = match seal_post(
-        parts,
-        group,
-        kind_code,
-        post_id,
-        content,
-        refs,
-        &attachments,
-        del_hash,
-        tags,
-        mentions,
-        reply_to,
-        now_ms,
+        parts, group, kind_code, post_id, content, refs, del_hash, tags, mentions, reply_to, now_ms,
     )
     .await
     {
@@ -302,7 +289,6 @@ async fn seal_post(
     post_id: [u8; 16],
     content: &[u8],
     refs: &[[u8; 32]],
-    attachments: &[AttachRef],
     del_hash: Option<[u8; 32]>,
     tags: [[u8; 16]; 8],
     mentions: &[String],
@@ -313,14 +299,7 @@ async fn seal_post(
         take(parts.store, group, &parts.root, TokenBucket::Post, 1, now_ms, &group.owner_seed)
             .await?;
     let secret = secrets.pop().ok_or_else(|| fail("rate_limited", "post"))?;
-    let attachment_content;
-    let wire_content = if kind_code == KIND_ATTACH {
-        attachment_content = attach::post_content(parts.store, &group.group_id, attachments)?;
-        attachment_content.as_slice()
-    } else {
-        content
-    };
-    let plain = commit::padded(framed(kind_code, wire_content, refs, mentions, reply_to)?)?;
+    let plain = commit::padded(framed(kind_code, content, refs, mentions, reply_to)?)?;
     let envelope = commit::seal_application(
         parts,
         group,
@@ -334,7 +313,7 @@ async fn seal_post(
     Ok(envelope)
 }
 
-fn privacy_hold(
+pub(super) fn privacy_hold(
     parts: &Parts<'_>,
     group: &GroupRow,
     now_ms: u64,
@@ -404,7 +383,7 @@ fn store_pending(
     post_id: &[u8; 16],
     kind_name: &str,
     content: &[u8],
-    attachments: Vec<AttachRef>,
+    attachments: Vec<GroupFileRef>,
     state: &SendState,
     mentions: &[String],
     reply_to: Option<&str>,
@@ -420,7 +399,7 @@ fn store_pending(
             appended_at: None,
             post_id: b64(post_id),
             kind: kind_name.to_owned(),
-            body: String::from_utf8_lossy(content).into_owned(),
+            body: history_body(parts, group, post_id, kind_name, content)?,
             author_p: b64(&super::display::our_p(&group.owner_seed)),
             is_me: true,
             state: "pending".to_owned(),
@@ -438,7 +417,7 @@ fn store_queued(
     post_id: &[u8; 16],
     kind_name: &str,
     content: &[u8],
-    attachments: Vec<AttachRef>,
+    attachments: Vec<GroupFileRef>,
     error: &SdkError,
     mentions: &[String],
     reply_to: Option<&str>,
@@ -451,7 +430,7 @@ fn store_queued(
             appended_at: None,
             post_id: b64(post_id),
             kind: kind_name.to_owned(),
-            body: String::from_utf8_lossy(content).into_owned(),
+            body: history_body(parts, group, post_id, kind_name, content)?,
             author_p: b64(&super::display::our_p(&group.owner_seed)),
             is_me: true,
             state: "pending".to_owned(),
@@ -469,7 +448,7 @@ fn store_sent(
     post_id: &[u8; 16],
     kind_name: &str,
     content: &[u8],
-    attachments: Vec<AttachRef>,
+    attachments: Vec<GroupFileRef>,
     log_seq: u64,
     appended_at: u64,
     mentions: &[String],
@@ -483,7 +462,7 @@ fn store_sent(
             appended_at: Some(appended_at),
             post_id: b64(post_id),
             kind: kind_name.to_owned(),
-            body: String::from_utf8_lossy(content).into_owned(),
+            body: history_body(parts, group, post_id, kind_name, content)?,
             author_p: b64(&super::display::our_p(&group.owner_seed)),
             is_me: true,
             state: "sent".to_owned(),
@@ -493,6 +472,20 @@ fn store_sent(
             reply_to: reply_to.map(str::to_owned),
         },
     )
+}
+
+fn history_body(
+    parts: &Parts<'_>,
+    group: &GroupRow,
+    post: &[u8; 16],
+    kind: &str,
+    content: &[u8],
+) -> Result<String, SdkError> {
+    if kind == "attachment" {
+        super::media::caption(parts.store, &group.group_id, post)
+    } else {
+        Ok(String::from_utf8_lossy(content).into_owned())
+    }
 }
 
 fn upsert(parts: &Parts<'_>, group_id: &[u8; 32], row: HistoryRow) -> Result<(), SdkError> {
@@ -505,10 +498,19 @@ fn upsert(parts: &Parts<'_>, group_id: &[u8; 32], row: HistoryRow) -> Result<(),
     parts.store.put_history(group_id, &rows)
 }
 
-fn mark_deleted(parts: &Parts<'_>, group_id: &[u8; 32], post_id: &str) -> Result<(), SdkError> {
+fn mark_deleted(
+    parts: &Parts<'_>,
+    group_id: &[u8; 32],
+    post_id: &str,
+    seq: u64,
+) -> Result<(), SdkError> {
     let mut rows = parts.store.history(group_id)?;
     if let Some(row) = rows.iter_mut().find(|row| row.post_id == post_id) {
         "deleted".clone_into(&mut row.state);
+        row.attachments.clear();
+        row.body.clear();
+        row.send = None;
+        super::media::mark_deleted(parts.store, group_id, post_id, seq)?;
     }
     parts.store.put_history(group_id, &rows)
 }
@@ -547,16 +549,10 @@ fn as_send(error: SdkError) -> Result<SendState, SdkError> {
     Err(error)
 }
 
-pub(crate) struct OutboundFile {
-    pub bytes: Vec<u8>,
-    pub name: String,
-    pub mime: String,
-}
-
 pub(crate) enum Outbound {
     Text(String),
     Card(String),
-    Files(Vec<OutboundFile>),
+    Native(Box<super::media::NativePost>),
 }
 
 pub(crate) struct TrackedSend {
@@ -575,9 +571,13 @@ pub(crate) async fn send_tracked(
     now_ms: u64,
 ) -> Result<TrackedSend, SdkError> {
     let group = commit::load_group(parts.store, group_id)?;
+    require_member(&group)?;
     super::ownership::require_active(&group)?;
     super::ban_policy::require_ready(parts.store, group_id)?;
-    let post_id = random_bytes::<16>()?;
+    let post_id = match &body {
+        Outbound::Native(draft) => draft.post_id,
+        _ => random_bytes::<16>()?,
+    };
     let tags = super::routes::post_tags(&post_id, mention_keys, random_bytes)?;
     let mut events = Vec::new();
     let (code, name, content, refs, stored, del_hash) = match body {
@@ -590,17 +590,14 @@ pub(crate) async fn send_tracked(
             }
             (KIND_CARD, "card", card.into_bytes(), Vec::new(), Vec::new(), None)
         }
-        Outbound::Files(files) => {
-            too_many(files.len())?;
-            events.push(super::events::post_state_event(
-                group_id,
-                &b64(&post_id),
-                "uploading",
-                json!({}),
-                None,
-            ));
-            let packed = pack_files(parts, &group, &post_id, &files, now_ms).await?;
-            (KIND_ATTACH, "attachment", Vec::new(), packed.0, packed.1, packed.2)
+        Outbound::Native(draft) => {
+            if draft.epoch != group.epoch {
+                return Err(fail("epoch_changed", "metadata must be resealed"));
+            }
+            let stored = super::media::remember_outgoing(parts.store, group_id, &draft)?;
+            let content =
+                super::media::payload(parts.store, group_id, &draft.post_id, group.epoch)?;
+            (KIND_ATTACH, "attachment", content, Vec::new(), stored, None)
         }
     };
     let state = deliver(
@@ -618,38 +615,6 @@ pub(crate) async fn send_tracked(
         ));
     }
     Ok(TrackedSend { post_id: b64(&post_id), state, events })
-}
-
-async fn pack_files(
-    parts: &Parts<'_>,
-    group: &GroupRow,
-    post_id: &[u8; 16],
-    files: &[OutboundFile],
-    now_ms: u64,
-) -> Result<(Vec<[u8; 32]>, Vec<AttachRef>, Option<[u8; 32]>), SdkError> {
-    let mut refs = Vec::new();
-    let mut stored = Vec::new();
-    let mut del_hash = None;
-    for file in files {
-        let sealed = attach::seal(&b64(post_id), &file.bytes)?;
-        if del_hash.is_none() {
-            del_hash = Some(sealed.secret.del_hash);
-        }
-        attach::upload(parts.store, group, &parts.root, &sealed, now_ms, &group.owner_seed).await?;
-        refs.push(sealed.secret.blob_ref);
-        let size =
-            u64::try_from(file.bytes.len()).map_err(|_| fail("attachment_too_large", "length"))?;
-        stored.push(AttachRef {
-            blob_ref: b64(&sealed.secret.blob_ref),
-            state: "available".to_owned(),
-            attachment_id: b64(&sealed.secret.blob_ref),
-            name: file.name.clone(),
-            mime: file.mime.clone(),
-            size,
-            thumb: None,
-        });
-    }
-    Ok((refs, stored, del_hash))
 }
 
 #[cfg(test)]

@@ -154,8 +154,20 @@ impl Env {
     }
     fn verdict(&self) -> HomeVerdict {
         HomeVerdict {
-            account_anchor: self.g().grantee.account_anchor.clone(),
-            home_node: self.g().grantee.home_node_id.clone(),
+            account_anchor: self
+                .g()
+                .audience
+                .device()
+                .expect("test: device grant audience")
+                .account_anchor
+                .clone(),
+            home_node: self
+                .g()
+                .audience
+                .device()
+                .expect("test: device grant audience")
+                .home_node_id
+                .clone(),
             home_node_key: home_key().verifying_key().to_bytes(),
             home_epoch: 1,
             home_record_hash: [3; 32],
@@ -170,9 +182,17 @@ impl Env {
                 &ChallengeMint {
                     capability: cap,
                     target_operation: &op,
-                    requester: &g.grantee,
-                    home_node: &g.grantee.home_node_id,
-                    peer_node: &g.grantee.home_node_id,
+                    requester: g.audience.device().expect("test: device grant audience"),
+                    home_node: &g
+                        .audience
+                        .device()
+                        .expect("test: device grant audience")
+                        .home_node_id,
+                    peer_node: &g
+                        .audience
+                        .device()
+                        .expect("test: device grant audience")
+                        .home_node_id,
                     verdict: &verdict,
                 },
                 self.now,
@@ -202,12 +222,17 @@ impl Env {
     ) -> RenewAdmitRequest {
         let renew_hash = request.target().unwrap().0.hash().unwrap();
         let mut w = ForwardAttestation {
-            requester: g.grantee.clone(),
+            requester: g.audience.device().expect("test: device grant audience").clone(),
             grant_hash: g.hash().unwrap(),
             grant_id: g.grant_id,
             grant_epoch: g.epoch,
             source_issuer: ISSUER.into(),
-            home_issuer: g.grantee.home_node_id.clone(),
+            home_issuer: g
+                .audience
+                .device()
+                .expect("test: device grant audience")
+                .home_node_id
+                .clone(),
             challenge,
             operation_hash: renew_hash,
             issued_at: self.now,
@@ -216,7 +241,10 @@ impl Env {
         (tweak.w)(&mut w);
         let mut pop = RequesterPop {
             operation_hash: renew_hash,
-            requester_digest: requester_digest(&g.grantee).unwrap(),
+            requester_digest: requester_digest(
+                g.audience.device().expect("test: device grant audience"),
+            )
+            .unwrap(),
             nonce: [nonce; 32],
             issued_at: self.now,
             expires_at: self.now + 30,
@@ -273,9 +301,19 @@ fn large_source_issuer_renews_foreign_grant_without_sender_device() {
                 &ChallengeMint {
                     capability: &e.cap,
                     target_operation: &frozen_target,
-                    requester: &e.g().grantee,
-                    home_node: &e.g().grantee.home_node_id,
-                    peer_node: &e.g().grantee.home_node_id,
+                    requester: e.g().audience.device().expect("test: device grant audience"),
+                    home_node: &e
+                        .g()
+                        .audience
+                        .device()
+                        .expect("test: device grant audience")
+                        .home_node_id,
+                    peer_node: &e
+                        .g()
+                        .audience
+                        .device()
+                        .expect("test: device grant audience")
+                        .home_node_id,
                     verdict: &verdict,
                 },
                 [0xc1; 32],
@@ -291,7 +329,13 @@ fn large_source_issuer_renews_foreign_grant_without_sender_device() {
         proof: field(&j, &["renewal_pop", "bytes_hex"]),
         requester_signature: field(&j, &["renewal_pop", "signature_hex"]),
         grant: e.cap.clone(),
-        peer_node: e.g().grantee.home_node_id.clone(),
+        peer_node: e
+            .g()
+            .audience
+            .device()
+            .expect("test: device grant audience")
+            .home_node_id
+            .clone(),
         home_verdict: verdict,
     };
     // Received-byte round trips: decode then encode is byte-identical.

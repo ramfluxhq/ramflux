@@ -153,6 +153,9 @@ impl AttachmentSends {
         if targets.is_empty() {
             return;
         }
+        if let Err(error) = crate::attachment_send::stop_group_uploads(account, account_id, only) {
+            tracing::warn!(%error, "group publication stop deferred");
+        }
         // A lock or suspend drain is durable: a replay after restart starts paused.
         if only.is_none()
             && let Some(account) = account

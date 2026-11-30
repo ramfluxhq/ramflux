@@ -162,6 +162,21 @@ impl RouterHandle {
         }
     }
 
+    pub(crate) fn forward_attachment_reader(
+        &self,
+        request: ramflux_node_core::AttachmentReaderEnvelope,
+        local_source: bool,
+    ) -> Result<ramflux_node_core::AttachmentMeshReply, ramflux_node_core::NodeCoreError> {
+        let Self::Tokio(runtime) = self;
+        runtime
+            .cross_node_forward
+            .get()
+            .ok_or_else(|| {
+                ramflux_node_core::NodeCoreError::ItestHttp("reader transport unavailable".into())
+            })?
+            .attachment_reader(request, local_source)
+    }
+
     pub(crate) fn install_cross_node_forward(
         &self,
         client: crate::cross_node_forward::Client,
