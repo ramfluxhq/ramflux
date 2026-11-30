@@ -594,7 +594,10 @@ impl<K: MlsKv> Gate<'_, '_, K> {
             &config::join_config(self.kind),
             welcome,
         )
-        .map_err(MlsError::mls)?
+        .map_err(|error| match error {
+            openmls::prelude::WelcomeError::NoMatchingKeyPackage => MlsError::WelcomeNotForDevice,
+            other => MlsError::mls(other),
+        })?
         .skip_lifetime_validation()
         .build()
         .map_err(MlsError::mls)?;

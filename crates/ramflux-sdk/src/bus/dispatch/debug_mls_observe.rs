@@ -57,10 +57,25 @@ pub(super) async fn dispatch(
     body: &Value,
 ) -> Result<Value, SdkError> {
     let mut value = match text(body, "action")? {
-        "capabilities" => {
-            Ok(json!({"actions":["scope","inventory","key_packages","daily","snapshot"]}))
+        "capabilities" => Ok(
+            json!({"actions":["scope","inventory","key_packages","daily","snapshot","inbox_drain","recovery_barrier"]}),
+        ),
+        "inbox_drain" => {
+            let gate = account.client.inbox_drain.get();
+            Ok(
+                json!({"generation":gate.generation(),"allows_ephemeral":gate.allows_ephemeral(gate.generation()),"typing_dropped":gate.typing_dropped()}),
+            )
         }
         "scope" => scope(&account.client, body),
+        "recovery_barrier" => {
+            let scope = scope_id(&account.client, body)?;
+            super::submit_barrier::arm_recovery(
+                &account.client,
+                &scope,
+                std::path::PathBuf::from(text(body, "socket_path")?),
+            )?;
+            Ok(json!({"armed":true}))
+        }
         "inventory" => inventory(&account.client),
         "key_packages" => key_packages(account).await,
         "daily" => daily(&account.client, body),

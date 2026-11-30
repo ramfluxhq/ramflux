@@ -749,7 +749,8 @@ impl<K: MlsKv> Mls<K> {
     /// Join the group a Welcome describes.
     ///
     /// # Errors
-    /// `too_large`, `policy_rejected`, `credential_rejected` or a provider failure.
+    /// `too_large`, `policy_rejected`, `credential_rejected`, `welcome_not_for_device`
+    /// or a provider failure.
     pub fn join(&self, welcome: &[u8]) -> Result<Staged<'_, K, JoinOutput>, MlsError> {
         self.join_checked(welcome, None, None)
     }

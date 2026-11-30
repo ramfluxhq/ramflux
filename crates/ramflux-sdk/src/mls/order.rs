@@ -981,7 +981,16 @@ pub(crate) async fn catch_up<K: MlsKv>(
             if entry.log_seq <= state.log_seq {
                 return Err(unexpected("since (log position went backwards)"));
             }
-            let result = apply_entry(mls, &mut state, local_epoch, entry)?;
+            let mut result = apply_entry(mls, &mut state, local_epoch, entry)?;
+            if matches!(result.applied, Applied::Failed) {
+                let Some(retried) =
+                    refetch_failed_entry(access, mls, &mut state, local_epoch, entry).await?
+                else {
+                    store.put(&scope.conversation_id, &state)?;
+                    return Ok(CatchUpOutcome::NotYetAvailable);
+                };
+                result = retried;
+            }
             match result.own {
                 Some(OwnMark::Merged) => {
                     own = OwnResolution::Merged { log_seq: entry.log_seq };
@@ -999,12 +1008,6 @@ pub(crate) async fn catch_up<K: MlsKv>(
                     return Ok(CatchUpOutcome::Removed);
                 }
                 Applied::Failed => {
-                    #[cfg(feature = "itest-mls-debug")]
-                    crate::bus::dispatch::debug_mls::observe::failed_entry(
-                        mls,
-                        &state.group_id,
-                        state.log_seq,
-                    );
                     store.put(&scope.conversation_id, &state)?;
                     return Ok(CatchUpOutcome::Forked);
                 }
@@ -1017,6 +1020,29 @@ pub(crate) async fn catch_up<K: MlsKv>(
         }
     }
     Ok(CatchUpOutcome::Current { log_seq: state.log_seq, own })
+}
+
+/// Refetch one failed ordered entry before declaring the scope forked.
+async fn refetch_failed_entry<K: MlsKv>(
+    access: &mut impl MlsFrameAccess,
+    mls: &Mls<K>,
+    state: &mut ConvState,
+    local_epoch: u64,
+    entry: &DmCommitEntry,
+) -> Result<Option<ApplyResult>, SdkError> {
+    #[cfg(feature = "itest-mls-debug")]
+    crate::bus::dispatch::debug_mls::observe::failed_entry(mls, &state.group_id, state.log_seq);
+    let request =
+        DmOrderOp::Since(DmSince { group_id: state.group_id.clone(), log_seq: state.log_seq });
+    let Some(reply) = call(access, request).await? else { return Ok(None) };
+    let DmOrderReply::Commits { entries, .. } = reply else {
+        return Err(unexpected("failed-entry refetch"));
+    };
+    let retried = entries
+        .iter()
+        .find(|candidate| candidate.log_seq == entry.log_seq)
+        .ok_or_else(|| unexpected("failed entry absent from refetch"))?;
+    apply_entry(mls, state, local_epoch, retried).map(Some)
 }
 
 /// What `status` said.
@@ -1342,11 +1368,29 @@ async fn finish_establish<K: MlsKv>(
         SubmitOutcome::RateLimited { retry_after } if row.flag == DmSubmitFlag::Create => {
             Ok(EstablishOutcome::RateLimited { retry_after })
         }
+        SubmitOutcome::RateLimited { retry_after } => {
+            lost_or_adopted(
+                access,
+                mls,
+                store,
+                scope,
+                row,
+                EstablishResolution { now, limited: Some(retry_after) },
+            )
+            .await
+        }
         SubmitOutcome::GroupTaken
         | SubmitOutcome::ScopeTaken { .. }
-        | SubmitOutcome::Replaced { .. }
-        | SubmitOutcome::RateLimited { .. } => {
-            lost_or_adopted(access, mls, store, scope, row, now).await
+        | SubmitOutcome::Replaced { .. } => {
+            lost_or_adopted(
+                access,
+                mls,
+                store,
+                scope,
+                row,
+                EstablishResolution { now, limited: None },
+            )
+            .await
         }
         SubmitOutcome::Refused(code) => {
             abandon_establish(mls, store, &scope.conversation_id, &row.group_id)?;
@@ -1363,14 +1407,20 @@ async fn finish_establish<K: MlsKv>(
     }
 }
 
+struct EstablishResolution {
+    now: u64,
+    limited: Option<u64>,
+}
+
 async fn lost_or_adopted<K: MlsKv>(
     access: &mut impl MlsFrameAccess,
     mls: &Mls<K>,
     store: &ConvStore<'_, K>,
     scope: &Scope,
     row: &EstablishRow,
-    now: u64,
+    resolution: EstablishResolution,
 ) -> Result<EstablishOutcome, SdkError> {
+    let EstablishResolution { now, limited } = resolution;
     let named = status(access, scope).await?;
     match keep_stage(&named, &row.group_id) {
         StageKeep::NotYetAvailable => Ok(EstablishOutcome::NotYetAvailable),
@@ -1389,9 +1439,29 @@ async fn lost_or_adopted<K: MlsKv>(
             })
         }
         StageKeep::Delete => {
+            if let Some(retry_after) = limited_missing_group(mls, &named, limited)? {
+                // The refused recovery did not restore this device's lost head. Keep
+                // its staged bytes; a matching status above still adopts a lost reply.
+                return Ok(EstablishOutcome::RateLimited { retry_after });
+            }
             abandon_establish(mls, store, &scope.conversation_id, &row.group_id)?;
             Ok(EstablishOutcome::LostRace(reconcile(access, mls, store, scope, now).await?))
         }
+    }
+}
+
+fn limited_missing_group<K: MlsKv>(
+    mls: &Mls<K>,
+    named: &StatusOutcome,
+    limited: Option<u64>,
+) -> Result<Option<u64>, SdkError> {
+    let (Some(retry_after), StatusOutcome::Group { group_id, .. }) = (limited, named) else {
+        return Ok(None);
+    };
+    match mls.status(group_id) {
+        Ok(_) => Ok(None),
+        Err(MlsError::NotFound(_)) => Ok(Some(retry_after)),
+        Err(error) => Err(error.into()),
     }
 }
 

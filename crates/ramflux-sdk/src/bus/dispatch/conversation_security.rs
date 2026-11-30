@@ -7,6 +7,13 @@
 //! A Welcome is fanned only after `merge_own` (`EstablishOutcome::Established`). Fan-out failure
 //! does not roll the merge back. The same operation id replays `identity_change_pending`.
 
+#[path = "conversation_security_membership.rs"]
+mod membership;
+#[path = "conversation_security_recovery.rs"]
+mod recovery;
+use recovery::local_scope_lost;
+pub(crate) use recovery::reestablish_known_scope;
+
 use crate::client::trust_pins::{self, SendGate};
 use crate::mls::SqlMlsKv;
 use crate::mls::key_packages::{self, FetchOutcome, FetchedKeyPackage};
@@ -518,7 +525,14 @@ pub(crate) fn schedule_observed_devices(
             else {
                 continue;
             };
-            missing |= !runtime.mls().status(&state.group_id)?.members.iter().any(|member| {
+            let status = match runtime.mls().status(&state.group_id) {
+                Ok(status) => status,
+                // Public authority can be refreshed while an admitted scope is recovering.
+                // ReEstablish supplies its complete roster; an Add needs a live local group.
+                Err(ramflux_mls::MlsError::NotFound(_)) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            missing |= !status.members.iter().any(|member| {
                 member.root_commitment.as_deref() == Some(body.account_anchor.as_str())
                     && member.device_id.as_deref() == Some(device_id.as_str())
             });
@@ -589,8 +603,13 @@ fn note_stranger_welcome_client(
         return Ok(());
     }
     match join_welcome(client, welcome, from_own, peers) {
-        Ok(()) => return Ok(()),
-        Err(SdkError::NetworkingPending) => {}
+        Ok(()) => {
+            tracing::debug!("MLS Welcome joined");
+            return Ok(());
+        }
+        Err(SdkError::NetworkingPending) => {
+            tracing::debug!("MLS Welcome retained pending contact consent");
+        }
         Err(error) => return Err(error),
     }
     let db = client.account_db()?;
@@ -657,6 +676,10 @@ fn join_welcome(
             }
             _ => return Err(SdkError::InboundRejected("invalid DM Welcome root set".into())),
         };
+        client.account_db()?.persist_actor_state(
+            &format!("mls-admission/{}", hex(&joined.group_id)),
+            &joined.epoch,
+        )?;
         // Joining never selects the current group. A status pass will select the orderer's group.
         remember_scope(client, &scope, now_u64())
     })
@@ -683,10 +706,32 @@ async fn welcome_peers(
         let runtime = crate::mls::MlsRuntime::open_for(client, &roots)?;
         let missing = match runtime.mls().join(bytes) {
             Ok(staged) => {
-                drop(staged);
-                return Ok(peers);
+                // Authority discovery is not membership discovery: a cached peer needs no
+                // refresh, but still belongs to the verified Welcome's conversation binding.
+                let joined = staged.output();
+                let roots = joined
+                    .members
+                    .iter()
+                    .filter_map(|member| member.root_commitment.clone())
+                    .collect::<std::collections::BTreeSet<_>>();
+                let own = client.own_account_anchor()?;
+                let expected_count = match joined.kind {
+                    ramflux_mls::GroupKind::Own => 1,
+                    ramflux_mls::GroupKind::Dm => 2,
+                    ramflux_mls::GroupKind::Group => return Err(not_member("welcome")),
+                };
+                if roots.len() != expected_count || !roots.contains(&own) || !roots.contains(sender)
+                {
+                    return Err(not_member("welcome"));
+                }
+                return Ok(roots.into_iter().collect());
             }
             Err(ramflux_mls::MlsError::AuthorityNeeded(root)) => root,
+            Err(ramflux_mls::MlsError::WelcomeNotForDevice) => {
+                return Err(SdkError::InboundRejected(
+                    "MLS Welcome is not addressed to this device".into(),
+                ));
+            }
             Err(error) => return Err(error.into()),
         };
         if !refreshed.insert(missing.clone()) || refreshed.len() > 2 {
@@ -711,16 +756,24 @@ pub(crate) async fn prepare_welcome(
     let Some(bytes) = stranger_welcome_bytes(&entry.envelope.encrypted_payload) else {
         return Ok(None);
     };
+    let note = |error: &SdkError| {
+        tracing::debug!(inbox_seq = entry.inbox_seq, %error, "MLS Welcome preparation deferred or refused");
+    };
     let reference = client.inbound_device_reference(entry)?;
     let (root, _) = ramflux_protocol::parse_qualified_device_id(&reference)?
         .ok_or(SdkError::IdentityRootMissing)?;
-    client.cache_verified_device_manifest(engine.config(), &root, "mls-welcome").await?;
-    client.authenticated_envelope_sender(
-        crate::client::identity_authority::HeadUse::NewAuthorization,
-        entry,
-    )?;
-    verify_welcome_report(&entry.envelope)?;
-    let peers = welcome_peers(client, engine, &bytes, &root).await?;
+    client
+        .cache_verified_device_manifest(engine.config(), &root, "mls-welcome")
+        .await
+        .inspect_err(note)?;
+    client
+        .authenticated_envelope_sender(
+            crate::client::identity_authority::HeadUse::NewAuthorization,
+            entry,
+        )
+        .inspect_err(note)?;
+    verify_welcome_report(&entry.envelope).inspect_err(note)?;
+    let peers = welcome_peers(client, engine, &bytes, &root).await.inspect_err(note)?;
     Ok(Some(PreparedWelcome { bytes, from_own: root == client.own_account_anchor()?, peers }))
 }
 
@@ -805,10 +858,34 @@ pub(crate) fn stranger_welcome_bytes(payload: &str) -> Option<Vec<u8>> {
     welcome_ciphertext(payload)
 }
 
-fn evict_forgotten(client: &RamfluxClient, forgotten: &[Vec<u8>]) {
+fn evict_forgotten(client: &RamfluxClient, forgotten: &[Vec<u8>]) -> Result<(), SdkError> {
     for id in forgotten {
         client.seal_cache.borrow_mut().evict_group(id);
+        client.account_db()?.remove_actor_state(&format!("mls-admission/{}", hex(id)))?;
     }
+    Ok(())
+}
+
+/// Only a recorded, authenticated Welcome proves that an epoch predates this leaf's admission.
+pub(crate) fn require_admitted_epoch(
+    client: &RamfluxClient,
+    group_id: &[u8],
+    epoch: u64,
+) -> Result<(), SdkError> {
+    if let Some(joined) =
+        client.account_db()?.load_actor_state::<u64>(&format!("mls-admission/{}", hex(group_id)))?
+        && epoch < joined
+    {
+        tracing::debug!(
+            message_epoch = epoch,
+            joined_epoch = joined,
+            "pre-admission MLS application refused"
+        );
+        return Err(SdkError::InboundRejected(
+            "MLS application predates this device's authenticated Welcome".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn welcome_envelope(
@@ -962,12 +1039,39 @@ async fn submit_welcome(
     let anchor = pending.anchor.as_str();
     let manifest =
         client.cache_verified_device_manifest(engine.config(), anchor, "mls_welcome").await?;
+    let roster = client
+        .custody_message_roster(anchor, &manifest.principal_id)?
+        .ok_or(SdkError::NetworkingPending)?;
     let own = client.owned_device_identity()?;
-    for device in manifest.devices {
+    if anchor != own.root_commitment() && roster.devices.is_empty() {
+        return Err(SdkError::NetworkingPending);
+    }
+    let now = crate::custody::network_now()?;
+    tracing::debug!(
+        directory_devices = manifest.devices.len(),
+        message_devices = roster.devices.len(),
+        "MLS Welcome recipient roster"
+    );
+    // An authority-only response proves the head but contains no prekey directory entries.
+    // Welcome recipients need current message authorization, not another prekey lookup.
+    for device in &roster.authority.envelope().body.devices {
+        if !roster.devices.contains(&device.device_id) {
+            continue;
+        }
         if anchor == own.root_commitment() && device.device_id == own.device_id() {
             continue;
         }
-        let envelope = welcome_envelope(client, &device.target_delivery_id, pending)?;
+        roster.authority.authorize(
+            &ramflux_protocol::custody::DeviceRef {
+                account_anchor: anchor.into(),
+                device_id: device.device_id.clone(),
+                device_epoch: device.device_epoch,
+            },
+            "message",
+            now,
+        )?;
+        let target = ramflux_protocol::qualified_device_id(anchor, &device.device_id)?;
+        let envelope = welcome_envelope(client, &target, pending)?;
         crate::client::recipient_home::submit_addressed(client, engine, envelope, Some(anchor))
             .await?;
     }
@@ -980,14 +1084,29 @@ fn open_kv(client: &RamfluxClient) -> Result<SqlMlsKv, SdkError> {
 
 async fn fetch_packages(
     client: &RamfluxClient,
-    engine: &mut impl crate::gateway::access::MlsFrameAccess,
+    engine: &mut impl crate::gateway::access::GatewaySessionAccess,
     anchor: &str,
 ) -> Result<FetchOutcome, SdkError> {
-    if crate::client::recipient_home::foreign_target(client, anchor)?.is_some() {
-        let packages = fetch_foreign(client, anchor, std::time::Duration::from_secs(10)).await?;
-        return Ok(FetchOutcome::Fetched(packages));
-    }
-    key_packages::fetch(engine, anchor).await
+    Box::pin(client.cache_verified_device_manifest(engine.config(), anchor, "mls-key-packages"))
+        .await?;
+    let authority = client
+        .current_custody_authority(anchor, crate::custody::network_now()?)?
+        .ok_or(SdkError::NetworkingPending)?;
+    let roster = client
+        .custody_message_roster(anchor, &authority.envelope().body.principal_id)?
+        .ok_or(SdkError::NetworkingPending)?;
+    let outcome = if crate::client::recipient_home::foreign_target(client, anchor)?.is_some() {
+        FetchOutcome::Fetched(
+            fetch_foreign(client, anchor, std::time::Duration::from_secs(10)).await?,
+        )
+    } else {
+        key_packages::fetch(engine, anchor).await?
+    };
+    let FetchOutcome::Fetched(mut packages) = outcome else { return Ok(outcome) };
+    // A home can retain packages published before a device was revoked. Selecting only its
+    // current message roster avoids poisoning the whole Add; MLS still verifies each package.
+    packages.retain(|package| roster.devices.contains(&package.device_id));
+    Ok(FetchOutcome::Fetched(packages))
 }
 
 async fn fetch_foreign(
@@ -997,6 +1116,8 @@ async fn fetch_foreign(
 ) -> Result<Vec<FetchedKeyPackage>, SdkError> {
     let key = format!("mls-foreign-kp/{anchor}");
     if let Some(row) = client.account_db()?.load_actor_state::<ForeignKp>(&key)? {
+        // A prefetched one-time package belongs to one establishment attempt only.
+        client.account_db()?.remove_actor_state(&key)?;
         return Ok(row.packages);
     }
     let base = crate::client::recipient_home::required_public_base(client, anchor, None).await?;
@@ -1026,7 +1147,9 @@ pub(crate) async fn cache_foreign_key_packages(
     if ConvStore::new(&kv).get(&scope.conversation_id)?.is_some() {
         return Ok(());
     }
-    fetch_foreign(client, anchor, timeout).await?;
+    if !client.account_db()?.actor_state_exists(&format!("mls-foreign-kp/{anchor}"))? {
+        fetch_foreign(client, anchor, timeout).await?;
+    }
     Ok(())
 }
 
@@ -1036,17 +1159,39 @@ struct HeldOrReady {
     forgotten: Vec<Vec<u8>>,
 }
 
+struct EstablishSend<'a> {
+    scope: &'a Scope,
+    anchor: &'a str,
+    conversation: &'a str,
+    operation: &'a str,
+    kind: EstablishKind,
+}
+
 async fn establish_dm(
     client: &RamfluxClient,
     engine: &mut impl crate::gateway::access::GatewaySessionAccess,
-    scope: &Scope,
-    anchor: &str,
-    conversation: &str,
-    operation: &str,
+    request: EstablishSend<'_>,
 ) -> Result<HeldOrReady, SdkError> {
+    let EstablishSend { scope, anchor, conversation, operation, kind } = request;
+    if kind == EstablishKind::ReEstablish {
+        // A previous group may already have consumed the cached peer packages.
+        for root in &scope.anchors {
+            let key = format!("mls-foreign-kp/{root}");
+            let db = client.account_db()?;
+            tracing::debug!(
+                cache_present = db.actor_state_exists(&key)?,
+                "MLS scope replacement refreshes key packages"
+            );
+            db.remove_actor_state(&key)?;
+        }
+    }
     let now = now_u64();
-    let mut packages = match fetch_packages(client, engine, anchor).await? {
+    let mut packages = match fetch_packages(client, engine, anchor)
+        .await
+        .inspect_err(|error| tracing::debug!(%error, "MLS peer package acquisition deferred"))?
+    {
         FetchOutcome::NotYetAvailable => {
+            tracing::debug!("MLS peer packages not yet available");
             enqueue(client, conversation, operation, "orderer_unreachable")?;
             return Ok(HeldOrReady {
                 prepared: PreparedSend::Held { reason: "orderer_unreachable" },
@@ -1069,13 +1214,16 @@ async fn establish_dm(
         packages.retain(|package| package.device_id != own.device_id());
     } else {
         let FetchOutcome::Fetched(mut siblings) =
-            fetch_packages(client, engine, own.root_commitment()).await?
+            fetch_packages(client, engine, own.root_commitment()).await.inspect_err(
+                |error| tracing::debug!(%error, "MLS own package acquisition deferred"),
+            )?
         else {
             return Err(SdkError::NetworkingPending);
         };
         siblings.retain(|package| package.device_id != own.device_id());
         packages.extend(siblings);
     }
+    tracing::debug!(package_count = packages.len(), "MLS establishment packages selected");
     let outcome = {
         let kv = open_kv(client)?;
         let peers: Vec<&str> = scope.anchors.iter().map(String::as_str).collect();
@@ -1085,14 +1233,30 @@ async fn establish_dm(
             engine,
             runtime.mls(),
             &store,
-            order::Establish { scope, key_packages: &packages, kind: EstablishKind::Create },
+            order::Establish { scope, key_packages: &packages, kind },
             now,
         )
-        .await?
+        .await
+        .inspect_err(|error| tracing::debug!(%error, "MLS ordered establishment deferred"))?
     };
+    establish_result(client, scope, conversation, operation, kind, outcome)
+}
+
+fn establish_result(
+    client: &RamfluxClient,
+    scope: &Scope,
+    conversation: &str,
+    operation: &str,
+    kind: EstablishKind,
+    outcome: EstablishOutcome,
+) -> Result<HeldOrReady, SdkError> {
+    let now = now_u64();
     let prepared = match outcome {
         EstablishOutcome::Established { welcome, forgotten, .. } => {
             remember_scope(client, scope, now)?;
+            for root in &scope.anchors {
+                client.account_db()?.remove_actor_state(&format!("mls-foreign-kp/{root}"))?;
+            }
             if !welcome.is_empty() {
                 for target in &scope.anchors {
                     queue_welcome(client, target, &welcome)?;
@@ -1122,6 +1286,13 @@ async fn establish_dm(
                 welcome: None,
                 forgotten: Vec::new(),
             }
+        }
+        EstablishOutcome::RateLimited { retry_after } if kind == EstablishKind::ReEstablish => {
+            return Err(crate::bindings::AdapterError::new(
+                crate::bindings::GeneratedErrorCode::RateLimited,
+                format!("scope recovery is rate limited; retry after {retry_after}s"),
+            )
+            .into());
         }
         EstablishOutcome::RateLimited { .. }
         | EstablishOutcome::LostRace(ReconcileOutcome::UnknownScope) => {
@@ -1160,7 +1331,11 @@ pub(crate) async fn ensure_dm(
         if state.removed {
             return Err(not_member(&conversation));
         }
+        if local_scope_lost(client, &scope)? {
+            return reestablish_known_scope(client, engine, &scope).await;
+        }
         remember_scope(client, &scope, now_u64())?;
+        Box::pin(membership::remove_known_revoked(client, engine, &scope)).await?;
         return Ok(());
     }
     // A Welcome can already be installed while the orderer's scope has not been reconciled.
@@ -1175,8 +1350,19 @@ pub(crate) async fn ensure_dm(
         }
         ReconcileOutcome::UnknownScope => {}
     }
-    let held = establish_dm(client, engine, &scope, anchor, &conversation, operation).await?;
-    evict_forgotten(client, &held.forgotten);
+    let held = establish_dm(
+        client,
+        engine,
+        EstablishSend {
+            scope: &scope,
+            anchor,
+            conversation: &conversation,
+            operation,
+            kind: EstablishKind::Create,
+        },
+    )
+    .await?;
+    evict_forgotten(client, &held.forgotten)?;
     if held.welcome.is_some() {
         drain_welcomes(client, engine).await?;
     }
@@ -1211,7 +1397,7 @@ pub(crate) async fn prepare_dm(
         let kv = open_kv(&account.client)?;
         ConvStore::new(&kv).get(&scope.conversation_id)?.is_some()
     };
-    if exists {
+    if exists && !local_scope_lost(&account.client, &scope)? {
         remember_scope(&account.client, &scope, now_u64())?;
         return Ok(PreparedSend::Ready);
     }
@@ -1223,8 +1409,24 @@ pub(crate) async fn prepare_dm(
         }
         Err(error) => return Err(error),
     };
-    let result =
-        establish_dm(&account.client, &mut engine, &scope, &anchor, conversation, operation).await;
+    if exists {
+        let result = reestablish_known_scope(&account.client, &mut engine, &scope).await;
+        account.apply_session_metadata(engine);
+        result?;
+        return Ok(PreparedSend::Ready);
+    }
+    let result = establish_dm(
+        &account.client,
+        &mut engine,
+        EstablishSend {
+            scope: &scope,
+            anchor: &anchor,
+            conversation,
+            operation,
+            kind: EstablishKind::Create,
+        },
+    )
+    .await;
     let held = match result {
         Ok(held) => held,
         Err(error) => {
@@ -1232,7 +1434,7 @@ pub(crate) async fn prepare_dm(
             return Err(error);
         }
     };
-    evict_forgotten(&account.client, &held.forgotten);
+    evict_forgotten(&account.client, &held.forgotten)?;
     if held.welcome.is_some() {
         note_error(drain_welcomes(&account.client, &mut engine).await, "mls welcome fan-out");
     }
@@ -1376,6 +1578,10 @@ async fn tick_scopes(
     let rows = scopes(&account.client)?;
     for row in &rows {
         let Some(scope) = scope_of_row(row) else { continue };
+        if local_scope_lost(&account.client, &scope)? {
+            reestablish_known_scope(&account.client, engine, &scope).await?;
+            continue;
+        }
         {
             let peers: Vec<&str> = scope.anchors.iter().map(String::as_str).collect();
             let runtime = crate::mls::MlsRuntime::open_for(&account.client, &peers)?;
@@ -1386,8 +1592,20 @@ async fn tick_scopes(
             ) {
                 continue;
             }
-            let _ = order::catch_up(engine, runtime.mls(), &store, &scope).await?;
+            match order::catch_up(engine, runtime.mls(), &store, &scope).await? {
+                order::CatchUpOutcome::Pruned => {
+                    reestablish_known_scope(&account.client, engine, &scope).await?;
+                    continue;
+                }
+                order::CatchUpOutcome::Forked => {
+                    store_fork(&account.client, &scope, now)?;
+                    reestablish_known_scope(&account.client, engine, &scope).await?;
+                    continue;
+                }
+                _ => {}
+            }
         }
+        Box::pin(membership::remove_known_revoked(&account.client, engine, &scope)).await?;
         let outcome = {
             let kv = open_kv(&account.client)?;
             let mut slot = None;
@@ -1438,7 +1656,7 @@ async fn tick_scopes(
                 );
             }
         }
-        evict_forgotten(&account.client, &doomed);
+        evict_forgotten(&account.client, &doomed)?;
     }
     drain_device_adds(account, engine).await?;
     clear_custody(&account.client)?;
@@ -1578,72 +1796,6 @@ fn drain_pin_sync(account: &mut LocalBusAccountState) -> Result<(), SdkError> {
     Ok(())
 }
 
-fn note_recovery_if_marked(account: &LocalBusAccountState) {
-    let Ok(root) = account.client.account_index().map(|index| index.root().to_path_buf()) else {
-        return;
-    };
-    let Ok(id) = account.client.account_db().map(|db| db.local_account_id.clone()) else {
-        return;
-    };
-    if !take_recovery_marker(&root, &id) {
-        return;
-    }
-    let result = (|| -> Result<(), SdkError> {
-        let anchor = account.client.own_account_anchor()?;
-        let device = account
-            .client
-            .device_branch
-            .as_ref()
-            .ok_or(SdkError::IdentityRootMissing)?
-            .device_id
-            .clone();
-        let db = account.client.account_db()?;
-        let mut awaiting_admission = false;
-        for key in db.actor_state_keys(SCOPE_PREFIX)? {
-            let Some(row) = db.load_actor_state::<ScopeRow>(&key)? else { continue };
-            let Some(scope) = scope_of_row(&row) else { continue };
-            let peers = scope.anchors.iter().map(String::as_str).collect::<Vec<_>>();
-            let runtime = crate::mls::MlsRuntime::open_for(&account.client, &peers)?;
-            let Some(state) = ConvStore::new(runtime.mls().kv()).get(&scope.conversation_id)?
-            else {
-                continue;
-            };
-            if state.removed {
-                continue;
-            }
-            let added = runtime
-                .mls()
-                .status(&state.group_id)?
-                .members
-                .iter()
-                .filter(|member| {
-                    member.root_commitment.as_deref() == Some(anchor.as_str())
-                        && member.device_id.as_deref() == Some(device.as_str())
-                })
-                .map(member_json)
-                .collect::<Vec<_>>();
-            if added.is_empty() {
-                awaiting_admission = true;
-                continue;
-            }
-            let conversation_id = hex(&scope.conversation_id);
-            let body = json!({"conversation_id":conversation_id,"added":added,"removed":[]});
-            let event_key = format!("{EVENT_PREFIX}devices-changed/{conversation_id}");
-            if load_event(&account.client, &event_key)?.as_ref() != Some(&body) {
-                store_event(&account.client, "devices-changed", &conversation_id, body)?;
-            }
-        }
-        if awaiting_admission {
-            mark_recovery_marker(&root, &id)?;
-        }
-        Ok(())
-    })();
-    if result.is_err() {
-        note_error(mark_recovery_marker(&root, &id), "mls recovery event retry");
-    }
-    note_error(result, "mls devices-changed");
-}
-
 fn drain_admitted_strangers(client: &RamfluxClient) -> Result<(), SdkError> {
     let automatic = client.contact_request_policy()?.as_str() == "auto_accept";
     let own = client.own_account_anchor()?;
@@ -1683,7 +1835,6 @@ pub(crate) async fn on_unlock(account: &mut LocalBusAccountState) -> Result<(), 
     if account.native_setup.is_some() && account.connection_work.is_none() {
         return Ok(());
     }
-    note_recovery_if_marked(account);
     drain_admitted_strangers(&account.client)?;
     let mut engine = match account.session_client().await {
         Ok(engine) => engine,
@@ -1703,6 +1854,7 @@ pub(crate) async fn on_unlock(account: &mut LocalBusAccountState) -> Result<(), 
             Err(error) if order::is_not_yet_available(&error) => {}
             Err(error) => tracing::warn!(%error, "mls key package top-up"),
         }
+        Box::pin(recovery::recover_marked(account, &mut engine)).await?;
         if let Err(error) = ensure_self_group(account, &mut engine).await
             && !order::is_not_yet_available(&error)
         {

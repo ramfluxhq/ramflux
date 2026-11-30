@@ -22,6 +22,9 @@ pub enum MlsError {
     /// The message could not be decrypted (including replays).
     #[error("decrypt failed")]
     DecryptFailed,
+    /// The Welcome has no encrypted group secret matching a local `KeyPackage`.
+    #[error("welcome is not for this device")]
+    WelcomeNotForDevice,
     /// The directory has no head for the account anchor, or its head is older than the credential
     /// presented: fetch the custody record, then retry once (`authority_needed`).
     #[error("authority needed: {0}")]
@@ -64,6 +67,7 @@ impl MlsError {
             Self::TooLarge(_) => "too_large",
             Self::WrongEpoch => "wrong_epoch",
             Self::DecryptFailed => "decrypt_failed",
+            Self::WelcomeNotForDevice => "welcome_not_for_device",
             Self::AuthorityNeeded(_) => "authority_needed",
             Self::NotFound(_) => "not_found",
             Self::DeviceSetTooLarge { .. } => "device_set_too_large",

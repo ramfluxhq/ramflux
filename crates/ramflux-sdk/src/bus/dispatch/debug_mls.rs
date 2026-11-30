@@ -15,6 +15,12 @@ use crate::prelude::*;
 #[path = "debug_mls_observe.rs"]
 pub(crate) mod observe;
 
+#[cfg(feature = "itest-mls-debug")]
+#[path = "debug_mls_barrier.rs"]
+mod submit_barrier;
+#[cfg(feature = "itest-mls-debug")]
+pub(super) use submit_barrier::before_recovery;
+
 /// Route one `debug.mls.*` request.
 #[cfg_attr(not(feature = "itest-mls-debug"), allow(clippy::unused_async))]
 pub(crate) async fn dispatch(
@@ -456,12 +462,13 @@ mod enabled {
     }
 
     mod d5 {
-        use ramflux_mls::{GroupKind, MlsError, MlsKv, WriteBatch, WriteOp};
+        use ramflux_mls::{GroupKind, MlsError};
         use ramflux_protocol::custody::DeviceRef;
         use serde_json::{Value, json};
 
         use super::{
-            Facade, LocalBusAccountState, SdkError, bad, from_hex, group_id, number, text, to_hex,
+            Facade, LocalBusAccountState, SdkError, abs_path, bad, from_hex, group_id, number,
+            out_path, read_blob, read_message_blob, text, to_hex, write,
         };
         use crate::mls::order::{
             CommitOutcome, ConvStore, DmGroupKind, DmOrderOp, DmSubmit, DmSubmitFlag, Scope,
@@ -471,8 +478,6 @@ mod enabled {
 
         const SELF_UPDATE_CAP: u64 = 128;
         const DELIVER_CAP: usize = 256;
-        const CONV_LABEL: &str = "mls/conv";
-        const CONV_GROUP_LABEL: &str = "mls/conv_group";
         const DELIVER_PREFIX: &str = "mls-deliver-order/";
 
         pub(super) async fn handle(
@@ -584,30 +589,47 @@ mod enabled {
                         .map_err(|error| MlsError::Internal(error.to_string()))?;
                     Err(MlsError::Internal("self_as_dm was unexpectedly accepted".to_owned()))
                 }
-                "conversation_id" => welcome_other_conversation(mls, &account.client, body),
+                "fixture" => welcome_fixture(&account.client, body),
+                "conversation_id" => welcome_other_conversation(&account.client, body),
                 other => Err(bad(&format!("unknown tamper {other}"))),
             }
         }
 
+        fn welcome_fixture(client: &RamfluxClient, body: &Value) -> Result<Value, MlsError> {
+            let own = client.own_account_anchor().map_err(|error| mls_err(&error))?;
+            let peer = text(body, "peer")?;
+            let runtime = crate::mls::MlsRuntime::open_for(client, &[peer])
+                .map_err(|error| mls_err(&error))?;
+            let mls = runtime.mls();
+            let package = read_blob(
+                &abs_path(body, "key_package_path")?,
+                ramflux_mls::MAX_KEY_PACKAGE_BYTES,
+            )?;
+            let path = out_path(body, "welcome_path")?;
+            let binding = ramflux_mls::RfConversation::dm(&own, peer)?;
+            let created =
+                mls.create_with(GroupKind::Dm, None, Some(&binding), None)?.commit_plain()?;
+            let result = (|| {
+                let added = mls.add(&created.group_id, &[package])?.commit_plain()?;
+                write(&path, &added.welcome)?;
+                Ok(json!({"welcome_bytes":added.welcome.len()}))
+            })();
+            mls.delete_group(&created.group_id)?.commit_plain()?;
+            result
+        }
+
         fn welcome_other_conversation(
-            mls: &Facade,
             client: &RamfluxClient,
             body: &Value,
         ) -> Result<Value, MlsError> {
             let own = client.own_account_anchor().map_err(|error| mls_err(&error))?;
             let peer = text(body, "peer")?;
             let other = text(body, "other")?;
-            let binding = ramflux_mls::RfConversation::dm(&own, peer)?;
-            let created =
-                mls.create_with(GroupKind::Dm, None, Some(&binding), None)?.commit_plain()?;
-            let package = mls.debug_key_package(GroupKind::Dm, None)?.commit_plain()?;
-            let added = mls.add(&created.group_id, &[package.bytes])?.commit_plain()?;
+            let runtime = crate::mls::MlsRuntime::open_for(client, &[peer])
+                .map_err(|error| mls_err(&error))?;
+            let welcome = read_message_blob(&abs_path(body, "welcome_path")?)?;
             let expected = ramflux_mls::ExpectedPrincipals::dm(&own, other)?;
-            let joined = mls.join_expecting(&added.welcome, &expected);
-            let _ = mls
-                .delete_group(&created.group_id)
-                .and_then(|staged| staged.commit_plain().map_err(MlsError::from));
-            match joined {
+            match runtime.mls().join_expecting(&welcome, &expected) {
                 Err(error) => Err(error),
                 Ok(_staged) => {
                     Err(MlsError::Internal("welcome binding was unexpectedly accepted".to_owned()))
@@ -657,6 +679,14 @@ mod enabled {
             if count > SELF_UPDATE_CAP {
                 return Err(sdk_mls(&bad("count is above 128")));
             }
+            let barrier = body
+                .get("before_submit_socket")
+                .map(|_| abs_path(body, "before_submit_socket"))
+                .transpose()
+                .map_err(|error| sdk_mls(&error))?;
+            if barrier.is_some() && count != 1 {
+                return Err(sdk_mls(&bad("submit barrier requires exactly one Update")));
+            }
             let mut engine = account.session_client().await?;
             let (done, stopped) = {
                 let kv = open_kv(&account.client)?;
@@ -671,8 +701,9 @@ mod enabled {
                 let mut done = 0_u64;
                 let mut stopped = None;
                 let now = now_u64();
+                let mut access = super::super::submit_barrier::Access::new(&mut engine, barrier);
                 for _ in 0..count {
-                    match lifecycle::update_own_leaf(&mut engine, mls, &store, &scope, now).await? {
+                    match lifecycle::update_own_leaf(&mut access, mls, &store, &scope, now).await? {
                         CommitOutcome::Accepted { .. } => done = done.saturating_add(1),
                         other => {
                             stopped = Some(outcome_name(&other));
@@ -750,34 +781,10 @@ mod enabled {
                     return Err(sdk_mls(&error));
                 }
             }
-            delete_conv_row(&account.client, &gid)?;
+            // Lose keys, not evidence that this device was already admitted to the scope.
             account.client.seal_cache.borrow_mut().evict_group(&gid);
             account.mls = None;
             Ok(json!({}))
-        }
-
-        fn delete_conv_row(client: &RamfluxClient, gid: &[u8]) -> Result<(), SdkError> {
-            let kv = open_kv(client)?;
-            let store = ConvStore::new(&kv);
-            let Some(scope_id) = store.scope_of(gid)? else {
-                return Ok(());
-            };
-            let Some(state) = store.get(&scope_id)? else {
-                return Ok(());
-            };
-            let mut ops = vec![WriteOp::Delete { label: CONV_LABEL.to_owned(), key: scope_id }];
-            ops.push(WriteOp::Delete {
-                label: CONV_GROUP_LABEL.to_owned(),
-                key: state.group_id.clone(),
-            });
-            for old in &state.old {
-                ops.push(WriteOp::Delete {
-                    label: CONV_GROUP_LABEL.to_owned(),
-                    key: old.group_id.clone(),
-                });
-            }
-            kv.commit_batch(WriteBatch { ops, epoch_changed: false }, |_| Ok(()))
-                .map_err(|error| SdkError::Mls { code: "internal", detail: error.to_string() })
         }
 
         async fn submit_at(

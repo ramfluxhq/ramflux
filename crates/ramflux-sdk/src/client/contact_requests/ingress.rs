@@ -16,6 +16,11 @@ impl RamfluxClient {
         let reference = self.inbound_device_reference(entry)?;
         let (root, _) = ramflux_protocol::parse_qualified_device_id(&reference)?
             .ok_or_else(|| invalid("sender root address required"))?;
+        // Consent can arrive through own-device sync before the sender's device directory.
+        // A cold device cache needs normal authenticated refresh, not request-body decoding.
+        if self.friend_link_peer_is_accepted(&root)? {
+            return Ok(false);
+        }
         let cached = self.device_identity(&reference).and_then(|identity| {
             self.require_cached_root_authority(HeadUse::NewAuthorization, &identity)
         });

@@ -427,6 +427,7 @@ fn admit_mapped(
     prepared: &ReceiveEntry,
     error: SdkError,
 ) -> Result<Option<Envelope>, SdkError> {
+    tracing::debug!(inbox_seq = prepared.entry.inbox_seq, %error, "receive refusal classified");
     match failure_of(account, &error, &prepared.entry)? {
         Some(pair) => {
             let key = account.client.inbox_admission_key(&prepared.entry)?;
@@ -443,6 +444,14 @@ fn admit_mapped(
             if refresh {
                 crate::bus::couriers::head_refresh::inbound::arm(account, &key);
             }
+            // Source preparation can miss a fresh own/sender head before routed W1 runs.
+            // Retain its exact dependency too, so a verified refresh grants a replay attempt.
+            crate::bus::couriers::head_refresh::inbound::retain(
+                account,
+                &prepared.entry,
+                &key,
+                &error,
+            )?;
             Ok(None)
         }
         None => Err(error),
@@ -484,6 +493,7 @@ fn defer_routed_pending(
     entry: &GatewayInboxEntry,
     error: SdkError,
 ) -> Result<(), SdkError> {
+    tracing::debug!(inbox_seq = entry.inbox_seq, %error, "receive dependency retained");
     let (kind, code) = match failure_of(account, &error, entry)? {
         Some(pair) => pair,
         None if directory_pending(&error) => (ReceiveFailureKind::Retryable, "inbound_pending"),
@@ -786,6 +796,16 @@ fn settled_routed_kind(
     retry_key: Option<&str>,
 ) -> Result<Option<Kind>, SdkError> {
     account.client.validate_routed_receipt_or_ciphertext(entry)?;
+    // A recovery Welcome can name a new device absent from the cached sender roster.
+    // Its routed preparation fetches and authenticates fresh authority before joining;
+    // deriving an application receipt here would reject it against that stale roster.
+    if crate::bus::dispatch::conversation_security::stranger_welcome_bytes(
+        &entry.envelope.encrypted_payload,
+    )
+    .is_some()
+    {
+        return Ok(None);
+    }
     let auth_key = match account.client.retained_committed_receipt_key(entry)? {
         Some(key) => key,
         None => {
