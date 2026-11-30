@@ -274,6 +274,8 @@ mod authored_delete;
 mod authored_edit;
 
 mod authored_epoch;
+#[cfg(test)]
+mod late_history;
 
 mod authored_edit_erasure;
 

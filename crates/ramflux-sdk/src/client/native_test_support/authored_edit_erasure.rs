@@ -9,55 +9,45 @@ pub(super) async fn retire_and_refuse_redelivery(
     source: &Fixture,
     target: &mut Fixture,
     original: &g::EventIdentity,
+    replay: ramflux_protocol::Envelope,
+    item: &g::HistoryItem,
 ) -> TestResult {
     let owner = ramflux_protocol::encode_base64url(&original.id);
-    let captured: serde_json::Value = source
-        .client
-        .account_db()?
-        .load_actor_state(&format!("own-history/capture/{owner}"))?
-        .ok_or("current capture")?;
-    let sent: g::OwnSentMessage = serde_json::from_value(captured["sent"].clone())?;
-    let identity = source.client.allocate_generated_identity(
+    target.client.delete_direct_message(
         &original.conversation_id,
-        crate::client::generated_identity::now_ms(),
-        false,
+        &owner,
+        "local",
+        &ramflux_protocol::encode_base64url(ramflux_crypto::random_32()?),
     )?;
-    let delete = g::Delete {
-        targets: vec![g::MessageRef {
-            id: original.id.clone(),
-            conversation_id: original.conversation_id.clone(),
-            author_anchor: source.client.own_account_anchor()?,
-        }],
-        scope: g::DeleteScope::Everyone as i32,
-        tombstone_id: g::identity::delete_tombstone(&identity.id)?.to_vec(),
-    };
-    let mut erase = sent.clone();
-    erase.message_id = ramflux_protocol::encode_base64url(&identity.id);
-    erase.exact_inner = RamfluxClient::encode_generated_inner(
-        identity,
-        &g::Content { value: Some(g::content::Value::Delete(delete)) },
-    )?;
-    let _ = Box::pin(deliver_sent(source, target, erase)).await?;
     assert_retired(target, &owner)?;
-    // A new correctly signed enclosing Control cannot retain the same retired Edit again.
-    let fresh = Box::pin(deliver_sent(source, target, sent)).await?;
-    assert_retired(target, &owner)?;
+    let before =
+        target.client.generated_message_changes(&original.conversation_id, 0, 100)?.next_after;
+    target.receive(replay.clone(), 4).await?;
     let entry = crate::GatewayInboxEntry {
-        envelope: fresh,
+        envelope: replay,
         forwarded: false,
         inbox_seq: 4,
         target_delivery_id: target.config.target_delivery_id.clone(),
     };
-    let key = target.client.authenticated_committed_key(
-        crate::client::identity_authority::HeadUse::NewAuthorization,
-        &entry,
-    )?;
-    let committed = target
-        .client
-        .account_db()?
-        .load_actor_state::<crate::client::routed::Committed>(&key)?
-        .ok_or("content-free replay marker")?;
-    assert_eq!(committed.entry.envelope.encrypted_payload, "");
+    assert!(
+        !target.client.apply_generated_history_edit(&entry, item)?,
+        "even independently valid history must not resurrect a locally erased Edit"
+    );
+    assert_retired(target, &owner)?;
+    assert_eq!(
+        target
+            .client
+            .generated_message_changes(&original.conversation_id, before, 100)?
+            .changes
+            .len(),
+        0,
+        "history replay after deletion must not publish a new row"
+    );
+    assert_eq!(
+        target.client.own_account_anchor()?,
+        source.client.own_account_anchor()?,
+        "the replay must exercise genuine same-account history authorization"
+    );
     Ok(())
 }
 
