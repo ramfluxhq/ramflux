@@ -80,6 +80,11 @@ impl RamfluxClient {
         self.authenticated_envelope_sender(HeadUse::NewAuthorization, entry)?;
         let packet = super::decode(&entry.envelope)?;
         let header = outer_header(&packet.ciphertext.ciphertext)?;
+        crate::bus::dispatch::conversation_security::require_admitted_epoch(
+            self,
+            &header.group_id,
+            header.epoch,
+        )?;
         let runtime = MlsRuntime::open_for(self, &[])?;
         let local_epoch = match runtime.mls().status(&header.group_id) {
             Ok(status) => status.epoch,

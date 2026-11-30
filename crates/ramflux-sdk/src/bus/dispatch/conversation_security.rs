@@ -7,6 +7,8 @@
 //! A Welcome is fanned only after `merge_own` (`EstablishOutcome::Established`). Fan-out failure
 //! does not roll the merge back. The same operation id replays `identity_change_pending`.
 
+#[path = "conversation_security_membership.rs"]
+mod membership;
 #[path = "conversation_security_recovery.rs"]
 mod recovery;
 use recovery::local_scope_lost;
@@ -1317,6 +1319,7 @@ pub(crate) async fn ensure_dm(
             return reestablish_known_scope(client, engine, &scope).await;
         }
         remember_scope(client, &scope, now_u64())?;
+        Box::pin(membership::remove_known_revoked(client, engine, &scope)).await?;
         return Ok(());
     }
     // A Welcome can already be installed while the orderer's scope has not been reconciled.
@@ -1586,6 +1589,7 @@ async fn tick_scopes(
                 _ => {}
             }
         }
+        Box::pin(membership::remove_known_revoked(&account.client, engine, &scope)).await?;
         let outcome = {
             let kv = open_kv(&account.client)?;
             let mut slot = None;

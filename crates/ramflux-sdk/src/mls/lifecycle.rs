@@ -290,16 +290,31 @@ pub(crate) async fn remove_leaves<K: MlsKv>(
     now: u64,
 ) -> Result<RemoveReport, SdkError> {
     let mut report = RemoveReport { removed: Vec::new(), stopped: None };
+    let group_id = store
+        .get(&scope.conversation_id)?
+        .ok_or_else(|| SdkError::Mls { code: "not_found", detail: "Remove scope absent".into() })?
+        .group_id;
+    let expected = mls.status(&group_id)?.members;
     for &leaf in leaves {
-        let outcome = commit_and_submit(access, mls, store, scope, now, |mls, group_id| {
-            let present = mls.status(group_id)?.members.iter().any(|member| member.leaf == leaf);
+        let outcome = commit_and_submit(access, mls, store, scope, now, |mls, current_group| {
+            if current_group != group_id {
+                return Err(SdkError::NetworkingPending);
+            }
+            let present = mls.status(current_group)?.members.iter().any(|member| {
+                member.leaf == leaf
+                    && expected.iter().any(|before| {
+                        before.leaf == leaf
+                            && before.root_commitment == member.root_commitment
+                            && before.device_id == member.device_id
+                    })
+            });
             if !present {
                 return Err(SdkError::Mls {
                     code: "not_found",
                     detail: "the leaf is already removed".to_owned(),
                 });
             }
-            let output = mls.remove(group_id, leaf)?.commit_plain().map_err(MlsError::from)?;
+            let output = mls.remove(current_group, leaf)?.commit_plain().map_err(MlsError::from)?;
             Ok(MadeCommit { epoch: output.epoch, commit: output.message, welcome: None, extra: () })
         })
         .await;
