@@ -37,6 +37,24 @@ impl From<ramflux_storage::StorageError> for Rollback {
 }
 
 impl RamfluxClient {
+    /// A rollback-only candidate open authenticated the exact envelope and MLS sender even
+    /// when its temporary directory cache rolled back. Retention can reuse that proof;
+    /// retry/application must still obtain current authority and contact consent normally.
+    pub(crate) fn admitted_pending_contact_source(
+        &self,
+        entry: &GatewayInboxEntry,
+        local: &str,
+    ) -> Result<Option<ramflux_crypto::RootQualifiedDeviceRef>, SdkError> {
+        let pending = self.pending_routed_opens.borrow();
+        let Some(pending) = pending.get(&binding(entry, local)?) else { return Ok(None) };
+        if pending.opened.local_device != self.local_device_identity(local)?
+            || !self.admitted_contact_scope(&pending.opened)?
+        {
+            return Ok(None);
+        }
+        Ok(Some(pending.opened.remote_device.clone()))
+    }
+
     fn stage_routed_open(
         &self,
         entry: &GatewayInboxEntry,

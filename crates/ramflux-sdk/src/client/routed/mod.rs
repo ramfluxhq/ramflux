@@ -13,6 +13,7 @@ mod auth;
 pub(crate) use auth::{PreparedInbound, verify_sender_record};
 pub(crate) mod bootstrap_sequence;
 mod committed;
+mod contact_consent;
 mod contact_preview;
 pub(crate) use contact_preview::PendingOpen;
 mod context;
