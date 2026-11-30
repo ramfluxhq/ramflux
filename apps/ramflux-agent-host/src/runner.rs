@@ -546,9 +546,15 @@ impl<E: EngineProvider> AgentHost<E> {
                     approval,
                 } => {
                     let start = async {
-                        if self
-                            .prepare_bridge_approval_receipt(bus, &conversation_id, None, now_ms)
-                            .await?
+                        if !self.engine.signed_bridge_approvals()
+                            || self
+                                .prepare_bridge_approval_receipt(
+                                    bus,
+                                    &conversation_id,
+                                    None,
+                                    now_ms,
+                                )
+                                .await?
                         {
                             self.complete_resumed_task(bus, &conversation_id, true).await?;
                         }

@@ -2972,7 +2972,7 @@ async fn k_del_message_reply_and_batch_deletes() {
         eprintln!("ROW K-DEL-1 answer: {deleted:?}");
         report("K-DEL-1");
 
-        // K-DEL-2: the row is a tombstone, the text is gone, and the raw shape is the four keys.
+        // K-DEL-2: tombstones erase text and retain only identity, time and run correlation.
         let rows = client.session_messages(&caps, RF_SESSION, None).await.expect("K-DEL-2");
         assert!(rows.iter().any(|row| row.body == RowBody::Deleted), "K-DEL-2: a tombstone");
         assert!(
@@ -2988,12 +2988,28 @@ async fn k_del_message_reply_and_batch_deletes() {
             )
             .await;
         let raw_rows: Vec<Value> = serde_json::from_str(&raw).expect("test: history JSON");
+        let tombstone_keys =
+            ["message_id", "agent", "deleted", "timestamp", "client_message_id", "run_id"];
         assert!(
             raw_rows.iter().any(|row| {
                 row.get("deleted") == Some(&Value::Bool(true))
-                    && row.as_object().is_some_and(|object| object.len() == 4)
+                    && row.get("client_message_id").and_then(Value::as_str) == Some("rf-del-1")
             }),
-            "K-DEL-2 raw: tombstone is exactly message_id, agent, deleted, timestamp: {raw}"
+            "K-DEL-2: the deleted input retains its RF correlation id: {raw}"
+        );
+        assert!(
+            raw_rows.iter().filter(|row| row.get("deleted") == Some(&Value::Bool(true))).all(
+                |row| {
+                    row.as_object().is_some_and(|object| {
+                        object.len() == tombstone_keys.len()
+                            && tombstone_keys.iter().all(|key| object.contains_key(*key))
+                    }) && row.get("run_id").and_then(Value::as_str) == Some(one.run_id.as_str())
+                        && row
+                            .get("client_message_id")
+                            .is_some_and(|id| id.is_null() || id.as_str() == Some("rf-del-1"))
+                }
+            ),
+            "K-DEL-2 raw: exact content-free B4 tombstone keys and original run identity: {raw}"
         );
         report("K-DEL-2");
 
