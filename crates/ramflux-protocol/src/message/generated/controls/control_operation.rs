@@ -24,7 +24,7 @@ pub enum ControlOperation {
     ControlFriend = 16,
     ControlAgentSync = 17,
     ControlOwnLayerRenewal = 18,
-    ControlOwnGroup = 19,
+    ControlOwnGroup = 21,
 }
 impl ControlOperation {
     /// String value of the enum field names used in the ProtoBuf definition.

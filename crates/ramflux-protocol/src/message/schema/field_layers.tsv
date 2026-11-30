@@ -819,7 +819,7 @@ CallActionVideoTrack	revision	1	6
 CallActionVideoTrack	enabled	2	6
 CallActionVideoTrack	max_rung	3	6
 CallAction	video_track	14	6
-Control	own_group	35	7
+Control	own_group	36	7
 OwnGroupControl	request	1	7
 OwnGroupControl	reply	2	7
 OwnGroupRequest	group_id	1	7
