@@ -240,9 +240,6 @@ NativeHomeAuthorization	canonical	1	1
 CallEndpoint	principal_id	1	1
 CallEndpoint	root_public_key	2	1
 CallEndpoint	device_id	3	1
-
-CallActionAck	allocation	1	1
-CallActionReady	consent	1	1
 CallActionSdp	generation	1	1
 CallActionSdp	sdp_type	2	1
 CallActionSdp	sdp	3	1
@@ -255,16 +252,15 @@ CallActionRestart	generation	1	1
 CallAction	invite	1	1
 CallAction	ringing	2	1
 CallAction	answer	3	1
-CallAction	ack	4	1
-CallAction	ready	5	1
 CallAction	reject	6	1
 CallAction	busy	7	1
 CallAction	hangup	8	1
 CallAction	timeout	9	1
 CallAction	failed	10	1
 CallAction	answered_elsewhere	11	1
-CallAction	rekey	12	1
-CallAction	rekey_ack	13	1
+CallAction	sdp	15	1
+CallAction	ice	16	1
+CallAction	restart	17	1
 CallControl	schema	1	1
 CallControl	call_id	2	1
 CallControl	conversation_id	3	1
