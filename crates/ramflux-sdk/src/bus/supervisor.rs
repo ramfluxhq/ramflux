@@ -316,6 +316,12 @@ impl Supervisor {
     ) -> Result<ActorResponse, SdkError> {
         self.ensure_request_allowed(&request)?;
         self.admit_app_access(&request)?;
+        if request.method == "stream.read" {
+            let allowed = self.authorize_backup(request.account_id.as_deref(), connection).is_ok();
+            if let Some(fields) = request.body.as_object_mut() {
+                fields.insert("backup_jobs_authorized".into(), serde_json::json!(allowed));
+            }
+        }
         if crate::search::capability::is_method(&request.method) {
             match crate::search::capability::guard(&request.method) {
                 Ok(Some(body)) => {
@@ -1328,6 +1334,7 @@ impl Supervisor {
         if request.account_id.is_none() {
             return self.subscribe_backup_stream(request, connection).await;
         }
+        let backup_access = self.backup_subscription_access(&request, connection)?;
         let id = request_account_id(&request)?;
         self.require_restore_ready(id, false)?;
         let actor =
@@ -1347,7 +1354,8 @@ impl Supervisor {
         }
         self.subscribers.borrow_mut().remove(&connection.connection_id);
         if let Some(task) = super::subscription::start(
-            super::subscription::StreamReaders::new(actor, Arc::clone(&self.config.background)),
+            super::subscription::StreamReaders::new(actor, Arc::clone(&self.config.background))
+                .with_backup_access(backup_access),
             request,
             connection.outbound.clone(),
         )
@@ -1379,6 +1387,7 @@ impl Supervisor {
         request: &LocalBusFrame,
         connection: &LocalBusConnectionState,
     ) -> Result<OpenJournal, SdkError> {
+        let backup_access = self.backup_subscription_access(request, connection)?;
         let Some(id) = request.account_id.as_deref() else {
             return Ok(OpenJournal::Unavailable);
         };
@@ -1389,7 +1398,8 @@ impl Supervisor {
             return Ok(OpenJournal::Unavailable);
         }
         let readers =
-            super::subscription::StreamReaders::new(actor, Arc::clone(&self.config.background));
+            super::subscription::StreamReaders::new(actor, Arc::clone(&self.config.background))
+                .with_backup_access(backup_access);
         match super::subscription::prepare_follow(readers, request, &connection.outbound).await? {
             None => Ok(OpenJournal::Resync),
             Some(follow) => Ok(OpenJournal::Ready(Box::new(follow))),
@@ -1475,10 +1485,19 @@ impl Supervisor {
         }
         if self.backup_expiry.borrow().is_none() {
             let jobs = self.backup_jobs.clone();
+            let owner = self.owner.borrow().clone();
             *self.backup_expiry.borrow_mut() = Some(tokio::task::spawn_local(async move {
+                let Ok(changed) = jobs.changed() else { return };
                 loop {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    tokio::select! {
+                        () = changed.notified() => {},
+                        () = tokio::time::sleep(Duration::from_secs(1)) => {},
+                    }
                     jobs.expire();
+                    let Some(owner) = owner.upgrade() else { return };
+                    if owner.flush_backup_events().await.is_err() {
+                        tracing::warn!("backup event handoff deferred");
+                    }
                 }
             }));
         }

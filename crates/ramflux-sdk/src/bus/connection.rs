@@ -482,12 +482,21 @@ pub(super) async fn configure_subscription(
     request: &LocalBusFrame,
 ) -> Result<(), SdkError> {
     let previous = connection.attended_account_id.clone();
+    let previous_outbound = connection.outbound.clone();
+    let was_daemon_attended =
+        supervisor.daemon_attended.borrow().contains(&connection.connection_id);
     let result = open_subscription(supervisor, connection, request).await;
     if result.is_err() && request.method != "subscription.close" {
         if previous.is_none() {
             supervisor.forget_attended(connection.connection_id);
         }
         connection.attended_account_id = previous;
+        connection.outbound = previous_outbound;
+        if was_daemon_attended {
+            supervisor.daemon_attended.borrow_mut().insert(connection.connection_id);
+        } else {
+            supervisor.daemon_attended.borrow_mut().remove(&connection.connection_id);
+        }
     }
     result
 }
@@ -520,6 +529,13 @@ async fn open_subscription(
     connection.outbound = connection.outbound.subscribe(request.account_id.clone())?;
     if request.body.get("attended_frontend").and_then(serde_json::Value::as_bool).unwrap_or(false) {
         connection.attended_account_id.clone_from(&request.account_id);
+    } else {
+        connection.attended_account_id = None;
+    }
+    // A previous daemon subscription cannot authorize an account/agent subscription.
+    supervisor.daemon_attended.borrow_mut().remove(&connection.connection_id);
+    if request.account_id.is_some() {
+        supervisor.backup_subscription_access(request, connection)?;
     }
     if super::pairing::events::requested(request) {
         return supervisor.subscribe_pairing_stream(request.clone(), connection).await;
@@ -565,6 +581,11 @@ async fn open_named_journal(
         return Ok(super::supervisor::OpenJournal::Unavailable);
     }
     let opened = supervisor.prepare_open_journal(request, connection).await?;
+    if matches!(opened, super::supervisor::OpenJournal::Unavailable)
+        && topics.iter().any(|topic| topic == crate::backup::BACKUP_JOB_TOPIC)
+    {
+        return Err(super::backup_jobs::refusal("account_locked"));
+    }
     // A wildcard before the account reader exists would otherwise acknowledge and deliver nothing.
     if matches!(opened, super::supervisor::OpenJournal::Unavailable)
         && topics.iter().any(|topic| topic == "*")
