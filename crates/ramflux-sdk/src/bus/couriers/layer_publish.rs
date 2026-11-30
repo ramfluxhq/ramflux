@@ -49,6 +49,8 @@ const BACKOFF_MAX: Duration = Duration::from_mins(15);
 pub(crate) struct LayerPublishState {
     retry_after: Option<Instant>,
     failures: u32,
+    #[cfg(feature = "test-support")]
+    pub(crate) initial_pass_completed: bool,
 }
 
 impl LayerPublishState {
@@ -214,7 +216,17 @@ impl Plan {
 
 /// One courier pass. Returns whether work was done (the runner then re-polls quickly).
 pub(crate) async fn pass(_context: SessionContext, writer: Writer) -> Result<bool, SdkError> {
-    pass_with(writer, publish).await
+    #[cfg(feature = "test-support")]
+    let initial_writer = writer.clone();
+    let outcome = pass_with(writer, publish).await;
+    #[cfg(feature = "test-support")]
+    initial_writer
+        .apply(|account| {
+            account.layer_publish.initial_pass_completed = true;
+            Ok(())
+        })
+        .await?;
+    outcome
 }
 
 pub(crate) async fn pass_with<F, Fut>(writer: Writer, publisher: F) -> Result<bool, SdkError>
