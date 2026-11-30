@@ -24,6 +24,8 @@ use ramflux_storage::{
 
 /// Bounded redrive of `LegacyBindingChanged` before a typed give-up.
 const BINDING_ATTEMPTS: u32 = 3;
+/// Reopen a conflicted preview before later entries can advance the sender ratchet.
+const RECEIVE_SNAPSHOT_ATTEMPTS: u32 = 3;
 const BINDING_GIVE_UP: &str = "legacy binding changed after 3 attempts";
 const COVERED_BELOW: &str = "receive page covered below sequence";
 
@@ -344,7 +346,15 @@ async fn apply_routed_or_defer(
             return admit_mapped(account, turn, handle_generation, prepared, error);
         }
     }
-    match Box::pin(apply_routed_w1(account, turn, handle_generation, prepared, source, cover)).await
+    match Box::pin(apply_routed_with_snapshot_retry(
+        account,
+        turn,
+        handle_generation,
+        prepared,
+        source,
+        cover,
+    ))
+    .await
     {
         Ok(reply) => {
             backpressure.completed(&account.client, &prepared.entry)?;
@@ -384,6 +394,38 @@ async fn apply_routed_or_defer(
         ),
         Err(error) => admit_mapped(account, turn, handle_generation, prepared, error),
     }
+}
+
+async fn apply_routed_with_snapshot_retry(
+    account: &mut LocalBusAccountState,
+    turn: &ReceiveTurn,
+    handle_generation: &dyn Fn() -> u64,
+    prepared: &ReceiveEntry,
+    mut source: Option<crate::client::routed::PreparedInbound>,
+    cover: bool,
+) -> Result<Option<Envelope>, SdkError> {
+    for attempt in 0..RECEIVE_SNAPSHOT_ATTEMPTS {
+        match Box::pin(apply_routed_w1(
+            account,
+            turn,
+            handle_generation,
+            prepared,
+            source.take(),
+            cover,
+        ))
+        .await
+        {
+            Err(SdkError::ReceiveSnapshotChanged) => {
+                tracing::debug!(
+                    inbox_seq = prepared.entry.inbox_seq,
+                    attempt,
+                    "MLS receive preview conflicted; repeating authenticated preparation"
+                );
+            }
+            outcome => return outcome,
+        }
+    }
+    Err(SdkError::InboundPending("MLS receive snapshot retry budget exhausted".into()))
 }
 
 /// First envelope of a deferred contact root: record the durable floor and held-cover
@@ -481,6 +523,7 @@ fn directory_pending(error: &SdkError) -> bool {
         error,
         SdkError::DirectoryAuthorityUnavailable { .. }
             | SdkError::InboundPending(_)
+            | SdkError::ReceiveSnapshotChanged
             | SdkError::SenderManifestRequired { .. }
             | SdkError::FreshHeadRequired { .. }
     )

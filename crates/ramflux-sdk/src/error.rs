@@ -287,6 +287,9 @@ pub enum SdkError {
     ReplayMismatch,
     #[error("inbound state not ready: {0}")]
     InboundPending(String),
+    /// A rollback-only MLS preview lost its read-set comparison before projection.
+    #[error("inbound state not ready: MLS receive snapshot changed; prepare again")]
+    ReceiveSnapshotChanged,
     #[error("inbound state not ready: sender manifest must be prepared")]
     SenderManifestRequired { root: String },
     #[error("inbound state not ready: native current-head freshness expired; refresh directory")]

@@ -622,6 +622,7 @@ impl RamfluxClient {
             // A requester's root comes from the network, never from an imported card.
             self.mark_lookup_root(&manifest.principal_id)?;
         }
+        self.defer_admitted_contact_message(entry, &opened)?;
         let control = self.verify_contact_control(entry, &opened.routing, &opened.body)?;
         if control.body.kind != crate::client::contact_requests::Decision::Request {
             return Err(invalid("stranger envelope can only carry a contact request"));
@@ -726,10 +727,10 @@ impl RamfluxClient {
             consume_erased,
             contact_held: _,
         } = context;
-        self.commit_prepared_mls(entry, opened)?;
         if opened.routing.kind == Kind::Direct
             && self.account_db()?.message_is_deleted(&opened.routing.message_id)?
         {
+            self.commit_prepared_mls(entry, opened)?;
             self.persist_routed_seen(entry)?;
             return Ok((None, Vec::new(), false));
         }
@@ -743,8 +744,10 @@ impl RamfluxClient {
                 &entry.envelope.source_principal_id,
             )?
         {
+            self.defer_admitted_contact_message(entry, opened)?;
             return Err(invalid("direct message requires current root consent at commit"));
         }
+        self.commit_prepared_mls(entry, opened)?;
         let pending = opened.routing.kind == Kind::Direct
             && self.pending_contact_root(source.root_commitment())?
             && !self.accepted_contact_source(

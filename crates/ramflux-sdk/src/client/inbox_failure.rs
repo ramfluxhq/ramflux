@@ -130,8 +130,14 @@ pub(crate) fn verified_failure_policy(
     entry: &GatewayInboxEntry,
     at: i64,
 ) -> Result<VerifiedInboxFailure, SdkError> {
-    let verified_source =
-        client.authenticated_device_identity(HeadUse::NewAuthorization, entry).ok();
+    // Candidate directory writes roll back when a joined sibling awaits consent metadata.
+    // Its exact-envelope, authenticated MLS preview still identifies the source for the
+    // existing related-peer hold budget; it never authorizes projection or a later retry.
+    let admitted_source = client.admitted_pending_contact_source(entry, local).ok().flatten();
+    let verified_source = client
+        .authenticated_device_identity(HeadUse::NewAuthorization, entry)
+        .ok()
+        .or_else(|| admitted_source.clone());
     let authenticated = verified_source.is_some();
     // Policy discovery must not consume an MLS generation before W1 records its disposition.
     let opened = if authenticated {
@@ -146,15 +152,22 @@ pub(crate) fn verified_failure_policy(
         .as_ref()
         .and_then(|record| record["principal_id"].as_str())
         .filter(|principal| *principal == entry.envelope.source_principal_id);
-    let related = verified_source.as_ref().is_some_and(|source| {
-        client
-            .local_device_identity(local)
-            .and_then(|local| client.pair_recovery_pending(&local, source))
-            .unwrap_or(false)
-    }) || verified_principal.is_some_and(|principal| {
-        client.friend_link_peer_is_accepted(principal).unwrap_or(false)
-            || client.device_branch.as_ref().is_some_and(|branch| branch.principal_id == principal)
-    });
+    let related =
+        admitted_source.as_ref().is_some_and(|source| Some(source) == verified_source.as_ref())
+            || verified_source.as_ref().is_some_and(|source| {
+                client.friend_link_peer_is_accepted(source.root_commitment()).unwrap_or(false)
+                    || client
+                        .local_device_identity(local)
+                        .and_then(|local| client.pair_recovery_pending(&local, source))
+                        .unwrap_or(false)
+            })
+            || verified_principal.is_some_and(|principal| {
+                client.friend_link_peer_is_accepted(principal).unwrap_or(false)
+                    || client
+                        .device_branch
+                        .as_ref()
+                        .is_some_and(|branch| branch.principal_id == principal)
+            });
     // A failed cache lookup is a dependency miss, not a second failure that wedges the inbox.
     let missing_manifest =
         source_record.as_ref().is_none_or(|record| record.get("x25519_identity_public").is_none());
