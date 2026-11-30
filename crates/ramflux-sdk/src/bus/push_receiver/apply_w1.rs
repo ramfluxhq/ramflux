@@ -444,6 +444,14 @@ fn admit_mapped(
             if refresh {
                 crate::bus::couriers::head_refresh::inbound::arm(account, &key);
             }
+            // Source preparation can miss a fresh own/sender head before routed W1 runs.
+            // Retain its exact dependency too, so a verified refresh grants a replay attempt.
+            crate::bus::couriers::head_refresh::inbound::retain(
+                account,
+                &prepared.entry,
+                &key,
+                &error,
+            )?;
             Ok(None)
         }
         None => Err(error),
