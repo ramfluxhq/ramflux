@@ -110,6 +110,7 @@ impl NativeGateway {
                     let caller = ramflux_node_core::DmCaller {
                         anchor: &device.account_anchor,
                         origin_node: "node",
+                        local: true,
                     };
                     Server::DmOrder {
                         reply: serde_json::from_value(serde_json::to_value(

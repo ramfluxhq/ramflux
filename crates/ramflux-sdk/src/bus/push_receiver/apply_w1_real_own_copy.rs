@@ -3,6 +3,7 @@
 
 //! Real generated own copies for the W1 receive tests: native source, peer and sibling
 //! accounts; the entry is sealed by the sibling exactly as production seals it.
+#![cfg(test)]
 #![allow(clippy::expect_used)]
 
 use crate::bus::connection_manager::ReceiveEntry;
