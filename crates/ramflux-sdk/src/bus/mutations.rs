@@ -21,16 +21,7 @@ pub(super) async fn execute(
     // A cold account can admit a read to its mailbox before its reader pool exists.
     // Once restored, use the same read dispatcher as the warm-pool path.
     if super::readers::is_reader_request(&command.request.method) {
-        if crate::attachment_send::group_import_read(&command.request) {
-            let account = local_bus_account(state, account_id)?;
-            crate::attachment_send::refresh_import(account, &command.request).await?;
-        }
-        return Ok(ActorResponse {
-            body: super::readers::read_account(state, account_id, &command.request)?,
-            events: Vec::new(),
-            nodes: None,
-            owner_copy: None,
-        });
+        return read_request(state, account_id, &command.request).await;
     }
     let mut connection =
         LocalBusConnectionState::new(command.connection_id, command.outbound.clone());
@@ -154,4 +145,22 @@ fn bind_operation_objects(
         }
     }
     Ok(())
+}
+
+/// Cold readers refresh group membership before using the same local projection as the warm pool.
+async fn read_request(
+    state: &LocalBusDaemonState,
+    account_id: &str,
+    request: &LocalBusFrame,
+) -> Result<ActorResponse, SdkError> {
+    if crate::attachment_send::group_import_read(request) {
+        let account = local_bus_account(state, account_id)?;
+        crate::attachment_send::refresh_import(account, request).await?;
+    }
+    Ok(ActorResponse {
+        body: super::readers::read_account(state, account_id, request)?,
+        events: Vec::new(),
+        nodes: None,
+        owner_copy: None,
+    })
 }

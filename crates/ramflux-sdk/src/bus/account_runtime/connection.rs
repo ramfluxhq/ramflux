@@ -307,12 +307,8 @@ impl AccountRuntime {
             }
             other => other,
         };
-        let Some(account) = self.state.accounts.get_mut(&self.id) else {
-            return Ok(false);
-        };
-        let Some(handle) = account.connection.clone() else {
-            return Ok(false);
-        };
+        let Some(account) = self.state.accounts.get_mut(&self.id) else { return Ok(false) };
+        let Some(handle) = account.connection.clone() else { return Ok(false) };
         let mut publish_networking = false;
         match work {
             AccountWork::Fatal { generation, error } => {
@@ -386,16 +382,28 @@ impl AccountRuntime {
                 let _ = reply.send(result);
             }
             AccountWork::Failed { generation, error } => {
-                if generation == handle.generation() && account.client.born_v3_account.is_some() {
-                    super::super::native_account::record_networking(account, Some(&error))?;
-                    publish_networking = true;
-                    if super::super::host_branch::stop_if_revoked(account, &error).await {
-                        handle.signal_stop();
-                    }
+                if generation == handle.generation() {
+                    publish_networking =
+                        Self::record_connection_failure(account, &handle, &error).await?;
                 }
             }
         }
         Ok(publish_networking)
+    }
+
+    async fn record_connection_failure(
+        account: &mut LocalBusAccountState,
+        handle: &crate::bus::connection_manager::ConnectionHandle,
+        error: &SdkError,
+    ) -> Result<bool, SdkError> {
+        if account.client.born_v3_account.is_none() {
+            return Ok(false);
+        }
+        super::super::native_account::record_networking(account, Some(error))?;
+        if super::super::host_branch::stop_if_revoked(account, error).await {
+            handle.signal_stop();
+        }
+        Ok(true)
     }
 
     async fn apply_group_poll(

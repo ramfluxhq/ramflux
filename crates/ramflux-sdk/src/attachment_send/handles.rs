@@ -157,13 +157,7 @@ async fn begin_with_pause(
         }
         Resolved::Admit { resumed, import_id } => (resumed, import_id),
     };
-    let (source, source_expires) = if let Some(scope) = &scope {
-        let (opened, length, expires) =
-            super::group_import::open(account, &scope.group, &scope.post, body.index).await?;
-        (Source::Remote { opened: Arc::new(opened), length }, expires)
-    } else {
-        (Source::find(&account.client, &id, &body)?, u64::MAX)
-    };
+    let (source, source_expires) = import_source(account, &id, &body, scope.as_ref()).await?;
     let length = source.length();
     let (generation, expires_at, revision) = match &resumed {
         Some(record) if record.plaintext_length != length => {
@@ -172,6 +166,7 @@ async fn begin_with_pause(
         Some(record) => (record.generation, record.expires_at, record.revision),
         None => (1, now.saturating_add(super::meta::LEASE), 0),
     };
+    let expires_at = expires_at.min(source_expires);
     let plane = if matches!(&source, Source::Remote { .. }) {
         Some(bus::plane_for(account)?)
     } else {
@@ -186,7 +181,7 @@ async fn begin_with_pause(
         operation_id: &body.operation_id,
         index: body.index,
         generation,
-        expires_at: expires_at.min(source_expires),
+        expires_at,
         group_scope: scope.as_ref(),
         revision,
         length,
@@ -244,6 +239,21 @@ async fn begin_with_pause(
     });
     let (state, through) = progress_of(&job);
     Ok(local_bus_ok(view(&import_id, generation, state, through, length, expires_at)))
+}
+
+async fn import_source(
+    account: &crate::bus::state::LocalBusAccountState,
+    id: &str,
+    body: &BeginBody,
+    scope: Option<&GroupScope>,
+) -> Result<(Source, u64), SdkError> {
+    if let Some(scope) = scope {
+        let (opened, length, expires) =
+            super::group_import::open(account, &scope.group, &scope.post, body.index).await?;
+        Ok((Source::Remote { opened: Arc::new(opened), length }, expires))
+    } else {
+        Ok((Source::find(&account.client, id, body)?, u64::MAX))
+    }
 }
 
 /// Retires a stopped in-memory handle without deleting its durable ciphertext cache.
@@ -1228,9 +1238,9 @@ pub(crate) fn group_import_read(request: &LocalBusFrame) -> bool {
     let Some(id) = request.body.get("import_id").and_then(Value::as_str) else { return false };
     jobs()
         .lock()
-        .ok()
-        .and_then(|table| table.get(id).map(|job| job.group_scope.is_some()))
-        .unwrap_or(false)
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(id)
+        .is_some_and(|job| job.group_scope.is_some())
 }
 
 fn gate(client: &crate::RamfluxClient, job: &Job) -> Result<(), SdkError> {

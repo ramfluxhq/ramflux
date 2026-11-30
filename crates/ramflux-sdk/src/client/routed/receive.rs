@@ -735,6 +735,9 @@ impl RamfluxClient {
         }
         let mut admitted = Vec::new();
         let source = self.authenticated_device_identity(HeadUse::NewAuthorization, entry)?;
+        if source.root_commitment() == self.own_account_anchor()? {
+            self.note_device_seen(&source)?;
+        }
         if opened.routing.kind == Kind::Direct
             && self.friend_rejection_reason(source.root_commitment())?.is_none()
             && !self.pending_contact_root(source.root_commitment())?

@@ -146,19 +146,11 @@ impl AccountRuntime {
     ) -> Result<(), SdkError> {
         match backup {
             super::super::actor::PrivateCommand::RefreshGroupImport { request, reply } => {
-                let account = local_bus_account(&self.state, &self.id)?;
-                let result = crate::attachment_send::refresh_import(account, &request).await;
-                let _ = reply.send(result);
+                let _ = reply.send(self.refresh_group_import(&request).await);
             }
             super::super::actor::PrivateCommand::Media { command, reply } => {
                 if !reply.is_closed() {
-                    let result = self
-                        .state
-                        .accounts
-                        .get_mut(&self.id)
-                        .ok_or_else(|| SdkError::AccountNotOpen(self.id.clone()))
-                        .and_then(|account| super::super::media::apply(account, command));
-                    let _ = reply.send(result);
+                    let _ = reply.send(self.apply_media_command(command));
                 }
             }
             #[cfg(test)]
@@ -246,6 +238,23 @@ impl AccountRuntime {
             }
         }
         Ok(())
+    }
+
+    fn apply_media_command(
+        &mut self,
+        command: super::super::media::MediaCommand,
+    ) -> Result<super::super::media::MediaResult, SdkError> {
+        let account = self
+            .state
+            .accounts
+            .get_mut(&self.id)
+            .ok_or_else(|| SdkError::AccountNotOpen(self.id.clone()))?;
+        super::super::media::apply(account, command)
+    }
+
+    async fn refresh_group_import(&self, request: &LocalBusFrame) -> Result<(), SdkError> {
+        let account = local_bus_account(&self.state, &self.id)?;
+        crate::attachment_send::refresh_import(account, request).await
     }
 
     async fn drop_group_routes_now(&mut self) -> Result<(), SdkError> {
