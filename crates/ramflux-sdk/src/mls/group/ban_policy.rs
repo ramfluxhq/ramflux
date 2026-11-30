@@ -342,6 +342,14 @@ pub(super) fn check_prefix(
     Err(reject("entry ban-set prefix"))
 }
 
+/// A retained closure may name a newer policy. Keep evidence without claiming it is current.
+pub(super) fn freeze(store: &Store, gid: &[u8; 32]) -> Result<(), SdkError> {
+    let mut index = load(store, gid)?;
+    index.ready = false;
+    clear_candidate(store, gid)?;
+    store.write(INDEX, gid, &index)
+}
+
 pub(super) fn barrier(store: &Store, gid: &[u8; 32]) -> Result<(), SdkError> {
     for id in ids(&load(store, gid)?) {
         store.remove(PROOF, &key(gid, &id))?;

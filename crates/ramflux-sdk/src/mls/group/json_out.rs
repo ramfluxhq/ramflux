@@ -565,7 +565,7 @@ impl GroupEngine<'_> {
             .iter()
             .map(|row| match row {
                 members::TimelineRow::Post(row) => Ok(history_value(self, &roster, row, mine)),
-                members::TimelineRow::Service(row) => enrich_service(self, row.json()?),
+                members::TimelineRow::Service(row) => enrich_service(self, row.json()?, &row.kind),
             })
             .collect::<Result<_, SdkError>>()?;
         let mut body = json!({
@@ -876,10 +876,9 @@ fn info_value(
         None
     };
     let head_commit_log_seq = view.head_commit_log_seq.filter(|seq| *seq == group.log_seq);
-    Ok(json!({
+    let mut value = json!({
         "group_id": b64(&group.group_id),
         "state": if group.dissolved_seq.is_some() { "dissolved" } else { "active" },
-        "owner": super::ownership::owner_json(&super::presentation::subject(parts.store, group, &group.owner_p)?)?,
         "dissolved_at_log_seq": group.dissolved_seq,
         "name": group.name,
         "tier": 1000,
@@ -905,7 +904,13 @@ fn info_value(
         "read_log_seq": group.read_log_seq,
         "last_post": last_post(engine, group, &roster)?,
         "warnings": warning_rows(&group.warnings),
-    }))
+    });
+    super::closure::owner_fields(
+        parts.store,
+        group,
+        value.as_object_mut().ok_or_else(|| fail("internal", "group info object"))?,
+    )?;
+    Ok(value)
 }
 
 fn bucket_json(limit: u32, spent: u32, first_day: u32) -> Value {
@@ -1124,6 +1129,7 @@ fn queue_reason(raw: &str) -> &'static str {
 pub(super) fn enrich_service(
     engine: &GroupEngine<'_>,
     mut value: Value,
+    kind: &str,
 ) -> Result<Value, SdkError> {
     fn enrich(engine: &GroupEngine<'_>, author: &mut Value) -> Result<(), SdkError> {
         let is_me = author.get("is_me").and_then(Value::as_bool).unwrap_or(false);
@@ -1143,7 +1149,9 @@ pub(super) fn enrich_service(
             enrich(engine, row)?;
         }
     }
-    if let Some(by) = value.get_mut("by") {
+    if !super::closure::unattributed_service(kind, &value)
+        && let Some(by) = value.get_mut("by")
+    {
         enrich(engine, by)?;
     }
     Ok(value)

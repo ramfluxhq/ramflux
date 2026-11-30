@@ -181,8 +181,26 @@ Warning events are state transitions. A changed active warning includes its para
 
 `group.dissolve` accepts `{group_id}` and returns `{state:"dissolved",log_seq}` after the signed final State and local projection are durable. `group.info` and list rows include `state`, `owner`, and `dissolved_at_log_seq`. Dissolved groups retain read-only history; mutation methods return `group_dissolved`. An owner calling `group.leave` receives `owner_must_transfer`.
 
-Both methods and `group.role.set` require account-scoped frame `operation_id` and an absolute `deadline_ms` within 30 seconds when first submitted. A retry uses the same full method/body; changed input returns `operation_conflict`. An ambiguous timeout remains pending until its accepted log entry is reconciled. Role changes occupy actual Admin log entries without advancing the MLS epoch; history and journal use the verified subject and author at that exact authority prefix. Terminal history uses `kind:"dissolved"` with the verified `by` author.
+Both methods and `group.role.set` require account-scoped frame `operation_id` and an absolute `deadline_ms` within 30 seconds when first submitted. A retry uses the same full method/body; changed input returns `operation_conflict`. An ambiguous timeout remains pending until its accepted log entry is reconciled. Role changes occupy actual Admin log entries without advancing the MLS epoch; history and journal use the verified subject and author at that exact authority prefix. Terminal history uses `kind:"dissolved"` with the verified `by` author, or the narrowly scoped unattributed form under Retained closure attribution below.
 
 The own-device debug exchange has a target-signing step: the target calls `device_prepare`, the sponsor calls `device_submit` to return an augmented `roster` with `state: needs_target_signature`, and the target calls `device_prepare` again with that `roster` to receive `join_request`. The sponsor then calls `device_submit` with the signed `join_request` and the original public package/roster. The target retains the reply secret and signs the final sealed-request digest; the sponsor never obtains its leaf secret. Existing scheduled-job checks still apply.
 
 Every successful pending-result poll includes the complete fixed 4096-slot active-ID set and fresh poll binding. Generic notes have one fixed HPKE width and cannot terminate a request. Ban evidence requires independent credential/receipt and complete-set verification before cancellation is requested. Notes and cancellation intent are private non-terminal phases; pending and KeyPackage state survive until the signed winner is resolved. Retained host outcome records share the two 1000-row queue budgets and expire after seven days; a missing outcome beyond retention is an availability error, never an inferred refusal.
+
+### Retained closure attribution
+
+After verifying a retained terminal certificate, a device may lack the final owner's
+private identity binding because it missed membership/ownership updates before log
+pruning. Only in this case, dissolved `group.info` and list rows use `owner:null`
+and `closer_reason:"closer_unverified"`; the `dissolved` journal/history row uses
+`by:null` with the same typed reason. Clients render an unattributed closure.
+Verified bindings keep the full owner and Author fields. Active-group owner,
+role and transfer attribution remains mandatory; storage, decoding and proof errors
+remain errors. No other member, fabricated identity or public pseudonym substitutes
+for the closer. Other roster-dependent fields remain the last verified local
+projection, not a recovered membership snapshot.
+
+Closure recovery verifies the host head and entry binding, genesis-rooted final
+authority and owner signature. A missed ban prefix keeps existing private evidence
+but is marked incomplete; all dissolved mutation/media gates remain closed.
+This contract does not add a new live Commit/Add validity exception.
