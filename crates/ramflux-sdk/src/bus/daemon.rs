@@ -106,6 +106,7 @@ async fn dispatch_agent_methods(
         | "agent.approval.publish"
         | "agent.approval.decide"
         | "agent.approval.list" => crate::bus::dispatch::agent_activity::dispatch(request, state),
+        "agent.turn.stop" => crate::bus::dispatch::agent_turn::dispatch(request, state),
         "agent.job.list" | "agent.job.pause" | "agent.job.resume" | "agent.job.remove"
         | "agent.job.session" | "agent.job.sessions" => {
             crate::bus::dispatch::agent_jobs::dispatch(request, state).await

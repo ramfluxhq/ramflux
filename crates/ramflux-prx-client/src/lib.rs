@@ -4,7 +4,7 @@
 //! Typed client for the PRX management API.
 //!
 //! The client talks to a PRX daemon on loopback with a bearer token. It knows
-//! nothing about ramflux accounts, custody or the bus. Every route is
+//! nothing about custody or the bus; bridge account identifiers are opaque strings. Every route is
 //! documented in PRX's token document (`docs/rf-contract/capability-tokens.md`
 //! at the pinned commit). Unknown response fields are ignored; malformed known fields fail closed.
 
@@ -15,6 +15,7 @@ mod apply;
 mod approvals;
 mod automation;
 mod autonomy;
+mod binding;
 mod capabilities;
 mod catalog;
 mod client;
@@ -44,6 +45,7 @@ pub use apply::ApplyOutcome;
 pub use approvals::ApprovalReceipt;
 pub use automation::{AutomationItem, AutomationKind};
 pub use autonomy::Autonomy;
+pub use binding::AgentBinding;
 pub use capabilities::{
     AGENT_CATALOG_V1, AGENT_CRUD_V1, AGENT_HIERARCHY_V1, AGENT_LIMITS_V1, AGENT_MAIN_READBACK_V1,
     AGENT_MEMORY_PURGE_V1, BuildCommit, CAPABILITIES_V1, Capabilities, HISTORY_ERASE_V1,

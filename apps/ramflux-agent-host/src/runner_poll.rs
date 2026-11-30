@@ -42,8 +42,8 @@ impl<E: EngineProvider> AgentHost<E> {
         }
         self.recover_pending(bus).await?;
         let seq = self.state.cursor.unwrap_or(0);
-        let provider_events = if jobs {
-            self.engine.poll(now_ms).await?
+        let provider_events = if jobs || self.engine.is_bridge() {
+            self.engine.poll_with_bus(bus, now_ms).await?
         } else if self.engine.has_parked_submit() {
             self.engine.poll_parked(now_ms).await?
         } else {
@@ -52,6 +52,23 @@ impl<E: EngineProvider> AgentHost<E> {
         self.save_engine_state_if_changed()?;
         self.commit_submission_seqs()?;
         self.handle_engine_events(bus, provider_events, seq, now_ms).await?;
+        for note in self.engine.take_stop_notices()? {
+            let conversation =
+                note.get("conversation_id").and_then(|value| value.as_str()).unwrap_or("");
+            let turn = note.get("turn_id").and_then(|value| value.as_str());
+            if !conversation.is_empty() {
+                crate::runner::publish_stop_miss(bus, &self.config.account_id, conversation, turn)
+                    .await?;
+            }
+        }
+        for note in self.engine.take_progress()? {
+            if let Err(error) = bus.request("agent.progress", note, None).await {
+                if error.stops_host() || matches!(error, Error::Bus | Error::Resync) {
+                    return Err(error);
+                }
+                eprintln!("agent progress publish refused: {error}");
+            }
+        }
         let approval_events = self.drive_approvals(bus, now_ms).await?;
         self.handle_engine_events(bus, approval_events, seq, now_ms).await?;
         Ok(())
