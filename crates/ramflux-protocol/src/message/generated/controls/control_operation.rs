@@ -29,7 +29,8 @@ pub enum ControlOperation {
     ControlBlockSync = 19,
     ControlOwnLayerRenewal = 18,
     ControlOwnDeviceLabel = 20,
-    ControlAvatar = 21,
+    /// Operation 21 belongs to own-group controls in the MLS profile.
+    ControlAvatar = 22,
 }
 impl ControlOperation {
     /// String value of the enum field names used in the ProtoBuf definition.

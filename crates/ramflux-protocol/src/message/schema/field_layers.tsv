@@ -746,7 +746,7 @@ SelfSync	pin	4	1
 SelfSync	mute	5	1
 SelfSync	revision	6	1
 SelfSync	avatar_forward	7	6
-Control	avatar	36	6
+Control	avatar	37	6
 AvatarAuthor	signed_record_json	1	6
 RatchetHeader	session_id	1	1
 RatchetHeader	counter	2	1

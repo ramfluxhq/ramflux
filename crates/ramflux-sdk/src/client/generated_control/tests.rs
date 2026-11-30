@@ -310,8 +310,8 @@ fn round_trip_all_operations() -> TestResult {
     assert_eq!(CONTROLS.len(), 21);
     let operations: BTreeSet<u32> = CONTROLS.iter().map(|binding| binding.operation).collect();
     let tags: BTreeSet<u32> = CONTROLS.iter().map(|binding| binding.tag).collect();
-    assert_eq!(operations, (1..=21).collect());
-    assert_eq!(tags, (16..=36).collect());
+    assert_eq!(operations, (1..=20).chain([22]).collect());
+    assert_eq!(tags, (16..=35).chain([37]).collect());
     let mut events = stream();
     let mut seen = BTreeSet::new();
     for (index, control) in samples()?.into_iter().enumerate() {

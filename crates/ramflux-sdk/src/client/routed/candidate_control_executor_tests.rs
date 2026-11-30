@@ -252,10 +252,16 @@ async fn known_control_payload_mismatch_is_refused_before_unsupported_retention(
     );
     // Refusal rolls back the receive ratchet; use an independent established pair for the future operation.
     let (a, mut b) = pair(169, 171).await?;
-    // 19 is block-decision sync (BLOCK-PERSIST-01) and 20 is the device label (DEVICE-LABEL-01).
-    // AvatarAuthor owns 21; the first future operation is 22.
+    // Keep the future-operation fixture above every registered control.
+    let future_operation = ramflux_protocol::message::registry::CONTROLS
+        .iter()
+        .map(|binding| binding.operation)
+        .max()
+        .and_then(|operation| operation.checked_add(1))
+        .and_then(|operation| i32::try_from(operation).ok())
+        .ok_or_else(|| SdkError::LocalBus("test: no valid future Control operation".into()))?;
     let future = g::Control {
-        operation: 22,
+        operation: future_operation,
         payload: Some(g::control::Payload::Reset(g::PairReset { rejected_bootstrap_floor: 0 })),
     };
     let entry = control_entry(&a, &b, "future-control-operation", &future, false)?;

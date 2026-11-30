@@ -263,7 +263,8 @@ enum ControlOperation {
   CONTROL_BLOCK_SYNC = 19;
   CONTROL_OWN_LAYER_RENEWAL = 18;
   CONTROL_OWN_DEVICE_LABEL = 20;
-  CONTROL_AVATAR = 21;
+  // Operation 21 belongs to own-group controls in the MLS profile.
+  CONTROL_AVATAR = 22;
 }
 message Control {
   ControlOperation operation = 1;
@@ -293,7 +294,7 @@ message Control {
     // Private own-device label. Never a field of the public device set.
     OwnDeviceLabel own_device_label = 35;
     // Signed personal avatar record. The image stays in the encrypted object.
-    AvatarAuthor avatar = 36;
+    AvatarAuthor avatar = 37;
   }
 }
 // Canonical signed AuthorRecord JSON, at most 8192 bytes. No image bytes.

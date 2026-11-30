@@ -33,7 +33,7 @@ fn payload_operation_and_tag(payload: &g::control::Payload) -> (u32, u32) {
         g::control::Payload::OwnMessageCopy(_) => (15, 30),
         g::control::Payload::OwnLayerRenewal(_) => (18, 34),
         g::control::Payload::OwnDeviceLabel(_) => (20, 35),
-        g::control::Payload::Avatar(_) => (21, 36),
+        g::control::Payload::Avatar(_) => (22, 37),
         g::control::Payload::Friend(_) => (16, 31),
         g::control::Payload::AgentSync(_) => (17, 32),
         g::control::Payload::BlockSync(_) => (19, 33),
@@ -68,6 +68,13 @@ pub fn validate_control_operation(control: &g::Control) -> Result<(), SdkError> 
         return Err(operation_mismatch());
     }
     Ok(())
+}
+
+/// Preserve reserved-slot refusals and validate every registered Control operation.
+pub(crate) fn requires_control_binding(operation: i32) -> bool {
+    (1..=17).contains(&operation)
+        || u32::try_from(operation)
+            .is_ok_and(|operation| CONTROLS.iter().any(|binding| binding.operation == operation))
 }
 
 /// Native payload checks that proto optionality does not encode.
