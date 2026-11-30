@@ -47,7 +47,9 @@ pub(crate) mod tests {
         let id = fixture.client.account_db()?.local_account_id.clone();
         crate::custody::tests::mark_live(&fixture.root.0, &id, now)?;
         let account = crate::custody::load_account(&fixture.root.0, &id, now)?;
-        let now = now.max(account.record().body.issued_at + 1);
+        // Native revisions and declaration sequences order endorsements. Advancing wall
+        // time here makes the fixture advertise a capability that is not usable yet.
+        let now = now.max(account.record().body.issued_at);
         let primary = primary_vault.primary_for_public_key(
             &account.record().body.master_certificate.body.self_signing_public_key,
         )?;
@@ -63,20 +65,38 @@ pub(crate) mod tests {
             .ok_or("layer publication certificate")?
             .body
             .expires_at;
-        let publication = account
-            .candidate_message_layer_publication(
-                &fixture.root.0,
-                &branch,
-                &primary,
-                ramflux_protocol::message::registry::COMPILED_LAYER,
-                crate::custody::DeclarationValidity {
-                    issued_at: now,
-                    expires_at: certificate_expiry.min(now + 600),
-                },
-            )
-            .map_err(|error| format!("layer declaration candidate: {error:?}"))?;
+        let device = account
+            .record()
+            .body
+            .devices
+            .iter()
+            .find(|row| row.device_id == fixture.config.device_id)
+            .ok_or("layer device")?;
+        let sequence = device
+            .message_layer
+            .as_ref()
+            .map_or(0, |layer| layer.declaration.declaration_sequence)
+            .checked_add(1)
+            .ok_or("layer sequence exhausted")?;
+        let signed = crate::custody::sign_layer_declaration(
+            &branch.signing,
+            ramflux_protocol::custody::DeviceRef {
+                account_anchor: account.record().body.account_anchor.clone(),
+                device_id: device.device_id.clone(),
+                device_epoch: device.device_epoch,
+            },
+            ramflux_protocol::message::registry::COMPILED_LAYER,
+            sequence,
+            now,
+            certificate_expiry.min(now + 600),
+        )?;
         let mut native = (**fixture.manifest.custody.as_ref().ok_or("native manifest")?).clone();
-        native.publication = publication;
+        native.publication.record = primary.endorse_device_layer(
+            account.verified(),
+            &fixture.config.device_id,
+            signed,
+            now,
+        )?;
         for device in &mut native.devices {
             device.message_layer = native
                 .publication
