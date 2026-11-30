@@ -206,8 +206,8 @@ pub const MLS_SELF_SCOPE_V1: &str = "rf-mls-self-scope-v1";
 pub const MLS_GROUP_ID_V1: &str = "rf-mls-group-id-v1";
 /// Federation `dm.order` request signature tag.
 pub const FEDERATION_DM_ORDER_V1: &str = "ramflux.federation_dm_order.v1";
-/// Large-group commit authenticated-data (`rf-lg-aad-v1`) tag.
-pub const LG_AAD_V1: &str = "rf-lg-aad-v1";
+/// Large-group commit authenticated-data (`rf-lg-aad-v2`) tag.
+pub const LG_AAD_V2: &str = "rf-lg-aad-v2";
 /// Large-group join (`rf-lg-join-v1`) tag.
 pub const LG_JOIN_V1: &str = "rf-lg-join-v1";
 /// Large-group commit election (`rf-lg-elect-v1`) rank tag.
@@ -384,7 +384,7 @@ pub const ALL: [&str; 172] = [
     MLS_SELF_SCOPE_V1,
     MLS_GROUP_ID_V1,
     FEDERATION_DM_ORDER_V1,
-    LG_AAD_V1,
+    LG_AAD_V2,
     LG_JOIN_V1,
     LG_ELECT_V1,
     LG_OPEN_V1,

@@ -353,6 +353,11 @@ impl RamfluxClient {
             self.apply_generated_metadata_control_once(entry, identity, bytes, || {
                 self.receive_own_layer_renewal(&source, renewal)
             })?;
+        } else if let Some(g::control::Payload::OwnGroup(packet)) = control.payload.as_ref() {
+            let source = self.authenticated_device_identity(HeadUse::NewAuthorization, entry)?;
+            self.apply_generated_metadata_control_once(entry, identity, bytes, || {
+                crate::mls::group::receive_own_control(self, &source, packet)
+            })?;
         } else if let Some(g::control::Payload::Friend(friend)) = control.payload.as_ref() {
             self.apply_generated_friend_control(entry, identity, friend, bytes)?;
         } else if let Some(g::control::Payload::RecoveryControl(recovery)) =

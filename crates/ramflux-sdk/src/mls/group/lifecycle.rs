@@ -4,7 +4,6 @@
 //! Group-only reads and pairing work. DM wakes never enter this scheduler.
 
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -53,7 +52,7 @@ fn schedule_device(
     let mut jobs: Vec<DeviceJob> = store.read(DEVICE_JOBS, b"all")?.unwrap_or_default();
     for id in store.index_ids()? {
         let Some(group) = store.group(&id)? else { continue };
-        if !group.member || group.removed {
+        if !group.member || group.removed || group.dissolved_seq.is_some() {
             continue;
         }
         if let Some(job) = jobs.iter_mut().find(|job| job.group_id == id && job.device_id == device)
@@ -153,7 +152,9 @@ pub(crate) async fn poll_account(
     let mut slot = None;
     let runtime = account.client.mls_runtime(&mut slot)?;
     let engine = GroupEngine::new(&account.client, runtime);
-    let outcome = engine.poll(notices, foreground, now_ms()?).await;
+    let now = now_ms()?;
+    engine.drain_owner_controls(now).await?;
+    let outcome = Box::pin(engine.poll(notices, foreground, now)).await;
     journal_events(&account.client, &engine.take_events())?;
     outcome
 }
@@ -195,21 +196,24 @@ pub(crate) fn journal_events(
             if let Some(body) = event.body.take() {
                 event.body = Some(super::json_out::enrich_service(&engine, body)?);
             }
-            persist_event(client, &event, Some(publication.id))?;
+            persist_event(
+                client,
+                &event,
+                Some(publication.identity.unwrap_or_else(|| publication.id.to_string())),
+            )?;
         }
         store.clear_publications(&id)?;
     }
     Ok(())
 }
 
-fn persist_event(
+pub(super) fn persist_event(
     client: &RamfluxClient,
     event: &events::GroupEvent,
-    publication: Option<u64>,
+    publication: Option<String>,
 ) -> Result<(), SdkError> {
     let encoded = serde_json::to_vec(event)?;
-    let identity = publication
-        .map_or_else(|| blake3::hash(&encoded).to_hex().to_string(), |id| id.to_string());
+    let identity = publication.unwrap_or_else(|| blake3::hash(&encoded).to_hex().to_string());
     let key = format!("mls-group-event/{}/{}", event.group_id, identity);
     if client.account_db()?.load_actor_state::<JournaledEvent>(&key)?.is_some() {
         return Ok(());
@@ -251,31 +255,9 @@ impl GroupEngine<'_> {
                         }
                         store.put_group_progress(&group)?;
                     }
-                    self.events.borrow_mut().push(events::body_event("join_result", &group_id,
-                        json!({ "request_id": row.request_id, "group_id": host::b64(&group_id), "state": "joined" })));
                     ids.push(group_id);
                 }
-                JoinOutcome::Refused { reason, params } => {
-                    let mut pending = store.pending()?;
-                    pending.retain(|entry| entry.request_id != row.request_id);
-                    let staged = store.staging();
-                    super::presentation::join_waiting(&staged, &row.group_id, false)?;
-                    if row.link.is_empty()
-                        && reason == "request_expired"
-                        && let Some(mut group) = staged.group(&row.group_id)?
-                    {
-                        super::presentation::warning(
-                            &mut group,
-                            "rejoin_needed",
-                            json!({"reason":"welcome_expired"}),
-                        );
-                        staged.put_group_progress(&group)?;
-                    }
-                    staged.put_pending(&pending)?;
-                    staged.queue_event(&row.group_id, events::body_event("join_result", &row.group_id,
-                        json!({ "request_id": row.request_id, "group_id": host::b64(&row.group_id), "state": "refused", "reason": reason, "params": params })))?;
-                    staged.commit_projection()?;
-                }
+                JoinOutcome::Refused { .. } => {}
             }
         }
         Ok(())
@@ -293,18 +275,19 @@ impl GroupEngine<'_> {
             if let Some(group) = store.group(&id)?
                 && group.member
                 && !group.removed
+                && group.dissolved_seq.is_none()
                 && group.applied_seq == group.log_seq
             {
                 caught_up_before.push((id, group.applied_seq));
             }
         }
         self.poll_welcomes(&store, &mut ids, now_ms).await?;
-        // Role changes update the signed admin chain without a log-growth notice.
+        // Poll open groups for log growth, including ordinary role entries.
         let opened =
             session::held_groups(&join::data_root(self.client)?, store.session_owner()?).await;
         for id in store.index_ids()? {
             let Some(group) = store.group(&id)? else { continue };
-            if !group.member || group.removed {
+            if !group.member || group.removed || group.dissolved_seq.is_some() {
                 continue;
             }
             if foreground || group.applied_seq < group.log_seq || opened.contains(&id) {
@@ -341,7 +324,7 @@ impl GroupEngine<'_> {
         }
         for id in store.index_ids()? {
             let Some(group) = store.group(&id)? else { continue };
-            if !group.member || group.removed {
+            if !group.member || group.removed || group.dissolved_seq.is_some() {
                 continue;
             }
             let parts = Parts {
@@ -368,6 +351,7 @@ impl GroupEngine<'_> {
                 let Some(group) = store.group(&id)? else { continue };
                 if !group.member
                     || group.removed
+                    || group.dissolved_seq.is_some()
                     || group.applied_seq != group.log_seq
                     || group.applied_seq != before
                     || store.pending()?.iter().any(|row| row.group_id == id)

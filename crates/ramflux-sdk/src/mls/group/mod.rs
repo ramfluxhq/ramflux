@@ -6,6 +6,10 @@
 mod admin;
 mod apply;
 mod attach;
+mod authority;
+mod ban;
+mod ban_evidence;
+mod ban_policy;
 mod commit;
 mod device;
 mod display;
@@ -13,9 +17,16 @@ pub(crate) use device::debug_dispatch;
 mod events;
 mod host;
 mod join;
+mod join_moderation;
+mod join_operation;
+mod join_result;
 mod json_out;
 mod lifecycle;
 mod members;
+mod own_control;
+mod ownership;
+pub(crate) use own_control::{receive_own_control, validate_own_control};
+mod policy_snapshot;
 mod post;
 mod presentation;
 pub(super) mod roster;
@@ -67,6 +78,7 @@ pub(crate) struct CreateResult {
     pub group_id: [u8; 32],
 }
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) enum JoinOutcome {
     Joined { group_id: [u8; 32] },
     Pending { request_id: String, reason: String, expires_at: u64 },
@@ -174,6 +186,7 @@ impl<'a> GroupEngine<'a> {
         now_ms: u64,
     ) -> Result<JoinOutcome, SdkError> {
         let store = self.store_handle()?;
+        ownership::require_active(&commit::load_group(&store, group_id)?)?;
         if let Some(row) =
             store.pending()?.iter().find(|row| &row.group_id == group_id && row.expires_at > now_ms)
         {
@@ -244,7 +257,14 @@ impl<'a> GroupEngine<'a> {
         let parts =
             Parts { mls: self.runtime.mls(), store: &store, root: join::data_root(self.client)? };
         match apply::apply(&parts, group_id, now_ms).await {
-            Ok(events) => Ok(events),
+            Ok(events) => {
+                if let Some(group) = store.group(group_id)?
+                    && group.dissolved_seq.is_some()
+                {
+                    routes::cleanup_closed(&parts, &group).await;
+                }
+                Ok(events)
+            }
             Err(SdkError::Mls {
                 code: code @ ("pruned" | "gate_rejected" | "apply_failed" | "state_lost"),
                 ..
@@ -277,7 +297,7 @@ impl<'a> GroupEngine<'a> {
     ) -> Result<GroupEvent, SdkError> {
         let store = self.store_handle()?;
         let mut group = commit::load_group(&store, group_id)?;
-        commit::require_member(&group)?;
+        ownership::require_active(&group)?;
         if log_seq > group.read_log_seq {
             group.read_log_seq = log_seq;
             store.put_group_merged(self.runtime.mls(), &group)?;

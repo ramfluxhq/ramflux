@@ -31,6 +31,7 @@ pub(crate) struct WarningRow {
 pub(super) struct Publication {
     pub id: u64,
     pub event: GroupEvent,
+    pub identity: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -92,6 +93,24 @@ impl Store {
     }
 
     pub(super) fn queue_event(&self, group: &[u8; 32], event: GroupEvent) -> Result<(), SdkError> {
+        self.queue_event_identity(group, event, None)
+    }
+
+    pub(super) fn queue_event_named(
+        &self,
+        group: &[u8; 32],
+        event: GroupEvent,
+        identity: String,
+    ) -> Result<(), SdkError> {
+        self.queue_event_identity(group, event, Some(identity))
+    }
+
+    fn queue_event_identity(
+        &self,
+        group: &[u8; 32],
+        event: GroupEvent,
+        identity: Option<String>,
+    ) -> Result<(), SdkError> {
         let mut groups = self.publication_groups()?;
         if !groups.contains(group) {
             groups.push(*group);
@@ -106,7 +125,7 @@ impl Store {
             .unwrap_or(0)
             .checked_add(1)
             .ok_or_else(|| host::fail("internal", "group event sequence exhausted"))?;
-        rows.push(Publication { id, event });
+        rows.push(Publication { id, event, identity });
         self.write("rf/lg/event-sequence", group, &id)?;
         self.write(PUBLICATIONS, group, &rows)
     }
@@ -249,43 +268,8 @@ pub(super) fn own_membership(
     store.service(group, ServiceRow { log_seq, appended_at, kind: "membership".to_owned(), body })
 }
 
-const OWN_ROLE: &str = "rf/lg/own-role";
-
 fn service_duplicate(rows: &[ServiceRow], log_seq: u64, kind: &str) -> bool {
     rows.iter().any(|old| old.log_seq == log_seq && old.kind == kind)
-}
-
-fn consume_mark(rows: &mut Vec<Vec<u8>>, signed: &[u8]) -> bool {
-    let Some(index) = rows.iter().position(|row| row == signed) else {
-        return false;
-    };
-    rows.remove(index);
-    true
-}
-
-pub(super) fn remember_own_role(
-    store: &Store,
-    group_id: &[u8; 32],
-    signed: &[u8],
-) -> Result<(), SdkError> {
-    let mut rows: Vec<Vec<u8>> = store.read(OWN_ROLE, group_id)?.unwrap_or_default();
-    if rows.iter().any(|row| row == signed) {
-        return Ok(());
-    }
-    if rows.len() >= 64 {
-        rows.remove(0);
-    }
-    rows.push(signed.to_vec());
-    store.write(OWN_ROLE, group_id, &rows)
-}
-
-fn consume_own_role(store: &Store, group_id: &[u8; 32], signed: &[u8]) -> Result<bool, SdkError> {
-    let mut rows: Vec<Vec<u8>> = store.read(OWN_ROLE, group_id)?.unwrap_or_default();
-    let kept = consume_mark(&mut rows, signed);
-    if kept {
-        store.write(OWN_ROLE, group_id, &rows)?;
-    }
-    Ok(kept)
 }
 
 pub(super) fn membership(
@@ -405,49 +389,6 @@ pub(super) fn observe_heads(
     store.write("rf/lg/verified-heads", &group.group_id, &heads)
 }
 
-/// The signed admin chain has its own order, independent of the group log cursor.
-pub(super) fn role_events(
-    store: &Store,
-    group: &GroupRow,
-    chain: &[Vec<u8>],
-) -> Result<(), SdkError> {
-    let previous: Vec<Vec<u8>> =
-        store.read("rf/lg/admin-chain", &group.group_id)?.unwrap_or_default();
-    if !chain.starts_with(&previous) {
-        return Err(host::fail("policy_rejected", "admin chain rollback or replacement"));
-    }
-    let roster = store.roster(&group.group_id)?;
-    for bytes in chain.iter().skip(previous.len()) {
-        let mut dec = ramflux_crypto::large_group::LgReader::new(bytes);
-        let _previous = host::read_fixed::<32>(&mut dec)?;
-        let signed =
-            ramflux_crypto::large_group::SignedReq::decode(host::read_var(&mut dec, 16 * 1024)?)
-                .map_err(|error| host::fail("policy_rejected", error.to_string()))?;
-        host::finish_dec(&dec)?;
-        if consume_own_role(store, &group.group_id, &signed.encode())? {
-            continue;
-        }
-        let mut body = ramflux_crypto::large_group::LgReader::new(&signed.body);
-        let action = body.u8().map_err(|error| host::fail("policy_rejected", error.to_string()))?;
-        let target = host::read_fixed::<32>(&mut body)?;
-        host::finish_dec(&body)?;
-        // Pre-Welcome changes can concern leaves not in this device's retained roster.
-        let Some(subject) = roster.iter().find(|row| row.p == target) else { continue };
-        let Some(author) = roster.iter().find(|row| row.p == signed.p) else { continue };
-        let mut changed = change(subject, group, "role_changed");
-        changed
-            .as_object_mut()
-            .ok_or_else(|| host::fail("internal", "membership change object"))?
-            .insert("role".to_owned(), json!(if action == 1 { "admin" } else { "member" }));
-        let by = member(author, group);
-        store.queue_event(
-            &group.group_id,
-            events::membership_event(&group.group_id, &json!([changed]), Some(&by)),
-        )?;
-    }
-    Ok(())
-}
-
 pub(super) fn join_waiting(store: &Store, group: &[u8; 32], waiting: bool) -> Result<(), SdkError> {
     let mut view = store.view(group)?;
     if view.join_waiting != waiting {
@@ -474,11 +415,17 @@ pub(super) fn commit_membership(
     let header = &entry.envelope.header;
     let mut changes = Vec::new();
     let mut needs_by = false;
+    let mut banned_subjects = std::collections::BTreeSet::new();
     for removal in &header.removed {
         let row = before
             .iter()
             .find(|row| row.p == removal.p)
             .ok_or_else(|| host::fail("policy_rejected", "removed service subject"))?;
+        if removal.ground == ramflux_crypto::large_group::RemoveGround::Ban
+            && !banned_subjects.insert(row.anchor.as_str())
+        {
+            continue;
+        }
         let kind = match removal.ground {
             ramflux_crypto::large_group::RemoveGround::Leave => continue,
             ramflux_crypto::large_group::RemoveGround::OwnSibling
@@ -487,6 +434,21 @@ pub(super) fn commit_membership(
                 needs_by = true;
                 "removed"
             }
+            ramflux_crypto::large_group::RemoveGround::Ban => {
+                needs_by = true;
+                "banned"
+            }
+        };
+        let row = if removal.ground == ramflux_crypto::large_group::RemoveGround::Ban {
+            before
+                .iter()
+                .find(|candidate| {
+                    candidate.anchor == row.anchor
+                        && candidate.p == super::display::our_p(&group.owner_seed)
+                })
+                .unwrap_or(row)
+        } else {
+            row
         };
         changes.push(change(row, group, kind));
     }
@@ -506,7 +468,7 @@ pub(super) fn commit_membership(
 
 #[cfg(test)]
 mod tests {
-    use super::{ServiceRow, consume_mark, service_duplicate};
+    use super::{ServiceRow, service_duplicate};
     use serde_json::json;
 
     #[test]
@@ -533,15 +495,6 @@ mod tests {
             !service_duplicate(std::slice::from_ref(&first), 10, "membership"),
             "test: a later log position is a new event"
         );
-    }
-
-    #[test]
-    fn an_own_role_mark_is_consumed_once() {
-        let signed = b"role-commit".to_vec();
-        let mut marks = vec![signed.clone()];
-        assert!(consume_mark(&mut marks, &signed), "test: the later admin-chain copy is skipped");
-        assert!(marks.is_empty(), "test: one mark suppresses one replay");
-        assert!(!consume_mark(&mut marks, &signed), "test: a later role change is not suppressed");
     }
 
     #[test]

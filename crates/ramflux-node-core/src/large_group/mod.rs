@@ -8,6 +8,8 @@
 //! function here is one transaction on the `lg_*` tables.
 
 pub mod attach;
+mod authority;
+pub mod ban;
 pub mod blobs;
 pub(crate) mod check;
 pub mod entries;
@@ -21,3 +23,5 @@ pub mod roll;
 pub mod route;
 pub mod rows;
 pub mod wakes;
+
+mod join_decision;

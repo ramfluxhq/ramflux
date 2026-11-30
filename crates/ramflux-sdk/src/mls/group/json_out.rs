@@ -193,19 +193,11 @@ impl GroupEngine<'_> {
         admin::approve(&parts, group_id, request_id, now_ms).await
     }
 
-    pub(crate) async fn decline(
-        &self,
-        group_id: &[u8; 32],
-        request_id: &str,
-    ) -> Result<(), SdkError> {
-        open_parts!(self, store, parts);
-        admin::decline(&parts, group_id, request_id).await
-    }
-
     async fn require_current(&self, group_id: &[u8; 32], now_ms: u64) -> Result<(), SdkError> {
         self.push_events(self.apply(group_id, now_ms).await?);
         let store = self.store_handle()?;
         let group = super::commit::load_group(&store, group_id)?;
+        super::ownership::require_active(&group)?;
         if group.applied_seq != group.log_seq {
             return Err(fail("catch_up_running", "replay is still running"));
         }
@@ -218,9 +210,10 @@ impl GroupEngine<'_> {
         let parts =
             Parts { mls: self.runtime.mls(), store: &store, root: join::data_root(self.client)? };
         let mut group = group;
+        super::ban_policy::require_ready(&store, group_id)?;
         super::rotation::publish(&parts, &mut group, now_ms).await?;
         if store.read::<bool>("rf/lg/snapshot-due", group_id)?.unwrap_or(false) {
-            super::roster::publish_snapshot(&parts, &group, now_ms).await?;
+            super::roster::publish_snapshot(&parts, &mut group, now_ms).await?;
         }
         Ok(())
     }
@@ -298,7 +291,7 @@ impl GroupEngine<'_> {
         group_id: Option<[u8; 32]>,
         now_ms: u64,
     ) -> Result<Value, SdkError> {
-        self.poll(group_id.into_iter().collect(), group_id.is_none(), now_ms).await?;
+        Box::pin(self.poll(group_id.into_iter().collect(), group_id.is_none(), now_ms)).await?;
         let store = self.store_handle()?;
         let ids = group_id.map_or_else(|| store.index_ids(), |id| Ok(vec![id]))?;
         let mut groups = Vec::new();
@@ -378,16 +371,18 @@ impl GroupEngine<'_> {
         admin::remove(&parts, group_id, anchor, ban, now_ms).await
     }
 
-    pub(crate) async fn set_role(
+    pub(crate) async fn unban_json(
         &self,
         group_id: &[u8; 32],
         anchor: &str,
-        role: &str,
         now_ms: u64,
-    ) -> Result<u64, SdkError> {
+    ) -> Result<Value, SdkError> {
         self.require_current(group_id, now_ms).await?;
         open_parts!(self, store, parts);
-        admin::set_role(&parts, group_id, anchor, role, now_ms).await
+        match super::ban::unban(&parts, group_id, anchor, now_ms).await? {
+            Some(log_seq) => Ok(json!({"state":"applied","log_seq":log_seq})),
+            None => Ok(json!({"state":"unchanged"})),
+        }
     }
 
     pub(crate) async fn settings_json(
@@ -557,6 +552,9 @@ fn info_value(
     let head_commit_log_seq = view.head_commit_log_seq.filter(|seq| *seq == group.log_seq);
     Ok(json!({
         "group_id": b64(&group.group_id),
+        "state": if group.dissolved_seq.is_some() { "dissolved" } else { "active" },
+        "owner": super::ownership::owner_json(&super::presentation::subject(parts.store, group, &group.owner_p)?)?,
+        "dissolved_at_log_seq": group.dissolved_seq,
         "name": group.name,
         "tier": 1000,
         "members": roster.len(),

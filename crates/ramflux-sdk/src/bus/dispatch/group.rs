@@ -36,7 +36,7 @@ async fn drive(
     let engine = GroupEngine::new(&account.client, runtime);
     let body = &request.body;
     let method = request.method.as_str();
-    let result = async {
+    let result = Box::pin(async {
         Ok(match method {
             "group.attachment.get" => attachment_get(&engine, body, now_ms).await?,
             "group.create" => create(&engine, body, now_ms).await?,
@@ -53,7 +53,7 @@ async fn drive(
                 json!({ "state": "revoked" })
             }
             "group.invite.list" => engine.invites_json(&gid(body)?)?,
-            "group.join" => join_json(&engine, body, now_ms).await?,
+            "group.join" => join_json(&engine, request, now_ms).await?,
             "group.join.pending" => engine.pending_json()?,
             "group.requests.list" => {
                 engine
@@ -69,9 +69,8 @@ async fn drive(
                 let seq = engine.approve(&gid(body)?, req_id(body)?, now_ms).await?;
                 json!({ "state": "committed", "log_seq": seq })
             }
-            "group.requests.decline" => {
-                engine.decline(&gid(body)?, req_id(body)?).await?;
-                json!({ "state": "declined" })
+            "group.requests.decline" | "group.join.cancel" => {
+                private_join(&engine, request, now_ms).await?
             }
             "group.send" => engine.send_json(&gid(body)?, body, now_ms).await?,
             "group.history" => engine.history_json(
@@ -80,7 +79,7 @@ async fn drive(
                 opt_u64(body, "before_log_seq"),
                 opt_u32(body, "limit"),
             )?,
-            "group.refresh" => engine.refresh_json(opt_gid(body)?, now_ms).await?,
+            "group.refresh" => Box::pin(engine.refresh_json(opt_gid(body)?, now_ms)).await?,
             "group.mark_read" => engine.mark_read_json(&gid(body)?, req_u64(body, "log_seq")?)?,
             "group.message.delete" => {
                 engine.delete_json(&gid(body)?, req_str(body, "post_id")?, now_ms).await?
@@ -92,14 +91,14 @@ async fn drive(
             "group.member.remove" => committed(
                 engine.remove(&gid(body)?, req_str(body, "anchor")?, false, now_ms).await?,
             ),
+            "group.member.unban" => {
+                engine.unban_json(&gid(body)?, req_str(body, "anchor")?, now_ms).await?
+            }
             "group.member.ban" => {
                 committed(engine.remove(&gid(body)?, req_str(body, "anchor")?, true, now_ms).await?)
             }
-            "group.role.set" => {
-                let seq = engine
-                    .set_role(&gid(body)?, req_str(body, "anchor")?, req_str(body, "role")?, now_ms)
-                    .await?;
-                committed(seq)
+            "group.role.set" | "group.owner.transfer" | "group.dissolve" => {
+                authority_dispatch(&engine, request, now_ms).await?
             }
             "group.settings.set" => {
                 engine.settings_json(&gid(body)?, body, &config, now_ms).await?
@@ -119,7 +118,7 @@ async fn drive(
             }
             _ => return Err(SdkError::LocalBus(format!("unsupported local bus method: {method}"))),
         })
-    }
+    })
     .await;
     crate::mls::group::journal_events(&account.client, &engine.take_events())?;
     result
@@ -171,9 +170,20 @@ async fn invite_create(
     engine.invite_json(&gid(body)?, max_uses, lifetime_ms, now_ms).await
 }
 
-async fn join_json(engine: &GroupEngine<'_>, body: &Value, now_ms: u64) -> Result<Value, SdkError> {
+async fn join_json(
+    engine: &GroupEngine<'_>,
+    request: &LocalBusFrame,
+    now_ms: u64,
+) -> Result<Value, SdkError> {
+    let body = &request.body;
+    if body.as_object().is_none_or(|body| body.keys().any(|k| k != "link")) {
+        return Err(invalid("join input fields"));
+    }
+    let operation =
+        request.operation_id.as_deref().ok_or_else(|| invalid("operation_id required"))?;
+    let deadline = request.deadline_ms.ok_or_else(|| invalid("deadline_ms required"))?;
     let link = normalize_link(req_str(body, "link")?)?;
-    let outcome = engine.join_invite(&link, now_ms).await?;
+    let outcome = engine.join_invite_keyed(&link, operation, deadline, now_ms).await?;
     Ok(match outcome {
         JoinOutcome::Joined { group_id } => {
             json!({ "state": "joined", "group_id": crate::mls::group::b64_id(&group_id) })
@@ -251,11 +261,24 @@ fn error_body(code: &str, detail: &str) -> Value {
         "group_full" => u64_field(detail, "leaf_cap"),
         "tier_unavailable" => json!({ "allowed": [1000] }),
         "not_member" => json!({ "group_id": detail }),
+        "request_decided" => json!({"state":detail}),
+        "not_owner" => json!({"required":"owner"}),
+        "authority_conflict" if !detail.is_empty() && detail != "authority_conflict" => {
+            json!({"current_owner":detail})
+        }
+        "group_dissolved" => match detail.rsplit_once(':') {
+            Some((group, sequence)) => match sequence.parse::<u64>() {
+                Ok(seq) => json!({"group_id":group,"log_seq":seq}),
+                Err(_) => json!({}),
+            },
+            None => json!({}),
+        },
         "not_admin" => match detail {
             "admin" | "owner" => json!({ "required": detail }),
             _ => json!({}),
         },
         "attachment_too_large" => json!({ "max_bytes": 16_777_216 }),
+        "too_many_devices" => json!({"max":ramflux_crypto::large_group::MAX_REMOVED}),
         "too_many_attachments" => json!({ "max": 10 }),
         "rejoin_needed" => json!({ "reason": detail }),
         "too_large" => u64_field(detail, "max_bytes"),
@@ -349,4 +372,35 @@ fn req_u64(body: &Value, key: &str) -> Result<u64, SdkError> {
 
 fn id16(body: &Value, key: &str) -> Result<[u8; 16], SdkError> {
     crate::mls::group::parse_id16(req_str(body, key)?).map_err(|_| invalid(key))
+}
+
+async fn private_join(
+    engine: &crate::mls::group::GroupEngine<'_>,
+    request: &LocalBusFrame,
+    now: u64,
+) -> Result<Value, SdkError> {
+    let operation =
+        request.operation_id.as_deref().ok_or_else(|| invalid("operation_id required"))?;
+    let deadline = request.deadline_ms.ok_or_else(|| invalid("deadline_ms required"))?;
+    let body = &request.body;
+    let cancel = request.method == "group.join.cancel";
+    let object = body.as_object().ok_or_else(|| invalid("join decision body"))?;
+    if object.keys().any(|k| k != "request_id" && (cancel || k != "group_id")) {
+        return Err(invalid("unknown join decision input field"));
+    }
+    if cancel {
+        engine.cancel_join(req_id(body)?, operation, deadline, now).await
+    } else {
+        engine.decline_request(&gid(body)?, req_id(body)?, operation, deadline, now).await
+    }
+}
+async fn authority_dispatch(
+    engine: &crate::mls::group::GroupEngine<'_>,
+    request: &LocalBusFrame,
+    now: u64,
+) -> Result<Value, SdkError> {
+    let operation =
+        request.operation_id.as_deref().ok_or_else(|| invalid("operation_id required"))?;
+    let deadline = request.deadline_ms.ok_or_else(|| invalid("deadline_ms required"))?;
+    engine.authority_command(&request.method, &request.body, operation, deadline, now).await
 }

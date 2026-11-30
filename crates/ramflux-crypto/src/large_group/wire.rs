@@ -2,20 +2,21 @@
 // Copyright (c) 2026 Span Brain
 
 //! Shared host/client wire layouts of the group host (MLS-SPEC r1.1 sections 2 and 5): the
-//! `rf-lg-env-v1` envelope header, the P-signed request, the log view of a read, the join request
+//! `rf-lg-env-v2` envelope header, the P-signed request, the log view of a read, the join request
 //! and the plaintext payloads of void and token-epoch roll entries. Deterministic, length-prefixed,
 //! every variable field bounded.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use ramflux_protocol::domain::{LG_AAD_V1, LG_JOIN_V1};
+use ramflux_protocol::domain::{LG_AAD_V2, LG_JOIN_V1};
 
 use super::LgError;
+use super::authority::{Lifecycle, TransferRecord};
 use super::codec::{Dec, Enc};
 use super::rules::{MAX_ADDS_PER_COMMIT, RollKind};
 use super::token::{TOKEN_LEN, Token, TokenBucket};
 
 /// Canonical envelope header format name.
-pub const ENV_DOMAIN: &[u8] = b"rf-lg-env-v1";
+pub const ENV_DOMAIN: &[u8] = b"rf-lg-env-v2";
 /// Mention tag slots per post header (spec 2.7).
 pub const TAG_SLOTS: usize = 8;
 /// Largest MLS payload carried inline; larger entries travel as blobs (spec 2.7).
@@ -23,7 +24,7 @@ pub const MAX_INLINE_MLS: usize = 512 * 1024;
 /// Removals one commit header may list.
 pub const MAX_REMOVED: usize = 100;
 /// Largest encoded envelope (header plus inline payload).
-pub const MAX_ENVELOPE_BYTES: usize = MAX_INLINE_MLS + 16 * 1024;
+pub const MAX_ENVELOPE_BYTES: usize = MAX_INLINE_MLS + 16 * 1024 + super::ACTIVE_BAN_SLOT_BYTES;
 
 const REQ_DOMAIN: &[u8] = b"rf-lg-req-v1";
 const SIG_DOMAIN: &[u8] = b"rf-lg-env-sig-v1";
@@ -53,6 +54,8 @@ pub enum EnvKind {
     Void,
     /// Host-written token epoch roll; payload [`RollPayload`].
     Roll,
+    /// Signed role mutation occupying a real group-log position.
+    Admin,
 }
 
 /// MLS content type an envelope kind must carry.
@@ -75,6 +78,7 @@ impl EnvKind {
             Self::Leave => 6,
             Self::Void => 7,
             Self::Roll => 8,
+            Self::Admin => 9,
         }
     }
 
@@ -90,6 +94,7 @@ impl EnvKind {
             6 => Ok(Self::Leave),
             7 => Ok(Self::Void),
             8 => Ok(Self::Roll),
+            9 => Ok(Self::Admin),
             _ => Err(LgError::Format("envelope kind")),
         }
     }
@@ -101,7 +106,7 @@ impl EnvKind {
             Self::Commit => Some(MlsContent::Commit),
             Self::Proposal => Some(MlsContent::Proposal),
             Self::Post | Self::State | Self::Tombstone => Some(MlsContent::Application),
-            Self::Leave | Self::Void | Self::Roll => None,
+            Self::Leave | Self::Void | Self::Roll | Self::Admin => None,
         }
     }
 
@@ -111,7 +116,7 @@ impl EnvKind {
         match self {
             Self::Post | Self::Tombstone => Some(TokenBucket::Post),
             Self::Commit | Self::Proposal | Self::State => Some(TokenBucket::Commit),
-            Self::Leave | Self::Void | Self::Roll => None,
+            Self::Leave | Self::Void | Self::Roll | Self::Admin => None,
         }
     }
 }
@@ -123,6 +128,8 @@ pub enum RemoveGround {
     Leave,
     OwnSibling,
     Rejoin,
+    /// Stable account ban; the host sees only the removed pseudonyms and a random ban id.
+    Ban,
 }
 
 impl RemoveGround {
@@ -132,6 +139,7 @@ impl RemoveGround {
             Self::Leave => 2,
             Self::OwnSibling => 3,
             Self::Rejoin => 4,
+            Self::Ban => 5,
         }
     }
 
@@ -141,6 +149,7 @@ impl RemoveGround {
             2 => Ok(Self::Leave),
             3 => Ok(Self::OwnSibling),
             4 => Ok(Self::Rejoin),
+            5 => Ok(Self::Ban),
             _ => Err(LgError::Format("removal ground")),
         }
     }
@@ -169,10 +178,17 @@ pub enum EnvAuth {
     Host,
 }
 
-/// The `rf-lg-env-v1` header: everything the host may read and the clients bind.
+/// The `rf-lg-env-v2` header: everything the host may read and the clients bind.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnvHeader {
     pub group_id: [u8; 32],
+    /// Hash of the authority prefix immediately preceding this entry.
+    pub authority_hash: [u8; 32],
+    /// Commitment to the complete active-ban set.
+    pub ban_set_hash: [u8; 32],
+    /// Active identifiers revoked by this ordered admin State entry.
+    pub revoke_ban_ids: Vec<[u8; 16]>,
+    pub lifecycle: Lifecycle,
     pub kind: EnvKind,
     /// MLS epoch the entry was made in.
     pub epoch: u64,
@@ -186,6 +202,8 @@ pub struct EnvHeader {
     /// hash, not part of the AAD (the Welcome exists only after the commit is framed).
     pub welcome_ref: Option<[u8; 32]>,
     pub added_p: Vec<[u8; 32]>,
+    /// One exact pending-request nonce per added pseudonym, in the same order.
+    pub added_nonces: Vec<[u8; 16]>,
     pub removed: Vec<Removal>,
     pub join_pk_new: Option<[u8; 32]>,
     pub auth: EnvAuth,
@@ -260,11 +278,44 @@ impl EnvHeader {
                 matches!(self.auth, EnvAuth::Token(_) | EnvAuth::AdminSig(_))
             }
             EnvKind::Leave => matches!(self.auth, EnvAuth::PSig(_)),
-            EnvKind::Void => matches!(self.auth, EnvAuth::AdminSig(_)),
+            EnvKind::Void | EnvKind::Admin => matches!(self.auth, EnvAuth::AdminSig(_)),
             EnvKind::Roll => matches!(self.auth, EnvAuth::Host),
         };
         if !auth_ok {
             return Err(LgError::Format("authorisation for kind"));
+        }
+        if self.revoke_ban_ids.len() > super::MAX_ACTIVE_BANS
+            || (!self.revoke_ban_ids.is_empty()
+                && (self.kind != EnvKind::State
+                    || !matches!(self.auth, EnvAuth::AdminSig(_))
+                    || !matches!(self.lifecycle, Lifecycle::None)))
+            || self.revoke_ban_ids.contains(&[0; 16])
+            || self.revoke_ban_ids.windows(2).any(|pair| pair.first() >= pair.get(1))
+        {
+            return Err(LgError::Format("ban revocation header"));
+        }
+        match &self.lifecycle {
+            Lifecycle::None => {}
+            Lifecycle::Transfer(record)
+                if record.body.operation_nonce == self.post_id
+                    && commit
+                    && matches!(self.auth, EnvAuth::AdminSig(_))
+                    && self.added_p.is_empty()
+                    && self.removed.is_empty()
+                    && self.join_pk_new.is_none()
+                    && self.welcome_ref.is_none() => {}
+            Lifecycle::Dissolve { operation_nonce }
+                if *operation_nonce == self.post_id
+                    && self.kind == EnvKind::State
+                    && matches!(self.auth, EnvAuth::AdminSig(_)) => {}
+            _ => return Err(LgError::Format("lifecycle kind")),
+        }
+        if self.kind == EnvKind::Admin
+            && (self.tags.iter().any(|tag| *tag != [0; 16])
+                || self.del_hash.is_some()
+                || self.blob_ref.is_some())
+        {
+            return Err(LgError::Format("admin header"));
         }
         if !commit
             && (!self.added_p.is_empty()
@@ -277,8 +328,19 @@ impl EnvHeader {
         if self.welcome_ref.is_some() && self.added_p.is_empty() {
             return Err(LgError::Format("welcome without adds"));
         }
+        if self.added_nonces.len() != self.added_p.len() {
+            return Err(LgError::Format("Add request nonce count"));
+        }
         if self.added_p.len() > MAX_ADDS_PER_COMMIT || self.removed.len() > MAX_REMOVED {
             return Err(LgError::Format("commit list too long"));
+        }
+        if self.removed.iter().any(|row| row.ground == RemoveGround::Ban)
+            && (self.post_id == [0; 16]
+                || !self.added_p.is_empty()
+                || self.removed.iter().any(|row| row.ground != RemoveGround::Ban)
+                || !matches!(self.auth, EnvAuth::AdminSig(_)))
+        {
+            return Err(LgError::Format("ban requires one admin removal batch and a nonzero id"));
         }
         if !self.removed.is_empty() && self.join_pk_new.is_none() {
             return Err(LgError::Format("removal without join key"));
@@ -290,8 +352,23 @@ impl EnvHeader {
     }
 
     fn write_fields(&self, enc: &mut Enc, with_late_refs: bool) {
-        enc.fixed(&self.group_id)
-            .u8(self.kind.code())
+        enc.fixed(&self.group_id).fixed(&self.authority_hash).fixed(&self.ban_set_hash);
+        enc.u32(u32::try_from(self.revoke_ban_ids.len()).unwrap_or(u32::MAX));
+        for id in &self.revoke_ban_ids {
+            enc.fixed(id);
+        }
+        match &self.lifecycle {
+            Lifecycle::None => {
+                enc.u8(0);
+            }
+            Lifecycle::Transfer(record) => {
+                enc.u8(1).var(&record.encode());
+            }
+            Lifecycle::Dissolve { operation_nonce } => {
+                enc.u8(2).fixed(operation_nonce);
+            }
+        }
+        enc.u8(self.kind.code())
             .u64(self.epoch)
             .fixed(&self.post_id)
             .u8(self.bucket.map_or(0, TokenBucket::code));
@@ -304,8 +381,8 @@ impl EnvHeader {
             put_opt32(enc, self.welcome_ref.as_ref());
         }
         put_count(enc, self.added_p.len());
-        for p in &self.added_p {
-            enc.fixed(p);
+        for (p, nonce) in self.added_p.iter().zip(&self.added_nonces) {
+            enc.fixed(p).fixed(nonce);
         }
         put_count(enc, self.removed.len());
         for removal in &self.removed {
@@ -337,11 +414,11 @@ impl EnvHeader {
         }
     }
 
-    /// Commit authenticated data: `rf-lg-aad-v1` followed by the canonical header without the
+    /// Commit authenticated data: `rf-lg-aad-v2` followed by the canonical header without the
     /// authorisation, `blob_ref` and `welcome_ref`.
     #[must_use]
     pub fn aad_bytes(&self) -> Vec<u8> {
-        let mut enc = Enc::new(LG_AAD_V1.as_bytes());
+        let mut enc = Enc::new(LG_AAD_V2.as_bytes());
         self.write_fields(&mut enc, false);
         enc.finish()
     }
@@ -355,10 +432,16 @@ impl EnvHeader {
     /// `H(header without token ‖ mls bytes)`: what a token tag and a signature bind.
     #[must_use]
     pub fn bind_hash(&self, payload: &[u8]) -> [u8; 32] {
+        self.bind_hash_from_payload_digest(blake3::hash(payload).as_bytes())
+    }
+
+    /// Bind a retained payload digest without retaining the MLS ciphertext.
+    #[must_use]
+    pub fn bind_hash_from_payload_digest(&self, digest: &[u8; 32]) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new();
         hasher.update(BIND_DOMAIN);
         hasher.update(&self.canonical_without_auth());
-        hasher.update(blake3::hash(payload).as_bytes());
+        hasher.update(digest);
         *hasher.finalize().as_bytes()
     }
 
@@ -366,10 +449,28 @@ impl EnvHeader {
     /// and `log_seq` (the last two are host-written, outside the bind hash).
     #[must_use]
     pub fn chain_hash(&self, payload: &[u8], appended_at_ms: u64, log_seq: u64) -> [u8; 32] {
+        self.chain_hash_from_payload_digest(
+            blake3::hash(payload).as_bytes(),
+            appended_at_ms,
+            log_seq,
+        )
+    }
+
+    /// Reconstruct an accepted entry hash from its retained ciphertext digest.
+    #[must_use]
+    pub fn chain_hash_from_payload_digest(
+        &self,
+        digest: &[u8; 32],
+        appended_at_ms: u64,
+        log_seq: u64,
+    ) -> [u8; 32] {
         let mut auth = Enc::default();
         self.write_auth(&mut auth);
         let mut enc = Enc::new(CHAIN_DOMAIN);
-        enc.fixed(&self.bind_hash(payload)).var(&auth.finish()).u64(appended_at_ms).u64(log_seq);
+        enc.fixed(&self.bind_hash_from_payload_digest(digest))
+            .var(&auth.finish())
+            .u64(appended_at_ms)
+            .u64(log_seq);
         *blake3::hash(&enc.finish()).as_bytes()
     }
 
@@ -380,6 +481,19 @@ impl EnvHeader {
 
     fn decode_from(dec: &mut Dec<'_>) -> Result<Self, LgError> {
         let group_id = dec.fixed()?;
+        let authority_hash = dec.fixed()?;
+        let ban_set_hash = dec.fixed()?;
+        let count = get_count(dec, super::MAX_ACTIVE_BANS, "ban revocations")?;
+        let mut revoke_ban_ids = Vec::with_capacity(count);
+        for _ in 0..count {
+            revoke_ban_ids.push(dec.fixed()?);
+        }
+        let lifecycle = match dec.u8()? {
+            0 => Lifecycle::None,
+            1 => Lifecycle::Transfer(Box::new(TransferRecord::decode(dec.var(512)?)?)),
+            2 => Lifecycle::Dissolve { operation_nonce: dec.fixed()? },
+            _ => return Err(LgError::Format("lifecycle tag")),
+        };
         let kind = EnvKind::from_code(dec.u8()?)?;
         let epoch = dec.u64()?;
         let post_id = dec.fixed()?;
@@ -396,8 +510,10 @@ impl EnvHeader {
         let welcome_ref = get_opt32(dec)?;
         let adds = get_count(dec, MAX_ADDS_PER_COMMIT, "added count")?;
         let mut added_p = Vec::with_capacity(adds);
+        let mut added_nonces = Vec::with_capacity(adds);
         for _ in 0..adds {
             added_p.push(dec.fixed()?);
+            added_nonces.push(dec.fixed()?);
         }
         let removals = get_count(dec, MAX_REMOVED, "removed count")?;
         let mut removed = Vec::with_capacity(removals);
@@ -419,6 +535,10 @@ impl EnvHeader {
         };
         Ok(Self {
             group_id,
+            authority_hash,
+            ban_set_hash,
+            revoke_ban_ids,
+            lifecycle,
             kind,
             epoch,
             post_id,
@@ -428,6 +548,7 @@ impl EnvHeader {
             blob_ref,
             welcome_ref,
             added_p,
+            added_nonces,
             removed,
             join_pk_new,
             auth,
@@ -449,8 +570,23 @@ pub fn verify_envelope_sig(
     payload: &[u8],
     signature: &[u8; 64],
 ) -> Result<(), LgError> {
+    verify_envelope_sig_digest(p_pub, header, blake3::hash(payload).as_bytes(), signature)
+}
+
+/// Verify retained envelope evidence without retaining the MLS ciphertext.
+///
+/// # Errors
+/// Invalid pseudonym key or signature over the named header and payload digest.
+pub fn verify_envelope_sig_digest(
+    p_pub: &[u8; 32],
+    header: &EnvHeader,
+    digest: &[u8; 32],
+    signature: &[u8; 64],
+) -> Result<(), LgError> {
     let key = VerifyingKey::from_bytes(p_pub).map_err(|_| LgError::Verify("pseudonym"))?;
-    key.verify(&sig_message(header, payload), &Signature::from_bytes(signature))
+    let mut enc = Enc::new(SIG_DOMAIN);
+    enc.fixed(&header.bind_hash_from_payload_digest(digest));
+    key.verify_strict(&enc.finish(), &Signature::from_bytes(signature))
         .map_err(|_| LgError::Verify("envelope signature"))
 }
 
@@ -567,27 +703,72 @@ pub struct LogView {
     pub seq: u64,
     pub appended_at_ms: u64,
     pub head: [u8; 32],
+    pub previous_head: [u8; 32],
     pub host_sig: [u8; 64],
     pub envelope: Envelope,
+    /// Host-signed Ban receipt, empty for other entries.
+    pub ban_receipt: Vec<u8>,
 }
 
 impl LogView {
+    /// Entry hash of the exact wire image, including after the SDK hydrates a referenced blob.
+    #[must_use]
+    pub fn entry_hash(&self) -> [u8; 32] {
+        let payload = if self.envelope.header.blob_ref.is_some() {
+            &[]
+        } else {
+            self.envelope.payload.as_slice()
+        };
+        self.envelope.header.chain_hash(payload, self.appended_at_ms, self.seq)
+    }
+
+    /// Bind hash of the exact wire image; referenced MLS bytes are bound by their blob digest.
+    #[must_use]
+    pub fn entry_bind_hash(&self) -> [u8; 32] {
+        let payload = if self.envelope.header.blob_ref.is_some() {
+            &[]
+        } else {
+            self.envelope.payload.as_slice()
+        };
+        self.envelope.header.bind_hash(payload)
+    }
+
     fn encode_into(&self, enc: &mut Enc) {
         enc.u64(self.seq)
             .u64(self.appended_at_ms)
             .fixed(&self.head)
+            .fixed(&self.previous_head)
             .fixed(&self.host_sig)
-            .var(&self.envelope.encode());
+            .var(&self.envelope.encode())
+            .var(&self.ban_receipt);
     }
 
     fn decode_from(dec: &mut Dec<'_>) -> Result<Self, LgError> {
-        Ok(Self {
+        let entry = Self {
             seq: dec.u64()?,
             appended_at_ms: dec.u64()?,
             head: dec.fixed()?,
+            previous_head: dec.fixed()?,
             host_sig: dec.fixed()?,
             envelope: Envelope::decode(dec.var(MAX_ENVELOPE_BYTES)?)?,
-        })
+            ban_receipt: dec.var(super::MAX_BAN_RECEIPT_BYTES)?.to_vec(),
+        };
+        if entry.envelope.header.removed.iter().any(|row| row.ground == RemoveGround::Ban) {
+            let receipt = super::BanReceipt::decode(&entry.ban_receipt)?;
+            if receipt.body.group_id != entry.envelope.header.group_id
+                || receipt.body.ban_id != entry.envelope.header.post_id
+                || receipt.body.ban_log_seq != entry.seq
+                || receipt.body.authority_hash != entry.envelope.header.authority_hash
+                || receipt.body.accepted_entry_hash != entry.entry_hash()
+                || receipt.body.removed_p
+                    != entry.envelope.header.removed.iter().map(|row| row.p).collect::<Vec<_>>()
+            {
+                return Err(LgError::Format("ban log receipt binding"));
+            }
+        } else if !entry.ban_receipt.is_empty() {
+            return Err(LgError::Format("ban receipt on another entry"));
+        }
+        Ok(entry)
     }
 }
 
@@ -625,8 +806,10 @@ pub struct ReadReply {
     /// Current MLS epoch.
     pub epoch: u64,
     pub last_seq: u64,
+    pub floor_seq: u64,
     pub now_ms: u64,
     pub admin_chain: Vec<Vec<u8>>,
+    pub closure: Option<LogView>,
     pub entries: Vec<LogView>,
 }
 
@@ -634,10 +817,24 @@ impl ReadReply {
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let mut enc = Enc::default();
-        enc.var(&self.genesis).u32(self.te).u64(self.epoch).u64(self.last_seq).u64(self.now_ms);
+        enc.var(&self.genesis)
+            .u32(self.te)
+            .u64(self.epoch)
+            .u64(self.last_seq)
+            .u64(self.floor_seq)
+            .u64(self.now_ms);
         put_count(&mut enc, self.admin_chain.len());
         for item in &self.admin_chain {
             enc.var(item);
+        }
+        match &self.closure {
+            None => {
+                enc.u8(0);
+            }
+            Some(closure) => {
+                enc.u8(1);
+                closure.encode_into(&mut enc);
+            }
         }
         put_count(&mut enc, self.entries.len());
         for entry in &self.entries {
@@ -654,19 +851,25 @@ impl ReadReply {
         let te = dec.u32()?;
         let epoch = dec.u64()?;
         let last_seq = dec.u64()?;
+        let floor_seq = dec.u64()?;
         let now_ms = dec.u64()?;
         let chain = get_count(&mut dec, MAX_ADMIN_CHAIN, "admin chain length")?;
         let mut admin_chain = Vec::with_capacity(chain);
         for _ in 0..chain {
             admin_chain.push(dec.var(MAX_BODY)?.to_vec());
         }
+        let closure = match dec.u8()? {
+            0 => None,
+            1 => Some(LogView::decode_from(&mut dec)?),
+            _ => return Err(LgError::Format("closure flag")),
+        };
         let count = get_count(&mut dec, MAX_ENTRIES_PER_READ, "entry count")?;
         let mut entries = Vec::with_capacity(count);
         for _ in 0..count {
             entries.push(LogView::decode_from(&mut dec)?);
         }
         dec.finish()?;
-        Ok(Self { genesis, te, epoch, last_seq, now_ms, admin_chain, entries })
+        Ok(Self { genesis, te, epoch, last_seq, floor_seq, now_ms, admin_chain, closure, entries })
     }
 }
 
@@ -750,17 +953,54 @@ pub struct JoinRequest {
     pub auth: Vec<u8>,
     pub join_pk_id: [u8; 32],
     pub sealed: Vec<u8>,
+    pub request_nonce: [u8; 16],
+    pub reply_hpke_pk: [u8; 32],
+    pub request_signature: [u8; 64],
 }
 
 impl JoinRequest {
     #[must_use]
+    pub fn signing_bytes(&self, group: &[u8; 32]) -> Vec<u8> {
+        let mut out = Enc::new(b"rf-lg-join-request-signature-v1");
+        out.fixed(group)
+            .u8(self.kind.code())
+            .fixed(blake3::hash(&self.key_package).as_bytes())
+            .fixed(&self.join_pk_id)
+            .fixed(blake3::hash(&self.sealed).as_bytes())
+            .fixed(&self.request_nonce)
+            .fixed(&self.reply_hpke_pk);
+        out.finish()
+    }
+    #[must_use]
+    pub fn request_hash(&self, group: &[u8; 32]) -> [u8; 32] {
+        *blake3::hash(&self.signing_bytes(group)).as_bytes()
+    }
+    pub fn sign(&mut self, group: &[u8; 32], seed: &[u8; 32]) {
+        self.request_signature =
+            SigningKey::from_bytes(seed).sign(&self.signing_bytes(group)).to_bytes();
+    }
+    /// # Errors
+    /// Rejects a request not signed by its actual `KeyPackage` pseudonym.
+    pub fn verify(&self, group: &[u8; 32], p: &[u8; 32]) -> Result<(), LgError> {
+        VerifyingKey::from_bytes(p)
+            .map_err(|_| LgError::Verify("join signer"))?
+            .verify(
+                &self.signing_bytes(group),
+                &ed25519_dalek::Signature::from_bytes(&self.request_signature),
+            )
+            .map_err(|_| LgError::Verify("join request signature"))
+    }
+    #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mut enc = Enc::new(LG_JOIN_V1.as_bytes());
+        let mut enc = Enc::new(b"rf-lg-join-request-v2");
         enc.u8(self.kind.code())
             .var(&self.key_package)
             .var(&self.auth)
             .fixed(&self.join_pk_id)
-            .var(&self.sealed);
+            .var(&self.sealed)
+            .fixed(&self.request_nonce)
+            .fixed(&self.reply_hpke_pk)
+            .fixed(&self.request_signature);
         enc.finish()
     }
 
@@ -768,7 +1008,7 @@ impl JoinRequest {
     /// Returns an error for a malformed request, or a token kind without a well-formed token.
     pub fn decode(bytes: &[u8]) -> Result<Self, LgError> {
         let mut dec = Dec::new(bytes);
-        if dec.var(LG_JOIN_V1.len())? != LG_JOIN_V1.as_bytes() {
+        if dec.var(64)? != b"rf-lg-join-request-v2" {
             return Err(LgError::Format("join domain"));
         }
         let req = Self {
@@ -777,6 +1017,9 @@ impl JoinRequest {
             auth: dec.var(MAX_JOIN_AUTH)?.to_vec(),
             join_pk_id: dec.fixed()?,
             sealed: dec.var(MAX_JOIN_SEALED)?.to_vec(),
+            request_nonce: dec.fixed()?,
+            reply_hpke_pk: dec.fixed()?,
+            request_signature: dec.fixed()?,
         };
         dec.finish()?;
         if req.kind.token_bucket().is_some() {
@@ -819,7 +1062,10 @@ pub fn join_bind(req: &JoinRequest) -> [u8; 32] {
     enc.u8(req.kind.code())
         .fixed(blake3::hash(&req.key_package).as_bytes())
         .fixed(&req.join_pk_id)
-        .fixed(blake3::hash(&req.sealed).as_bytes());
+        .fixed(blake3::hash(&req.sealed).as_bytes())
+        .fixed(&req.request_nonce)
+        .fixed(&req.reply_hpke_pk)
+        .fixed(&req.request_signature);
     *blake3::hash(&enc.finish()).as_bytes()
 }
 
@@ -951,6 +1197,10 @@ mod tests {
     fn post_header(token: Token) -> EnvHeader {
         EnvHeader {
             group_id: [1; 32],
+            authority_hash: [1; 32],
+            ban_set_hash: super::super::empty_ban_set_hash(&[1; 32]),
+            revoke_ban_ids: Vec::new(),
+            lifecycle: super::super::Lifecycle::None,
             kind: EnvKind::Post,
             epoch: 3,
             post_id: [2; 16],
@@ -960,6 +1210,7 @@ mod tests {
             blob_ref: None,
             welcome_ref: None,
             added_p: Vec::new(),
+            added_nonces: Vec::new(),
             removed: Vec::new(),
             join_pk_new: None,
             auth: EnvAuth::Token(token),
@@ -977,6 +1228,10 @@ mod tests {
     fn commit_header(auth: EnvAuth, bucket: Option<TokenBucket>) -> EnvHeader {
         EnvHeader {
             group_id: [1; 32],
+            authority_hash: [1; 32],
+            ban_set_hash: super::super::empty_ban_set_hash(&[1; 32]),
+            revoke_ban_ids: Vec::new(),
+            lifecycle: super::super::Lifecycle::None,
             kind: EnvKind::Commit,
             epoch: 3,
             post_id: [2; 16],
@@ -986,6 +1241,7 @@ mod tests {
             blob_ref: None,
             welcome_ref: Some([9; 32]),
             added_p: vec![[7; 32]],
+            added_nonces: vec![[0; 16]],
             removed: Vec::new(),
             join_pk_new: None,
             auth,
@@ -1085,6 +1341,7 @@ mod tests {
         let mut leave = commit_header(EnvAuth::PSig([0; 64]), None);
         leave.kind = EnvKind::Leave;
         leave.added_p.clear();
+        leave.added_nonces.clear();
         leave.welcome_ref = None;
         assert!(leave.check().is_ok(), "leave keeps the P signature");
     }
@@ -1094,6 +1351,7 @@ mod tests {
         let mut commit =
             commit_header(EnvAuth::CommitTokens(four_tokens(1)), Some(TokenBucket::Commit));
         commit.added_p.clear();
+        commit.added_nonces.clear();
         assert!(commit.check().is_err(), "a welcome without adds must be refused");
         let mut post = post_header(Token { te: 1, input: [5; 32], tag: [6; 32] });
         post.welcome_ref = Some([1; 32]);
@@ -1113,6 +1371,9 @@ mod tests {
             auth: vec![2; 20],
             join_pk_id: [3; 32],
             sealed: vec![4; 30],
+            request_nonce: [1; 16],
+            reply_hpke_pk: [2; 32],
+            request_signature: [3; 64],
         };
         let decoded = JoinRequest::decode(&request.encode()).expect("test: join decodes");
         assert_eq!(decoded, request, "join request must round trip");

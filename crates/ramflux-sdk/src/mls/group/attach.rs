@@ -107,6 +107,7 @@ pub(crate) async fn upload(
     now_ms: u64,
     seed: &[u8; 32],
 ) -> Result<(), SdkError> {
+    super::ownership::require_active(&super::commit::load_group(store, &group.group_id)?)?;
     let total_bytes =
         u64::try_from(sealed.cipher.len()).map_err(|_| fail("attachment_too_large", "cipher"))?;
     let total = chunk_count(total_bytes)?;
@@ -137,6 +138,7 @@ pub(crate) async fn upload(
         if reply.status != "ok" {
             return Err(fail(status_code(&reply.status), reply.status));
         }
+        super::ownership::require_active(&super::commit::load_group(store, &group.group_id)?)?;
     }
     store.put_attach(&group.group_id, &sealed.secret)?;
     Ok(())
@@ -153,6 +155,7 @@ pub(crate) async fn download(
     now_ms: u64,
     seed: &[u8; 32],
 ) -> Result<Vec<u8>, SdkError> {
+    super::ownership::require_active(&super::commit::load_group(store, &group.group_id)?)?;
     if !attach_size_ok(secret.cipher_len)
         || secret.plain_len > ATTACH_MAX_BYTES
         || offset > secret.plain_len
@@ -191,6 +194,7 @@ pub(crate) async fn download(
     {
         return Err(fail("bad_request", "attachment content address"));
     }
+    super::ownership::require_active(&super::commit::load_group(store, &group.group_id)?)?;
     let mut output = Vec::new();
     for index in first..=last {
         let len = layout

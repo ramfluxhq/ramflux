@@ -35,6 +35,10 @@ pub(super) fn host_header(
 ) -> Result<EnvHeader, ramflux_crypto::large_group::LgError> {
     Ok(EnvHeader {
         group_id: *gid,
+        authority_hash: *gid,
+        ban_set_hash: ramflux_crypto::large_group::empty_ban_set_hash(gid),
+        revoke_ban_ids: Vec::new(),
+        lifecycle: ramflux_crypto::large_group::Lifecycle::None,
         kind,
         epoch,
         post_id: random_array::<16>()?,
@@ -44,6 +48,7 @@ pub(super) fn host_header(
         blob_ref: None,
         welcome_ref: None,
         added_p: Vec::new(),
+        added_nonces: Vec::new(),
         removed: Vec::new(),
         join_pk_new: None,
         auth: EnvAuth::Host,
@@ -74,7 +79,7 @@ fn revoke_due(head: &HeadRow, now: u64) -> bool {
 pub(super) fn roll_due(head: &HeadRow, now: u64) -> bool {
     head.spent_count >= SPENT_FULL
         || now.saturating_sub(head.te_started_ms) >= DAY_MS
-        || revoke_due(head, now)
+        || (head.dissolved_seq == 0 && revoke_due(head, now))
 }
 
 impl LargeGroupHost {
@@ -91,7 +96,16 @@ impl LargeGroupHost {
         }
         self.run(store, now, |cx| {
             let mut head = cx.head(gid)?;
-            cx.maybe_roll(gid, &mut head)?;
+            if head.dissolved_seq != 0 {
+                // Read credentials still expire, without appending after the terminal log entry.
+                head.te = head.te.checked_add(1).ok_or(LgRefusal::Limit)?;
+                head.te_started_ms = now;
+                head.last_roll_kind = RollKind::Daily.code();
+                head.spent_count = 0;
+                cx.tx.delete_prefix(LgTable::Tokens, &key(gid, &[&[2]]), SPENT_DELETE_BATCH)?;
+            } else {
+                cx.maybe_roll(gid, &mut head)?;
+            }
             cx.put_head(gid, &head)
         })
     }
@@ -100,6 +114,9 @@ impl LargeGroupHost {
 impl Cx<'_> {
     /// Write the rolls that are due and allowed by the caps; refused rolls stay held.
     pub(super) fn maybe_roll(&self, gid: &[u8; 32], head: &mut HeadRow) -> LgResult<()> {
+        if head.dissolved_seq != 0 {
+            return Ok(());
+        }
         let mut window = RollWindow::from_records(
             head.rolls
                 .iter()
@@ -150,7 +167,9 @@ impl Cx<'_> {
         head.last_roll_kind = kind.code();
         head.spent_count = 0;
         let payload = RollPayload { kind, te: head.te, ref_seqs: refs.to_vec() }.encode();
-        let header = host_header(gid, EnvKind::Roll, head.epoch)?;
+        let mut header = host_header(gid, EnvKind::Roll, head.epoch)?;
+        header.authority_hash = head.authority_hash;
+        header.ban_set_hash = self.ban_set_hash(gid)?;
         self.append_entry(gid, head, header, payload)?;
         let kept = window.records().len().saturating_sub(ROLL_RECORDS_KEPT);
         head.rolls = window
@@ -194,6 +213,11 @@ mod tests {
 
     fn head() -> HeadRow {
         HeadRow {
+            authority_hash: [0; 32],
+            owner_p: [0; 32],
+            dissolved_seq: 0,
+            closure: Vec::new(),
+            transfer_undo_role: u8::MAX,
             genesis: Vec::new(),
             epoch: 0,
             log_seq: 0,

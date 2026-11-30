@@ -100,6 +100,10 @@ fn member(
     body: &[u8],
 ) -> LgResult<Vec<u8>> {
     match op {
+        "join.note" => {
+            host.join_note(store, now, gid, body)?;
+            Ok(Vec::new())
+        }
         "open" => {
             let mut dec = Dec::new(body);
             let nonce: [u8; 32] = dec.fixed()?;
@@ -117,7 +121,8 @@ fn member(
                 .u64(status.log_seq)
                 .u32(status.te)
                 .u64(status.floor_seq)
-                .fixed(&status.head);
+                .fixed(&status.head)
+                .var(&status.terminal);
             Ok(enc.finish())
         }
         "read" => {
@@ -205,17 +210,9 @@ fn ident(
             let request = scoped(gid, body)?;
             Ok(host.tokens(store, now, &request)?.encode())
         }
-        "welcome.get" => {
-            let info = host.welcome_get(store, now, &scoped(gid, body)?)?;
-            let mut enc = Enc::default();
-            enc.u64(info.commit_seq)
-                .fixed(&info.blob_ref)
-                .u32(info.total)
-                .u64(info.bytes)
-                .var(&info.genesis)
-                .u32(info.te);
-            Ok(enc.finish())
-        }
+        "welcome.get" => Ok(host.welcome_get(store, now, &scoped(gid, body)?)?.encode()?),
+        "join.decide" => Ok(host.join_decide(store, now, &scoped(gid, body)?)?.encode()),
+        "join.cancel" => Ok(host.join_cancel(store, now, &scoped(gid, body)?)?.encode()),
         "submit" | "leave" | "void" => {
             let envelope = Envelope::decode(body).map_err(|_| LgRefusal::BadRequest)?;
             // An ident session never spends a token (spec 2.1); `leave` and `void` name the kind.
@@ -231,26 +228,14 @@ fn ident(
             Ok(receipt(&host.submit(store, now, gid, body)?))
         }
         "admin" => {
-            host.admin(store, now, &scoped(gid, body)?)?;
-            Ok(Vec::new())
+            let env = ramflux_crypto::large_group::Envelope::decode(body)?;
+            if env.header.group_id != *gid {
+                return Err(LgRefusal::SessionScope);
+            }
+            Ok(host.admin(store, now, &env)?.encode())
         }
         "join" => join(host, store, now, JoinSession::Ident, gid, body),
-        "join.pending" => {
-            let rows = host.join_pending(store, now, &scoped(gid, body)?)?;
-            let mut enc = Enc::default();
-            enc.u32(u32::try_from(rows.len()).map_err(|_| LgRefusal::Internal)?);
-            for row in &rows {
-                enc.fixed(&row.p)
-                    .u8(row.queue)
-                    .u8(row.kind)
-                    .fixed(&row.join_pk_id)
-                    .var(&row.key_package)
-                    .var(&row.sealed)
-                    .u64(row.requested_at)
-                    .u64(row.expires_at);
-            }
-            Ok(enc.finish())
-        }
+        "join.pending" => pending_reply(&host.join_pending(store, now, &scoped(gid, body)?)?),
         "invite.put" => {
             let request = scoped(gid, body)?;
             let mut dec = Dec::new(&request.body);
@@ -289,7 +274,8 @@ fn receipt(receipt: &AppendReceipt) -> Vec<u8> {
     enc.u64(receipt.log_seq)
         .u64(receipt.appended_at_ms)
         .fixed(&receipt.head)
-        .fixed(&receipt.host_sig);
+        .fixed(&receipt.host_sig)
+        .var(&receipt.ban_receipt);
     enc.finish()
 }
 
@@ -386,6 +372,27 @@ fn route_register(
     dec.finish()?;
     let registration = RouteRegistration { rt, sealed_token: sealed, mention_key, mode, del_hash };
     host.route_register(store, now, gid, &registration)
+}
+
+fn pending_reply(rows: &[crate::large_group::join::PendingJoin]) -> LgResult<Vec<u8>> {
+    let mut enc = Enc::default();
+    enc.u32(u32::try_from(rows.len()).map_err(|_| LgRefusal::Internal)?);
+    for row in rows {
+        enc.fixed(&row.p)
+            .u8(row.queue)
+            .u8(row.kind)
+            .fixed(&row.join_pk_id)
+            .var(&row.key_package)
+            .var(&row.sealed)
+            .u64(row.requested_at)
+            .u64(row.expires_at)
+            .fixed(&row.request_nonce)
+            .fixed(&row.reply_hpke_pk)
+            .fixed(&row.request_signature)
+            .fixed(&row.request_hash)
+            .var(row.receipt.as_deref().unwrap_or_default());
+    }
+    Ok(enc.finish())
 }
 
 #[cfg(test)]

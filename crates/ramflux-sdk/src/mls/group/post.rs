@@ -12,7 +12,7 @@ use ramflux_crypto::large_group::{
 use serde_json::{Value, json};
 
 use super::attach::{self, too_many};
-use super::commit::{self, require_member};
+use super::commit;
 use super::host::{b64, b64_fixed, fail, put_var, random_bytes};
 use super::store::{AttachRef, GroupRow, HistoryRow, PrivacyU};
 use super::tokens::take;
@@ -35,7 +35,8 @@ pub(crate) async fn submit_application(
     now_ms: u64,
 ) -> Result<SendState, SdkError> {
     let group = commit::load_group(parts.store, group_id)?;
-    require_member(&group)?;
+    super::ownership::require_active(&group)?;
+    super::ban_policy::require_ready(parts.store, group_id)?;
     let post_id = random_bytes()?;
     deliver(
         parts,
@@ -63,7 +64,8 @@ pub(crate) async fn delete_own(
     now_ms: u64,
 ) -> Result<SendState, SdkError> {
     let group = commit::load_group(parts.store, group_id)?;
-    require_member(&group)?;
+    super::ownership::require_active(&group)?;
+    super::ban_policy::require_ready(parts.store, group_id)?;
     let rows = parts.store.history(group_id)?;
     let Some(row) = rows.iter().find(|row| row.post_id == post_id && row.is_me) else {
         return Err(fail("not_found", "post"));
@@ -117,7 +119,8 @@ pub(crate) async fn load_attachment(
     now_ms: u64,
 ) -> Result<(Vec<u8>, u64), SdkError> {
     let group = commit::load_group(parts.store, group_id)?;
-    require_member(&group)?;
+    super::ownership::require_active(&group)?;
+    super::ban_policy::require_ready(parts.store, group_id)?;
     let secret =
         parts.store.attach(group_id, blob_ref)?.ok_or_else(|| fail("not_found", "attachment"))?;
     let bytes = attach::download(
@@ -418,7 +421,7 @@ fn store_pending(
             post_id: b64(post_id),
             kind: kind_name.to_owned(),
             body: String::from_utf8_lossy(content).into_owned(),
-            author_p: b64(&group.owner_p),
+            author_p: b64(&super::display::our_p(&group.owner_seed)),
             is_me: true,
             state: "pending".to_owned(),
             send: Some(json!({ "state": "delayed_privacy", "send_after": send_after })),
@@ -449,7 +452,7 @@ fn store_queued(
             post_id: b64(post_id),
             kind: kind_name.to_owned(),
             body: String::from_utf8_lossy(content).into_owned(),
-            author_p: b64(&group.owner_p),
+            author_p: b64(&super::display::our_p(&group.owner_seed)),
             is_me: true,
             state: "pending".to_owned(),
             send: Some(json!({ "state": "queued", "reason": error.to_string() })),
@@ -481,7 +484,7 @@ fn store_sent(
             post_id: b64(post_id),
             kind: kind_name.to_owned(),
             body: String::from_utf8_lossy(content).into_owned(),
-            author_p: b64(&group.owner_p),
+            author_p: b64(&super::display::our_p(&group.owner_seed)),
             is_me: true,
             state: "sent".to_owned(),
             send: Some(json!({ "state": "sent" })),
@@ -572,7 +575,8 @@ pub(crate) async fn send_tracked(
     now_ms: u64,
 ) -> Result<TrackedSend, SdkError> {
     let group = commit::load_group(parts.store, group_id)?;
-    require_member(&group)?;
+    super::ownership::require_active(&group)?;
+    super::ban_policy::require_ready(parts.store, group_id)?;
     let post_id = random_bytes::<16>()?;
     let tags = super::routes::post_tags(&post_id, mention_keys, random_bytes)?;
     let mut events = Vec::new();

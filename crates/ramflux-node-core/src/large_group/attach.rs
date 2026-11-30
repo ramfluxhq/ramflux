@@ -118,6 +118,7 @@ impl LargeGroupHost {
         let cap = self.attach_cap();
         self.run(store, now, |cx| {
             let mut head = cx.head(gid)?;
+            head.require_active()?;
             let row_key = pending_key(gid, &put.blob_ref);
             let mut meta = if put.idx == 0 {
                 if cx.tx.get(LgTable::Attach, &row_key)?.is_some()

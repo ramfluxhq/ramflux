@@ -119,6 +119,7 @@ impl LargeGroupHost {
         }
         self.run(store, now, |cx| {
             let mut head = cx.head(gid)?;
+            head.require_active()?;
             let existing = cx.find_meta(gid, &put.blob_ref)?;
             let mut meta = if let Some((meta, pending)) = existing {
                 if !pending
