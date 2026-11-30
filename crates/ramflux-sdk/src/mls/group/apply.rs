@@ -1204,7 +1204,7 @@ fn project_received(
         }
         ramflux_mls::ReceivedMessage::Proposal { .. }
         | ramflux_mls::ReceivedMessage::Own { .. } => {
-            note_sent(parts, group, header.post_id, entry.seq, entry.appended_at_ms)?;
+            note_sent(parts, group, header.post_id, header.kind, entry.seq, entry.appended_at_ms)?;
         }
     }
     Ok(())
