@@ -170,19 +170,8 @@ impl RamfluxClient {
         group: Option<&str>,
         own: &ramflux_crypto::RootQualifiedDeviceRef,
     ) -> Result<(String, String), SdkError> {
-        let operation = format!(
-            "message-send/operation/{}",
-            ramflux_crypto::blake3_256_base64url(
-                "ramflux.sdk.message-send.operation.v1",
-                &ramflux_protocol::canonical_json_bytes(&(
-                    own.storage_key(),
-                    self.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?.device_epoch,
-                    &message.conversation_id,
-                    group,
-                    &message.message_id,
-                ))?,
-            )
-        );
+        let operation =
+            self.authored_operation_key(&message.conversation_id, group, &message.message_id, own)?;
         let transport = ramflux_protocol::hash_base64url(
             "ramflux.message.send-target.v1",
             &ramflux_protocol::canonical_json_bytes(&(
@@ -192,6 +181,28 @@ impl RamfluxClient {
             ))?,
         );
         Ok((operation, transport))
+    }
+
+    fn authored_operation_key(
+        &self,
+        conversation_id: &str,
+        group: Option<&str>,
+        message_id: &str,
+        own: &ramflux_crypto::RootQualifiedDeviceRef,
+    ) -> Result<String, SdkError> {
+        Ok(format!(
+            "message-send/operation/{}",
+            ramflux_crypto::blake3_256_base64url(
+                "ramflux.sdk.message-send.operation.v1",
+                &ramflux_protocol::canonical_json_bytes(&(
+                    own.storage_key(),
+                    self.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?.device_epoch,
+                    conversation_id,
+                    group,
+                    message_id,
+                ))?,
+            )
+        ))
     }
 
     /// The generated message id stored for this send, if `prepare_authored_content` has
@@ -206,20 +217,8 @@ impl RamfluxClient {
         client_message_id: &str,
     ) -> Result<Option<String>, SdkError> {
         let own = self.owned_device_identity()?;
-        let message = crate::gateway::engine::GatewayDirectMessage {
-            conversation_id: conversation_id.to_owned(),
-            message_id: client_message_id.to_owned(),
-            envelope_id: String::new(),
-            source_principal_id: String::new(),
-            sender_id: String::new(),
-            recipient_device_id: None,
-            recipient_principal_commitment: None,
-            target_delivery_id: String::new(),
-            encrypted_body: Vec::new(),
-            created_at: 0,
-            ttl: 0,
-        };
-        let (operation, _) = self.authored_operation_keys(&message, group, &own)?;
+        let operation =
+            self.authored_operation_key(conversation_id, group, client_message_id, &own)?;
         Ok(self.account_db()?.load_actor_state(&operation)?)
     }
 
