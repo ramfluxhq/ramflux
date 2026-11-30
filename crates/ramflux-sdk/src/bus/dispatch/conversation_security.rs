@@ -709,6 +709,11 @@ async fn welcome_peers(
                 return Ok(roots.into_iter().collect());
             }
             Err(ramflux_mls::MlsError::AuthorityNeeded(root)) => root,
+            Err(ramflux_mls::MlsError::WelcomeNotForDevice) => {
+                return Err(SdkError::InboundRejected(
+                    "MLS Welcome is not addressed to this device".into(),
+                ));
+            }
             Err(error) => return Err(error.into()),
         };
         if !refreshed.insert(missing.clone()) || refreshed.len() > 2 {

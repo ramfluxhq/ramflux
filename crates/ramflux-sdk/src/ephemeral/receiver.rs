@@ -21,11 +21,13 @@ pub(crate) struct InboxDrainGate {
     empty: bool,
     opening: u32,
     failed: bool,
+    typing_dropped: u64,
 }
 
 impl InboxDrainGate {
     pub(crate) fn reset(&mut self, generation: u64) {
-        *self = Self { generation, ..Self::default() };
+        let typing_dropped = if generation == self.generation { self.typing_dropped } else { 0 };
+        *self = Self { generation, typing_dropped, ..Self::default() };
     }
 
     pub(crate) fn begin_open(&mut self, generation: u64) {
@@ -61,6 +63,15 @@ impl InboxDrainGate {
 
     pub(crate) fn allows_ephemeral(&self, generation: u64) -> bool {
         generation == self.generation && self.empty && self.opening == 0 && !self.failed
+    }
+
+    pub(crate) fn note_typing_drop(&mut self) {
+        self.typing_dropped = self.typing_dropped.saturating_add(1);
+    }
+
+    #[cfg(feature = "itest-mls-debug")]
+    pub(crate) fn typing_dropped(&self) -> u64 {
+        self.typing_dropped
     }
 
     pub(crate) fn generation(&self) -> u64 {

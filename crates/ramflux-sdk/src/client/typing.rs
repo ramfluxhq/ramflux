@@ -388,6 +388,9 @@ impl RamfluxClient {
         monotonic: Instant,
     ) -> Result<TypingOutcome, SdkError> {
         if !self.inbox_allows_ephemeral() {
+            let mut gate = self.inbox_drain.get();
+            gate.note_typing_drop();
+            self.inbox_drain.set(gate);
             return Ok(TypingOutcome::Dropped(EphemeralDropReason::Invalid));
         }
         self.typing_receiver.borrow_mut().receive(self, envelope, local_device, now_ms, monotonic)

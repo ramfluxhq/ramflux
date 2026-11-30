@@ -57,8 +57,14 @@ pub(super) async fn dispatch(
     body: &Value,
 ) -> Result<Value, SdkError> {
     let mut value = match text(body, "action")? {
-        "capabilities" => {
-            Ok(json!({"actions":["scope","inventory","key_packages","daily","snapshot"]}))
+        "capabilities" => Ok(
+            json!({"actions":["scope","inventory","key_packages","daily","snapshot","inbox_drain"]}),
+        ),
+        "inbox_drain" => {
+            let gate = account.client.inbox_drain.get();
+            Ok(
+                json!({"generation":gate.generation(),"allows_ephemeral":gate.allows_ephemeral(gate.generation()),"typing_dropped":gate.typing_dropped()}),
+            )
         }
         "scope" => scope(&account.client, body),
         "inventory" => inventory(&account.client),
