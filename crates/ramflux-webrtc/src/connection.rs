@@ -141,6 +141,7 @@ impl VoiceTransport {
     /// # Errors
     /// The frame, the codec, or the track failed.
     pub async fn push_pcm(&self, frame: &PcmFrame) -> Result<Counters, Error> {
+        self.ensure_media_active()?;
         let target = load_bps(&self.inner.target_bits);
         let opus = {
             let mut encoder = lock(&self.inner.encoder)?;
@@ -179,6 +180,7 @@ impl VoiceTransport {
     /// # Errors
     /// The receive queue lock is poisoned.
     pub fn take_pcm(&self) -> Result<Option<PcmFrame>, Error> {
+        self.ensure_media_active()?;
         let mut queue = lock(&self.inner.pcm)?;
         match queue.try_recv() {
             Ok(frame) => Ok(Some(frame)),
@@ -275,10 +277,31 @@ impl VoiceTransport {
     /// # Errors
     /// The new material was refused, or the crypto lock is poisoned.
     pub fn install_material(&self, material: &CallMaterial) -> Result<(), Error> {
+        self.ensure_media_active()?;
         let mut crypto = lock(&self.inner.crypto)?;
         crypto.install_epoch(material)?;
         self.inner.send_kid.store(crypto.send_kid(), Ordering::Relaxed);
         self.inner.epoch.store(crypto.epoch(), Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Permanently fences media on every clone without waiting for peer shutdown.
+    ///
+    /// Use when an epoch cannot be installed. A fresh call must obtain fresh
+    /// material; this transport cannot resume under its previous exporter.
+    /// Frames already submitted to the peer connection cannot be recalled.
+    pub fn retire_media(&self) {
+        self.inner.cancel.send_replace(true);
+        let reader = self.inner.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(handle) = reader.as_ref() {
+            handle.abort();
+        }
+    }
+
+    fn ensure_media_active(&self) -> Result<(), Error> {
+        if *self.inner.cancel.borrow() {
+            return Err(Error::rejected("voice media has been retired"));
+        }
         Ok(())
     }
 
@@ -309,7 +332,7 @@ impl VoiceTransport {
     /// # Errors
     /// The peer connection failed to close. The reader is still aborted.
     pub async fn close(&self) -> Result<(), Error> {
-        let _ = self.inner.cancel.send(true);
+        self.retire_media();
         let close = self.inner.peer.close().await;
         let handle = self.inner.reader.lock().ok().and_then(|mut slot| slot.take());
         if let Some(handle) = handle {
@@ -421,6 +444,7 @@ impl VoiceTransport {
     }
 
     async fn send_frame(&self, frame: &[u8]) -> Result<(), Error> {
+        self.ensure_media_active()?;
         tracks::write_sealed(&self.inner.local, &self.inner.sender, self.inner.ssrc, frame).await?;
         if let Ok(mut slot) = self.inner.last_frame.lock() {
             slot.clear();
