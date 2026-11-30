@@ -12,3 +12,15 @@ audio inactive and the session retired. End the affected call and start a new
 call to obtain fresh material. Failed installation never releases a consumed
 send-key tuple. Duplicate or older epoch notices do not reset a live sender's
 counter or retire a successfully installed newer epoch.
+
+The source is the conversation's current MLS group, not a retained read-only
+group. After a durable switch, removal or loss of that binding, the SDK fails
+starting slots and retires active transports before returning from the committed
+write. Late setup completion cannot publish an invalidated slot.
+Keeping an old group readable for message history does not authorize its keys
+for continued media. Conversation-state-only writes use the same outer-commit
+notification as key writes. Captured previews and an intentionally rolled-back
+outer transaction do not publish a source change. A failed or uncertain write
+uses the retirement rule above. A retired transport is not revived by later
+group or epoch updates. End the call and start a fresh call; automatic media recovery
+across a group replacement is a separate capability.

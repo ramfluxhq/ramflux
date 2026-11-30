@@ -11,10 +11,11 @@ use ramflux_storage::{MlsKvIdentity, MlsKvStore};
 use ramflux_webrtc::{CallMaterial, VoiceTransport};
 use zeroize::Zeroize;
 
-use super::{INBOX_CAP, SESSION_CAP, USED_CAP, invalid, material_of, refused};
+use super::{INBOX_CAP, KeySource, SESSION_CAP, USED_CAP, invalid, material_of, refused};
 use crate::SdkError;
 use crate::client::call::state::LiveCall;
 use crate::mls::epoch_event::{self, EpochListener};
+use crate::mls::order::ConvStore;
 use crate::mls::{SqlMlsKv, process_crypto};
 
 #[derive(Eq, Ord, PartialEq, PartialOrd)]
@@ -35,11 +36,17 @@ enum State {
 struct Session {
     state: State,
     database: MlsKvIdentity,
-    group_id: Vec<u8>,
+    source: KeySource,
     epoch: u64,
     call_id: String,
     ticket: u64,
     bumps: u64,
+}
+
+struct Observation {
+    call_id: String,
+    source: KeySource,
+    ticket: u64,
 }
 
 struct Inner {
@@ -81,11 +88,11 @@ impl Startup {
     pub(super) fn activate(
         &self,
         database: &MlsKvStore,
-        group_id: &[u8],
+        source: &KeySource,
         keying: &CallKeying,
         transport: &VoiceTransport,
     ) -> Result<(), SdkError> {
-        let result = self.hub.activate(self, database, group_id, keying, transport);
+        let result = self.hub.activate(self, database, source, keying, transport);
         if result.is_err() {
             transport.retire_media();
         }
@@ -214,7 +221,7 @@ impl VoiceHub {
         self: &Arc<Self>,
         call_id: &str,
         database: &MlsKvStore,
-        group_id: &[u8],
+        source: KeySource,
         keying: &CallKeying,
     ) -> Result<Box<Startup>, SdkError> {
         let mut guard = self.lock();
@@ -222,14 +229,14 @@ impl VoiceHub {
             return Err(invalid("voice startup slot unavailable"));
         }
         let ticket = guard.next_ticket.checked_add(1).ok_or_else(|| refused("rate_limited"))?;
-        Self::reserve_send(&mut guard, call_id, group_id, keying)?;
+        Self::reserve_send(&mut guard, call_id, &source.group_id, keying)?;
         guard.next_ticket = ticket;
         let _ = guard.sessions.insert(
             call_id.to_owned(),
             Session {
                 state: State::Starting { pending: None },
                 database: database.identity(),
-                group_id: group_id.to_vec(),
+                source,
                 epoch: keying.epoch,
                 call_id: call_id.to_owned(),
                 ticket,
@@ -249,7 +256,7 @@ impl VoiceHub {
         &self,
         startup: &Startup,
         database: &MlsKvStore,
-        group_id: &[u8],
+        source: &KeySource,
         keying: &CallKeying,
         transport: &VoiceTransport,
     ) -> Result<(), SdkError> {
@@ -258,12 +265,12 @@ impl VoiceHub {
             guard.sessions.get(&startup.call_id).ok_or_else(|| invalid("voice startup retired"))?;
         if session.ticket != startup.ticket
             || !session.database.matches(database)
-            || session.group_id.as_slice() != group_id
+            || session.source != *source
             || !matches!(&session.state, State::Starting { .. })
         {
             return Err(invalid("voice startup source changed"));
         }
-        Self::observe_locked(&mut guard, &startup.call_id, startup.ticket, group_id, keying)?;
+        Self::observe_locked(&mut guard, &startup.call_id, startup.ticket, source, keying)?;
         let session = guard
             .sessions
             .get_mut(&startup.call_id)
@@ -308,13 +315,13 @@ impl VoiceHub {
         guard: &mut Inner,
         call_id: &str,
         ticket: u64,
-        group_id: &[u8],
+        source: &KeySource,
         keying: &CallKeying,
     ) -> Result<(), SdkError> {
         let session =
             guard.sessions.get(call_id).ok_or_else(|| invalid("voice session retired"))?;
         if session.ticket != ticket
-            || session.group_id.as_slice() != group_id
+            || session.source != *source
             || matches!(&session.state, State::Failed(_))
         {
             return Err(invalid("voice session source changed"));
@@ -322,7 +329,7 @@ impl VoiceHub {
         if keying.epoch <= session.epoch {
             return Ok(());
         }
-        Self::reserve_send(guard, call_id, group_id, keying)?;
+        Self::reserve_send(guard, call_id, &source.group_id, keying)?;
         let session =
             guard.sessions.get_mut(call_id).ok_or_else(|| invalid("voice session retired"))?;
         let material = material_of(keying);
@@ -359,27 +366,46 @@ impl VoiceHub {
         }
     }
 
-    fn calls_on(&self, kv: &SqlMlsKv) -> Vec<(String, Vec<u8>, u64)> {
+    fn calls_on(&self, kv: &SqlMlsKv) -> Vec<Observation> {
         self.lock()
             .sessions
             .values()
             .filter(|session| {
                 !matches!(&session.state, State::Failed(_)) && kv.is_owned_by(&session.database)
             })
-            .map(|session| (session.call_id.clone(), session.group_id.clone(), session.ticket))
+            .map(|session| Observation {
+                call_id: session.call_id.clone(),
+                source: session.source.clone(),
+                ticket: session.ticket,
+            })
             .collect()
     }
 
-    fn observe_calls(&self, mls: &Mls<SqlMlsKv>, calls: Vec<(String, Vec<u8>, u64)>) {
-        for (call_id, group_id, ticket) in calls {
-            let updated =
-                mls.call_keying(&group_id, &call_id).map_err(SdkError::from).and_then(|keying| {
-                    Self::observe_locked(&mut self.lock(), &call_id, ticket, &group_id, &keying)
-                });
+    fn observe_calls(&self, mls: &Mls<SqlMlsKv>, calls: Vec<Observation>) {
+        for call in calls {
+            let updated = Self::current_keying(mls, &call).and_then(|keying| {
+                Self::observe_locked(
+                    &mut self.lock(),
+                    &call.call_id,
+                    call.ticket,
+                    &call.source,
+                    &keying,
+                )
+            });
             if updated.is_err() {
-                self.fail_key(&call_id, ticket);
+                self.fail_key(&call.call_id, call.ticket);
             }
         }
+    }
+
+    fn current_keying(mls: &Mls<SqlMlsKv>, call: &Observation) -> Result<CallKeying, SdkError> {
+        let state = ConvStore::new(mls.kv())
+            .get(&call.source.scope_id)?
+            .ok_or_else(|| invalid("call conversation has no current MLS group"))?;
+        if state.removed || state.group_id != call.source.group_id {
+            return Err(invalid("call MLS source is no longer current"));
+        }
+        mls.call_keying(&call.source.group_id, &call.call_id).map_err(SdkError::from)
     }
 }
 
@@ -392,16 +418,16 @@ impl EpochListener for VoiceHub {
         match process_crypto() {
             Ok(crypto) => self.observe_calls(&Mls::new(kv.clone(), crypto), calls),
             Err(_) => {
-                for (call_id, _, ticket) in calls {
-                    self.fail_key(&call_id, ticket);
+                for call in calls {
+                    self.fail_key(&call.call_id, call.ticket);
                 }
             }
         }
     }
 
     fn on_unavailable(&self, kv: &SqlMlsKv) {
-        for (call_id, _, ticket) in self.calls_on(kv) {
-            self.fail_key(&call_id, ticket);
+        for call in self.calls_on(kv) {
+            self.fail_key(&call.call_id, call.ticket);
         }
     }
 }

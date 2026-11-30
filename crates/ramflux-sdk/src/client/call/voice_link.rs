@@ -31,6 +31,13 @@ const INBOX_CAP: usize = 32;
 const CANDIDATE_CAP: usize = 32;
 const USED_CAP: usize = 4096;
 
+/// The canonical conversation scope and its current group; neither field contains a key.
+#[derive(Clone, Eq, PartialEq)]
+struct KeySource {
+    scope_id: Vec<u8>,
+    group_id: Vec<u8>,
+}
+
 /// Work the driver runs outside the account lock.
 pub(crate) enum Work {
     /// Create the caller offer.
@@ -209,9 +216,9 @@ fn activate(
     if call.media_held || call.row.state != "active" {
         return Err(invalid("voice startup no longer admitted"));
     }
-    let (group_id, keying) = load_keying(&account.client, call)?;
+    let (source, keying) = load_keying(&account.client, call)?;
     let database = account.client.account_db()?.mls_kv();
-    startup.activate(&database, &group_id, &keying, &transport)?;
+    startup.activate(&database, &source, &keying, &transport)?;
     apply_bumps(&mut account.client);
     queue_description(account, id, &description)?;
     Ok(startup)
@@ -318,16 +325,19 @@ fn owned_work(
     call: &LiveCall,
     answer_sdp: Option<String>,
 ) -> Result<Work, SdkError> {
-    let (group_id, keying) = load_keying(client, call)?;
+    let (source, keying) = load_keying(client, call)?;
     let database = client.account_db()?.mls_kv();
-    let startup = client.voice.begin(&call.row.call_id, &database, &group_id, &keying)?;
+    let startup = client.voice.begin(&call.row.call_id, &database, source, &keying)?;
     Ok(match answer_sdp {
         Some(sdp) => Work::Answer(startup, sdp),
         None => Work::Offer(startup),
     })
 }
 
-fn load_keying(client: &RamfluxClient, call: &LiveCall) -> Result<(Vec<u8>, CallKeying), SdkError> {
+fn load_keying(
+    client: &RamfluxClient,
+    call: &LiveCall,
+) -> Result<(KeySource, CallKeying), SdkError> {
     if client.account_db()?.in_transaction()? {
         return Err(SdkError::InboundPending("voice startup awaits durable MLS state".into()));
     }
@@ -343,7 +353,7 @@ fn load_keying(client: &RamfluxClient, call: &LiveCall) -> Result<(Vec<u8>, Call
         return Err(invalid("local device was removed from the call group"));
     }
     let keying = runtime.mls().call_keying(&state.group_id, &call.row.call_id)?;
-    Ok((state.group_id.clone(), keying))
+    Ok((KeySource { scope_id: scope.conversation_id, group_id: state.group_id }, keying))
 }
 
 fn material_of(keying: &CallKeying) -> CallMaterial {

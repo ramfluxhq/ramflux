@@ -89,6 +89,16 @@ fn backend(error: &ramflux_storage::StorageError) -> MlsKvError {
     MlsKvError::Backend(error.to_string())
 }
 
+fn affects_call_source(batch: &WriteBatch) -> bool {
+    batch.affects_group_keys()
+        || batch.ops.iter().any(|op| {
+            let label = match op {
+                WriteOp::Put { label, .. } | WriteOp::Delete { label, .. } => label,
+            };
+            label == super::order::CONV_LABEL
+        })
+}
+
 impl MlsKv for SqlMlsKv {
     type Tx<'a> = MlsKvTx<'a>;
 
@@ -137,7 +147,7 @@ impl MlsKv for SqlMlsKv {
             }
             saved.writes.epoch_changed |= batch.epoch_changed;
         }
-        let notify = self.capture.is_none() && batch.affects_group_keys();
+        let notify = self.capture.is_none() && affects_call_source(&batch);
         let WriteBatch { ops, epoch_changed } = batch;
         let writes = ops
             .into_iter()
