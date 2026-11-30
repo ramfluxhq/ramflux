@@ -435,6 +435,9 @@ crates/ramflux-sdk/src/c_abi/v2/media.rs | bind_open | 1 | E | excluded=completi
 crates/ramflux-sdk/src/c_abi/v2/diag.rs | ramflux_v2_diag_init | 1 | E | excluded=local host diagnostics config, size-capped, no message Envelope/Ack/Nack ingress; only registered keys survive
 crates/ramflux-sdk/src/c_abi/v2/diag.rs | ramflux_v2_diag_init | 2 | E | excluded=typed projection of the already-sanitized local diagnostics config; no message Envelope/Ack/Nack ingress
 crates/ramflux-sdk/src/c_abi/v2/diag.rs | ramflux_v2_diag_write | 1 | E | excluded=local host diagnostics record, size-capped and validated against the field registry; no message Envelope/Ack/Nack ingress
+
+crates/ramflux-sdk/src/client/agent_activity/approval.rs | binding | 1 | E | excluded=account-local immutable bridge binding from an SDK-admitted native MCP task request; outside signed-envelope ingress
+crates/ramflux-sdk/src/bus/dispatch/agent_approval.rs | decode_claim | 1 | E | excluded=typed local bus binding reference; actual native source and argument commitment are verified before storage
 crates/ramflux-sdk/src/custody/pairing/refresh_owner.rs | decode | 1 | E | excluded=bounded encrypted device-local repair metadata; candidate authority is independently verified before use
 crates/ramflux-sdk/src/bus/account_runtime/branch_lease.rs | load_status | 1 | E | excluded=bounded device-local retry scheduling metadata; no authority capability or portable payload
 crates/ramflux-sdk/src/attachment_send/store.rs | rows_for_operation | 1 | E | excluded=account-local prepare metadata; not signed Envelope/Ack/Nack ingress

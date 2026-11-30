@@ -55,13 +55,22 @@ impl Policy {
     }
 }
 
-/// The source message, rather than an arbitrary object id, owns conversion authority.
+/// The authority that owns this conversion.
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceKind {
+    InputMessage,
+    PeerTurn,
+}
+
+/// Conversion is bound to its source message or an admitted peer turn.
 pub struct Scope<'a> {
     pub identity: &'a Checkpoint,
     pub conversation: &'a str,
     pub turn: &'a str,
     pub message: &'a str,
     pub revision: u64,
+    pub origin: SourceKind,
 }
 
 impl Scope<'_> {
@@ -84,6 +93,9 @@ impl Scope<'_> {
         if participant::conversation(bus, &identity, self.conversation).await?.is_none() {
             return Err(Error::Unauthorized);
         }
+        if self.origin == SourceKind::PeerTurn {
+            return Ok(Value::Null);
+        }
         let message = crate::message_input::read(bus, self.conversation, self.message)
             .await?
             .ok_or(Error::Unauthorized)?;
@@ -99,6 +111,7 @@ impl Scope<'_> {
             self.conversation,
             self.message,
             self.revision,
+            self.origin,
             key,
             stage,
         ))
@@ -397,6 +410,7 @@ struct Binding {
     turn: String,
     message: String,
     revision: u64,
+    origin: SourceKind,
 }
 
 impl Binding {
@@ -407,6 +421,7 @@ impl Binding {
             turn: scope.turn.into(),
             message: scope.message.into(),
             revision: scope.revision,
+            origin: scope.origin,
         }
     }
 
@@ -416,6 +431,7 @@ impl Binding {
             || self.turn != scope.turn
             || self.message != scope.message
             || self.revision != scope.revision
+            || self.origin != scope.origin
         {
             return Err(Error::Unauthorized);
         }
@@ -923,6 +939,7 @@ pub(in crate::bridge) struct TurnFiles {
     turn: String,
     message: String,
     revision: u64,
+    origin: SourceKind,
     pub(in crate::bridge) policy: Policy,
     descriptions: Vec<Description>,
     exports: std::collections::BTreeSet<String>,
@@ -946,6 +963,13 @@ struct FileReply {
 }
 
 impl TurnFiles {
+    pub(in crate::bridge) fn input_index(&self, object: &str) -> Option<u64> {
+        self.descriptions
+            .iter()
+            .find(|item| item.source.object_id == object)
+            .map(|item| item.source.index)
+    }
+
     pub(in crate::bridge) fn retained_objects(&self) -> impl Iterator<Item = &str> {
         self.exports
             .iter()
@@ -961,6 +985,7 @@ impl TurnFiles {
             turn: &self.turn,
             message: &self.message,
             revision: self.revision,
+            origin: self.origin,
         }
     }
 
@@ -1048,6 +1073,7 @@ pub(in crate::bridge) async fn admit(
         turn,
         message: input.message_id,
         revision,
+        origin: SourceKind::InputMessage,
     };
     let descriptions = Service::new(&identity.account_id, &queue.objects)
         .describe(bus, &scope, policy, Sha256::new)
@@ -1058,8 +1084,35 @@ pub(in crate::bridge) async fn admit(
         turn: turn.into(),
         message: input.message_id.into(),
         revision,
+        origin: SourceKind::InputMessage,
         policy,
         descriptions,
+        exports: std::collections::BTreeSet::new(),
+        replies: std::collections::BTreeMap::new(),
+        released: false,
+        aborted: false,
+        failed: false,
+        notices: std::collections::BTreeSet::new(),
+    })
+}
+
+pub(in crate::bridge) async fn admit_unsolicited(
+    bus: &mut impl AgentBus,
+    identity: Checkpoint,
+    conversation: &str,
+    turn: &str,
+    message: &str,
+) -> Result<TurnFiles> {
+    let policy = sdk_policy(bus, conversation).await?;
+    Ok(TurnFiles {
+        identity,
+        conversation: conversation.into(),
+        turn: turn.into(),
+        message: message.into(),
+        revision: 0,
+        origin: SourceKind::PeerTurn,
+        policy,
+        descriptions: Vec::new(),
         exports: std::collections::BTreeSet::new(),
         replies: std::collections::BTreeMap::new(),
         released: false,

@@ -4,7 +4,7 @@
 use crate::{AgentBus, Checkpoint, Error, Result};
 use serde_json::{Value, json};
 
-async fn directory_find(
+pub(crate) async fn directory_find(
     bus: &mut impl AgentBus,
     method: &str,
     field: &str,
@@ -366,6 +366,31 @@ pub(crate) async fn reply_outputs(
         }
         Ok(outputs)
     }
+}
+
+/// One native message on the existing conversation pipeline, without an invented input author.
+pub(crate) fn unsolicited_outputs(
+    state: &Checkpoint,
+    conversation: &str,
+    turn_message: &str,
+    text: &str,
+    index: usize,
+) -> Result<Vec<crate::checkpoint::Output>> {
+    let operation = ramflux_protocol::hash_base64url(
+        "ramflux.agent.unsolicited.reply.v1",
+        &ramflux_protocol::canonical_json_bytes(&(
+            &state.account_id,
+            conversation,
+            turn_message,
+            index,
+        ))
+        .map_err(|_| Error::State)?,
+    );
+    Ok(vec![crate::checkpoint::Output {
+        method: "conversation.send".into(),
+        operation_id: operation,
+        body: json!({"conversation_id":conversation,"text":text}),
+    }])
 }
 
 #[cfg(test)]

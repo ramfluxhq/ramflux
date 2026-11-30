@@ -124,16 +124,7 @@ async fn apply(
     };
     let reads_record = matches!(call, AgentCall::Record(_));
     let prx = supervisor.config.prx_client();
-    if let AgentCall::Create(body) = &call
-        && let Some(parent) = body.parent.as_deref()
-    {
-        if parent.is_empty() {
-            return Err(crate::agent_record::parent_invalid());
-        }
-        if !crate::prx_owner::hierarchy_advertised(prx.as_deref()).await {
-            return Err(crate::agent_record::unavailable());
-        }
-    }
+    check_parent(prx.as_deref(), &call).await?;
     if let Some(anchor) = mutation_anchor(&call) {
         let children =
             crate::agent_record::children_of(&stored_records(supervisor, &account_id)?, anchor);
@@ -187,6 +178,23 @@ async fn apply(
         }
         _ => Ok(result),
     }
+}
+
+async fn check_parent(
+    prx: Option<&ramflux_prx_client::PrxClient>,
+    call: &AgentCall,
+) -> Result<(), SdkError> {
+    if let AgentCall::Create(body) = call
+        && let Some(parent) = body.parent.as_deref()
+    {
+        if parent.is_empty() {
+            return Err(crate::agent_record::parent_invalid());
+        }
+        if !crate::prx_owner::hierarchy_advertised(prx).await {
+            return Err(crate::agent_record::unavailable());
+        }
+    }
+    Ok(())
 }
 
 /// Undoes a create that PRX refused: PRX copy (best effort), phone plan, vault items and request

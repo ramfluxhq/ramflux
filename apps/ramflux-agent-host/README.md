@@ -435,6 +435,12 @@ sends `object_dir` in every hello, and checks the complete required peer contrac
 The six bridge/account/file capabilities remain required, together with
 `bridge_approval_outcome_v1` and `bridge_agent_runtime_v1`. Missing capabilities
 refuse startup; the host does not downgrade to an earlier peer contract.
+The five optional peer capabilities `bridge_terminal_replay_v1`,
+`bridge_admission_dedupe_v1`, `bridge_client_ai_marker_v1`,
+`bridge_durable_approvals_v1`, and `bridge_reply_replay_durable_v1` are negotiated
+separately. Missing optional names disable those advertised features without
+refusing the connection. Without admission dedupe, an uncertain input is not
+automatically resent. Accepted inputs are never resent.
 This default requires a P6-capable PRX peer; earlier hello schemas are refused,
 without an inline fallback. Object frames name a single `object_name`, never
 an absolute path. `copy_bridge_object` opens that name relative to the pinned
@@ -475,6 +481,39 @@ and both receive results. A changed body under the same ID is refused.
 does not infer update causes from a timing window. First binding and last
 unbinding do not require a PRX daemon restart.
 A missing socket can mean a disabled or unbound agent.
+
+The host advertises `turn_status_provider_waiting_v1`, `bridge_unsolicited_turn_v1`
+and `bridge_attachment_refused_v1` inside the hello `capabilities` array, alongside
+`bridge_v1` and `bridge_object_ref_v1`. There are no capability flags at the top
+level. Provider waiting publishes `agent.progress` with `kind: "typing"`,
+`state: "provider_waiting"`, unsigned millisecond `wait_ms` and UTC RFC 3339
+`retry_at`; cancellation uses the normal turn control.
+
+An unsolicited peer turn is admitted only after a fresh identity and conversation
+membership check through rfd. Peer turn IDs must not use the reserved `m.` input
+namespace. Output goes through ordinary signed `conversation.send`, with stable
+operation IDs and the conversation's normal notification settings. The verified
+agent author classification supplies `author.ai_flag`; PRX cannot set that flag.
+No user message or incoming user author is synthesized. Output and file operations
+revalidate current membership. Keep the checkpoint across reconnects and restarts.
+Peer turns do not take the conversation's user-input queue slot. Interleaved frames
+are routed by conversation and turn ID; a frame from another peer turn cannot close
+an input turn, and a later input cannot close a peer turn. The unsolicited capability
+is declared on every reconnect, including when PRX is replaying queued peer replies.
+
+Attachment refusals publish `agent.progress` with `kind: "attachment"`,
+`state: "refused"`, `object_id` and the peer's typed `code`. When available,
+`input_message_id` and zero-based `attachment_index` identify the original media
+row. Failure activity carries `error_code` and bounded, inert `error_message`;
+a failed turn without a final reply also produces that failure note on the normal
+message path. A cancelled tool publishes `phase: "cancelled"`. Turn termination
+closes remaining tool activity and pending approval cards. Frames arriving after
+termination cannot add replies or reopen cards. Activity remains journalled until
+rfd acknowledges publication; retries keep their stable source identity.
+
+This pre-v1 checkpoint shape requires a fresh checkpoint for initial deployment
+of this revision. There is no checkpoint migration. Do not erase live checkpoints
+to recover from a transient connection failure.
 
 Start the same provisioned host with the bridge configuration:
 

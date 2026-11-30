@@ -11,6 +11,38 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 // Text admission retains the separate SDK text bound; attachment verification belongs to R5.
 pub(super) const MAX_FRAME: usize = 72 * 1024 * 1024;
 
+pub(super) struct ProviderWait<'a> {
+    pub wait_ms: u64,
+    pub retry_at: &'a str,
+}
+
+pub(super) fn provider_wait(params: &Value) -> Result<ProviderWait<'_>> {
+    let wait_ms = params.get("wait_ms").and_then(Value::as_u64).ok_or(Error::EngineRejected)?;
+    let retry_at = field(params, "retry_at")?;
+    let instant =
+        time::OffsetDateTime::parse(retry_at, &time::format_description::well_known::Rfc3339)
+            .map_err(|_| Error::EngineRejected)?;
+    if instant.offset() != time::UtcOffset::UTC {
+        return Err(Error::EngineRejected);
+    }
+    Ok(ProviderWait { wait_ms, retry_at })
+}
+
+pub(super) fn attachment_refusal(params: &Value) -> Result<(&str, &str)> {
+    let object = field(params, "object_id")?;
+    let code = field(params, "code")?;
+    if !matches!(
+        code,
+        "attachment_size_mismatch"
+            | "attachment_digest_mismatch"
+            | "attachment_name_invalid"
+            | "attachment_file_refused"
+    ) {
+        return Err(Error::EngineRejected);
+    }
+    Ok((object, code))
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(untagged)]
 pub(super) enum Id {
