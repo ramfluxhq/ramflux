@@ -84,7 +84,7 @@ async fn establish_scope(
         },
     )
     .await?;
-    evict_forgotten(client, &held.forgotten);
+    evict_forgotten(client, &held.forgotten)?;
     if held.welcome.is_some() {
         drain_welcomes(client, engine).await?;
     }

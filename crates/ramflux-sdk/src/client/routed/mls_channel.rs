@@ -53,6 +53,20 @@ fn no_group() -> SdkError {
     SdkError::Mls { code: "no_group", detail: "the conversation has no MLS group yet".to_owned() }
 }
 
+fn require_recipient(
+    runtime: &MlsRuntime,
+    group_id: &[u8],
+    remote: &ramflux_crypto::RootQualifiedDeviceRef,
+) -> Result<(), SdkError> {
+    if !runtime.mls().status(group_id)?.members.iter().any(|member| {
+        member.root_commitment.as_deref() == Some(remote.root_commitment())
+            && member.device_id.as_deref() == Some(remote.device_id())
+    }) {
+        return Err(SdkError::InboundPending("MLS recipient awaits its Add".into()));
+    }
+    Ok(())
+}
+
 impl RamfluxClient {
     fn dm_scope(&self, peer_anchor: &str) -> Result<Scope, SdkError> {
         let own = self.own_account_anchor()?;
@@ -221,6 +235,7 @@ impl RamfluxClient {
         let peer = self.mls_group_peer(&state.group_id)?;
         let scope = Scope::dm(&own, &peer)?;
         let runtime = MlsRuntime::open_for(self, &[&peer])?;
+        require_recipient(&runtime, &state.group_id, remote)?;
         Ok(Channel { runtime, scope, group_id: state.group_id, own_copy: true })
     }
 
@@ -239,6 +254,7 @@ impl RamfluxClient {
                 detail: "this device was removed from the conversation group".to_owned(),
             });
         }
+        require_recipient(&runtime, &state.group_id, remote)?;
         Ok(Channel { runtime, scope, group_id: state.group_id, own_copy: false })
     }
 
@@ -368,6 +384,11 @@ impl RamfluxClient {
         capture: Option<crate::mls::ReceiveCapture>,
     ) -> Result<OpenedMessage, SdkError> {
         let header = outer_header(message)?;
+        crate::bus::dispatch::conversation_security::require_admitted_epoch(
+            self,
+            &header.group_id,
+            header.epoch,
+        )?;
         let peer = self.mls_group_peer(&header.group_id)?;
         let own = self.own_account_anchor()?;
         if remote.root_commitment() != own && remote.root_commitment() != peer {

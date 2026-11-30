@@ -594,8 +594,13 @@ fn note_stranger_welcome_client(
         return Ok(());
     }
     match join_welcome(client, welcome, from_own, peers) {
-        Ok(()) => return Ok(()),
-        Err(SdkError::NetworkingPending) => {}
+        Ok(()) => {
+            tracing::debug!("MLS Welcome joined");
+            return Ok(());
+        }
+        Err(SdkError::NetworkingPending) => {
+            tracing::debug!("MLS Welcome retained pending contact consent");
+        }
         Err(error) => return Err(error),
     }
     let db = client.account_db()?;
@@ -662,6 +667,10 @@ fn join_welcome(
             }
             _ => return Err(SdkError::InboundRejected("invalid DM Welcome root set".into())),
         };
+        client.account_db()?.persist_actor_state(
+            &format!("mls-admission/{}", hex(&joined.group_id)),
+            &joined.epoch,
+        )?;
         // Joining never selects the current group. A status pass will select the orderer's group.
         remember_scope(client, &scope, now_u64())
     })
@@ -738,16 +747,24 @@ pub(crate) async fn prepare_welcome(
     let Some(bytes) = stranger_welcome_bytes(&entry.envelope.encrypted_payload) else {
         return Ok(None);
     };
+    let note = |error: &SdkError| {
+        tracing::debug!(inbox_seq = entry.inbox_seq, %error, "MLS Welcome preparation deferred or refused");
+    };
     let reference = client.inbound_device_reference(entry)?;
     let (root, _) = ramflux_protocol::parse_qualified_device_id(&reference)?
         .ok_or(SdkError::IdentityRootMissing)?;
-    client.cache_verified_device_manifest(engine.config(), &root, "mls-welcome").await?;
-    client.authenticated_envelope_sender(
-        crate::client::identity_authority::HeadUse::NewAuthorization,
-        entry,
-    )?;
-    verify_welcome_report(&entry.envelope)?;
-    let peers = welcome_peers(client, engine, &bytes, &root).await?;
+    client
+        .cache_verified_device_manifest(engine.config(), &root, "mls-welcome")
+        .await
+        .inspect_err(note)?;
+    client
+        .authenticated_envelope_sender(
+            crate::client::identity_authority::HeadUse::NewAuthorization,
+            entry,
+        )
+        .inspect_err(note)?;
+    verify_welcome_report(&entry.envelope).inspect_err(note)?;
+    let peers = welcome_peers(client, engine, &bytes, &root).await.inspect_err(note)?;
     Ok(Some(PreparedWelcome { bytes, from_own: root == client.own_account_anchor()?, peers }))
 }
 
@@ -832,10 +849,34 @@ pub(crate) fn stranger_welcome_bytes(payload: &str) -> Option<Vec<u8>> {
     welcome_ciphertext(payload)
 }
 
-fn evict_forgotten(client: &RamfluxClient, forgotten: &[Vec<u8>]) {
+fn evict_forgotten(client: &RamfluxClient, forgotten: &[Vec<u8>]) -> Result<(), SdkError> {
     for id in forgotten {
         client.seal_cache.borrow_mut().evict_group(id);
+        client.account_db()?.remove_actor_state(&format!("mls-admission/{}", hex(id)))?;
     }
+    Ok(())
+}
+
+/// Only a recorded, authenticated Welcome proves that an epoch predates this leaf's admission.
+pub(crate) fn require_admitted_epoch(
+    client: &RamfluxClient,
+    group_id: &[u8],
+    epoch: u64,
+) -> Result<(), SdkError> {
+    if let Some(joined) =
+        client.account_db()?.load_actor_state::<u64>(&format!("mls-admission/{}", hex(group_id)))?
+        && epoch < joined
+    {
+        tracing::debug!(
+            message_epoch = epoch,
+            joined_epoch = joined,
+            "pre-admission MLS application refused"
+        );
+        return Err(SdkError::InboundRejected(
+            "MLS application predates this device's authenticated Welcome".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn welcome_envelope(
@@ -1302,7 +1343,7 @@ pub(crate) async fn ensure_dm(
         },
     )
     .await?;
-    evict_forgotten(client, &held.forgotten);
+    evict_forgotten(client, &held.forgotten)?;
     if held.welcome.is_some() {
         drain_welcomes(client, engine).await?;
     }
@@ -1374,7 +1415,7 @@ pub(crate) async fn prepare_dm(
             return Err(error);
         }
     };
-    evict_forgotten(&account.client, &held.forgotten);
+    evict_forgotten(&account.client, &held.forgotten)?;
     if held.welcome.is_some() {
         note_error(drain_welcomes(&account.client, &mut engine).await, "mls welcome fan-out");
     }
@@ -1595,7 +1636,7 @@ async fn tick_scopes(
                 );
             }
         }
-        evict_forgotten(&account.client, &doomed);
+        evict_forgotten(&account.client, &doomed)?;
     }
     drain_device_adds(account, engine).await?;
     clear_custody(&account.client)?;
