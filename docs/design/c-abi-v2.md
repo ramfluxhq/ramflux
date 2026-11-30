@@ -385,7 +385,10 @@ Cancelled=25, Closed=26 and ResyncRequired=27 without changing v1. Unknown
 business error names map to Internal=16 while preserving the full typed SDK
 error frame. Attachment refusals, including `authority_unavailable`, map to
 InvalidArgument (1); the error frame still carries the stable code string.
-Native code must inspect numeric codes, not diagnostic prose.
+A missing contact or recipient home pin keeps the `authority_unavailable` family
+and reports `reason_code: "home_unpinned"`. Missing verified authority records
+remain distinct. Native code must inspect numeric codes and machine reasons,
+not diagnostic prose.
 
 Host pointers must be aligned and valid for their documented lengths. Null,
 invalid lengths, duplicate I-JSON members and invalid handles are rejected.

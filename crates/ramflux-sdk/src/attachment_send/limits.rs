@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Span Brain
 
-//! Read-only `attachment.limits`. Publishes the device cap and the encoded
-//! ceiling that `preflight::measure` already enforces. No object is reserved.
+//! Read-only `attachment.limits`. Publishes the plaintext file/count caps and the
+//! device/encoded limits that admission already enforces. No object is reserved.
 
 use ramflux_protocol::message::outer::{
     FRAME_PREFIX_BYTES, MAX_INNER_BYTES, MAX_UNPADDED_PLAINTEXT_BYTES, REPORT_OPENING_BYTES,
@@ -32,7 +32,10 @@ pub(crate) fn limits(request: &LocalBusFrame) -> Result<Value, SdkError> {
     let encoded_ceiling = fit(encoded_ceiling_bytes())?;
     Ok(json!({
         "max_devices": max_devices,
+        "max_file_bytes": super::meta::MAX_PLAINTEXT,
         "encoded_ceiling": encoded_ceiling,
+        "max_file_bytes": super::meta::MAX_PLAINTEXT,
+        "max_files": fit(super::meta::MAX_ATTACHMENTS)?,
     }))
 }
 

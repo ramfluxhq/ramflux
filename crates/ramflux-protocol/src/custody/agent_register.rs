@@ -85,6 +85,9 @@ pub struct RegisterPlan {
     pub previous_agent_head_hash: Option<String>,
     pub previous_master_certificate_hash: Option<String>,
     pub next_range: u64,
+    /// Rf agent id of the parent. Absent is a top-level agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
 }
 
 /// Closed decision outcome; any other token refuses.
@@ -269,6 +272,12 @@ pub fn validate_register_plan(plan: &RegisterPlan) -> Result<(), ProtocolError> 
     id(&plan.request_id, "request_id")?;
     binary(&plan.owner_anchor, 32, "owner_anchor")?;
     binary(&plan.agent_anchor, 32, "agent_anchor")?;
+    if let Some(parent) = &plan.parent {
+        binary(parent, 32, "parent")?;
+        if parent == &plan.agent_anchor {
+            return Err(invalid("register plan parent"));
+        }
+    }
     binary(&plan.human_head_hash, 32, "human_head_hash")?;
     device(&plan.human_primary, "human_primary")?;
     device(&plan.desktop, "desktop")?;
@@ -545,6 +554,7 @@ mod tests {
             previous_agent_head_hash: None,
             previous_master_certificate_hash: None,
             next_range: 1,
+            parent: None,
         }
     }
 

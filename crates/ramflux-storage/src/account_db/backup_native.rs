@@ -45,7 +45,7 @@ pub(super) fn full_transfer_snapshot_preflight(
     Ok(())
 }
 
-pub(super) const DATA_STATE_FILTER: &str = "r.state_kind NOT LIKE 'self-sync/pending/%' AND r.state_kind NOT LIKE 'self-sync/repair/%' AND r.state_kind NOT LIKE 'self-sync/repair-sent/%' AND r.state_kind NOT LIKE 'backup/%' AND r.state_kind NOT LIKE 'identity/%' AND r.state_kind NOT LIKE 'account/%' AND r.state_kind NOT LIKE 'sync/%' AND r.state_kind NOT LIKE 'gateway/%' AND (r.state_kind NOT LIKE 'directory/%' OR r.state_kind LIKE 'directory/conversation/%') AND (r.state_kind NOT LIKE 'dm-pair/%' OR r.state_kind LIKE 'dm-pair/session/%' OR r.state_kind LIKE 'dm-pair/retired/%') AND r.state_kind NOT LIKE 'own-copy/%' AND r.state_kind NOT LIKE 'own-device/%' AND r.state_kind NOT LIKE 'group-transfer/%'";
+pub(super) const DATA_STATE_FILTER: &str = "r.state_kind NOT IN ('custody-authority-refresh-owner','branch-lease/status') AND r.state_kind NOT LIKE 'custody-issued-revision/%' AND r.state_kind NOT LIKE 'self-sync/pending/%' AND r.state_kind NOT LIKE 'self-sync/repair/%' AND r.state_kind NOT LIKE 'self-sync/repair-sent/%' AND r.state_kind NOT LIKE 'backup/%' AND r.state_kind NOT LIKE 'identity/%' AND r.state_kind NOT LIKE 'account/%' AND r.state_kind NOT LIKE 'sync/%' AND r.state_kind NOT LIKE 'gateway/%' AND (r.state_kind NOT LIKE 'directory/%' OR r.state_kind LIKE 'directory/conversation/%') AND (r.state_kind NOT LIKE 'dm-pair/%' OR r.state_kind LIKE 'dm-pair/session/%' OR r.state_kind LIKE 'dm-pair/retired/%') AND r.state_kind NOT LIKE 'own-copy/%' AND r.state_kind NOT LIKE 'own-device/%' AND r.state_kind NOT LIKE 'group-transfer/%'";
 
 pub(super) fn authority_table(table: &str) -> bool {
     matches!(
@@ -73,6 +73,7 @@ impl BackupDatabase {
     /// Returns SQLite errors. Callers must discard the private snapshot on any failure.
     pub fn sanitize_native_backup(&self) -> Result<(), StorageError> {
         let search_stripped = super::local_search::lifecycle::strip(&self.db)?;
+        super::pairing::strip_refresh_owner(&self.db)?;
         self.db.execute_batch("PRAGMA secure_delete=ON; BEGIN IMMEDIATE;
             DELETE FROM runtime_actor_state WHERE state_kind LIKE 'account/%' OR state_kind LIKE 'identity/owned_%' OR state_kind LIKE 'identity/contact_safety_confirmation/%' OR state_kind LIKE 'identity/contact_safety_origin_inner/%' OR state_kind LIKE 'sync/%' OR state_kind LIKE 'gateway/%';
             DELETE FROM runtime_operation; DELETE FROM message_footprint WHERE kind='journal'; DELETE FROM runtime_journal; DELETE FROM runtime_message_sequence; DELETE FROM runtime_outbox;

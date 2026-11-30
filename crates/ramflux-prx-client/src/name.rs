@@ -46,10 +46,14 @@ impl AgentName {
     /// Hand-written agents return false; they are never an error.
     #[must_use]
     pub fn is_rf_derived(&self) -> bool {
-        self.0
-            .strip_prefix(RF_PREFIX)
-            .and_then(base32_decode)
-            .is_some_and(|bytes| bytes.len() == ANCHOR_BYTES)
+        self.to_anchor().is_some()
+    }
+
+    /// The 32-byte anchor when this name is `a_` plus that anchor. Hand-written names return `None`.
+    #[must_use]
+    pub fn to_anchor(&self) -> Option<[u8; ANCHOR_BYTES]> {
+        let bytes = self.0.strip_prefix(RF_PREFIX).and_then(base32_decode)?;
+        bytes.try_into().ok()
     }
 }
 

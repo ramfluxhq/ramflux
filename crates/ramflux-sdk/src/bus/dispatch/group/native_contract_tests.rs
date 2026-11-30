@@ -44,17 +44,30 @@ fn install_lease(
     let now = crate::custody::network_now()?;
     let native = account.client.born_v3_account.as_ref().ok_or("native account")?;
     let id = native.local_account_id().to_owned();
-    let mut body = native.record().body.clone();
-    body.previous_record_hash = Some(ramflux_protocol::custody::object_hash(native.record())?);
-    body.device_set_epoch += 1;
-    let mut cert = body.devices[0].branch_certificate.as_ref().ok_or("branch")?.body.clone();
-    cert.not_before = now - 1000;
-    cert.expires_at = if expired { now - 301 } else { now + 3600 };
-    cert.cert_id = ramflux_protocol::encode_base64url(ramflux_crypto::random_32()?);
-    body.devices[0].branch_certificate = Some(primary.certify_branch(cert)?);
+    if expired {
+        let expiry = native.record().body.devices[0]
+            .branch_certificate
+            .as_ref()
+            .ok_or("branch")?
+            .body
+            .expires_at
+            .checked_add(301)
+            .ok_or("test: expiry overflow")?;
+        crate::time::FixedClock::advance_to(i64::try_from(expiry)?);
+        account.client.born_v3_account =
+            Some(Box::new(crate::custody::load_account(root, &id, expiry)?));
+        return Ok(());
+    }
+    let current = ramflux_crypto::custody::verify_record(native.record(), now, None, None)?;
+    let (_, revision) =
+        ramflux_protocol::custody::decode_epoch(native.record().body.device_set_epoch)?;
     let authority = ramflux_protocol::custody::CustodyAuthority {
         publication: ramflux_protocol::custody::Publication {
-            record: primary.sign_record(body)?,
+            record: primary.renew_branches(
+                &current,
+                now,
+                revision.checked_add(1).ok_or("test: revision overflow")?,
+            )?,
             compacted_ids: None,
         },
         custodian_publication: None,
@@ -74,6 +87,7 @@ async fn native_group_lease_refusal_is_typed_over_bus_and_fresh_authority_clears
 }
 async fn native_group_lease_refusal_is_typed_over_bus_and_fresh_authority_clears_it_body()
 -> TestResult {
+    let _clock = crate::time::FixedClock::set(i64::try_from(crate::custody::network_now()?)?);
     let fixture = Fixture::with_device("lease-owner", "owner-device").await?;
     let primary = fixture.vault.primary_for_public_key(
         &fixture
