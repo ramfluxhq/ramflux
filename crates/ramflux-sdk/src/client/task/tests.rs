@@ -15,7 +15,7 @@ struct Fixture {
     agent: TaskClient,
     root: ramflux_test_support::TestPath,
 }
-struct TaskClient(crate::bus::state::LocalBusAccountState);
+struct TaskClient(Box<crate::bus::state::LocalBusAccountState>);
 impl std::ops::Deref for TaskClient {
     type Target = RamfluxClient;
     fn deref(&self) -> &Self::Target {
@@ -39,16 +39,16 @@ fn client(
         id,
     )
     .map_err(|error| SdkError::LocalBus(format!("task native fixture: {error}")))?;
-    Ok(TaskClient(native.into_bus()))
+    Ok(TaskClient(Box::new(native.into_bus())))
 }
 async fn sibling(
     owner: &mut TaskClient,
     id: &str,
     device: &str,
 ) -> Result<TaskClient, Box<dyn std::error::Error>> {
-    Ok(TaskClient(
+    Ok(TaskClient(Box::new(
         crate::client::native_test_support::bus::sibling(&mut owner.0, id, device).await?,
-    ))
+    )))
 }
 impl Fixture {
     fn new() -> Result<Self, SdkError> {
