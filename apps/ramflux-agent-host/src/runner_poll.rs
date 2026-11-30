@@ -61,13 +61,9 @@ impl<E: EngineProvider> AgentHost<E> {
                     .await?;
             }
         }
-        for note in self.engine.take_progress()? {
-            if let Err(error) = bus.request("agent.progress", note, None).await {
-                if error.stops_host() || matches!(error, Error::Bus | Error::Resync) {
-                    return Err(error);
-                }
-                eprintln!("agent progress publish refused: {error}");
-            }
+        for note in self.engine.pending_progress()? {
+            bus.request("agent.progress", note.clone(), None).await?;
+            self.engine.acknowledge_progress(&note)?;
         }
         let approval_events = self.drive_approvals(bus, now_ms).await?;
         self.handle_engine_events(bus, approval_events, seq, now_ms).await?;

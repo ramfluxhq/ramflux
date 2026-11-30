@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Span Brain
 
 //! One supervised, account-scoped PRX dialogue connection and its durable reply journal.
+mod approval;
 mod conn;
 mod diagnostics;
 mod engine;
@@ -16,6 +17,7 @@ mod surface;
 mod tap;
 #[cfg(test)]
 mod tests;
+mod unsolicited;
 mod wire;
 mod wire_drain;
 pub use engine::BridgeEngine;

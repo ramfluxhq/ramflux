@@ -15,8 +15,13 @@ use std::future::Future;
 
 #[derive(Clone, Default, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-/// Bounded failure classes safe to persist and show without provider diagnostics.
+/// Bounded failure classes; bridge failure notes are explicitly supplied by the peer.
 pub enum EngineFailure {
+    /// A bounded bridge failure note explicitly supplied by the peer.
+    ProviderFailure {
+        code: String,
+        message: String,
+    },
     AttachmentTooLarge,
     AttachmentInvalid,
     BridgeLost,
@@ -43,10 +48,11 @@ pub enum EngineFailure {
     MessageTooLarge,
 }
 impl EngineFailure {
-    /// Short visible status with a stable failure code and no remote response text.
+    /// Short visible status, or a bounded and inert bridge failure note.
     #[must_use]
     pub fn reply(&self) -> Cow<'static, str> {
         match self {
+            Self::ProviderFailure { message, .. } => Cow::Owned(message.clone()),
             Self::AttachmentTooLarge => {
                 Cow::Borrowed("Attachment not delivered. [attachment_too_large]")
             }
@@ -124,7 +130,7 @@ pub struct EngineApproval {
     pub arguments_summary: serde_json::Value,
     pub effect: String,
     pub call_digest: String,
-    pub deadline_ms: u64,
+    pub deadline_ms: Option<u64>,
 }
 
 pub struct ConversationInput<'a> {
@@ -215,6 +221,24 @@ impl Intent {
         })
     }
 }
+/// Reported tool-approval outcome; it does not itself grant execution authority.
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum EngineApprovalOutcome {
+    Approved,
+    Denied,
+    Expired,
+    Cancelled,
+}
+
+/// Identity copied from an SDK-admitted human decision, never from a peer outcome.
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EngineApprovalDecider {
+    pub principal_id: String,
+    pub device_id: String,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum EngineEvent {
@@ -228,6 +252,17 @@ pub enum EngineEvent {
         message_id: String,
         decision_id: String,
         approval: EngineApproval,
+    },
+    ApprovalResolved {
+        conversation_id: String,
+        message_id: String,
+        decision_id: String,
+        tool: String,
+        outcome: EngineApprovalOutcome,
+        reason: String,
+        error_code: Option<String>,
+        decided_at: u64,
+        decider: Option<EngineApprovalDecider>,
     },
     VisibleFailure {
         conversation_id: String,
@@ -246,6 +281,13 @@ pub struct RunApprovalPost {
 }
 
 pub trait EngineProvider {
+    /// Whether this output belongs to a peer-initiated turn rather than an RF input.
+    /// # Errors
+    /// Returns a checkpoint failure.
+    fn unsolicited(&self, _conversation: &str, _message: &str) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Submit with the account bus when the provider converts authenticated media.
     /// # Errors
     /// Returns admission, identity or provider failures.
@@ -275,7 +317,11 @@ pub trait EngineProvider {
     /// Attach the existing checkpoint before starting background engine work.
     /// # Errors
     /// Returns a durable-state or engine startup refusal.
-    fn attach_checkpoint(&mut self, _store: std::sync::Arc<crate::CheckpointStore>) -> Result<()> {
+    fn attach_checkpoint(
+        &mut self,
+        _store: std::sync::Arc<crate::CheckpointStore>,
+        _socket: &std::path::Path,
+    ) -> Result<()> {
         Ok(())
     }
     /// Whether this provider uses the independent bridge journal rather than HTTP job pacing.
@@ -403,6 +449,38 @@ pub trait EngineProvider {
     ) -> impl Future<Output = Result<()>> + 'a {
         async { Err(Error::State) }
     }
+    /// Whether decisions require the accepted RF grant and task provenance.
+    fn signed_bridge_approvals(&self) -> bool {
+        false
+    }
+    /// Recorded bridge receipt: accepted, unavailable, or still awaiting a decision/receipt.
+    /// # Errors
+    /// Returns a checkpoint read failure.
+    fn approval_result(&self, _scope: (&str, &str, &str)) -> Result<Option<bool>> {
+        Ok(None)
+    }
+    /// Apply a signed-task decision with its authenticated RF read projections.
+    /// # Errors
+    /// Rejects mismatched grants, actors, expired requests or unavailable waiters.
+    fn decide_task<'a>(
+        &'a mut self,
+        scope: (&'a str, &'a str, &'a str),
+        approved: bool,
+        _task: &'a serde_json::Value,
+        _grants: &'a serde_json::Value,
+        now_ms: u64,
+    ) -> impl Future<Output = Result<()>> + 'a {
+        self.decide(scope.0, scope.1, scope.2, approved, now_ms)
+    }
+    /// Install current owner-read agent policy before the bridge socket starts.
+    /// # Errors
+    /// Rejects missing, readonly or disabled agent policy.
+    fn configure_authorization(
+        &mut self,
+        _record: &ramflux_protocol::message::AgentRecord,
+    ) -> Result<()> {
+        Ok(())
+    }
     /// Cancel detached work after conversation access is removed.
     ///
     /// # Errors
@@ -429,9 +507,16 @@ pub trait EngineProvider {
     ///
     /// # Errors
     /// Rejects corrupt provider state.
-    fn take_progress(&mut self) -> Result<Vec<serde_json::Value>> {
+    fn pending_progress(&mut self) -> Result<Vec<serde_json::Value>> {
         Ok(Vec::new())
     }
+    /// Acknowledge one progress row only after the SDK accepted it.
+    /// # Errors
+    /// Returns a durable-state failure.
+    fn acknowledge_progress(&mut self, _note: &serde_json::Value) -> Result<()> {
+        Ok(())
+    }
+
     /// `{stopped:false, reason:"no_running_turn"}` notices from `turn.cancel`.
     ///
     /// # Errors

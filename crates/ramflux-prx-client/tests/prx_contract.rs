@@ -3,7 +3,7 @@
 
 //! Contract tests against a real `prx daemon` built at the pinned commit.
 //!
-//! Ignored by default. Run with `RAMFLUX_PRX_BIN=<path to prx built at 46e829e5245238150a96802a7cea2b0f1babe778>` and
+//! Ignored by default. Run with `RAMFLUX_PRX_BIN=<path to prx built at 439a72e02de1283863f272b37af2bb237fdedadd>` and
 //! `cargo test -p ramflux-prx-client --test prx_contract -- --ignored --test-threads=1`.
 //! Every daemon gets a fresh config dir on a free loopback port and is stopped and removed
 //! at the end. The bearer token and the pairing code are never printed.
@@ -39,7 +39,7 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 /// The commit the binary must report (`GET /api/capabilities` `commit`).
-const PIN: &str = "5ac8b09a6df002014072c0de5f202ed932b0403c";
+const PIN: &str = "439a72e02de1283863f272b37af2bb237fdedadd";
 /// Overall deadline of one contract test.
 const TEST_DEADLINE: Duration = Duration::from_secs(600);
 /// Deadline of one wait (readiness, pairing code, hot reload).
@@ -564,10 +564,11 @@ async fn bounded<F: std::future::Future<Output = ()>>(body: F) {
 /// The tokens K-AC2-1 accepts at the pin. `host_bootstrap_v1` is advertised and not
 /// called. `targeted_agents_v1` is in `capabilities` while targeting is effective (the default at
 /// 6e39b396, PRX d4681e3b) and in `available` while it is off.
-const LANDED_AT_PIN: [&str; 20] = [
+const LANDED_AT_PIN: [&str; 23] = [
     CAPABILITIES_V1,
     AGENT_CATALOG_V1,
     AGENT_CRUD_V1,
+    "agent_hierarchy_v1",
     AGENT_LIMITS_V1,
     AGENT_MAIN_READBACK_V1,
     AGENT_MEMORY_PURGE_V1,
@@ -583,6 +584,8 @@ const LANDED_AT_PIN: [&str; 20] = [
     SYNC_WS_V1,
     STREAM_FRAMES_V1,
     RUN_APPROVALS_V1,
+    "run_readback_v1",
+    "tool_approval_scope_v1",
     HOST_BOOTSTRAP_V1,
     TARGETED_AGENTS_V1,
 ];
@@ -2969,7 +2972,7 @@ async fn k_del_message_reply_and_batch_deletes() {
         eprintln!("ROW K-DEL-1 answer: {deleted:?}");
         report("K-DEL-1");
 
-        // K-DEL-2: the row is a tombstone, the text is gone, and the raw shape is the four keys.
+        // K-DEL-2: tombstones erase text and retain only identity, time and run correlation.
         let rows = client.session_messages(&caps, RF_SESSION, None).await.expect("K-DEL-2");
         assert!(rows.iter().any(|row| row.body == RowBody::Deleted), "K-DEL-2: a tombstone");
         assert!(
@@ -2985,12 +2988,28 @@ async fn k_del_message_reply_and_batch_deletes() {
             )
             .await;
         let raw_rows: Vec<Value> = serde_json::from_str(&raw).expect("test: history JSON");
+        let tombstone_keys =
+            ["message_id", "agent", "deleted", "timestamp", "client_message_id", "run_id"];
         assert!(
             raw_rows.iter().any(|row| {
                 row.get("deleted") == Some(&Value::Bool(true))
-                    && row.as_object().is_some_and(|object| object.len() == 4)
+                    && row.get("client_message_id").and_then(Value::as_str) == Some("rf-del-1")
             }),
-            "K-DEL-2 raw: tombstone is exactly message_id, agent, deleted, timestamp: {raw}"
+            "K-DEL-2: the deleted input retains its RF correlation id: {raw}"
+        );
+        assert!(
+            raw_rows.iter().filter(|row| row.get("deleted") == Some(&Value::Bool(true))).all(
+                |row| {
+                    row.as_object().is_some_and(|object| {
+                        object.len() == tombstone_keys.len()
+                            && tombstone_keys.iter().all(|key| object.contains_key(*key))
+                    }) && row.get("run_id").and_then(Value::as_str) == Some(one.run_id.as_str())
+                        && row
+                            .get("client_message_id")
+                            .is_some_and(|id| id.is_null() || id.as_str() == Some("rf-del-1"))
+                }
+            ),
+            "K-DEL-2 raw: exact content-free B4 tombstone keys and original run identity: {raw}"
         );
         report("K-DEL-2");
 
