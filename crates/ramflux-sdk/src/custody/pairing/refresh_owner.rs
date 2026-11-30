@@ -429,18 +429,22 @@ pub(crate) fn refresh(
     authority: &CustodyAuthority,
     now: u64,
 ) -> Result<(), SdkError> {
-    super::lease_wake::wake(root, id);
     if db.authority_refresh_pending()?
         || install_store::list_pending(root, id)?
             .iter()
             .any(|row| row.install_purpose == "authority_refresh")
     {
+        super::lease_wake::wake(root, id);
         return Err(pending());
     }
     if id != db.local_account_id {
         return Err(pending());
     }
-    refresh_inner(root, db, vault, authority, now, None)
+    let result = refresh_inner(root, db, vault, authority, now, None);
+    if result.is_err() {
+        super::lease_wake::wake(root, id);
+    }
+    result
 }
 /// Redo/retarget only after the actual account's previous network owners have drained.
 pub(crate) fn refresh_after_drain(
@@ -488,14 +492,19 @@ fn refresh_inner(
         prepare_retarget(root, db, previous, now)?;
     }
     let owners = current_owners(root, db, id, now)?;
-    if let Some(head) = head_witness::exact(db, owners.head.as_ref())? {
-        let issued = super::publication::decode_head_candidate(&head.candidate)?;
-        if issued.record.body.master_certificate == account.record().body.master_certificate {
-            custody::remember_issued_layers(root, id, &issued.record)?;
-        }
-    }
+    remember_head_layers(root, db, &account, &owners)?;
     if previous.is_none() {
         validate_source_receipt(root, db, &account, &owners)?;
+    }
+    if previous.is_none()
+        && !db.authority_refresh_pending()?
+        && unchanged_completed_authority(root, &account, &owners, authority, vault, now)?
+    {
+        let _ = selection(root, db)?;
+        return Ok(());
+    }
+    if drained.is_none() {
+        super::lease_wake::wake(root, id);
     }
     if (previous.is_some() || owners.pending.is_some())
         && authority.publication.record.body.master_certificate
@@ -552,6 +561,54 @@ fn refresh_inner(
     };
     commit_refresh(root, db, vault, owner, bytes.as_deref(), now)
 }
+fn remember_head_layers(
+    root: &Path,
+    db: &AccountDb,
+    account: &custody::BornAccount,
+    owners: &Owners,
+) -> Result<(), SdkError> {
+    if let Some(head) = head_witness::exact(db, owners.head.as_ref())? {
+        let issued = super::publication::decode_head_candidate(&head.candidate)?;
+        if issued.record.body.master_certificate == account.record().body.master_certificate {
+            custody::remember_issued_layers(root, account.local_account_id(), &issued.record)?;
+        }
+    }
+    Ok(())
+}
+
+// Reobserving the installed head is a read, not another install generation. The caller
+// has validated the completed DB/generation receipt under the generation and authority locks.
+fn unchanged_completed_authority(
+    root: &Path,
+    account: &custody::BornAccount,
+    owners: &Owners,
+    authority: &CustodyAuthority,
+    vault: &dyn custody::PrimaryVault,
+    now: u64,
+) -> Result<bool, SdkError> {
+    if owners.pending.is_some()
+        || owners.head.is_some()
+        || !install_store::list_pending(root, account.local_account_id())?.is_empty()
+        || account.publication() != authority.publication
+        || account.custodian_publication(root, now)? != authority.custodian_publication
+    {
+        return Ok(false);
+    }
+    let Some(installed) = &owners.installed else { return Ok(false) };
+    if installed.full_transfer.is_some() {
+        if !custody::matches_generation_install(account, installed)? {
+            return Ok(false);
+        }
+        custody::verify_generation_keys(installed, authority, vault, now)?;
+    } else {
+        if !custody::matches_install(account, installed)? {
+            return Ok(false);
+        }
+        custody::verify_pairing_local(installed, authority, vault, now)?;
+    }
+    Ok(true)
+}
+
 fn refresh_source(previous: Option<&Handover>, owners: &Owners) -> Source {
     match previous {
         Some(previous) => previous.source.clone(),
