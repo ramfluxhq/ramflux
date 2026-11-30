@@ -63,7 +63,7 @@ fn dm_order(body: &[u8], router: &RouterHandle, now: u64) -> anyhow::Result<Mesh
         return Ok(refusal("400 Bad Request", "request rejected"));
     };
     let Some(target) = call.orderer_node.filter(|node| node != router.node_id()) else {
-        let caller = DmCaller { anchor: &call.anchor, origin_node: router.node_id() };
+        let caller = DmCaller { anchor: &call.anchor, origin_node: router.node_id(), local: true };
         let reply_value = router.dm_order().handle(router.store(), &caller, &call.op, now)?;
         return reply(&reply_value);
     };
@@ -83,7 +83,7 @@ fn dm_order_inbound(body: &[u8], router: &RouterHandle, now: u64) -> anyhow::Res
     let Ok(call) = ramflux_protocol::parse_i_json::<DmOrderInbound>(body) else {
         return Ok(refusal("400 Bad Request", "request rejected"));
     };
-    let caller = DmCaller { anchor: &call.anchor, origin_node: &call.origin_node };
+    let caller = DmCaller { anchor: &call.anchor, origin_node: &call.origin_node, local: false };
     reply(&router.dm_order().handle(router.store(), &caller, &call.op, now)?)
 }
 

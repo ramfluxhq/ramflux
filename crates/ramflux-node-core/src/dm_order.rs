@@ -25,6 +25,10 @@ use std::sync::Mutex;
 
 /// `submit` per anchor per minute at the orderer.
 pub const SUBMIT_PER_MINUTE: usize = 30;
+/// Aggregate submissions per authenticated foreign node, regardless of claimed anchor.
+const PEER_SUBMIT_PER_MINUTE: usize = 60;
+/// Node-wide admission work bound, including local owner sessions.
+const GLOBAL_SUBMIT_PER_MINUTE: usize = 240;
 /// `since` per anchor per minute.
 pub const SINCE_PER_MINUTE: usize = 120;
 /// `status` per anchor per minute.
@@ -198,6 +202,8 @@ pub enum DmRefusal {
     NotMember,
     /// No such group on this node.
     UnknownGroup,
+    /// Retained ordering rows or bytes reached an owner, peer or node capacity.
+    StorageCapacity,
 }
 
 /// One commit of a `since` answer.
@@ -290,10 +296,14 @@ pub struct DmCaller<'a> {
     pub anchor: &'a str,
     /// Node the request entered through (this node, or the pinned peer that signed the call).
     pub origin_node: &'a str,
+    /// Set only by the authenticated local gateway route, never from a wire request.
+    pub local: bool,
 }
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 enum LimitOp {
+    PeerSubmit,
+    GlobalSubmit,
     Submit,
     Since,
     Status,
@@ -305,6 +315,26 @@ struct Limits {
 }
 
 impl Limits {
+    fn operation(&mut self, caller: &DmCaller<'_>, op: &DmOrderOp, now: u64) -> Result<(), u64> {
+        let (kind, cap) = match op {
+            DmOrderOp::Submit(_) => {
+                if !caller.local {
+                    self.admit(
+                        LimitOp::PeerSubmit,
+                        caller.origin_node,
+                        now,
+                        PEER_SUBMIT_PER_MINUTE,
+                    )?;
+                }
+                self.admit(LimitOp::GlobalSubmit, "", now, GLOBAL_SUBMIT_PER_MINUTE)?;
+                (LimitOp::Submit, SUBMIT_PER_MINUTE)
+            }
+            DmOrderOp::Since(_) => (LimitOp::Since, SINCE_PER_MINUTE),
+            DmOrderOp::Status(_) => (LimitOp::Status, STATUS_PER_MINUTE),
+        };
+        self.admit(kind, caller.anchor, now, cap)
+    }
+
     /// Count one request; `Err` carries the seconds to wait.
     fn admit(&mut self, op: LimitOp, anchor: &str, now: u64, per_minute: usize) -> Result<(), u64> {
         if self.windows.len() >= LIMIT_KEYS_MAX
@@ -375,21 +405,16 @@ impl DmOrderService {
     ) -> Result<DmOrderReply, NodeCoreError> {
         if caller.anchor.is_empty()
             || caller.anchor.len() > CALLER_ID_MAX
+            || caller.origin_node.is_empty()
             || caller.origin_node.len() > CALLER_ID_MAX
         {
             return Ok(refused(DmRefusal::BadRequest));
         }
-        let (limit_op, per_minute) = match op {
-            DmOrderOp::Submit(_) => (LimitOp::Submit, SUBMIT_PER_MINUTE),
-            DmOrderOp::Since(_) => (LimitOp::Since, SINCE_PER_MINUTE),
-            DmOrderOp::Status(_) => (LimitOp::Status, STATUS_PER_MINUTE),
-        };
-        let admitted = self.limits.lock().unwrap_or_else(std::sync::PoisonError::into_inner).admit(
-            limit_op,
-            caller.anchor,
-            now,
-            per_minute,
-        );
+        let admitted = self
+            .limits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .operation(caller, op, now);
         if let Err(retry_after) = admitted {
             return Ok(DmOrderReply::RateLimited { retry_after });
         }
@@ -472,6 +497,9 @@ fn ordinary(
         head.epoch = epoch;
         head.log_seq = log_seq;
         tx.put_head(group, &head)?;
+        if !storage_admitted(tx, &head.anchors, caller)? {
+            return Ok(DmWrite::Abort(refused(DmRefusal::StorageCapacity)));
+        }
         Ok(DmWrite::Commit(DmOrderReply::Accepted { epoch, log_seq }))
     })
 }
@@ -603,8 +631,23 @@ fn establish(
         )?;
         tx.mark_id(&group, kind)?;
         tx.put_scope(kind, &request.scope_id, &row)?;
+        if !storage_admitted(tx, &request.anchors, caller)? {
+            return Ok(DmWrite::Abort(refused(DmRefusal::StorageCapacity)));
+        }
         Ok(DmWrite::Commit(DmOrderReply::Accepted { epoch: 1, log_seq: 1 }))
     })
+}
+
+fn storage_admitted(
+    tx: &crate::router_store::dm_order::DmTx<'_>,
+    anchors: &[String],
+    caller: &DmCaller<'_>,
+) -> Result<bool, NodeCoreError> {
+    let owner = anchors
+        .iter()
+        .min()
+        .ok_or(NodeCoreError::UnsupportedPersistedFormat("dm_order owner anchors"))?;
+    tx.within_storage_limits(owner, (!caller.local).then_some(caller.origin_node))
 }
 
 fn since(

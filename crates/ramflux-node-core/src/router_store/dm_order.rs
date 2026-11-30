@@ -6,6 +6,8 @@
 //!
 //! The rules (exact-epoch CAS, scope binding, limits) live in `crate::dm_order`; this module only
 //! stores and prunes. Rows are binary and length-bounded; nothing here reads a clock.
+mod budget;
+
 use super::direct_write::DirectWrite;
 use super::{NodeCoreError, ReadableDatabase, ReadableTable, RouterRedbStore, TableDefinition};
 

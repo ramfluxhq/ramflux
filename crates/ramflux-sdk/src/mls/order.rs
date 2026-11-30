@@ -211,6 +211,8 @@ pub enum DmRefusal {
     NotMember,
     /// No such group on this node.
     UnknownGroup,
+    /// Retained ordering rows or bytes reached an owner, peer or node capacity.
+    StorageCapacity,
 }
 
 /// One commit of a `since` answer.
