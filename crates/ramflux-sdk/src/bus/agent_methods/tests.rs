@@ -50,6 +50,7 @@ fn create_body(confirmed: Option<bool>) -> g::AgentCreate {
             allowed_humans: Vec::new(),
         }),
         role: "named".into(),
+        parent: None,
     }
 }
 

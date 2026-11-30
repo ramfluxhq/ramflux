@@ -327,6 +327,7 @@ impl CustodyService {
                 Ok(CustodyServerFrame::SessionEstablished { session })
             }
             CustodyProofAction::Publish { .. } => {
+                require_renewal_publisher(router, publication, &proof.body.device_ref, now)?;
                 self.finish_human_publish(router, store, publication, source, now)
             }
             CustodyProofAction::AgentRetire { agent_anchor } => {
@@ -770,6 +771,29 @@ fn pairing_failure(error: crate::pairing_relay::PairingRelayError) -> CustodySer
             },
         },
     ))
+}
+
+fn require_renewal_publisher(
+    router: &crate::RouterCore,
+    publication: &crate::custody_authority::CustodyPublication,
+    device: &ramflux_protocol::custody::DeviceRef,
+    now: u64,
+) -> Result<(), super::ProofFailure> {
+    if let Some(current) = router
+        .custody_record(&publication.record.body.account_anchor, now)
+        .map_err(super::publication_failure)?
+        && current.record.body.master_certificate == publication.record.body.master_certificate
+        && ramflux_crypto::custody::verify_branch_extensions(&current.record, &publication.record)
+            .map_err(invalid)?
+    {
+        let primary = &current.record.body.master_certificate.body.primary_device_ref;
+        if device != primary
+            || primary != &publication.record.body.master_certificate.body.primary_device_ref
+        {
+            return Err(CustodyRefusal::BindingRefused.into());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

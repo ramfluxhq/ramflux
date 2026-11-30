@@ -432,6 +432,9 @@ async fn publish_applied(publisher: &mut Publisher, op: &MirrorOp) {
         MirrorOp::Approval(copy) => publisher.approval(copy).await,
         MirrorOp::Session { .. } => publisher.mirror_session(op).await,
         MirrorOp::Turn(copy) => {
+            if apply::skips_rf_dialogue(&copy.session) {
+                return;
+            }
             if let TurnBody::Text { content, final_reply: true } = &copy.body {
                 publisher.final_text(copy, content).await;
             }

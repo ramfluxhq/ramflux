@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as RoutingMutex};
 
 mod background;
+pub(crate) mod branch_lease;
 mod command_phase;
 mod commands;
 mod initial_receive;
@@ -607,6 +608,15 @@ impl AccountRuntime {
         if self.release_ready_holds().await? {
             return Ok(true);
         }
+        if let Some(account) = self.state.accounts.get(&self.id)
+            && account.gateway_config.custody.is_some()
+            && account.client.born_v3_account.as_deref().is_some_and(|a| {
+                a.record().body.master_certificate.body.custody_kind
+                    == ramflux_protocol::custody::CustodyKind::LocalHuman
+            })
+        {
+            *next = (*next).min(tokio::time::Instant::now() + account.branch_lease.remaining());
+        }
         let pairing = crate::custody::pairing::work_signal(&self.state.config.data_root, &self.id);
         let command = tokio::select! {
             biased;
@@ -734,10 +744,12 @@ impl AccountRuntime {
     }
 
     async fn sync(&mut self) -> Result<bool, SdkError> {
+        let lease_activity = Box::pin(self.maintain_branch_lease()).await?;
         let deadline = tokio::time::Instant::now() + self.timeouts.sync;
         tokio::time::timeout_at(deadline, self.sync_pass())
             .await
             .map_err(|_| SdkError::LocalBus("background sync deadline exceeded".into()))?
+            .map(|active| active || lease_activity)
     }
 
     async fn sync_pass(&mut self) -> Result<bool, SdkError> {

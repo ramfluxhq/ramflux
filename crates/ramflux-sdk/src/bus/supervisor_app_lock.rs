@@ -170,6 +170,7 @@ impl Supervisor {
             self.app_fences.note_opened(id)?;
         }
         self.app_fences.transition(id, true, true, reason)?;
+        self.stop_agent_hosts_for(id).await?;
         self.close_app_subscriptions(id);
         self.backup_jobs.app_lock_account(id).await?;
         if self.config.background.load(std::sync::atomic::Ordering::Acquire) {

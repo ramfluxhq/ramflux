@@ -23,6 +23,8 @@ pub(crate) fn to_wire(record: &StoredAgentRecord) -> g::AgentRecord {
         access: Some(record.access.clone()),
         role: record.role.clone(),
         base: Some(record.identity.clone()),
+        parent: None,
+        children: Vec::new(),
     }
 }
 

@@ -5,8 +5,8 @@
 use crate::client::identity_authority::HeadUse;
 use crate::prelude::*;
 use ramflux_crypto::{
-    VerifiedGroupState, advance_native_group_state_with_order, certify_native_group_state_actor,
-    create_native_group_state,
+    GroupStateAdvanceInput, VerifiedGroupState, advance_native_group_state_with_order_at,
+    certify_native_group_state_actor, create_native_group_state,
 };
 use ramflux_protocol::group_state::{GroupMemberIdentity, GroupStateActor, GroupStateChange};
 use serde_json::{Value, json};
@@ -155,13 +155,16 @@ impl RamfluxClient {
         let state =
             self.account_db()?.write_transaction(|| -> Result<VerifiedGroupState, SdkError> {
                 let order = self.service_order_for_change(&previous, &change, &actor)?;
-                let state = advance_native_group_state_with_order(
+                let state = advance_native_group_state_with_order_at(
                     primary,
                     branch,
                     &actor,
                     &previous,
-                    change.clone(),
-                    order,
+                    GroupStateAdvanceInput {
+                        change: change.clone(),
+                        service_order: order,
+                        now: now_unix_timestamp(),
+                    },
                 )?;
                 self.account_db()?.commit_shared_group_state(&state, &actor)?;
                 self.observe_native_task_roster(&state)?;
@@ -379,12 +382,34 @@ impl RamfluxClient {
                 member["status_text"] = outcome["status_text"].clone();
             }
         }
+        if let Some(roster) = value["member_roster"].as_array_mut() {
+            stamp_member_flags(self, roster)?;
+        }
         value["member_outcomes"] = json!(outcomes);
         value["excluded_devices"] = json!(state.excluded);
         value["name"] = json!(state.name);
         value["name_epoch"] = json!(state.name_epoch);
         Ok(Some(value))
     }
+}
+
+fn stamp_member_flags(client: &RamfluxClient, roster: &mut [Value]) -> Result<(), SdkError> {
+    for member in roster {
+        let identity = member.get("identity");
+        let principal =
+            identity.and_then(|row| row.get("principal_id")).and_then(Value::as_str).unwrap_or("");
+        let anchor = identity
+            .and_then(|row| row.get("root_commitment"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let class = if principal.is_empty() {
+            client.verified_classification_for_anchor(anchor)?
+        } else {
+            client.verified_classification(principal)?
+        };
+        member[crate::VerifiedClassification::FIELD] = json!(class);
+    }
+    Ok(())
 }
 
 fn group_actor_matches_manifest(

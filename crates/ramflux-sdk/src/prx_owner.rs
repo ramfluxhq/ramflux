@@ -48,6 +48,12 @@ impl ConfigPublish {
                 enabled: config.enabled.unwrap_or(true),
                 limits,
                 approval_wait_secs: ramflux_prx_client::DEFAULT_APPROVAL_WAIT_SECS,
+                parent_name: body
+                    .parent
+                    .as_deref()
+                    .filter(|id| !id.is_empty())
+                    .and_then(|id| name_from_anchor(id).ok())
+                    .map(|name| name.as_str().to_owned()),
             },
             confirmed: body.confirmed == Some(true),
         })
@@ -254,6 +260,34 @@ fn custody_anchor(result: &g::AgentConfigResult) -> Option<&str> {
     }
 }
 
+pub(crate) fn referenced_from_prx(referrers: &[String]) -> SdkError {
+    let mut children = Vec::new();
+    for name in referrers {
+        let Ok(parsed) = AgentName::parse(name) else {
+            continue;
+        };
+        let Some(anchor) = parsed.to_anchor() else {
+            continue;
+        };
+        children.push(ramflux_protocol::encode_base64url(anchor));
+    }
+    children.sort();
+    children.dedup();
+    crate::agent_record::referenced(&children)
+}
+
+/// Whether the paired PRX advertises `agent_hierarchy_v1`. A missing client or a failed
+/// capabilities read is not advertised. Reads then omit the tree; writes that need it refuse.
+pub(crate) async fn hierarchy_advertised(client: Option<&PrxClient>) -> bool {
+    let Some(client) = client else {
+        return false;
+    };
+    matches!(
+        client.capabilities().await,
+        Ok(caps) if caps.has(ramflux_prx_client::AGENT_HIERARCHY_V1)
+    )
+}
+
 pub(crate) fn name_from_anchor(anchor: &str) -> Result<AgentName, SdkError> {
     let bytes = decode_base64url(anchor).map_err(|_| SdkError::PrxCall("prx_rejected"))?;
     let array: [u8; 32] = bytes.try_into().map_err(|_| SdkError::PrxCall("prx_rejected"))?;
@@ -274,6 +308,10 @@ fn map_prx(error: &PrxError) -> SdkError {
         PrxError::Api { code: ApiCode::FieldInvalid, .. } => SdkError::PrxCall("field_invalid"),
         PrxError::Api { code: ApiCode::RevisionConflict, .. } => {
             SdkError::PrxCall("revision_conflict")
+        }
+        PrxError::AgentReferenced { referrers } => referenced_from_prx(referrers),
+        PrxError::Api { code: ApiCode::AgentParentInvalid, .. } => {
+            crate::agent_record::parent_invalid()
         }
         PrxError::Unsupported { .. } => SdkError::PrxCall("prx_unsupported"),
         PrxError::Unavailable | PrxError::Timeout => SdkError::PrxCall("prx_unavailable"),

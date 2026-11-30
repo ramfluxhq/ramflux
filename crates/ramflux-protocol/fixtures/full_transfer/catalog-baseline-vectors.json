@@ -1,7 +1,15 @@
 {
-  "census_hash": "zxnUO61dyWf1QmjiuHmSwm8UsxMsKCWMmLMgzgCaIuo",
+  "census_hash": "ifqc6KhtEBslnhroNE7YK1AudSWsLFtv7zh942EgZdM",
   "reference_sha256": "11735f50be9f369cc4148ae41f14ede97de850120e90176e862f8e0907abe139",
   "rule_hashes": [
+    {
+      "hash": "j6nlsetqHnlpQ6SsM0kw5XUoKkTESNaQdsO0y9xIb5o",
+      "id": "actor/branch-lease/status"
+    },
+    {
+      "hash": "2GFX6IMHcw6iLqf8n81cQGKgllhHCQDccxlq5cbFNz4",
+      "id": "actor/custody-authority-refresh-owner"
+    },
     {
       "hash": "cnYJn-acIjp7Vb-NLW7ugybcPDsPcZE2a_B5OF6FgwQ",
       "id": "actor/group-message/upgrade-start"
@@ -557,6 +565,10 @@
     {
       "hash": "nDBucivX0RYKfaZP7tC22r7caeLbnp1NTcb_ISgLOkA",
       "id": "sql/runtime_actor_state"
+    },
+    {
+      "hash": "bOPDE1uy_Ya0gGrtnsb4D4iNsTcez_cYdzc9AvsyP_4",
+      "id": "sql/runtime_actor_state/custody-issued-revision"
     },
     {
       "hash": "bZM4xsBIx0WcTF7XpWqIo5gs_WJ49dxTw9vMZxe9iLk",

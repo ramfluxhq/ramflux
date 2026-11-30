@@ -169,6 +169,35 @@ impl RamfluxClient {
         Ok(record)
     }
 
+    /// Sets the parent link and broadcasts the record. The same parent is left as it is.
+    ///
+    /// # Errors
+    /// `agent_not_found`, `agent_retired`, `stale_base`, and the store's refusals.
+    pub(crate) fn agent_set_parent(
+        &self,
+        agent: &str,
+        parent: Option<String>,
+        now: u64,
+    ) -> Result<StoredAgentRecord, SdkError> {
+        let current = self.agent_record_get(agent)?;
+        if current.parent == parent {
+            return Ok(current);
+        }
+        let author = self.own_device_ref()?;
+        let record = edit_record(
+            &self.agent_record_store()?,
+            agent,
+            &current.identity,
+            &author,
+            now,
+            |record| {
+                record.parent = parent;
+            },
+        )?;
+        self.stage_agent_metadata(&record, now)?;
+        Ok(record)
+    }
+
     /// Broadcasts the whole record to the other devices of this root as one `AgentHostPacket`
     /// (`metadata`, the own-device `stage`). The recipient names this root only.
     /// # Errors

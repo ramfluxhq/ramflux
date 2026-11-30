@@ -122,6 +122,7 @@ impl AccountRuntime {
         self.attachment_sends.clear_lifecycle_hold();
         if let Some(account) = self.state.accounts.get_mut(&self.id) {
             account.head_refresh.release_after_suspend();
+            account.branch_lease.wake();
         }
         if self.state.accounts.contains_key(&self.id) {
             self.initialize_readers()?;
