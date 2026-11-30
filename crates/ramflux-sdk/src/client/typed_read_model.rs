@@ -9,8 +9,6 @@ use crate::bindings::{AdapterError, GeneratedErrorCode};
 use crate::{RamfluxClient, SdkError};
 use ramflux_protocol::message as g;
 use serde::Serialize;
-use std::collections::BTreeMap;
-
 /// Contract name carried by every read-model response.
 pub const READ_MODEL_SCHEMA: &str = "ramflux.message.read_model.v1";
 /// Largest encoded page or change batch.
@@ -24,6 +22,15 @@ pub struct AuthorView {
     pub account_anchor: String,
     pub device_id: String,
     pub device_epoch: u64,
+    /// Verified custody class. Null when the anchor has no current signed class.
+    pub ai_flag: Option<bool>,
+}
+
+/// One resolved person reference. The anchor is the authenticated identity, not display text.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct PersonMarker {
+    pub anchor: String,
+    pub ai_flag: Option<bool>,
 }
 
 /// Content-free placeholder for a kind this build cannot render.
@@ -49,6 +56,7 @@ pub struct ErasureView {
 pub struct ReactionView {
     pub token: String,
     pub count: u32,
+    pub actors: Vec<PersonMarker>,
 }
 
 /// A device sequence rendered as a zero-padded 20-digit decimal string.
@@ -68,6 +76,10 @@ pub struct MessageView {
     pub id: String,
     pub conversation_id: String,
     pub author: Option<AuthorView>,
+    /// Mention anchors resolved from the signed message, each with its verified class.
+    pub mentions: Vec<PersonMarker>,
+    /// Author of `reply_to`, classified from that signed anchor.
+    pub reply_author: Option<PersonMarker>,
     /// Zero-padded 20-digit decimal: lexicographic order equals numeric order and the value
     /// stays I-JSON safe even with bit 63 set (own-device sequences).
     pub device_sequence: PaddedSequence,
@@ -459,11 +471,19 @@ impl RamfluxClient {
         let mut view = MessageView {
             id: id.clone(),
             conversation_id: identity.conversation_id,
-            author: identity.author.map(|author| AuthorView {
-                account_anchor: author.account_anchor,
-                device_id: author.device_id,
-                device_epoch: author.device_epoch,
-            }),
+            author: match identity.author {
+                Some(author) => Some(AuthorView {
+                    ai_flag: self
+                        .verified_classification_for_anchor(&author.account_anchor)?
+                        .as_flag(),
+                    account_anchor: author.account_anchor,
+                    device_id: author.device_id,
+                    device_epoch: author.device_epoch,
+                }),
+                None => None,
+            },
+            mentions: Vec::new(),
+            reply_author: None,
             device_sequence: PaddedSequence(identity.device_sequence),
             hlc_ms: identity.hlc >> 16,
             hlc_logical: identity.hlc & 0xffff,
@@ -502,6 +522,9 @@ impl RamfluxClient {
                 view.kind = content.value.as_ref().map_or("unspecified", kind_name);
                 if let Some(g::content::Value::Message(body)) = content.value.as_ref() {
                     view.text = Some(body.text.clone());
+                    let (mentions, reply_author) = person_markers(self, body)?;
+                    view.mentions = mentions;
+                    view.reply_author = reply_author;
                 }
                 if let Some(direction) = crate::client::call::history::present(self, &mut content) {
                     view.text = Some(direction);
@@ -512,15 +535,7 @@ impl RamfluxClient {
                     .load_actor_state::<AppliedRevision>(&format!("routed/edit-revision/{id}"))?
                     .map_or(0, |applied| applied.revision);
                 view.edited = view.revision > 0;
-                let mut tokens = BTreeMap::<String, u32>::new();
-                for reaction in self.generated_visible_reactions(&id)? {
-                    let count = tokens.entry(reaction.token).or_default();
-                    *count = count.saturating_add(1);
-                }
-                view.reactions = tokens
-                    .into_iter()
-                    .map(|(token, count)| ReactionView { token, count })
-                    .collect();
+                view.reactions = reaction_views(self, &id)?;
                 view.receipts.clone_from(&message.receipts);
             }
             None => {
@@ -529,6 +544,50 @@ impl RamfluxClient {
         }
         Ok(view)
     }
+}
+
+fn person_markers(
+    client: &RamfluxClient,
+    body: &g::Message,
+) -> Result<(Vec<PersonMarker>, Option<PersonMarker>), SdkError> {
+    let mut mentions = Vec::new();
+    for entity in &body.entities {
+        if entity.kind != g::EntityKind::EntityMention as i32 {
+            continue;
+        }
+        let Some(anchor) = entity.value.as_deref().filter(|value| !value.is_empty()) else {
+            continue;
+        };
+        mentions.push(marker(client, anchor)?);
+    }
+    let reply_author = match body.reply_to.as_ref() {
+        Some(reply) if !reply.author_anchor.is_empty() => {
+            Some(marker(client, &reply.author_anchor)?)
+        }
+        _ => None,
+    };
+    Ok((mentions, reply_author))
+}
+
+fn marker(client: &RamfluxClient, anchor: &str) -> Result<PersonMarker, SdkError> {
+    Ok(PersonMarker {
+        ai_flag: client.verified_classification_for_anchor(anchor)?.as_flag(),
+        anchor: anchor.to_owned(),
+    })
+}
+
+fn reaction_views(client: &RamfluxClient, message_id: &str) -> Result<Vec<ReactionView>, SdkError> {
+    let mut grouped = std::collections::BTreeMap::<String, (u32, Vec<PersonMarker>)>::new();
+    for row in client.generated_visible_reaction_rows(message_id)? {
+        let actor = marker(client, &row.anchor)?;
+        let entry = grouped.entry(row.reaction.token).or_default();
+        entry.0 = entry.0.saturating_add(1);
+        entry.1.push(actor);
+    }
+    Ok(grouped
+        .into_iter()
+        .map(|(token, (count, actors))| ReactionView { token, count, actors })
+        .collect())
 }
 
 #[cfg(test)]
