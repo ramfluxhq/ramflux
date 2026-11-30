@@ -418,6 +418,59 @@ pub(crate) fn discard_unwritten_refresh(
     Ok(true)
 }
 
+/// Repeated passive directory observations do not request another installation.
+/// Explicit refreshes still execute the ordered durable install and its recovery boundaries.
+pub(crate) fn observe(
+    root: &Path,
+    db: &AccountDb,
+    vault: &dyn custody::PrimaryVault,
+    id: &str,
+    authority: &CustodyAuthority,
+    now: u64,
+) -> Result<(), SdkError> {
+    if id != db.local_account_id {
+        return Err(pending());
+    }
+    match observation_is_current(root, db, vault, authority, now) {
+        Ok(true) => Ok(()),
+        Ok(false) => refresh(root, db, vault, id, authority, now),
+        Err(error) => {
+            super::lease_wake::wake(root, id);
+            Err(error)
+        }
+    }
+}
+
+fn observation_is_current(
+    root: &Path,
+    db: &AccountDb,
+    vault: &dyn custody::PrimaryVault,
+    authority: &CustodyAuthority,
+    now: u64,
+) -> Result<bool, SdkError> {
+    let generations = crate::bus::backup_jobs::generation_lock::GenerationLocks::for_root(root)?;
+    let _generation = generations.try_acquire(&db.local_account_id)?.ok_or_else(pending)?;
+    let _authority = activate::authority_lock(root, &db.local_account_id)?;
+    if db.authority_refresh_pending()? {
+        return Ok(false);
+    }
+    let account = custody::load_data_account(root, &db.local_account_id, now)?;
+    let owners = current_owners(root, db, &db.local_account_id, now)?;
+    if !unchanged_completed_authority(root, &account, &owners, authority, now)? {
+        return Ok(false);
+    }
+    account.validate_refresh_target(authority, now)?;
+    validate_source_receipt(root, db, &account, &owners)?;
+    let _ = selection(root, db)?;
+    let installed = owners.installed.as_ref().ok_or_else(pending)?;
+    if installed.full_transfer.is_some() {
+        custody::verify_generation_keys(installed, authority, vault, now)?;
+    } else {
+        custody::verify_pairing_local(installed, authority, vault, now)?;
+    }
+    Ok(true)
+}
+
 /// The caller has independently observed the native current target or its exact Publish ACK.
 /// Capture all source operands before any pending/file write. Expired source credentials are
 /// historical only; ordinary authorization is performed exclusively against the fresh target.
@@ -496,13 +549,6 @@ fn refresh_inner(
     if previous.is_none() {
         validate_source_receipt(root, db, &account, &owners)?;
     }
-    if previous.is_none()
-        && !db.authority_refresh_pending()?
-        && unchanged_completed_authority(root, &account, &owners, authority, vault, now)?
-    {
-        let _ = selection(root, db)?;
-        return Ok(());
-    }
     if drained.is_none() {
         super::lease_wake::wake(root, id);
     }
@@ -576,14 +622,13 @@ fn remember_head_layers(
     Ok(())
 }
 
-// Reobserving the installed head is a read, not another install generation. The caller
-// has validated the completed DB/generation receipt under the generation and authority locks.
+// A passive observation may be a no-op only for exact installed owners. The caller
+// still validates pins, the completed generation receipt, writer selection and actual keys.
 fn unchanged_completed_authority(
     root: &Path,
     account: &custody::BornAccount,
     owners: &Owners,
     authority: &CustodyAuthority,
-    vault: &dyn custody::PrimaryVault,
     now: u64,
 ) -> Result<bool, SdkError> {
     if owners.pending.is_some()
@@ -596,17 +641,10 @@ fn unchanged_completed_authority(
     }
     let Some(installed) = &owners.installed else { return Ok(false) };
     if installed.full_transfer.is_some() {
-        if !custody::matches_generation_install(account, installed)? {
-            return Ok(false);
-        }
-        custody::verify_generation_keys(installed, authority, vault, now)?;
+        custody::matches_generation_install(account, installed)
     } else {
-        if !custody::matches_install(account, installed)? {
-            return Ok(false);
-        }
-        custody::verify_pairing_local(installed, authority, vault, now)?;
+        custody::matches_install(account, installed)
     }
-    Ok(true)
 }
 
 fn refresh_source(previous: Option<&Handover>, owners: &Owners) -> Source {
