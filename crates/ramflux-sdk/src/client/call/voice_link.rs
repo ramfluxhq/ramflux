@@ -46,6 +46,7 @@ struct Session {
     epoch: u64,
     call_id: String,
     bump: bool,
+    failed: bool,
 }
 
 struct Inner {
@@ -96,11 +97,17 @@ impl VoiceHub {
     }
 
     pub(crate) fn transport(&self, call_id: &str) -> Result<VoiceTransport, SdkError> {
-        self.lock()
-            .sessions
-            .get(call_id)
-            .map(|session| session.transport.clone())
-            .ok_or_else(|| invalid("voice transport is not open"))
+        let guard = self.lock();
+        let session =
+            guard.sessions.get(call_id).ok_or_else(|| invalid("voice transport is not open"))?;
+        if session.failed {
+            return Err(invalid("voice epoch install failed; media requires a fresh call"));
+        }
+        Ok(session.transport.clone())
+    }
+
+    pub(crate) fn media_failed(&self, call_id: &str) -> bool {
+        self.lock().sessions.get(call_id).is_some_and(|session| session.failed)
     }
 
     pub(crate) fn take_transport(&self, call_id: &str) -> Result<VoiceTransport, SdkError> {
@@ -123,12 +130,12 @@ impl VoiceHub {
         ids
     }
 
-    fn calls_in(&self, group_id: &[u8]) -> Vec<(String, u64)> {
+    fn calls_in(&self, group_id: &[u8]) -> Vec<String> {
         self.lock()
             .sessions
             .values()
-            .filter(|session| session.group_id.as_slice() == group_id)
-            .map(|session| (session.call_id.clone(), session.epoch))
+            .filter(|session| !session.failed && session.group_id.as_slice() == group_id)
+            .map(|session| session.call_id.clone())
             .collect()
     }
 
@@ -145,33 +152,56 @@ impl VoiceHub {
         }
         let _ = guard.sessions.insert(
             call_id.to_owned(),
-            Session { transport, group_id, epoch, call_id: call_id.to_owned(), bump: false },
+            Session {
+                transport,
+                group_id,
+                epoch,
+                call_id: call_id.to_owned(),
+                bump: false,
+                failed: false,
+            },
         );
         Ok(())
     }
 
-    fn install_key(&self, call_id: &str, material: &CallMaterial) {
+    fn install_key(&self, call_id: &str, group_id: &[u8], keying: &CallKeying) {
         let mut guard = self.lock();
-        let Some(session) = guard.sessions.get_mut(call_id) else { return };
-        if session.transport.install_material(material).is_err() {
+        let Some(session) = guard.sessions.get(call_id) else { return };
+        if session.failed || keying.epoch <= session.epoch {
             return;
         }
-        session.epoch = material.epoch;
+        let installed = Self::reserve_send(&mut guard, call_id, group_id, keying).and_then(|()| {
+            let session = guard.sessions.get(call_id).ok_or_else(|| invalid("call not live"))?;
+            session.transport.install_material(&material_of(keying)).map_err(map_error)
+        });
+        let Some(session) = guard.sessions.get_mut(call_id) else { return };
+        if installed.is_err() {
+            Self::fail_session(session);
+            return;
+        }
+        session.epoch = keying.epoch;
         session.bump = true;
+    }
+
+    fn fail_key(&self, call_id: &str) {
+        if let Some(session) = self.lock().sessions.get_mut(call_id) {
+            Self::fail_session(session);
+        }
+    }
+
+    fn fail_session(session: &mut Session) {
+        session.failed = true;
+        session.transport.retire_media();
     }
 }
 
 impl EpochListener for VoiceHub {
     fn on_epoch(&self, group_id: &[u8], mls: &Mls<SqlMlsKv>) {
-        for (call_id, epoch) in self.calls_in(group_id) {
-            let Ok(keying) = mls.call_keying(group_id, &call_id) else { continue };
-            if keying.epoch == epoch {
-                continue;
+        for call_id in self.calls_in(group_id) {
+            match mls.call_keying(group_id, &call_id) {
+                Ok(keying) => self.install_key(&call_id, group_id, &keying),
+                Err(_) => self.fail_key(&call_id),
             }
-            if self.consume_send(&call_id, group_id, &keying).is_err() {
-                continue;
-            }
-            self.install_key(&call_id, &material_of(&keying));
         }
     }
 }
@@ -183,6 +213,15 @@ impl VoiceHub {
         group_id: &[u8],
         keying: &CallKeying,
     ) -> Result<(), SdkError> {
+        Self::reserve_send(&mut self.lock(), call_id, group_id, keying)
+    }
+
+    fn reserve_send(
+        guard: &mut Inner,
+        call_id: &str,
+        group_id: &[u8],
+        keying: &CallKeying,
+    ) -> Result<(), SdkError> {
         let tuple = UsedSend {
             call_id: call_id.to_owned(),
             group_id: group_id.to_vec(),
@@ -190,7 +229,6 @@ impl VoiceHub {
             leaf: keying.own_leaf,
             stream: 0,
         };
-        let mut guard = self.lock();
         if guard.used.contains(&tuple) {
             return Err(refused("key_used"));
         }
@@ -272,6 +310,9 @@ pub(crate) fn prepare(account: &LocalBusAccountState, id: &str) -> Result<Work, 
         return Ok(Work::Idle);
     }
     let hub = &account.client.voice;
+    if hub.media_failed(id) {
+        return Ok(Work::Idle);
+    }
     let open = hub.lock().sessions.contains_key(id);
     let caller = call.local == call.caller;
     let mut inbox = hub.lock().inbox.remove(id).unwrap_or_default();
