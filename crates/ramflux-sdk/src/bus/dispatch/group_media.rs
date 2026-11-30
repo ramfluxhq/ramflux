@@ -20,7 +20,7 @@ pub(super) async fn send(
     request: &LocalBusFrame,
     now: u64,
 ) -> Result<Value, SdkError> {
-    let error = match drive(account, request, now).await {
+    let error = match Box::pin(drive(account, request, now)).await {
         Ok(body) => return Ok(body),
         Err(error) => error,
     };
@@ -124,7 +124,7 @@ async fn drive(
     }
     let rows = upload(account, &job, rows, &mut calls).await?;
 
-    publish(account, request, &job, &mut record, &rows, &mut calls).await
+    Box::pin(publish(account, request, &job, &mut record, &rows, &mut calls)).await
 }
 
 async fn publish(

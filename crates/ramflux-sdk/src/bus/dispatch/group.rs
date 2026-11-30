@@ -50,7 +50,7 @@ async fn drive(
         tracing::warn!(%error, "group attachment cleanup deferred");
     }
     if super::super::publication_wait::carries_group_media(request) {
-        return super::group_media::send(account, request, now_ms).await;
+        return Box::pin(super::group_media::send(account, request, now_ms)).await;
     }
     if request.method == "group.history" {
         let mut slot = None;

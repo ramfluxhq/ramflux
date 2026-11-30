@@ -281,17 +281,7 @@ impl GroupEngine<'_> {
         now_ms: u64,
     ) -> Result<(), SdkError> {
         let store = self.store_handle()?;
-        let mut caught_up_before = Vec::new();
-        for id in store.index_ids()? {
-            if let Some(group) = store.group(&id)?
-                && group.member
-                && !group.removed
-                && group.dissolved_seq.is_none()
-                && group.applied_seq == group.log_seq
-            {
-                caught_up_before.push((id, group.applied_seq));
-            }
-        }
+        let caught_up_before = caught_up_groups(&store)?;
         self.poll_welcomes(&store, &mut ids, now_ms).await?;
         // Poll open groups for log growth, including ordinary role entries.
         let opened =
@@ -384,4 +374,19 @@ impl GroupEngine<'_> {
         }
         Ok(())
     }
+}
+
+fn caught_up_groups(store: &Store) -> Result<Vec<([u8; 32], u64)>, SdkError> {
+    let mut caught_up_before = Vec::new();
+    for id in store.index_ids()? {
+        if let Some(group) = store.group(&id)?
+            && group.member
+            && !group.removed
+            && group.dissolved_seq.is_none()
+            && group.applied_seq == group.log_seq
+        {
+            caught_up_before.push((id, group.applied_seq));
+        }
+    }
+    Ok(caught_up_before)
 }
