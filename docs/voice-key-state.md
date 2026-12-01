@@ -9,7 +9,8 @@ rf --socket "$SOCKET" debug call --account "$ACCOUNT" key-state --call "$CALL_ID
 
 This sends `debug.call.key_state` with `{"call_id":"..."}` under that account.
 The reply contains `call_id`, `epoch`, `kids_send`, `kids_recv`, `base_key_b3`
-and `media_generation`. The numeric fields and KIDs are JSON integers.
+and `media_generation`, plus `signaling_generation` for the current SDP/ICE
+round. The numeric fields and KIDs are JSON integers.
 `base_key_b3` is 16 lowercase hex characters: the first eight bytes of
 BLAKE3 over the 32-byte base key used for that transport installation.
 No base key, derived key, salt or nonce counter is returned.
@@ -30,10 +31,12 @@ expires elapsed grace entries even if no packet has arrived. Therefore the
 receive list may shrink between reads without a new epoch or generation.
 Unknown KIDs are dropped and counted; the snapshot does not trigger catch-up.
 
-`media_generation` also serves the existing ICE restart signaling path; it is
-not an independent cryptographic install counter. It includes installations
-recorded by the commit hook but not
-yet drained into the public call row. It does not advance just because this
+`media_generation` counts accepted ICE restarts as well as key installations;
+it is not an independent cryptographic install counter. It includes installations
+recorded by the commit hook but not yet drained into the public call row.
+`signaling_generation` labels signed SDP/ICE controls and advances only on an
+accepted restart. A committed MLS update does not advance that signaling round.
+See [signaling generations](call-signaling-generations.md) for admission rules. It does not advance just because this
 method was read. Compare each endpoint's generation with its own baseline;
 the numeric generation need not match across endpoints. Ordinary `rf call`
 replies already print the public `media_generation` field unchanged.

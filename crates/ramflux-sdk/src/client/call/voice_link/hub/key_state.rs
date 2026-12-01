@@ -46,5 +46,6 @@ pub(crate) fn read(client: &RamfluxClient, call_id: &str) -> Result<Value, SdkEr
         "kids_recv": installed.kids_recv,
         "base_key_b3": crate::client::contact::bytes_to_hex(&session.base_key_b3),
         "media_generation": call.row.media_generation.saturating_add(session.bumps),
+        "signaling_generation": call.signaling_generation,
     }))
 }
