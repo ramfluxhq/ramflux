@@ -49,6 +49,16 @@ impl Verdict {
     }
 }
 
+/// Outcome of one admission, with the counters that were compared (for the block log line).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Admission {
+    pub(crate) verdict: Verdict,
+    /// Consecutive agent-triggered forwards for the pair in this conversation.
+    pub(crate) hops: u32,
+    /// Forwards for the pair inside the rate window.
+    pub(crate) window: usize,
+}
+
 struct Entry {
     conversation: String,
     pair: (String, String),
@@ -79,7 +89,7 @@ impl LoopGuard {
         author: &str,
         message_id: &str,
         now_ms: u64,
-    ) -> Verdict {
+    ) -> Admission {
         let pair = if own <= author {
             (own.to_owned(), author.to_owned())
         } else {
@@ -112,24 +122,31 @@ impl LoopGuard {
             });
             self.entries.len() - 1
         };
-        let Some(entry) = self.entries.get_mut(index) else { return Verdict::HopLimit };
+        let Some(entry) = self.entries.get_mut(index) else {
+            return Admission { verdict: Verdict::HopLimit, hops: 0, window: 0 };
+        };
         entry.last_used_ms = now_ms;
         if entry.last_message == message_id {
-            return Verdict::Forward;
+            return Admission {
+                verdict: Verdict::Forward,
+                hops: entry.hops,
+                window: entry.forwards.len(),
+            };
         }
         while entry.forwards.front().is_some_and(|at| now_ms.saturating_sub(*at) >= RATE_WINDOW_MS)
         {
             entry.forwards.pop_front();
         }
-        if entry.hops >= MAX_HOPS {
-            return Verdict::HopLimit;
-        }
-        if entry.forwards.len() >= MAX_PER_WINDOW {
-            return Verdict::RateLimit;
-        }
-        entry.hops += 1;
-        entry.forwards.push_back(now_ms);
-        message_id.clone_into(&mut entry.last_message);
-        Verdict::Forward
+        let verdict = if entry.hops >= MAX_HOPS {
+            Verdict::HopLimit
+        } else if entry.forwards.len() >= MAX_PER_WINDOW {
+            Verdict::RateLimit
+        } else {
+            entry.hops += 1;
+            entry.forwards.push_back(now_ms);
+            message_id.clone_into(&mut entry.last_message);
+            Verdict::Forward
+        };
+        Admission { verdict, hops: entry.hops, window: entry.forwards.len() }
     }
 }

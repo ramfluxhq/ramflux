@@ -399,17 +399,25 @@ impl<E: EngineProvider> AgentHost<E> {
             }
             AuthorKind::Unknown => Ok(true),
             AuthorKind::Agent => {
-                let verdict = self.loop_guard.admit(
+                let admission = self.loop_guard.admit(
                     inbound.conversation_id,
                     inbound.own_anchor,
                     author,
                     inbound.message_id,
                     inbound.now_ms,
                 );
-                if verdict == Verdict::Forward {
+                if admission.verdict == Verdict::Forward {
                     return Ok(true);
                 }
-                eprintln!("agent host loop guard blocked a group forward: {}", verdict.reason());
+                eprintln!(
+                    "agent host loop_guard blocked a group forward: reason={} conversation={} own_anchor={} peer_anchor={} hops={} window={}",
+                    admission.verdict.reason(),
+                    inbound.conversation_id,
+                    inbound.own_anchor,
+                    author,
+                    admission.hops,
+                    admission.window,
+                );
                 Ok(false)
             }
         }
@@ -429,7 +437,16 @@ impl<E: EngineProvider> AgentHost<E> {
         let count = self.member_count(bus, conversation).await?;
         let title = conversation["title"].as_str().filter(|title| !title.is_empty());
         let wire_kind = if conversation["group_id"].is_string() { "group" } else { "dm" };
-        let wire_mentioned = if wire_kind == "group" { true } else { mentioned };
+        let wire_mentioned = if wire_kind == "group" {
+            let anchor = participant::self_anchor(bus, &self.state).await?;
+            crate::bridge::map_in::group_forward(
+                mentioned,
+                crate::bridge::map_in::reply_author(message),
+                &anchor,
+            )
+        } else {
+            mentioned
+        };
         let chat = crate::bridge::map_in::chat_body(
             wire_kind,
             conversation_id,
