@@ -553,6 +553,14 @@ impl AccountActor {
         self.sender.same_channel(&other.sender)
     }
 
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+    /// Open, with a connection that has not reached `Live` yet.
+    pub(super) fn awaiting_live_networking(&self) -> bool {
+        self.readers
+            .lock()
+            .is_ok_and(|readers| readers.as_ref().is_some_and(AccountReaders::networking_not_live))
+    }
+
     pub(super) fn is_open(&self) -> bool {
         self.readers.lock().is_ok_and(|readers| readers.is_some())
     }

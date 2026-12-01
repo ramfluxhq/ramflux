@@ -108,7 +108,12 @@ impl Supervisor {
                 return;
             }
             // Lock/retire/shutdown may have run while the removed children were being reaped.
-            let desired = self.agent_host_candidates();
+            let mut desired = self.agent_host_candidates();
+            // Eligibility above keeps running hosts through a network blip (prune uses it). A
+            // host is only started or restarted once its account connection is live: the host's
+            // first identity check reads a not-yet-live connection as revoked authority. Hosts
+            // skipped here are retried by the next maintenance tick; none is stopped.
+            desired.retain(|launch| !self.agent_awaits_live_networking(&launch.account));
             let Some(settings) = self.agent_host_settings.borrow().clone() else { return };
             let children = self.agent_hosts.borrow_mut().maintain(
                 desired,
@@ -195,6 +200,11 @@ impl Supervisor {
             owner,
             name: crate::prx_owner::name_from_anchor(anchor)?.as_str().to_owned(),
         }))
+    }
+
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+    fn agent_awaits_live_networking(&self, id: &str) -> bool {
+        self.accounts.borrow().get(id).is_some_and(super::AccountActor::awaiting_live_networking)
     }
 
     #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
