@@ -251,10 +251,15 @@ mod tests {
 
         put(&db, RATCHET, KEY, b"v2")?;
         assert_eq!(masked(&db)?, base, "test: the canonical ratchet value is masked");
-        assert_ne!(
+        let unnamed = db.test_table_fingerprints_masking_ratchet(&[], b"no-such-group")?;
+        assert_eq!(
             db.test_table_fingerprints(&[])?,
-            db.test_table_fingerprints_masking_ratchet(&[], b"no-such-group")?,
+            unnamed,
             "test: a key that names no row masks nothing"
+        );
+        assert_ne!(
+            base, unnamed,
+            "test: a key that names no row leaves the canonical value hashed"
         );
 
         let probes: [(&str, &str, &[u8]); 3] = [
