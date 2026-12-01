@@ -14,13 +14,19 @@ send-key tuple. Duplicate or older epoch notices do not reset a live sender's
 counter or retire a successfully installed newer epoch.
 
 The source is the conversation's current MLS group, not a retained read-only
-group. After a durable switch, removal or loss of that binding, the SDK fails
-starting slots and retires active transports before returning from the committed
-write. Late setup completion cannot publish an invalidated slot.
-Keeping an old group readable for message history does not authorize its keys
-for continued media. Conversation-state-only writes use the same outer-commit
-notification as key writes. Captured previews and an intentionally rolled-back
-outer transaction do not publish a source change. A failed or uncertain write
-uses the retirement rule above. A retired transport is not revived by later
-group or epoch updates. End the call and start a fresh call; automatic media recovery
-across a group replacement is a separate capability.
+group. A durable switch, removal or loss immediately retires the old transport;
+late setup completion cannot publish an invalidated ticket. Conversation-state
+writes use the same outer-commit notification as key writes. Captured previews
+and rolled-back transactions do not publish a source change.
+
+An explicit current-group replacement has a separate recovery path: the same
+live call may reserve fresh material from a different current group containing
+the selected peer, then create a fresh transport through the signed next-round
+handshake. The owned audio session holds while that happens. Old transport clones
+stay retired. Only receive keys and their replay state may move for the specified
+ten-second/first-new-packet grace; no old exporter or sender is a fallback. See
+[group replacement recovery](voice-group-recovery.md).
+
+Cryptographic, installation, account-worker, uncertain-write and startup failures
+keep the permanent failure rule above. A later ordinary epoch notification does
+not revive those sessions. Used send tuples are never released by recovery.

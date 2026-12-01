@@ -91,6 +91,7 @@ struct Running {
     host: HostAudio,
     last: InProcessMediaStatus,
     transport: Option<VoiceTransport>,
+    replacement_audio: Option<bool>,
     video: VecDeque<AccessUnit>,
 }
 
@@ -184,6 +185,7 @@ impl OwnedMedia {
                 host: HostAudio::default(),
                 last: status,
                 transport: None,
+                replacement_audio: None,
                 video: VecDeque::new(),
             }),
             journal: Mutex::new(None),
@@ -238,16 +240,49 @@ impl OwnedMedia {
     /// Attach the negotiated peer connection and start the PCM pump.
     pub(crate) fn attach_transport(&self, transport: VoiceTransport) {
         let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        if running.gate.retired {
+            return;
+        }
+        let changed = running.transport.as_ref().is_some_and(|old| !old.same_instance(&transport));
+        if changed {
+            self.hold_replacement_locked(&mut running);
+        }
         transport.set_muted(running.host.muted);
         running.transport = Some(transport.clone());
+        if changed
+            && let Some(pump) = self.pump.lock().unwrap_or_else(PoisonError::into_inner).take()
+        {
+            let _ = pump.cancel.send(true);
+            pump.task.abort();
+        }
         drop(running);
         self.ensure_pump(transport);
+    }
+
+    fn hold_replacement(&self) {
+        let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        self.hold_replacement_locked(&mut running);
+    }
+
+    fn hold_replacement_locked(&self, running: &mut Running) {
+        if running.gate.retired {
+            return;
+        }
+        if running.replacement_audio.is_none() {
+            running.replacement_audio = Some(running.gate.audio_active);
+            let _ = pcm_bridge::hold_transport(self.token, running.gate.generation);
+        }
+        running.gate.audio_active = false;
+        running.gate.reason = Some(GateReason::ResyncRequired);
     }
 
     pub(crate) fn rotate_io(&self) {
         let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
         running.gate.generation = running.gate.generation.saturating_add(1);
         running.gate.audio_active = false;
+        if running.replacement_audio.is_some() {
+            running.replacement_audio = Some(false);
+        }
         let generation = running.gate.generation;
         let open = running.gate.reason.is_none();
         drop(running);
@@ -277,6 +312,7 @@ impl OwnedMedia {
             fill_counters(&mut running.host, counters);
         }
         running.transport = None;
+        running.replacement_audio = None;
         running.gate.reason = Some(reason);
         running.gate.audio_active = false;
         running.gate.retired = true;
@@ -528,6 +564,9 @@ impl RamfluxClient {
                 return Err(SdkError::LocalBusPermissionDenied);
             }
             running.gate.audio_active = active;
+            if !active && running.replacement_audio.is_some() {
+                running.replacement_audio = Some(false);
+            }
             if active {
                 running.gate.reason = None;
             } else if running.gate.reason.is_none() {
@@ -655,6 +694,10 @@ impl RamfluxClient {
             owned.stop(GateReason::ResyncRequired);
             return;
         }
+        if self.voice.recovering(&owned.receipt.call_id) {
+            owned.hold_replacement();
+            return;
+        }
         let reason = if let Some(reason) = authority_hold {
             Some(reason)
         } else if call.gateway_generation.is_none()
@@ -673,6 +716,9 @@ impl RamfluxClient {
             None
         };
         let mut running = owned.running.lock().unwrap_or_else(PoisonError::into_inner);
+        if reason.is_none() {
+            self.restore_replacement_audio(owned, &mut running);
+        }
         if let Some(reason) = reason {
             if running.gate.reason != Some(reason) {
                 running.gate.audio_active = false;
@@ -688,5 +734,18 @@ impl RamfluxClient {
             running.last.receipt.resolution_generation.clone_from(generation);
         }
         owned.sync_pcm(&running);
+    }
+
+    fn restore_replacement_audio(&self, owned: &OwnedMedia, running: &mut Running) {
+        if running.gate.retired {
+            return;
+        }
+        let fresh = self.voice.transport(&owned.receipt.call_id).ok();
+        let installed = fresh.as_ref().is_some_and(|fresh| {
+            running.transport.as_ref().is_some_and(|current| current.same_instance(fresh))
+        });
+        if installed && let Some(active) = running.replacement_audio.take() {
+            running.gate.audio_active = active;
+        }
     }
 }

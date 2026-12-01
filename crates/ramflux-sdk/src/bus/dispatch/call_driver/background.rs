@@ -89,17 +89,7 @@ pub(crate) async fn pass(context: SessionContext, writer: Writer) -> Result<bool
             Err(error) => {
                 tracing::debug!(%error, "voice ice deferred");
                 let voice_id = id.clone();
-                let _ = writer
-                    .apply(move |account| {
-                        if let Some(call) = account.client.voice_calls.get_mut(&voice_id) {
-                            call.relay_unavailable(
-                                VoiceCallFailureReason::RelayUnavailable,
-                                now_unix_timestamp(),
-                            )?;
-                        }
-                        Ok(())
-                    })
-                    .await;
+                let _ = writer.apply(move |account| refuse_ice(account, &voice_id, &work)).await;
                 continue;
             }
         };
@@ -138,6 +128,21 @@ pub(crate) async fn pass(context: SessionContext, writer: Writer) -> Result<bool
         .await?;
     Ok(active)
 }
+fn refuse_ice(
+    account: &mut LocalBusAccountState,
+    id: &str,
+    work: &crate::client::call::voice_link::Work,
+) -> Result<(), SdkError> {
+    if let Err(error) = crate::client::call::voice_link::validate_work(&account.client, id, work) {
+        tracing::debug!(%error, "voice ICE failure publication refused");
+        return Ok(());
+    }
+    let Some(call) = account.client.voice_calls.get(id) else { return Ok(()) };
+    let mut next = call.clone();
+    next.relay_unavailable(VoiceCallFailureReason::RelayUnavailable, now_unix_timestamp())?;
+    install(account, next)
+}
+
 async fn ice_config(
     context: &SessionContext,
     writer: &Writer,

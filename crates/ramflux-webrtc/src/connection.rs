@@ -285,6 +285,31 @@ impl VoiceTransport {
         Ok(())
     }
 
+    /// Whether these handles own the same peer connection and crypto state.
+    #[must_use]
+    pub fn same_instance(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    /// Take the last receive epoch after retirement, retaining its replay window for grace.
+    /// # Errors
+    /// Refuses a live transport or an unavailable crypto lock.
+    pub fn take_receive_grace(&self) -> Result<crate::ReceiveGrace, Error> {
+        if !*self.inner.cancel.borrow() {
+            return Err(Error::rejected("transport is not retired"));
+        }
+        lock(&self.inner.crypto)?.take_receive_grace()
+    }
+
+    /// Adopt receive-only grace without changing this transport's sender or current keys.
+    /// # Errors
+    /// Refuses retired media or an unavailable crypto lock.
+    pub fn install_receive_grace(&self, previous: crate::ReceiveGrace) -> Result<(), Error> {
+        let mut crypto = lock(&self.inner.crypto)?;
+        self.ensure_media_active()?;
+        crypto.install_receive_grace(previous)
+    }
+
     /// Snapshots the installed epoch and live key identifiers under the crypto lock.
     /// This does not derive keys, reset counters or reveal key material.
     ///

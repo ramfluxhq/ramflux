@@ -294,7 +294,11 @@ impl RamfluxClient {
             let mut next = old.clone();
             next.apply(c, now)?;
             if signaling_admitted {
-                self.voice.remember(&c.call_id, &c.body);
+                self.voice.remember(
+                    &c.call_id,
+                    &c.body,
+                    &crate::mls::SqlMlsKv::new(self.account_db()?.mls_kv()),
+                )?;
             }
             Ok(next)
         } else {
@@ -367,7 +371,11 @@ impl RamfluxClient {
         if next.apply(control, now).is_err() || next.row == before {
             return Ok(true);
         }
-        self.voice.remember(&control.call_id, &control.body);
+        self.voice.remember(
+            &control.call_id,
+            &control.body,
+            &crate::mls::SqlMlsKv::new(self.account_db()?.mls_kv()),
+        )?;
         self.account_db()?.join_write(|| self.persist_live_call(&next))?;
         self.voice_transition.replace(Some((transition_key(body), Box::new(next))));
         Ok(true)

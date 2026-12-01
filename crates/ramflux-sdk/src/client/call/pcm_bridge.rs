@@ -411,12 +411,25 @@ pub(crate) fn push_render(token: u64, frame: &[i16]) -> bool {
 /// `open` is stored last. Returns `false` at the deadline with the gate closed; activation
 /// stays refused until a later call completes the fence.
 pub(crate) fn set_generation(token: u64, generation: u64, open: bool) -> bool {
+    update_generation(token, generation, open, false)
+}
+
+/// Close admission and fence queued frames while retaining the host callback generation.
+pub(crate) fn hold_transport(token: u64, generation: u64) -> bool {
+    update_generation(token, generation, false, true)
+}
+
+fn update_generation(token: u64, generation: u64, open: bool, force: bool) -> bool {
     let _control = control();
     // A retired (unpublished) slot stays closed: only a live session's gate can move.
     if !SLOT.published.load(Ordering::SeqCst) || SLOT.token.load(Ordering::SeqCst) != token {
         return false;
     }
-    if SLOT.fenced.load(Ordering::SeqCst) == generation
+    if force && SLOT.generation.load(Ordering::SeqCst) != generation {
+        return false;
+    }
+    if !force
+        && SLOT.fenced.load(Ordering::SeqCst) == generation
         && SLOT.generation.load(Ordering::SeqCst) == generation
     {
         SLOT.open.store(open, Ordering::SeqCst);
@@ -424,6 +437,8 @@ pub(crate) fn set_generation(token: u64, generation: u64, open: bool) -> bool {
     }
     SLOT.generation.store(generation, Ordering::SeqCst);
     SLOT.open.store(false, Ordering::SeqCst);
+    // A timed-out forced fence must not take the unchanged-generation fast path later.
+    SLOT.fenced.store(0, Ordering::SeqCst);
     let started = Instant::now();
     while SLOT.guards.load(Ordering::SeqCst) != 0 {
         if started.elapsed() >= DRAIN_DEADLINE {
