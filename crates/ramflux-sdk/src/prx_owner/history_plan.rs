@@ -35,6 +35,10 @@ pub(super) fn require_capabilities(caps: &Capabilities) -> Result<(), PrxError> 
 }
 
 impl Plan {
+    pub(super) fn outcomes(&self) -> impl Iterator<Item = (&str, bool)> {
+        self.scopes.iter().map(|scope| (scope.agent.as_str(), scope.receipt.is_some()))
+    }
+
     pub(super) async fn create(
         prx: &PrxClient,
         caps: &Capabilities,

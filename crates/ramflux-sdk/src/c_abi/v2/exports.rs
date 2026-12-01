@@ -236,6 +236,9 @@ pub extern "C" fn ramflux_v2_negotiate(
         if major != 2 || min_minor > ABI_V2_MINOR {
             return Err(CAbiError::new(RamfluxErrorCode::UnsupportedVersion, "unsupported ABI"));
         }
+        let policy = super::method_policy::manifest();
+        let policy_bytes =
+            ramflux_protocol::canonical_json_bytes(&policy).map_err(|_| internal())?;
         super::buffer::write_json_buffer(
             out,
             &json!({
@@ -245,7 +248,9 @@ pub extern "C" fn ramflux_v2_negotiate(
                 "max_frame_bytes":MAX_FRAME_BYTES,"max_operations":MAX_OPERATIONS,
                 "max_events":state::MAX_EVENTS,"max_event_bytes":state::MAX_EVENT_BYTES,
                 "methods":crate::bus::inprocess::method_names().into_iter().filter(|name| super::method_policy::allowed(name)).collect::<Vec<_>>(),
-            "method_policy":super::method_policy::manifest(),
+            "method_policy":policy,
+                "method_event_manifest_blake3":blake3::hash(&policy_bytes).to_hex().to_string(),
+                "events":super::method_policy::events(),
                 "card_runtime":super::card::metadata(),
                 "voice_media":super::media::voice_media_capability(),
             }),

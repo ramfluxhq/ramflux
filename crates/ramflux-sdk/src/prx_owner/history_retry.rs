@@ -15,6 +15,9 @@ use std::time::Duration;
 #[path = "history_plan.rs"]
 mod plan;
 use plan::Plan;
+#[path = "history_events.rs"]
+mod events;
+use events::journal_events;
 
 const KIND: &str = "prx.history.erase";
 const MAX_ATTEMPTS: u8 = 8;
@@ -24,6 +27,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 #[serde(deny_unknown_fields)]
 struct Progress {
     conversation_id: String,
+    cycle: u64,
     pending: bool,
     attempts: u8,
     next_at: i64,
@@ -41,6 +45,7 @@ fn decode_record(value: Value) -> Result<Progress, SdkError> {
     let record: Progress = serde_json::from_value(value)?;
     if record.conversation_id.is_empty()
         || record.conversation_id.len() > 512
+        || record.cycle == 0
         || record.attempts > MAX_ATTEMPTS
         || record.receipt.as_ref().is_some_and(|receipt| !receipt.is_array())
         || (record.plan.is_some() && record.receipt.is_some())
@@ -55,8 +60,11 @@ fn save(db: &AccountDb, key: &str, record: &Progress) -> Result<(), SdkError> {
     if serde_json::to_vec(&value)?.len() > 1 << 20 {
         return Err(SdkError::PrxCall("prx_rejected"));
     }
-    db.complete_operation(key, &value)?;
-    Ok(())
+    db.join_write(|| {
+        db.complete_operation(key, &value)?;
+        journal_events(db, key, record)
+    })?;
+    crate::bus::retain_events(db)
 }
 
 fn enqueue(db: &AccountDb, conversation: &str) -> Result<(String, Progress), SdkError> {
@@ -75,6 +83,7 @@ fn enqueue(db: &AccountDb, conversation: &str) -> Result<(String, Progress), Sdk
             }
             // A later explicit delete may try again after a prior best-effort refusal.
             // A daemon restart never resets a pending job's attempt budget.
+            record.cycle = record.cycle.checked_add(1).ok_or(SdkError::PrxCall("prx_rejected"))?;
             record.pending = true;
             record.attempts = 0;
             record.next_at = crate::time::now_unix_timestamp();
@@ -83,6 +92,7 @@ fn enqueue(db: &AccountDb, conversation: &str) -> Result<(String, Progress), Sdk
         }
         let record = Progress {
             conversation_id: conversation.into(),
+            cycle: 1,
             pending: true,
             attempts: 0,
             next_at: crate::time::now_unix_timestamp(),
@@ -149,6 +159,7 @@ async fn attempt(
         return Ok(());
     }
     if let Some(receipt) = record.plan.as_ref().and_then(Plan::receipt) {
+        save(db, key, record)?;
         record.receipt = Some(receipt);
         record.plan = None;
         save(db, key, record)?;
