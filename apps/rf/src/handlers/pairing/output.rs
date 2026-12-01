@@ -149,9 +149,6 @@ fn http_status(message: &str) -> Option<u16> {
     digits.parse::<u16>().ok().filter(|status| (100..=599).contains(status))
 }
 pub(super) fn failure(error: RfError) -> RfError {
-    if matches!(error, RfError::PairingMessage(_)) {
-        return error;
-    }
     if !matches!(error, RfError::PairingExit { .. }) {
         eprintln!("Pairing error: {}", class(&error));
     }
