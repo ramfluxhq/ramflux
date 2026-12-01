@@ -22,7 +22,6 @@ struct Rig {
     peer_root: String,
     message: String,
     wire: String,
-    sibling: String,
 }
 async fn rig() -> Case<Rig> {
     let mut fixture = Box::pin(Fixture::new("courier-receipt-independence")).await?;
@@ -53,7 +52,6 @@ async fn rig() -> Case<Rig> {
         .ok_or("later direct route")?
         .0
         .message_id;
-    let sibling = fixture.sibling.client.owned_device_identity()?.device_id().to_owned();
     let peer_root = fixture.peer.client.owned_device_identity()?.root_commitment().to_owned();
     let reader = fixture.source.client.account_db()?.open_reader()?;
     let gateway = Arc::clone(&fixture.gateway);
@@ -70,7 +68,6 @@ async fn rig() -> Case<Rig> {
         peer_root,
         message: route.message_id,
         wire,
-        sibling,
     })
 }
 async fn send(started: &Started, peer: &str, id: &str) -> Case<String> {
@@ -94,43 +91,34 @@ fn receipt(reader: &AccountDb, wire: &str) -> Case<Option<(String, Value)>> {
     }
     Ok(None)
 }
-fn pending_summary(reader: &AccountDb) -> Case<Vec<Value>> {
-    reader.actor_state_keys("own-history/pending/")?.into_iter().take(8).map(|key| {
-        let row = reader.load_actor_state::<Value>(&key)?.ok_or("pending work")?;
-        Ok(json!({"owner":row["owner"],"target":row["target"],"sealed":!row["envelope"].is_null(),"attempts":row["attempts"]}))
-    }).collect()
-}
-async fn progress(rig: &Rig, outgoing: &str) -> Case {
+/// Own-authored sends no longer ride a separate own-device copy courier: the sibling is a leaf of
+/// the same DM group, so one submitted application message reaches it (option A, `10889fd25`).
+/// The independence evidence is therefore that the outgoing message itself reaches the gateway
+/// while the receipt's network phase is held.
+async fn progress(rig: &Rig, baseline: usize) -> Case {
+    let peer_target = ramflux_protocol::qualified_device_id(&rig.peer_root, "device-peer")?;
     let snapshot = || -> Case<(usize, bool, bool)> {
-        let acked = rig.gateway.lock().map_err(|_| "gateway")?.acked.len();
-        let mut copied = false;
-        for key in rig.reader.actor_state_keys("own-history/staged/")? {
-            let encoded = key.strip_prefix("own-history/staged/").ok_or("staged prefix")?;
-            let (_, target, _, owner, _): (
-                ramflux_protocol::message::QualifiedDevice,
-                ramflux_protocol::message::QualifiedDevice,
-                String,
-                Vec<u8>,
-                Vec<u8>,
-            ) = serde_json::from_slice(&ramflux_protocol::decode_base64url(encoded)?)?;
-            if target.device_id == rig.sibling
-                && ramflux_protocol::encode_base64url(owner) == outgoing
-            {
-                let staging: String = rig.reader.load_actor_state(&key)?.ok_or("staged binding")?;
-                copied =
-                    !rig.reader.actor_state_exists(&format!("own-history/pending/{staging}"))?;
-            }
-        }
+        let (acked, submitted) = {
+            let gateway = rig.gateway.lock().map_err(|_| "gateway")?;
+            (
+                gateway.acked.len(),
+                gateway
+                    .sent
+                    .iter()
+                    .skip(baseline)
+                    .any(|sent| sent.target_delivery_id == peer_target),
+            )
+        };
         let stored = rig
             .reader
             .direct_message_by_id(&rig.later_message)?
             .is_some_and(|message| !message.deleted);
-        Ok((acked, copied, stored))
+        Ok((acked, submitted, stored))
     };
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let (acked, copied, stored) = snapshot()?;
-            if acked >= 3 && copied && stored {
+            let (acked, submitted, stored) = snapshot()?;
+            if acked >= 3 && submitted && stored {
                 return Ok::<_, Box<dyn std::error::Error>>(());
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -140,11 +128,8 @@ async fn progress(rig: &Rig, outgoing: &str) -> Case {
     .map_err(|_| {
         snapshot().map_or_else(
             |error| format!("progress: {error}"),
-            |(acked, copied, stored)| {
-                format!("progress: acked={acked} copied={copied} stored={stored}; outgoing={outgoing}; staged={:?}; pending={:?}; captures={:?}",
-                    rig.reader.actor_state_keys("own-history/staged/"),
-                    pending_summary(&rig.reader),
-                    rig.reader.actor_state_keys("own-history/capture/"))
+            |(acked, submitted, stored)| {
+                format!("progress: acked={acked} submitted={submitted} stored={stored}")
             },
         )
     })?
@@ -204,8 +189,9 @@ async fn case(erase: bool) -> Case {
     }
     initial_control.release.notify_one();
     controls(&rig.started.actor).await?;
-    let outgoing = send(&rig.started, &rig.peer_root, &format!("{}-outgoing", rig.wire)).await?;
-    progress(&rig, &outgoing).await?;
+    let baseline = rig.gateway.lock().map_err(|_| "gateway")?.sent.len();
+    send(&rig.started, &rig.peer_root, &format!("{}-outgoing", rig.wire)).await?;
+    progress(&rig, baseline).await?;
     assert!(!rig.hook.has_applied(), "receipt must remain held while other work completes");
     if erase {
         rig.started.actor.request(command("message.delete",json!({

@@ -150,6 +150,39 @@ fn holds_bytes(haystack: &[u8], needle: &[u8; 32]) -> bool {
     haystack.windows(needle.len()).any(|window| window == needle)
 }
 
+/// Exact-bytes secrets of the DM group's current epoch: the stored `EpochSecrets` row (it holds the
+/// exporter and encryption secrets, scanned with the same window rule as the message ratchet) and
+/// values the group exports from its current exporter secret. An export is exactly the bytes a
+/// leaking history page would have to carry to expose the exporter secret's output.
+fn current_epoch_secrets(
+    local: &RamfluxClient,
+    remote: &RamfluxClient,
+) -> TestResult<Vec<[u8; 32]>> {
+    use crate::mls::order::{ConvStore, Scope};
+    use ramflux_mls::MlsKv as _;
+    const MAX_ROW_BYTES: usize = 1 << 20;
+    let remote_anchor = remote.own_account_anchor()?;
+    let scope = Scope::dm(&local.own_account_anchor()?, &remote_anchor)?;
+    let kv = crate::mls::SqlMlsKv::new(local.account_db()?.mls_kv());
+    let state = ConvStore::new(&kv).get(&scope.conversation_id)?.ok_or("established DM group")?;
+    let key = ramflux_mls::message_secrets_row_key(&state.group_id)?;
+    let row = kv.get("EpochSecrets", &key)?.ok_or("stored EpochSecrets row")?;
+    let row = row.get(..row.len().min(MAX_ROW_BYTES)).ok_or("bounded epoch row")?;
+    let mut secrets = Vec::new();
+    for window in row.windows(32) {
+        let distinct = window.iter().collect::<std::collections::BTreeSet<_>>().len();
+        if distinct >= 8 && !window.iter().all(u8::is_ascii_graphic) {
+            secrets.push(<[u8; 32]>::try_from(window).map_err(|_| "epoch window width")?);
+        }
+    }
+    let runtime = crate::mls::MlsRuntime::open_for(local, &[remote_anchor.as_str()])?;
+    for label in ["ramflux history guard exporter a", "ramflux history guard exporter b"] {
+        let exported = runtime.mls().export(&state.group_id, label, b"history", 32)?;
+        secrets.push(<[u8; 32]>::try_from(exported.as_slice()).map_err(|_| "exporter width")?);
+    }
+    Ok(secrets)
+}
+
 /// Rule 14: live ratchet secrets are never part of an own-device history export. The page is
 /// built from a real first-hand receive, so the store holds the live MLS ratchet for that peer.
 #[tokio::test]
@@ -167,6 +200,13 @@ async fn history_export_never_contains_live_pair_secrets() -> TestResult {
         "the receive must leave a live MLS ratchet holding secret material: {}",
         secrets.len()
     );
+    let epoch = current_epoch_secrets(&source.client, &peer.client)?;
+    assert!(
+        epoch.len() >= 3,
+        "the DM group must hold epoch secret material and a derivable exporter output: {}",
+        epoch.len()
+    );
+    let secrets = [secrets, epoch].concat();
     let control = [vec![0xa5; 7], secrets[0].to_vec(), vec![0x5a; 7]].concat();
     assert!(holds_bytes(&control, &secrets[0]), "the byte scan must find a planted secret");
 

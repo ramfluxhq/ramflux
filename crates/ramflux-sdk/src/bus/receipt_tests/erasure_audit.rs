@@ -130,7 +130,63 @@ pub(super) fn forbidden(
     Ok(values)
 }
 
-pub(super) fn assert_erased(db: &Connection, forbidden: &[String], message: &str) -> TestResult {
+/// The root commitments, device ids and principal id that are credentials of the members of `client`'s MLS DM
+/// group with `peer_root`, read from the group itself. This is the ownership proof of a ratchet
+/// tree exemption: a value is exempt in a `Tree` row only if a group member carries it.
+pub(super) fn group_members(
+    client: &RamfluxClient,
+    peer_root: &str,
+    peer_principal: &str,
+) -> Result<BTreeSet<String>, Box<dyn std::error::Error>> {
+    let scope = crate::mls::order::Scope::dm(&client.own_account_anchor()?, peer_root)?;
+    let kv = crate::mls::SqlMlsKv::new(client.account_db()?.mls_kv());
+    let state = crate::mls::order::ConvStore::new(&kv)
+        .get(&scope.conversation_id)?
+        .ok_or("the DM group of the proof")?;
+    let runtime = crate::mls::MlsRuntime::open_for(client, &[peer_root])?;
+    let status = runtime.mls().status(&state.group_id)?;
+    let mut members: BTreeSet<String> = status
+        .members
+        .into_iter()
+        .flat_map(|member| [member.root_commitment, member.device_id])
+        .flatten()
+        .collect();
+    assert!(members.contains(peer_root), "the peer must be a member of its own DM group");
+    // A device credential also carries its account's principal id.
+    members.insert(peer_principal.to_owned());
+    Ok(members)
+}
+
+/// The RFC 9420 ratchet tree holds only public keys and member credentials, which are retained
+/// group-membership state and not message content (controller decision 2026-12-01). A `Tree` row
+/// may contain a forbidden value only when that value is a credential of a member of the DM group
+/// (its ownership proof, read from the group by `group_members`); message-bound values (envelope id, body, committed keys, the
+/// hashed dictionary probes) are still refused there, as is any value in every other family.
+fn reject_tree_residual(
+    rendered: &str,
+    forbidden: &[String],
+    members: &BTreeSet<String>,
+    row: &rusqlite::Row<'_>,
+    width: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    for secret in forbidden {
+        if rendered.contains(secret) && !members.contains(secret) {
+            return Err(format!(
+                "residual in mls_kv Tree row that is not a member credential: {secret}; row={:?}",
+                row_context(row, width)
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn assert_erased(
+    db: &Connection,
+    forbidden: &[String],
+    message: &str,
+    members: &BTreeSet<String>,
+) -> TestResult {
     let services = service_identities(db)?;
     let mut tables=db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")?;
     let tables = tables.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
@@ -213,7 +269,14 @@ pub(super) fn assert_erased(db: &Connection, forbidden: &[String], message: &str
                     erased: message,
                 };
                 let rendered = designated_service_text(&cell, &rendered, &services)?;
-                reject_residual(&table, name, &rendered, forbidden, row, names.len())?;
+                if table == "mls_kv"
+                    && name == "value"
+                    && column_text(row, &names, "label")?.as_deref() == Some("Tree")
+                {
+                    reject_tree_residual(&rendered, forbidden, members, row, names.len())?;
+                } else {
+                    reject_residual(&table, name, &rendered, forbidden, row, names.len())?;
+                }
                 checked += 1;
             }
         }
@@ -574,7 +637,7 @@ fn inspection_filter(table: &str) -> String {
 
 #[cfg(test)]
 mod exemption_tests {
-    use super::assert_erased;
+    use super::{BTreeSet, assert_erased};
 
     struct Fixture {
         db: rusqlite::Connection,
@@ -586,14 +649,15 @@ mod exemption_tests {
     fn copied_author_outside_designated_fields_still_fails()
     -> Result<(), Box<dyn std::error::Error>> {
         let fixture = service_fixture()?;
-        assert_erased(&fixture.db, &fixture.forbidden, "erased-chat-id")?;
+        assert_erased(&fixture.db, &fixture.forbidden, "erased-chat-id", &BTreeSet::new())?;
         let column = service_fixture()?;
         column.db.execute(
             "UPDATE direct_message_projection SET metadata_json=?1",
             [br#"{"note":"erased-root"}"#.as_slice()],
         )?;
         assert!(
-            assert_erased(&column.db, &column.forbidden, "erased-chat-id").is_err(),
+            assert_erased(&column.db, &column.forbidden, "erased-chat-id", &BTreeSet::new())
+                .is_err(),
             "a service row's unrelated column must not inherit the author exemption"
         );
         fixture.db.execute(
@@ -601,7 +665,8 @@ mod exemption_tests {
             [&fixture.leak],
         )?;
         assert!(
-            assert_erased(&fixture.db, &fixture.forbidden, "erased-chat-id").is_err(),
+            assert_erased(&fixture.db, &fixture.forbidden, "erased-chat-id", &BTreeSet::new())
+                .is_err(),
             "an unrelated payload that copies the service id and the author must fail"
         );
         Ok(())

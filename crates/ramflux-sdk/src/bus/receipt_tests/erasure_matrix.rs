@@ -51,6 +51,11 @@ async fn case() -> TestResult {
     let mut forbidden = super::erasure_audit::forbidden(&raw, &entry, &a.identity()?)?;
     forbidden.push(body.into());
     drop(raw);
+    let members = super::erasure_audit::group_members(
+        &recipient.client,
+        a.identity()?.root_commitment(),
+        &entry.envelope.source_principal_id,
+    )?;
     recipient.client.delete_direct_message(
         &conversation,
         &message,
@@ -67,6 +72,7 @@ async fn case() -> TestResult {
         entry: &entry,
         forbidden: &forbidden,
         identities: &identities,
+        members: &members,
         message: &message,
         label: "peer".into(),
     };
@@ -84,6 +90,7 @@ struct Erased<'a> {
     entry: &'a GatewayInboxEntry,
     forbidden: &'a [String],
     identities: &'a super::erasure_audit::IdentitySnapshot,
+    members: &'a std::collections::BTreeSet<String>,
     message: &'a str,
     label: String,
 }
@@ -100,7 +107,12 @@ async fn replay_erased(
         }
         let raw = super::erasure_audit::open(erased.spec, &recipient.client)?;
         assert_eq!(*erased.identities, super::erasure_audit::identities(&raw)?);
-        super::erasure_audit::assert_erased(&raw, erased.forbidden, erased.message)?;
+        super::erasure_audit::assert_erased(
+            &raw,
+            erased.forbidden,
+            erased.message,
+            erased.members,
+        )?;
         drop(raw);
         let before = recipient.client.account_db()?.journal_after(0, 1024)?.len();
         sync_driver::process(recipient, receiver, pool, erased.entry).await?;
@@ -115,7 +127,12 @@ async fn replay_erased(
         assert_eq!(before, recipient.client.account_db()?.journal_after(0, 1024)?.len());
         quarantine_changed(recipient, receiver, pool, erased.entry, &erased.spec.device).await?;
         let raw = super::erasure_audit::open(erased.spec, &recipient.client)?;
-        super::erasure_audit::assert_erased(&raw, erased.forbidden, erased.message)?;
+        super::erasure_audit::assert_erased(
+            &raw,
+            erased.forbidden,
+            erased.message,
+            erased.members,
+        )?;
         drop(raw);
         // No-resurrection: the redelivered envelope neither revives the row nor its plaintext.
         assert!(

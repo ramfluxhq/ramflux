@@ -52,6 +52,11 @@ async fn deleted_routed_replay_is_acked_without_decrypt_retry_or_identity_dead_l
         committed.clone(),
     ]);
     drop(raw);
+    let members = super::erasure_audit::group_members(
+        &recipient.client,
+        a.identity()?.root_commitment(),
+        &entry.envelope.source_principal_id,
+    )?;
     recipient.client.delete_direct_message(
         &conversation,
         &logical,
@@ -61,7 +66,7 @@ async fn deleted_routed_replay_is_acked_without_decrypt_retry_or_identity_dead_l
     assert!(!recipient.client.account_db()?.actor_state_exists(&committed)?);
     let raw = super::erasure_audit::open(&b, &recipient.client)?;
     assert_eq!(identities, super::erasure_audit::identities(&raw)?);
-    super::erasure_audit::assert_erased(&raw, &forbidden, &logical)?;
+    super::erasure_audit::assert_erased(&raw, &forbidden, &logical, &members)?;
     drop(raw);
     for restart in [false, true] {
         if restart {
@@ -71,7 +76,7 @@ async fn deleted_routed_replay_is_acked_without_decrypt_retry_or_identity_dead_l
         }
         // The replay check must not need any retained identity/authority evidence.
         let raw = super::erasure_audit::open(&b, &recipient.client)?;
-        super::erasure_audit::assert_erased(&raw, &forbidden, &logical)?;
+        super::erasure_audit::assert_erased(&raw, &forbidden, &logical, &members)?;
         drop(raw);
         sync_driver::process(&mut recipient, &mut receiver, &pool, &entry).await?;
         maybe_legacy_ack(&mut recipient, &mut receiver, &entry).await?;
@@ -105,7 +110,7 @@ async fn deleted_routed_replay_is_acked_without_decrypt_retry_or_identity_dead_l
     assert!(recipient.client.authenticated_committed_key(NewAuthorization, &entry).is_err());
     sync_driver::process(&mut recipient, &mut receiver, &pool, &entry).await?;
     let raw = super::erasure_audit::open(&b, &recipient.client)?;
-    super::erasure_audit::assert_erased(&raw, &forbidden, &logical)?;
+    super::erasure_audit::assert_erased(&raw, &forbidden, &logical, &members)?;
     drop(raw);
     drop(recipient);
     drop(source);
