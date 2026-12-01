@@ -212,7 +212,7 @@ fn refused_callee_without_hangup_fails_at_original_lease_expiry() -> Result<(), 
     let (_, mut callee) = active_pair()?;
     callee.relay_unavailable(VoiceCallFailureReason::RelayUnavailable, 121)?;
     // A later refusal does not move the original deadline.
-    callee.relay_unavailable(VoiceCallFailureReason::RelayUnavailable, 190)?;
+    callee.relay_unavailable(VoiceCallFailureReason::RelayUnavailable, 125)?;
     assert!(callee.media_lost());
     assert!(!callee.expire_media(130)?);
     assert!(callee.expire_media(131)?);
@@ -258,7 +258,7 @@ fn active_caller_waits_for_pending_callee_hangup_after_relay_refusal() -> Result
 fn refused_caller_without_hangup_fails_at_original_lease_expiry() -> Result<(), SdkError> {
     let (mut origin, _) = active_pair()?;
     origin.relay_unavailable(VoiceCallFailureReason::RelayUnavailable, 121)?;
-    origin.relay_unavailable(VoiceCallFailureReason::RelayUnavailable, 190)?;
+    origin.relay_unavailable(VoiceCallFailureReason::RelayUnavailable, 125)?;
     assert_eq!(origin.row.state, "active");
     assert!(!origin.expire_media(130)?);
     assert!(origin.expire_media(131)?);

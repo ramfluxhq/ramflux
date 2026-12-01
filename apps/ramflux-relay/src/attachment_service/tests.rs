@@ -139,8 +139,8 @@ fn certs(root: &std::path::Path) -> Result<Certs, Box<dyn std::error::Error>> {
             root,
             &ca_cert,
             &ca_key,
-            "ramflux-router",
-            "spiffe://localhost/ramflux-router",
+            "ramflux-notify",
+            "spiffe://localhost/ramflux-notify",
         )?,
     })
 }
@@ -479,7 +479,7 @@ fn owner_upload_register_read_and_last_retire_erase_the_object() -> TestResult {
     )?;
     assert_eq!(wrong_object.code.as_deref(), Some("layout_invalid"));
 
-    // A peer other than the gateway is closed before any request is read.
+    // A peer that is neither a gateway nor a reader router is closed before any request is read.
     let denied = world.post(&world.other, &owner, AttachmentCall::Authority);
     assert!(denied.is_err(), "a non-gateway peer must not be served: {denied:?}");
 
