@@ -76,3 +76,8 @@ The local bus registers the method even in default builds so it can return
 only with `itest-mls-debug`. Native in-process enumeration and C ABI admission
 exclude every `debug.*` method. No mobile ABI, schema or method manifest changes
 are required. Production builds must keep that debug feature disabled.
+
+Previous-epoch receive keys retain their accumulated replay windows during grace.
+A packet accepted before an epoch rotation remains a replay afterward, including
+before the first authenticated new-epoch packet. Each new epoch starts its own
+receive replay state; the ten-second and per-member retirement rules still apply.

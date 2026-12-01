@@ -143,19 +143,19 @@ impl FrameCrypto {
         }
         let derived = derive(material)?;
         let tolerance = Tolerance::try_new(REPLAY_TOLERANCE).map_err(Error::from)?;
-        self.prior = Some(Prior {
-            keys: std::mem::take(&mut self.receive),
-            replay: ReplayAttackProtectionStore::new(tolerance),
-            until: Instant::now() + EPOCH_GRACE,
-            leaf_map: None,
-        });
+        let until = Instant::now()
+            .checked_add(EPOCH_GRACE)
+            .ok_or_else(|| Error::rejected("receive grace deadline overflow"))?;
+        // Grace retains the replay decisions already made under these keys.
+        let replay =
+            std::mem::replace(&mut self.replay, ReplayAttackProtectionStore::new(tolerance));
+        self.prior =
+            Some(Prior { keys: std::mem::take(&mut self.receive), replay, until, leaf_map: None });
         self.send = derived.send;
         self.send_kid = derived.send_kid;
         self.epoch = derived.epoch;
         self.counter = MonotonicCounter::default();
         self.receive = derived.receive;
-        let tolerance = Tolerance::try_new(REPLAY_TOLERANCE).map_err(Error::from)?;
-        self.replay = ReplayAttackProtectionStore::new(tolerance);
         Ok(())
     }
 
