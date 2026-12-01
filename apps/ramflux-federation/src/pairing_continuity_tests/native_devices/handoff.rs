@@ -22,19 +22,30 @@ async fn pairing_tls_fedwire_full_handoff_retires_only_old_primary() -> TestResu
     deadline(Box::pin(run())).await
 }
 async fn run() -> TestResult {
+    let started = std::time::Instant::now();
+    eprintln!("HANDOFF_PHASE phase=start elapsed_ms=0");
     let mut fixture = Box::pin(Fixture::open())
         .await
         .map_err(|error| format!("test: TLS full fixture: {error}"))?;
+    eprintln!("HANDOFF_PHASE phase=open elapsed_ms={}", started.elapsed().as_millis());
     let admissions_before = fixture.wire.node.full_admit_calls.load(Ordering::SeqCst);
     let original = [fixture.branch(true)?, fixture.branch(false)?];
     let wrapping = ramflux_storage::AccountIndex::open(fixture.b.root.path())?
         .load_wrapped_db_key(&fixture.b.id)?;
+    eprintln!(
+        "HANDOFF_PHASE phase=branches_and_wrapping elapsed_ms={}",
+        started.elapsed().as_millis()
+    );
     Box::pin(fixture.begin()).await.map_err(|error| format!("test: TLS full begin: {error}"))?;
+    eprintln!("HANDOFF_PHASE phase=begin elapsed_ms={}", started.elapsed().as_millis());
     Box::pin(fixture.data()).await.map_err(|error| format!("test: TLS full data: {error}"))?;
+    eprintln!("HANDOFF_PHASE phase=data elapsed_ms={}", started.elapsed().as_millis());
     Box::pin(fixture.publish())
         .await
         .map_err(|error| format!("test: TLS full publish: {error}"))?;
+    eprintln!("HANDOFF_PHASE phase=publish elapsed_ms={}", started.elapsed().as_millis());
     Box::pin(fixture.merge()).await.map_err(|error| format!("test: TLS full merge: {error}"))?;
+    eprintln!("HANDOFF_PHASE phase=merge elapsed_ms={}", started.elapsed().as_millis());
     assert!(
         fixture.wire.node.full_admit_calls.load(Ordering::SeqCst) > admissions_before + 4,
         "test: composed SDK handoff bypassed HTTP/federation/router full admission"
@@ -70,31 +81,40 @@ async fn run() -> TestResult {
         recipient,
         "test: native authority did not promote the original B branch"
     );
+    eprintln!("HANDOFF_PHASE phase=assertions elapsed_ms={}", started.elapsed().as_millis());
     fixture.wire.primary.lock().await?;
     fixture.wire.recipient.lock().await?;
+    eprintln!("HANDOFF_PHASE phase=locks elapsed_ms={}", started.elapsed().as_millis());
     Ok(())
 }
 impl Fixture {
     async fn open() -> TestResult<Self> {
+        let opened = std::time::Instant::now();
         let mut wire = Continuity::open()?;
+        eprintln!("HANDOFF_OPEN phase=wire elapsed_ms={}", opened.elapsed().as_millis());
         let node = Arc::new(node::Access::new(&wire.node));
         let (primary, mut a) =
             device::Device::create(node.clone(), "full-phone-a", true, &wire.config)?;
+        eprintln!("HANDOFF_OPEN phase=device_a elapsed_ms={}", opened.elapsed().as_millis());
         let (recipient, mut b) =
             device::Device::create(node.clone(), "full-phone-b", false, &wire.config)?;
+        eprintln!("HANDOFF_OPEN phase=device_b elapsed_ms={}", opened.elapsed().as_millis());
         wire.primary = primary;
         wire.recipient = recipient;
         Box::pin(enroll_native(&mut wire)).await?;
+        eprintln!("HANDOFF_OPEN phase=enroll elapsed_ms={}", opened.elapsed().as_millis());
         *b.credential.0.lock().map_err(|_| "test: B attended phrase provider")? =
             Some(a.phrase.as_ref().ok_or("test: original human recovery phrase")?.clone());
         let (primary, source) = a
             .full_frontend(node.clone(), &wire.config, true)
             .map_err(|error| format!("test: TLS source frontend: {error}"))?;
+        eprintln!("HANDOFF_OPEN phase=source_frontend elapsed_ms={}", opened.elapsed().as_millis());
         let (recipient, target) = b
             .full_frontend(node, &wire.config, false)
             .map_err(|error| format!("test: TLS B frontend: {error}"))?;
         wire.primary = primary;
         wire.recipient = recipient;
+        eprintln!("HANDOFF_OPEN phase=target_frontend elapsed_ms={}", opened.elapsed().as_millis());
         Ok(Self { wire, a, b, source, target, operation: String::new() })
     }
     fn branch(&self, primary: bool) -> TestResult<([u8; 32], [u8; 32], DeviceRef)> {

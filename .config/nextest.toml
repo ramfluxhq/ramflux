@@ -112,6 +112,15 @@ path = "junit.xml"
 filter = 'package(ramflux-federation) & test(=pairing_http::continuity_tests::native_devices::history::pairing_tls_enrollment_delivers_existing_dm_through_ordinary_object_relay)'
 slow-timeout = { period = "60s", terminate-after = 2 }
 
+# Full primary handoff first enrolls two native stores, then performs authenticated
+# forward/reverse DATA, publication, and tail merge. Five scoped QA runs took 30-33 s
+# on tmpfs; the same fixture took 52 s on disk (setup 12 s, DATA 16 s, publication
+# 11 s, tail 10 s), with an earlier disk run at 59 s. Let its existing 120 s semantic
+# deadline fire and drop its owned services before the runner's final kill window.
+[[profile.default.overrides]]
+filter = 'package(ramflux-federation) & test(=pairing_http::continuity_tests::native_devices::handoff::pairing_tls_fedwire_full_handoff_retires_only_old_primary)'
+slow-timeout = { period = "60s", terminate-after = 3 }
+
 # These cold ownership rows perform several independent encrypted generation reopenings.
 # Scoped QA measures 70-75 seconds for the full row; each individual cut retains its
 # own 60-second semantic deadline, and the aggregate runner cap remains below 5 minutes.
