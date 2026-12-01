@@ -115,7 +115,10 @@ async fn progress(rig: &Rig, baseline: usize) -> Case {
             .is_some_and(|message| !message.deleted);
         Ok((acked, submitted, stored))
     };
-    tokio::time::timeout(Duration::from_secs(5), async {
+    // The same bound as the sibling waits of this case: the three conditions are polled, never
+    // slept for. A cold DM group, the later receive range and the ACK flush all complete on a
+    // loaded runner well inside it (about 0.3 s on an idle one).
+    tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let (acked, submitted, stored) = snapshot()?;
             if acked >= 3 && submitted && stored {
