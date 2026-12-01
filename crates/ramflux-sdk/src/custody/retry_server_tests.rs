@@ -34,7 +34,11 @@ struct Script {
     ordinary: Option<ordinary::SessionScript>,
     protocol_errors: Vec<String>,
 }
+#[path = "gateway_mls_fixture.rs"]
+mod mls;
+
 struct Fixture {
+    mls: Arc<mls::Node>,
     _root: tempfile::TempDir,
     config: CustodyNetworkConfig,
     vault: Arc<MemoryPrimaryVault>,
@@ -79,8 +83,15 @@ impl Fixture {
             busy: points.iter().copied().collect(),
             ..Script::default()
         }));
-        let context =
-            Arc::new(Context { router, store, service, script: Arc::clone(&script), node: proxy });
+        let mls = Arc::new(mls::Node::new(Arc::clone(&store)));
+        let context = Arc::new(Context {
+            router,
+            store,
+            service,
+            script: Arc::clone(&script),
+            node: proxy,
+            mls: Arc::clone(&mls),
+        });
         let server = tokio::spawn(async move {
             let mut sessions = tokio::task::JoinSet::new();
             loop {
@@ -126,7 +137,7 @@ impl Fixture {
             allow_no_channel_binding: false,
             timeout: Duration::from_secs(5),
         };
-        Ok(Self { _root: root, config, vault, script, server })
+        Ok(Self { mls, _root: root, config, vault, script, server })
     }
 }
 fn create(root: &Path, vault: &MemoryPrimaryVault) -> Result {
@@ -142,6 +153,7 @@ fn create(root: &Path, vault: &MemoryPrimaryVault) -> Result {
     Ok(())
 }
 struct Context {
+    mls: Arc<mls::Node>,
     router: Arc<ramflux_node_core::RouterCore>,
     store: Arc<ramflux_node_core::RouterRedbStore>,
     service: Arc<ramflux_node_core::CustodyService>,
@@ -178,7 +190,7 @@ async fn handle(
         }
         let frame: CustodyClientFrame = decode(&bytes, MAX_CUSTODY_FRAME_BYTES)?;
         if let CustodyClientFrame::GatewayHandoff { session_id } = &frame {
-            return ordinary::ordinary(&mut stream, session_id, &context.script).await;
+            return ordinary::ordinary(&mut stream, session_id, context).await;
         }
         let point = match &frame {
             CustodyClientFrame::CustodyOpen { .. } => Some(Point::Open),
