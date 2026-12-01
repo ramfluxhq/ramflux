@@ -124,11 +124,9 @@ fn seal_raw(
         a.client.seal_ephemeral_inner(&mut engine, message, &source, &remote, raw)
     })?)
 }
-fn allowed_receiver_state(b: &Native, a: &Native) -> TestResult<Vec<String>> {
-    let local = b.client.owned_device_identity()?;
-    let remote = a.client.owned_device_identity()?;
-    let id = b.client.sendable_pair(&local, &remote)?.ok_or("pair")?.0.session_id;
-    Ok(vec![format!("dm-pair/session/{id}")])
+/// The receiver's own message-ratchet row is the only state typing may advance.
+fn allowed_receiver_state(b: &Native, a: &Native) -> TestResult<Vec<u8>> {
+    Ok(crate::client::native_test_support::ratchet_guard::dm_ratchet_key(&b.client, &a.client)?)
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -225,7 +223,7 @@ async fn typing_missing_negotiated_echo_refuses_before_ratchet_or_allowance_writ
 pub(crate) fn native_typing_delivery(
     a: &Native,
     b: &Native,
-) -> TestResult<(ramflux_protocol::Envelope, Vec<String>)> {
+) -> TestResult<(ramflux_protocol::Envelope, Vec<u8>)> {
     let mut config = a.config.clone();
     config.capability_scope.push(ramflux_protocol::ephemeral::GATEWAY_EPHEMERAL_CAPABILITY.into());
     let mut engine = GatewaySessionEngine::with_test_transport(config, Box::new(NoNetwork));

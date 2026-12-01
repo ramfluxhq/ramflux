@@ -231,7 +231,8 @@ async fn case(hold: bool, mut wall: tokio::sync::watch::Receiver<bool>) -> TestR
     let now = crate::time::now_unix_timestamp();
     let _wall = crate::time::FixedClock::set(now);
     let (envelope, allowed) = crate::client::routed::native_typing_delivery_fixture(&a, &b)?;
-    let before = b.client.account_db()?.test_table_fingerprints(&allowed)?;
+    let before =
+        crate::client::native_test_support::ratchet_guard::fingerprints(&b.client, &allowed)?;
     let head = b.client.account_db()?.journal_bounds()?.head_seq;
     let id = b.client.account_db()?.local_account_id.clone();
     let root = b.root.0.clone();
@@ -298,7 +299,7 @@ async fn case(hold: bool, mut wall: tokio::sync::watch::Receiver<bool>) -> TestR
         "test: typing does not append the journal"
     );
     assert_eq!(
-        client.account_db()?.test_table_fingerprints(&allowed)?,
+        crate::client::native_test_support::ratchet_guard::fingerprints(client, &allowed)?,
         before,
         "test: typing does not write durable intake"
     );
