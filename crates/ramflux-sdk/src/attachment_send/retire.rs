@@ -409,7 +409,7 @@ pub(crate) fn sweep(
     deliver(ctx, plane, source, now)
 }
 
-/// Import and publication barrier. `attachment_deleted` once tombstoned, `retirement_pending`
+/// Import and publication barrier. `attachment_deleted` once the message or attachment is deleted, `retirement_pending`
 /// while a revoke is recorded and not yet confirmed.
 /// # Errors
 /// Returns the stable refusal above.
@@ -421,7 +421,7 @@ pub(crate) fn barrier(client: &crate::RamfluxClient, message_id: &str) -> Result
 /// # Errors
 /// As [`barrier`].
 pub(crate) fn barrier_db(db: &AccountDb, message_id: &str) -> Result<(), SdkError> {
-    if db.client_record(TOMBSTONE, message_id)?.is_some() {
+    if db.message_is_deleted(message_id)? || db.client_record(TOMBSTONE, message_id)?.is_some() {
         return Err(Refusal::new(CODE_ATTACHMENT_DELETED).into());
     }
     if let Some(row) = db.client_record(RETIREMENT, message_id)?
