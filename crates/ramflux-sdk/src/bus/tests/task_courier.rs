@@ -447,8 +447,9 @@ async fn r6_dead_rows_are_quarantined_and_actor_delivers_dm_and_call_after_resta
             };
             let (served, result) = tokio::join!(serving(&mut actor), driver);
             served?;
-            result?;
             let account = actor.state.accounts.get("sender").ok_or("account")?;
+            result
+                .map_err(|error| format!("{error}; {}", inbound_diagnostics(account, &gateway)))?;
             let db = account.client.account_db()?;
             assert_eq!(db.load_actor_state::<u64>("task/courier_dead_count")?, Some(3));
             let dead =
@@ -484,6 +485,33 @@ async fn r6_dead_rows_are_quarantined_and_actor_delivers_dm_and_call_after_resta
             Ok(())
         }))
         .await
+}
+
+fn inbound_diagnostics(
+    account: &LocalBusAccountState,
+    gateway: &Arc<Mutex<fixture::Gateway>>,
+) -> String {
+    let receive = account.connection.as_ref().map(|connection| {
+        (
+            connection.test_receive_trace().into_iter().rev().take(16).collect::<Vec<_>>(),
+            connection.test_receive_last_error(),
+            connection.test_receive_profile(),
+        )
+    });
+    let calls = account.client.account_db().and_then(|db| Ok(db.voice_call_rows(false)?));
+    let wire = gateway
+        .lock()
+        .map(|gateway| {
+            format!(
+                "resumes={:?}; acked={}; inbox={}; protocol_errors={:?}",
+                gateway.resumes,
+                gateway.acked.len(),
+                gateway.inbox.len(),
+                gateway.protocol_errors,
+            )
+        })
+        .map_err(|_| "gateway poisoned");
+    format!("receive={receive:?}; call_rows={calls:?}; gateway={wire:?}")
 }
 
 fn approval_request(account: &LocalBusAccountState) -> Case<Box<approval::Request>> {
