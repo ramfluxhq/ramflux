@@ -63,7 +63,7 @@ impl Captured {
         target
             .client
             .receive_generated_own_contact(&super::authored::authored_contact(source, peer)?)?;
-        super::mls::add_dm_cohort(&source.client, &peer.client, &[&target.client])?;
+        super::mls::add_dm_cohort(&source.client, &[&peer.client], &[&target.client])?;
         self.assert_refused(target, &peer.client.own_account_anchor()?)
     }
 

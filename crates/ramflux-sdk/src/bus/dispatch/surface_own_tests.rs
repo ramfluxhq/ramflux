@@ -119,6 +119,16 @@ async fn sibling_fixture_contacts(
     for remote in &peer.peers {
         remote.client.persist_observed_identity_directory_now(&own)?;
     }
+    if preseed && with_contact {
+        // This branch models an already-connected sibling before the first authored send.
+        // Admit it to the actual DM group, and deliver the Add to every peer device.
+        let peers = peer.peers.iter().map(|peer| &peer.client).collect::<Vec<_>>();
+        crate::client::native_test_support::mls::add_dm_cohort(
+            &source.client,
+            &peers,
+            &[&sibling.client],
+        )?;
+    }
     source.gateway_config = config.clone();
     Ok((sibling, config, receiver, directory, peer.peers.remove(0)))
 }

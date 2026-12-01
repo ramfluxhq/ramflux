@@ -29,7 +29,11 @@ pub(crate) async fn exercise(deletion_first: bool, copies: usize) -> TestResult 
         fixture.client.persist_observed_identity_directory_now(&peer.manifest)?;
     }
     peer.client.persist_observed_identity_directory_now(&source.manifest)?;
-    super::mls::add_dm_cohort(&source.client, &peer.client, &[&target.client, &forwarder.client])?;
+    super::mls::add_dm_cohort(
+        &source.client,
+        &[&peer.client],
+        &[&target.client, &forwarder.client],
+    )?;
     target
         .client
         .receive_generated_own_contact(&super::authored::authored_contact(&source, &peer)?)?;

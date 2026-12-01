@@ -15,6 +15,7 @@ async fn ordinary_bus_capture_keeps_native_roots_for_the_next_authored_revision(
         let mut target = Fixture::new("capture-target").await?;
         source.accept_peer(&target)?;
         target.accept_peer(&source)?;
+        crate::client::native_test_support::mls::ensure_dm(&source.client, &target.client, 0)?;
         let conversation = g::dm_scope::derive(
             &source.client.own_account_anchor()?,
             &target.client.own_account_anchor()?,

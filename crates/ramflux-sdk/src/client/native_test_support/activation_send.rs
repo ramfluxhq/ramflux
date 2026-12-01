@@ -202,6 +202,7 @@ pub(crate) mod tests {
         publish_layer_four(&mut target).await?;
         source.client.persist_observed_identity_directory_now(&target.manifest)?;
         target.client.persist_observed_identity_directory_now(&source.manifest)?;
+        super::super::mls::ensure_dm(&source.client, &target.client, 0)?;
         Ok((source, target, content))
     }
 
@@ -639,6 +640,7 @@ pub(crate) mod tests {
             let mut target = Fixture::new("task-activation-target").await?;
             source.accept_peer(&target)?;
             target.accept_peer(&source)?;
+            super::super::mls::ensure_dm(&source.client, &target.client, 0)?;
             let mut outgoing = message(&source, &target, "task-start-operation")?;
             let content = task_content(&source, &target, &outgoing.conversation_id)?;
             let prepared = source.client.prepare_authored_content(&mut outgoing, &content)?;
@@ -763,6 +765,7 @@ pub(crate) mod tests {
             for (local, remote) in [(&source, &target), (&target, &source)] {
                 local.accept_peer(remote)?;
             }
+            super::super::mls::ensure_dm(&source.client, &target.client, 0)?;
             let mut outgoing = message(&source, &target, "surface-create-operation")?;
             let (carrier, content) = surface_content(&source, &outgoing)
                 .map_err(|error| format!("surface source: {error}"))?;

@@ -115,22 +115,19 @@ pub(crate) fn ensure_dm_cohort(
 #[cfg(test)]
 pub(crate) fn add_dm_cohort(
     creator: &RamfluxClient,
-    peer: &RamfluxClient,
+    peers: &[&RamfluxClient],
     joiners: &[&RamfluxClient],
 ) -> Result<(), SdkError> {
-    if joiners.is_empty() || joiners.len() > 8 {
+    if peers.is_empty() || peers.len() > 8 || joiners.is_empty() || joiners.len() > 8 {
         return Err(SdkError::LocalBus(
-            "test: late cohort must contain one to eight devices".into(),
+            "test: late cohort requires one to eight existing and joining devices".into(),
         ));
     }
     let own = creator.own_account_anchor()?;
-    let remote = peer.own_account_anchor()?;
+    let remote = peers.first().ok_or_else(no_identity)?.own_account_anchor()?;
     let scope = Scope::dm(&own, &remote)?;
     let group = live_group(creator, &scope)?.ok_or_else(no_identity)?;
     let peer_scope = Scope::dm(&remote, &own)?;
-    if live_group(peer, &peer_scope)? != Some(group) {
-        return Err(SdkError::LocalBus("test: existing DM peer has a different group".into()));
-    }
     let mut runtimes = Vec::with_capacity(joiners.len());
     let mut packages = Vec::with_capacity(joiners.len());
     for joiner in joiners {
@@ -151,15 +148,24 @@ pub(crate) fn add_dm_cohort(
         runtimes.push(runtime);
     }
     let source = MlsRuntime::open_for(creator, &[&remote])?;
-    let existing = MlsRuntime::open_for(peer, &[&own])?;
-    if source.mls().status(&group)?.epoch != existing.mls().status(&group)?.epoch {
-        return Err(SdkError::LocalBus("test: existing DM members must share an epoch".into()));
+    let mut existing = Vec::with_capacity(peers.len());
+    for peer in peers {
+        if peer.own_account_anchor()? != remote || live_group(peer, &peer_scope)? != Some(group) {
+            return Err(SdkError::LocalBus("test: existing DM peer has a different group".into()));
+        }
+        let runtime = MlsRuntime::open_for(peer, &[&own])?;
+        if source.mls().status(&group)?.epoch != runtime.mls().status(&group)?.epoch {
+            return Err(SdkError::LocalBus("test: existing DM members must share an epoch".into()));
+        }
+        existing.push(runtime);
     }
     let added = source.mls().add(&group, &packages)?.commit_plain().map_err(kv_error)?;
     source.mls().merge_own(&group)?.commit_plain().map_err(kv_error)?;
-    let accepted = existing.mls().receive(&added.commit)?.commit_plain().map_err(kv_error)?;
-    if !matches!(accepted, ramflux_mls::ReceivedMessage::Commit { .. }) {
-        return Err(SdkError::LocalBus("test: peer did not apply the late Add commit".into()));
+    for peer in &existing {
+        let accepted = peer.mls().receive(&added.commit)?.commit_plain().map_err(kv_error)?;
+        if !matches!(accepted, ramflux_mls::ReceivedMessage::Commit { .. }) {
+            return Err(SdkError::LocalBus("test: peer did not apply the late Add commit".into()));
+        }
     }
     let expected = ExpectedPrincipals::dm(&own, &remote)?;
     for runtime in &runtimes {
@@ -167,7 +173,9 @@ pub(crate) fn add_dm_cohort(
         sync_generation(source.mls(), runtime.mls(), &group)?;
         record(runtime, &scope, &group, 0)?;
     }
-    sync_generation(source.mls(), existing.mls(), &group)?;
+    for peer in existing {
+        sync_generation(source.mls(), peer.mls(), &group)?;
+    }
     Ok(())
 }
 
