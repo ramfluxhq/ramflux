@@ -1340,6 +1340,15 @@ impl Supervisor {
         }
     }
 
+    /// Stop without a requesting connection (process signal); same flag `daemon.stop` raises.
+    pub(super) fn request_stop(&self) {
+        self.stop_requested.send_replace(true);
+    }
+
+    pub(super) fn has_stop_requester(&self) -> bool {
+        self.stop_owner.borrow().is_some()
+    }
+
     pub(super) fn close_lifecycle_admission(&self) {
         self.stop_requested.send_replace(true);
     }

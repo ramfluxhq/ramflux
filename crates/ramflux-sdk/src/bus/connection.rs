@@ -94,7 +94,11 @@ pub(super) async fn accept<L: BusListener>(
             () = supervisor.reap_lifecycle_tasks() => {},
             _ = stopping.changed() => break,
             changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() { break; }
+                if changed.is_err() || *shutdown.borrow() {
+                    // An external stop (process signal) takes the `daemon.stop` path below.
+                    supervisor.request_stop();
+                    break;
+                }
             }
             accepted = listener.accept() => {
                 let stream = accepted?;
@@ -130,16 +134,19 @@ pub(super) async fn accept<L: BusListener>(
         // once by whichever caller came first) must finish before the reply wait begins; the
         // connections are torn down only after the reply was written and flushed.
         let _ = supervisor.shutdown().await;
-        let mut response = supervisor.stop_response();
-        supervisor
-            .bounded_phase("stop_response", STOP_RESPONSE_MS, async {
-                while !*response.borrow() {
-                    if response.changed().await.is_err() {
-                        break;
+        // A stop that came from a signal has no requester, hence no reply to wait for.
+        if supervisor.has_stop_requester() {
+            let mut response = supervisor.stop_response();
+            supervisor
+                .bounded_phase("stop_response", STOP_RESPONSE_MS, async {
+                    while !*response.borrow() {
+                        if response.changed().await.is_err() {
+                            break;
+                        }
                     }
-                }
-            })
-            .await;
+                })
+                .await;
+        }
     }
     supervisor
         .bounded_phase("connections", CONNECTIONS_MS, async {
