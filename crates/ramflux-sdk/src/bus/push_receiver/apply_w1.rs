@@ -689,10 +689,32 @@ fn cover_or_retire_retry(
     if cover {
         return cover_w1_outcome(tx, sequence, held, &[], turn.compat);
     }
-    if !held && let Some(key) = tx.work_admission_key(sequence)? {
-        tx.account().remove_inbox_retry(&key)?;
+    if held {
+        return Ok(());
     }
-    Ok(())
+    let Some(key) = tx.work_admission_key(sequence)? else {
+        return Ok(());
+    };
+    tx.account().remove_inbox_retry(&key)?;
+    if turn.compat {
+        return Ok(());
+    }
+    // The entry was covered as held earlier (sequence at or below C) and its retained
+    // dependency now succeeded. Terminal settlement is what creates the ACK intent and
+    // releases the retained work: without it the gateway never learns the entry was applied.
+    match tx.settle(ramflux_storage::ReceiveSettle {
+        sequence,
+        kind: ramflux_storage::ReceiveSettleKind::Terminal,
+    })? {
+        ramflux_storage::ReceiveSettleResult::Settled => {
+            ReplyOutbox::prune_marker_in(tx, &key)?;
+            Ok(())
+        }
+        ramflux_storage::ReceiveSettleResult::Held => Ok(()),
+        ramflux_storage::ReceiveSettleResult::Paused => {
+            Err(StorageError::Integrity("retained retry settle paused").into())
+        }
+    }
 }
 
 /// `AlreadyCovered` of a held contact floor still runs W1 once admission is
