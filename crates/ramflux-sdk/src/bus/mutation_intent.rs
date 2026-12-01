@@ -29,7 +29,8 @@ pub(crate) struct MutationIntent<'a> {
     pub key: Option<&'a str>,
     fingerprint: Option<String>,
     method: &'a str,
-    call_identity_operation: Option<&'a str>,
+    body: &'a Value,
+    identity_operation: Option<&'a str>,
     resumes: bool,
 }
 
@@ -56,8 +57,14 @@ impl<'a> MutationIntent<'a> {
             key,
             fingerprint,
             method: request.method.as_str(),
-            call_identity_operation: (request.method == "call.invite")
-                .then_some(request.operation_id.as_deref().unwrap_or(request.request_id.as_str())),
+            body: &request.body,
+            identity_operation: match request.method.as_str() {
+                "call.invite" => {
+                    Some(request.operation_id.as_deref().unwrap_or(request.request_id.as_str()))
+                }
+                "conversation.send" => request.operation_id.as_deref(),
+                _ => None,
+            },
             resumes: matches!(
                 request.method.as_str(),
                 "conversation.send" | "group.message.delete"
@@ -102,25 +109,47 @@ impl<'a> MutationIntent<'a> {
             && body.get("state").and_then(Value::as_str) == Some("pending")
     }
 
-    fn replay_call_identity(&self, db: &AccountDb) -> Result<(), SdkError> {
-        if let Some(operation) = self.call_identity_operation {
-            crate::client::trust_pins::replay_terminal(db, operation)?;
+    fn held_send_response(&self, body: &Value) -> bool {
+        self.method == "conversation.send"
+            && body.get("delivery_state").and_then(Value::as_str) == Some("pending")
+            && body.get("message_id").is_some_and(Value::is_null)
+            && body.get("deliveries").and_then(Value::as_array).is_some_and(Vec::is_empty)
+            && matches!(
+                body.get("reason").and_then(Value::as_str),
+                Some("creating" | "orderer_unreachable" | "awaiting_welcome")
+            )
+    }
+
+    fn replay_identity(&self, db: &AccountDb) -> Result<(), SdkError> {
+        if let Some(operation) = self.identity_operation {
+            if self.method == "conversation.send" {
+                super::dispatch::conversation_send::replay_identity_refusal(
+                    db, operation, self.body,
+                )?;
+            } else {
+                crate::client::trust_pins::replay_terminal(db, operation)?;
+            }
         }
         Ok(())
     }
 
     pub(crate) fn lookup(&self, db: &AccountDb) -> Result<Option<Value>, SdkError> {
         let (Some(key), Some(fingerprint)) = (self.key, self.fingerprint.as_deref()) else {
-            self.replay_call_identity(db)?;
+            self.replay_identity(db)?;
             return Ok(None);
         };
         let receipt = db.lookup_operation(key, fingerprint)?;
-        // A call's first identity refusal can coexist with its pending generic
-        // reservation. Replay that terminal result before network admission or
-        // pending reconciliation. Completed receipts and mismatched inputs keep
-        // their existing precedence.
-        if matches!(receipt, OperationLookup::Absent | OperationLookup::Pending) {
-            self.replay_call_identity(db)?;
+        // A saved identity refusal supersedes a pending reservation or an MLS
+        // establishment hold. Final responses and mismatched inputs keep their
+        // existing precedence. A hold with no refusal still returns its cached
+        // response; its background drain owns any actual retry.
+        let replay_identity = match &receipt {
+            OperationLookup::Absent | OperationLookup::Pending => true,
+            OperationLookup::Completed(body) => self.held_send_response(body),
+            OperationLookup::Mismatch => false,
+        };
+        if replay_identity {
+            self.replay_identity(db)?;
         }
         match receipt {
             OperationLookup::Absent => Ok(None),

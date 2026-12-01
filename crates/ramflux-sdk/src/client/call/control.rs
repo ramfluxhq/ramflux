@@ -103,7 +103,7 @@ impl RamfluxClient {
             (Some(start), Some(end)) => Some(end.saturating_sub(start)),
             _ => None,
         };
-        db.persist_client_record("call",&row.call_id,&json!({"kind":"call","call":row,"duration_seconds":duration,"missed":row.end_reason.as_deref()==Some("missed")}))?;
+        db.persist_client_record("call",&row.call_id,&json!({"kind":"call","call":row,"duration_seconds":duration,"missed":matches!(row.end_reason.as_deref(), Some("missed" | "identity_change_pending"))}))?;
         if row.state == "ended" {
             self.remove_call_control_receipts(&row.call_id)?;
         }
@@ -290,9 +290,12 @@ impl RamfluxClient {
     }
     fn plan_call(&self, c: &CallControl, now: i64) -> Result<LiveCall, SdkError> {
         if let Some(old) = self.voice_calls.get(&c.call_id) {
+            let signaling_admitted = old.admits_signaling(c)?;
             let mut next = old.clone();
             next.apply(c, now)?;
-            self.voice.remember(&c.call_id, &c.body);
+            if signaling_admitted {
+                self.voice.remember(&c.call_id, &c.body);
+            }
             Ok(next)
         } else {
             if self.voice_calls.len() >= 8
@@ -307,6 +310,7 @@ impl RamfluxClient {
                 .is_some_and(|pin| pin.pending_anchor.is_some())
             {
                 incoming.finish("identity_change_pending", now)?;
+                return Ok(incoming);
             }
             let key = self.trusted_device(
                 HeadUse::NewAuthorization,

@@ -42,6 +42,8 @@ pub(crate) struct LiveCall {
     pub(crate) call_ref: Option<String>,
     pub(crate) call_start: Option<ramflux_protocol::SignedCallIntentV1>,
     pub(crate) local_generation: u64,
+    /// Signed SDP/ICE negotiation round; MLS key installations do not advance it.
+    pub(crate) signaling_generation: u64,
     pub(crate) gateway_generation: Option<String>,
     pub(crate) gateway_answered: bool,
     /// Calls start held. Media stays blocked until the
@@ -60,6 +62,10 @@ pub(crate) struct LiveCall {
 /// One outcome for every device of the person. A device that lost the answer still records
 /// `completed` once the hangup names the call's end.
 pub(crate) fn revise_person_row(row: &mut CallRow, control: &CallControl) -> bool {
+    // A refused invitation cannot acquire a different outcome after identity acceptance.
+    if row.end_reason.as_deref() == Some("identity_change_pending") {
+        return false;
+    }
     let reason = person_reason(row.end_reason.as_deref(), row.answered_at.is_some(), &control.body);
     if row.end_reason.as_deref() == Some(reason) && row.ended_at == Some(control.created_at) {
         return false;
@@ -227,6 +233,7 @@ impl LiveCall {
             call_ref: None,
             call_start: None,
             local_generation: 1,
+            signaling_generation: 0,
             gateway_generation: None,
             gateway_answered: false,
             media_held: true,
@@ -501,6 +508,34 @@ impl LiveCall {
         Ok(true)
     }
 
+    /// Whether a media control belongs to the selected peer's current negotiation.
+    /// False is a stale/future round, not a transport action to queue.
+    pub(super) fn admits_signaling(&self, control: &CallControl) -> Result<bool, SdkError> {
+        let (generation, restart) = match &control.body {
+            CallAction::Sdp { generation, .. } | CallAction::Ice { generation, .. } => {
+                (*generation, false)
+            }
+            CallAction::Restart { generation } => (*generation, true),
+            _ => return Ok(true),
+        };
+        if !matches!(self.row.state.as_str(), "connecting" | "active") {
+            return Err(invalid("media control outside a connected call"));
+        }
+        let peer = if self.local == self.caller { &self.callee } else { &self.caller };
+        if &control.sender != peer {
+            return Err(invalid("media control from a device that is not selected"));
+        }
+        ramflux_protocol::check_media_control(&control.body).map_err(invalid)?;
+        let expected = if restart {
+            self.signaling_generation
+                .checked_add(1)
+                .ok_or_else(|| invalid("signaling generation exhausted"))?
+        } else {
+            self.signaling_generation
+        };
+        Ok(generation == expected)
+    }
+
     pub fn apply(&mut self, c: &CallControl, now: i64) -> Result<bool, SdkError> {
         if c.call_id != self.row.call_id
             || c.conversation_id != self.row.conversation_id
@@ -524,6 +559,9 @@ impl LiveCall {
                 return Ok(false);
             }
             return Err(invalid("call already ended"));
+        }
+        if !self.admits_signaling(c)? {
+            return Ok(false);
         }
         self.seen.insert(c.sender.clone(), c.seq);
         match &c.body {
@@ -586,21 +624,10 @@ impl LiveCall {
                 }
                 self.video.admit(*revision, *max_rung)?;
             }
-            CallAction::Sdp { generation, .. }
-            | CallAction::Ice { generation, .. }
-            | CallAction::Restart { generation }
-                if matches!(self.row.state.as_str(), "connecting" | "active") =>
-            {
-                ramflux_protocol::check_media_control(&c.body).map_err(invalid)?;
-                let current = self.row.media_generation;
-                let restart = matches!(c.body, CallAction::Restart { .. });
-                let expected = if restart { current.saturating_add(1) } else { current };
-                if *generation != expected {
-                    return Ok(false);
-                }
-                if restart {
-                    self.row.media_generation = expected;
-                }
+            CallAction::Sdp { .. } | CallAction::Ice { .. } => {}
+            CallAction::Restart { generation } => {
+                self.signaling_generation = *generation;
+                self.row.media_generation = self.row.media_generation.saturating_add(1);
             }
             _ => return Err(invalid("control invalid for current state")),
         }

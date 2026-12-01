@@ -29,5 +29,15 @@ it is not automatically retried or converted into a fresh invitation.
 The first attempt still requires the existing discovery and authorization path
 to establish a pending identity and save its refusal. This replay rule adds no
 identity acceptance, network bypass for a new call, public method, wire field
-or native client parameter. The incoming missed-call identity representation
-is a separate contract; this change does not alter incoming calls.
+or native client parameter. Incoming invitations with a pending identity change end immediately with
+`end_reason: "identity_change_pending"` and are marked missed. They never
+continue into audio reservation or busy admission, and their pending Ringing
+control is discarded. Accepting the identity later does not revive that call;
+late terminal controls retain this outcome.
+
+The synced `CallSummaryOutcome` carries the distinct typed
+`IDENTITY_CHANGE_PENDING` value (7). It is not a failed call and has no
+`CallSummaryFailure` code, answering device/time, ringing set or duration.
+Call history and imported summaries show the same `identity_change_pending`
+reason. Unknown outcome values remain refused by normal call validation.
+No compatibility alias or old-schema conversion is provided.

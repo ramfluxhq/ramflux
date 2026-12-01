@@ -245,7 +245,7 @@ pub(crate) fn terminal_stored(client: &RamfluxClient, operation: &str) -> Result
     Ok(terminal_contact(client.account_db()?, operation)?.is_some())
 }
 
-fn terminal_contact(
+pub(crate) fn terminal_contact(
     db: &ramflux_storage::AccountDb,
     operation: &str,
 ) -> Result<Option<String>, SdkError> {
