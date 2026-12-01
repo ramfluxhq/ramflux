@@ -2,9 +2,6 @@
 // Copyright (c) 2026 Span Brain
 
 use super::*;
-use crate::object::{
-    build_signed_object_access_grant, recipient_device_hash, verify_recipient_object_access_grant,
-};
 
 use ramflux_transport::{GatewaySessionFrameSink, GatewaySessionFrameSource, TransportError};
 use tracing::instrument::WithSubscriber;
@@ -193,51 +190,6 @@ async fn revocation_for_unknown_reference_is_refused() -> Result<(), Box<dyn std
             .is_err()
     );
     assert!(f.client.account_db()?.load_object::<Value>("remote-object")?.is_none());
-    Ok(())
-}
-
-fn expired_reference(f: &mut Fixture) -> Result<(), SdkError> {
-    let branch = f.client.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?;
-    let identity = f.client.owned_device_identity()?;
-    let now = u64::try_from(now_unix_timestamp()).unwrap_or(0);
-    let grant = build_signed_object_access_grant(
-        branch,
-        f.reference.object_id.clone(),
-        f.reference.manifest_hash.clone(),
-        recipient_device_hash(&identity),
-        vec![
-            ramflux_protocol::ObjectRelayCapability::Get,
-            ramflux_protocol::ObjectRelayCapability::Ack,
-        ],
-        now - 241,
-        now - 1,
-    )?;
-    verify_recipient_object_access_grant(
-        Some(&grant),
-        branch,
-        &identity,
-        &f.reference.object_id,
-        &f.reference.manifest_hash,
-        now - 2,
-    )?;
-    assert!(
-        verify_recipient_object_access_grant(
-            Some(&grant),
-            branch,
-            &identity,
-            &f.reference.object_id,
-            &f.reference.manifest_hash,
-            now
-        )
-        .is_err()
-    );
-    f.reference.access_grant = Some(grant);
-    let db = f.client.account_db()?;
-    let mut stored: ReceivedAttachment = db
-        .load_actor_state(&reference_key("remote-object"))?
-        .ok_or_else(|| SdkError::LocalBus("reference missing".into()))?;
-    stored.reference = f.reference.clone();
-    db.persist_actor_state(&reference_key("remote-object"), &stored)?;
     Ok(())
 }
 
@@ -585,87 +537,31 @@ async fn attachment_cached_completion_obeys_durable_sender_revocation()
     .await?
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn attachment_valid_grant_completes_remaining_cached_acks()
--> Result<(), Box<dyn std::error::Error>> {
-    let mut f = Fixture::new().await?;
-    expired_reference(&mut f)?;
-    let expired = f.reference.access_grant.as_ref().ok_or("grant missing")?;
-    let branch = f.client.device_branch.as_ref().ok_or("branch missing")?;
-    let now = u64::try_from(now_unix_timestamp())?;
-    f.reference.access_grant = Some(build_signed_object_access_grant(
-        branch,
-        expired.object_id.clone(),
-        expired.manifest_hash.clone(),
-        expired.grantee_device_hash.clone(),
-        expired.capabilities.clone(),
-        now - 1,
-        now + 239,
-    )?);
-    f.reference.chunk_size = 16;
-    let manifest = ramflux_sync::chunk_manifest_for_object(
-        &f.reference.object_id,
-        &f.package.object.ciphertext,
-        16,
-    );
-    f.reference.total_chunks = manifest.total_chunks;
-    let db = f.client.account_db()?;
-    let mut stored: ReceivedAttachment =
-        db.load_actor_state(&reference_key("remote-object"))?.ok_or("stored reference missing")?;
-    stored.reference = f.reference.clone();
-    db.persist_actor_state(&reference_key("remote-object"), &stored)?;
-    let key =
-        f.client.received_attachment_prepared_slot(&f.reference)?.ok_or("slot missing")?.object_key;
-    for (index, bytes) in f.package.object.ciphertext.chunks(16).enumerate() {
-        f.client.persist_received_attachment_chunk(
-            &f.reference,
-            &ramflux_sync::chunk_payload(&key, &manifest, u32::try_from(index)?, bytes),
-        )?;
-    }
-    f.client.acknowledge_received_attachment_with(&f.reference, 1, async |_| Ok(())).await?;
-    let mut fetches = 0;
-    let mut acknowledgements = Vec::new();
-    let receipt = f
-        .client
-        .fetch_received_with(
-            "remote-object",
-            "valid-cached",
-            FETCH_TIMEOUT,
-            async |client, reference| {
-                fetches += 1;
-                let slot = client
-                    .received_attachment_prepared_slot(reference)?
-                    .ok_or_else(|| SdkError::LocalBus("slot missing".into()))?;
-                client.materialize_cached_attachment(
-                    reference,
-                    slot.object_key,
-                    ramflux_storage::ObjectRetention::Imported,
-                    &mut "cached_chunk",
-                )?;
-                client
-                    .acknowledge_received_attachment_with(
-                        reference,
-                        reference.total_chunks,
-                        async |index| {
-                            acknowledgements.push(index);
-                            Ok(())
-                        },
-                    )
-                    .await?;
-                assert!(client.try_import_cached_attachment(reference)?.is_some());
-                Ok(())
-            },
-        )
-        .await?;
-    assert_eq!(fetches, 1, "an unexpired grant must finish its pending ACK pass");
-    assert_eq!(acknowledgements, (1..f.reference.total_chunks).collect::<Vec<_>>());
-    assert_eq!(receipt["transfer_state"], "available");
-    assert!(f.client.object_key_slot_committed(&f.reference.key_slot)?);
-    assert_eq!(
-        f.client.account_db()?.actor_state_keys(&ack_progress_prefix(&f.reference)?)?,
-        Vec::<String>::new()
-    );
-    Ok(())
+-> crate::client::native_test_support::TestResult {
+    crate::client::native_test_support::watchdog::within(async {
+        use crate::attachment_send::contract_fixture::{Fixture as Current,BODY};
+        let mut f=Current::new().await?;
+        f.cache()?;
+        let saved=f.saved()?.ok_or("current key/reference")?;
+        let reads=f.reads();
+        let handle=f.ready("valid-remaining").await?;
+        let first=f.call("attachment.import.read",json!({"import_id":handle["import_id"],"generation":handle["generation"],"offset":0,"max_bytes":1})).await?;
+        let rest=f.call("attachment.import.read",json!({"import_id":handle["import_id"],"generation":handle["generation"],"offset":1,"max_bytes":1024})).await?;
+        let mut body=ramflux_protocol::decode_base64url(first["bytes"].as_str().ok_or("first byte")?)?;
+        body.extend(ramflux_protocol::decode_base64url(rest["bytes"].as_str().ok_or("remaining bytes")?)?);
+        assert_eq!(body,BODY,"remaining verified bytes must complete without repeating the consumed prefix");
+        assert_eq!(first["eof"],false,"the partial read must not prematurely complete the transfer");
+        assert_eq!(rest["eof"],true,"the remaining read must reach the verified end");
+        let ack=f.finish(&handle).await?;
+        assert_eq!(ack["state"],"finished","current completion ACK must close the import job");
+        let closed=f.read(&handle).await.err().ok_or("finished job retained readable staging")?;
+        assert_eq!(crate::attachment_send::contract_fixture::code(closed.as_ref()),Some("not_grantee"),"completion must remove the temporary readable handle");
+        assert_eq!(f.saved()?.ok_or("durable W1 key after completion")?.key,saved.key,"job cleanup must not discard the separately committed W1 file key");
+        assert_eq!(f.reads(),reads,"cached completion and handle cleanup must not resend relay reads or ACKs");
+        Ok(())
+    }).await?
 }
 
 #[tokio::test(flavor = "current_thread")]
