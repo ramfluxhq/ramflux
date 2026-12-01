@@ -52,3 +52,9 @@ start the existing relay-unavailable deadline only for the active call, source,
 account worker and signaling round that requested the exchange. A failure from
 obsolete prepared work cannot start or extend that deadline on its replacement.
 The original startup's cancellation remains confined to its own reservation ticket.
+
+Idle trickle publication checks the active, unheld call and its current
+transport, account worker, canonical group, selected peer and endpoint authority
+before removing a local candidate or advancing the signed control sequence.
+A held or inactive call does not enqueue trickle controls. Ordinary MLS epoch
+updates in the same group remain admissible under the unchanged signaling round.

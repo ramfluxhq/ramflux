@@ -336,12 +336,19 @@ fn queue_description(
 }
 
 fn queue_local_candidates(account: &mut LocalBusAccountState, id: &str) -> Result<(), SdkError> {
-    let Ok(transport) = account.client.voice.transport(id) else {
+    let Some(call) = account.client.voice_calls.get(id) else { return Ok(()) };
+    if call.row.state != "active" || call.media_held {
+        return Ok(());
+    }
+    let Ok(current) = account.client.voice.established(id, call.signaling_generation) else {
         return Ok(());
     };
+    // Idle passes have no completion snapshot of their own. Validate before
+    // draining any candidate or advancing the signed control sequence.
+    current.validate(&account.client, id)?;
     let mut queued = 0_usize;
     while queued < CANDIDATE_CAP {
-        let Some(candidate) = transport.take_local_candidate().map_err(map_error)? else {
+        let Some(candidate) = current.transport().take_local_candidate().map_err(map_error)? else {
             break;
         };
         let Some(call) = account.client.voice_calls.get_mut(id) else { break };
