@@ -70,7 +70,11 @@ fn require_recipient(
 impl RamfluxClient {
     fn dm_scope(&self, peer_anchor: &str) -> Result<Scope, SdkError> {
         let own = self.own_account_anchor()?;
-        if own == peer_anchor { Ok(Scope::own(&own)) } else { Scope::dm(&own, peer_anchor) }
+        if own == peer_anchor {
+            Ok(Scope::own(&own))
+        } else {
+            Scope::dm_homed(self, &own, peer_anchor)
+        }
     }
 
     pub(crate) fn future_routed_mls_epoch(
@@ -238,7 +242,7 @@ impl RamfluxClient {
             return Err(invalid("local device removed from the DM group"));
         }
         let peer = self.mls_group_peer(&state.group_id)?;
-        let scope = Scope::dm(&own, &peer)?;
+        let scope = Scope::dm_homed(self, &own, &peer)?;
         let runtime = MlsRuntime::open_for(self, &[&peer])?;
         require_recipient(&runtime, &state.group_id, remote)?;
         Ok(Channel { runtime, scope, group_id: state.group_id, own_copy: true })

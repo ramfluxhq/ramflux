@@ -399,9 +399,10 @@ impl crate::gateway::access::MlsFrameAccess for SessionClient {
     fn dm_order(
         &mut self,
         request: crate::mls::order::DmOrderOp,
+        orderer_node: Option<String>,
     ) -> GatewayCallFuture<'_, crate::mls::order::DmOrderReply> {
         Box::pin(self.handle.call_generation(
-            move |engine| Box::pin(async move { engine.dm_order(request).await }),
+            move |engine| Box::pin(async move { engine.dm_order(request, orderer_node).await }),
             self.deadline,
             self.generation,
         ))

@@ -223,9 +223,11 @@ pub(crate) trait MlsFrameAccess {
     ) -> GatewayCallFuture<'a, crate::mls::key_packages::KeyPackageFetchResponse>;
     /// # Errors
     /// The exchange fails; an unwired node answers with the typed not-yet-available error.
+    /// `orderer_node` is the home of the group's orderer anchor; `None` is the own node.
     fn dm_order(
         &mut self,
         request: crate::mls::order::DmOrderOp,
+        orderer_node: Option<String>,
     ) -> GatewayCallFuture<'_, crate::mls::order::DmOrderReply>;
 }
 
@@ -251,8 +253,9 @@ impl MlsFrameAccess for GatewaySessionEngine {
     fn dm_order(
         &mut self,
         request: crate::mls::order::DmOrderOp,
+        orderer_node: Option<String>,
     ) -> GatewayCallFuture<'_, crate::mls::order::DmOrderReply> {
-        Box::pin(GatewaySessionEngine::dm_order(self, request))
+        Box::pin(GatewaySessionEngine::dm_order(self, request, orderer_node))
     }
 }
 
@@ -498,6 +501,7 @@ impl MlsFrameAccess for CountingGateway {
     fn dm_order(
         &mut self,
         _: crate::mls::order::DmOrderOp,
+        _: Option<String>,
     ) -> GatewayCallFuture<'_, crate::mls::order::DmOrderReply> {
         unused("dm_order")
     }

@@ -128,7 +128,7 @@ async fn recover_scopes(
     let device =
         client.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?.device_id.clone();
     for row in scopes(client)? {
-        let Some(scope) = scope_of_row(&row) else { continue };
+        let Some(scope) = scope_of_row(client, &row) else { continue };
         if super::quiet::is_quiet(client, &row)? {
             continue;
         }

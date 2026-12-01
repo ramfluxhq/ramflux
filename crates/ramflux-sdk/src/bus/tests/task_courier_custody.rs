@@ -105,7 +105,7 @@ impl NativeGateway {
                         self.store.key_package_fetch(anchor, now)?,
                     )?)?,
                 },
-                Client::DmOrder { request } => {
+                Client::DmOrder { request, .. } => {
                     let request = serde_json::from_value(serde_json::to_value(request)?)?;
                     let caller = ramflux_node_core::DmCaller {
                         anchor: &device.account_anchor,

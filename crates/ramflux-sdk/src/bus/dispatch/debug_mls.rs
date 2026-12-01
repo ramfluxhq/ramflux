@@ -771,7 +771,7 @@ mod enabled {
                     });
                 }
             };
-            Ok(Scope { kind, conversation_id, anchors: Vec::new() })
+            Ok(Scope { kind, conversation_id, anchors: Vec::new(), orderer_node: None })
         }
 
         fn outcome_name<T>(outcome: &CommitOutcome<T>) -> &'static str {
@@ -952,7 +952,8 @@ mod enabled {
         ) -> Result<Value, SdkError> {
             let mut engine = account.session_client().await?;
             let reply =
-                crate::gateway::access::MlsFrameAccess::dm_order(&mut engine, request).await?;
+                crate::gateway::access::MlsFrameAccess::dm_order(&mut engine, request, None)
+                    .await?;
             account.apply_session_metadata(engine);
             serde_json::to_value(reply)
                 .map_err(|error| SdkError::Mls { code: "internal", detail: error.to_string() })

@@ -167,6 +167,16 @@ impl IdentityRegistry {
     }
 }
 impl RouterCore {
+    /// True when `anchor` is an account homed on this node: a custody record or a registered
+    /// root. The `dm_order` orderer of a group is the home of its smaller anchor.
+    #[must_use]
+    pub fn homes_anchor(&self, anchor: &str) -> bool {
+        let control = self.control.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let identities = &control.mvp1_identities;
+        identities.custody.records.contains_key(anchor)
+            || identities.root_public_keys_by_commitment.contains_key(anchor)
+    }
+
     pub(crate) fn custody_anchor_known(&self, anchor: &str) -> bool {
         self.control
             .lock()

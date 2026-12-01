@@ -644,8 +644,12 @@ pub enum GatewayClientFrame {
         anchor: String,
     },
     /// One `dm_order` operation (`submit`, `since`, `status`) for a DM or self group.
+    /// `orderer_node` is the home of the group's orderer anchor when that is not the own home;
+    /// absent means the own node orders.
     DmOrder {
         request: crate::mls::order::DmOrderOp,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        orderer_node: Option<String>,
     },
     RelayTokenV3Issue {
         request: Box<GatewayRelayTokenV3IssueRequest>,

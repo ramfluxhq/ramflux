@@ -57,7 +57,7 @@ impl Node {
                     self.store.key_package_fetch(anchor, now)?,
                 )?)?,
             },
-            Client::DmOrder { request } => Server::DmOrder {
+            Client::DmOrder { request, .. } => Server::DmOrder {
                 reply: serde_json::from_value(serde_json::to_value(self.order.handle(
                     &self.store,
                     &ramflux_node_core::DmCaller { anchor, origin_node: "node", local: true },

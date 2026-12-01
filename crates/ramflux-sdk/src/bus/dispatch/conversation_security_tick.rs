@@ -30,7 +30,7 @@ pub(super) async fn tick_scopes(
     let rows = scopes(&account.client)?;
     let mut skipped = false;
     for row in &rows {
-        let Some(scope) = scope_of_row(row) else { continue };
+        let Some(scope) = scope_of_row(&account.client, row) else { continue };
         let quiet = quiet::is_quiet(&account.client, row)?;
         // One scope's refusal (rate limit, orderer error, fork) never stops the others.
         let step = ScopeTick { scope: &scope, quiet, daily, now, context };
@@ -181,7 +181,7 @@ async fn drain_device_adds(
     for (key, add) in due {
         let mut complete = true;
         for row in &scope_rows {
-            let Some(scope) = scope_of_row(row) else { continue };
+            let Some(scope) = scope_of_row(&account.client, row) else { continue };
             if !scope.anchors.contains(&add.anchor) {
                 continue;
             }

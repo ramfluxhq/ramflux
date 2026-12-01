@@ -1185,11 +1185,12 @@ impl GatewaySessionEngine {
     pub(crate) async fn dm_order(
         &mut self,
         request: crate::mls::order::DmOrderOp,
+        orderer_node: Option<String>,
     ) -> Result<crate::mls::order::DmOrderReply, SdkError> {
         #[cfg(feature = "itest-mls-debug")]
         let observation =
             crate::bus::dispatch::debug_mls::observe::order_metadata(&self.config, &request);
-        self.write_frame(&GatewayClientFrame::DmOrder { request }).await?;
+        self.write_frame(&GatewayClientFrame::DmOrder { request, orderer_node }).await?;
         let result = match self.read_reply(super::frame_dispatch::ExpectedReply::DmOrder).await? {
             GatewayServerFrame::DmOrder { reply } => Ok(reply),
             GatewayServerFrame::Nack { reason } => Err(Self::mls_frame_nack(reason)),

@@ -6,8 +6,9 @@
 //! `dm_order` only through its own federation service, which verified the peer signature.
 use ramflux_node_core::{
     DM_ORDER_FORWARD_PATH, DM_ORDER_INBOUND_PATH, DM_ORDER_ROUTER_PATH, DmCaller, DmOrderCall,
-    DmOrderForward, DmOrderInbound, KEY_PACKAGE_FETCH_PATH, KEY_PACKAGE_PUBLISH_PATH,
-    KEY_PACKAGE_STATUS_PATH, KeyPackageFetchCall, KeyPackagePublishCall, KeyPackageStatusCall,
+    DmOrderForward, DmOrderInbound, DmOrderOp, DmOrderReply, DmRefusal, DmSubmit, DmSubmitFlag,
+    KEY_PACKAGE_FETCH_PATH, KEY_PACKAGE_PUBLISH_PATH, KEY_PACKAGE_STATUS_PATH, KeyPackageFetchCall,
+    KeyPackagePublishCall, KeyPackageStatusCall,
 };
 
 use crate::handlers::MeshResponse;
@@ -63,8 +64,12 @@ fn dm_order(body: &[u8], router: &RouterHandle, now: u64) -> anyhow::Result<Mesh
         return Ok(refusal("400 Bad Request", "request rejected"));
     };
     let Some(target) = call.orderer_node.filter(|node| node != router.node_id()) else {
+        if !owns_group(router, &call.op) {
+            return reply(&not_orderer());
+        }
         let caller = DmCaller { anchor: &call.anchor, origin_node: router.node_id(), local: true };
         let reply_value = router.dm_order().handle(router.store(), &caller, &call.op, now)?;
+        log_establish(&call.op, &reply_value, true);
         return reply(&reply_value);
     };
     // The submitter's home (this node) already authenticated the device; the orderer node is
@@ -79,12 +84,56 @@ fn dm_order(body: &[u8], router: &RouterHandle, now: u64) -> anyhow::Result<Mesh
     }
 }
 
+fn not_orderer() -> DmOrderReply {
+    DmOrderReply::Refused { code: DmRefusal::NotOrderer }
+}
+
+/// A group is created and re-established only at the home of its orderer anchor: the smaller
+/// anchor of a DM, the own anchor of a self group. Every later operation names an existing group,
+/// which only the creating node holds, so the head lookup already refuses it elsewhere. A
+/// malformed request stays with the service, which refuses it with its precise code.
+fn owns_group(router: &RouterHandle, op: &DmOrderOp) -> bool {
+    let DmOrderOp::Submit(DmSubmit {
+        flag: Some(DmSubmitFlag::Create | DmSubmitFlag::ReEstablish),
+        kind,
+        anchors,
+        ..
+    }) = op
+    else {
+        return true;
+    };
+    let owner = match kind {
+        ramflux_node_core::DmGroupKind::Dm => anchors.iter().min(),
+        ramflux_node_core::DmGroupKind::SelfGroup => anchors.first(),
+    };
+    owner.is_none_or(|anchor| router.state().homes_anchor(anchor))
+}
+
 fn dm_order_inbound(body: &[u8], router: &RouterHandle, now: u64) -> anyhow::Result<MeshResponse> {
     let Ok(call) = ramflux_protocol::parse_i_json::<DmOrderInbound>(body) else {
         return Ok(refusal("400 Bad Request", "request rejected"));
     };
+    if !owns_group(router, &call.op) {
+        return reply(&not_orderer());
+    }
     let caller = DmCaller { anchor: &call.anchor, origin_node: &call.origin_node, local: false };
-    reply(&router.dm_order().handle(router.store(), &caller, &call.op, now)?)
+    let reply_value = router.dm_order().handle(router.store(), &caller, &call.op, now)?;
+    log_establish(&call.op, &reply_value, false);
+    reply(&reply_value)
+}
+
+/// One line per group creation or re-establish this node orders, so an operator can see which
+/// node owns a group. No anchor, scope or group id is logged.
+fn log_establish(op: &DmOrderOp, reply_value: &DmOrderReply, local: bool) {
+    if let DmOrderOp::Submit(DmSubmit { flag: Some(flag), kind, .. }) = op {
+        tracing::info!(
+            ?flag,
+            ?kind,
+            local,
+            accepted = matches!(reply_value, DmOrderReply::Accepted { .. }),
+            "dm_order group ordered at this node"
+        );
+    }
 }
 
 fn key_package_publish(

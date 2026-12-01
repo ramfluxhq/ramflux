@@ -213,6 +213,8 @@ pub enum DmRefusal {
     UnknownGroup,
     /// Retained ordering rows or bytes reached an owner, peer or node capacity.
     StorageCapacity,
+    /// The node is not the home of the group's orderer anchor.
+    NotOrderer,
 }
 
 /// One commit of a `since` answer.
@@ -300,6 +302,9 @@ pub(crate) struct Scope {
     pub(crate) kind: DmGroupKind,
     pub(crate) conversation_id: Vec<u8>,
     pub(crate) anchors: Vec<String>,
+    /// Home node of the orderer anchor when it is not the own home (a DM whose smaller anchor is
+    /// a foreign contact); `None` means the own node orders (same-node DM, self group).
+    pub(crate) orderer_node: Option<String>,
 }
 
 impl Scope {
@@ -313,7 +318,26 @@ impl Scope {
             kind: DmGroupKind::Dm,
             conversation_id: binding.conversation_id,
             anchors: vec![own.to_owned(), peer.to_owned()],
+            orderer_node: None,
         })
+    }
+
+    /// The scope of the DM between `own` and `peer`, ordered at the home of the smaller anchor.
+    /// Both sides derive the same orderer from data they already hold: the smaller anchor's home
+    /// is the own home when `own` is smaller, else the contact's pinned home.
+    ///
+    /// # Errors
+    /// Malformed or equal anchors, an unreadable contact record.
+    pub(crate) fn dm_homed(
+        client: &crate::RamfluxClient,
+        own: &str,
+        peer: &str,
+    ) -> Result<Self, SdkError> {
+        let mut scope = Self::dm(own, peer)?;
+        if peer < own {
+            scope.orderer_node = crate::client::recipient_home::foreign_target(client, peer)?;
+        }
+        Ok(scope)
     }
 
     /// The scope of the own-device group of `anchor`.
@@ -322,6 +346,7 @@ impl Scope {
             kind: DmGroupKind::SelfGroup,
             conversation_id: RfConversation::own(anchor).conversation_id,
             anchors: vec![anchor.to_owned()],
+            orderer_node: None,
         }
     }
 
@@ -745,9 +770,10 @@ fn refused_error(code: DmRefusal) -> SdkError {
 
 async fn call(
     access: &mut impl MlsFrameAccess,
+    orderer: Option<&str>,
     request: DmOrderOp,
 ) -> Result<Option<DmOrderReply>, SdkError> {
-    match access.dm_order(request).await {
+    match access.dm_order(request, orderer.map(str::to_owned)).await {
         Ok(reply) => Ok(Some(reply)),
         Err(error) if is_not_yet_available(&error) => Ok(None),
         Err(error) => Err(error),
@@ -761,6 +787,7 @@ async fn call(
 /// no `submit` can produce.
 pub(crate) async fn submit(
     access: &mut impl MlsFrameAccess,
+    orderer: Option<&str>,
     request: DmSubmit,
 ) -> Result<SubmitOutcome, SdkError> {
     if request.commit.is_empty() || request.commit.len() > COMMIT_MAX_BYTES {
@@ -769,7 +796,7 @@ pub(crate) async fn submit(
             detail: "a commit is empty or over 1 MiB".to_owned(),
         });
     }
-    match call(access, DmOrderOp::Submit(request)).await? {
+    match call(access, orderer, DmOrderOp::Submit(request)).await? {
         Some(reply) => classify_submit(reply),
         None => Ok(SubmitOutcome::NotYetAvailable),
     }
@@ -988,7 +1015,7 @@ pub(crate) async fn catch_up<K: MlsKv>(
     for _ in 0..CATCH_UP_MAX_PAGES {
         let request =
             DmOrderOp::Since(DmSince { group_id: state.group_id.clone(), log_seq: state.log_seq });
-        let Some(reply) = call(access, request).await? else {
+        let Some(reply) = call(access, scope.orderer_node.as_deref(), request).await? else {
             return Ok(CatchUpOutcome::NotYetAvailable);
         };
         let (entries, more) = match reply {
@@ -1008,8 +1035,15 @@ pub(crate) async fn catch_up<K: MlsKv>(
             }
             let mut result = apply_entry(mls, &mut state, local_epoch, entry)?;
             if matches!(result.applied, Applied::Failed) {
-                let Some(retried) =
-                    refetch_failed_entry(access, mls, &mut state, local_epoch, entry).await?
+                let Some(retried) = refetch_failed_entry(
+                    access,
+                    scope.orderer_node.as_deref(),
+                    mls,
+                    &mut state,
+                    local_epoch,
+                    entry,
+                )
+                .await?
                 else {
                     store.put(&scope.conversation_id, &state)?;
                     return Ok(CatchUpOutcome::NotYetAvailable);
@@ -1050,6 +1084,7 @@ pub(crate) async fn catch_up<K: MlsKv>(
 /// Refetch one failed ordered entry before declaring the scope forked.
 async fn refetch_failed_entry<K: MlsKv>(
     access: &mut impl MlsFrameAccess,
+    orderer: Option<&str>,
     mls: &Mls<K>,
     state: &mut ConvState,
     local_epoch: u64,
@@ -1059,7 +1094,7 @@ async fn refetch_failed_entry<K: MlsKv>(
     crate::bus::dispatch::debug_mls::observe::failed_entry(mls, &state.group_id, state.log_seq);
     let request =
         DmOrderOp::Since(DmSince { group_id: state.group_id.clone(), log_seq: state.log_seq });
-    let Some(reply) = call(access, request).await? else { return Ok(None) };
+    let Some(reply) = call(access, orderer, request).await? else { return Ok(None) };
     let DmOrderReply::Commits { entries, .. } = reply else {
         return Err(unexpected("failed-entry refetch"));
     };
@@ -1091,7 +1126,7 @@ pub(crate) async fn status(
 ) -> Result<StatusOutcome, SdkError> {
     let request =
         DmOrderOp::Status(DmStatus { kind: scope.kind, scope_id: scope.conversation_id.clone() });
-    match call(access, request).await? {
+    match call(access, scope.orderer_node.as_deref(), request).await? {
         None => Ok(StatusOutcome::NotYetAvailable),
         Some(DmOrderReply::Status { group_id, epoch, log_seq }) => {
             Ok(StatusOutcome::Group { group_id, epoch, log_seq })
@@ -1377,7 +1412,7 @@ async fn finish_establish<K: MlsKv>(
         nonce: row.nonce.clone(),
         anchors: scope.anchors.clone(),
     };
-    match submit(access, request).await? {
+    match submit(access, scope.orderer_node.as_deref(), request).await? {
         SubmitOutcome::Accepted { log_seq, .. } => {
             let epoch = merge_staged(mls, &row.group_id, row.epoch)?;
             let forgotten = record_established(mls, store, scope, &row.group_id, log_seq, now)?;
@@ -1599,7 +1634,7 @@ async fn finish_submit<K: MlsKv, T>(
 ) -> Result<CommitOutcome<T>, SdkError> {
     let group_id = request.group_id.clone();
     let epoch = request.epoch;
-    match submit(access, request).await? {
+    match submit(access, scope.orderer_node.as_deref(), request).await? {
         SubmitOutcome::Accepted { log_seq, .. } => {
             merge_staged(mls, &group_id, epoch)?;
             let mut state = store.require(scope)?;

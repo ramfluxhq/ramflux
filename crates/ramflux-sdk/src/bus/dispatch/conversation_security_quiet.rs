@@ -120,7 +120,7 @@ fn forget_scope(
     marker: &Unconsented,
 ) -> Result<(), SdkError> {
     let db = client.account_db()?;
-    let Some(scope) = scope_of_row(row) else {
+    let Some(scope) = scope_of_row(client, row) else {
         db.remove_actor_state(key)?;
         return Ok(());
     };

@@ -204,6 +204,8 @@ pub enum DmRefusal {
     UnknownGroup,
     /// Retained ordering rows or bytes reached an owner, peer or node capacity.
     StorageCapacity,
+    /// This node is not the home of the group's orderer anchor, so it does not order the group.
+    NotOrderer,
 }
 
 /// One commit of a `since` answer.

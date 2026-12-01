@@ -122,6 +122,7 @@ impl<A: MlsFrameAccess + Send> MlsFrameAccess for Access<'_, A> {
     fn dm_order(
         &mut self,
         request: order::DmOrderOp,
+        orderer_node: Option<String>,
     ) -> GatewayCallFuture<'_, order::DmOrderReply> {
         Box::pin(async move {
             if let order::DmOrderOp::Submit(submit) = &request
@@ -130,7 +131,7 @@ impl<A: MlsFrameAccess + Send> MlsFrameAccess for Access<'_, A> {
             {
                 arrive(path, &submit.group_id, submit.epoch).await?;
             }
-            self.inner.dm_order(request).await
+            self.inner.dm_order(request, orderer_node).await
         })
     }
 }

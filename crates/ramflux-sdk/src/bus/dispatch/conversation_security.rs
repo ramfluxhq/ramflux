@@ -419,13 +419,20 @@ fn remember_scope_joined(
     Ok(())
 }
 
-fn scope_of_row(row: &ScopeRow) -> Option<Scope> {
+/// The scope of a stored row, with the orderer node of a DM resolved from the contact record.
+fn scope_of_row(client: &RamfluxClient, row: &ScopeRow) -> Option<Scope> {
     if row.kind.as_str() == "self" {
         row.anchors.first().filter(|anchor| !anchor.is_empty()).map(|anchor| Scope::own(anchor))
     } else {
         let own = row.anchors.first().filter(|anchor| !anchor.is_empty())?;
         let peer = row.anchors.get(1).filter(|anchor| !anchor.is_empty())?;
-        Scope::dm(own, peer).ok()
+        match Scope::dm_homed(client, own, peer) {
+            Ok(scope) => Some(scope),
+            Err(error) => {
+                tracing::warn!(%error, "MLS scope skipped: its orderer node is unreadable");
+                None
+            }
+        }
     }
 }
 
@@ -558,7 +565,7 @@ pub(crate) fn schedule_observed_devices(
         let mut missing = false;
         for scope in rows
             .iter()
-            .filter_map(scope_of_row)
+            .filter_map(|row| scope_of_row(client, row))
             .filter(|scope| scope.anchors.contains(&body.account_anchor))
         {
             let peers: Vec<&str> = scope.anchors.iter().map(String::as_str).collect();
@@ -842,12 +849,30 @@ pub(crate) async fn reconcile_welcomes(
     client: &RamfluxClient,
     engine: &mut impl crate::gateway::access::GatewaySessionAccess,
 ) -> Result<(), SdkError> {
-    for scope in scopes(client)?.iter().filter_map(scope_of_row) {
-        let peers: Vec<&str> = scope.anchors.iter().map(String::as_str).collect();
-        let runtime = crate::mls::MlsRuntime::open_for(client, &peers)?;
-        let store = ConvStore::new(runtime.mls().kv());
-        let _ = order::reconcile(engine, runtime.mls(), &store, &scope, now_u64()).await?;
+    for scope in scopes(client)?.iter().filter_map(|row| scope_of_row(client, row)) {
+        // One scope's refusal (rate limit, orderer error, storage) never stops the others.
+        if let Err(error) = reconcile_scope(client, engine, &scope).await {
+            if order::is_not_yet_available(&error) {
+                tracing::debug!(
+                    "MLS Welcome reconcile skipped one scope: orderer not yet available"
+                );
+            } else {
+                tracing::warn!(%error, "MLS Welcome reconcile skipped one scope");
+            }
+        }
     }
+    Ok(())
+}
+
+async fn reconcile_scope(
+    client: &RamfluxClient,
+    engine: &mut impl crate::gateway::access::GatewaySessionAccess,
+    scope: &Scope,
+) -> Result<(), SdkError> {
+    let peers: Vec<&str> = scope.anchors.iter().map(String::as_str).collect();
+    let runtime = crate::mls::MlsRuntime::open_for(client, &peers)?;
+    let store = ConvStore::new(runtime.mls().kv());
+    let _ = order::reconcile(engine, runtime.mls(), &store, scope, now_u64()).await?;
     Ok(())
 }
 
@@ -1372,7 +1397,8 @@ pub(crate) async fn ensure_dm(
 ) -> Result<(), SdkError> {
     drain_welcomes(client, engine).await?;
     let own = client.own_account_anchor()?;
-    let scope = if anchor == own { Scope::own(&own) } else { Scope::dm(&own, anchor)? };
+    let scope =
+        if anchor == own { Scope::own(&own) } else { Scope::dm_homed(client, &own, anchor)? };
     let conversation = if anchor == own {
         format!("self:{}", ramflux_protocol::encode_base64url(&scope.conversation_id))
     } else {
@@ -1441,7 +1467,7 @@ pub(crate) async fn prepare_dm(
     };
     gate_anchor(&account.client, &anchor, operation)?;
     let own = account.client.own_account_anchor()?;
-    let scope = Scope::dm(&own, &anchor)?;
+    let scope = Scope::dm_homed(&account.client, &own, &anchor)?;
     let removed = {
         let kv = open_kv(&account.client)?;
         ConvStore::new(&kv).get(&scope.conversation_id)?.is_some_and(|state| state.removed)
