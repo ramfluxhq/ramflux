@@ -3,6 +3,7 @@
 
 //! Same-root committed history uses its witnessed membership position, never today's contact state.
 use super::{AcceptedEvent, Delivery, carrier::Carrier, invalid, projection::Applied};
+use crate::client::identity_authority::HeadUse;
 use crate::client::surface::OwnContext;
 use crate::{RamfluxClient, SdkError};
 use ramflux_protocol::{Task, TaskEventBody};
@@ -47,7 +48,9 @@ impl RamfluxClient {
         context: &OwnContext,
     ) -> Result<String, SdkError> {
         let c = &accepted.carrier;
-        if self.task_signer_key(&c.principal_id, &c.device_id)? != accepted.public_key {
+        if self.task_signer_key_for(HeadUse::HistoricalRead, &c.principal_id, &c.device_id)?
+            != accepted.public_key
+        {
             return Err(invalid("historical task key differs from verified device"));
         }
         let event = c.verify(&accepted.public_key)?;
