@@ -76,6 +76,7 @@ fn a_task_at_its_event_limit_does_not_stall_the_assignees_other_tasks() -> TestR
 #[test]
 fn task_messages_carry_the_task_id_and_terminal_summaries_survive_compaction() -> TestResult {
     let f = Fixture::new()?;
+    f.assert_unsigned_native_profile_refused()?;
     let c = sign(&f.human, "thread", "start", start("summary", "thread"))?;
     assert!(project(&f.human, &c)?.accepted);
     let c = sign(
@@ -96,8 +97,8 @@ fn task_messages_carry_the_task_id_and_terminal_summaries_survive_compaction() -
     assert_eq!(view["result_summary"], "Completed with a bounded result summary");
     assert_eq!(view["actors"]["requester"]["principal_id"], "human");
     assert_eq!(view["actors"]["assignee"]["principal_id"], "agent");
-    assert_eq!(view["actors"]["requester"]["actor_kind_verified"], false);
-    assert_eq!(view["actors"]["assignee"]["actor_kind_verified"], false);
+    assert_eq!(view["actors"]["requester"]["actor_kind_verified"], true);
+    assert_eq!(view["actors"]["assignee"]["actor_kind_verified"], true);
     assert_eq!(
         f.human.task_message_metadata("thread", "complete")?.ok_or("metadata")?["task_id"],
         "summary"

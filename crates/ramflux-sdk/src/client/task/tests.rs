@@ -51,6 +51,34 @@ async fn sibling(
     )))
 }
 impl Fixture {
+    fn assert_unsigned_native_profile_refused(&self) -> TestResult {
+        for (local, remote) in [(&self.human, &self.agent), (&self.agent, &self.human)] {
+            let mut unsigned = own::manifest(remote)?;
+            let principal = unsigned.principal_id.clone();
+            let before = local.read_profile_facts(&principal).ok_or("verified native profile")?;
+            let record = &mut unsigned.custody.as_mut().ok_or("native custody")?.publication.record;
+            let mut missing = serde_json::to_value(&record)?;
+            missing["body"].as_object_mut().ok_or("native record body")?.remove("profile");
+            assert!(
+                serde_json::from_value::<
+                    ramflux_protocol::custody::Envelope<ramflux_protocol::custody::DeviceSet>,
+                >(missing)
+                .is_err(),
+                "current native records must carry their signed profile fact"
+            );
+            record.signature.clear();
+            assert!(
+                local.persist_observed_identity_directory_now(&unsigned).is_err(),
+                "an unsigned native profile must not become verified task authority"
+            );
+            assert_eq!(
+                local.read_profile_facts(&principal).ok_or("retained native profile")?.profile,
+                before.profile,
+                "refused unsigned evidence must not replace the verified native profile"
+            );
+        }
+        Ok(())
+    }
     fn new() -> Result<Self, SdkError> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let root = ramflux_test_support::TestPath::new()
@@ -152,6 +180,7 @@ fn task_carriers_preserve_typed_event_bytes_and_reject_duplicate_json_members() 
 #[test]
 fn task_actor_kind_is_unverified_and_agent_cannot_accept_its_own_proposal() -> TestResult {
     let f = Fixture::new()?;
+    f.assert_unsigned_native_profile_refused()?;
     let proposal = sign(&f.agent, "thread", "proposal", proposal())?;
     assert!(project(&f.human, &proposal)?.accepted);
     let self_accept = sign(
@@ -172,10 +201,10 @@ fn task_actor_kind_is_unverified_and_agent_cannot_accept_its_own_proposal() -> T
     let row = f.human.task_get(Some("thread"), "proposal")?;
     assert_eq!(row["requester"], "human");
     assert_eq!(row["actors"]["acceptor"]["principal_id"], "human");
-    assert_eq!(row["actors"]["requester"]["actor_kind_verified"], false);
-    assert_eq!(row["actors"]["assignee"]["actor_kind_verified"], false);
-    assert_eq!(row["actors"]["acceptor"]["actor_kind_verified"], false);
-    assert_eq!(row["actor_kind_verified"], false);
+    assert_eq!(row["actors"]["requester"]["actor_kind_verified"], true);
+    assert_eq!(row["actors"]["assignee"]["actor_kind_verified"], true);
+    assert_eq!(row["actors"]["acceptor"]["actor_kind_verified"], true);
+    assert_eq!(row["actor_kind_verified"], true);
     Ok(())
 }
 #[test]
