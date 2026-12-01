@@ -181,9 +181,7 @@ async fn prepare_case(
     let gateway = std::sync::Arc::clone(&fixture.gateway);
     let started = Box::pin(start(fixture)).await?;
     let handle = started.actor.connection_for_test().ok_or("connection handle")?;
-    let initial = wait_for(io.output.recv(), "initial Connected Resume frame")
-        .await?
-        .ok_or("session output closed before initial Connected Resume frame")?;
+    let initial = initial_frame(&mut io, &gateway).await?;
     assert!(
         matches!(initial, GatewayClientFrame::Resume { resume } if resume.after_inbox_seq == 0)
     );
@@ -454,11 +452,35 @@ async fn next_recovery_resume(
     }
 }
 
+/// Complete only real MLS startup RPCs before inspecting the first receive frame.
+/// Any other frame still reaches the original Resume assertion unchanged.
+async fn initial_frame(
+    io: &mut crate::bus::connection_manager::tests::SessionIo,
+    gateway: &std::sync::Arc<std::sync::Mutex<super::fixture::Gateway>>,
+) -> Case<GatewayClientFrame> {
+    const STARTUP_FRAME_LIMIT: usize = 32;
+    for _ in 0..STARTUP_FRAME_LIMIT {
+        let frame = wait_for(io.output.recv(), "initial Connected Resume frame")
+            .await?
+            .ok_or("session output closed before initial Connected Resume frame")?;
+        let response = gateway.lock().map_err(|_| "gateway")?.mls_response(&frame)?;
+        match response {
+            Some(response) => send(io, &response)?,
+            None => return Ok(frame),
+        }
+    }
+    Err("MLS startup exceeded its bounded frame budget".into())
+}
+
 fn reply_to_courier(
     io: &crate::bus::connection_manager::tests::SessionIo,
     gateway: &std::sync::Arc<std::sync::Mutex<super::fixture::Gateway>>,
     frame: GatewayClientFrame,
 ) -> Case {
+    let response = gateway.lock().map_err(|_| "gateway")?.mls_response(&frame)?;
+    if let Some(response) = response {
+        return send(io, &response);
+    }
     let response = match frame {
         GatewayClientFrame::Submit { submit } => GatewayServerFrame::Deliver {
             entry: GatewayInboxEntry {
@@ -520,7 +542,11 @@ async fn recover(state: &mut Recovery) -> Case<BTreeSet<String>> {
                     }
                     frame @ (GatewayClientFrame::Submit { .. }
                         | GatewayClientFrame::OwnDeviceFanout { .. }
-                        | GatewayClientFrame::PrekeyFetch { .. }) => reply_to_courier(io, gateway, frame)?,
+                        | GatewayClientFrame::PrekeyFetch { .. }
+                        | GatewayClientFrame::KeyPackageStatus { .. }
+                        | GatewayClientFrame::KeyPackagePublish { .. }
+                        | GatewayClientFrame::KeyPackageFetch { .. }
+                        | GatewayClientFrame::DmOrder { .. }) => reply_to_courier(io, gateway, frame)?,
                     other => return Err(format!("unexpected recovery frame {}", serde_json::to_value(other)?["frame_type"]).into()),
                 }
             }

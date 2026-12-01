@@ -126,6 +126,7 @@ pub(super) type OwnCopyProbe = Box<dyn Fn(&str) -> bool + Send>;
 
 #[derive(Default)]
 pub(super) struct Gateway {
+    seeded_mls: Option<(Arc<native::NativeGateway>, ramflux_protocol::custody::DeviceRef)>,
     pub sessions: BTreeMap<String, usize>,
     pub sent: Vec<ramflux_protocol::Envelope>,
     /// Every submitted envelope, whatever the gateway answered.
@@ -184,6 +185,15 @@ pub(super) struct Gateway {
 }
 
 impl Gateway {
+    /// The channel-backed source session uses the same real MLS services as its TLS peer.
+    pub(super) fn mls_response(
+        &self,
+        frame: &GatewayClientFrame,
+    ) -> Case<Option<GatewayServerFrame>> {
+        let (native, device) = self.seeded_mls.as_ref().ok_or("seeded MLS gateway missing")?;
+        native.mls_frame(device, frame)
+    }
+
     /// Envelopes the task courier submitted, without the own-device copies the same account
     /// sends through this gateway.
     #[cfg(feature = "durability-test-hooks")]
@@ -399,6 +409,15 @@ impl Fixture {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let native = Arc::new(native::NativeGateway::new(&root)?);
+        let branch = source.client.device_branch.as_ref().ok_or("native source branch")?;
+        gateway.lock().map_err(|_| "gateway")?.seeded_mls = Some((
+            Arc::clone(&native),
+            ramflux_protocol::custody::DeviceRef {
+                account_anchor: source.client.own_account_anchor()?,
+                device_id: branch.device_id.clone(),
+                device_epoch: branch.device_epoch,
+            },
+        ));
         let shared = gateway.clone();
         let server = tokio::spawn(async move {
             let mut connections = tokio::task::JoinSet::new();
