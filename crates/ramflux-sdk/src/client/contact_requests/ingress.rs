@@ -218,9 +218,9 @@ impl RamfluxClient {
         let db = self.account_db()?;
         let now = now_unix_timestamp();
         if db.contact_request_fence(peer, now)?.is_some()
-            || db.contact_request(peer, "inbound")?.is_some_and(|row| {
-                matches!(row.state.as_str(), "blocked" | "declined")
-            })
+            || db
+                .contact_request(peer, "inbound")?
+                .is_some_and(|row| matches!(row.state.as_str(), "blocked" | "declined"))
             || !self.contact_admission_capacity(Some(peer), now)?
         {
             return Ok(false);
