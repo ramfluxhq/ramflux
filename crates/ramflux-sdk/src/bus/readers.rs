@@ -70,6 +70,19 @@ impl AccountReaders {
     pub(super) fn generation_path(&self) -> &std::path::Path {
         &self.generation_path
     }
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+    /// False only while this account's connection exists and is not yet `Live` (startup,
+    /// reconnect backoff, revoked branch). An account without a connection manager is not gated.
+    pub(super) fn networking_not_live(&self) -> bool {
+        self.view
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .connection
+            .as_ref()
+            .is_some_and(|connection| {
+                connection.snapshot().state != super::connection_manager::NetworkingState::Live
+            })
+    }
     #[cfg(test)]
     pub(super) fn connection_for_test(
         &self,
