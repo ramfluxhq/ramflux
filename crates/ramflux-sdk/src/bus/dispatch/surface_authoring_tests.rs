@@ -4,24 +4,24 @@
 //! Foreign updates are refused before the local producer can build a hashless delta carrier.
 use super::*;
 use crate::bus::runtime_tests;
+use crate::client::native_test_support::Fixture as Native;
 use crate::client::surface::SurfaceSender;
 use crate::client::surface::test_support::{create_frame, text_snapshot};
-use std::sync::{Arc, atomic::AtomicBool};
 #[test]
 fn non_author_send_is_typed_before_delta_hash_construction()
 -> Result<(), Box<dyn std::error::Error>> {
     let root = runtime_tests::root("surface-author-preflight");
-    let author = runtime_tests::account(
-        &root.join("author"),
+    let author = Native::blocking_with_principal_at(
+        root.child("author"),
         "author",
-        None,
-        Arc::new(AtomicBool::new(false)),
+        "device-author",
+        "author",
     )?;
-    let reader = runtime_tests::account(
-        &root.join("reader"),
+    let reader = Native::blocking_with_principal_at(
+        root.child("reader"),
         "reader",
-        None,
-        Arc::new(AtomicBool::new(false)),
+        "device-reader",
+        "reader",
     )?;
     let create = crate::SurfaceSendRequest::event(&create_frame(
         "thread",
@@ -30,9 +30,7 @@ fn non_author_send_is_typed_before_delta_hash_construction()
     let body: Send = serde_json::from_value(serde_json::to_value(&create)?)?;
     let raw = ramflux_protocol::decode_base64url(&create.wire_base64)?;
     let carrier = prepare_carrier(&author.client, &body, PayloadKind::Event, &raw, "surface")?;
-    reader.client.persist_root_verified_directory(
-        &crate::client::identity_authority::test_support::public_manifest(&author.client)?,
-    )?;
+    reader.client.persist_observed_identity_directory_now(&author.manifest)?;
     reader.client.account_db()?.persist_client_record(
         "conversation",
         "thread",
