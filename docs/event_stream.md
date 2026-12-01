@@ -55,6 +55,27 @@ A slow client receives `stream.lagged` with `last_delivered_seq`, `dropped_frame
 from that cursor. Replay is bounded and the account writer never waits for a
 slow subscriber. Account lock or daemon stop closes the stream.
 
+## Slow consumers and connection close
+
+A consumer that stops reading is handled in two steps:
+
+1. **Per subscription.** When the connection's outbound queue (64 frames) is nearly full, the
+   daemon queues one final `stream.lagged` frame for the overflowing subscription (existing
+   frame shape; no new reason value) and drops that subscription. The notice keeps FIFO order:
+   it arrives after every frame the subscription already delivered.
+2. **Per connection.** Each socket write has a 10 second deadline. Once any subscription on the
+   connection has been lagged, the deadline is 60 seconds so the notice can still be read. If
+   the socket stays blocked past the deadline, the daemon closes the whole connection; the
+   client reads EOF ("local bus closed"). The daemon keeps running and accepts a new connection.
+
+Clients must treat EOF as "reconnect, then resubscribe from the last applied cursor (or take a
+new snapshot)". EOF is never an account lock: a lock arrives as an explicit app-lock frame.
+
+Every close is logged once at target `ramflux_sdk::bus` with `connection_id`, a typed `reason`
+and `queued` (frames still queued): `peer_eof`, `write_timeout`, `write_error`,
+`outbound_closed`, `connection_error` or `shutdown`. A `stream.lagged` that cannot be queued is
+logged with reason `outbound_full` or `outbound_closed`. No payloads or secrets are logged.
+
 ## Bounded journal pages
 
 `stream.read` is an account-scoped reader-pool method. It accepts optional

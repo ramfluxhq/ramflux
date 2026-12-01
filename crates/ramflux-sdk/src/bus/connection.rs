@@ -157,6 +157,8 @@ pub(super) async fn handle<S: crate::platform::listener::BusStream>(
     let generations = stream.subscription_generations();
     let (reader, writer) = stream.into_halves();
     let (outbound, receiver) = super::outbound::LocalBusOutbound::channel(64, generations);
+    let close = Rc::new(CloseState::default());
+    let _close_log = CloseLog { id, state: Rc::clone(&close) };
     let outbound = outbound.with_fences(Arc::clone(&supervisor.app_fences));
     supervisor.controls.borrow_mut().insert(id, outbound.clone());
     let credential_input =
@@ -172,6 +174,7 @@ pub(super) async fn handle<S: crate::platform::listener::BusStream>(
         secret_receiver,
         Rc::clone(&supervisor),
         id,
+        Rc::clone(&close),
     ));
     let _cleanup =
         ConnectionTasks { reader: reader_task.abort_handle(), writer: writer_task.abort_handle() };
@@ -184,6 +187,12 @@ pub(super) async fn handle<S: crate::platform::listener::BusStream>(
     let result = loop {
         tokio::select! {
             _ = disconnected.changed() => break Ok(()),
+            // The writer exited (write timeout, socket error): its half of the socket is gone, so
+            // the peer already reads EOF. End the whole connection and release its subscriptions.
+            () = outbound.closed() => {
+                close.note("outbound_closed", 0);
+                break Ok(());
+            }
             () = tokio::time::sleep_until(ceremony_deadline(ceremony.as_ref())), if ceremony_pending(ceremony.as_ref()) => {
                 if let Some(pending) = ceremony.as_mut() {
                     pending.expire();
@@ -217,8 +226,82 @@ pub(super) async fn handle<S: crate::platform::listener::BusStream>(
             }
         }
     };
+    match &result {
+        Ok(()) => close.note("peer_eof", outbound.queued()),
+        Err(_) => close.note("connection_error", outbound.queued()),
+    }
     finish_connection(credential_input, requests, &supervisor, id, reader_task, writer_task).await;
     result
+}
+
+/// Per-frame socket write deadline for a peer that stops reading.
+const WRITE_DEADLINE: Duration = Duration::from_secs(10);
+/// Deadline once a subscription on the connection was lagged: the peer is known to be slow, and
+/// its `stream.lagged` notice must reach it before the connection is closed.
+const LAGGED_WRITE_DEADLINE: Duration = Duration::from_secs(60);
+
+/// First recorded reason a connection ended, and the frames still queued at that moment.
+#[derive(Default)]
+struct CloseState {
+    first: std::cell::Cell<Option<(&'static str, usize)>>,
+}
+
+impl CloseState {
+    fn note(&self, reason: &'static str, queued: usize) {
+        if self.first.get().is_none() {
+            self.first.set(Some((reason, queued)));
+        }
+    }
+}
+
+/// Logs exactly one structured line when a local-bus connection ends, including when the
+/// connection task is aborted by daemon shutdown.
+struct CloseLog {
+    id: u64,
+    state: Rc<CloseState>,
+}
+
+impl Drop for CloseLog {
+    fn drop(&mut self) {
+        let (reason, queued) = self.state.first.get().unwrap_or(("shutdown", 0));
+        if matches!(reason, "peer_eof" | "shutdown") {
+            tracing::info!(target: "ramflux_sdk::bus", connection_id = self.id, reason, queued, "local bus connection closed");
+        } else {
+            tracing::warn!(target: "ramflux_sdk::bus", connection_id = self.id, reason, queued, "local bus connection closed");
+        }
+    }
+}
+
+/// Socket write with a deadline that grows once the peer was lagged; records why it failed.
+async fn bounded_write<F>(
+    write: F,
+    receiver: &super::outbound::Receiver,
+    close: &CloseState,
+) -> Result<(), SdkError>
+where
+    F: Future<Output = Result<(), SdkError>>,
+{
+    tokio::pin!(write);
+    let outcome = match tokio::time::timeout(WRITE_DEADLINE, &mut write).await {
+        Ok(done) => Some(done),
+        Err(_) if receiver.lag_signaled() => {
+            tokio::time::timeout(LAGGED_WRITE_DEADLINE.saturating_sub(WRITE_DEADLINE), &mut write)
+                .await
+                .ok()
+        }
+        Err(_) => None,
+    };
+    match outcome {
+        Some(Ok(())) => Ok(()),
+        Some(Err(error)) => {
+            close.note("write_error", receiver.queued());
+            Err(error)
+        }
+        None => {
+            close.note("write_timeout", receiver.queued());
+            Err(closed())
+        }
+    }
 }
 
 async fn finish_connection(
@@ -651,6 +734,7 @@ async fn write_responses<W: AsyncWrite + Unpin>(
     mut secret_receiver: mpsc::Receiver<SecretResponse>,
     supervisor: Rc<Supervisor>,
     id: u64,
+    close: Rc<CloseState>,
 ) -> Result<(), SdkError> {
     let _lifetime = WriterStopped { supervisor: Rc::clone(&supervisor), connection: id };
     loop {
@@ -666,12 +750,13 @@ async fn write_responses<W: AsyncWrite + Unpin>(
                     );
                     response.bytes = zeroize::Zeroizing::new(super::io::encode_local_bus_frame(&response.refusal)?);
                 }
-                tokio::time::timeout(Duration::from_secs(10),super::io::write_encoded_local_bus_frame(&mut writer,&response.bytes)).await.map_err(|_|closed())??;
+                bounded_write(super::io::write_encoded_local_bus_frame(&mut writer, &response.bytes), &receiver, &close).await?;
                 continue;
             }
             frame = receiver.recv() => frame,
         };
         let Some(mut frame) = frame else {
+            close.note("outbound_closed", 0);
             break;
         };
         let _delivery = Arc::clone(&supervisor.app_fences.delivery).read_owned().await;
@@ -698,16 +783,21 @@ async fn write_responses<W: AsyncWrite + Unpin>(
             })();
             match encoded {
                 Ok(bytes) => {
-                    tokio::time::timeout(
-                        Duration::from_secs(10),
+                    bounded_write(
                         super::io::write_encoded_local_bus_frame(&mut writer, &bytes),
+                        &receiver,
+                        &close,
                     )
-                    .await
-                    .map_err(|_| closed())??;
+                    .await?;
                 }
                 Err(error) => {
                     frame.frame = super::io::local_bus_error(&frame.frame, &error);
-                    write_local_bus_frame(&mut writer, &frame.frame).await?;
+                    bounded_write(
+                        write_local_bus_frame(&mut writer, &frame.frame),
+                        &receiver,
+                        &close,
+                    )
+                    .await?;
                 }
             }
             continue;
@@ -716,17 +806,15 @@ async fn write_responses<W: AsyncWrite + Unpin>(
             let encoded = super::io::encode_local_bus_frame(&frame.frame);
             super::secrets::wipe(&mut frame.frame.body);
             let encoded = zeroize::Zeroizing::new(encoded?);
-            tokio::time::timeout(
-                Duration::from_secs(10),
+            bounded_write(
                 super::io::write_encoded_local_bus_frame(&mut writer, &encoded),
+                &receiver,
+                &close,
             )
-            .await
-            .map_err(|_| closed())??;
+            .await?;
             continue;
         }
-        tokio::time::timeout(Duration::from_secs(10), super::outbound::write(&mut writer, &frame))
-            .await
-            .map_err(|_| closed())??;
+        bounded_write(super::outbound::write(&mut writer, &frame), &receiver, &close).await?;
         if frame.frame.method == "daemon.stop" {
             supervisor.finish_stop_response(id, &frame.frame.request_id);
         }

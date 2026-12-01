@@ -12,6 +12,8 @@ use std::sync::{Arc, Mutex};
 pub(crate) struct SessionQueue {
     inner: Mutex<Pending>,
     wake: tokio::sync::Notify,
+    /// Set once any subscription on the connection was told `stream.lagged`.
+    lagged: std::sync::atomic::AtomicBool,
 }
 
 struct Pending {
@@ -24,6 +26,7 @@ impl SessionQueue {
         Arc::new(Self {
             inner: Mutex::new(Pending { order: VecDeque::new(), frames: BTreeMap::new() }),
             wake: tokio::sync::Notify::new(),
+            lagged: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -55,6 +58,14 @@ impl SessionQueue {
         let mut pending = lock(&self.inner);
         let account = pending.order.pop_front()?;
         pending.frames.remove(&account)
+    }
+
+    pub(super) fn mark_lagged(&self) {
+        self.lagged.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(super) fn lag_signaled(&self) -> bool {
+        self.lagged.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub(super) async fn notified(&self) {
