@@ -259,6 +259,13 @@ async fn case(hold: bool, mut wall: tokio::sync::watch::Receiver<bool>) -> TestR
     let (mut runtime, mut batches) = runtime(account, &root, id.clone());
     within(&mut wall, runtime.refresh_transient_host(), "test: transient host deadline").await?;
     assert!(runtime.transient.consumer.is_some(), "test: actor owns the transient consumer");
+    // C1 reconnect fence: typing is consumed only after a durable inbox pass finished and an
+    // empty fetch followed it. The inbox is empty here, so the pass completes cleanly.
+    {
+        let client = &runtime.state.accounts.get(&id).ok_or("account")?.client;
+        client.begin_inbox_drain(1);
+        client.finish_inbox_drain(1, true, true);
+    }
     let mut port = runtime.state.accounts.get(&id).ok_or("account")?.live_session_client()?;
     let taken =
         within(&mut wall, port.take_ephemeral_consumer(), "test: consumer takeover deadline")

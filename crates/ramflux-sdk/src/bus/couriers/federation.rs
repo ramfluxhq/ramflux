@@ -54,7 +54,7 @@ pub(crate) async fn material(
     };
     if let Some((anchor, operation)) = request.dm {
         context
-            .ensure_dm(anchor, operation, manifest.as_ref().map(|(_, value)| value.clone()))
+            .ensure_dm(anchor, operation, manifest.as_ref().map(|(_, value)| value.clone()), class)
             .await?;
     }
     Ok(SendMaterial { manifest, bundle: None })

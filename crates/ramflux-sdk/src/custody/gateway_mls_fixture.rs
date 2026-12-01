@@ -124,7 +124,18 @@ impl Node {
             crate::mls::order::ConvStore::new(&kv).get(&scope.conversation_id)?.is_none(),
             "a cold recipient must have no group before receiving its Welcome"
         );
-        let mut engine = self.engine(&sender.client, sender.config.clone())?;
+        // The sender's own config dials a dead address. Production `ensure_dm` fetches the peer
+        // manifests over the gateway, so the sender engine reaches the fixture gateway, which
+        // serves the manifests scripted by the caller.
+        let mut lookup = sender.config.clone();
+        lookup.gateway_addr = config.gateway_addr;
+        lookup.tcp_gateway_addr = config.tcp_gateway_addr;
+        lookup.server_name.clone_from(&config.server_name);
+        lookup.ca_cert.clone_from(&config.ca_cert);
+        lookup.transport_kind = config.transport_kind;
+        lookup.timeout = config.timeout;
+        lookup.quic_fallback_timeout = config.quic_fallback_timeout;
+        let mut engine = self.engine(&sender.client, lookup)?;
         crate::bus::dispatch::conversation_security::ensure_dm(
             &sender.client,
             &mut engine,

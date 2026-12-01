@@ -311,9 +311,9 @@ impl AccountRuntime {
                     return Err(error);
                 }
             }
-            AccountWork::EnsureDm { generation, anchor, manifest, reply } => {
+            AccountWork::EnsureDm { generation, anchor, manifest, class, reply } => {
                 if generation == handle.generation() && !reply.is_closed() {
-                    let result = Self::apply_mls_prepare(account, anchor, manifest).await;
+                    let result = Self::apply_mls_prepare(account, anchor, manifest, class).await;
                     let _ = reply.send(result);
                 }
             }
@@ -412,6 +412,7 @@ impl AccountRuntime {
         account: &mut LocalBusAccountState,
         anchor: Option<(String, String)>,
         manifest: Option<Box<crate::prekey::SdkDeviceManifestResponse>>,
+        class: crate::bus::connection_manager::CallClass,
     ) -> Result<(), SdkError> {
         let Some((anchor, operation)) = anchor else {
             return crate::bus::dispatch::conversation_security::on_unlock(account).await;
@@ -419,7 +420,7 @@ impl AccountRuntime {
         if let Some(manifest) = manifest {
             account.client.accept_fetched_device_manifest(*manifest, &anchor, "mls-prepare")?;
         }
-        let mut engine = account.session_client().await?;
+        let mut engine = account.session_client().await?.with_class(class);
         let result = crate::bus::dispatch::conversation_security::ensure_dm(
             &account.client,
             &mut engine,

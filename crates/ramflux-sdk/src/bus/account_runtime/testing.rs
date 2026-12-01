@@ -563,13 +563,37 @@ impl AccountSessionHarness {
         self.drive(client.take_ephemeral_consumer()).await
     }
 
-    /// Exercise this live gateway transport after a router restart, before measurement.
+    /// Exercise the live transport and await startup publication bookkeeping before measurement.
     /// # Errors
     /// Returns the actual session or router failure.
     pub async fn warm_transport(&mut self) -> Result<(), SdkError> {
         let mut client = self.session()?;
         self.drive(client.cursor()).await?;
-        Ok(())
+        // A live transport does not imply that the startup publication's writer result
+        // has applied. Keep that durable setup work before any persistence baseline.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let account = self
+                    .runtime
+                    .state
+                    .accounts
+                    .get(&self.runtime.id)
+                    .ok_or(SdkError::AccountDbNotUnlocked)?;
+                if account.layer_publish.initial_pass_completed {
+                    return Ok(());
+                }
+                let work = self
+                    .runtime
+                    .recv_connection_work()
+                    .await
+                    .ok_or(SdkError::GatewaySessionNotEstablished)?;
+                Box::pin(self.runtime.apply_connection_work(work)).await?;
+            }
+        })
+        .await
+        .map_err(|_| {
+            SdkError::GatewaySessionRejected("fixture startup publication deadline".into())
+        })?
     }
 
     /// Pump the account writer while waiting for authenticated ciphertext handoff.

@@ -96,28 +96,6 @@ pub(crate) async fn receive_copy(
     Ok(received.routing.is_some())
 }
 
-/// Run the actual generated prepare/decrypt path with the caller's W1 persistence cut.
-pub(crate) async fn receive_copy_joining(
-    client: &mut RamfluxClient,
-    config: &GatewaySessionConfig,
-    entry: &crate::GatewayInboxEntry,
-    persist: impl FnOnce(
-        &RamfluxClient,
-        crate::client::routed::JoinedW1<'_>,
-    ) -> Result<(Option<Vec<u8>>, Vec<usize>), crate::SdkError>,
-) -> Result<(), crate::SdkError> {
-    let mut engine = crate::GatewaySessionEngine::with_test_transport(
-        config.clone(),
-        Box::new(super::sibling::NoNetwork),
-    );
-    let pool = ramflux_transport::RelayQuicPool::new(
-        ramflux_transport::RelayQuicPoolConfig::functional_default()
-            .map_err(|error| crate::SdkError::LocalBus(error.to_string()))?,
-    );
-    Box::pin(client.apply_routed_entry_joining(&mut engine, &pool, entry, None, persist)).await?;
-    Ok(())
-}
-
 pub(crate) fn seed_pair(a: &RamfluxClient, b: &RamfluxClient) -> Result<(), crate::SdkError> {
     let own = a.owned_device_identity()?;
     let peer = b.owned_device_identity()?;

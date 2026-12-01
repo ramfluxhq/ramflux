@@ -471,55 +471,6 @@ mod retention_tests {
     }
 }
 
-#[cfg(test)]
-pub(crate) async fn test_fetch_material(
-    context: &SessionContext,
-    config: crate::GatewaySessionConfig,
-) -> Result<SendMaterial, SdkError> {
-    let work = Work {
-        status_id: String::new(),
-        conversation: String::new(),
-        message: String::new(),
-        wire_message: None,
-        receiver: String::new(),
-        sender: "receipt-peer".into(),
-        root: None,
-        at: 0,
-        sealed_at: 0,
-        retry_from: 0,
-        attempts: 0,
-        next_at: 0,
-        packet: None,
-    };
-    let message = GatewayDirectMessage {
-        conversation_id: String::new(),
-        message_id: String::new(),
-        envelope_id: String::new(),
-        source_principal_id: String::new(),
-        sender_id: String::new(),
-        recipient_device_id: None,
-        recipient_principal_commitment: None,
-        target_delivery_id: String::new(),
-        encrypted_body: Vec::new(),
-        created_at: 0,
-        ttl: crate::offline_retention::RECEIPT_TTL_SECS,
-    };
-    let mut plan = Plan {
-        key: String::new(),
-        fingerprint: serde_json::Value::Null,
-        work,
-        message,
-        body: Vec::new(),
-        config: crate::bus::connection_manager::SessionMetadata::sealing_config_for(&config)?,
-        request: Some(SendMaterialRequest {
-            root: None,
-            prekey: Some("receipt-peer".into()),
-            dm: None,
-        }),
-    };
-    fetch_material(context, &mut plan).await
-}
-
 // Run the actual courier loop; the fixture owns only its account-writer checkpoints.
 #[cfg(test)]
 pub(crate) async fn test_flush(account: &mut LocalBusAccountState) -> Result<usize, SdkError> {

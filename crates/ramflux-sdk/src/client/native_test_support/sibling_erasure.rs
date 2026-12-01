@@ -121,12 +121,18 @@ async fn authored_full(
     let envelope = source.seal_inner_to_with_id(peer, &prepared.wire, &message.envelope_id)?;
     source.client.project_authored_message(&message, &prepared.exact, &[])?;
     peer.receive(envelope.clone(), 1).await?;
-    let capture: serde_json::Value = source
-        .client
-        .account_db()?
-        .load_actor_state(&format!("own-history/capture/{}", message.message_id))?
-        .ok_or("test: original authored capture missing")?;
-    Ok((serde_json::from_value(capture["sent"].clone())?, message, envelope))
+    // The retired authored courier kept an `own-history/capture` row; the retained original
+    // evidence now lives under `routed/origin-evidence` and is exported as a history item.
+    let owner = ramflux_protocol::decode_base64url(&message.message_id)?;
+    let item = source.client.export_generated_history_item(&owner)?;
+    let sent = g::OwnSentMessage {
+        envelope_id: message.envelope_id.clone(),
+        message_id: message.message_id.clone(),
+        sender_id: message.sender_id.clone(),
+        exact_inner: item.exact_inner,
+        ..Default::default()
+    };
+    Ok((sent, message, envelope))
 }
 
 fn deliver_copies(

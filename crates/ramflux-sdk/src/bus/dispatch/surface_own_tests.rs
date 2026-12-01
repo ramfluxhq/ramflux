@@ -75,6 +75,9 @@ async fn sibling_fixture_contacts(
     let mut peer = Box::pin(super::dm_tests::peer_fixture(root, source)).await?;
     peer.directory.abort();
     let sibling = Box::pin(bus::sibling(source, "sender", "device-sibling")).await?;
+    // C1: own copies travel in the own-device MLS group. The enrolled sibling is admitted to it
+    // here, so the first copy needs no group-order or KeyPackage exchange from the node fixture.
+    crate::client::native_test_support::mls::ensure_own_cohort(&source.client, &[&sibling.client])?;
     let own = super::fixture::manifest(&source.client)?;
     let remote = super::fixture::manifest(&peer.peers.first().ok_or("peer")?.client)?;
     sibling.client.persist_observed_identity_directory_now(&remote)?;
@@ -1078,6 +1081,7 @@ async fn restored_contact_bootstrap() -> TestResult {
         HeadUse::NewAuthorization,
         &sibling.client.device_identity_for_root(&peer_root, "device-peer-one")?,
     )?;
+    deliver_peer_add(&source, &peer, &sibling)?;
     let peer_config = crate::client::native_test_support::bus::config_for(&peer.client, &config)?;
     let mut engine = GatewaySessionEngine::with_test_transport(
         peer_config,
@@ -1127,6 +1131,21 @@ async fn restored_contact_bootstrap() -> TestResult {
     directory.abort();
     drop((source, state, peer));
     std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// C1: a DM is an MLS group, so the peer's first message reaches the restored device only
+/// after the Add that admits it; deliver that Add as the live peer would.
+fn deliver_peer_add(
+    source: &LocalBusAccountState,
+    peer: &LocalBusAccountState,
+    sibling: &LocalBusAccountState,
+) -> TestResult {
+    crate::client::native_test_support::mls::add_dm_cohort(
+        &source.client,
+        &[&peer.client],
+        &[&sibling.client],
+    )?;
     Ok(())
 }
 

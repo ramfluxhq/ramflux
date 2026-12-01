@@ -1151,12 +1151,6 @@ mod receive_source;
 #[path = "receive_own_copy.rs"]
 mod receive_own_copy;
 
-#[path = "own_copy_ack_binding.rs"]
-mod own_copy_ack_binding;
-
-#[path = "receive_reset.rs"]
-mod receive_reset;
-
 #[path = "receive_w0.rs"]
 mod receive_w0;
 

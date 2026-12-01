@@ -6,6 +6,6 @@ use crate::SdkError;
 use crate::bus::{connection_manager::SessionContext, couriers::writer::Writer};
 
 pub(crate) async fn pass(context: SessionContext, _writer: Writer) -> Result<bool, SdkError> {
-    context.mls_lifecycle(None, None).await?;
+    context.mls_lifecycle(None, None, crate::bus::connection_manager::CallClass::Bulk).await?;
     Ok(false)
 }

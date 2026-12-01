@@ -260,16 +260,17 @@ impl RamfluxClient {
         self.validate_own_context_namespace(&packet.context)?;
         let conversation = &packet.context.conversation_id;
         self.account_db()?.write_transaction(|| {
+            let own_principal = self
+                .device_branch
+                .as_ref()
+                .ok_or(SdkError::IdentityRootMissing)?
+                .principal_id
+                .clone();
             for manifest in &packet.manifests {
+                let own = manifest.principal_id == own_principal;
                 let existing =
                     self.account_db()?.client_record("identity", &manifest.principal_id)?;
-                let commitment = if manifest.principal_id
-                    == self
-                        .device_branch
-                        .as_ref()
-                        .ok_or(SdkError::IdentityRootMissing)?
-                        .principal_id
-                {
+                let commitment = if own {
                     self.surface_local_root_commitment()?
                 } else {
                     existing
@@ -279,7 +280,12 @@ impl RamfluxClient {
                         .to_owned()
                 };
                 crate::client::contact::verify_device_manifest(manifest, &commitment)?;
-                self.persist_identity_directory(manifest)?;
+                // The importer's own root is pinned by its own custody record. A bundled copy can
+                // predate a device enrollment and is never a source of authority for it, so it is
+                // verified but not persisted (persisting an older epoch is a custody rollback).
+                if !own {
+                    self.persist_identity_directory(manifest)?;
+                }
             }
             self.import_surface_context(&packet.context)?;
             let first =

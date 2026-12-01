@@ -348,14 +348,18 @@ impl SessionContext {
         anchor: String,
         operation: String,
         manifest: Option<crate::SdkDeviceManifestResponse>,
+        class: CallClass,
     ) -> Result<(), SdkError> {
-        self.mls_lifecycle(Some((anchor, operation)), manifest).await
+        self.mls_lifecycle(Some((anchor, operation)), manifest, class).await
     }
 
+    /// `class` is the scheduling class of the caller that needs the group: the writer runs the
+    /// lifecycle's network calls in that class, so a receipt is not queued behind bulk work.
     pub(crate) async fn mls_lifecycle(
         &self,
         anchor: Option<(String, String)>,
         manifest: Option<crate::SdkDeviceManifestResponse>,
+        class: CallClass,
     ) -> Result<(), SdkError> {
         let sender = self.connection.shared.account_work.as_ref();
         #[cfg(test)]
@@ -367,6 +371,7 @@ impl SessionContext {
                 generation: self.generation,
                 anchor,
                 manifest: manifest.map(Box::new),
+                class,
                 reply,
             })
             .await

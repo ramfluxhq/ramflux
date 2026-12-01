@@ -41,21 +41,31 @@ async fn inbound_contact_request_lands_once_admission_succeeds_without_a_client_
             let own = manifest(&client).map_err(|error| error as Box<dyn std::error::Error>)?;
             let peer = Box::pin(crate::client::native_test_support::Fixture::new("contact-source"))
                 .await?;
+            let manifests = std::collections::BTreeMap::from([
+                (own.principal_commitment.clone(), own.clone()),
+                (peer.manifest.principal_commitment.clone(), peer.manifest.clone()),
+            ]);
+            // The fixture gateway serves both manifests while the cold establishment runs.
+            fixture.script.lock().map_err(|_| "script lock")?.ordinary =
+                Some(ordinary::SessionScript {
+                    manifests,
+                    live_head: Some((
+                        fixture.config.account_root.clone(),
+                        fixture.config.account_id.clone(),
+                    )),
+                    ..ordinary::SessionScript::default()
+                });
             let inbox = Box::pin(fixture.mls.contact_entries(&peer, &client, &config, &own))
                 .await
                 .map_err(|error| error as Box<dyn std::error::Error>)?;
-            fixture.script.lock().map_err(|_| "script lock")?.ordinary =
-                Some(ordinary::SessionScript {
-                    inbox,
-                    manifests: std::collections::BTreeMap::from([
-                        (own.principal_commitment.clone(), own),
-                        (peer.manifest.principal_commitment.clone(), peer.manifest.clone()),
-                    ]),
-                    resumes: 0,
-                    acknowledgements: 0,
-                    held_ack: None,
-                    ..ordinary::SessionScript::default()
-                });
+            fixture
+                .script
+                .lock()
+                .map_err(|_| "script lock")?
+                .ordinary
+                .as_mut()
+                .ok_or("scripted session")?
+                .inbox = inbox;
             let reader = client.account_db()?.open_reader()?;
             let actor = Box::pin(NativeActor::start(
                 client,

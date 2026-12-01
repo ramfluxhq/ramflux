@@ -421,12 +421,15 @@ impl RamfluxClient {
                 }
             }
             g::content::Value::Edit(_) => {
-                self.apply_generated_edit_with_metadata(
+                let applied = self.apply_generated_edit_with_metadata(
                     entry,
                     &opened.routing.conversation_id,
                     bytes,
                     metadata,
                 )?;
+                if applied {
+                    self.retain_received_edit_evidence(opened, entry, bytes, identity.as_ref())?;
+                }
                 None
             }
             g::content::Value::Delete(delete) => {
