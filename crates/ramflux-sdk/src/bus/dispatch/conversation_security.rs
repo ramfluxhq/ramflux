@@ -821,7 +821,7 @@ pub(crate) async fn prepare_welcome(
     let (root, _) = ramflux_protocol::parse_qualified_device_id(&reference)?
         .ok_or(SdkError::IdentityRootMissing)?;
     client
-        .cache_verified_device_manifest(engine.config(), &root, "mls-welcome")
+        .cache_inbound_sender_manifest(engine.config(), &entry.envelope, &root, "mls-welcome")
         .await
         .inspect_err(note)?;
     client
