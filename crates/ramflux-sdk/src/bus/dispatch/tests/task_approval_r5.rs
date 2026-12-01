@@ -375,7 +375,15 @@ async fn r10_stalled_couriers_rotate_while_healthy_confirmations_finish() -> Cas
 #[tokio::test]
 async fn r11_sync_cycle_only_signals_stalled_task_courier_work() -> Case {
     let mut fixture = courier_starvation_fixture()?;
-    crate::bus::runtime_tests::graft_explicit_native_root(&mut fixture.human.client, "human")?;
+    // The measured sync cycle starts on a resident session, not on a cold dial.
+    // Preserve both native clients and the stalled task jobs while borrowing the fixture wire.
+    let human = crate::client::native_test_support::Fixture::take_bus(&mut fixture.human)?;
+    let agent = crate::client::native_test_support::Fixture::take_bus(&mut fixture.agent)?;
+    let engine =
+        crate::client::native_test_support::peer_control_send::engine(&human, &agent, false)?;
+    fixture.human.client = human.into_bus().client;
+    fixture.agent.client = agent.into_bus().client;
+    fixture.human.install_test_session(engine);
     let (wake, mut signalled) = tokio::sync::mpsc::channel(1);
     fixture.human.task_courier_wake = Some(wake);
     let started = std::time::Instant::now();
