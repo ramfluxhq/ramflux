@@ -35,9 +35,10 @@ pub const SINCE_PER_MINUTE: usize = 120;
 pub const STATUS_PER_MINUTE: usize = 60;
 /// Most commits in one `since` answer.
 pub const SINCE_MAX_ENTRIES: usize = 64;
-/// Soft byte cap of one `since` answer (at least one entry is always returned). Provisional until
-/// the transport frame bound is measured.
-pub const SINCE_MAX_BYTES: usize = 4 << 20;
+/// Soft byte cap of one `since` answer (at least one entry is always returned). 3 MiB of commits
+/// is 4 MiB in base64url, which with framing stays inside the 5 MiB frame bound of the raw mesh
+/// exchange a cross-node `since` travels through.
+pub const SINCE_MAX_BYTES: usize = 3 << 20;
 /// Window of the re-establish limit.
 pub const RE_ESTABLISH_WINDOW_SECS: u64 = 3_600;
 /// Re-establishes per scope per window for a DM, counted across both anchors.

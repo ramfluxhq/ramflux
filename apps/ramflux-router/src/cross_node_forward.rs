@@ -9,8 +9,9 @@ mod attachment_reader;
 
 const FORWARD_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_REPLY_BYTES: usize = 1024 * 1024;
-/// A `since` answer: up to 4 MiB of commits in base64url plus framing.
-const DM_ORDER_MAX_REPLY_BYTES: usize = 8 * 1024 * 1024;
+/// A `since` answer: up to `SINCE_MAX_BYTES` of commits in base64url plus framing. The raw mesh
+/// exchange refuses a larger reply bound than the custody frame limit, so that is the bound.
+const DM_ORDER_MAX_REPLY_BYTES: usize = ramflux_protocol::custody::MAX_CUSTODY_FRAME_BYTES;
 
 pub(crate) struct Client {
     endpoint: String,
