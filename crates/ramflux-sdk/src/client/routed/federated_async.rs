@@ -47,7 +47,7 @@ impl RamfluxClient {
 
     /// Seal for a recipient on another node. The one `PrivateMessage` of the conversation group
     /// does not depend on the recipient's node.
-    pub(crate) async fn seal_federated_message_async(
+    pub(crate) fn seal_federated_message(
         &self,
         engine: &impl GatewaySessionAccess,
         request: SealForward<'_>,

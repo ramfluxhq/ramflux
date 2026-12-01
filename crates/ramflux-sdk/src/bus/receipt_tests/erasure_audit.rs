@@ -135,9 +135,11 @@ pub(super) fn forbidden(
 /// tree exemption: a value is exempt in a `Tree` row only if a group member carries it.
 pub(super) fn group_members(
     client: &RamfluxClient,
-    peer_root: &str,
-    peer_principal: &str,
+    peer: &ramflux_crypto::RootQualifiedDeviceRef,
+    entry: &GatewayInboxEntry,
 ) -> Result<BTreeSet<String>, Box<dyn std::error::Error>> {
+    let peer_root = peer.root_commitment();
+    let peer_principal = entry.envelope.source_principal_id.as_str();
     let scope = crate::mls::order::Scope::dm(&client.own_account_anchor()?, peer_root)?;
     let kv = crate::mls::SqlMlsKv::new(client.account_db()?.mls_kv());
     let state = crate::mls::order::ConvStore::new(&kv)

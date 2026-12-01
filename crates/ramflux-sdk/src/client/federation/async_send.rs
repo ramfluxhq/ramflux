@@ -56,12 +56,10 @@ impl RamfluxClient {
             plaintext
         };
         self.prepare_federated_dm_async(engine, &message, federation, timeout).await?;
-        let sealed = self
-            .seal_federated_message_async(
-                engine,
-                SealForward { message: &message, plaintext, route: route.clone() },
-            )
-            .await?;
+        let sealed = self.seal_federated_message(
+            engine,
+            SealForward { message: &message, plaintext, route: route.clone() },
+        )?;
         let pending = self.prepare_federated_packet(
             engine,
             &mut message,

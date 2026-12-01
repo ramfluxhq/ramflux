@@ -52,11 +52,7 @@ async fn deleted_routed_replay_is_acked_without_decrypt_retry_or_identity_dead_l
         committed.clone(),
     ]);
     drop(raw);
-    let members = super::erasure_audit::group_members(
-        &recipient.client,
-        a.identity()?.root_commitment(),
-        &entry.envelope.source_principal_id,
-    )?;
+    let members = super::erasure_audit::group_members(&recipient.client, &a.identity()?, &entry)?;
     recipient.client.delete_direct_message(
         &conversation,
         &logical,

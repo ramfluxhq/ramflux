@@ -51,11 +51,7 @@ async fn case() -> TestResult {
     let mut forbidden = super::erasure_audit::forbidden(&raw, &entry, &a.identity()?)?;
     forbidden.push(body.into());
     drop(raw);
-    let members = super::erasure_audit::group_members(
-        &recipient.client,
-        a.identity()?.root_commitment(),
-        &entry.envelope.source_principal_id,
-    )?;
+    let members = super::erasure_audit::group_members(&recipient.client, &a.identity()?, &entry)?;
     recipient.client.delete_direct_message(
         &conversation,
         &message,
