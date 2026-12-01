@@ -35,3 +35,14 @@ offer. The callee waits for that round and offer. Unsent round transitions are
 preserved if another replacement invalidates startup, while obsolete SDP/ICE
 work is discarded. See [group replacement recovery](voice-group-recovery.md).
 This does not implement general future-round buffering or perfect negotiation.
+
+Asynchronous answer completion, restart and remote ICE work retain their call
+slot, transport, canonical group and signaling round. Before publishing a local
+description or candidates, the writer rechecks that ownership and the current
+account, endpoint authority and active call. A completion from a replaced slot,
+old worker or different round cannot label old SDP with the newer round, attach
+a pump or retire the newer owner. An ordinary MLS epoch update preserves the
+transport and signaling round and therefore does not invalidate that work.
+Controls admitted under a previous round are also removed from the bounded inbox
+before RTC work is prepared; changing rounds while they waited cannot relabel
+those controls as current work.

@@ -3,9 +3,11 @@
 
 //! Bounded voice startup slots, account-scoped epoch installs and send-tuple ownership.
 
+mod completion;
 #[cfg(feature = "itest-mls-debug")]
 pub(super) mod key_state;
 mod recovery;
+pub(crate) use completion::Established;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};

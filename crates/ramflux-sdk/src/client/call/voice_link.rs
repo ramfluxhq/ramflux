@@ -13,7 +13,7 @@ mod recovery;
 pub(crate) use hub::VoiceHub;
 #[cfg(feature = "itest-mls-debug")]
 pub(crate) use hub::key_state::read as debug_key_state;
-use hub::{Phase, Startup};
+use hub::{Established, Phase, Startup};
 use std::collections::VecDeque;
 
 use ramflux_mls::CallKeying;
@@ -49,9 +49,9 @@ pub(crate) enum Work {
     /// Accept the offer and build the answer.
     Answer(Box<Startup>, String),
     /// Apply the remote answer.
-    Complete(VoiceTransport, String),
+    Complete(Box<Established>, String),
     /// Apply trickle candidates and a restart.
-    Remote(VoiceTransport, Vec<ramflux_protocol::CallAction>, bool),
+    Remote(Box<Established>, Vec<ramflux_protocol::CallAction>, bool),
     /// Nothing to do this pass.
     Idle,
 }
@@ -66,8 +66,8 @@ pub(crate) struct Started {
 pub(crate) enum Done {
     /// A local transport and description awaiting account-writer admission.
     Description(Box<Started>),
-    /// Remote controls were applied. A restart may have a fresh offer.
-    Restarted(Option<ramflux_webrtc::SessionDescription>),
+    /// Established work awaiting its matching transport, source and round.
+    Established(Box<Established>, Option<ramflux_webrtc::SessionDescription>),
     /// No description to send.
     Idle,
 }
@@ -126,7 +126,22 @@ pub(crate) fn prepare(account: &mut LocalBusAccountState, id: &str) -> Result<Wo
         Phase::Absent => false,
     };
     let caller = call.local == call.caller;
+    let established = if open {
+        let current = hub.established(id, call.signaling_generation)?;
+        current.validate(&account.client, id)?;
+        Some(current)
+    } else {
+        None
+    };
     let mut inbox = hub.take_inbox(id);
+    // Admission may have advanced since an earlier control entered this queue.
+    inbox.retain(|action| {
+        matches!(action,
+        ramflux_protocol::CallAction::Sdp { generation, .. }
+        | ramflux_protocol::CallAction::Ice { generation, .. }
+        | ramflux_protocol::CallAction::Restart { generation }
+            if *generation == call.signaling_generation)
+    });
     if !open && caller {
         hub.put_inbox(id, inbox);
         return owned_work(&account.client, call, None);
@@ -144,14 +159,15 @@ pub(crate) fn prepare(account: &mut LocalBusAccountState, id: &str) -> Result<Wo
         && let Some(sdp) = take_sdp(&mut inbox, "answer")
     {
         hub.put_inbox(id, inbox);
-        let transport = hub.transport(id)?;
-        return Ok(Work::Complete(transport, sdp));
+        let current = established.ok_or_else(|| invalid("active voice snapshot missing"))?;
+        return Ok(Work::Complete(current, sdp));
     }
     let actions = inbox.drain(..).collect::<Vec<_>>();
     if actions.is_empty() {
         return Ok(Work::Idle);
     }
-    Ok(Work::Remote(hub.transport(id)?, actions, caller))
+    let current = established.ok_or_else(|| invalid("active voice snapshot missing"))?;
+    Ok(Work::Remote(current, actions, caller))
 }
 
 /// Run the peer-connection step outside the account lock.
@@ -173,12 +189,15 @@ pub(crate) async fn run(
             startup.check(hub, call_id)?;
             answer(startup, &sdp, config).await
         }
-        Work::Complete(transport, sdp) => {
-            transport.complete(&sdp).await.map_err(map_error)?;
-            Ok(Done::Idle)
+        Work::Complete(current, sdp) => {
+            current.check(hub, call_id)?;
+            current.transport().complete(&sdp).await.map_err(map_error)?;
+            Ok(Done::Established(current, None))
         }
-        Work::Remote(transport, actions, caller) => {
-            Ok(Done::Restarted(apply_remote(&transport, &actions, caller, config).await?))
+        Work::Remote(current, actions, caller) => {
+            current.check(hub, call_id)?;
+            let description = apply_remote(current.transport(), &actions, caller, config).await?;
+            Ok(Done::Established(current, description))
         }
         Work::Idle => Ok(Done::Idle),
     }
@@ -196,11 +215,14 @@ pub(crate) fn commit(
     apply_bumps(&mut account.client);
     let startup = match done {
         Done::Description(started) => Some(activate(account, id, *started)?),
-        Done::Restarted(Some(description)) => {
-            queue_description(account, id, &description)?;
+        Done::Established(current, description) => {
+            current.validate(&account.client, id)?;
+            if let Some(description) = description {
+                queue_description(account, id, &description)?;
+            }
             None
         }
-        Done::Restarted(None) | Done::Idle => None,
+        Done::Idle => None,
     };
     queue_local_candidates(account, id)?;
     account.client.attach_voice_pump(id);
