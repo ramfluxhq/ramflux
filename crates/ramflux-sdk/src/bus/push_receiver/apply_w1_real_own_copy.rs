@@ -360,8 +360,7 @@ fn own_copy(
         return Err("test: one sibling envelope required".into());
     };
     let envelope = envelope.clone();
-    let copy: crate::dm::SdkDmEncryptedEnvelope =
-        serde_json::from_slice(&ramflux_protocol::decode_base64url(&envelope.encrypted_payload)?)?;
+    let copy = crate::client::routed::decode(&envelope)?;
     assert_eq!(
         copy.ciphertext.ciphertext, original.packet.ciphertext.ciphertext,
         "the fixture own copy must reuse the original DM ciphertext"
