@@ -28,9 +28,9 @@ pub(super) fn pair(local: &Fixture, remote: &Fixture) -> TestResult<String> {
     };
     let (session, _) = local.client.create_send_dm_session_from_bundle(
         &message,
-        local_ref.device_id(),
-        bundle,
         remote_ref.device_id(),
+        bundle,
+        local_ref.device_id(),
     )?;
     local.client.persist_pair(&local_ref, &remote_ref, &hash, &session)?;
     Ok(format!("dm-pair/session/{}", session.session_id))
