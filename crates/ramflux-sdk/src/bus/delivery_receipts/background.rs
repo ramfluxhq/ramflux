@@ -292,7 +292,12 @@ fn seal(
             crate::client::routed::Route::receipt(),
             material,
         )?;
-        crate::dm::gateway_generated_envelope_from_sealed(&config, &mut plan.message, sealed)
+        crate::dm::gateway_generated_envelope_from_sealed(
+            &account.client,
+            &config,
+            &mut plan.message,
+            sealed,
+        )
     });
     let packet = match prepared {
         Ok(packet) => packet,

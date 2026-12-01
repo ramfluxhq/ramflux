@@ -119,6 +119,7 @@ async fn cached_history(fixture: &mut Fixture) -> Case<(GatewayInboxEntry, Strin
         SendMaterial { manifest: None, bundle: None },
     )?;
     let envelope = crate::dm::gateway_generated_envelope_from_sealed(
+        peer,
         &crate::bus::connection_manager::SessionMetadata::sealing_config_for(&peer_config)?,
         &mut message,
         sealed,
@@ -157,6 +158,7 @@ async fn cached_history(fixture: &mut Fixture) -> Case<(GatewayInboxEntry, Strin
         SendMaterial { manifest: None, bundle: None },
     )?;
     let envelope = crate::dm::gateway_generated_envelope_from_sealed(
+        sibling,
         &crate::bus::connection_manager::SessionMetadata::sealing_config_for(&sibling_config)?,
         &mut message,
         sealed,

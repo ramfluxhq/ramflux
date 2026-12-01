@@ -203,6 +203,7 @@ pub(super) async fn submit_pair_control(
     // Pair control has no Direct report payload; into_parts still carries committed_a0 (None).
     engine
         .submit_envelope(gateway_envelope_from_sealed(
+            client,
             &engine.sealing_config()?,
             &mut message,
             sealed,

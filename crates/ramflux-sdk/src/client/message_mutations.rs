@@ -376,11 +376,13 @@ impl RamfluxClient {
             if edit.replacement.as_ref().is_some_and(|replacement| replacement.media.is_empty()) {
                 db.retire_message_attachment_references(&target_id)?;
             }
+            let authored_proof = if imported.is_none() && authorization.author_submit { self.authored_edit_evidence(&identity.id)? } else { None };
             self.retire_generated_edit_payloads(conversation, &target_id)?;
             let mut replacement_metadata = row.metadata;
             replacement_metadata.franking_report = metadata.and_then(|metadata| metadata.franking_report.clone());
             db.replace_generated_message_content(conversation, &target_id, exact_inner, &replacement_metadata)?;
             if let Some(item) = imported { self.store_generated_edited_evidence(&target_id, item)?; }
+            if let Some(proof) = authored_proof { self.promote_authored_edit_evidence(&target_id, exact_inner, proof)?; }
             db.persist_message_actor_state(&target_id, &state_key, &EditRegister { revision: edit.revision, event_id: identity.id })?;
             Ok(true)
         })

@@ -263,6 +263,7 @@ fn bootstrap_pair(
         SendMaterial { manifest: None, bundle: Some(bundle) },
     )?;
     let envelope = crate::dm::gateway_generated_envelope_from_sealed(
+        sender,
         &crate::bus::connection_manager::SessionMetadata::sealing_config_for(config)?,
         &mut message,
         sealed,

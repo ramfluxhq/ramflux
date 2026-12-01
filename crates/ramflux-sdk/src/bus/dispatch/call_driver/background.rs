@@ -780,6 +780,7 @@ fn seal_control(
         material,
     )?;
     crate::dm::gateway_generated_envelope_from_sealed(
+        &account.client,
         &control.plan.config,
         &mut control.message,
         sealed,

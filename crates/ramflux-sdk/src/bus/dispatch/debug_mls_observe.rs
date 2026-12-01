@@ -680,7 +680,6 @@ mod records {
             .and_then(Value::as_str)
             .filter(|gid| gid.len() == 64 && gid.bytes().all(|byte| byte.is_ascii_hexdigit()))
             .ok_or_else(|| fail("group_id_hex must encode 32 bytes"))?;
-        let pending = client.account_db()?.actor_state_usage("own-history/pending/")?.0;
         let store = STORE.lock().map_err(|_| fail("observation mutex poisoned"))?;
         if !COMPLETE.load(Ordering::Relaxed) {
             return Err(fail("observation resource limit or capture failure"));
@@ -709,7 +708,7 @@ mod records {
             store.trace.iter().filter(|row| row.get("owner") == Some(&identity)).collect();
         Ok(
             json!({"event_seq":store.sequence,"complete":true,"counters":group,"last_send":last,"window_submissions":window,
-            "window_complete":after.is_some_and(|after|after>=store.last_dropped_submit_seq),"trace":trace,"own_history_pending":pending}),
+            "window_complete":after.is_some_and(|after|after>=store.last_dropped_submit_seq),"trace":trace}),
         )
     }
 }

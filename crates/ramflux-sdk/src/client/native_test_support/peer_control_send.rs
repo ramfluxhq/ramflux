@@ -470,13 +470,10 @@ async fn native_conversation_mutations_use_generated_carrier_and_update_source_a
             let peer_bytes =
                 peer.client.account_db()?.message_content(&id)?.ok_or("peer content")?;
             assert_eq!(source_bytes, peer_bytes, "accepted edit must update both projections");
-            assert!(
-                source
-                    .client
-                    .account_db()?
-                    .actor_state_exists(&format!("own-history/capture/{id}"))?,
-                "edit retirement must precede capturing the accepted revision"
-            );
+            let exported = source
+                .client
+                .export_generated_history_item(&ramflux_protocol::decode_base64url(&id)?);
+            assert!(exported.is_ok(), "an accepted authored Edit reaches enrollment history");
         }
     }
     assert!(source.client.account_db()?.message_is_deleted(&id)?);

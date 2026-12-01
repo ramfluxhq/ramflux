@@ -49,6 +49,7 @@ pub(super) fn fresh(
         SealPair { local: &sender.id, remote: &receiver.reference()? },
     )?;
     let envelope = crate::dm::gateway_generated_envelope_from_sealed(
+        &sender.client,
         &crate::bus::connection_manager::SessionMetadata::sealing_config_for(&sender.config()?)?,
         &mut msg,
         encrypted,
@@ -120,6 +121,7 @@ pub(super) fn seal(
     let (mut message, sealed) =
         seal_native_fixture(sender, receiver, message, &exact, Route::direct())?;
     let envelope = crate::dm::gateway_generated_envelope_from_sealed(
+        &sender.client,
         &crate::bus::connection_manager::SessionMetadata::sealing_config_for(&sender.config()?)?,
         &mut message,
         sealed,

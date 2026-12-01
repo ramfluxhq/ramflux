@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Span Brain
 
-//! Enrollment-history proof fixture on the generation-1 own-device carriers: received history
-//! travels as exact-item pages, own-authored history as authored copies. The retired group
-//! codec and own-sync importer are deleted and never return.
+//! Enrollment-history proof fixture on the generation-1 own-device carrier: received and
+//! own-authored history both travel as exact-item pages carrying their original sender evidence.
+//! The retired group codec, own-sync importer and authored courier are deleted and never return.
 use super::*;
 use crate::client::generated_history::producer::Outgoing;
 use crate::client::routed::SendMaterial;
@@ -150,18 +150,6 @@ pub(crate) async fn verify(source: &Fixture, target: &mut Fixture, seeded: &Seed
         source.client.start_generated_history_transfer(&target.config.device_id)?,
         "test: no history transfer was staged for the enrolled device"
     );
-    assert!(
-        source.client.prepare_authored_history(&source.config)?.is_none(),
-        "test: an authored copy was prepared while the history pages for its target are pending"
-    );
-    // A history job that fails (or a transfer that never completes) must not hold the copies for
-    // ever: once the bounded wait has passed the copy is released although the pages are pending.
-    source.client.age_authored_holds_for_test(601, false)?;
-    assert!(
-        source.client.prepare_authored_history(&source.config)?.is_some(),
-        "test: an authored copy stayed held past the bounded wait for the enrollment history"
-    );
-    source.client.age_authored_holds_for_test(0, true)?;
     let pages = deliver_pages(source, target, None, 1).await?;
     assert!(pages > 0, "test: no history page reached the enrolled device");
     assert_eq!(
@@ -182,24 +170,8 @@ pub(crate) async fn verify(source: &Fixture, target: &mut Fixture, seeded: &Seed
         Some(DM_TEXT),
         "test: the enrolled device cannot read the pre-enrollment DM"
     );
-    // Every own-authored capture (the direct messages) travels as an
-    // authored copy; drain the courier plan exactly as the background courier would.
-    let mut copies = 0_u64;
-    for _ in 0..MAX_STEPS {
-        let Some(plan) = source.client.prepare_authored_history(&source.config)? else { break };
-        let Some((plan, packet)) = source.client.seal_authored_history(
-            &crate::bus::connection_manager::SessionMetadata::sealing_config_for(&source.config)?,
-            plan,
-            source.material_for(target)?,
-        )?
-        else {
-            continue;
-        };
-        target.receive(packet, 1_000 + copies).await?;
-        source.client.complete_authored_history(&plan)?;
-        copies += 1;
-    }
-    assert!(copies > 0, "test: no authored history was staged for the enrolled device");
+    // Own-authored history travels in the same pages, with its retained original evidence;
+    // there is no separate authored courier.
     assert_own_history(source, target, seeded)?;
     let target_sessions = target.client.account_db()?.actor_state_keys("dm-pair/")?;
     for session in &seeded.peer_sessions {

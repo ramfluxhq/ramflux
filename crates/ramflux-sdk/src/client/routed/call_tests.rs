@@ -135,6 +135,7 @@ fn entry(
     let (mut message, sealed) =
         seal_native_fixture(sender, receiver, message, &exact, Route::control())?;
     let envelope = crate::dm::gateway_generated_envelope_from_sealed(
+        &sender.client,
         &crate::bus::connection_manager::SessionMetadata::sealing_config_for(&sender.config()?)?,
         &mut message,
         sealed,

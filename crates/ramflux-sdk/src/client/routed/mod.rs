@@ -10,6 +10,7 @@ mod federated_async;
 pub(crate) use federated_async::SealForward;
 mod archive;
 mod auth;
+mod authored_origin;
 pub(crate) use auth::{PreparedInbound, verify_sender_record};
 pub(crate) mod bootstrap_sequence;
 mod committed;
@@ -281,6 +282,9 @@ fn complete_routed_seal(
             message.ttl,
         )?,
         suppress_wake: false,
+        authored_inner: generated_transport::identified_inner(body)
+            .filter(|inner| matches!(inner.kind, 1 | 3))
+            .map(|_| zeroize::Zeroizing::new(body.to_vec())),
     };
     Ok(wake_stamp::apply(sealed, &kind, body))
 }
@@ -412,6 +416,7 @@ impl RamfluxClient {
                 SealPair { local: &engine.config().device_id, remote: &recipient },
             )?;
             let envelope = crate::dm::gateway_envelope_from_sealed(
+                self,
                 &engine.sealing_config()?,
                 &mut message,
                 sealed,
@@ -437,9 +442,6 @@ impl RamfluxClient {
         // other control sends keep the cached-authority gate of their existing authorization.
         self.send_authority_gate(engine, message, route.kind == Kind::Direct).await?;
         self.account_db()?.write_transaction(|| {
-            if route.kind == Kind::Direct {
-                self.capture_own_authored_direct(message, body)?;
-            }
             self.bind_outgoing_delivery(
                 &self.local_device_identity(&engine.config().device_id)?,
                 message,

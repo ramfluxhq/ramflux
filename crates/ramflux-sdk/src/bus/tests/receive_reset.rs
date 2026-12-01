@@ -208,6 +208,7 @@ fn incoming_reset(fixture: &mut Fixture) -> Case<GatewayInboxEntry> {
         inbox_seq: 1,
         target_delivery_id: remote.storage_key().into(),
         envelope: crate::dm::gateway_generated_envelope_from_sealed(
+            source,
             &fixture.source.sealing_config()?,
             &mut message,
             packet,

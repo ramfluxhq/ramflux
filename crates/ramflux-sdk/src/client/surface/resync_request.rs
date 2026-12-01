@@ -409,7 +409,7 @@ impl RamfluxClient {
         )?;
         let route = crate::client::routed::Route::from_inner(&body.wire)?;
         let packet = self.seal_routed_prepared(config, &message, &body.wire, route, material)?;
-        crate::dm::gateway_generated_envelope_from_sealed(config, &mut message, packet)
+        crate::dm::gateway_generated_envelope_from_sealed(self, config, &mut message, packet)
     }
 
     pub(crate) fn take_surface_resync_answer(

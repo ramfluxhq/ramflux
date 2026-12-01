@@ -459,8 +459,13 @@ fn seal(
         material,
     )?;
     // Control carrier; no Direct report payload.
-    crate::dm::gateway_generated_envelope_from_sealed(&plan.plan.config, &mut message, sealed)
-        .map(Some)
+    crate::dm::gateway_generated_envelope_from_sealed(
+        &account.client,
+        &plan.plan.config,
+        &mut message,
+        sealed,
+    )
+    .map(Some)
 }
 fn complete(
     account: &LocalBusAccountState,

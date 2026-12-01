@@ -100,6 +100,7 @@ fn claimed_scope(
         )
     })?;
     let envelope = crate::dm::gateway_generated_envelope_from_sealed(
+        &source.client,
         &crate::bus::connection_manager::SessionMetadata::sealing_config_for(&source.config)?,
         &mut message,
         sealed,

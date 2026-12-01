@@ -78,6 +78,7 @@ impl RamfluxClient {
                 Some((g::outer::CANDIDATE_ENVELOPE_SCHEMA, 2)),
             )?;
             crate::dm::gateway_generated_envelope_from_sealed(
+                self,
                 &engine.sealing_config()?,
                 &mut message,
                 sealed,
@@ -99,8 +100,6 @@ impl RamfluxClient {
                 exact,
                 wire,
             })?;
-            // Edit retirement erases old payload graphs. Capture/queue the accepted revision after it.
-            self.capture_own_authored_direct(&message, exact)?;
             if matches!(content.value, Some(g::content::Value::Reaction(_))) {
                 self.stage_authored_conversation_reaction(&message, exact, recipients)?;
             }

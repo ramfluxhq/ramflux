@@ -150,9 +150,6 @@ impl RamfluxClient {
                 material,
                 crate::client::target_selection::kind_id_for_route(&route.kind),
             )?;
-            if route.kind == super::Kind::Direct {
-                self.capture_own_authored_direct(message, body)?;
-            }
             let recipient = Self::qualified_recipient(message)?;
             self.bind_outgoing_delivery(&local, message, &route.kind)?;
             self.seal_routed_with_route_in(

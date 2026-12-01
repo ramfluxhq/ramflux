@@ -79,6 +79,7 @@ pub(crate) async fn request_entry(
         },
     )?;
     let envelope = crate::dm::gateway_generated_envelope_from_sealed(
+        &sender.client,
         &crate::bus::connection_manager::SessionMetadata::sealing_config_for(&sender.config)?,
         &mut message,
         packet,

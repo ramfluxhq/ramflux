@@ -514,11 +514,13 @@ fn refuse_direct_payload_without_committed_a0(body: &[u8]) -> Result<(), SdkErro
 }
 
 pub(crate) fn gateway_envelope_from_sealed(
+    client: &RamfluxClient,
     config: &SealingConfig,
     message: &mut GatewayDirectMessage,
-    sealed: crate::client::routed::SealedRouted,
+    mut sealed: crate::client::routed::SealedRouted,
     franking: Option<&SdkDmFrankingMetadata>,
 ) -> Result<ramflux_protocol::Envelope, SdkError> {
+    let authored = sealed.authored_inner.take();
     let suppress_wake = sealed.suppress_wake;
     let (packet, committed_a0, metadata_commitment) = sealed.into_parts();
     message.encrypted_body = serde_json::to_vec(&packet)?;
@@ -528,15 +530,20 @@ pub(crate) fn gateway_envelope_from_sealed(
     if suppress_wake {
         stamp_signed_silent_wake(config, &mut envelope)?;
     }
+    if let Some(inner) = authored {
+        client.retain_authored_sender_origin(&envelope, &inner)?;
+    }
     Ok(envelope)
 }
 
 /// Durable constructor retaining the exact A0 and signed metadata committed by raw-I sealing.
 pub(crate) fn gateway_generated_envelope_from_sealed(
+    client: &RamfluxClient,
     config: &SealingConfig,
     message: &mut GatewayDirectMessage,
-    sealed: crate::client::routed::SealedRouted,
+    mut sealed: crate::client::routed::SealedRouted,
 ) -> Result<ramflux_protocol::Envelope, SdkError> {
+    let authored = sealed.authored_inner.take();
     let suppress_wake = sealed.suppress_wake;
     let (packet, committed, metadata) = sealed.into_parts();
     message.encrypted_body = serde_json::to_vec(&packet)?;
@@ -559,6 +566,9 @@ pub(crate) fn gateway_generated_envelope_from_sealed(
         &ramflux_protocol::canonical_json_bytes(&envelope)?,
     )
     .map_err(|error| SdkError::InboundRejected(format!("generated outer profile: {error}")))?;
+    if let Some(inner) = authored {
+        client.retain_authored_sender_origin(&envelope, &inner)?;
+    }
     Ok(envelope)
 }
 

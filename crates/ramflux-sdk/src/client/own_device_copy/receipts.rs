@@ -103,15 +103,6 @@ pub(crate) fn remember(
 }
 
 impl RamfluxClient {
-    /// Test mark helper. Production settlement marks through [`OwnCopyAckBinding`].
-    #[cfg(test)]
-    pub(crate) fn record_own_copy_ack(&self, entry: &GatewayInboxEntry) -> Result<(), SdkError> {
-        match self.own_copy_ack_binding(entry)? {
-            Some(binding) => Ok(mark_own_copy_acknowledged(self.account_db()?, &binding)?),
-            None => Ok(()),
-        }
-    }
-
     /// The existing replay-marker and receipt keys an own-copy entry commits to, for the W1
     /// locator. `None` for non-own-copy or malformed controls (they still get ACKs, but there
     /// is nothing to mark).

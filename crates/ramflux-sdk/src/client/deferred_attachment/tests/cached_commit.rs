@@ -44,6 +44,7 @@ pub(super) fn revocation_entry(f: &Fixture) -> Result<GatewayInboxEntry, SdkErro
         SendMaterial { manifest: None, bundle: Some(bundle) },
     )?;
     let envelope = crate::dm::gateway_generated_envelope_from_sealed(
+        &f.source.client,
         &crate::bus::connection_manager::SessionMetadata::sealing_config_for(&f.source.config)?,
         &mut message,
         sealed,

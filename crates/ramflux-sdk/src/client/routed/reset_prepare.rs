@@ -176,7 +176,7 @@ impl RamfluxClient {
                 &true,
             )?;
         }
-        crate::dm::gateway_generated_envelope_from_sealed(config, &mut draft.message, sealed)
+        crate::dm::gateway_generated_envelope_from_sealed(self, config, &mut draft.message, sealed)
     }
 }
 
