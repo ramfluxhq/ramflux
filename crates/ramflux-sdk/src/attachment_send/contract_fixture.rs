@@ -103,7 +103,7 @@ impl Fixture {
     pub(crate) async fn finish(&mut self, handle: &Value) -> TestResult<Value> {
         self.call("attachment.import.finish", json!({"import_id":handle["import_id"]})).await
     }
-    /// Capture through the production authenticated media recovery writer, then reopen that cut.
+    /// Merge authenticated media recovery into this device's private current generation.
     pub(crate) fn cache(&mut self) -> TestResult {
         let id = self.account.client.account_db()?.local_account_id.clone();
         let context = recovery::Capture::new(&self.account, &id)?.ok_or("media capture")?;
@@ -114,15 +114,31 @@ impl Fixture {
         recovery::write(db, Some(&context), &backup, &AtomicBool::new(false))?;
         backup.check_integrity()?;
         drop(backup);
+        // An archive deliberately excludes MLS/device authority. Retain this device's
+        // current private generation and admit only archive data, as native restore does.
+        // This cut stays local; neither it nor its key is part of the archive.
+        let current_path = self.root.path().join("current-private.db");
+        let current_key = db.copy_current_key();
+        let source = ramflux_storage::BackupDatabase::open_live_account(&db.path, &current_key)?;
+        source.copy_to(&current_path, &current_key)?;
+        let mut merged = source.reopen_restore_input(
+            &current_path,
+            &current_key,
+            ramflux_storage::BackupOpenMode::PreNormalization,
+        )?;
+        merged.merge_native_backup_candidate(&path, &snapshot.key, || Ok(()))?;
+        merged.check_integrity()?;
+        drop(merged);
+        drop(source);
         let index = ramflux_storage::AccountIndex::open(self.root.path().join("restored"))?;
         index.create_account(&id, &self.account.client.own_account_anchor()?)?;
         let destination = index.root().join(index.account(&id)?.db_relative_path);
         std::fs::create_dir_all(destination.parent().ok_or("database parent")?)?;
-        std::fs::copy(&path, &destination)?;
+        std::fs::copy(&current_path, &destination)?;
         self.account.client.active_account_db = None;
         self.account.client.active_account_db =
-            Some(ramflux_storage::AccountDb::open(&index, &id, &snapshot.key)?);
-        self.restored = Some((index, snapshot.key));
+            Some(ramflux_storage::AccountDb::open(&index, &id, &current_key)?);
+        self.restored = Some((index, current_key));
         Ok(())
     }
     pub(crate) fn reopen(&mut self) -> TestResult {
