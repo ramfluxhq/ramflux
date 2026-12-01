@@ -42,6 +42,8 @@ fn prepare_retention_direct(
 ) -> TestResult<(String, crate::prekey::SdkPrekeyResponse)> {
     fixture.client.persist_observed_identity_directory_now(&recipient.manifest)?;
     recipient.client.persist_observed_identity_directory_now(&fixture.manifest)?;
+    // Retention exercises an established conversation, not the orderer/bootstrap transport.
+    crate::client::native_test_support::mls::ensure_dm(&fixture.client, &recipient.client, 0)?;
     let member = recipient.client.owned_device_identity()?;
     let lookup = fixture.client.root_qualified_device_lookup(member.storage_key())?;
     let prekey = crate::prekey::SdkPrekeyResponse {

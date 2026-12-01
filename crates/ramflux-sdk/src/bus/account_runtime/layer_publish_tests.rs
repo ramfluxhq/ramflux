@@ -46,6 +46,9 @@ async fn harness(id: &str) -> TestResult<Rig> {
         &fixture.manifest.principal_commitment,
         &peer.manifest.principal_commitment,
     )?;
+    peer.client.persist_observed_identity_directory_now(&fixture.manifest)?;
+    // Floor delivery uses an established conversation while the next layer is held.
+    crate::client::native_test_support::mls::ensure_dm(&fixture.client, &peer.client, 0)?;
     fixture.client.scaffold_seal_without_fetch.set(false);
     let anchor = fixture.manifest.principal_commitment.clone();
     let sender = (fixture.manifest.principal_id.clone(), anchor.clone());
