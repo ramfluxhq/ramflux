@@ -146,6 +146,11 @@ pub(crate) async fn verify(source: &Fixture, target: &mut Fixture, seeded: &Seed
     let prekeys_before = serde_json::to_value(target.client.load_x3dh_private_state(&own)?.bundle)?;
     target.client.persist_observed_identity_directory_now(&source.manifest)?;
     source.client.persist_observed_identity_directory_now(&target.manifest)?;
+    // Own-authored history may only name a peer the enrolled device already knows: its own
+    // contact backfill projects the accepted contact and its conversation before any page is
+    // imported. Without that, whichever own message sorts first in a one-second tie is refused.
+    target.accept_peer(&seeded.peer)?;
+    target.client.backfill_direct_conversations()?;
     assert!(
         source.client.start_generated_history_transfer(&target.config.device_id)?,
         "test: no history transfer was staged for the enrolled device"
