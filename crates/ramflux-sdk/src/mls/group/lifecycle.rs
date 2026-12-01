@@ -297,6 +297,13 @@ impl GroupEngine<'_> {
         }
         ids.sort_unstable();
         ids.dedup();
+        tracing::debug!(
+            foreground,
+            ids = ids.len(),
+            opened = opened.len(),
+            caught_up = caught_up_before.len(),
+            "group poll turn"
+        );
         for id in ids {
             match self.apply(&id, now_ms).await {
                 Ok(events) => self.events.borrow_mut().extend(events),
@@ -340,9 +347,11 @@ impl GroupEngine<'_> {
                 tracing::debug!(%error, "group request snapshot deferred");
             }
         }
-        // Admission is distinct from replay. The next scheduler turn performs it only on
-        // groups whose replay cursor was already at the head before this turn.
-        if !foreground {
+        // Admission is distinct from replay: it runs on any turn (timer, push or client-demanded),
+        // but only on groups whose replay cursor was already at the head before this turn.
+        // A client that keeps issuing group commands makes every turn a foreground turn, so
+        // gating on `!foreground` would starve admission while the UI is in use.
+        {
             let active =
                 session::held_groups(&join::data_root(self.client)?, store.session_owner()?).await;
             for (id, before) in caught_up_before {
@@ -365,6 +374,7 @@ impl GroupEngine<'_> {
                     root: join::data_root(self.client)?,
                 };
                 let mut events = Vec::new();
+                tracing::debug!(group_id = %host::b64(&id), "group maintenance turn");
                 let result = super::apply::maintain(&parts, &id, now_ms, &mut events).await;
                 self.events.borrow_mut().extend(events);
                 if let Err(error) = result {
