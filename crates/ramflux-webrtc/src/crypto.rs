@@ -23,6 +23,8 @@ use zeroize::Zeroizing;
 
 use crate::error::Error;
 use crate::kid::{self, Stream};
+mod replacement;
+pub use replacement::ReceiveGrace;
 
 /// AES-256-GCM-SHA-512, the suite the exporter length matches.
 const SUITE: CipherSuite = CipherSuite::AesGcm256Sha512;
@@ -82,6 +84,7 @@ struct Prior {
     keys: HashMap<u64, DecryptionKey>,
     replay: ReplayAttackProtectionStore,
     until: Instant,
+    leaf_map: Option<HashMap<u32, u32>>,
 }
 
 /// A snapshot of installed key identifiers, without any key material.
@@ -104,6 +107,7 @@ pub(crate) struct FrameCrypto {
     receive: HashMap<u64, DecryptionKey>,
     replay: ReplayAttackProtectionStore,
     prior: Option<Prior>,
+    replacement: Option<Prior>,
 }
 
 impl FrameCrypto {
@@ -123,6 +127,7 @@ impl FrameCrypto {
             receive: derived.receive,
             replay: ReplayAttackProtectionStore::new(tolerance),
             prior: None,
+            replacement: None,
         })
     }
 
@@ -142,6 +147,7 @@ impl FrameCrypto {
             keys: std::mem::take(&mut self.receive),
             replay: ReplayAttackProtectionStore::new(tolerance),
             until: Instant::now() + EPOCH_GRACE,
+            leaf_map: None,
         });
         self.send = derived.send;
         self.send_kid = derived.send_kid;
@@ -158,6 +164,9 @@ impl FrameCrypto {
         self.expire_prior();
         let mut kids_recv: Vec<_> = self.receive.keys().copied().collect();
         if let Some(prior) = &self.prior {
+            kids_recv.extend(prior.keys.keys().copied());
+        }
+        if let Some(prior) = &self.replacement {
             kids_recv.extend(prior.keys.keys().copied());
         }
         kids_recv.sort_unstable();
@@ -206,21 +215,33 @@ impl FrameCrypto {
             let opened = decrypt(&frame, &self.receive, &mut self.replay);
             if matches!(opened, Opened::Audio(_)) {
                 self.drop_prior_leaf(kid);
+                self.drop_replacement_leaf(kid);
             }
             return opened;
         }
-        let Some(prior) = self.prior.as_mut() else {
-            return Opened::UnknownKid;
-        };
-        if !prior.keys.contains_key(&kid) {
-            return Opened::UnknownKid;
+        if let Some(prior) = self.prior.as_mut()
+            && prior.keys.contains_key(&kid)
+        {
+            let opened = decrypt(&frame, &prior.keys, &mut prior.replay);
+            if matches!(opened, Opened::Audio(_)) {
+                self.drop_replacement_leaf(kid);
+            }
+            return opened;
         }
-        decrypt(&frame, &prior.keys, &mut prior.replay)
+        match self.replacement.as_mut() {
+            Some(prior) if prior.keys.contains_key(&kid) => {
+                decrypt(&frame, &prior.keys, &mut prior.replay)
+            }
+            _ => Opened::UnknownKid,
+        }
     }
 
     fn expire_prior(&mut self) {
         if self.prior.as_ref().is_some_and(|prior| Instant::now() >= prior.until) {
             self.prior = None;
+        }
+        if self.replacement.as_ref().is_some_and(|prior| Instant::now() >= prior.until) {
+            self.replacement = None;
         }
     }
 

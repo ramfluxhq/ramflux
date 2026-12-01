@@ -64,10 +64,11 @@ the answering device. A digest is diagnostic metadata, not an identity proof.
 
 The current failure contract is described in [epoch failures](voice-epoch-failures.md).
 A lost or replaced current group retires the transport; a retained history
-group is not a media fallback. End that call and create a new call ID. Restart
-and failed assembly do not release used send tuples or restore a sender at
-counter zero. This read does not provide automatic same-call group-replacement
-recovery. Pending identity changes continue to use the existing admission
+group is not a media fallback. A different valid current group can supply a fresh
+transport for the same live call through [replacement recovery](voice-group-recovery.md).
+Restart and failed assembly do not release used send tuples or reset an old sender.
+This read exposes installed active material only; pending replacement material
+remains unavailable. Pending identity changes continue to use the existing admission
 refusal; this diagnostic method grants no new identity authorization.
 
 The local bus registers the method even in default builds so it can return

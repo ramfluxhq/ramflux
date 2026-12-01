@@ -23,7 +23,7 @@ pub use connection::{
 };
 #[cfg(feature = "itest-mls-debug")]
 pub use crypto::KeyState;
-pub use crypto::{CallMaterial, MAX_FRAME};
+pub use crypto::{CallMaterial, MAX_FRAME, ReceiveGrace};
 pub use error::Error;
 pub use factory::TransportConfig;
 pub use ice::LocalCandidate;

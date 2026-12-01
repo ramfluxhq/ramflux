@@ -97,8 +97,10 @@ for the context, KID layout, trust implications and readback contract.
 
 Public rows, journal bodies and generic operation receipts contain no media
 keys. Daemon restart retires unfinished calls and never reconstructs an old
-sender. Source loss or an installation failure permanently retires the
-transport; a fresh call ID is required by the current recovery contract.
+sender. Old transports remain permanently retired. A different current group can
+recover the same live call through a fresh transport and signed restart round; see
+[group replacement recovery](voice-group-recovery.md). Installation and uncertain
+publication failures still require a fresh call ID.
 
 ## UDP source binding and HMAC rebinding
 

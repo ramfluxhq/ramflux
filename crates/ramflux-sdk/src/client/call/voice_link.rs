@@ -9,6 +9,7 @@
 //! stay in [`super::ice`].
 
 mod hub;
+mod recovery;
 pub(crate) use hub::VoiceHub;
 #[cfg(feature = "itest-mls-debug")]
 pub(crate) use hub::key_state::read as debug_key_state;
@@ -38,6 +39,7 @@ const USED_CAP: usize = 4096;
 struct KeySource {
     scope_id: Vec<u8>,
     group_id: Vec<u8>,
+    peer: ramflux_crypto::RootQualifiedDeviceRef,
 }
 
 /// Work the driver runs outside the account lock.
@@ -111,7 +113,7 @@ pub(crate) fn apply_bumps(client: &mut RamfluxClient) {
 ///
 /// # Errors
 /// The exporter refused a new send tuple.
-pub(crate) fn prepare(account: &LocalBusAccountState, id: &str) -> Result<Work, SdkError> {
+pub(crate) fn prepare(account: &mut LocalBusAccountState, id: &str) -> Result<Work, SdkError> {
     let Some(call) = account.client.voice_calls.get(id) else { return Ok(Work::Idle) };
     if call.media_held || call.row.state != "active" {
         return Ok(Work::Idle);
@@ -119,6 +121,7 @@ pub(crate) fn prepare(account: &LocalBusAccountState, id: &str) -> Result<Work, 
     let hub = &account.client.voice;
     let open = match hub.phase(id) {
         Phase::Starting | Phase::Failed => return Ok(Work::Idle),
+        Phase::Replacing => return recovery::prepare(account, id),
         Phase::Active => true,
         Phase::Absent => false,
     };
@@ -220,7 +223,7 @@ fn activate(
     }
     let (source, keying) = load_keying(&account.client, call)?;
     let database = account.client.account_db()?.mls_kv();
-    startup.activate(&database, &source, &keying, &transport)?;
+    startup.activate(&database, &source, &keying, &transport, call.signaling_generation)?;
     apply_bumps(&mut account.client);
     queue_description(account, id, &description)?;
     Ok(startup)
@@ -229,6 +232,7 @@ fn activate(
 async fn offer(mut startup: Box<Startup>, config: &TransportConfig) -> Result<Done, SdkError> {
     let (transport, description) =
         VoiceTransport::offer(&startup.material, config).await.map_err(map_error)?;
+    startup.install_previous_receive(&transport)?;
     startup.erase_setup_key();
     Ok(Done::Description(Box::new(Started { startup, transport, description })))
 }
@@ -240,6 +244,7 @@ async fn answer(
 ) -> Result<Done, SdkError> {
     let (transport, description) =
         VoiceTransport::answer(&startup.material, config, sdp).await.map_err(map_error)?;
+    startup.install_previous_receive(&transport)?;
     startup.erase_setup_key();
     Ok(Done::Description(Box::new(Started { startup, transport, description })))
 }
@@ -329,7 +334,13 @@ fn owned_work(
 ) -> Result<Work, SdkError> {
     let (source, keying) = load_keying(client, call)?;
     let database = client.account_db()?.mls_kv();
-    let startup = client.voice.begin(&call.row.call_id, &database, source, &keying)?;
+    let startup = client.voice.begin(
+        &call.row.call_id,
+        &database,
+        source,
+        &keying,
+        call.signaling_generation,
+    )?;
     Ok(match answer_sdp {
         Some(sdp) => Work::Answer(startup, sdp),
         None => Work::Offer(startup),
@@ -340,6 +351,7 @@ fn load_keying(
     client: &RamfluxClient,
     call: &LiveCall,
 ) -> Result<(KeySource, CallKeying), SdkError> {
+    client.current_call_media_authority(call)?;
     if client.account_db()?.in_transaction()? {
         return Err(SdkError::InboundPending("voice startup awaits durable MLS state".into()));
     }
@@ -355,7 +367,18 @@ fn load_keying(
         return Err(invalid("local device was removed from the call group"));
     }
     let keying = runtime.mls().call_keying(&state.group_id, &call.row.call_id)?;
-    Ok((KeySource { scope_id: scope.conversation_id, group_id: state.group_id }, keying))
+    let peer = client.call_device_identity(peer)?;
+    if !has_selected_peer(&keying, &peer) {
+        return Err(SdkError::InboundPending("selected call peer awaits MLS membership".into()));
+    }
+    Ok((KeySource { scope_id: scope.conversation_id, group_id: state.group_id, peer }, keying))
+}
+
+fn has_selected_peer(keying: &CallKeying, peer: &ramflux_crypto::RootQualifiedDeviceRef) -> bool {
+    keying.members.iter().any(|member| {
+        member.root_commitment.as_deref() == Some(peer.root_commitment())
+            && member.device_id.as_deref() == Some(peer.device_id())
+    })
 }
 
 fn material_of(keying: &CallKeying) -> CallMaterial {

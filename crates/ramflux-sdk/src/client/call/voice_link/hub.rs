@@ -5,6 +5,7 @@
 
 #[cfg(feature = "itest-mls-debug")]
 pub(super) mod key_state;
+mod recovery;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -34,6 +35,8 @@ enum State {
     Starting { pending: Option<CallMaterial> },
     Active(VoiceTransport),
     Failed(Option<VoiceTransport>),
+    AwaitingReplacement,
+    Replacement(CallMaterial),
 }
 
 struct Session {
@@ -44,6 +47,10 @@ struct Session {
     call_id: String,
     ticket: u64,
     bumps: u64,
+    round: u64,
+    recovering: bool,
+    members: Vec<(String, String, u32)>,
+    previous_receive: Option<ramflux_webrtc::ReceiveGrace>,
     #[cfg(feature = "itest-mls-debug")]
     base_key_b3: [u8; 8],
 }
@@ -52,6 +59,15 @@ struct Observation {
     call_id: String,
     source: KeySource,
     ticket: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Activation<'a> {
+    database: &'a MlsKvStore,
+    source: &'a KeySource,
+    keying: &'a CallKeying,
+    transport: &'a VoiceTransport,
+    round: u64,
 }
 
 struct Inner {
@@ -67,6 +83,7 @@ pub(super) enum Phase {
     Starting,
     Active,
     Failed,
+    Replacing,
 }
 
 /// A send reservation that fails its matching slot if async work is dropped before publication.
@@ -76,9 +93,20 @@ pub(crate) struct Startup {
     call_id: String,
     ticket: u64,
     published: bool,
+    round: u64,
+    previous_receive: Option<ramflux_webrtc::ReceiveGrace>,
 }
 
 impl Startup {
+    pub(super) fn install_previous_receive(
+        &mut self,
+        transport: &VoiceTransport,
+    ) -> Result<(), SdkError> {
+        if let Some(previous) = self.previous_receive.take() {
+            transport.install_receive_grace(previous).map_err(super::map_error)?;
+        }
+        Ok(())
+    }
     pub(super) fn erase_setup_key(&mut self) {
         self.material.base_key.zeroize();
     }
@@ -86,6 +114,13 @@ impl Startup {
     pub(super) fn check(&self, hub: &VoiceHub, call_id: &str) -> Result<(), SdkError> {
         if !std::ptr::eq(self.hub.as_ref(), hub) || self.call_id != call_id {
             return Err(invalid("voice startup owner differs"));
+        }
+        if !hub.lock().sessions.get(call_id).is_some_and(|session| {
+            session.ticket == self.ticket
+                && session.round == self.round
+                && matches!(&session.state, State::Starting { .. })
+        }) {
+            return Err(invalid("voice startup reservation retired"));
         }
         Ok(())
     }
@@ -96,8 +131,10 @@ impl Startup {
         source: &KeySource,
         keying: &CallKeying,
         transport: &VoiceTransport,
+        round: u64,
     ) -> Result<(), SdkError> {
-        let result = self.hub.activate(self, database, source, keying, transport);
+        let result =
+            self.hub.activate(self, Activation { database, source, keying, transport, round });
         if result.is_err() {
             transport.retire_media();
         }
@@ -141,20 +178,42 @@ impl VoiceHub {
         self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    pub(crate) fn remember(&self, call_id: &str, action: &ramflux_protocol::CallAction) {
+    pub(crate) fn remember(
+        &self,
+        call_id: &str,
+        action: &ramflux_protocol::CallAction,
+        kv: &SqlMlsKv,
+    ) -> Result<(), SdkError> {
         if !matches!(
             action,
             ramflux_protocol::CallAction::Sdp { .. }
                 | ramflux_protocol::CallAction::Ice { .. }
                 | ramflux_protocol::CallAction::Restart { .. }
         ) {
-            return;
+            return Ok(());
         }
+        let scope =
+            self.lock().sessions.get(call_id).map(|session| session.source.scope_id.clone());
+        let current_group = match scope {
+            Some(scope) => ConvStore::new(kv)
+                .get(&scope)?
+                .filter(|state| !state.removed)
+                .map(|state| state.group_id),
+            None => None,
+        };
         let mut guard = self.lock();
+        if let ramflux_protocol::CallAction::Restart { generation } = action
+            && let Some(session) = guard.sessions.get_mut(call_id)
+            && !session.recovering
+            && current_group.as_ref() == Some(&session.source.group_id)
+        {
+            session.round = *generation;
+        }
         let queue = guard.inbox.entry(call_id.to_owned()).or_default();
         if queue.len() < INBOX_CAP {
             queue.push_back(action.clone());
         }
+        Ok(())
     }
 
     pub(super) fn phase(&self, call_id: &str) -> Phase {
@@ -163,6 +222,7 @@ impl VoiceHub {
             Some(State::Starting { .. }) => Phase::Starting,
             Some(State::Active(_)) => Phase::Active,
             Some(State::Failed(_)) => Phase::Failed,
+            Some(State::AwaitingReplacement | State::Replacement(_)) => Phase::Replacing,
         }
     }
 
@@ -228,6 +288,7 @@ impl VoiceHub {
         database: &MlsKvStore,
         source: KeySource,
         keying: &CallKeying,
+        round: u64,
     ) -> Result<Box<Startup>, SdkError> {
         let mut guard = self.lock();
         if guard.sessions.contains_key(call_id) || guard.sessions.len() >= SESSION_CAP {
@@ -246,6 +307,10 @@ impl VoiceHub {
                 call_id: call_id.to_owned(),
                 ticket,
                 bumps: 0,
+                round,
+                recovering: false,
+                members: Self::member_ids(keying),
+                previous_receive: None,
                 #[cfg(feature = "itest-mls-debug")]
                 base_key_b3: key_state::digest(keying),
             },
@@ -256,21 +321,19 @@ impl VoiceHub {
             call_id: call_id.to_owned(),
             ticket,
             published: false,
+            round,
+            previous_receive: None,
         }))
     }
 
-    fn activate(
-        &self,
-        startup: &Startup,
-        database: &MlsKvStore,
-        source: &KeySource,
-        keying: &CallKeying,
-        transport: &VoiceTransport,
-    ) -> Result<(), SdkError> {
+    fn activate(&self, startup: &Startup, activation: Activation<'_>) -> Result<(), SdkError> {
+        let Activation { database, source, keying, transport, round } = activation;
         let mut guard = self.lock();
         let session =
             guard.sessions.get(&startup.call_id).ok_or_else(|| invalid("voice startup retired"))?;
         if session.ticket != startup.ticket
+            || session.round != round
+            || startup.round != round
             || !session.database.matches(database)
             || session.source != *source
             || !matches!(&session.state, State::Starting { .. })
@@ -292,6 +355,10 @@ impl VoiceHub {
             return Err(invalid("voice startup epoch material missing"));
         }
         session.state = State::Active(transport.clone());
+        if session.recovering {
+            session.bumps = session.bumps.saturating_add(1);
+            session.recovering = false;
+        }
         Ok(())
     }
 
@@ -328,10 +395,17 @@ impl VoiceHub {
         let session =
             guard.sessions.get(call_id).ok_or_else(|| invalid("voice session retired"))?;
         if session.ticket != ticket
-            || session.source != *source
+            || session.source.scope_id != source.scope_id
+            || session.source.peer != source.peer
             || matches!(&session.state, State::Failed(_))
         {
             return Err(invalid("voice session source changed"));
+        }
+        if session.source.group_id != source.group_id {
+            return Self::replace_source(guard, call_id, source, keying);
+        }
+        if matches!(&session.state, State::AwaitingReplacement) {
+            return Ok(());
         }
         if keying.epoch <= session.epoch {
             return Ok(());
@@ -347,21 +421,25 @@ impl VoiceHub {
                 session.bumps = session.bumps.saturating_add(1);
             }
             State::Failed(_) => return Err(invalid("voice session failed")),
+            State::Replacement(pending) => *pending = material,
+            State::AwaitingReplacement => return Err(invalid("voice source is held")),
         }
         #[cfg(feature = "itest-mls-debug")]
         {
             session.base_key_b3 = key_state::digest(keying);
         }
         session.epoch = keying.epoch;
+        session.members = Self::member_ids(keying);
         Ok(())
     }
 
     fn fail_session(session: &mut Session) {
+        session.previous_receive = None;
         let previous = std::mem::replace(&mut session.state, State::Failed(None));
         let transport = match previous {
             State::Active(transport) => Some(transport),
             State::Failed(transport) => transport,
-            State::Starting { .. } => None,
+            State::Starting { .. } | State::AwaitingReplacement | State::Replacement(_) => None,
         };
         if let Some(transport) = &transport {
             transport.retire_media();
@@ -394,14 +472,11 @@ impl VoiceHub {
 
     fn observe_calls(&self, mls: &Mls<SqlMlsKv>, calls: Vec<Observation>) {
         for call in calls {
-            let updated = Self::current_keying(mls, &call).and_then(|keying| {
-                Self::observe_locked(
-                    &mut self.lock(),
-                    &call.call_id,
-                    call.ticket,
-                    &call.source,
-                    &keying,
-                )
+            let updated = Self::current_keying(mls, &call).and_then(|current| {
+                let Some((source, keying)) = current else {
+                    return Self::await_replacement(&mut self.lock(), &call.call_id, call.ticket);
+                };
+                Self::observe_locked(&mut self.lock(), &call.call_id, call.ticket, &source, &keying)
             });
             if updated.is_err() {
                 self.fail_key(&call.call_id, call.ticket);
@@ -409,14 +484,30 @@ impl VoiceHub {
         }
     }
 
-    fn current_keying(mls: &Mls<SqlMlsKv>, call: &Observation) -> Result<CallKeying, SdkError> {
-        let state = ConvStore::new(mls.kv())
-            .get(&call.source.scope_id)?
-            .ok_or_else(|| invalid("call conversation has no current MLS group"))?;
-        if state.removed || state.group_id != call.source.group_id {
-            return Err(invalid("call MLS source is no longer current"));
+    fn current_keying(
+        mls: &Mls<SqlMlsKv>,
+        call: &Observation,
+    ) -> Result<Option<(KeySource, CallKeying)>, SdkError> {
+        let Some(state) = ConvStore::new(mls.kv()).get(&call.source.scope_id)? else {
+            return Ok(None);
+        };
+        if state.removed {
+            return Ok(None);
         }
-        mls.call_keying(&call.source.group_id, &call.call_id).map_err(SdkError::from)
+        let changed = state.group_id != call.source.group_id;
+        let keying = match mls.call_keying(&state.group_id, &call.call_id) {
+            Ok(keying) => keying,
+            Err(ramflux_mls::MlsError::NotFound(_)) if changed => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        if !super::has_selected_peer(&keying, &call.source.peer) {
+            return if changed {
+                Ok(None)
+            } else {
+                Err(invalid("selected call peer left MLS group"))
+            };
+        }
+        Ok(Some((KeySource { group_id: state.group_id, ..call.source.clone() }, keying)))
     }
 }
 

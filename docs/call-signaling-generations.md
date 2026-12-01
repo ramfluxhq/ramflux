@@ -30,8 +30,8 @@ counter alias or compatibility fallback. Use the same updated SDK on both
 participants. Media generation remains metadata; a matching number is not
 proof of authenticated audio or successful negotiation.
 
-This separates the two counters and enforces transport inbox admission. It
-does not buffer future negotiation rounds, implement perfect negotiation or
-add automatic media recovery across an MLS group replacement. The current
-source-failure retirement and explicit fresh-call recovery contract still
-applies.
+A replacement MLS group uses the next signed Restart round before a fresh RTC
+offer. The callee waits for that round and offer. Unsent round transitions are
+preserved if another replacement invalidates startup, while obsolete SDP/ICE
+work is discarded. See [group replacement recovery](voice-group-recovery.md).
+This does not implement general future-round buffering or perfect negotiation.
