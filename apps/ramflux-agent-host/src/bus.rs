@@ -111,15 +111,18 @@ impl AgentBus for RfdBus {
                     Ok(_) | Err(_) => Err(Error::Bus),
                 };
             }
+            // An account awaiting open is not revoked. Retry the bus without
+            // cancelling provider work; missing/locked/revoked identities still stop below.
             return Err(match error.code.as_str() {
-                "Unavailable"
+                "AccountNotOpen"
+                | "Unavailable"
                 | "Busy"
                 | "DeadlineExceeded"
                 | "Unauthenticated"
                 | "NotAuthenticated"
                 | "upload_parked"
                 | "account_command_backpressure" => Error::Bus,
-                "AccountNotOpen" | "AccountLocked" | "AccountNotFound" => Error::IdentityLost,
+                "AccountLocked" | "AccountNotFound" => Error::IdentityLost,
                 "AccountRestorePending" => Error::AccountRestorePending,
                 "Unauthorized" if matches!(method, "account.status" | "device.list") => {
                     Error::IdentityLost
