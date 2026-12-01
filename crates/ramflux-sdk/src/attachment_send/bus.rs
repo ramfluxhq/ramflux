@@ -150,11 +150,19 @@ async fn cancel(
     account: &mut crate::bus::state::LocalBusAccountState,
     request: &LocalBusFrame,
 ) -> Result<LocalBusDispatchResult, SdkError> {
-    let body: GenerationBody = serde_json::from_value(request.body.clone())?;
+    let body: CancelBody = serde_json::from_value(request.body.clone())?;
     let store = open_store(&account.client, request_account_id(request)?)?;
     let before = store.load(&body.prepare_id)?;
+    phase_guard(&before.phase, body.expected_phase.as_deref())?;
     super::retire::cancelled::request(&account.client, &before, body.generation)?;
     let row = store.cancel(&body.prepare_id, body.generation)?;
+    let operation = row.operation_id.clone();
+    super::send_journal::retire_intent(&account.client, &operation, |prepare| {
+        match store.load(prepare) {
+            Ok(row) => Ok(row.retired || matches!(row.phase, Phase::Fenced | Phase::Cleaning)),
+            Err(error) => Err(error.into()),
+        }
+    })?;
     let mut retirement_state = "retirement_pending";
     // Every phase, including Admitted and a repeated Cleaning cancellation, resumes the
     // durable intent. A missing authority never loses that intent or implies remote erasure.
@@ -392,7 +400,7 @@ fn progress(row: &Row) -> Value {
     })
 }
 
-fn phase_name(phase: &super::meta::Phase) -> &'static str {
+pub(crate) fn phase_name(phase: &super::meta::Phase) -> &'static str {
     use super::meta::Phase::{
         Accepted, Accepting, Admitted, Bound, Cleaning, Committed, Fenced, Granted, Reserved,
         Sealing, Uploading,
@@ -471,6 +479,31 @@ struct IdBody {
 struct GenerationBody {
     prepare_id: String,
     generation: u64,
+}
+
+#[derive(Deserialize)]
+struct CancelBody {
+    prepare_id: String,
+    generation: u64,
+    #[serde(default)]
+    expected_phase: Option<String>,
+}
+
+/// Refuses when `expected_phase` is set and the row is in another phase.
+/// A mismatch writes nothing. Absent means the caller did not ask for the check.
+fn phase_guard(phase: &Phase, expected: Option<&str>) -> Result<(), SdkError> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let current = phase_name(phase);
+    if expected == current {
+        return Ok(());
+    }
+    Err(SdkError::LocalBusRefused {
+        code: "phase_changed".into(),
+        message: "prepare phase changed".into(),
+        body: Box::new(json!({"code":"phase_changed","current": current})),
+    })
 }
 
 #[derive(Deserialize)]
@@ -586,8 +619,8 @@ fn download_page(
 /// Transfer control of this process's running uploads. Served beside the account actor, so it
 /// answers while an upload holds that actor; it never waits on the upload itself.
 /// # Errors
-/// Returns a local-bus error for a missing or oversized `prepare_id`, and `not_ready` when the
-/// prepare has no running upload.
+/// Returns a local-bus error for a missing or oversized `prepare_id`. A resume whose worker has
+/// already left is success; the account actor starts that operation again.
 pub(crate) fn transfer_body(request: &LocalBusFrame) -> Result<Value, SdkError> {
     let account = request_account_id(request)?;
     match request.method.as_str() {
@@ -624,5 +657,56 @@ pub(crate) fn transfer_body(request: &LocalBusFrame) -> Result<Value, SdkError> 
             Ok(json!({ "prepare_id": prepare, "paused": paused }))
         }
         other => Err(SdkError::LocalBus(format!("unsupported local bus method: {other}"))),
+    }
+}
+
+#[cfg(test)]
+mod cancel_phase_tests {
+    use super::*;
+
+    fn committed_store() -> (tempfile::TempDir, Store, Row) {
+        let root = tempfile::tempdir().expect("test: dir");
+        let store = Store::open(root.path(), "acct", [4_u8; 32]).expect("test: open");
+        let intent = Intent {
+            account: "acct",
+            operation_id: "op",
+            recipient: Recipient::Dm { peer: "peer".into() },
+            file_name: "note.bin",
+            mime: "application/octet-stream",
+        };
+        let mut row = Row::fresh(intent, "prep-1".into(), 1);
+        row.phase = Phase::Committed;
+        std::fs::create_dir_all(store.dir(&row.prepare_id)).expect("test: prepare dir");
+        store.save(&row).expect("test: save");
+        (root, store, row)
+    }
+
+    fn meta_bytes(store: &Store, prepare_id: &str) -> Vec<u8> {
+        std::fs::read(store.dir(prepare_id).join("meta.json")).expect("test: read meta")
+    }
+
+    #[test]
+    fn expected_phase_mismatch_refuses_and_writes_nothing() {
+        let (_root, store, row) = committed_store();
+        let before = meta_bytes(&store, &row.prepare_id);
+        let error = phase_guard(&row.phase, Some("granted")).expect_err("test: mismatch");
+        let SdkError::LocalBusRefused { code, body, .. } = error else {
+            panic!("test: phase_changed refusal");
+        };
+        assert_eq!(code, "phase_changed");
+        assert_eq!(body["current"], "committed");
+        assert_eq!(meta_bytes(&store, &row.prepare_id), before, "mismatch must not write");
+        assert_eq!(store.load(&row.prepare_id).expect("test: load").phase, Phase::Committed);
+    }
+
+    #[test]
+    fn expected_phase_match_cancels_and_keeps_cleaning() {
+        let (_root, store, mut row) = committed_store();
+        row.phase = Phase::Cleaning;
+        store.save(&row).expect("test: save cleaning");
+        phase_guard(&row.phase, Some("cleaning")).expect("test: matching phase");
+        let cancelled = store.cancel(&row.prepare_id, row.generation).expect("test: cancel");
+        assert_eq!(cancelled.phase, Phase::Cleaning);
+        assert_eq!(store.load(&row.prepare_id).expect("test: reload").phase, Phase::Cleaning);
     }
 }

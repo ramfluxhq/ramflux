@@ -19,6 +19,8 @@ pub(crate) mod conversation_delivery;
 pub(crate) mod conversation_journal;
 pub(crate) mod conversation_mutation;
 pub(in crate::bus) mod conversation_send;
+pub(in crate::bus) mod conversation_send_pending;
+mod conversation_send_status;
 pub mod daemon;
 pub(crate) mod debug_mls;
 pub(crate) mod deferred_attachment;

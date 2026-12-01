@@ -11,17 +11,20 @@ impl Supervisor {
         mut request: LocalBusFrame,
         connection: &LocalBusConnectionState,
     ) -> Result<ActorResponse, SdkError> {
-        self.backup_human_scope(request.account_id.as_deref())?;
+        let scope = self.authorize_backup(request.account_id.as_deref(), connection)?;
         if request.method == "account.backup.jobs" {
-            let body = self.backup_jobs_listing(&request).await?;
+            let body = self.backup_jobs_listing(&request, scope.as_deref()).await?;
             return Ok(ActorResponse { body, events: Vec::new(), nodes: None, owner_copy: None });
         }
-        let attended = connection.attended_account_id.is_some()
-            || self.daemon_attended.borrow().contains(&connection.connection_id);
-        if !attended {
-            return Err(SdkError::CapabilityDenied(
-                "backup jobs require an attended human frontend".into(),
-            ));
+        if matches!(request.method.as_str(), "account.backup.cancel" | "account.restore.install") {
+            let id = request
+                .body
+                .get("job_id")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| refused("unknown_job"))?;
+            if !self.backup_jobs.scoped_job_visible(id, scope.as_deref(), &self.app_fences)? {
+                return Err(refused("unknown_job"));
+            }
         }
         let method = request.method.clone();
         let row = match method.as_str() {
@@ -58,54 +61,25 @@ impl Supervisor {
                 self.backup_jobs.verify(path, secret)?
             }
             "account.backup.cancel" => {
-                let id = request.body["job_id"].as_str().ok_or_else(|| refused("unknown_job"))?;
+                let id = request
+                    .body
+                    .get("job_id")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| refused("unknown_job"))?;
                 self.backup_jobs.cancel(id).await?
             }
             "account.restore.install" => {
-                let id = request.body["job_id"]
-                    .as_str()
+                let id = request
+                    .body
+                    .get("job_id")
+                    .and_then(serde_json::Value::as_str)
                     .ok_or_else(|| refused("unknown_job"))?
                     .to_owned();
-                let account = self.backup_jobs.install_account(&id)?;
-                let key = self.native_install_key(&account).await?;
-                let setup = self.native_restore_setup(&mut request)?;
-                let (row, stage) = self.backup_jobs.begin_install(&id)?;
-                self.installing.borrow_mut().insert(account.clone());
-                let supervisor = self.owned_backup_handle()?;
-                let job = row.clone();
-                self.backup_jobs.task(tokio::task::spawn_local(async move {
-                    let result=async {
-                        let was_open = supervisor.account_actor(&account).is_some_and(|actor| actor.is_open());
-                        if let Some(actor)=supervisor.account_actor(&account){actor.stop().await?;}
-                        supervisor.remove_backup_actor(&account);
-                        if was_open {
-                            supervisor.emit_session_changed(&account, crate::bus::session_event::SessionState::Locked, crate::bus::session_event::SessionReason::Lock);
-                        }
-                        let service=supervisor.backup_jobs.clone();let work=job.clone();
-                        tokio::task::spawn_blocking(move||service.install_generation(&work,stage,key,setup)).await.map_err(|_|refused("interrupted"))?
-                    }.await;
-                    supervisor.installing.borrow_mut().remove(&account);
-                    let reopened=if supervisor.index.account(&account).is_ok(){supervisor.restart_backup_actor(&account)}else{Ok(())};
-                    if reopened.is_ok() {
-                        supervisor.clear_restore_state(&account);
-                    }
-                    // Reopening releases the supervisor's old reader projections. Retry
-                    // reclamation only after that drain, before publishing job completion.
-                    supervisor.backup_jobs.cleanup_committed_generations();
-                    match result {
-                        Err(error)=>supervisor.backup_jobs.fail_install(&job.job_id,&error),
-                        Ok((installed_account,restored,kept_newer))=>{
-                            if let Err(error) = reopened {
-                                tracing::warn!(%error,"restored account will reopen on next unlock");
-                            }
-                            let _=supervisor.backup_jobs.change(|registry|registry.installed(&job.job_id,installed_account,restored,kept_newer,super::service::now()));
-                        }
-                    }
-                }))?;
-                row
+                self.install_backup_request(&id, &mut request).await?
             }
             _ => return Err(refused("unsupported_version")),
         };
+        self.backup_jobs.bind_request_scope(&row.job_id, scope)?;
         Ok(ActorResponse {
             body: serde_json::json!({"job":row}),
             events: Vec::new(),
@@ -113,6 +87,81 @@ impl Supervisor {
             owner_copy: None,
         })
     }
+    async fn install_backup_request(
+        &self,
+        id: &str,
+        request: &mut LocalBusFrame,
+    ) -> Result<crate::backup::BackupJob, SdkError> {
+        let account = self.backup_jobs.install_account(id)?;
+        let key = self.native_install_key(&account).await?;
+        let setup = self.native_restore_setup(request)?;
+        if key.is_none() && setup.is_none() {
+            return Err(SdkError::RestoreSetupRequired);
+        }
+        if key.is_some() && setup.is_some() {
+            return Err(SdkError::CustodySetupInvalid);
+        }
+        let supervisor = self.owned_backup_handle()?;
+        let (row, stage) = self.backup_jobs.begin_install(id)?;
+        self.installing.borrow_mut().insert(account.clone());
+        let job = row.clone();
+        self.backup_jobs.task(tokio::task::spawn_local(async move {
+            let result = async {
+                let was_open =
+                    supervisor.account_actor(&account).is_some_and(|actor| actor.is_open());
+                if let Some(actor) = supervisor.account_actor(&account) {
+                    actor.stop().await?;
+                }
+                supervisor.remove_backup_actor(&account);
+                if was_open {
+                    supervisor.emit_session_changed(
+                        &account,
+                        crate::bus::session_event::SessionState::Locked,
+                        crate::bus::session_event::SessionReason::Lock,
+                    );
+                }
+                let service = supervisor.backup_jobs.clone();
+                let work = job.clone();
+                tokio::task::spawn_blocking(move || {
+                    service.install_generation(&work, stage, key, setup)
+                })
+                .await
+                .map_err(|_| refused("interrupted"))?
+            }
+            .await;
+            supervisor.installing.borrow_mut().remove(&account);
+            let reopened = if supervisor.index.account(&account).is_ok() {
+                supervisor.restart_backup_actor(&account)
+            } else {
+                Ok(())
+            };
+            if reopened.is_ok() {
+                supervisor.clear_restore_state(&account);
+            }
+            // Reopening releases the supervisor's old reader projections. Retry
+            // reclamation only after that drain, before publishing job completion.
+            supervisor.backup_jobs.cleanup_committed_generations();
+            match result {
+                Err(error) => supervisor.backup_jobs.fail_install(&job.job_id, &error),
+                Ok((installed_account, restored, kept_newer)) => {
+                    if reopened.is_err() {
+                        tracing::warn!("restored account will reopen on next unlock");
+                    }
+                    let _ = supervisor.backup_jobs.change(|registry| {
+                        registry.installed(
+                            &job.job_id,
+                            installed_account,
+                            restored,
+                            kept_newer,
+                            super::service::now(),
+                        )
+                    });
+                }
+            }
+        }))?;
+        Ok(row)
+    }
+
     fn native_restore_setup(
         &self,
         request: &mut LocalBusFrame,
@@ -120,13 +169,17 @@ impl Supervisor {
         let Some(value) = request.body.get_mut("passphrase") else {
             return Ok(None);
         };
-        let serde_json::Value::String(secret) = value.take() else {
-            return Err(SdkError::CustodySetupInvalid);
+        let secret = match value.take() {
+            serde_json::Value::String(secret) => zeroize::Zeroizing::new(secret),
+            mut invalid => {
+                crate::bus::secrets::wipe(&mut invalid);
+                return Err(SdkError::CustodySetupInvalid);
+            }
         };
         crate::passphrase::admit_new_passphrase(secret.as_bytes())?;
         Ok(Some(super::NativeRestoreSetup {
             vault: super::super::custody_setup::primary_provider(&self.config),
-            passphrase: zeroize::Zeroizing::new(secret),
+            passphrase: secret,
         }))
     }
     async fn native_install_key(
@@ -147,7 +200,7 @@ impl Supervisor {
             key: ramflux_storage::unwrap_with_vault_secret(&wrapping, &wrapped)?,
         }))
     }
-    fn backup_human_scope(&self, id: Option<&str>) -> Result<(), SdkError> {
+    pub(in crate::bus) fn backup_human_scope(&self, id: Option<&str>) -> Result<(), SdkError> {
         if let Some(id) = id {
             if crate::custody::account_exists(&self.config.data_root, id)? {
                 let native = crate::custody::load_data_account(
@@ -166,12 +219,38 @@ impl Supervisor {
         }
         Ok(())
     }
+    pub(in crate::bus) fn authorize_backup(
+        &self,
+        requested: Option<&str>,
+        connection: &LocalBusConnectionState,
+    ) -> Result<Option<String>, SdkError> {
+        let scope = match connection.attended_account_id.as_deref() {
+            Some(attended) => {
+                if requested.is_some_and(|id| id != attended) {
+                    return Err(SdkError::CapabilityDenied("backup account scope mismatch".into()));
+                }
+                Some(attended.to_owned())
+            }
+            None if self.daemon_attended.borrow().contains(&connection.connection_id) => {
+                requested.map(str::to_owned)
+            }
+            None => {
+                return Err(SdkError::CapabilityDenied(
+                    "backup jobs require an attended human frontend".into(),
+                ));
+            }
+        };
+        self.backup_human_scope(scope.as_deref())?;
+        Ok(scope)
+    }
+
     async fn backup_jobs_listing(
         &self,
         request: &LocalBusFrame,
+        scope: Option<&str>,
     ) -> Result<serde_json::Value, SdkError> {
         if let Some(id) = request.body.get("job_id").and_then(serde_json::Value::as_str) {
-            if !self.backup_jobs.app_job_visible(id, &self.app_fences)? {
+            if !self.backup_jobs.scoped_job_visible(id, scope, &self.app_fences)? {
                 return Err(refused("unknown_job"));
             }
             self.backup_jobs
@@ -185,7 +264,7 @@ impl Supervisor {
                 )
                 .await
         } else {
-            self.backup_jobs.app_visible_jobs(&self.app_fences)
+            self.backup_jobs.scoped_visible_jobs(scope, &self.app_fences)
         }
     }
     fn restart_backup_actor(&self, id: &str) -> Result<(), SdkError> {
@@ -198,11 +277,15 @@ impl Supervisor {
 }
 
 fn take_secret(request: &mut LocalBusFrame) -> Result<zeroize::Zeroizing<String>, SdkError> {
-    let mut value =
+    let value =
         request.body.get_mut("passphrase").ok_or_else(|| refused("wrong_passphrase"))?.take();
-    let secret = value.as_str().ok_or_else(|| refused("wrong_passphrase"))?.to_owned();
-    crate::bus::secrets::wipe(&mut value);
-    Ok(zeroize::Zeroizing::new(secret))
+    match value {
+        serde_json::Value::String(secret) => Ok(zeroize::Zeroizing::new(secret)),
+        mut invalid => {
+            crate::bus::secrets::wipe(&mut invalid);
+            Err(refused("wrong_passphrase"))
+        }
+    }
 }
 
 #[cfg(test)]

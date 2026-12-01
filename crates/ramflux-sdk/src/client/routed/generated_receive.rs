@@ -461,6 +461,8 @@ impl RamfluxClient {
             self.apply_generated_metadata_control_once(entry, identity, bytes, || {
                 self.receive_own_layer_renewal(&source, renewal)
             })?;
+        } else if let Some(g::control::Payload::Avatar(author)) = control.payload.as_ref() {
+            self.apply_avatar_author(entry, author)?;
         } else if let Some(g::control::Payload::OwnDeviceLabel(label)) = control.payload.as_ref() {
             let source = self.authenticated_device_identity(HeadUse::NewAuthorization, entry)?;
             self.apply_generated_metadata_control_once(entry, identity, bytes, || {
@@ -917,7 +919,7 @@ impl RamfluxClient {
 
         let control = g::Control::decode(scanned.body)
             .map_err(|_| invalid("control authority fields missing"))?;
-        if ((1..=17).contains(&control.operation) || control.operation == 20)
+        if ((1..=17).contains(&control.operation) || matches!(control.operation, 20 | 21))
             && crate::client::generated_control::validate_control_operation(&control).is_err()
         {
             return Err(SdkError::GeneratedRefused {

@@ -21,8 +21,13 @@ pub(super) fn read(db: &AccountDb, request: &LocalBusFrame) -> Result<serde_json
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(bounds.head_seq);
     let resync = cursor < bounds.pruned_through || cursor > bounds.head_seq;
-    let events = if resync { Vec::new() } else { db.journal_after(cursor, 128)? };
-    let mut page = serde_json::json!({"bounds":bounds,"cursor":cursor,"resync_required":resync,"events":events});
+    let mut events = if resync { Vec::new() } else { db.journal_after(cursor, 128)? };
+    let next_cursor = events.last().map_or(cursor, |event| event.seq);
+    if request.body.get("backup_jobs_authorized").and_then(serde_json::Value::as_bool) != Some(true)
+    {
+        events.retain(|event| event.topic != crate::backup::BACKUP_JOB_TOPIC);
+    }
+    let mut page = serde_json::json!({"bounds":bounds,"cursor":cursor,"next_cursor":next_cursor,"resync_required":resync,"events":events});
     // The subscribe acknowledgement needs one coherent snapshot; live pages only read the journal.
     if request.method == "bus.subscribe" {
         page["status"] = super::sync_status::read(db)?;
@@ -85,6 +90,8 @@ pub(super) async fn prepare_follow(
         return Err(SdkError::LocalBus("invalid subscription topics".to_owned()));
     }
     let mut query = request.clone();
+    // The opener keeps its public method; every internal page is a reader query.
+    "stream.read".clone_into(&mut query.method);
     query.body = serde_json::json!({"since_seq": body.since_seq});
     let first = readers.request(query.clone()).await?;
     let bounds: JournalBounds = serde_json::from_value(first["bounds"].clone())?;
@@ -93,7 +100,6 @@ pub(super) async fn prepare_follow(
         return Ok(None);
     }
     let cursor = body.since_seq.unwrap_or(bounds.head_seq);
-    "stream.read".clone_into(&mut query.method);
     Ok(Some(JournalFollow {
         readers,
         query,
@@ -165,6 +171,8 @@ async fn tail(
                 delivered = seq;
             }
         }
+        // A page containing only hidden topics must still advance its journal cursor.
+        cursor = page.get("next_cursor").and_then(serde_json::Value::as_u64).unwrap_or(cursor);
         if empty {
             tokio::select! {
                 () = outbound.closed() => return Ok(()),

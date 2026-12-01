@@ -461,6 +461,8 @@ fn reply_to_courier(
     frame: GatewayClientFrame,
 ) -> Case {
     let response = match frame {
+        // Recovery can cross the grant renewal deadline on a loaded runner.
+        // Keep servicing bounded renewals while checking every durable receive ACK.
         GatewayClientFrame::GrantRenew => GatewayServerFrame::GrantRenewed {
             expires_at: crate::custody::network_now()?
                 .checked_add(RENEWED_GRANT_SECONDS)

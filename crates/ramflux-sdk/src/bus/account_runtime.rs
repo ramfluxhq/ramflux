@@ -584,8 +584,14 @@ impl AccountRuntime {
         }
         let account = self.state.accounts.get(&self.id);
         self.attachment_sends
-            .drain(&self.id, account, None, attachment_sends::shutdown_draining)
-            .await;
+            .drain(
+                &self.id,
+                account,
+                attachment_sends::DrainScope::Join,
+                attachment_sends::shutdown_draining,
+            )
+            .await?;
+        self.attachment_sends.abandon(attachment_sends::shutdown_draining);
         command_park::cancel(&self.id, || SdkError::NetworkingPending)?;
         Ok(())
     }
@@ -599,6 +605,9 @@ impl AccountRuntime {
         username_deadline: Option<tokio::time::Instant>,
     ) -> Result<bool, SdkError> {
         self.reap_transfer_jobs();
+        if self.release_ready_holds().await? {
+            return Ok(true);
+        }
         if let Some(account) = self.state.accounts.get(&self.id)
             && account.gateway_config.custody.is_some()
             && account.client.born_v3_account.as_deref().is_some_and(|a| {
