@@ -47,7 +47,8 @@ impl GatewaySessionFrameSink for Sink {
     }
     fn send_frame<'a>(&'a mut self, body: &'a [u8]) -> GatewaySessionFrameFuture<'a, ()> {
         Box::pin(async move {
-            if body.len() > 64 * 1024 {
+            // Startup also carries MLS KeyPackage batches, not just small call controls.
+            if body.len() > ramflux_transport::MAX_GATEWAY_FRAME_BYTES {
                 return Err(TransportError::FrameTooLarge { len: body.len() });
             }
             let kind: serde_json::Value = ramflux_protocol::parse_i_json(body)?;
