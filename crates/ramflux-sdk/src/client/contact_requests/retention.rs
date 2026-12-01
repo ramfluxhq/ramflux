@@ -153,6 +153,11 @@ impl RamfluxClient {
     pub(crate) fn maintain_contact_requests(&self) -> Result<(), SdkError> {
         // Maintenance is best effort; a damaged retired row must not stop consent ingress.
         let db = self.account_db()?;
+        // Read-only account readers (list/status snapshots) cannot write; the writer's receive
+        // and delivery passes own this maintenance.
+        if db.is_query_only()? {
+            return Ok(());
+        }
         if let Err(error) = self.maintain_contact_request_batch(db) {
             tracing::warn!(%error, "contact request maintenance deferred");
         }

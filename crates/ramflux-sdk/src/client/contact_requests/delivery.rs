@@ -450,7 +450,7 @@ pub(crate) async fn flush(account: &mut LocalBusAccountState) -> Result<usize, S
                     } else {
                         "contact_delivery_deferred"
                     };
-                tracing::debug!(reason_code, %error,"contact control delivery deferred");
+                tracing::warn!(reason_code, %error, "contact control delivery deferred; retry later");
             }
         }
     }
@@ -482,6 +482,14 @@ pub(in crate::client) async fn deliver(
     if peer.devices.len() > 64 {
         return Err(invalid("contact request device fanout exceeds budget"));
     }
+    if peer.devices.is_empty() {
+        // The request stays queued (never reported complete) and is retried with backoff.
+        tracing::warn!(
+            principal_id = %intent.peer_root,
+            count = intent.attempts,
+            "contact control not delivered: peer manifest lists no recipient devices; retry later"
+        );
+    }
     let mut sent = 0;
     let mut complete = !peer.devices.is_empty();
     for device in peer.devices {
@@ -503,7 +511,11 @@ pub(in crate::client) async fn deliver(
         let result = send_one(client, engine, intent, &device, &bytes, home.as_deref()).await;
         if let Err(error) = result {
             complete = false;
-            tracing::debug!(%error,"contact control recipient deferred");
+            tracing::warn!(
+                principal_id = %intent.peer_root,
+                %error,
+                "contact control recipient deferred; retry later"
+            );
         } else {
             if intent.kind == Decision::Request {
                 let identity =

@@ -143,6 +143,10 @@ impl Client {
         close_wait: Duration,
         #[cfg(test)] gate: Option<ShutdownGate>,
     ) -> Result<Arc<Self>, SdkError> {
+        // MLS crypto provider: the daemon does this at start (`bus/daemon.rs`). A host that embeds the
+        // SDK in-process never runs that path, and every MLS-backed send then fails with
+        // "the MLS crypto provider is not initialised". Idempotent; a failed probe refuses the open.
+        crate::mls::init_process_crypto()?;
         let data_root = config.data_root.clone();
         let username_directory = config.username_directory.clone();
         let media = config.media_control();
