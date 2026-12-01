@@ -18,11 +18,11 @@ use ramflux_webrtc::{CallMaterial, VoiceTransport};
 use zeroize::Zeroize;
 
 use super::{INBOX_CAP, KeySource, SESSION_CAP, USED_CAP, invalid, material_of, refused};
-use crate::SdkError;
 use crate::client::call::state::LiveCall;
 use crate::mls::epoch_event::{self, EpochListener};
 use crate::mls::order::ConvStore;
 use crate::mls::{SqlMlsKv, process_crypto};
+use crate::{RamfluxClient, SdkError};
 
 #[derive(Eq, Ord, PartialEq, PartialOrd)]
 struct UsedSend {
@@ -123,6 +123,28 @@ impl Startup {
                 && matches!(&session.state, State::Starting { .. })
         }) {
             return Err(invalid("voice startup reservation retired"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate(&self, client: &RamfluxClient, call_id: &str) -> Result<(), SdkError> {
+        self.check(&client.voice, call_id)?;
+        let call = client.voice_calls.get(call_id).ok_or_else(|| invalid("call not live"))?;
+        if call.row.state != "active" || call.media_held || call.signaling_generation != self.round
+        {
+            return Err(invalid("voice startup call round changed"));
+        }
+        // Read authority and canonical SQL state before taking the hub mutex.
+        let (source, _) = super::load_keying(client, call)?;
+        let database = client.account_db()?.mls_kv();
+        if !self.hub.lock().sessions.get(call_id).is_some_and(|session| {
+            session.ticket == self.ticket
+                && session.round == self.round
+                && session.source == source
+                && session.database.matches(&database)
+                && matches!(&session.state, State::Starting { .. })
+        }) {
+            return Err(invalid("voice startup source or owner changed"));
         }
         Ok(())
     }

@@ -170,6 +170,18 @@ pub(crate) fn prepare(account: &mut LocalBusAccountState, id: &str) -> Result<Wo
     Ok(Work::Remote(current, actions, caller))
 }
 
+/// Validate prepared work before publishing an asynchronous preparation failure.
+///
+/// # Errors
+/// The call, account worker, source or signaling round no longer admits the work.
+pub(crate) fn validate_work(client: &RamfluxClient, id: &str, work: &Work) -> Result<(), SdkError> {
+    match work {
+        Work::Offer(startup) | Work::Answer(startup, _) => startup.validate(client, id),
+        Work::Complete(current, _) | Work::Remote(current, _, _) => current.validate(client, id),
+        Work::Idle => Err(invalid("voice work has no pending ICE exchange")),
+    }
+}
+
 /// Run the peer-connection step outside the account lock.
 ///
 /// # Errors

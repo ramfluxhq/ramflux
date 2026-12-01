@@ -46,3 +46,9 @@ transport and signaling round and therefore does not invalidate that work.
 Controls admitted under a previous round are also removed from the bounded inbox
 before RTC work is prepared; changing rounds while they waited cannot relabel
 those controls as current work.
+
+Delayed ICE configuration failures follow the same ownership checks. They can
+start the existing relay-unavailable deadline only for the active call, source,
+account worker and signaling round that requested the exchange. A failure from
+obsolete prepared work cannot start or extend that deadline on its replacement.
+The original startup's cancellation remains confined to its own reservation ticket.
