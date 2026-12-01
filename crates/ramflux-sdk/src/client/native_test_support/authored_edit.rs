@@ -89,6 +89,69 @@ async fn own_authored_current_edit_for_later_third_sibling_stays_pending_without
     .await?
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn accepted_own_authored_edit_retains_its_original_evidence_for_enrollment_history()
+-> TestResult {
+    super::watchdog::within(async {
+        let source = Fixture::new("authored-edit-retain-source").await?;
+        let peer = Fixture::new("authored-edit-retain-peer").await?;
+        let own = source.client.own_account_anchor()?;
+        let remote = peer.client.own_account_anchor()?;
+        let conversation = g::dm_scope::derive(&own, &remote)?;
+        source.client.persist_observed_identity_directory_now(&peer.manifest)?;
+        source.client.establish_friend_link("authored-link", &own, &remote)?;
+        source
+            .client
+            .receive_generated_own_contact(&super::authored::authored_contact(&source, &peer)?)?;
+        let original = source.client.allocate_generated_identity(
+            &conversation,
+            crate::client::generated_identity::now_ms(),
+            false,
+        )?;
+        let message = RamfluxClient::encode_generated_inner(
+            original.clone(),
+            &g::Content {
+                value: Some(g::content::Value::Message(g::Message {
+                    text: "original before an authored edit".into(),
+                    ..Default::default()
+                })),
+            },
+        )?;
+        let owner = ramflux_protocol::encode_base64url(&original.id);
+        super::late_history::capture(&source, &peer, &conversation, &owner, &message)?;
+        let exact = encoded_edit(&source, &original, &message)?;
+        let envelope = source.seal_inner_to(&peer, &exact)?;
+        let entry = GatewayInboxEntry {
+            envelope,
+            forwarded: false,
+            inbox_seq: 1,
+            target_delivery_id: peer.config.target_delivery_id.clone(),
+        };
+        let local = source.client.owned_device_identity()?;
+        assert!(source.client.apply_generated_edit_authorized(
+            crate::client::message_mutations::EditContext {
+                entry: &entry,
+                source: &local,
+                imported: None,
+                own_sent: false,
+                author_submit: true,
+            },
+            &conversation,
+            &exact,
+            None,
+        )?);
+        let item = source.client.export_generated_history_item(&original.id)?;
+        assert_eq!(item.exact_inner, exact, "the enrolled device receives the current Edit");
+        assert_eq!(
+            source.client.verify_generated_edited_history_item(&item)?.id,
+            original.id,
+            "the Edit carries the original header and its own sender evidence"
+        );
+        Ok(())
+    })
+    .await?
+}
+
 async fn deliver_edited_history(
     source: &Fixture,
     peer: &Fixture,

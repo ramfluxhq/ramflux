@@ -151,12 +151,6 @@ fn register_private_history_couriers(handle: &ConnectionHandle, work: &mpsc::Sen
     );
     register_courier(handle, work, "self-sync", crate::bus::couriers::self_sync::pass);
     register_courier(handle, work, "own-history", crate::bus::couriers::history::pass);
-    register_courier(
-        handle,
-        work,
-        "authored-history",
-        crate::bus::couriers::authored_history::pass,
-    );
 }
 
 fn register_courier<F, R>(

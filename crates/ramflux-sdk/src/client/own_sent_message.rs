@@ -9,7 +9,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 mod attestation;
-pub(crate) mod authored;
 mod generated;
 mod replay;
 mod unsupported;
@@ -298,19 +297,6 @@ impl RamfluxClient {
             .and_then(|reference| reference.message_id().map(str::to_owned)))
     }
 
-    pub(crate) fn own_original_recipient(
-        &self,
-        message: &GatewayDirectMessage,
-    ) -> Result<Vec<String>, SdkError> {
-        if message.recipient_principal_commitment.as_deref()
-            == Some(self.owned_device_identity()?.root_commitment())
-        {
-            return Ok(vec![
-                message.recipient_device_id.clone().ok_or(SdkError::IdentityRootMissing)?,
-            ]);
-        }
-        Ok(Vec::new())
-    }
     pub(crate) fn own_sent_peer(&self, message: &GatewayDirectMessage) -> Result<String, SdkError> {
         let reference = Self::qualified_recipient(message)?;
         self.account_db()?

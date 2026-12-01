@@ -8,9 +8,9 @@ use std::sync::Arc;
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 struct Fixture {
     source: LocalBusAccountState,
-    sibling: LocalBusAccountState,
+    _sibling: LocalBusAccountState,
     config: GatewaySessionConfig,
-    receiver: GatewaySessionConfig,
+    _receiver: GatewaySessionConfig,
     directory: tokio::task::JoinHandle<()>,
     _root: ramflux_test_support::TestPath,
 }
@@ -26,7 +26,7 @@ impl Fixture {
         .into_bus();
         let (sibling, config, receiver, directory) =
             super::own_tests::sibling_fixture(&root, &mut source).await?;
-        Ok(Self { source, sibling, config, receiver, directory, _root: root })
+        Ok(Self { source, _sibling: sibling, config, _receiver: receiver, directory, _root: root })
     }
     fn message(&self, id: &str) -> TestResult<GatewayDirectMessage> {
         Ok(GatewayDirectMessage {
@@ -81,77 +81,6 @@ impl Fixture {
         Ok(())
     }
 }
-#[tokio::test]
-async fn a_full_copy_queue_does_not_fail_the_real_dm_send() -> TestResult {
-    let mut f = Fixture::new("own-copy-capacity").await?;
-    let captured = Arc::default();
-    let mut engine = GatewaySessionEngine::with_test_transport(
-        f.config.clone(),
-        Box::new(super::fixture::RecordingGateway::new(Arc::clone(&captured))),
-    );
-    let (seed, _) = f
-        .source
-        .client
-        .send_generated_content_via_gateway(
-            &mut engine,
-            f.message("capacity-seed")?,
-            &text_content("seed"),
-        )
-        .await?;
-    f.source.client.stage_authored_history()?;
-    let db = f.source.client.account_db()?;
-    let key = db
-        .actor_state_key_page("own-history/pending/", 1)?
-        .into_iter()
-        .next()
-        .ok_or("seed own work")?;
-    let work: Value = db.load_actor_state(&key)?.ok_or("seed own work")?;
-    db.write_transaction(|| -> Result<(), SdkError> {
-        for n in 1..256 {
-            let mut queued = work.clone();
-            queued["binding"] = json!(format!("capacity-binding-{n}"));
-            db.persist_message_actor_state(
-                &seed,
-                &format!("own-history/pending/capacity-{n:03}"),
-                &queued,
-            )?;
-        }
-        Ok(())
-    })?;
-    let (primary, _) = f
-        .source
-        .client
-        .send_generated_content_via_gateway(
-            &mut engine,
-            f.message("primary")?,
-            &text_content("primary body"),
-        )
-        .await?;
-    assert_eq!(
-        f.source
-            .client
-            .generated_message_detail(&super::dm_tests::conversation(&f.source.client)?, &primary)?
-            .message
-            .text
-            .as_deref(),
-        Some("primary body")
-    );
-    f.source.install_test_session(engine);
-    f.source.client.stage_authored_history()?;
-    assert_eq!(
-        f.source.client.account_db()?.actor_state_usage("own-history/pending/")?.0,
-        256,
-        "own-history backpressure never rolls back either primary producer"
-    );
-    assert_eq!(
-        captured.lock().map_err(|_| "captured")?.len(),
-        2,
-        "both direct primary submits completed"
-    );
-    f.cleanup();
-    Ok(())
-}
-
 fn text_content(text: &str) -> ramflux_protocol::message::Content {
     use ramflux_protocol::message as g;
     g::Content {
@@ -351,72 +280,6 @@ async fn a_rejected_primary_dm_discards_its_staged_copy() -> TestResult {
     f.cleanup();
     Ok(())
 }
-#[tokio::test]
-async fn offline_authored_dates_do_not_expire_freshly_staged_live_copies() -> TestResult {
-    let mut f = Fixture::new("own-copy-offline-date").await?;
-    let mut message = f.message("offline")?;
-    message.created_at -= 3600;
-    message.ttl = 7200;
-    let authored = message.created_at;
-    let gateway = super::fixture::RecordingGateway::new(Arc::default());
-    let own = Arc::clone(&gateway.own);
-    let mut engine = GatewaySessionEngine::with_test_transport(f.config.clone(), Box::new(gateway));
-    f.source
-        .client
-        .send_plaintext_direct_message_via_gateway(&mut engine, message, b"composed offline")
-        .await?;
-    f.source.install_test_session(engine);
-    crate::bus::couriers::authored_history::drive_once(&mut f.source).await?;
-    let envelope = own.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(0);
-    crate::client::native_test_support::bus::receive_copy(
-        &mut f.sibling.client,
-        &f.receiver,
-        &GatewayInboxEntry {
-            forwarded: false,
-            inbox_seq: 1,
-            target_delivery_id: envelope.target_delivery_id.clone(),
-            envelope,
-        },
-    )
-    .await?;
-    let rows =
-        f.sibling.client.direct_messages(&super::dm_tests::conversation(&f.source.client)?)?;
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].created_at, authored);
-    f.cleanup();
-    Ok(())
-}
-#[tokio::test]
-async fn multiple_plain_copies_reuse_local_membership_without_gateway_manifest_requests()
--> TestResult {
-    let mut f = Fixture::new("own-copy-cached").await?;
-    let gateway = super::fixture::RecordingGateway::new(Arc::default());
-    let own = Arc::clone(&gateway.own);
-    let mut engine = GatewaySessionEngine::with_test_transport(f.config.clone(), Box::new(gateway));
-    for id in ["first", "second"] {
-        f.source
-            .client
-            .send_plaintext_direct_message_via_gateway(&mut engine, f.message(id)?, b"cached copy")
-            .await?;
-    }
-    f.source.install_test_session(engine);
-    f.directory.abort();
-    let _ = (&mut f.directory).await;
-    for _ in 0..2 {
-        crate::bus::couriers::authored_history::drive_once(&mut f.source).await?;
-    }
-    assert_eq!(own.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len(), 2);
-    assert!(
-        f.source
-            .client
-            .account_db()?
-            .load_actor_state::<serde_json::Value>("own-device/manifest-refresh")?
-            .is_none()
-    );
-    f.cleanup();
-    Ok(())
-}
-
 fn revoke_sibling(f: &mut Fixture) -> TestResult {
     crate::client::native_test_support::bus::revoke_device(&mut f.source, "device-sibling")
 }
@@ -443,80 +306,10 @@ async fn a_single_active_device_sends_without_any_copy_state_writes_or_manifest_
     assert_eq!(f.source.client.account_db()?.actor_state_usage("own-device/")?, before);
     assert!(f.source.client.account_db()?.client_record("message", "single-one")?.is_none());
     assert_eq!(f.source.client.account_db()?.actor_state_usage("own-device/send/")?.0, 0);
-    f.directory.abort();
-    let _ = (&mut f.directory).await;
-    assert_eq!(
-        usize::from(crate::bus::couriers::authored_history::drive_once(&mut f.source).await?),
-        0
-    );
     assert_eq!(own.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len(), 0);
     f.cleanup();
     Ok(())
 }
-#[tokio::test]
-async fn a_device_set_change_invalidates_membership_before_preparing_queued_copies() -> TestResult {
-    let mut f = Fixture::new("own-copy-membership-change").await?;
-    let gateway = super::fixture::RecordingGateway::new(Arc::default());
-    let own = Arc::clone(&gateway.own);
-    let mut engine = GatewaySessionEngine::with_test_transport(f.config.clone(), Box::new(gateway));
-    f.source
-        .client
-        .send_plaintext_direct_message_via_gateway(
-            &mut engine,
-            f.message("before-revocation")?,
-            b"queued",
-        )
-        .await?;
-    f.source.install_test_session(engine);
-    f.source.client.stage_authored_history()?;
-    assert_eq!(f.source.client.account_db()?.actor_state_usage("own-history/pending/")?.0, 1);
-    revoke_sibling(&mut f)?;
-    f.directory.abort();
-    let _ = (&mut f.directory).await;
-    assert_eq!(
-        usize::from(crate::bus::couriers::authored_history::drive_once(&mut f.source).await?),
-        0
-    );
-    assert_eq!(own.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len(), 0);
-    assert_eq!(f.source.client.account_db()?.actor_state_usage("own-history/pending/")?.0, 0);
-    f.cleanup();
-    Ok(())
-}
-
-#[tokio::test]
-async fn removing_retired_manifest_cache_does_not_block_native_authored_history() -> TestResult {
-    let mut f = Fixture::new("own-copy-native-cached").await?;
-    let gateway = super::fixture::RecordingGateway::new(Arc::default());
-    let own = gateway.own.clone();
-    let mut engine = GatewaySessionEngine::with_test_transport(f.config.clone(), Box::new(gateway));
-    f.source
-        .client
-        .send_plaintext_direct_message_via_gateway(
-            &mut engine,
-            f.message("refresh")?,
-            b"already submitted",
-        )
-        .await?;
-    f.source.install_test_session(engine);
-    f.source
-        .client
-        .account_db()?
-        .remove_actor_state(&format!("identity/manifest-root/{}", f.source.principal_commitment))?;
-    f.directory.abort();
-    let _ = (&mut f.directory).await;
-    assert!(
-        crate::bus::couriers::authored_history::drive_once(&mut f.source).await?,
-        "current native pins authorize the already paired sibling"
-    );
-    assert_eq!(own.lock().map_err(|_| "own packets")?.len(), 1);
-    assert!(
-        !f.source.client.account_db()?.actor_state_exists("own-device/manifest-refresh")?,
-        "native history does not enter the retired directory refresh path"
-    );
-    f.cleanup();
-    Ok(())
-}
-
 #[tokio::test]
 async fn untyped_plain_copy_intents_are_refused_without_any_submission() -> TestResult {
     let mut f = Fixture::new("own-copy-legacy-unconfirmed").await?;
@@ -566,63 +359,52 @@ async fn untyped_plain_copy_intents_are_refused_without_any_submission() -> Test
 }
 
 #[tokio::test]
-async fn deleting_a_sent_message_erases_held_and_prepared_copy_work() -> TestResult {
-    for prepared in [false, true] {
-        let mut f = Fixture::new("own-copy-delete-work").await?;
-        let mut gateway = super::fixture::RecordingGateway::new(Arc::default());
-        gateway.fail_own_ack = true;
-        let own = gateway.own.clone();
-        let mut engine =
-            GatewaySessionEngine::with_test_transport(f.config.clone(), Box::new(gateway));
-        let conversation = super::dm_tests::conversation(&f.source.client)?;
-        let (id, _) = f
-            .source
-            .client
-            .send_generated_content_via_gateway(
-                &mut engine,
-                f.message("delete-copy-message")?,
-                &text_content("private queued sent text"),
-            )
-            .await?;
-        f.source.install_test_session(engine);
-        f.source.client.stage_authored_history()?;
-        if prepared {
-            assert!(
-                crate::bus::couriers::authored_history::drive_once(&mut f.source).await.is_err(),
-                "uncertain own ACK retains the exact signed packet"
-            );
-            let work =
-                f.source.client.account_db()?.list_actor_states::<Value>("own-history/pending/")?;
-            assert_eq!(work.len(), 1);
-            assert!(!work.first().ok_or("prepared history")?["envelope"].is_null());
-        }
-        assert_eq!(f.source.client.account_db()?.actor_state_usage("own-history/pending/")?.0, 1);
-        f.source.client.delete_direct_message(
-            &conversation,
-            &id,
-            "local",
-            &ramflux_protocol::encode_base64url([69; 32]),
-        )?;
-        assert_eq!(f.source.client.account_db()?.actor_state_usage("own-history/pending/")?.0, 0);
+async fn deleting_a_sent_message_erases_its_retained_original_evidence() -> TestResult {
+    let mut f = Fixture::new("own-copy-delete-evidence").await?;
+    let gateway = super::fixture::RecordingGateway::new(Arc::default());
+    let mut engine = GatewaySessionEngine::with_test_transport(f.config.clone(), Box::new(gateway));
+    let conversation = super::dm_tests::conversation(&f.source.client)?;
+    let (id, _) = f
+        .source
+        .client
+        .send_generated_content_via_gateway(
+            &mut engine,
+            f.message("delete-evidence-message")?,
+            &text_content("private retained sent text"),
+        )
+        .await?;
+    f.source.install_test_session(engine);
+    let raw = ramflux_protocol::decode_base64url(&id)?;
+    let keys = [format!("routed/origin-evidence/{id}"), format!("routed/original-header/{id}")];
+    for key in &keys {
         assert!(
-            !f.source
-                .client
-                .account_db()?
-                .actor_state_exists(&format!("own-history/capture/{id}"))?
+            f.source.client.account_db()?.actor_state_exists(key)?,
+            "sealing retains the original sender evidence: {key}"
         );
-        let deleted = f.source.client.direct_message_by_id(&id)?.ok_or("deleted message")?;
-        assert!(
-            deleted.deleted && deleted.is_own,
-            "local tombstone retains only the outgoing projection fence"
-        );
-        assert!(f.source.client.account_db()?.message_content(&id)?.is_none());
-        let sent_before = own.lock().map_err(|_| "own packets")?.len();
-        assert!(
-            !crate::bus::couriers::authored_history::drive_once(&mut f.source).await?,
-            "erasure prevents held and prepared history resurrection"
-        );
-        assert_eq!(own.lock().map_err(|_| "own packets")?.len(), sent_before);
-        f.cleanup();
     }
+    assert!(f.source.client.export_generated_history_item(&raw).is_ok());
+    f.source.client.delete_direct_message(
+        &conversation,
+        &id,
+        "local",
+        &ramflux_protocol::encode_base64url([69; 32]),
+    )?;
+    for key in &keys {
+        assert!(
+            !f.source.client.account_db()?.actor_state_exists(key)?,
+            "erasure removes the retained original evidence: {key}"
+        );
+    }
+    let deleted = f.source.client.direct_message_by_id(&id)?.ok_or("deleted message")?;
+    assert!(
+        deleted.deleted && deleted.is_own,
+        "local tombstone retains only the outgoing projection fence"
+    );
+    assert!(f.source.client.account_db()?.message_content(&id)?.is_none());
+    assert!(
+        f.source.client.export_generated_history_item(&raw).is_err(),
+        "an erased message is never exported to a later sibling"
+    );
+    f.cleanup();
     Ok(())
 }

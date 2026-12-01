@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Span Brain
 
-//! New target incarnations cannot expose a stale plan or gain pre-Add ciphertext keys.
+//! New target incarnations never gain pre-Add ciphertext keys; history import is the only path.
 use super::*;
-use crate::client::routed::SendMaterial;
 use ramflux_protocol::message as g;
 
 #[tokio::test(flavor = "current_thread")]
-async fn own_authored_history_target_epoch_rechecks_before_cached_exposure_and_restages()
+async fn own_authored_history_import_survives_a_target_recertification_without_duplicates()
 -> TestResult {
     super::watchdog::within(async {
         let mut source = Fixture::new("authored-epochs-source").await?;
@@ -31,6 +30,7 @@ async fn own_authored_history_target_epoch_rechecks_before_cached_exposure_and_r
             false,
         )?;
         let owner = ramflux_protocol::encode_base64url(&identity.id);
+        let identity_id = identity.id.clone();
         let exact = RamfluxClient::encode_generated_inner(
             identity,
             &g::Content {
@@ -42,50 +42,31 @@ async fn own_authored_history_target_epoch_rechecks_before_cached_exposure_and_r
         )?;
         let captured = super::late_history::capture(&source, &peer, &conversation, &owner, &exact)?;
         let mut target = source.enroll_sibling("authored-epochs-target", "target").await?;
-        let first =
-            source.client.prepare_authored_history(&source.config)?.ok_or("first epoch plan")?;
-        assert!(first.envelope.is_none(), "a reservation is not an original ciphertext grant");
         captured.admit_and_refuse(&source, &peer, &target)?;
+        let exported = source.client.export_generated_history_item(&identity_id)?;
         assert!(
-            captured.import(&source, &target)?,
+            target.client.import_generated_history_message(
+                &source.client.owned_device_identity()?,
+                &exported
+            )?,
             "history import must restore pre-enrollment content"
         );
         captured.assert_refused(&target, &peer.client.own_account_anchor()?)?;
         certify_target_epoch(&mut source, &mut target, 2)?;
         assert!(
-            source
-                .client
-                .seal_authored_history(
-                    &crate::bus::connection_manager::SessionMetadata::sealing_config_for(
-                        &source.config
-                    )?,
-                    first,
-                    SendMaterial { manifest: None, bundle: None }
-                )?
-                .is_none()
-        );
-        let next =
-            source.client.prepare_authored_history(&source.config)?.ok_or("second epoch plan")?;
-        assert_eq!(
-            next.target.device_epoch, 2,
-            "a fresh reservation must name the recertified incarnation"
-        );
-        assert!(next.envelope.is_none(), "recertification must not expose a cached pre-Add packet");
-        assert!(
             !captured.import(&source, &target)?,
             "recertification must not duplicate transferred history"
+        );
+        assert_eq!(
+            source.client.export_generated_history_item(&identity_id)?,
+            exported,
+            "the retained original evidence is unchanged by a target recertification"
         );
         assert_eq!(
             target.client.account_db()?.message_content(&owner)?,
             Some(exact),
             "the history importer, not access to the original ciphertext, preserves the content"
         );
-        assert_eq!(
-            source.client.account_db()?.actor_state_keys("own-history/staged/")?.len(),
-            0,
-            "neither target incarnation may cache a forbidden original-ciphertext delivery"
-        );
-
         Ok(())
     })
     .await?

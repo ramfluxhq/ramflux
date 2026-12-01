@@ -5,7 +5,6 @@
 
 //! Late siblings reject pre-Add ciphertext and import independently verified history.
 use super::*;
-use crate::client::routed::SendMaterial;
 use prost::Message as _;
 use ramflux_protocol::message as g;
 
@@ -27,32 +26,26 @@ impl Fixture {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn own_authored_history_stages_for_a_new_third_sibling_and_erases_cached_bytes() -> TestResult
-{
+async fn own_authored_history_reaches_new_third_siblings_by_history_page_and_erases_its_evidence()
+-> TestResult {
     super::watchdog::within(async {
         let mut source = Fixture::new("authored-source").await?;
         let peer = Fixture::new("authored-peer").await?;
         let (conversation, owner, exact) =
             authored_original(&source, &peer, "authored before third enrollment")?;
         let captured = super::late_history::capture(&source, &peer, &conversation, &owner, &exact)?;
+        let raw = ramflux_protocol::decode_base64url(&owner)?;
         let mut second = source.enroll_sibling("authored-second", "second").await?;
         let third = source.enroll_sibling("authored-third", "third").await?;
         second.manifest = source.manifest.clone();
         second.client.persist_observed_identity_directory_now(&source.manifest)?;
-        source.client.stage_authored_history()?;
-        let bindings = source.client.account_db()?.actor_state_keys("own-history/pending/")?;
-        assert_eq!(bindings.len(), 2, "both later siblings must retain independent reservations");
-        assert_eq!(
-            source.client.account_db()?.actor_state_keys("own-history/staged/")?.len(),
-            0,
-            "an unsealed reservation must not become a cached ciphertext mapping"
-        );
+        let exported = source.client.export_generated_history_item(&raw)?;
+        assert_eq!(exported.exact_inner, exact, "the retained item carries the exact original");
         source.restart_authored_source().await?;
-        source.client.stage_authored_history()?;
         assert_eq!(
-            source.client.account_db()?.actor_state_keys("own-history/pending/")?,
-            bindings,
-            "reopening the source must preserve stable per-sibling reservations"
+            source.client.export_generated_history_item(&raw)?,
+            exported,
+            "reopening the source must preserve the retained original evidence"
         );
         for target in [&second, &third] {
             captured.admit_and_refuse(&source, &peer, target)?;
@@ -61,8 +54,11 @@ async fn own_authored_history_stages_for_a_new_third_sibling_and_erases_cached_b
                 "an Add must not expose the pre-enrollment message"
             );
             assert!(
-                captured.import(&source, target)?,
-                "the current history importer must deliver content"
+                target.client.import_generated_history_message(
+                    &source.client.owned_device_identity()?,
+                    &exported
+                )?,
+                "the history page must deliver the authored content"
             );
             captured.assert_refused(target, &peer.client.own_account_anchor()?)?;
             assert_eq!(
@@ -74,7 +70,10 @@ async fn own_authored_history_stages_for_a_new_third_sibling_and_erases_cached_b
         let before = third.client.generated_message_changes(&conversation, 0, 100)?.next_after;
         source.restart_authored_source().await?;
         assert!(
-            !captured.import(&source, &third)?,
+            !third.client.import_generated_history_message(
+                &source.client.owned_device_identity()?,
+                &exported
+            )?,
             "reopened-source history must not duplicate content"
         );
         assert_eq!(
@@ -82,10 +81,6 @@ async fn own_authored_history_stages_for_a_new_third_sibling_and_erases_cached_b
             0,
             "an authenticated duplicate must not publish another message change"
         );
-        let stale = source
-            .client
-            .prepare_authored_history(&source.config)?
-            .ok_or("reserved history plan")?;
         source.client.account_db()?.delete_direct_message(
             &conversation,
             &owner,
@@ -93,28 +88,17 @@ async fn own_authored_history_stages_for_a_new_third_sibling_and_erases_cached_b
             "erase-authored",
         )?;
         assert!(
-            source
-                .client
-                .seal_authored_history(
-                    &crate::bus::connection_manager::SessionMetadata::sealing_config_for(
-                        &source.config
-                    )?,
-                    stale,
-                    SendMaterial { manifest: None, bundle: None },
-                )?
-                .is_none(),
-            "erasure must retire even an already prepared delivery plan"
+            source.client.export_generated_history_item(&raw).is_err(),
+            "erasure must stop any later export of the authored message"
         );
-        assert_eq!(
-            source.client.account_db()?.actor_state_keys("own-history/capture/")?.len(),
-            0,
-            "source erasure must remove the plaintext capture"
-        );
-        assert_eq!(
-            source.client.account_db()?.actor_state_keys("own-history/pending/")?.len(),
-            0,
-            "source erasure must retire all sibling reservations"
-        );
+        for key in
+            [format!("routed/origin-evidence/{owner}"), format!("routed/original-header/{owner}")]
+        {
+            assert!(
+                !source.client.account_db()?.actor_state_exists(&key)?,
+                "source erasure must remove the retained evidence {key}"
+            );
+        }
         Ok(())
     })
     .await?

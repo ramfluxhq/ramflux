@@ -1,80 +1,28 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Span Brain
 
-//! Real routed own/peer DM erasure, replay, quarantine and reopen coverage.
+//! Real routed peer DM erasure, replay, quarantine and reopen coverage. The own-device leg moved
+//! to the history-page tests: own-authored history no longer travels as a re-sealed DM copy.
 use super::*;
 use crate::bus::sync_driver;
-use crate::client::routed::SendMaterial;
 
 #[tokio::test(flavor = "current_thread")]
-async fn generic_message_copy_scan_covers_own_peer_dm_replay_and_restart() -> TestResult {
-    for own in [false, true] {
-        Box::pin(case(own)).await?;
-    }
-    Ok(())
+async fn generic_message_copy_scan_covers_peer_dm_replay_and_restart() -> TestResult {
+    Box::pin(case()).await
 }
-/// The sibling's copy of the author's message: the real authored-history Sent copy, sealed by the
-/// source for the enrolled device and delivered as a routed entry.
-fn own_copy(
-    source: &LocalBusAccountState,
-    sibling: &LocalBusAccountState,
-    merged: &crate::SdkDeviceManifestResponse,
-) -> Result<GatewayInboxEntry, Box<dyn std::error::Error>> {
-    let config = source.gateway_config.clone();
-    let plan = source.client.prepare_authored_history(&config)?.ok_or("authored history plan")?;
-    let reference = sibling.client.owned_device_identity()?;
-    let material = SendMaterial {
-        manifest: Some((reference.root_commitment().into(), merged.clone())),
-        bundle: Some(sibling.client.load_x3dh_private_state(&reference)?.bundle),
-    };
-    let (_, envelope) = source
-        .client
-        .seal_authored_history(&source.sealing_config()?, plan, material)?
-        .ok_or("sealed own copy")?;
-    Ok(GatewayInboxEntry {
-        forwarded: false,
-        inbox_seq: 1,
-        target_delivery_id: envelope.target_delivery_id.clone(),
-        envelope,
-    })
-}
-/// What the generated own-sent path needs the enrolled sibling to know about the thread.
-fn seed_sibling(sibling: &LocalBusAccountState, (a, peer): (&Spec, &Spec)) -> TestResult {
-    // The same direct-thread binding `seed_pair` gives the author and the remote party.
-    sibling.client.account_db()?.persist_client_record(
-        "conversation",
-        &a.conversation(peer)?,
-        &json!({"kind":"direct","group_id":null,"participants":[a.principal,peer.principal],"participant_roots":[a.identity()?.root_commitment(),peer.identity()?.root_commitment()]}),
-    )?;
-    Ok(())
-}
-async fn case(own: bool) -> TestResult {
-    eprintln!("erasure matrix start: own={own}");
-    let root = runtime_tests::root(&format!("generic-erasure-{own}"));
+
+async fn case() -> TestResult {
+    eprintln!("erasure matrix start");
+    let root = runtime_tests::root("generic-erasure");
     let a = Spec::new(&root, "private-source-principal", 41);
-    // The recipient. In the own cases it is a second native device of the author's account.
-    let mut b = Spec::new(
-        &root,
-        if own { "private-source-principal" } else { "recipient-principal" },
-        if own { 41 } else { 51 },
-    );
+    let mut b = Spec::new(&root, "recipient-principal", 51);
     b.root = root.join("recipient");
     b.device = "recipient-device".into();
-    // The remote party the author writes to; in the peer cases it is the recipient itself.
-    let peer = if own { Spec::new(&root, "recipient-principal", 51) } else { b.clone() };
+    let peer = b.clone();
     let mail: Shared = Arc::new(Mutex::default());
     fixture::seed_pair(&a, &peer)?;
     let mut source = a.account(None, mail.clone())?;
-    let peer_account = peer.account(None, mail.clone())?;
-    let merged = if own { Some(b.enroll_sibling_of(&a, &source.client)?) } else { None };
-    let (mut recipient, _peer_account) = if own {
-        (b.account(None, mail.clone())?, Some(peer_account))
-    } else {
-        (peer_account, None)
-    };
-    if own {
-        seed_sibling(&recipient, (&a, &peer))?;
-    }
+    let mut recipient = peer.account(None, mail.clone())?;
     let body = "private-dm-content";
     let conversation = a.conversation(&peer)?;
     let message = {
@@ -84,18 +32,15 @@ async fn case(own: bool) -> TestResult {
             .await?;
         a.event(operation)?
     };
-    let entry = if let Some(merged) = &merged {
-        own_copy(&source, &recipient, merged)?
-    } else {
-        mail.lock()
-            .map_err(|_| "mailbox")?
-            .messages
-            .iter()
-            .rev()
-            .find(|entry| entry.target_delivery_id == recipient.target_delivery_id)
-            .cloned()
-            .ok_or("routed delivery")?
-    };
+    let entry = mail
+        .lock()
+        .map_err(|_| "mailbox")?
+        .messages
+        .iter()
+        .rev()
+        .find(|entry| entry.target_delivery_id == recipient.target_delivery_id)
+        .cloned()
+        .ok_or("routed delivery")?;
     let mut receiver = recipient.session_client().await?;
     let pool = ramflux_transport::RelayQuicPool::new(
         ramflux_transport::RelayQuicPoolConfig::functional_default()?,
@@ -104,15 +49,6 @@ async fn case(own: bool) -> TestResult {
     let raw = super::erasure_audit::open(&b, &recipient.client)?;
     let identities = super::erasure_audit::identities(&raw)?;
     let mut forbidden = super::erasure_audit::forbidden(&raw, &entry, &a.identity()?)?;
-    if own {
-        // The sibling is the author's own account: its principal id and root commitment are its
-        // permanent identity, not residue of the erased copy. Every envelope-, device- and
-        // copy-derived value stays forbidden.
-        let author = a.identity()?;
-        forbidden.retain(|value| {
-            value != &entry.envelope.source_principal_id && value != author.root_commitment()
-        });
-    }
     forbidden.push(body.into());
     drop(raw);
     recipient.client.delete_direct_message(
@@ -123,8 +59,8 @@ async fn case(own: bool) -> TestResult {
     )?;
     assert_eq!(
         recipient.client.account_db()?.direct_message_by_id(&message)?.map(|row| row.is_own),
-        Some(own),
-        "own={own}"
+        Some(false),
+        "peer message row"
     );
     let erased = Erased {
         spec: &b,
@@ -132,13 +68,13 @@ async fn case(own: bool) -> TestResult {
         forbidden: &forbidden,
         identities: &identities,
         message: &message,
-        label: format!("own={own}"),
+        label: "peer".into(),
     };
     Box::pin(replay_erased(&mut recipient, &mut receiver, &pool, &erased)).await?;
     drop(recipient);
     drop(source);
     std::fs::remove_dir_all(root)?;
-    eprintln!("erasure matrix passed: own={own}");
+    eprintln!("erasure matrix passed");
     Ok(())
 }
 

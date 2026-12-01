@@ -283,7 +283,7 @@ fn complete_routed_seal(
         )?,
         suppress_wake: false,
         authored_inner: generated_transport::identified_inner(body)
-            .filter(|inner| inner.kind == 1)
+            .filter(|inner| matches!(inner.kind, 1 | 3))
             .map(|_| zeroize::Zeroizing::new(body.to_vec())),
     };
     Ok(wake_stamp::apply(sealed, &kind, body))
@@ -442,9 +442,6 @@ impl RamfluxClient {
         // other control sends keep the cached-authority gate of their existing authorization.
         self.send_authority_gate(engine, message, route.kind == Kind::Direct).await?;
         self.account_db()?.write_transaction(|| {
-            if route.kind == Kind::Direct {
-                self.capture_own_authored_direct(message, body)?;
-            }
             self.bind_outgoing_delivery(
                 &self.local_device_identity(&engine.config().device_id)?,
                 message,

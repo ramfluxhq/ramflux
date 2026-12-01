@@ -61,25 +61,81 @@ impl RamfluxClient {
         Ok(origin)
     }
 
+    /// Retain the original sender evidence of an authored Message or Edit in the transaction of
+    /// its seal, owned by the message that erasure removes.
     pub(crate) fn retain_authored_sender_origin(
         &self,
         envelope: &ramflux_protocol::Envelope,
         exact: &[u8],
     ) -> Result<(), SdkError> {
         let origin = self.authored_sender_origin(envelope, exact)?;
+        let inner = g::Inner::decode(exact).map_err(|_| EvidenceError::OriginCommitmentMismatch)?;
+        let identity = inner.identity.ok_or(EvidenceError::OriginCommitmentMismatch)?;
+        let event = ramflux_protocol::encode_base64url(&identity.id);
+        if inner.kind == 3 {
+            let target = g::Edit::decode(inner.body.as_slice())
+                .map_err(|_| EvidenceError::EditTargetMismatch)?
+                .target
+                .ok_or(EvidenceError::EditTargetMismatch)?;
+            let owner = ramflux_protocol::encode_base64url(&target.id);
+            let db = self.account_db()?;
+            return db.write_transaction(|| {
+                db.persist_message_actor_state(
+                    &owner,
+                    &format!("{EDIT_PROOF}{event}"),
+                    &origin.evidence,
+                )?;
+                Ok(())
+            });
+        }
         let entry = crate::GatewayInboxEntry {
             envelope: envelope.clone(),
             forwarded: false,
             inbox_seq: 0,
             target_delivery_id: envelope.target_delivery_id.clone(),
         };
-        let identity = g::Inner::decode(exact)
-            .map_err(|_| EvidenceError::OriginCommitmentMismatch)?
-            .identity
-            .ok_or(EvidenceError::OriginCommitmentMismatch)?;
         self.account_db()?.write_transaction(|| {
             self.capture_generated_original_header(&entry, exact)?;
-            self.persist_known_origin(&ramflux_protocol::encode_base64url(&identity.id), &origin)
+            self.persist_known_origin(&event, &origin)
         })
     }
+
+    /// The proof sealed with an authored Edit, read before applying the Edit retires the target's
+    /// owned state. `None` for an Edit that was never sealed here.
+    pub(crate) fn authored_edit_evidence(
+        &self,
+        edit_event: &[u8],
+    ) -> Result<Option<g::HistoryOriginEvidence>, SdkError> {
+        let event = ramflux_protocol::encode_base64url(edit_event);
+        Ok(self
+            .account_db()?
+            .load_actor_state::<g::HistoryOriginEvidence>(&format!("{EDIT_PROOF}{event}"))?)
+    }
+
+    /// Make an accepted authored Edit the target's current-edit evidence, so enrollment history
+    /// carries the edit with its original header.
+    pub(crate) fn promote_authored_edit_evidence(
+        &self,
+        target: &str,
+        exact_inner: &[u8],
+        source_evidence: g::HistoryOriginEvidence,
+    ) -> Result<(), SdkError> {
+        let original = self
+            .account_db()?
+            .load_actor_state::<crate::client::generated_history::OriginalHeader>(&format!(
+                "routed/original-header/{target}"
+            ))?
+            .ok_or(EvidenceError::OriginEvidenceMissing)?;
+        let item = g::HistoryItem {
+            exact_inner: exact_inner.to_vec(),
+            source_evidence: Some(source_evidence),
+            exact_original_identity: original.exact_identity,
+            original_metadata_evidence: Some(original.evidence),
+            tombstone: None,
+        };
+        self.verify_generated_edited_history_item(&item)?;
+        self.store_generated_edited_evidence(target, &item)
+    }
 }
+
+const EDIT_PROOF: &str = "routed/authored-edit-proof/";
