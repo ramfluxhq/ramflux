@@ -80,13 +80,16 @@ impl RamfluxClient {
                 self.encode_own_message_copy_inner(&draft, &sibling, &body, identity.clone())?;
             let (event, _) = Self::decode_generated_inner(&inner)?;
             message.message_id = ramflux_protocol::encode_base64url(&event.id);
-            let sealed = self.seal_generated_routed_prepared(
+            let mut sealed = self.seal_generated_routed_prepared(
                 config,
                 &message,
                 &inner,
                 Route::from_inner(&inner)?,
                 material,
             )?;
+            // A sibling copy re-seals the original Message on the own group. The retained
+            // sender evidence belongs to the original DM seal and must not be replaced by it.
+            sealed.authored_inner = None;
             let envelope = crate::dm::gateway_generated_envelope_from_sealed(
                 self,
                 config,

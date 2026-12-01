@@ -66,6 +66,13 @@ async fn own_authored_history_reaches_new_third_siblings_by_history_page_and_era
                 Some(exact.clone()),
                 "history import must retain the original exact bytes"
             );
+            // The authored clock is the Inner's own; a late sibling must not re-date the row.
+            let authored = source.client.direct_message_by_id(&owner)?.ok_or("source row")?;
+            let imported = target.client.direct_message_by_id(&owner)?.ok_or("imported row")?;
+            assert_eq!(
+                imported.created_at, authored.created_at,
+                "history import must keep the original authored date, not the import time"
+            );
         }
         let before = third.client.generated_message_changes(&conversation, 0, 100)?.next_after;
         source.restart_authored_source().await?;
