@@ -65,8 +65,46 @@ pub(crate) fn refused() -> NodeCoreError {
     NodeCoreError::Unauthorized("federation request authentication failed".into())
 }
 
+/// A request of a peer node that is authenticated by its node signature, with the first-use pin
+/// staged from the peer's well-known record until the signature proves the discovered key.
+pub(crate) trait SignedPeerCall {
+    /// A blocked pinned source still reaches the common receive policy (which answers with the
+    /// signed request's blocked outcome) when this is set; otherwise it is refused here.
+    const BLOCKED_REACHES_POLICY: bool;
+    fn source_node_id(&self) -> &str;
+    /// Cheap policy before any lookup, network fetch or durable side effect.
+    fn precheck(&self, local: &str, now: u64) -> Result<(), NodeCoreError>;
+    fn verify(&self, key: &str) -> Result<(), NodeCoreError>;
+    /// Whether the (staged or committed) trust state lets the source use this call.
+    fn allowed(
+        &self,
+        trust: &ramflux_node_core::FederationTrustState,
+        now: u64,
+    ) -> Result<(), NodeCoreError>;
+}
+
+impl SignedPeerCall for FederatedEnvelopeForwardRequest {
+    const BLOCKED_REACHES_POLICY: bool = true;
+    fn source_node_id(&self) -> &str {
+        &self.source_node_id
+    }
+    fn precheck(&self, local: &str, now: u64) -> Result<(), NodeCoreError> {
+        precheck(self, local, now)
+    }
+    fn verify(&self, key: &str) -> Result<(), NodeCoreError> {
+        ramflux_node_core::verify_federated_envelope_forward(self, key)
+    }
+    fn allowed(
+        &self,
+        trust: &ramflux_node_core::FederationTrustState,
+        now: u64,
+    ) -> Result<(), NodeCoreError> {
+        trust.ensure_federated_envelope_allowed(self, &self.source_node_id, now)
+    }
+}
+
 /// Cheap policy precedes any lookup, network fetch or durable side effect.
-pub(crate) fn precheck(
+fn precheck(
     request: &FederatedEnvelopeForwardRequest,
     local: &str,
     now: u64,
@@ -95,8 +133,8 @@ pub(crate) fn precheck(
 }
 
 /// Pinned sources never enter discovery or change their capability snapshot.
-pub(crate) fn authenticate(
-    request: &FederatedEnvelopeForwardRequest,
+pub(crate) fn authenticate<R: SignedPeerCall>(
+    request: &R,
     state: &SharedFederationTrustState,
     store: &FederationRedbStore,
     local: &FederationDiscoverySurface,
@@ -104,13 +142,13 @@ pub(crate) fn authenticate(
     deadline: Instant,
 ) -> Result<(), NodeCoreError> {
     let now = crate::now_unix_seconds()?;
-    precheck(request, &local.node_id, now)?;
-    crate::node_directory::sanction::release_revoked_pin(&request.source_node_id, state, store)
+    request.precheck(&local.node_id, now)?;
+    crate::node_directory::sanction::release_revoked_pin(request.source_node_id(), state, store)
         .map_err(|_| refused())?;
     let snapshot = state.snapshot()?;
-    let pinned_key = snapshot.pinned_node_public_key(&request.source_node_id);
+    let pinned_key = snapshot.pinned_node_public_key(request.source_node_id());
     crate::node_directory::sanction::check_peer(
-        &request.source_node_id,
+        request.source_node_id(),
         pinned_key.as_deref(),
         "inbound",
     )
@@ -118,12 +156,12 @@ pub(crate) fn authenticate(
     if pinned(request, &snapshot, now)? {
         return Ok(());
     }
-    snapshot.admit_inbound_peer_pin(&request.source_node_id, now).map_err(|_| refused())?;
-    let node = candidate(&request.source_node_id, now)?;
+    snapshot.admit_inbound_peer_pin(request.source_node_id(), now).map_err(|_| refused())?;
+    let node = candidate(request.source_node_id(), now)?;
     // Wait on the same node's work within this request's deadline, without another charge.
     let _owner = node.claim(deadline)?;
     let now = crate::now_unix_seconds()?;
-    precheck(request, &local.node_id, now)?;
+    request.precheck(&local.node_id, now)?;
     if pinned(request, state.snapshot()?.as_ref(), now)? {
         return Ok(());
     }
@@ -138,28 +176,26 @@ pub(crate) fn authenticate(
     result.map_err(|_| refused())
 }
 
-fn pinned(
-    request: &FederatedEnvelopeForwardRequest,
+fn pinned<R: SignedPeerCall>(
+    request: &R,
     snapshot: &ramflux_node_core::FederationTrustState,
     now: u64,
 ) -> Result<bool, NodeCoreError> {
-    if snapshot.peer_pin_blocked(&request.source_node_id, now) {
-        if let Some(key) = snapshot.pinned_node_public_key(&request.source_node_id) {
-            ramflux_node_core::verify_federated_envelope_forward(request, &key)
-                .map_err(|_| refused())?;
+    if snapshot.peer_pin_blocked(request.source_node_id(), now) {
+        if R::BLOCKED_REACHES_POLICY
+            && let Some(key) = snapshot.pinned_node_public_key(request.source_node_id())
+        {
+            request.verify(&key).map_err(|_| refused())?;
             return Ok(true); // The common receive policy returns the signed request's blocked outcome.
         }
         return Err(refused());
     }
-    if let Some(key) = snapshot.pinned_node_public_key(&request.source_node_id) {
-        ramflux_node_core::verify_federated_envelope_forward(request, &key)
-            .map_err(|_| refused())?;
-        snapshot
-            .ensure_federated_envelope_allowed(request, &request.source_node_id, now)
-            .map_err(|_| refused())?;
+    if let Some(key) = snapshot.pinned_node_public_key(request.source_node_id()) {
+        request.verify(&key).map_err(|_| refused())?;
+        request.allowed(snapshot, now).map_err(|_| refused())?;
         return Ok(true);
     }
-    if snapshot.discovery_pin(&request.source_node_id).is_some() {
+    if snapshot.discovery_pin(request.source_node_id()).is_some() {
         return Err(refused());
     }
     Ok(false)
@@ -201,8 +237,8 @@ fn charge(ip: IpAddr, now: u64) -> Result<(), NodeCoreError> {
 }
 
 #[derive(Clone, Copy)]
-struct Bootstrap<'a> {
-    request: &'a FederatedEnvelopeForwardRequest,
+struct Bootstrap<'a, R> {
+    request: &'a R,
     state: &'a SharedFederationTrustState,
     store: &'a FederationRedbStore,
     local: &'a LocalNode,
@@ -210,7 +246,7 @@ struct Bootstrap<'a> {
     deadline: Instant,
     now: u64,
 }
-impl Bootstrap<'_> {
+impl<R: SignedPeerCall> Bootstrap<'_, R> {
     fn authenticate_candidate(&self, candidate: &mut Candidate) -> Result<(), NodeCoreError> {
         let Self { request, state, local, ip, deadline, now, .. } = *self;
         if Instant::now() >= deadline {
@@ -225,11 +261,11 @@ impl Bootstrap<'_> {
             let discovery_deadline = Instant::now() + Duration::from_secs(10);
             let discovered = (|| {
                 let record = peer_pin::fetch_record_classified(
-                    &request.source_node_id,
+                    request.source_node_id(),
                     now,
                     discovery_deadline,
                 )?;
-                if record.node_id != request.source_node_id {
+                if record.node_id != request.source_node_id() {
                     return Err(peer_pin::RecordFailure { error: refused(), authoritative: true });
                 }
                 peer_pin::checked_forward_endpoint_until(
@@ -261,8 +297,8 @@ impl Bootstrap<'_> {
         let mut staged = (*state.snapshot()?).clone();
         staged.admit_inbound_peer_pin(&record.node_id, now)?;
         peer_pin::install_candidate(&mut staged, local, record, now)?;
-        staged.ensure_federated_envelope_allowed(request, &record.node_id, now)?;
-        ramflux_node_core::verify_federated_envelope_forward(request, &record.node_public_key)?;
+        request.allowed(&staged, now)?;
+        request.verify(&record.node_public_key)?;
         self.commit_candidate(record)
     }
 
@@ -273,7 +309,7 @@ impl Bootstrap<'_> {
         let Self { request, state, store, local, deadline, .. } = *self;
         state.update_and_save(store, |trust| {
             let now = crate::now_unix_seconds()?;
-            precheck(request, &local.node_id, now)?;
+            request.precheck(&local.node_id, now)?;
             if record.expires_at <= now
                 || Instant::now() >= deadline
                 || trust.peer_pin_blocked(&record.node_id, now)
@@ -281,15 +317,15 @@ impl Bootstrap<'_> {
                 return Err(refused());
             }
             if let Some(key) = trust.pinned_node_public_key(&record.node_id) {
-                ramflux_node_core::verify_federated_envelope_forward(request, &key)?;
-                return trust.ensure_federated_envelope_allowed(request, &record.node_id, now);
+                request.verify(&key)?;
+                return request.allowed(trust, now);
             }
             if trust.discovery_pin(&record.node_id).is_some() {
                 return Err(refused());
             }
             trust.admit_inbound_peer_pin(&record.node_id, now)?;
             peer_pin::install_candidate(trust, local, record, now)?;
-            trust.ensure_federated_envelope_allowed(request, &record.node_id, now)?;
+            request.allowed(trust, now)?;
             trust.mark_inbound_peer_pin(&record.node_id)
         })
     }

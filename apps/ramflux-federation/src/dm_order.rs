@@ -10,12 +10,13 @@
 //! read.
 use crate::{
     FederationDiscoverySurface, RouterMeshClient, SharedFederationTrustState,
+    inbound_trust::{self, SignedPeerCall},
     peer_pin::{self, LocalNode},
 };
 use ramflux_node_core::{
     DM_ORDER_BODY_MAX_BYTES, DM_ORDER_INBOUND_PATH, DM_ORDER_PEER_PATH, DmOrderForward,
     DmOrderInbound, DmOrderReply, FEDERATED_DM_ORDER_VERSION, FederatedDmOrderRequest,
-    FederatedDmOrderResponse, FederationRedbStore, NodeCoreError,
+    FederatedDmOrderResponse, FederationRedbStore, FederationTrustState, NodeCoreError,
 };
 use std::time::{Duration, Instant};
 
@@ -23,6 +24,8 @@ use std::time::{Duration, Instant};
 const REPLY_MAX_BYTES: usize = 8 * 1024 * 1024;
 const HOP_BUDGET: Duration = Duration::from_secs(10);
 const ID_MAX_BYTES: usize = 128;
+const CLOCK_SKEW_SECONDS: u64 = 60;
+const MAX_AGE_SECONDS: u64 = 600;
 
 fn refused(message: &str) -> NodeCoreError {
     NodeCoreError::Unauthorized(message.to_owned())
@@ -41,7 +44,6 @@ pub(crate) fn forward(
     state: &SharedFederationTrustState,
     store: &FederationRedbStore,
     discovery: &FederationDiscoverySurface,
-    router: &RouterMeshClient,
 ) -> Result<FederatedDmOrderResponse, NodeCoreError> {
     let target = forward.target_node;
     if !peer_pin::node_id_ok(&target) || target == discovery.node_id {
@@ -81,9 +83,8 @@ pub(crate) fn forward(
     };
     ramflux_node_core::sign_federated_dm_order(&mut request, discovery.node_signing_seed)?;
     let body = serde_json::to_vec(&request).map_err(transport)?;
-    let tls =
-        ramflux_transport::BoundedHttpTls::new(&router.tls, "ramflux-federation", Some(&[ca]))
-            .map_err(transport)?;
+    let tls = ramflux_transport::BoundedHttpTls::anonymous("ramflux-federation", &[ca])
+        .map_err(transport)?;
     let bytes = ramflux_transport::bounded_http_post(ramflux_transport::BoundedHttpPost {
         endpoint: &endpoint,
         path: DM_ORDER_PEER_PATH,
@@ -96,46 +97,75 @@ pub(crate) fn forward(
     ramflux_protocol::parse_i_json(&bytes).map_err(transport)
 }
 
-/// Verify a `dm_order` call of the pinned peer `peer_node` (the mTLS identity of the connection)
-/// and let the local router order it.
+impl SignedPeerCall for FederatedDmOrderRequest {
+    const BLOCKED_REACHES_POLICY: bool = false;
+    fn source_node_id(&self) -> &str {
+        &self.source_node_id
+    }
+    fn precheck(&self, local: &str, now: u64) -> Result<(), NodeCoreError> {
+        if self.target_node_id != local
+            || self.source_node_id == local
+            || !peer_pin::node_id_ok(&self.source_node_id)
+            || self.request_id.is_empty()
+            || self.request_id.len() > ID_MAX_BYTES
+            || self.anchor.is_empty()
+            || self.anchor.len() > ID_MAX_BYTES
+            || self.issued_at > now.saturating_add(CLOCK_SKEW_SECONDS)
+            || self.issued_at.saturating_add(MAX_AGE_SECONDS) <= now
+        {
+            return Err(refused("dm_order call rejected"));
+        }
+        Ok(())
+    }
+    fn verify(&self, key: &str) -> Result<(), NodeCoreError> {
+        ramflux_node_core::verify_federated_dm_order(self, key)
+    }
+    fn allowed(&self, trust: &FederationTrustState, now: u64) -> Result<(), NodeCoreError> {
+        if trust.can_deliver_to(&self.source_node_id, now) {
+            Ok(())
+        } else {
+            Err(refused("dm_order peer not admitted"))
+        }
+    }
+}
+
+/// Authenticate a `dm_order` call by the signature of its source node, learning the source's
+/// pin on first use (the caller is usually a node we have never talked to: the first contact
+/// of two accounts on different nodes is this very call), and let the local router order it.
 ///
 /// # Errors
-/// The call is malformed, not for this node, from an unpinned or blocked peer, or badly signed.
+/// The call is malformed, stale, not for this node, from a blocked or unadmitted peer, or badly
+/// signed, or the discovery budget is spent.
 pub(crate) fn inbound(
     request: &FederatedDmOrderRequest,
-    peer_node: &str,
-    state: &SharedFederationTrustState,
-    discovery: &FederationDiscoverySurface,
-    router: &RouterMeshClient,
+    call: &InboundCall<'_>,
 ) -> Result<FederatedDmOrderResponse, NodeCoreError> {
-    if request.target_node_id != discovery.node_id
-        || request.source_node_id != peer_node
-        || request.source_node_id == discovery.node_id
-        || !peer_pin::node_id_ok(&request.source_node_id)
-        || request.request_id.is_empty()
-        || request.request_id.len() > ID_MAX_BYTES
-        || request.anchor.is_empty()
-        || request.anchor.len() > ID_MAX_BYTES
-    {
-        return Err(refused("dm_order call rejected"));
-    }
-    let snapshot = state.snapshot()?;
-    let now = crate::now_unix_seconds()?;
-    if snapshot.peer_pin_blocked(&request.source_node_id, now) {
-        return Err(refused("dm_order peer blocked"));
-    }
-    let key = snapshot
-        .pinned_node_public_key(&request.source_node_id)
-        .ok_or_else(|| refused("dm_order peer not pinned"))?;
-    crate::node_directory::sanction::check_peer(&request.source_node_id, Some(&key), "inbound")?;
-    ramflux_node_core::verify_federated_dm_order(request, &key)?;
-    let call = DmOrderInbound {
+    inbound_trust::authenticate(
+        request,
+        call.state,
+        call.store,
+        call.discovery,
+        call.remote_ip,
+        call.deadline,
+    )?;
+    crate::ingress_limits::remember_verified(call.remote_ip);
+    let order = DmOrderInbound {
         anchor: request.anchor.clone(),
         origin_node: request.source_node_id.clone(),
         op: request.op.clone(),
     };
-    let reply: DmOrderReply = crate::router_post_json(router, DM_ORDER_INBOUND_PATH, &call)?;
+    let reply: DmOrderReply = crate::router_post_json(call.router, DM_ORDER_INBOUND_PATH, &order)?;
     Ok(FederatedDmOrderResponse { reply })
+}
+
+/// What an inbound call needs from the serving federation.
+pub(crate) struct InboundCall<'a> {
+    pub(crate) state: &'a SharedFederationTrustState,
+    pub(crate) store: &'a FederationRedbStore,
+    pub(crate) discovery: &'a FederationDiscoverySurface,
+    pub(crate) router: &'a RouterMeshClient,
+    pub(crate) remote_ip: std::net::IpAddr,
+    pub(crate) deadline: Instant,
 }
 
 /// Largest accepted body of both `dm_order` routes.

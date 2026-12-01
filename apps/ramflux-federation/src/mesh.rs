@@ -522,7 +522,12 @@ pub(crate) fn handle_mesh_request(
             handle_dm_order_forward(stream, &request.body, context)?;
         }
         ("POST", ramflux_node_core::DM_ORDER_PEER_PATH) => {
-            handle_dm_order_peer(stream, auth, &request.body, context)?;
+            handle_dm_order_peer(
+                stream,
+                &request.body,
+                context,
+                received + std::time::Duration::from_secs(10),
+            )?;
         }
         ("POST", RETENTION_GC_SWEEP_PATH) => {
             serve_retention_sweep(stream, context, peer_service_id, &request.body)?;
@@ -624,13 +629,7 @@ fn handle_dm_order_forward(
         )
         .map_err(|error| mesh_transport_error(&error));
     };
-    match crate::dm_order::forward(
-        request,
-        &context.state,
-        &context.store,
-        &context.discovery,
-        &context.router,
-    ) {
+    match crate::dm_order::forward(request, &context.state, &context.store, &context.discovery) {
         Ok(response) => ramflux_transport::write_mesh_json_response(stream, "200 OK", &response),
         Err(error) => {
             tracing::warn!(%error, "dm_order forward failed");
@@ -644,15 +643,21 @@ fn handle_dm_order_forward(
     .map_err(|error| mesh_transport_error(&error))
 }
 
-/// Pinned remote federation to this federation: a `dm_order` call for the local orderer.
+/// Remote federation to this federation: a `dm_order` call for the local orderer. The call is
+/// authenticated by the source node's signature, not by a client certificate.
 fn handle_dm_order_peer(
     stream: &mut ramflux_transport::MeshTlsServerStream,
-    auth: &AuthLevel,
     body: &[u8],
     context: &MeshServerContext,
+    deadline: std::time::Instant,
 ) -> Result<(), ramflux_node_core::NodeCoreError> {
-    let (AuthLevel::Peer(peer), Ok(request)) =
-        (auth, ramflux_protocol::parse_i_json::<ramflux_node_core::FederatedDmOrderRequest>(body))
+    let remote_ip = stream
+        .sock
+        .peer_addr()
+        .map_err(|error| ramflux_node_core::NodeCoreError::ItestHttp(error.to_string()))?
+        .ip();
+    let Ok(request) =
+        ramflux_protocol::parse_i_json::<ramflux_node_core::FederatedDmOrderRequest>(body)
     else {
         return ramflux_transport::write_mesh_text_response(
             stream,
@@ -663,10 +668,14 @@ fn handle_dm_order_peer(
     };
     match crate::dm_order::inbound(
         &request,
-        &peer.node_id,
-        &context.state,
-        &context.discovery,
-        &context.router,
+        &crate::dm_order::InboundCall {
+            state: &context.state,
+            store: &context.store,
+            discovery: &context.discovery,
+            router: &context.router,
+            remote_ip,
+            deadline,
+        },
     ) {
         Ok(response) => ramflux_transport::write_mesh_json_response(stream, "200 OK", &response),
         Err(error) => {
