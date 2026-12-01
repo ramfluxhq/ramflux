@@ -222,6 +222,7 @@ fn replayed_decision_ids_leave_no_reservation_for_an_otherwise_valid_second_gran
 #[test]
 fn unverified_actor_fallbacks_never_claim_a_human_approved_the_task() -> TestResult {
     let f = Fixture::new()?;
+    f.assert_unsigned_native_profile_refused()?;
     assert!(project(&f.human, &sign(&f.agent, "thread", "proposal", proposal())?)?.accepted);
     let c = sign(
         &f.human,
@@ -231,7 +232,11 @@ fn unverified_actor_fallbacks_never_claim_a_human_approved_the_task() -> TestRes
     )?;
     let outcome = project(&f.human, &c)?;
     assert!(outcome.accepted);
-    assert!(outcome.fallback_text.contains("accepted (actor kind unverified)"));
+    let event = c.event()?;
+    let unverified = event.fallback_text_with_actor_kind(false);
+    assert!(unverified.contains("accepted (actor kind unverified)"));
+    assert!(!unverified.contains("by a human"));
+    assert_eq!(outcome.fallback_text, event.fallback_text_with_actor_kind(true));
     assert!(!outcome.fallback_text.contains("by a human"));
     assert_eq!(
         f.human.task_get(Some("thread"), "proposal")?["actor_kind_verified"],

@@ -106,6 +106,7 @@ async fn a_requesters_second_device_reads_the_remote_approval_and_returns_a_task
 #[test]
 fn requester_approval_is_a_durable_pending_resolution_after_writer_restart() -> TestResult {
     let mut f = Fixture::new()?;
+    f.assert_unsigned_native_profile_refused()?;
     open(&f, "task")?;
     let c = sign(
         &f.human,
@@ -122,8 +123,8 @@ fn requester_approval_is_a_durable_pending_resolution_after_writer_restart() -> 
     let restored = &f.human;
     assert_eq!(restored.task_get(Some("thread"), "task")?["pending_resolution"], before);
     let view = restored.task_get(Some("thread"), "task")?;
-    assert_eq!(view["actors"]["requester"]["actor_kind_verified"], false);
-    assert_eq!(view["actors"]["assignee"]["actor_kind_verified"], false);
+    assert_eq!(view["actors"]["requester"]["actor_kind_verified"], true);
+    assert_eq!(view["actors"]["assignee"]["actor_kind_verified"], true);
     Ok(())
 }
 

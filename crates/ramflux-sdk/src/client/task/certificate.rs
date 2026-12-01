@@ -3,6 +3,7 @@
 
 //! Redacted executor certificates: private grant records and form values never enter group traffic.
 use super::{carrier::Carrier, decision::same_decision, invalid, key};
+use crate::client::identity_authority::HeadUse;
 use crate::{RamfluxClient, SdkError};
 use prost::Message as _;
 use ramflux_protocol::message as g;
@@ -81,7 +82,15 @@ impl RamfluxClient {
         &self,
         certificate: &Certificate,
     ) -> Result<(), SdkError> {
-        let public = self.task_signer_key(&certificate.assignee, &certificate.issuer_device)?;
+        self.check_task_certificate_signature_for(HeadUse::NewAuthorization, certificate)
+    }
+    fn check_task_certificate_signature_for(
+        &self,
+        purpose: HeadUse,
+        certificate: &Certificate,
+    ) -> Result<(), SdkError> {
+        let public =
+            self.task_signer_key_for(purpose, &certificate.assignee, &certificate.issuer_device)?;
         ramflux_crypto::verify_canonical_signature(
             &certificate.signing_bytes()?,
             &certificate.signature,
@@ -148,7 +157,11 @@ impl RamfluxClient {
         if !historical {
             self.require_task_member(&task.conversation_id, &task.assignee)?;
         }
-        self.check_task_certificate_signature(certificate)
+        if historical {
+            self.check_task_certificate_signature_for(HeadUse::HistoricalRead, certificate)
+        } else {
+            self.check_task_certificate_signature(certificate)
+        }
     }
     pub(super) fn save_task_commit_certificate(
         &self,

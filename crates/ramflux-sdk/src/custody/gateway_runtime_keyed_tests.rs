@@ -143,6 +143,16 @@ async fn case() -> Case {
         Box::pin(budgets::native_config(&fixture, budgets::Origin::ExplicitEngine)).await?;
     let own = manifest(&client).map_err(|e| e as Box<dyn std::error::Error>)?;
     let peer = seed_peer(&client).await?;
+    fixture
+        .mls
+        .publish(&peer.client, peer.config.clone())
+        .await
+        .map_err(|error| error as Box<dyn std::error::Error>)?;
+    fixture
+        .mls
+        .publish(&client, config.clone())
+        .await
+        .map_err(|error| error as Box<dyn std::error::Error>)?;
     let reader = client.account_db()?.open_reader()?;
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
@@ -215,15 +225,5 @@ pub(super) async fn seed_peer(
     ))
     .await?;
     client.persist_observed_identity_directory_now(&peer.manifest)?;
-    let local = client.owned_device_identity()?;
-    let remote = peer.client.owned_device_identity()?;
-    let pair = ramflux_crypto::DmSession::initiator(
-        [17; 32],
-        dm_device_id_hash(local.device_id()),
-        dm_device_id_hash(remote.device_id()),
-        [3; 32],
-    )?
-    .with_collapse_key_from_x3dh_sk(&[17; 32], &[4; 32])?;
-    client.persist_pair(&local, &remote, &[4; 32], &pair)?;
     Ok(peer)
 }

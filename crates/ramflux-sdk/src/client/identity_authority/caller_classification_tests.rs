@@ -297,6 +297,13 @@ fn scan_historical_consumers(
     Ok(())
 }
 
+const HISTORICAL_TASK_SITES: &[(&str, &str)] = &[
+    // Retained task carrier signatures use witnessed historical membership, never live admission.
+    ("client/task/historical.rs:51", "project_historical_task_event"),
+    // Historical committed certificates retain native signature checks without a network fetch-age check.
+    ("client/task/certificate.rs:161", "check_task_certificate_at"),
+];
+
 // Historical scope bypasses only the fetch-age clock. The retained-input worker
 // rechecks receipt/header/source/scope, discards ephemeral and native controls,
 // and permits only projection backed by the retained verified native origin.
@@ -307,6 +314,15 @@ fn historical_consumer_allowed(
 ) -> Result<bool, Box<dyn std::error::Error>> {
     if path.ends_with("client/raw_inner_reparse.rs") {
         return within_function(source, "install_raw_reparse", offset);
+    }
+    let source_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let relative = path.strip_prefix(&source_root).unwrap_or(path);
+    let line = source[..offset].bytes().filter(|byte| *byte == b'\n').count() + 1;
+    let site = format!("{}:{line}", relative.display());
+    for (registered, function) in HISTORICAL_TASK_SITES {
+        if &site == registered {
+            return within_function(source, function, offset);
+        }
     }
     // This terminal comparison defines the clock-only bypass, not a consumer.
     Ok(path.ends_with("client/identity_authority/custody_freshness.rs")
@@ -346,5 +362,34 @@ fn historical_reparse_scope_does_not_admit_another_authority_consumer()
         !historical_consumer_allowed(path, &planted, offset)?,
         "a new authority consumer requires its own review"
     );
+    for (path, source) in [
+        ("client/task/historical.rs", include_str!("../task/historical.rs")),
+        ("client/task/certificate.rs", include_str!("../task/certificate.rs")),
+    ] {
+        let path = std::path::Path::new(path);
+        for (offset, _) in source.match_indices(&needle) {
+            assert!(historical_consumer_allowed(path, source, offset)?);
+            assert!(
+                !historical_consumer_allowed(
+                    &path.with_file_name("unreviewed.rs"),
+                    source,
+                    offset
+                )?,
+                "a historical registration cannot authorize another source file"
+            );
+            assert!(
+                !historical_consumer_allowed(path, &format!("\n{source}"), offset + 1)?,
+                "a moved historical site requires its exact registration to be updated"
+            );
+        }
+        let planted = format!(
+            "{source}\nfn new_authority() {{ client.trusted_device({needle}, source); }}\n"
+        );
+        let offset = planted.rfind(&needle).ok_or("planted task history consumer")?;
+        assert!(
+            !historical_consumer_allowed(path, &planted, offset)?,
+            "task historical projection cannot authorize another consumer"
+        );
+    }
     Ok(())
 }
