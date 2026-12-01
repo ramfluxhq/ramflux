@@ -117,6 +117,9 @@ pub(super) async fn accept<L: BusListener>(
         }
     }
     let explicit_stop = *stopping.borrow();
+    supervisor.begin_connections_closing();
+    // Let every open connection record `shutdown` before sockets close and peer_eof can win.
+    tokio::task::yield_now().await;
     supervisor.close_lifecycle_admission();
     drop(listener);
     if let Some(socket) = &socket {
@@ -182,10 +185,18 @@ pub(super) async fn handle<S: crate::platform::listener::BusStream>(
         .with_credentials(credential_input.channel(), credential_prompts);
     let mut requests = JoinSet::new();
     let mut inflight = BTreeSet::new();
+    let mut closing = supervisor.connections_closing();
+    let mut closing_noted = false;
     let mut ceremony: Option<crate::custody::CreationCeremony> = None;
     let mut recovery: Option<crate::custody::RecoveryCeremony> = None;
     let result = loop {
         tokio::select! {
+            // Daemon-initiated close wins over a later peer_eof; the connection keeps serving
+            // (the stop reply must still be written) until the daemon tears it down.
+            _ = closing.changed(), if !closing_noted => {
+                closing_noted = true;
+                close.note("shutdown", outbound.queued());
+            }
             _ = disconnected.changed() => break Ok(()),
             // The writer exited (write timeout, socket error): its half of the socket is gone, so
             // the peer already reads EOF. End the whole connection and release its subscriptions.
@@ -236,8 +247,9 @@ pub(super) async fn handle<S: crate::platform::listener::BusStream>(
 
 /// Per-frame socket write deadline for a peer that stops reading.
 const WRITE_DEADLINE: Duration = Duration::from_secs(10);
-/// Deadline once a subscription on the connection was lagged: the peer is known to be slow, and
-/// its `stream.lagged` notice must reach it before the connection is closed.
+/// Deadline once a subscription on the connection was lagged: the peer is known to be slow, so
+/// the queued `stream.lagged` notice gets longer to drain. A fully blocked socket still closes
+/// without a notice.
 const LAGGED_WRITE_DEADLINE: Duration = Duration::from_secs(60);
 
 /// First recorded reason a connection ended, and the frames still queued at that moment.

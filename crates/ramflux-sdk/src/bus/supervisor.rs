@@ -71,6 +71,7 @@ pub(super) struct Supervisor {
     attended: RefCell<BTreeMap<u64, String>>,
     stop_requested: watch::Sender<bool>,
     stop_response: watch::Sender<bool>,
+    connections_closing: watch::Sender<bool>,
     stop_owner: RefCell<Option<(u64, String)>>,
     lifecycle_tasks: RefCell<tokio::task::JoinSet<()>>,
     lifecycle_changed: tokio::sync::Notify,
@@ -95,6 +96,7 @@ impl Supervisor {
         let nodes = crate::node::NodeStore::load(&config.data_root, &config.builtin_nodes)?;
         let (stop_requested, _) = watch::channel(false);
         let (stop_response, _) = watch::channel(false);
+        let (connections_closing, _) = watch::channel(false);
         let (events, event_receiver) = mpsc::channel::<EventBatch>(64);
         let index = AccountIndex::open(&config.data_root)?;
         let app_fences = super::app_lock_fence::Fences::for_root(&config.data_root)?;
@@ -133,6 +135,7 @@ impl Supervisor {
             index,
             stop_requested,
             stop_response,
+            connections_closing,
             stop_owner: RefCell::new(None),
             lifecycle_tasks: RefCell::new(tokio::task::JoinSet::new()),
             lifecycle_changed: tokio::sync::Notify::new(),
@@ -1308,6 +1311,14 @@ impl Supervisor {
 
     pub(super) fn stop_requested(&self) -> watch::Receiver<bool> {
         self.stop_requested.subscribe()
+    }
+    /// Fires when the daemon begins closing its connections; each open connection then records
+    /// `shutdown` as its close reason before any socket is torn down.
+    pub(super) fn connections_closing(&self) -> watch::Receiver<bool> {
+        self.connections_closing.subscribe()
+    }
+    pub(super) fn begin_connections_closing(&self) {
+        self.connections_closing.send_replace(true);
     }
     pub(super) fn stop_response(&self) -> watch::Receiver<bool> {
         self.stop_response.subscribe()
