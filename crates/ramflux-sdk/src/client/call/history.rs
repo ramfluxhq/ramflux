@@ -93,16 +93,16 @@ pub(crate) fn remember(client: &RamfluxClient, call: &LiveCall) -> Result<(), Sd
     Ok(())
 }
 
-fn outcome_code(reason: Option<&str>) -> i32 {
-    let outcome = match reason {
+fn outcome_code(reason: Option<&str>) -> g::CallSummaryOutcome {
+    match reason {
         Some("completed") => g::CallSummaryOutcome::Completed,
         Some("timeout" | "missed") => g::CallSummaryOutcome::Missed,
+        Some("identity_change_pending") => g::CallSummaryOutcome::IdentityChangePending,
         Some("declined" | "busy") => g::CallSummaryOutcome::Declined,
         Some("cancelled") => g::CallSummaryOutcome::Cancelled,
         Some("answered_elsewhere") => g::CallSummaryOutcome::AnsweredElsewhere,
         _ => g::CallSummaryOutcome::Failed,
-    };
-    outcome as i32
+    }
 }
 
 fn failure_code(reason: Option<VoiceCallFailureReason>) -> i32 {
@@ -135,8 +135,8 @@ fn summary_from(row: &CallRow, parties: &Parties) -> Result<g::CallSummary, SdkE
         return Err(refused("call id or conversation"));
     }
     let outcome = outcome_code(row.end_reason.as_deref());
-    let failed = outcome == g::CallSummaryOutcome::Failed as i32;
-    let completed = outcome == g::CallSummaryOutcome::Completed as i32;
+    let failed = outcome == g::CallSummaryOutcome::Failed;
+    let completed = outcome == g::CallSummaryOutcome::Completed;
     // Incoming rows disagree on who answered and when. The shared body keeps the end clock only.
     let incoming = row.direction == "incoming";
     let answered_at = if incoming { None } else { row.answered_at };
@@ -150,7 +150,7 @@ fn summary_from(row: &CallRow, parties: &Parties) -> Result<g::CallSummary, SdkE
         answered_device_id: (completed && !parties.answered_device_id.is_empty())
             .then(|| parties.answered_device_id.clone()),
         ringing_device_ids: Vec::new(),
-        outcome,
+        outcome: outcome as i32,
         failure: if failed { failure_code(row.failure_reason) } else { 0 },
         duration_seconds: duration_seconds(answered_at, row.ended_at),
         created_at: row.created_at,
@@ -516,6 +516,7 @@ fn outcome_name(outcome: i32) -> &'static str {
     match g::CallSummaryOutcome::try_from(outcome) {
         Ok(g::CallSummaryOutcome::Completed) => "completed",
         Ok(g::CallSummaryOutcome::Missed) => "missed",
+        Ok(g::CallSummaryOutcome::IdentityChangePending) => "identity_change_pending",
         Ok(g::CallSummaryOutcome::Declined) => "declined",
         Ok(g::CallSummaryOutcome::Cancelled) => "cancelled",
         Ok(g::CallSummaryOutcome::AnsweredElsewhere) => "answered_elsewhere",

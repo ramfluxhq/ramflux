@@ -1396,6 +1396,8 @@ enum CallSummaryOutcome {
   CALL_SUMMARY_OUTCOME_CANCELLED = 4;
   CALL_SUMMARY_OUTCOME_ANSWERED_ELSEWHERE = 5;
   CALL_SUMMARY_OUTCOME_FAILED = 6;
+  // A missed incoming call whose pending identity change was never admitted.
+  CALL_SUMMARY_OUTCOME_IDENTITY_CHANGE_PENDING = 7;
 }
 enum CallSummaryFailure {
   CALL_SUMMARY_FAILURE_UNSPECIFIED = 0;
