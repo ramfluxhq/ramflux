@@ -72,6 +72,7 @@ pub(super) async fn dispatch(
         // This session id is the conversation id, not the host's server-assigned id.
         crate::prx_owner::erase_if_configured(
             state.config.prx_client().as_deref(),
+            &local_bus_account(state, request_account_id(request)?)?.client,
             &state.config.data_root,
             &conversation_id,
         )

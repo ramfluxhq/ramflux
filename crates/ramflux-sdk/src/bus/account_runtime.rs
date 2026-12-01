@@ -744,12 +744,22 @@ impl AccountRuntime {
     }
 
     async fn sync(&mut self) -> Result<bool, SdkError> {
+        let prx_activity = match self.state.accounts.get(&self.id) {
+            Some(account) => crate::prx_owner::resume_history_erases(
+                self.state.config.prx_client().as_deref(),
+                &account.client,
+                &self.state.config.data_root,
+            )
+            .await
+            .unwrap_or(false),
+            None => false,
+        };
         let lease_activity = Box::pin(self.maintain_branch_lease()).await?;
         let deadline = tokio::time::Instant::now() + self.timeouts.sync;
         tokio::time::timeout_at(deadline, self.sync_pass())
             .await
             .map_err(|_| SdkError::LocalBus("background sync deadline exceeded".into()))?
-            .map(|active| active || lease_activity)
+            .map(|active| active || lease_activity || prx_activity)
     }
 
     async fn sync_pass(&mut self) -> Result<bool, SdkError> {
