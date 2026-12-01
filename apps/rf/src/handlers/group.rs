@@ -29,9 +29,16 @@ pub(crate) async fn handle(socket: PathBuf, command: GroupCommand) -> Result<(),
         _ => None,
     };
     let (account, method, body) = body_of(action)?;
+    // Join, join cancel, request decline and the authority commands are journaled by operation
+    // id and bounded by a deadline in the daemon; the CLI has no flag for them, so each call
+    // carries a fresh id and a deadline of its own.
+    let operation = operation.or_else(|| keyed_operation(method));
     let response = if let Some(operation) = operation {
         let mut frame =
             LocalBusFrame::request("rf-group-send", Some(account), "group", method, body);
+        if keyed(method) {
+            frame.deadline_ms = Some(now_ms().saturating_add(KEYED_DEADLINE_MS));
+        }
         frame.operation_id = Some(operation);
         bus.request_frame_structured(frame).await?
     } else {
@@ -39,6 +46,37 @@ pub(crate) async fn handle(socket: PathBuf, command: GroupCommand) -> Result<(),
     };
     super::print_json(&response)?;
     Ok(())
+}
+
+/// Deadline of a keyed group command from the moment the CLI builds the frame; the daemon accepts at most 30 s.
+const KEYED_DEADLINE_MS: u64 = 25_000;
+
+fn keyed(method: &str) -> bool {
+    matches!(
+        method,
+        "group.join"
+            | "group.join.cancel"
+            | "group.requests.decline"
+            | "group.role.set"
+            | "group.owner.transfer"
+            | "group.dissolve"
+    )
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| u64::try_from(time.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Unique per invocation: wall-clock nanoseconds plus the process id.
+fn keyed_operation(method: &str) -> Option<String> {
+    keyed(method).then(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |time| time.as_nanos());
+        format!("rf-{method}-{nanos}-{}", std::process::id())
+    })
 }
 
 fn body_of(action: GroupAction) -> Result<(String, &'static str, Value), RfError> {

@@ -10,6 +10,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as RoutingMutex};
 use tokio::sync::oneshot;
 
+/// The account thread runs the whole group engine (join, admission commit, replay) as nested
+/// futures on its own stack. The 2 MiB thread default overflowed in the first real run (the
+/// daemon aborted after the owner's admission commit); the stack is reserved, not committed.
+const ACCOUNT_THREAD_STACK_BYTES: usize = 32 * 1024 * 1024;
+
 pub(super) type AccountInitializer =
     Box<dyn FnOnce(AccountIndex) -> Result<LocalBusAccountState, SdkError> + Send>;
 
@@ -236,13 +241,17 @@ impl AccountActor {
             },
         );
         let ActorLaunch { actor, bootstrap, initialized, finished, wait_for_initial } = launch;
-        std::thread::Builder::new().name("ramflux-account".to_owned()).spawn(move || {
-            let result = super::account_runtime::run(bootstrap);
-            if let Err(error) = &result {
-                tracing::warn!(%error, "account actor stopped");
-            }
-            let _ = finished.send(ActorExit::Complete(result.map_err(|error| error.to_string())));
-        })?;
+        std::thread::Builder::new()
+            .name("ramflux-account".to_owned())
+            .stack_size(ACCOUNT_THREAD_STACK_BYTES)
+            .spawn(move || {
+                let result = super::account_runtime::run(bootstrap);
+                if let Err(error) = &result {
+                    tracing::warn!(%error, "account actor stopped");
+                }
+                let _ =
+                    finished.send(ActorExit::Complete(result.map_err(|error| error.to_string())));
+            })?;
         if wait_for_initial {
             initialized.recv().map_err(|_| stopped())?;
         }

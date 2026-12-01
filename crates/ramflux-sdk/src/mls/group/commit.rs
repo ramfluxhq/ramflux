@@ -525,6 +525,10 @@ pub(crate) fn seal_commit(
         [[0u8; 16]; TAG_SLOTS],
     );
     header.added_nonces = vec![request_nonce];
+    if group.admin {
+        // An admin-signed commit spends no token, so `EnvHeader::check` requires no bucket.
+        header.bucket = None;
+    }
     let admission = super::roster::admission(parts.store, &group.group_id, &added_p)?;
     let removed = if let Some((old, leaf, ground)) =
         super::roster::replacement(parts.store, group, &admission)?
