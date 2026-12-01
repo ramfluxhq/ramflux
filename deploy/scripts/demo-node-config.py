@@ -108,6 +108,20 @@ def verify_existing_network():
              "recreate it")
 
 
+def trusted_proxy(static_ip):
+    """The address the federation sees connections from on the published HTTP port.
+
+    Rootful podman/docker publishes ports through the bridge: the peer is the network gateway,
+    the first address of the compose /24, not the federation container. The shell passes the
+    publishing mode it detected in DEMO_SOURCE_ADDRESS_MODE; rootless (and any other mode) keeps
+    the container's own address.
+    """
+    if os.environ.get("DEMO_SOURCE_ADDRESS_MODE", "") == "rootful-linux":
+        subnet = ipaddress.ip_network(f"{static_ip}/24", strict=False)
+        return str(subnet.network_address + 1)
+    return static_ip
+
+
 def pairing_federation_ip():
     """The federation's pinned compose-network address, the only proxy peer pairing trusts.
 
@@ -633,7 +647,7 @@ def render_files(repo, state, owner):
             override["services"][f"ramflux-{service}"]["environment"][
                 "RAMFLUX_FEDERATION_PUBLIC_ORIGIN"] = origin
         federation = override["services"]["ramflux-federation"]
-        federation["environment"]["RAMFLUX_FEDERATION_TRUSTED_PROXIES"] = static_ip
+        federation["environment"]["RAMFLUX_FEDERATION_TRUSTED_PROXIES"] = trusted_proxy(static_ip)
         federation["networks"] = {"default": {"ipv4_address": static_ip}}
         subnet, dynamic = pairing_network_ipam(static_ip)
         override["networks"]["default"]["ipam"] = {"config": [{"subnet": subnet, "ip_range": dynamic}]}

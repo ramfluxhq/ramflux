@@ -427,6 +427,9 @@ case "$source_address_mode" in
     detected_source_limits=off
     ;;
 esac
+# The generator trusts the bridge gateway as pairing proxy only for rootful publishing.
+DEMO_SOURCE_ADDRESS_MODE=$source_address_mode
+export DEMO_SOURCE_ADDRESS_MODE
 if [ "$source_limits_operator_set" -eq 0 ]; then
   RAMFLUX_FEDERATION_PER_SOURCE_LIMITS=$detected_source_limits
   if [ "$detected_source_limits" = off ]; then
