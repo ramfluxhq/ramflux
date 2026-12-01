@@ -97,73 +97,48 @@ async fn attachment_fetch_maps_mid_fetch_object_tombstone_to_deleted() -> Result
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn revocation_before_first_import_blocks_cached_completion()
--> Result<(), Box<dyn std::error::Error>> {
-    let mut f = Fixture::new().await?;
-    stage_chunks(&f)?;
-    f.client.acknowledge_received_attachment_with(&f.reference, 1, async |_| Ok(())).await?;
-    let ack = ack_progress_prefix(&f.reference)?;
-    assert_eq!(f.client.account_db()?.actor_state_keys(&ack)?.len(), 1);
-    f.client.account_db()?.import_direct_message_projection(DirectMessageWrite {
-        conversation_id: "conversation",
-        message_id: "message",
-        sender_id: "owner",
-        encrypted_body: b"visible message",
-        metadata: &MessageMetadata::default(),
-        created_at: 1,
-    })?;
-    f.client.account_db()?.store_message_content("conversation", "message", b"visible message")?;
-    revoke_before_import(&f)?;
-    let receipt = f
-        .client
-        .received_attachment_receipt("remote-object", "after-revoke")?
-        .ok_or("receipt missing")?;
-    assert_eq!(receipt["transfer_state"], "failed");
-    assert_eq!(receipt["last_error"], crate::error::ATTACHMENT_DELETED);
-    assert_eq!(receipt["retryable"], false);
-    assert!(f.client.received_attachment_chunk(&f.reference, 0)?.is_none());
-    assert_eq!(f.client.account_db()?.actor_state_keys(&ack)?, Vec::<String>::new());
-    let (placeholder, key) = f
-        .client
-        .account_db()?
-        .load_object::<ramflux_sync::EncryptedObject>("remote-object")?
-        .ok_or("fence missing")?;
-    assert!(placeholder.tombstoned && placeholder.ciphertext.is_empty() && key.is_none());
-    assert_eq!(placeholder.manifest_hash, f.reference.manifest_hash);
-    let list = crate::bus::dispatch::object::object_list_response(
-        &LocalBusFrame::request("list", None, "object", "object.list", json!({})),
-        &f.client,
-    )?;
-    assert_eq!(list.response_body["objects"], json!([]));
-    let directory = crate::bus::test_account_reader_request(
-        f.client.account_db()?,
-        LocalBusFrame::request(
-            "directory",
-            Some("account".into()),
-            "object",
-            "object.directory",
-            json!({}),
-        ),
-    )
-    .await?;
-    assert_eq!(directory["objects"], json!([]));
-    assert_eq!(
-        f.client.account_db()?.message_content("message")?,
-        Some(b"visible message".to_vec()),
-        "attachment revocation must preserve the independent message content"
-    );
-    assert_eq!(
-        f.client.direct_message_by_id("message")?.ok_or("message")?.encrypted_body,
-        b"visible message"
-    );
-    // The fence must also hydrate safely when no full object descriptor was ever stored.
-    let previous = std::mem::replace(&mut f.client, RamfluxClient::new());
-    drop(previous);
-    f.client = f.reopen().await?;
-    assert!(f.client.account_db()?.object_is_tombstoned("remote-object")?);
-    assert!(f.client.try_import_cached_attachment(&f.reference).is_err());
-    Ok(())
+-> crate::client::native_test_support::TestResult {
+    crate::client::native_test_support::watchdog::within(async {
+        use crate::attachment_send::contract_fixture::Fixture as Current;
+        let mut f = Current::new().await?;
+        f.cache()?;
+        let saved = f.saved()?.ok_or("cached media")?;
+        let segment = saved.segment_key(0)?;
+        f.delete(true).await?;
+        f.reopen()?;
+        let reads = f.reads();
+        let error = f.begin("after-deletion").await.err().ok_or("cached media resurrected")?;
+        assert_eq!(
+            crate::attachment_send::contract_fixture::code(error.as_ref()),
+            Some("attachment_deleted"),
+            "a reopened import must refuse the durable local/author fence"
+        );
+        assert_eq!(f.reads(), reads, "a durable fence must refuse before relay I/O");
+        assert!(
+            f.account
+                .client
+                .account_db()?
+                .backup_media_state::<serde_json::Value>(&segment)?
+                .is_none(),
+            "last-owner deletion must erase cached encrypted segments"
+        );
+        assert!(
+            f.account
+                .client
+                .account_db()?
+                .backup_media_state::<serde_json::Value>(&ramflux_storage::BackupMedia::state_key(
+                    &saved.message_id,
+                    saved.index,
+                    &saved.media
+                )?)?
+                .is_none(),
+            "last-owner deletion must erase the cached file key and reference"
+        );
+        Ok(())
+    })
+    .await?
 }
 
 #[tokio::test]
@@ -266,169 +241,197 @@ fn expired_reference(f: &mut Fixture) -> Result<(), SdkError> {
     Ok(())
 }
 
-fn stage_chunks(f: &Fixture) -> Result<(), SdkError> {
-    let slot = f
-        .client
-        .received_attachment_prepared_slot(&f.reference)?
-        .ok_or_else(|| SdkError::LocalBus("prepared slot missing".into()))?;
-    let manifest = ramflux_sync::chunk_manifest_for_object(
-        &f.reference.object_id,
-        &f.package.object.ciphertext,
-        f.reference.chunk_size,
-    );
-    let payload =
-        ramflux_sync::chunk_payload(&slot.object_key, &manifest, 0, &f.package.object.ciphertext);
-    f.client.persist_received_attachment_chunk(&f.reference, &payload)
-}
-
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn expired_attachment_grant_completes_cached_bytes_but_not_missing_bytes()
--> Result<(), SdkError> {
-    let mut f = Fixture::new().await?;
-    expired_reference(&mut f)?;
-    let mut calls = 0;
-    let missing = f
-        .client
-        .fetch_received_with(
-            "remote-object",
-            "missing",
-            FETCH_TIMEOUT,
-            async |client, reference| {
-                calls += 1;
-                let branch = client.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?;
-                let identity = client.owned_device_identity()?;
-                verify_recipient_object_access_grant(
-                    reference.access_grant.as_ref(),
-                    branch,
-                    &identity,
-                    &reference.object_id,
-                    &reference.manifest_hash,
-                    u64::try_from(now_unix_timestamp()).unwrap_or(0),
-                )?;
-                Err(SdkError::LocalBus("an expired grant must not authorize missing bytes".into()))
-            },
-        )
-        .await?;
-    assert_eq!(calls, 1, "missing bytes retain the transport/grant path");
-    assert_eq!(missing["transfer_state"], "failed");
-    stage_chunks(&f)?;
-    let receipt = f
-        .client
-        .fetch_received_with(
-            "remote-object",
-            "cached",
-            FETCH_TIMEOUT,
-            async |_client, _reference| {
-                calls += 1;
-                Err(SdkError::LocalBus("cached completion must not reach relay".into()))
-            },
-        )
-        .await?;
-    assert_eq!(calls, 1);
-    assert_eq!(receipt["transfer_state"], "available");
-    assert_eq!(f.client.decrypt_object("remote-object")?, b"received attachment");
-    assert!(f.client.object_key_slot_committed(&f.reference.key_slot)?);
-    Ok(())
+-> crate::client::native_test_support::TestResult {
+    crate::client::native_test_support::watchdog::within(async {
+        use crate::attachment_send::contract_fixture::{BODY, Fixture as Current};
+        for cached in [false, true] {
+            let mut f = Current::new().await?;
+            if cached {
+                f.cache()?;
+            }
+            f.expire_grant()?;
+            let reads = f.reads();
+            if cached {
+                f.offline();
+                let handle = f.ready("expired-cached").await?;
+                let read = f.read(&handle).await?;
+                assert_eq!(
+                    ramflux_protocol::decode_base64url(read["bytes"].as_str().ok_or("bytes")?)?,
+                    BODY,
+                    "expired grants do not erase legitimately cached verified bytes"
+                );
+                f.finish(&handle).await?;
+            } else {
+                let error = f
+                    .begin("expired-missing")
+                    .await
+                    .err()
+                    .ok_or("expired missing-byte grant authorized import")?;
+                assert_eq!(
+                    crate::attachment_send::contract_fixture::code(error.as_ref()),
+                    Some("not_grantee"),
+                    "missing bytes still require a current registered grant"
+                );
+            }
+            assert_eq!(
+                f.reads(),
+                reads,
+                "neither cached completion nor expired refusal may read the relay"
+            );
+        }
+        Ok(())
+    })
+    .await?
 }
 
-#[tokio::test]
-async fn attachment_import_sweeps_acks_and_skips_committed_ack_replays() -> Result<(), SdkError> {
-    let mut f = Fixture::new().await?;
-    f.client.account_db()?.import_direct_message_projection(DirectMessageWrite {
-        conversation_id: "conversation",
-        message_id: "message",
-        sender_id: "owner",
-        encrypted_body: b"visible",
-        metadata: &MessageMetadata::default(),
-        created_at: 1,
-    })?;
-    stage_chunks(&f)?;
-    f.client.acknowledge_received_attachment_with(&f.reference, 1, async |_index| Ok(())).await?;
-    let prefix = ack_progress_prefix(&f.reference)?;
-    assert_eq!(f.client.account_db()?.actor_state_keys(&prefix)?.len(), 1);
-    assert!(f.client.try_import_cached_attachment(&f.reference)?.is_some());
-    assert_eq!(f.client.account_db()?.actor_state_keys(&prefix)?, Vec::<String>::new());
-    let mut acknowledgements = 0;
-    f.client
-        .acknowledge_received_attachment_with(&f.reference, 1, async |_index| {
-            acknowledgements += 1;
-            Ok(())
-        })
-        .await?;
-    assert_eq!(acknowledgements, 0, "a committed import tolerates swept progress");
-    Ok(())
+#[tokio::test(flavor = "current_thread")]
+async fn attachment_import_sweeps_acks_and_skips_committed_ack_replays()
+-> crate::client::native_test_support::TestResult {
+    crate::client::native_test_support::watchdog::within(async {
+        use crate::attachment_send::contract_fixture::{BODY, Fixture as Current};
+        let mut f = Current::new().await?;
+        f.cache()?;
+        let handle = f.ready("completion-ack").await?;
+        let read = f.read(&handle).await?;
+        assert_eq!(
+            ramflux_protocol::decode_base64url(read["bytes"].as_str().ok_or("bytes")?)?,
+            BODY,
+            "only verified complete bytes may be ACKed"
+        );
+        let completed = f.finish(&handle).await?;
+        let reads = f.reads();
+        assert_eq!(
+            f.finish(&handle).await?,
+            completed,
+            "a committed completion ACK must replay after transient handle cleanup"
+        );
+        assert_eq!(f.reads(), reads, "completion ACK replay must never refetch bytes");
+        Ok(())
+    })
+    .await?
 }
 
-async fn erase_imported_attachment() -> Result<Fixture, SdkError> {
-    let mut f = Fixture::new().await?;
-    f.client.account_db()?.import_direct_message_projection(DirectMessageWrite {
-        conversation_id: "conversation",
-        message_id: "message",
-        sender_id: "owner",
-        encrypted_body: b"visible",
-        metadata: &MessageMetadata::default(),
-        created_at: 1,
-    })?;
-    stage_chunks(&f)?;
-    f.client.acknowledge_received_attachment_with(&f.reference, 1, async |_| Ok(())).await?;
-    let prefix = ack_progress_prefix(&f.reference)?;
-    assert_eq!(f.client.account_db()?.actor_state_keys(&prefix)?.len(), 1);
-    assert!(f.client.try_import_cached_attachment(&f.reference)?.is_some());
-    assert_eq!(f.client.account_db()?.actor_state_keys(&prefix)?, Vec::<String>::new());
-    f.client.delete_direct_message(
-        "conversation",
-        "message",
-        "local",
-        &ramflux_protocol::hash_base64url("ramflux.test.local-delete.v1", b"erase"),
-    )?;
-    assert_eq!(
-        f.client.account_db()?.actor_state_keys(&reference_key("remote-object"))?,
-        Vec::<String>::new()
-    );
-    assert!(f.client.received_attachment_chunk(&f.reference, 0)?.is_none());
-    let old = std::mem::replace(&mut f.client, RamfluxClient::new());
-    drop(old);
-    f.client = f.reopen().await?;
-    assert_eq!(f.client.account_db()?.actor_state_keys(&prefix)?, Vec::<String>::new());
-    assert_eq!(
-        f.client.account_db()?.actor_state_keys(&reference_key("remote-object"))?,
-        Vec::<String>::new()
-    );
-    assert!(f.client.received_attachment_chunk(&f.reference, 0)?.is_none());
-    Ok(f)
-}
-
-#[tokio::test]
-async fn attachment_owned_state_erasure_survives_account_reopen() -> Result<(), SdkError> {
-    let _fixture = Box::pin(erase_imported_attachment()).await?;
-    Ok(())
+#[tokio::test(flavor = "current_thread")]
+async fn attachment_owned_state_erasure_survives_account_reopen()
+-> crate::client::native_test_support::TestResult {
+    crate::client::native_test_support::watchdog::within(async {
+        use crate::attachment_send::contract_fixture::{BODY, Fixture as Current};
+        let mut f = Current::new().await?;
+        f.cache()?;
+        let saved = f.saved()?.ok_or("cached state")?;
+        let handle = f.ready("erase-complete").await?;
+        let read = f.read(&handle).await?;
+        assert_eq!(
+            ramflux_protocol::decode_base64url(read["bytes"].as_str().ok_or("bytes")?)?,
+            BODY,
+            "erasure must start from genuinely readable media"
+        );
+        f.finish(&handle).await?;
+        f.delete(false).await?;
+        f.reopen()?;
+        let db = f.account.client.account_db()?;
+        let metadata =
+            ramflux_storage::BackupMedia::state_key(&saved.message_id, saved.index, &saved.media)?;
+        assert!(
+            db.backup_media_state::<serde_json::Value>(&metadata)?.is_none(),
+            "reopen must not restore the erased owned file key/reference"
+        );
+        assert!(
+            db.backup_media_state::<ramflux_storage::BackupMediaSegment>(&saved.segment_key(0)?)?
+                .is_none(),
+            "reopen must not restore erased encrypted payload"
+        );
+        assert!(
+            db.message_content(&f.message)?.is_none(),
+            "erasure must remove the owning Message.media content"
+        );
+        let error = f.begin("erased-retry").await.err().ok_or("erased import resurrected")?;
+        assert_eq!(
+            crate::attachment_send::contract_fixture::code(error.as_ref()),
+            Some("attachment_deleted"),
+            "erased data must stay inaccessible through product import"
+        );
+        Ok(())
+    })
+    .await?
 }
 
 // Mutation: skip last-owner object_index payload/key erasure.
-#[tokio::test]
-async fn attachment_object_payload_erasure_survives_account_reopen() -> Result<(), SdkError> {
-    let fixture = Box::pin(erase_imported_attachment()).await?;
-    assert!(
-        fixture.client.decrypt_object("remote-object").is_err(),
-        "durable object erasure survives reopen"
-    );
-    Ok(())
+#[tokio::test(flavor = "current_thread")]
+async fn attachment_object_payload_erasure_survives_account_reopen()
+-> crate::client::native_test_support::TestResult {
+    crate::client::native_test_support::watchdog::within(async {
+        use crate::attachment_send::contract_fixture::{BODY, Fixture as Current};
+        let mut f = Current::new().await?;
+        f.cache()?;
+        let saved = f.saved()?.ok_or("cached state")?;
+        let handle = f.ready("erase-complete").await?;
+        let read = f.read(&handle).await?;
+        assert_eq!(
+            ramflux_protocol::decode_base64url(read["bytes"].as_str().ok_or("bytes")?)?,
+            BODY,
+            "erasure must start from genuinely readable media"
+        );
+        f.finish(&handle).await?;
+        f.delete(false).await?;
+        f.reopen()?;
+        let db = f.account.client.account_db()?;
+        let metadata =
+            ramflux_storage::BackupMedia::state_key(&saved.message_id, saved.index, &saved.media)?;
+        assert!(
+            db.backup_media_state::<serde_json::Value>(&metadata)?.is_none(),
+            "reopen must not restore the erased owned file key/reference"
+        );
+        assert!(
+            db.backup_media_state::<ramflux_storage::BackupMediaSegment>(&saved.segment_key(0)?)?
+                .is_none(),
+            "reopen must not restore erased encrypted payload"
+        );
+        assert!(
+            db.message_content(&f.message)?.is_none(),
+            "erasure must remove the owning Message.media content"
+        );
+        let error = f.begin("erased-retry").await.err().ok_or("erased import resurrected")?;
+        assert_eq!(
+            crate::attachment_send::contract_fixture::code(error.as_ref()),
+            Some("attachment_deleted"),
+            "erased data must stay inaccessible through product import"
+        );
+        assert!(
+            f.saved().is_err() || f.saved()?.is_none(),
+            "erased object identity cannot resolve a cached payload after reopen"
+        );
+        Ok(())
+    })
+    .await?
 }
 
-#[tokio::test]
-async fn attachment_cached_completion_rejects_corrupt_encrypted_chunks() -> Result<(), SdkError> {
-    let mut f = Fixture::new().await?;
-    expired_reference(&mut f)?;
-    stage_chunks(&f)?;
-    let mut chunk = f
-        .client
-        .received_attachment_chunk(&f.reference, 0)?
-        .ok_or_else(|| SdkError::LocalBus("chunk missing".into()))?;
-    chunk.ciphertext[0] ^= 1;
-    f.client.persist_received_attachment_chunk(&f.reference, &chunk)?;
-    assert!(f.client.try_import_cached_attachment(&f.reference).is_err());
-    assert!(!f.client.object_key_slot_committed(&f.reference.key_slot)?);
-    Ok(())
+#[tokio::test(flavor = "current_thread")]
+async fn attachment_cached_completion_rejects_corrupt_encrypted_chunks()
+-> crate::client::native_test_support::TestResult {
+    crate::client::native_test_support::watchdog::within(async {
+        use crate::attachment_send::contract_fixture::Fixture as Current;
+        let mut f = Current::new().await?;
+        f.cache()?;
+        f.corrupt()?;
+        f.offline();
+        let reads = f.reads();
+        let error = f.ready("corrupt-cache").await.err().ok_or("corrupt cache became readable")?;
+        assert_eq!(
+            crate::attachment_send::contract_fixture::code(error.as_ref()),
+            Some("seal_failed"),
+            "a corrupted encrypted segment must fail digest/AEAD verification"
+        );
+        assert_eq!(
+            f.reads(),
+            reads,
+            "corruption cannot silently refetch or bypass local verification"
+        );
+        Ok(())
+    })
+    .await?
 }
 
 type TransportFuture<'a, T> =
@@ -468,104 +471,118 @@ fn unused_engine() -> Result<GatewaySessionEngine, Box<dyn std::error::Error>> {
     ))
 }
 
-#[derive(Clone, Copy)]
-enum Deletion {
-    Local,
-    SenderRevocation,
-}
-async fn assert_cached_deletion_is_final(mode: Deletion) -> Result<(), Box<dyn std::error::Error>> {
-    for gateway_path in [false, true] {
-        let mut f = Fixture::new().await?;
-        stage_chunks(&f)?;
-        let available = f
-            .client
-            .fetch_received_with("remote-object", "before-delete", FETCH_TIMEOUT, async |_, _| {
-                Err(SdkError::LocalBus("cached seed reached transport".into()))
-            })
-            .await?;
-        assert_eq!(available["transfer_state"], "available");
-        assert!(f.client.received_attachment_chunk(&f.reference, 0)?.is_some());
-        match mode {
-            Deletion::Local => f.client.tombstone_object("remote-object")?,
-            Deletion::SenderRevocation => {
-                // project_contact_control persists revocation before its memory refresh.
-                f.client.account_db()?.set_object_tombstoned("remote-object")?;
-                assert!(
-                    !f.client
-                        .object_store
-                        .cached_object("remote-object")
-                        .ok_or("live cache missing")?
-                        .tombstoned
-                );
-            }
-        }
-        assert!(
-            f.client.decrypt_object("remote-object").is_err(),
-            "a stale memory projection cannot bypass the durable fence"
-        );
-        if gateway_path {
-            let mut engine = unused_engine()?;
-            let pool = ramflux_transport::RelayQuicPool::new(
-                ramflux_transport::RelayQuicPoolConfig::functional_default()?,
-            );
-            let result = f
-                .client
-                .import_dm_attachment_from_relay_via_gateway(&mut engine, &pool, &f.reference, None)
-                .await;
-            let error = result.err().ok_or("gateway import resurrected a deleted attachment")?;
-            assert!(error.to_string().contains(crate::error::ATTACHMENT_DELETED));
-        } else {
-            let mut calls = 0;
-            let receipt = f
-                .client
-                .fetch_received_with(
-                    "remote-object",
-                    "after-tombstone",
-                    FETCH_TIMEOUT,
-                    async |_, _| {
-                        calls += 1;
-                        Ok(())
-                    },
-                )
-                .await?;
-            let durable = f
-                .client
-                .account_db()?
-                .load_object::<ramflux_sync::EncryptedObject>("remote-object")?
-                .map(|(object, _)| object.tombstoned);
-            assert_eq!(
-                (receipt["transfer_state"].clone(), durable),
-                (json!("failed"), Some(true)),
-                "cached completion must not return available or clear the tombstone"
-            );
-            assert_eq!(calls, 0);
-        }
-        assert!(f.client.received_attachment_chunk(&f.reference, 0)?.is_none());
-        let replay = f
-            .client
-            .received_attachment_receipt("remote-object", "before-delete")?
-            .ok_or("deleted receipt missing")?;
-        assert_eq!(replay["transfer_state"], "failed", "old successful receipts obey revocation");
-        assert!(
-            f.client
-                .account_db()?
-                .load_object::<ramflux_sync::EncryptedObject>("remote-object")?
-                .is_some_and(|(object, _)| object.tombstoned)
-        );
-    }
-    Ok(())
-}
-
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn attachment_cached_completion_preserves_local_delete()
--> Result<(), Box<dyn std::error::Error>> {
-    Box::pin(assert_cached_deletion_is_final(Deletion::Local)).await
+-> crate::client::native_test_support::TestResult {
+    crate::client::native_test_support::watchdog::within(async {
+        use crate::attachment_send::contract_fixture::{BODY, Fixture as Current};
+        let mut f = Current::new().await?;
+        f.cache()?;
+        let saved = f.saved()?.ok_or("cached media")?;
+        let segment = saved.segment_key(0)?;
+        let handle = f.ready("before-deletion").await?;
+        let read = f.read(&handle).await?;
+        assert_eq!(
+            ramflux_protocol::decode_base64url(read["bytes"].as_str().ok_or("bytes")?)?,
+            BODY,
+            "media must be readable before the fence"
+        );
+        f.delete(false).await?;
+        let error = f.read(&handle).await.err().ok_or("open handle bypassed deletion")?;
+        assert_eq!(
+            crate::attachment_send::contract_fixture::code(error.as_ref()),
+            Some("attachment_deleted"),
+            "a handle opened before deletion must obey the durable fence"
+        );
+        f.reopen()?;
+        let reads = f.reads();
+        let error = f.begin("after-deletion").await.err().ok_or("cached media resurrected")?;
+        assert_eq!(
+            crate::attachment_send::contract_fixture::code(error.as_ref()),
+            Some("attachment_deleted"),
+            "a reopened import must refuse the durable local/author fence"
+        );
+        assert_eq!(f.reads(), reads, "a durable fence must refuse before relay I/O");
+        assert!(
+            f.account
+                .client
+                .account_db()?
+                .backup_media_state::<serde_json::Value>(&segment)?
+                .is_none(),
+            "last-owner deletion must erase cached encrypted segments"
+        );
+        assert!(
+            f.account
+                .client
+                .account_db()?
+                .backup_media_state::<serde_json::Value>(&ramflux_storage::BackupMedia::state_key(
+                    &saved.message_id,
+                    saved.index,
+                    &saved.media
+                )?)?
+                .is_none(),
+            "last-owner deletion must erase the cached file key and reference"
+        );
+        Ok(())
+    })
+    .await?
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn attachment_cached_completion_obeys_durable_sender_revocation()
--> Result<(), Box<dyn std::error::Error>> {
-    Box::pin(assert_cached_deletion_is_final(Deletion::SenderRevocation)).await
+-> crate::client::native_test_support::TestResult {
+    crate::client::native_test_support::watchdog::within(async {
+        use crate::attachment_send::contract_fixture::{BODY, Fixture as Current};
+        let mut f = Current::new().await?;
+        f.cache()?;
+        let saved = f.saved()?.ok_or("cached media")?;
+        let segment = saved.segment_key(0)?;
+        let handle = f.ready("before-deletion").await?;
+        let read = f.read(&handle).await?;
+        assert_eq!(
+            ramflux_protocol::decode_base64url(read["bytes"].as_str().ok_or("bytes")?)?,
+            BODY,
+            "media must be readable before the fence"
+        );
+        f.delete(true).await?;
+        let error = f.read(&handle).await.err().ok_or("open handle bypassed deletion")?;
+        assert_eq!(
+            crate::attachment_send::contract_fixture::code(error.as_ref()),
+            Some("attachment_deleted"),
+            "a handle opened before deletion must obey the durable fence"
+        );
+        f.reopen()?;
+        let reads = f.reads();
+        let error = f.begin("after-deletion").await.err().ok_or("cached media resurrected")?;
+        assert_eq!(
+            crate::attachment_send::contract_fixture::code(error.as_ref()),
+            Some("attachment_deleted"),
+            "a reopened import must refuse the durable local/author fence"
+        );
+        assert_eq!(f.reads(), reads, "a durable fence must refuse before relay I/O");
+        assert!(
+            f.account
+                .client
+                .account_db()?
+                .backup_media_state::<serde_json::Value>(&segment)?
+                .is_none(),
+            "last-owner deletion must erase cached encrypted segments"
+        );
+        assert!(
+            f.account
+                .client
+                .account_db()?
+                .backup_media_state::<serde_json::Value>(&ramflux_storage::BackupMedia::state_key(
+                    &saved.message_id,
+                    saved.index,
+                    &saved.media
+                )?)?
+                .is_none(),
+            "last-owner deletion must erase the cached file key and reference"
+        );
+        Ok(())
+    })
+    .await?
 }
 
 #[tokio::test]
@@ -651,35 +668,39 @@ async fn attachment_valid_grant_completes_remaining_cached_acks()
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn attachment_deleted_and_unverified_causes_keep_one_warning_each()
--> Result<(), Box<dyn std::error::Error>> {
-    for deleted in [true, false] {
-        let mut f = Fixture::new().await?;
-        if deleted {
-            stage_chunks(&f)?;
-            assert!(f.client.try_import_cached_attachment(&f.reference)?.is_some());
-            f.client.tombstone_object("remote-object")?;
+-> crate::client::native_test_support::TestResult {
+    crate::client::native_test_support::watchdog::within(async {
+        use crate::attachment_send::contract_fixture::Fixture as Current;
+        for deleted in [true, false] {
+            let mut f = Current::new().await?;
+            f.cache()?;
+            if deleted {
+                f.delete(false).await?;
+            } else {
+                f.corrupt()?;
+            }
+            let (capture, lines) = crate::client::attachment_diagnostics::capture_for_test();
+            let result = f.ready("warn-current-cause").with_subscriber(capture).await;
+            assert!(result.is_err(), "deleted or unverified bytes cannot become available");
+            let lines = lines.lock().map_err(|_| "capture lock")?;
+            let warnings =
+                lines.iter().filter(|line| line.starts_with("WARN ")).collect::<Vec<_>>();
+            assert_eq!(
+                warnings.len(),
+                1,
+                "each actual current import refusal must emit one diagnostic warning: {lines:?}"
+            );
+            let cause = if deleted { "attachment_deleted" } else { "seal_failed" };
+            assert!(
+                warnings.first().ok_or("warning")?.contains(cause),
+                "warning must identify the local refusal category"
+            );
         }
-        let (capture, lines) = crate::client::attachment_diagnostics::capture_for_test();
-        let receipt = f
-            .client
-            .fetch_received_with(
-                "remote-object",
-                "warn-local-cause",
-                FETCH_TIMEOUT,
-                async |_, _| Ok(()),
-            )
-            .with_subscriber(capture)
-            .await?;
-        assert_eq!(receipt["transfer_state"], "failed");
-        let lines = lines.lock().map_err(|_| "capture lock")?;
-        let warnings = lines.iter().filter(|line| line.starts_with("WARN ")).collect::<Vec<_>>();
-        assert_eq!(warnings.len(), 1, "each local failure must have one warning: {lines:?}");
-        let cause = if deleted { "attachment_deleted" } else { "attachment_content_unverified" };
-        assert!(warnings[0].contains(cause));
-    }
-    Ok(())
+        Ok(())
+    })
+    .await?
 }
 
 // Mutation: stop normalizing placeholder identity conflicts at the attachment boundary.

@@ -343,8 +343,8 @@ mod tests {
                 device_id: "device".into(),
                 device_epoch: 1,
             },
-            encrypted_key: vec![4; 32],
-            format: 1,
+            encrypted_key: Vec::new(),
+            format: 2,
             grant_id: vec![6; 32],
             read_capability: b"capability".to_vec(),
         }];

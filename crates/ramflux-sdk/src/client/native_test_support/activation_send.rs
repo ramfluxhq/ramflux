@@ -493,8 +493,8 @@ pub(crate) mod tests {
                 device_id: own.device_id().into(),
                 device_epoch: 1,
             },
-            encrypted_key: vec![7; 48],
-            format: 1,
+            encrypted_key: Vec::new(),
+            format: 2,
             grant_id: vec![6; 32],
             read_capability: b"capability".to_vec(),
         }];

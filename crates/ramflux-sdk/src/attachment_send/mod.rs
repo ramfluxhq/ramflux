@@ -103,3 +103,6 @@ pub(crate) const CONFIG_ID: &str = "large_attachments";
 pub(crate) fn enabled_value(value: Option<&serde_json::Value>) -> bool {
     value.and_then(|row| row.get("enabled")).and_then(serde_json::Value::as_bool).unwrap_or(false)
 }
+
+#[cfg(test)]
+pub(crate) mod contract_fixture;
