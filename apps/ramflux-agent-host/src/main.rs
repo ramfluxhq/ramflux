@@ -33,6 +33,18 @@ async fn main() -> std::process::ExitCode {
     }
 }
 async fn run() -> ramflux_agent_host::Result<()> {
+    use tracing_subscriber::prelude::*;
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(std::io::stderr)
+                .with_ansi(false)
+                .with_filter(tracing_subscriber::filter::filter_fn(|metadata| {
+                    metadata.target() == "ramflux_agent_host::bridge::delivery"
+                })),
+        )
+        .try_init()
+        .map_err(|_| Error::Config)?;
     let args = Args::parse();
     let config = Config::load(&args.config)?;
     if args.supervised && args.provisioning_bundle.is_some() {

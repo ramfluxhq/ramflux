@@ -184,6 +184,7 @@ async fn prepare_incoming(
         || matches!(method, "tool.event" | "attachment.refused"))
         && journal.snapshot()?.closed(params).unwrap_or(false);
     if late {
+        super::unsolicited::log_frame(method, params, "duplicate", "other");
         let code = (method == "reply.attachment").then_some(-32602);
         write(writer, &wire::answer(&frame.id, code)).await?;
         diagnostics.answered(&frame.id);
@@ -249,6 +250,9 @@ async fn session(
                     Ok(wire::ReadFrame::Oversized(frame)) => {
                         let params = json!({"conversation_id":frame.params.conversation_id,"turn_id":frame.params.turn_id});
                         diagnostics.received(&frame.id, &params);
+                        if super::unsolicited::handles(&frame.method) {
+                            super::unsolicited::log_frame(&frame.method, &params, "refused", "other");
+                        }
                         attach::refuse_oversized(journal, &frame)?;
                         let code = (frame.method == "reply.attachment").then_some(-32602);
                         write(&mut writer, &wire::answer(&frame.id, code)).await?;
@@ -408,12 +412,14 @@ async fn incoming(
                 | "attachment.refused"
         )
     {
+        super::unsolicited::log_unknown(journal, method, params);
         journal.refuse_reply(params)?;
         return answer(writer, id, diagnostics).await;
     }
     if method.starts_with("reply.")
         && !matches!(method, "reply.text" | "reply.surface" | "reply.typing" | "reply.task_update")
     {
+        super::unsolicited::log_unknown(journal, method, params);
         journal.refuse_reply(params)?;
         return answer(writer, id, diagnostics).await;
     }
@@ -427,6 +433,7 @@ async fn incoming(
         }
         Err(Error::Storage) => return Err(Error::Storage),
         Err(_) => {
+            super::unsolicited::log_unknown(journal, method, params);
             if method != "approval.resolved" {
                 journal.refuse_reply(params)?;
             }
