@@ -552,27 +552,12 @@ async fn content_conflict_case() -> Result<(), SdkError> {
 
 #[tokio::test(flavor = "current_thread")]
 async fn active_routed_requires_live_session() -> Result<(), SdkError> {
-    let mut harness = open()?;
-    let target = harness.account.target_delivery_id.clone();
-    let source = runtime_tests::account(
-        &harness.root.path().join("source"),
-        "source",
-        None,
-        Arc::new(AtomicBool::new(false)),
-    )?;
-    let manifest =
-        crate::client::identity_authority::test_support::public_manifest(&source.client)?;
-    harness.account.client.persist_identity_directory(&manifest)?;
-    let mut entry = prepared_from(&target, &routed_payload(), "source", "device-source");
-    entry.entry.envelope.ext.ext.insert(
-        "source_root_commitment".into(),
-        serde_json::Value::String(manifest.principal_commitment),
-    );
-    entry.entry.envelope.signed.signature = ramflux_crypto::sign_canonical_bytes_with_device_branch(
-        &ramflux_protocol::envelope_sender_signed_bytes(&entry.entry.envelope)?,
-        source.client.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?,
-    );
-    crate::client::routed::decode(&entry.entry.envelope)?;
+    let mut harness = open_real().await?;
+    let entry = real_entry(&harness)?;
+    // A genuine MLS input must reach the live-session gate; retired bytes are refused earlier.
+    harness.account.engine = None;
+    harness.account.gateway_config.tcp_gateway_addr = None;
+    assert!(harness.account.connection.is_none(), "the fixture has no managed live session");
     let refused = drive(&mut harness.account, entry, || 1).await;
     let error = refused.as_ref().err();
     assert!(

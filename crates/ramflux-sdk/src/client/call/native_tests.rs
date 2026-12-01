@@ -347,13 +347,16 @@ async fn native_call_invite_crosses_sealed_receive_and_replays_without_reringing
         )?;
         let invite = outgoing.pending.first().ok_or("test: invite missing")?;
         let (entry, _) = signed_control(&alice, &bob, invite)?;
-        let opened = bob.client.open_routed(&entry, &bob.config.device_id)?;
+        let (routing, body) = bob
+            .client
+            .preview_inbound_route(&entry, &bob.config.device_id)?
+            .ok_or("test: typed Call receive preview missing")?;
         assert_eq!(
-            opened.routing.kind,
+            routing.kind,
             crate::client::routed::Kind::Control,
             "the generated Call must retain the producer's control route",
         );
-        assert!(is_call_body(&opened.body), "the decrypted Inner must carry the typed Call");
+        assert!(is_call_body(&body), "the decrypted Inner must carry the typed Call");
         bob.receive(entry.envelope.clone(), 1).await?;
         let received = bob.client.voice_calls.get(&id).ok_or("test: received call missing")?;
         assert_eq!(received.row.state, "incoming_ringing");
