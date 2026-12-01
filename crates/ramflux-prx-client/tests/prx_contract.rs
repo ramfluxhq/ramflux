@@ -3,7 +3,7 @@
 
 //! Contract tests against a real `prx daemon` built at the pinned commit.
 //!
-//! Ignored by default. Run with `RAMFLUX_PRX_BIN=<path to prx built at 439a72e02de1283863f272b37af2bb237fdedadd>` and
+//! Ignored by default. Run with `RAMFLUX_PRX_BIN=<path to prx built at c0d30542255bed3b9bb4f0216a5d4b063bb7c206>` and
 //! `cargo test -p ramflux-prx-client --test prx_contract -- --ignored --test-threads=1`.
 //! Every daemon gets a fresh config dir on a free loopback port and is stopped and removed
 //! at the end. The bearer token and the pairing code are never printed.
@@ -39,7 +39,7 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 /// The commit the binary must report (`GET /api/capabilities` `commit`).
-const PIN: &str = "439a72e02de1283863f272b37af2bb237fdedadd";
+const PIN: &str = "c0d30542255bed3b9bb4f0216a5d4b063bb7c206";
 /// Overall deadline of one contract test.
 const TEST_DEADLINE: Duration = Duration::from_secs(600);
 /// Deadline of one wait (readiness, pairing code, hot reload).
