@@ -236,7 +236,6 @@ crates/ramflux-sdk/src/client/identity_authority/directory.rs | apply_record_ret
 crates/ramflux-sdk/src/client/identity_authority/mod.rs | observe_device_manifest_json | 1 | D | admitted-before-persist; stored row is not an ingress decoder
 crates/ramflux-sdk/src/client/identity_authority/verify.rs | verify_root_bound_prekey | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/client/native_test_support/peer_control_send.rs | send_frame | 1 | E | excluded=test-only scripted gateway fixture decodes locally produced frames; never an ingress admission
-crates/ramflux-sdk/src/client/native_test_support/sibling_erasure.rs | authored_full | 1 | D | admitted-before-persist; test-support conversion of an in-memory value, not an ingress decoder
 crates/ramflux-sdk/src/client/object.rs | download_object_from_relay_via_gateway | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/client/object/relay_transport.rs | ack_dm_attachment_chunk_via_relay_quic | 1 | D | admitted-before-persist; stored row is not an ingress decoder
 crates/ramflux-sdk/src/client/object/relay_transport.rs | ack_object_chunk_via_relay_quic | 1 | D | admitted-before-persist; stored row is not an ingress decoder
@@ -397,3 +396,10 @@ crates/ramflux-sdk/src/c_abi/v2/media.rs | bind_open | 1 | E | excluded=completi
 crates/ramflux-sdk/src/c_abi/v2/diag.rs | ramflux_v2_diag_init | 1 | E | excluded=local host diagnostics config, size-capped, no message Envelope/Ack/Nack ingress; only registered keys survive
 crates/ramflux-sdk/src/c_abi/v2/diag.rs | ramflux_v2_diag_init | 2 | E | excluded=typed projection of the already-sanitized local diagnostics config; no message Envelope/Ack/Nack ingress
 crates/ramflux-sdk/src/c_abi/v2/diag.rs | ramflux_v2_diag_write | 1 | E | excluded=local host diagnostics record, size-capped and validated against the field registry; no message Envelope/Ack/Nack ingress
+crates/ramflux-sdk/src/custody/gateway_mls_fixture.rs | answer | 1 | E | excluded=native MLS gateway test fixture; outside the signed-envelope closure
+crates/ramflux-sdk/src/custody/gateway_mls_fixture.rs | answer | 2 | E | excluded=native MLS gateway test fixture; outside the signed-envelope closure
+crates/ramflux-sdk/src/custody/gateway_mls_fixture.rs | answer | 3 | E | excluded=native MLS gateway test fixture; outside the signed-envelope closure
+crates/ramflux-sdk/src/custody/gateway_mls_fixture.rs | answer | 4 | E | excluded=native MLS gateway test fixture; outside the signed-envelope closure
+crates/ramflux-sdk/src/custody/gateway_mls_fixture.rs | answer | 5 | E | excluded=native MLS gateway test fixture; outside the signed-envelope closure
+crates/ramflux-sdk/src/custody/gateway_mls_fixture.rs | answer | 6 | E | excluded=native MLS gateway test fixture; outside the signed-envelope closure
+crates/ramflux-sdk/src/custody/gateway_mls_fixture.rs | send_frame | 1 | E | excluded=native MLS gateway test fixture; outside the signed-envelope closure
