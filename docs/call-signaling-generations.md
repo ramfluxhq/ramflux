@@ -63,3 +63,9 @@ Each trickle publication pass examines at most 32 queued candidates, including
 candidates rejected by the shape validator. Rejected input cannot extend one
 actor pass by avoiding the counter. Remaining candidates stay queued for the
 next admitted pass; validation and signed-control ordering are unchanged.
+
+At most 32 unsent local ICE controls may wait in the call's pending signaling
+queue. When that budget is full, publication leaves candidates in the bounded
+transport queue without advancing the control sequence. Successful delivery
+frees pending slots for a later pass. SDP, restart and terminal controls retain
+their existing admission and retry behavior; this budget does not discard them.

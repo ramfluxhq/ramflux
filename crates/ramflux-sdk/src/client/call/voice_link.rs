@@ -346,8 +346,13 @@ fn queue_local_candidates(account: &mut LocalBusAccountState, id: &str) -> Resul
     // Idle passes have no completion snapshot of their own. Validate before
     // draining any candidate or advancing the signed control sequence.
     current.validate(&account.client, id)?;
+    let mut pending = call
+        .pending
+        .iter()
+        .filter(|control| matches!(control.body, ramflux_protocol::CallAction::Ice { .. }))
+        .count();
     let mut examined = 0_usize;
-    while examined < CANDIDATE_CAP {
+    while examined < CANDIDATE_CAP && pending < CANDIDATE_CAP {
         let Some(candidate) = current.transport().take_local_candidate().map_err(map_error)? else {
             break;
         };
@@ -365,6 +370,7 @@ fn queue_local_candidates(account: &mut LocalBusAccountState, id: &str) -> Resul
         }
         let control = call.control(action, now_unix_timestamp())?;
         call.pending.push(control);
+        pending = pending.saturating_add(1);
     }
     Ok(())
 }
