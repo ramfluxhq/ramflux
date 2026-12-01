@@ -194,6 +194,41 @@ impl RamfluxClient {
         }
         Ok(db.contact_request_inbound_capacity(&buckets, root, now)?)
     }
+    /// Whether a stranger's DM Welcome may install its group now, before any consent.
+    ///
+    /// A contact request travels inside the sender's MLS group, so the device that decides
+    /// consent has to hold that group to read the request at all. Membership grants nothing:
+    /// direct traffic from an unconsented root stays deferred and every request is still
+    /// admitted or refused by the contact rules. Only the account's primary device joins early
+    /// (siblings wait for the primary's consent), a fenced, blocked or declined root never
+    /// does, and the join is charged against bounded per-root and per-account buckets.
+    ///
+    /// # Errors
+    /// Returns an error when the account state cannot be read or the bucket cannot be charged.
+    pub(crate) fn admit_stranger_welcome(&self, peer: &str) -> Result<bool, SdkError> {
+        let Some(born) = self.born_v3_account.as_deref() else { return Ok(false) };
+        if born.record().body.master_certificate.body.primary_device_ref.device_id
+            != born.local_device_id()?
+        {
+            return Ok(false);
+        }
+        if self.friend_rejection_reason(peer)?.is_some() {
+            return Ok(false);
+        }
+        let db = self.account_db()?;
+        let now = now_unix_timestamp();
+        if db.contact_request_fence(peer, now)?.is_some()
+            || db.contact_request(peer, "inbound")?.is_some_and(|row| {
+                matches!(row.state.as_str(), "blocked" | "declined")
+            })
+            || !self.contact_admission_capacity(Some(peer), now)?
+        {
+            return Ok(false);
+        }
+        Ok(db.charge_contact_request(&format!("welcome:{peer}"), 4, 3600, now)?
+            && db.charge_contact_request("welcome-account", 64, 3600, now)?)
+    }
+
     pub(crate) fn contact_route_gate(
         &self,
         entry: &GatewayInboxEntry,

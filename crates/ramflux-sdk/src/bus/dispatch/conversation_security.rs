@@ -682,6 +682,7 @@ fn join_welcome(
                 if !from_own
                     && !client.friend_link_peer_is_accepted(peer)?
                     && client.contact_request_policy()?.as_str() != "auto_accept"
+                    && !client.admit_stranger_welcome(peer)?
                 {
                     return Err(SdkError::NetworkingPending);
                 }
