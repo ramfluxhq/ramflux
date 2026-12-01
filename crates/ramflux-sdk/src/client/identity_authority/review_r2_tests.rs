@@ -34,84 +34,54 @@ fn concurrent_own_registration_proposals_rebase_on_the_nodes_accepted_fork() -> 
 #[test]
 fn expired_proof_keeps_durable_device_authority_but_new_registration_still_requires_freshness()
 -> TestResult {
-    let owner = Actor::new("alice", "one", 191, 192, 1)?;
-    let sibling = Actor::new("alice", "two", 191, 193, 1)?;
-    let stolen = Actor::new("alice", "stolen", 191, 194, 1)?;
-    let peer = Actor::new("bob", "bob", 201, 202, 1)?;
-    let mut manifest = owner.manifest()?;
-    manifest.devices.extend(sibling.manifest()?.devices);
-    manifest.devices.extend(stolen.manifest()?.devices);
-    sign_set(&owner, &mut manifest, 1)?;
-    observe(&peer.client, &manifest)?;
-    let now = now_unix_timestamp();
-    let old = manifest.devices.iter_mut().find(|d| d.device_id == "two").ok_or("sibling")?;
-    old.legacy_proof_mut()?.issued_at = now - 7200;
-    old.legacy_proof_mut()?.expires_at = now - 3601;
-    old.legacy_proof_mut()?.signature = ramflux_crypto::sign_canonical_bytes_with_seed(
-        &ramflux_crypto::branch_proof_signing_bytes(old.legacy_proof()?)?,
-        owner.client.identity_root.as_ref().ok_or("root")?.signing_key.to_bytes(),
+    use crate::client::native_test_support::Fixture;
+    let owner = Fixture::blocking("authority-freshness", "one")?;
+    let mut peer = Fixture::blocking("authority-freshness-peer", "primary")?;
+    let now = crate::custody::network_now()?;
+    let native = native_fixture::layers(&owner, &[(&owner, now, now + 1)])?;
+    let manifest = SdkDeviceManifestResponse::from_native(native)?;
+    peer.client.persist_observed_identity_directory_now(&manifest)?;
+    let identity = owner.client.owned_device_identity()?;
+    let authority = peer
+        .client
+        .current_custody_authority(identity.root_commitment(), now + 2)?
+        .ok_or("durable authority")?;
+    let devices =
+        super::super::verified_roster::VerifiedLayerRoster::from_verified(authority.clone())
+            .media_devices(now + 2);
+    assert_eq!(
+        devices.first().ok_or("device")?.layer,
+        0,
+        "an expired declaration cannot advertise availability"
     );
-    let mut entries = manifest.signed_device_set.as_ref().ok_or("set")?.devices.clone();
-    let target = entries.iter_mut().find(|d| d.device_id == "stolen").ok_or("target")?;
-    target.status = DeviceSetStatus::Revoked;
-    target.revoked_at = Some(now);
-    let record = ramflux_crypto::sign_device_set(
-        owner.client.identity_root.as_ref().ok_or("root")?,
-        ramflux_crypto::DeviceSetSigningInput {
-            principal_kind: PrincipalKind::Human,
-            device_set_epoch: 2,
-            devices: entries,
-        },
-    )?;
-    manifest.signed_device_set = Some(record.clone());
-    manifest.devices.retain(|d| d.device_id != "stolen");
-    observe(&peer.client, &manifest)?;
-    assert_eq!(peer.client.observed_device_set(&manifest.principal_commitment)?, Some(record));
     assert!(
-        peer.client
-            .device_identity(&ramflux_protocol::qualified_device_id(
-                &manifest.principal_commitment,
-                "stolen"
-            )?)
-            .and_then(|identity| peer
-                .client
-                .require_cached_root_authority(HeadUse::NewAuthorization, &identity))
-            .is_err()
+        !authority.revoked_ids().contains("one"),
+        "expired availability is not durable revocation"
     );
-    peer.client
-        .device_identity(&ramflux_protocol::qualified_device_id(
-            &manifest.principal_commitment,
-            "two",
-        )?)
-        .and_then(|identity| {
-            peer.client.require_cached_root_authority(HeadUse::NewAuthorization, &identity)
-        })?;
-    peer.client.require_current_device_authorization(
-        &peer.client.device_identity_for_root(&manifest.principal_commitment, "two")?,
+    let native = manifest.custody.as_ref().ok_or("native")?;
+    authority.authorize(
+        &native.devices.first().ok_or("advertisement")?.device_ref,
+        "message",
+        now + 2,
     )?;
+    native_fixture::reopen(&mut peer)?;
+    peer.client.persist_identity_directory(&manifest)?;
+    assert!(
+        matches!(
+            peer.client.require_current_device_authorization(&identity),
+            Err(SdkError::FreshHeadRequired { .. })
+        ),
+        "restored evidence cannot grant a new authorization without a fresh network observation"
+    );
+    peer.client.persist_observed_identity_directory_now(&manifest)?;
+    peer.client.require_current_device_authorization(&identity)?;
     peer.client.verify_root_bound_prekey(
-        &peer.client.device_identity_for_root(&manifest.principal_commitment, "two")?,
-        &sibling
-            .client
-            .load_x3dh_private_state(&sibling.client.local_device_identity("two")?)?
-            .bundle,
+        &identity,
+        &owner.client.load_x3dh_private_state(&identity)?.bundle,
     )?;
-    let owner_key = &owner.client.identity_root.as_ref().ok_or("root")?.signing_key.verifying_key();
-    let proof =
-        manifest.devices.iter().find(|d| d.device_id == "two").ok_or("proof")?.legacy_proof()?;
-    assert!(
-        ramflux_crypto::verify_root_bound_branch_proof(
-            owner_key,
-            proof,
-            proof.key_binding.as_ref().ok_or("binding")?,
-            "ramflux-node",
-            "device.delivery.bind",
-            now
-        )
-        .is_err()
-    );
     Ok(())
 }
+
 #[test]
 fn own_proof_refresh_is_due_at_half_the_proof_lifetime() -> TestResult {
     let owner = Actor::new("alice", "one", 211, 212, 1)?;
@@ -125,90 +95,82 @@ fn own_proof_refresh_is_due_at_half_the_proof_lifetime() -> TestResult {
 
 #[test]
 fn another_roots_equal_device_name_and_tombstone_leave_bobs_keys_and_pair_intact() -> TestResult {
-    let alice = Actor::new("alice", "alice", 21, 22, 1)?;
-    let bob = Actor::new("bob", "shared", 31, 32, 1)?;
-    let mallory = Actor::new("mallory", "shared", 41, 42, 1)?;
-    let b = bob.manifest()?;
-    let mut m = mallory.manifest()?;
-    observe(&alice.client, &b)?;
-    let bob_ref = ramflux_protocol::qualified_device_id(&b.principal_commitment, "shared")?;
-    let mallory_ref = ramflux_protocol::qualified_device_id(&m.principal_commitment, "shared")?;
-    let local = alice.client.local_device_identity("alice")?;
-    let bob_device = alice.client.device_identity(&bob_ref)?;
-    let pair = ramflux_crypto::DmSession::initiator(
-        [1; 32],
-        dm_device_id_hash("alice"),
-        dm_device_id_hash("shared"),
-        [2; 32],
-    )?;
-    alice.client.persist_pair(&local, &bob_device, &[3; 32], &pair)?;
-    observe(&alice.client, &m)?;
-    assert!(alice.client.account_db()?.client_record("device", "shared").is_err());
-    assert_eq!(
-        alice.client.account_db()?.client_record("device", &bob_ref)?.ok_or("bob row")?["principal_id"],
-        "bob"
-    );
-    let mut entries = m.signed_device_set.as_ref().ok_or("set")?.devices.clone();
-    entries[0].status = DeviceSetStatus::Revoked;
-    entries[0].revoked_at = Some(now_unix_timestamp());
-    m.signed_device_set = Some(ramflux_crypto::sign_device_set(
-        mallory.client.identity_root.as_ref().ok_or("root")?,
-        ramflux_crypto::DeviceSetSigningInput {
-            principal_kind: PrincipalKind::Human,
-            device_set_epoch: 2,
-            devices: entries,
-        },
-    )?);
-    m.devices.clear();
-    observe(&alice.client, &m)?;
-    alice.client.device_identity(&bob_ref).and_then(|identity| {
-        alice.client.require_cached_root_authority(HeadUse::NewAuthorization, &identity)
-    })?;
+    use crate::client::native_test_support::Fixture;
+    let alice = Fixture::blocking("authority-isolation", "primary")?;
+    let bob = Fixture::blocking("authority-bob", "shared")?;
+    let mallory = Fixture::blocking("authority-mallory", "shared")?;
+    alice.client.persist_observed_identity_directory_now(&bob.manifest)?;
+    alice.client.persist_observed_identity_directory_now(&mallory.manifest)?;
+    let bob_ref = bob.client.owned_device_identity()?;
+    let mallory_ref = mallory.client.owned_device_identity()?;
+    let before = alice.client.trusted_device(HeadUse::NewAuthorization, &bob_ref)?;
+    let pair = native_fixture::pair(&alice, &bob)?;
+    let private =
+        alice.client.account_db()?.load_actor_state::<serde_json::Value>(&pair)?.ok_or("pair")?;
+    alice
+        .client
+        .persist_observed_identity_directory_now(&native_fixture::revoke(&mallory, "shared")?)?;
     assert!(
-        alice
-            .client
-            .device_identity(&mallory_ref)
-            .and_then(|identity| alice
-                .client
-                .require_cached_root_authority(HeadUse::NewAuthorization, &identity))
-            .is_err()
+        alice.client.account_db()?.client_record("device", "shared").is_err(),
+        "an ambiguous bare device name must not select another root"
     );
     assert_eq!(
-        alice.client.active_pair(&local, &bob_device)?.ok_or("bob pair")?.0.session_id,
-        pair.session_id
+        alice.client.trusted_device(HeadUse::NewAuthorization, &bob_ref)?,
+        before,
+        "foreign-root revocation must leave Bob's exact verified keys intact"
+    );
+    assert_eq!(
+        alice.client.account_db()?.load_actor_state::<serde_json::Value>(&pair)?,
+        Some(private),
+        "foreign-root revocation must preserve Bob's private pair byte-for-byte"
     );
     assert_ne!(
-        RamfluxClient::pair_key(&local, &bob_device)?,
-        RamfluxClient::pair_key(&local, &alice.client.device_identity(&mallory_ref)?)?
+        RamfluxClient::pair_key(&alice.client.owned_device_identity()?, &bob_ref)?,
+        RamfluxClient::pair_key(&alice.client.owned_device_identity()?, &mallory_ref)?,
+        "pair namespaces must be root-qualified"
     );
     assert_eq!(
-        alice.client.account_db()?.load_actor_state::<bool>(
-            &RamfluxClient::device_revocation_key(&alice.client.device_identity(&mallory_ref)?)
-        )?,
-        Some(true)
+        alice
+            .client
+            .account_db()?
+            .load_actor_state::<bool>(&RamfluxClient::device_revocation_key(&mallory_ref))?,
+        Some(true),
+        "Mallory's signed tombstone must persist"
     );
     assert_eq!(
-        alice.client.account_db()?.load_actor_state::<bool>(
-            &RamfluxClient::device_revocation_key(&alice.client.device_identity(&bob_ref)?)
-        )?,
-        None
+        alice
+            .client
+            .account_db()?
+            .load_actor_state::<bool>(&RamfluxClient::device_revocation_key(&bob_ref))?,
+        None,
+        "Mallory's tombstone cannot revoke Bob"
+    );
+    assert!(
+        alice.client.require_current_device_authorization(&mallory_ref).is_err(),
+        "revoked native branch must stay refused"
     );
     let addressed = GatewayDirectMessage {
-        conversation_id: "thread".into(),
-        message_id: "test".into(),
-        envelope_id: "test".into(),
-        source_principal_id: "alice".into(),
-        sender_id: "alice".into(),
+        conversation_id: "authority-contract".into(),
+        message_id: "addressed".into(),
+        envelope_id: "addressed".into(),
+        source_principal_id: alice.manifest.principal_id.clone(),
+        sender_id: "primary".into(),
         recipient_device_id: Some("shared".into()),
-        recipient_principal_commitment: Some(b.principal_commitment),
-        target_delivery_id: "shared".into(),
+        recipient_principal_commitment: Some(bob_ref.root_commitment().into()),
+        target_delivery_id: bob_ref.storage_key().into(),
         encrypted_body: Vec::new(),
         created_at: now_unix_timestamp(),
         ttl: 300,
     };
+    let (selected, _, _) = alice.client.send_pair_session_from_url(
+        &alice.client.owned_device_identity()?,
+        &addressed,
+        None,
+    )?;
     assert_eq!(
-        alice.client.send_pair_session_from_url(&local, &addressed, None)?.0.session_id,
-        pair.session_id
+        format!("dm-pair/session/{}", selected.session_id),
+        pair,
+        "addressed routing must retain Bob's pair despite the same raw device name"
     );
     Ok(())
 }

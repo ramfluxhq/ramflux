@@ -97,88 +97,68 @@ fn enroll(
         node.device_manifest(&set.principal_commitment).ok_or("manifest")?,
     )?)?)
 }
-#[test]
-fn real_node_enrollment_device_add_signed_revoke_and_restart_reject_rollback() -> TestResult {
-    let first = Actor::new("alice", "alice-one", 11, 12, 1)?;
-    let second = Actor::new("alice", "alice-two", 11, 13, 1)?;
-    let mut peer = Actor::new("bob", "bob", 21, 22, 1)?;
-    let mut node = ramflux_node_core::IdentityRegistry::new();
-    let initial = enroll(&mut node, &first, None)?;
-    observe(&peer.client, &initial)?;
-    let added = enroll(&mut node, &second, Some(&initial))?;
-    observe(&peer.client, &added)?;
-    assert_eq!(added.signed_device_set.as_ref().ok_or("set")?.devices.len(), 2);
-    let pair = ramflux_crypto::DmSession::initiator(
-        [1; 32],
-        dm_device_id_hash("bob"),
-        dm_device_id_hash("alice-two"),
-        [2; 32],
-    )?;
-    let reference =
-        ramflux_protocol::qualified_device_id(&added.principal_commitment, "alice-two")?;
-    peer.client.persist_pair(
-        &peer.client.local_device_identity("bob")?,
-        &peer.client.device_identity(&reference)?,
-        &[3; 32],
-        &pair,
-    )?;
-    let mut entries = added.signed_device_set.as_ref().ok_or("set")?.devices.clone();
-    let entry = entries.iter_mut().find(|e| e.device_id == "alice-two").ok_or("device")?;
-    entry.status = DeviceSetStatus::Revoked;
-    entry.revoked_at = Some(now_unix_timestamp());
-    let record = ramflux_crypto::sign_device_set_with_profile(
-        first.client.identity_root.as_ref().ok_or("root")?,
-        ramflux_crypto::DeviceSetSigningInput {
-            principal_kind: PrincipalKind::Human,
-            device_set_epoch: 3,
-            devices: entries,
-        },
-        added.signed_device_set.as_ref().ok_or("set")?.profile.as_deref().cloned(),
-    )?;
-    node.publish_signed_device_set(&ramflux_node_core::DeviceSetPublishRequest {
-        root_public_key: initial.root_public_key.clone(),
-        record: record.clone(),
-    })?;
-    let revoked: SdkDeviceManifestResponse = serde_json::from_value(serde_json::to_value(
-        node.device_manifest(&initial.principal_commitment).ok_or("manifest")?,
-    )?)?;
-    observe(&peer.client, &revoked)?;
-    assert!(
-        !peer
+#[tokio::test(flavor = "current_thread")]
+async fn real_node_enrollment_device_add_signed_revoke_and_restart_reject_rollback() -> TestResult {
+    crate::client::native_test_support::watchdog::within(async {
+        use crate::client::native_test_support::Fixture;
+        let mut first = Fixture::new("authority-enroll").await?;
+        let initial = first.manifest.clone();
+        let second = first.enroll_sibling("authority-second", "second").await?;
+        let mut peer = Fixture::new("authority-peer").await?;
+        peer.client.persist_observed_identity_directory_now(&initial)?;
+        peer.client.persist_observed_identity_directory_now(&first.manifest)?;
+        let added = first.manifest.clone();
+        assert_eq!(
+            added.custody.as_ref().ok_or("native")?.publication.record.body.devices.len(),
+            2,
+            "native enrollment must retain both certified devices"
+        );
+        let private = native_fixture::pair(&peer, &second)?;
+        let reference = second.client.owned_device_identity()?;
+        let revoked = native_fixture::revoke(&first, "second")?;
+        peer.client.persist_observed_identity_directory_now(&revoked)?;
+        assert!(
+            !peer.client.account_db()?.actor_state_exists(&private)?,
+            "revocation must retire the affected private pair"
+        );
+        assert!(
+            peer.client.require_current_device_authorization(&reference).is_err(),
+            "revoked sibling cannot authorize new work"
+        );
+        native_fixture::reopen(&mut peer)?;
+        let current = peer
             .client
-            .account_db()?
-            .pair_peer_devices(&peer.client.local_device_identity("bob")?)?
-            .iter()
-            .any(|d| d == &reference)
-    );
-    assert!(
-        peer.client
-            .device_identity(&reference)
-            .and_then(|identity| peer
-                .client
-                .require_cached_root_authority(HeadUse::NewAuthorization, &identity))
-            .is_err()
-    );
-    peer.reopen()?;
-    assert_eq!(peer.client.observed_device_set(&initial.principal_commitment)?, Some(record));
-    assert!(observe(&peer.client, &added).is_err());
-    assert!(
-        peer.client
-            .device_identity(&reference)
-            .and_then(|identity| peer
-                .client
-                .require_cached_root_authority(HeadUse::NewAuthorization, &identity))
-            .is_err()
-    );
-    assert!(
-        peer.client
-            .account_db()?
-            .journal_after(0, 128)?
-            .iter()
-            .any(|e| e.topic == "safety.changed")
-    );
-    Ok(())
+            .current_custody_authority(
+                &initial.principal_commitment,
+                crate::custody::network_now()?,
+            )?
+            .ok_or("retained head")?;
+        assert_eq!(
+            current.envelope(),
+            &revoked.custody.as_ref().ok_or("native")?.publication.record,
+            "the signed revocation head must survive account reopen"
+        );
+        assert!(
+            peer.client.persist_identity_directory(&added).is_err(),
+            "restart must not admit an older native head"
+        );
+        assert!(
+            peer.client.require_current_device_authorization(&reference).is_err(),
+            "rollback cannot resurrect the revoked device"
+        );
+        assert!(
+            peer.client
+                .account_db()?
+                .journal_after(0, 128)?
+                .iter()
+                .any(|e| e.topic == "safety.changed"),
+            "authority changes must remain visible to the safety read model"
+        );
+        Ok(())
+    })
+    .await?
 }
+
 #[test]
 fn substituted_branch_or_agreement_key_and_real_v1_proof_never_enter_the_cache() -> TestResult {
     let owner = Actor::new("alice", "alice", 31, 32, 1)?;
@@ -215,49 +195,64 @@ fn substituted_branch_or_agreement_key_and_real_v1_proof_never_enter_the_cache()
     );
     Ok(())
 }
-#[test]
-fn newer_root_authorized_rotation_retires_pairs_and_preserves_friend() -> TestResult {
-    let owner = Actor::new("alice", "alice", 51, 52, 1)?;
-    let replacement = Actor::new("alice", "alice", 51, 53, 2)?;
-    let peer = Actor::new("bob", "bob", 61, 62, 1)?;
-    let original = owner.manifest()?;
-    observe(&peer.client, &original)?;
-    peer.client.establish_friend_link("friend", "bob", "alice")?;
-    let reference = ramflux_protocol::qualified_device_id(&original.principal_commitment, "alice")?;
-    let pair = ramflux_crypto::DmSession::initiator(
-        [1; 32],
-        dm_device_id_hash("bob"),
-        dm_device_id_hash("alice"),
-        [2; 32],
-    )?;
-    peer.client.persist_pair(
-        &peer.client.local_device_identity("bob")?,
-        &peer.client.device_identity(&reference)?,
-        &[3; 32],
-        &pair,
-    )?;
-    let mut rotated = replacement.manifest()?;
-    sign_set(&replacement, &mut rotated, 2)?;
-    observe(&peer.client, &rotated)?;
-    assert!(
-        !peer
-            .client
-            .account_db()?
-            .pair_peer_devices(&peer.client.local_device_identity("bob")?)?
-            .iter()
-            .any(|d| d == &reference)
-    );
-    assert!(peer.client.friend_link_peer_is_accepted("alice")?);
-    assert!(observe(&peer.client, &original).is_err());
-    let mut conflict = original.clone();
-    sign_set(&owner, &mut conflict, 2)?;
-    assert!(observe(&peer.client, &conflict).is_err());
-    assert_eq!(
-        peer.client.observed_device_set(&original.principal_commitment)?,
-        rotated.signed_device_set
-    );
-    Ok(())
+#[tokio::test(flavor = "current_thread")]
+async fn newer_root_authorized_rotation_retires_pairs_and_preserves_friend() -> TestResult {
+    crate::client::native_test_support::watchdog::within(async {
+        use crate::client::native_test_support::Fixture;
+        let mut owner = Fixture::new("authority-rotate").await?;
+        let target = owner.enroll_sibling("authority-rotate-secondary", "secondary").await?;
+        let peer = Fixture::blocking("authority-rotate-peer", "primary")?;
+        peer.client.persist_observed_identity_directory_now(&owner.manifest)?;
+        peer.client.establish_friend_link(
+            "friend",
+            &peer.manifest.principal_commitment,
+            &owner.manifest.principal_commitment,
+        )?;
+        let private = native_fixture::pair(&peer, &target)?;
+        let rotated = native_fixture::rotate(&owner, &target)?;
+        peer.client.persist_observed_identity_directory_now(&rotated)?;
+        assert!(
+            !peer.client.account_db()?.actor_state_exists(&private)?,
+            "new native device keys must retire the old private pair"
+        );
+        assert!(
+            peer.client.friend_link_peer_is_accepted(&owner.manifest.principal_commitment)?,
+            "key rotation must preserve accepted friend identity"
+        );
+        assert!(
+            peer.client.persist_identity_directory(&owner.manifest).is_err(),
+            "old head must not roll back native rotation"
+        );
+        assert_eq!(
+            peer.client
+                .current_custody_authority(
+                    &owner.manifest.principal_commitment,
+                    crate::custody::network_now()?
+                )?
+                .ok_or("head")?
+                .envelope(),
+            &rotated.custody.as_ref().ok_or("native")?.publication.record,
+            "rotation head must remain pinned"
+        );
+        let conflict = native_fixture::rotate(&owner, &target)?;
+        assert!(
+            peer.client.persist_identity_directory(&conflict).is_err(),
+            "different primary-signed record at the same epoch must be fenced"
+        );
+        assert!(
+            peer.client
+                .current_custody_authority(
+                    &owner.manifest.principal_commitment,
+                    crate::custody::network_now()?
+                )
+                .is_err(),
+            "equivocation must leave a durable fence"
+        );
+        Ok(())
+    })
+    .await?
 }
+
 #[test]
 fn migration_requires_independent_root_binding_for_every_legacy_device_and_reuses_pending_proposal()
 -> TestResult {
@@ -371,3 +366,6 @@ mod proof_lifetime;
 
 #[path = "profile_tests.rs"]
 mod profile;
+
+#[path = "native_fixture.rs"]
+mod native_fixture;
