@@ -1089,8 +1089,9 @@ impl LocalBusConfig {
         self.media_ownership
     }
 
-    /// Attach a loopback PRX client. Both the URL and the token file are required.
+    /// Attach a loopback PRX client and its explicitly selected workspace.
     /// The URL must be `http://127.0.0.1` or `http://[::1]`, and the token file mode must be `0600`.
+    /// The desktop bridge workspace must exist; its location is independent of the token file.
     ///
     /// # Errors
     /// Returns `PrxCall("prx_rejected")` when the URL or the token file is refused. Nothing is sent.
@@ -1098,6 +1099,7 @@ impl LocalBusConfig {
         mut self,
         base_url: &str,
         token_file: &std::path::Path,
+        workspace: &std::path::Path,
     ) -> Result<Self, crate::SdkError> {
         let settings = ramflux_prx_client::ClientConfig::new(base_url, token_file);
         let client = ramflux_prx_client::PrxClient::new(&settings)
@@ -1107,8 +1109,10 @@ impl LocalBusConfig {
         #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
         {
             self.agent_host =
-                Some(crate::prx_host::participant::Settings::bridge(token_file, client)?);
+                Some(crate::prx_host::participant::Settings::bridge(workspace, client)?);
         }
+        #[cfg(not(all(unix, not(any(target_os = "android", target_os = "ios")))))]
+        let _ = workspace;
         Ok(self)
     }
 

@@ -79,11 +79,11 @@ impl Supervisor {
                 let mut settings = match existing {
                     Some(settings) => settings,
                     None => crate::prx_host::participant::Settings::bridge(
-                        &directory.join("owner.token"),
+                        &directory.join("workspace"),
                         std::sync::Arc::clone(&client),
                     )?,
                 };
-                settings.attach(&directory.join("owner.token"), std::sync::Arc::clone(&client))?;
+                settings.attach(&directory.join("workspace"), std::sync::Arc::clone(&client))?;
                 self.config.prx.send_replace(Some(client));
                 *self.agent_host_settings.borrow_mut() = Some(settings);
                 self.agent_hosts.borrow_mut().resume();

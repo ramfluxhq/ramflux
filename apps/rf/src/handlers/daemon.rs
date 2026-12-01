@@ -19,29 +19,36 @@ pub(crate) async fn handle_daemon(socket: PathBuf, command: DaemonCommand) -> Re
             #[cfg(feature = "itest-memory-vault")]
             let itest_vault_path =
                 start.itest_memory_vault.then(|| start.data_root.join("itest-memory-vault.json"));
-            if start.prx_base_url.is_some() != start.prx_token_file.is_some() {
-                return Err(RfError::Message(
-                    "--prx-base-url and --prx-token-file are set together".into(),
-                ));
-            }
-            if start.prx_state_dir.is_some()
-                && (start.prx_base_url.is_some() || start.prx_token_file.is_some())
+            let external_prx = start.prx_base_url.is_some()
+                || start.prx_token_file.is_some()
+                || start.prx_workspace.is_some();
+            if external_prx
+                && !(start.prx_base_url.is_some()
+                    && start.prx_token_file.is_some()
+                    && start.prx_workspace.is_some())
             {
                 return Err(RfError::Message(
-                    "--prx-state-dir is not combined with --prx-base-url".into(),
+                    "--prx-base-url, --prx-token-file and --prx-workspace are set together".into(),
+                ));
+            }
+            if start.prx_state_dir.is_some() && external_prx {
+                return Err(RfError::Message(
+                    "--prx-state-dir is not combined with external PRX options".into(),
                 ));
             }
             let mut config = LocalBusConfig::new(socket, start.data_root);
             // Environment provisioning is a CLI concern; native clients pass their own pin.
             config.username_directory = ramflux_sdk::username_directory::configured_center().ok();
-            if let (Some(url), Some(path)) = (&start.prx_base_url, &start.prx_token_file) {
-                config = config.with_prx(url, path)?;
+            if let (Some(url), Some(path), Some(workspace)) =
+                (&start.prx_base_url, &start.prx_token_file, &start.prx_workspace)
+            {
+                config = config.with_prx(url, path, workspace)?;
             }
             if let Some(dir) = &start.prx_state_dir {
                 #[cfg(unix)]
                 {
                     let (url, path) = crate::prx::adopt(dir).await?;
-                    config = config.with_prx(&url, &path)?;
+                    config = config.with_prx(&url, &path, &dir.join("workspace"))?;
                 }
                 #[cfg(not(unix))]
                 {
