@@ -58,3 +58,8 @@ transport, account worker, canonical group, selected peer and endpoint authority
 before removing a local candidate or advancing the signed control sequence.
 A held or inactive call does not enqueue trickle controls. Ordinary MLS epoch
 updates in the same group remain admissible under the unchanged signaling round.
+
+Each trickle publication pass examines at most 32 queued candidates, including
+candidates rejected by the shape validator. Rejected input cannot extend one
+actor pass by avoiding the counter. Remaining candidates stay queued for the
+next admitted pass; validation and signed-control ordering are unchanged.

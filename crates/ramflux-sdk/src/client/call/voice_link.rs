@@ -346,11 +346,13 @@ fn queue_local_candidates(account: &mut LocalBusAccountState, id: &str) -> Resul
     // Idle passes have no completion snapshot of their own. Validate before
     // draining any candidate or advancing the signed control sequence.
     current.validate(&account.client, id)?;
-    let mut queued = 0_usize;
-    while queued < CANDIDATE_CAP {
+    let mut examined = 0_usize;
+    while examined < CANDIDATE_CAP {
         let Some(candidate) = current.transport().take_local_candidate().map_err(map_error)? else {
             break;
         };
+        // Invalid candidates also consume this actor pass's bounded work.
+        examined = examined.saturating_add(1);
         let Some(call) = account.client.voice_calls.get_mut(id) else { break };
         let action = ramflux_protocol::CallAction::Ice {
             generation: call.signaling_generation,
@@ -363,7 +365,6 @@ fn queue_local_candidates(account: &mut LocalBusAccountState, id: &str) -> Resul
         }
         let control = call.control(action, now_unix_timestamp())?;
         call.pending.push(control);
-        queued = queued.saturating_add(1);
     }
     Ok(())
 }
