@@ -63,6 +63,7 @@ pub(super) fn emit_welcome_state(
     parked: usize,
 ) -> Result<(), SdkError> {
     let id = ramflux_crypto::blake3_256_base64url("ramflux.mls.welcome-state.v1", peer.as_bytes());
+    tracing::debug!(state, parked, "conversation welcome_state event");
     store_event(
         client,
         WELCOME_STATE_EVENT,
