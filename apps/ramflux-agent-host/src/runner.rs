@@ -110,10 +110,11 @@ impl<E: EngineProvider> AgentHost<E> {
         self.owner_account.as_deref()
     }
 
-    /// Cancels every stored PRX run by its session and run id.
+    /// Cancels provider work for every stored active conversation.
     ///
-    /// A locked account makes the next `start` return [`Error::IdentityLost`] before
-    /// `account.locked` is applied, so the process exit calls this as well.
+    /// The HTTP provider cancels its stored run ids; the bridge retires local turns
+    /// and their queued output. A locked/revoked identity calls this on process exit.
+    /// A local account awaiting open instead reconnects without cancelling work.
     ///
     /// # Errors
     /// Returns a provider or checkpoint error. A remote cancel that cannot be confirmed is not an error.
