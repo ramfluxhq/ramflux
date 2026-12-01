@@ -1714,13 +1714,15 @@ async fn compat_ack_lag_reset_case() -> Case {
     let _ = db
         .activate_receive_ledger(ReceiveMigrate { target: &target, incarnation: "compat-local" })?;
     db.mark_receive_incarnation_unverified_for_test(&target)?;
+    // Complete the empty startup drain before injecting a lost ACK. The startup
+    // helper requires a successful Connected pass; the next pass tests ACK loss.
+    let mut runtime =
+        start_runtime_default_on(&mut fixture).await.map_err(|e| format!("Compat connect: {e}"))?;
     {
         let mut gateway = fixture.gateway.lock().map_err(|_| "gateway")?;
         gateway.compat_ack_loss = Some(0);
     }
     fill_sealed(&mut fixture, 1, 1).await?;
-    let mut runtime =
-        start_runtime_default_on(&mut fixture).await.map_err(|e| format!("Compat connect: {e}"))?;
     let handle = account_of(&runtime)?.connection.clone().ok_or("handle")?;
     assert!(handle.session_is_push(), "advertised push is echoed");
     // ACK transport loss can surface as an error or a committed Uncertain result.

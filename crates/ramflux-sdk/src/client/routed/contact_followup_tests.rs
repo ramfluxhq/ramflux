@@ -403,17 +403,11 @@ async fn declining_a_crossed_request_preserves_the_pending_outbound_acceptance_b
         .collect::<Result<Vec<_>, _>>()?;
     // Order the authenticated typed controls, without a plaintext routing discriminator.
     outbound.sort_by_key(|(request, _)| *request);
+    // Sorting is inspection, not preparation for multiple future commits. Each
+    // actual receive must prepare against the snapshot left by its predecessor.
+    receiver.pending_routed_opens.borrow_mut().clear();
     for (_, frame) in outbound {
-        match deliver(&mut state, "alice", &frame).await {
-            Err(SdkError::NetworkingPending) => {
-                // Sorting previews can overlap. The first committed receive invalidates a
-                // later preparation; redrive against the committed MLS snapshot once.
-                deliver(&mut state, "alice", &frame).await?;
-            }
-            result => {
-                result?;
-            }
-        }
+        deliver(&mut state, "alice", &frame).await?;
     }
     flush(&mut state, "alice").await?;
     let responses = frames(&directory)?;
