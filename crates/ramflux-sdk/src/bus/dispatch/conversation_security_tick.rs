@@ -7,7 +7,14 @@
 //! the receive-side steps here: reconcile and catch-up. It sends no commit, no Update and no
 //! Add until the friend link is accepted.
 
-use super::*;
+use super::{
+    CommitOutcome, ConvStore, DEVICE_ADD_PREFIX, DeviceAdd, DeviceAdder, FetchOutcome,
+    LocalBusAccountState, RamfluxClient, ReconcileOutcome, Scope, SdkError, UpdateContext,
+    clear_custody, custody_changed, doomed_old, drain_pin_sync, evict_forgotten, fan_welcome,
+    fetch_packages, hex, json, lifecycle, local_scope_lost, mark_daily, member_json, membership,
+    note_error, now_u64, now_unix_timestamp, open_kv, order, quiet, reestablish_known_scope,
+    scope_of_row, scopes, store_event, store_fork,
+};
 
 pub(super) async fn tick_scopes(
     account: &mut LocalBusAccountState,
@@ -26,7 +33,8 @@ pub(super) async fn tick_scopes(
         let Some(scope) = scope_of_row(row) else { continue };
         let quiet = quiet::is_quiet(&account.client, row)?;
         // One scope's refusal (rate limit, orderer error, fork) never stops the others.
-        if let Err(error) = tick_scope(account, engine, &scope, quiet, daily, now, context).await {
+        let step = ScopeTick { scope: &scope, quiet, daily, now, context };
+        if let Err(error) = tick_scope(account, engine, &step).await {
             skipped = true;
             if order::is_not_yet_available(&error) {
                 tracing::debug!("MLS scope tick skipped one scope: orderer not yet available");
@@ -44,16 +52,21 @@ pub(super) async fn tick_scopes(
     Ok(())
 }
 
-/// One scope of the tick. `quiet` stops after the receive-side reconcile and catch-up.
-async fn tick_scope(
-    account: &mut LocalBusAccountState,
-    engine: &mut impl crate::gateway::access::GatewaySessionAccess,
-    scope: &Scope,
+/// Inputs of one scope of the tick. `quiet` stops after the receive-side reconcile and catch-up.
+struct ScopeTick<'a> {
+    scope: &'a Scope,
     quiet: bool,
     daily: bool,
     now: u64,
     context: UpdateContext,
+}
+
+async fn tick_scope(
+    account: &mut LocalBusAccountState,
+    engine: &mut impl crate::gateway::access::GatewaySessionAccess,
+    step: &ScopeTick<'_>,
 ) -> Result<(), SdkError> {
+    let ScopeTick { scope, quiet, daily, now, context } = *step;
     if local_scope_lost(&account.client, scope)? {
         if !quiet {
             reestablish_known_scope(&account.client, engine, scope).await?;
