@@ -10,7 +10,9 @@ use std::{
     time::{Duration, Instant},
 };
 const HEADER_LIMIT: usize = 16 * 1024;
-/// Prevalidated mutual-TLS identity and independent server trust roots.
+/// Prevalidated TLS client configuration: a mutual-TLS identity for mesh calls, or no client
+/// certificate for anonymous first-use calls (`dm-order`, authenticated by the body signature),
+/// with independent server trust roots either way.
 #[derive(Clone)]
 pub struct BoundedHttpTls {
     config: Arc<rustls::ClientConfig>,

@@ -3,7 +3,8 @@
 
 //! Mesh routes of the MLS DM track (MLS-SPEC 3.1, 3.5): `dm_order` calls and the key package
 //! store. The gateway authenticated the device before it calls; a pinned peer reaches
-//! `dm_order` only through its own federation service, which verified the peer signature.
+//! `dm_order` only through its own federation service, which verified the source node's Ed25519
+//! signature (domain `FEDERATION_DM_ORDER_V1`) on the anonymous-TLS call.
 use ramflux_node_core::{
     DM_ORDER_FORWARD_PATH, DM_ORDER_INBOUND_PATH, DM_ORDER_ROUTER_PATH, DmCaller, DmOrderCall,
     DmOrderForward, DmOrderInbound, DmOrderOp, DmOrderReply, DmRefusal, DmSubmit, DmSubmitFlag,

@@ -236,9 +236,12 @@ pub struct FederatedEnvelopeForwardResponse {
 
 /// `POST /federation/v1/dm-order`: one `dm_order` operation forwarded to the orderer.
 ///
-/// Signed like [`FederatedEnvelopeForwardRequest`] under `FEDERATION_DM_ORDER_V1`. There is no
-/// replay window: a replayed `submit` fails the exact-epoch CAS or the fresh-id check, and
-/// replayed `since` / `status` are reads. The orderer accepts the call from any pinned peer.
+/// Sent as an anonymous-TLS call (the sender verifies the receiver by its pinned CA, no client
+/// certificate). Authenticated by the source node's Ed25519 signature over the canonical object
+/// under `FEDERATION_DM_ORDER_V1`; an unknown source is pinned on first use under the shared
+/// inbound budgets, and the call is refused after 600 s. There is no replay window: a replayed
+/// `submit` fails the exact-epoch CAS or the fresh-id check, and replayed `since` / `status` are
+/// reads.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct FederatedDmOrderRequest {
     pub version: u8,
