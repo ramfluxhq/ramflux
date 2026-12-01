@@ -21,6 +21,7 @@ pub(crate) async fn owned_pair_with_vault(
     human: &str,
     agent: &str,
 ) -> TestResult<(RamfluxClient, RamfluxClient, Arc<TestVault>)> {
+    crate::mls::init_process_crypto()?;
     std::fs::create_dir_all(root)?;
     let now = crate::custody::network_now()?;
     let vault = Arc::new(TestVault::default());

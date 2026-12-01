@@ -35,6 +35,7 @@ impl Fixture {
         let source = Native::with_principal("owner-account", "owner-device", "owner").await?;
         source.accept_peer(&authority)?;
         authority.accept_peer(&source)?;
+        crate::client::mls_test_fixture::ensure_dm(&source.client, &authority.client, 0)?;
         let mut donor = RamfluxClient::new();
         let object = donor.put_encrypted_object("remote-object", b"received attachment")?;
         let key = donor.object_store.object_key(&object.object_id)?;

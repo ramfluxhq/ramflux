@@ -44,7 +44,7 @@ const SOURCES: &[(&str, &str, [usize; 4])] = &[
             env!("CARGO_MANIFEST_DIR"),
             "/src/bus/dispatch/call_driver/background.rs"
         )),
-        [1, 0, 0, 0],
+        [0, 0, 0, 0],
     ),
     (
         "bus/dispatch/surface_own_tests.rs",
@@ -127,7 +127,7 @@ const SOURCES: &[(&str, &str, [usize; 4])] = &[
             env!("CARGO_MANIFEST_DIR"),
             "/src/client/identity_authority/proof_lifetime_tests.rs"
         )),
-        [5, 0, 0, 0],
+        [2, 0, 0, 0],
     ),
     (
         "client/identity_authority/review_r2_tests.rs",
@@ -135,7 +135,7 @@ const SOURCES: &[(&str, &str, [usize; 4])] = &[
             env!("CARGO_MANIFEST_DIR"),
             "/src/client/identity_authority/review_r2_tests.rs"
         )),
-        [0, 4, 0, 0],
+        [2, 0, 0, 0],
     ),
     (
         "client/identity_authority/tests.rs",
@@ -143,7 +143,7 @@ const SOURCES: &[(&str, &str, [usize; 4])] = &[
             env!("CARGO_MANIFEST_DIR"),
             "/src/client/identity_authority/tests.rs"
         )),
-        [0, 2, 0, 0],
+        [0, 0, 0, 0],
     ),
     (
         "client/identity_authority/verify.rs",
