@@ -174,7 +174,7 @@ impl Fixture {
                 &self.conversation,
                 &self.message,
                 "local",
-                "current-media-delete",
+                &ramflux_protocol::encode_base64url(ramflux_crypto::random_32()?),
             )?;
         }
         Ok(())

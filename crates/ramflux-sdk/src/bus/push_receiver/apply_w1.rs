@@ -94,14 +94,25 @@ pub(crate) async fn apply_page(
     account: &mut LocalBusAccountState,
     turn: &ReceiveTurn,
     handle_generation: &dyn Fn() -> u64,
-    prepared: ReceiveEntry,
+    mut prepared: ReceiveEntry,
     source: PreparedSource,
     mut backpressure: Box<Backpressure>,
 ) -> Result<ReceiveApplied, SdkError> {
     let mut turn = turn.clone();
     turn.compat = account.bound_session_mode().is_some_and(|mode| !mode.is_push());
     refresh_cursor(account.client.account_db()?, &mut turn)?;
-    let source = match source.map(|prepared| *prepared).transpose() {
+    let mut source = source.map(|prepared| *prepared).transpose();
+    if source.is_err() {
+        // Preparation happens before W0. Failure settlement needs the same
+        // staged receipt as ordinary W1; it cannot cover an unstaged sequence.
+        let opened = admit_open(account, &mut turn, handle_generation(), &mut prepared)?;
+        if !opened.cover || opened.retained {
+            // A covered or retained input is owned by its durable receipt. The
+            // captured error described the network copy, so re-prepare locally.
+            source = Ok(None);
+        }
+    }
+    let source = match source {
         Ok(source) => source,
         Err(error) if crate::bus::contact_backpressure::deferred(&prepared.entry, &error) => {
             hold_contact_capacity(account, &turn, handle_generation, &prepared, &mut backpressure)?;

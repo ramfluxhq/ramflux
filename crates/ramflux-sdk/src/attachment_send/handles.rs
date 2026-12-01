@@ -34,6 +34,11 @@ use super::plane::Plane;
 use super::scheduler;
 use super::store::Store;
 
+#[path = "import_completion.rs"]
+mod completion;
+#[path = "import_diagnostics.rs"]
+mod diagnostics;
+
 pub(crate) const TOMBSTONE: &str = "attachment-tombstone";
 const BINDING: &str = "attachment-import";
 pub(crate) const RETIREMENT: &str = "attachment-retirement";
@@ -64,6 +69,7 @@ struct Job {
     failed: Mutex<Option<&'static str>>,
     cancelled: AtomicBool,
     finished: AtomicBool,
+    refusal_reported: AtomicBool,
     meter: budget::Meter,
     privacy: Mutex<Option<ramflux_storage::PrivacyResourceRegistration>>,
 }
@@ -108,6 +114,13 @@ pub(crate) async fn begin(
     account: &mut crate::bus::state::LocalBusAccountState,
     request: &LocalBusFrame,
 ) -> Result<LocalBusDispatchResult, SdkError> {
+    diagnostics::observe(None, begin_inner(account, request).await)
+}
+
+async fn begin_inner(
+    account: &mut crate::bus::state::LocalBusAccountState,
+    request: &LocalBusFrame,
+) -> Result<LocalBusDispatchResult, SdkError> {
     let mut body: BeginBody = serde_json::from_value(request.body.clone())?;
     let scope = normalize(&mut body)?;
     if let Some(scope) = &scope {
@@ -117,12 +130,15 @@ pub(crate) async fn begin(
     super::retire::barrier(&account.client, &body.message_id)?;
     let now = bus::unix_now()?;
     reap(now);
-    if let Some(existing) = bound(&account.client, &body)?
-        && let Ok(view) = resume_existing(&id, &existing, &body)
-    {
-        let job = lookup(&existing, &id)?;
-        gate(&account.client, &job)?;
-        return Ok(view);
+    if let Some(existing) = bound(&account.client, &body)? {
+        if let Some(result) = completion::replay(account, &existing, Some(&body)).await? {
+            return Ok(local_bus_ok(result));
+        }
+        if let Ok(view) = resume_existing(&id, &existing, &body) {
+            let job = lookup(&existing, &id)?;
+            gate(&account.client, &job)?;
+            return Ok(view);
+        }
     }
     let metadata_budget = budget::memory(128 << 10)?;
     let (source, source_expires) = if let Some(scope) = &scope {
@@ -161,6 +177,7 @@ pub(crate) async fn begin(
         failed: Mutex::new(None),
         cancelled: AtomicBool::new(false),
         finished: AtomicBool::new(false),
+        refusal_reported: AtomicBool::new(false),
         meter: budget::Meter::default(),
         privacy: Mutex::new(None),
     });
@@ -172,7 +189,12 @@ pub(crate) async fn begin(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(import_id.clone(), Arc::clone(&job));
-    let task = Task { job: Arc::clone(&job), source, plane };
+    let task = Task {
+        job: Arc::clone(&job),
+        source,
+        plane,
+        dispatch: tracing::dispatcher::get_default(Clone::clone),
+    };
     if let Err(refusal) = scheduler::submit(&id, scheduler_large, move || task.run()) {
         remove(&import_id, &job);
         return Err(refusal.into());
@@ -285,16 +307,22 @@ struct Task {
     job: Arc<Job>,
     source: Source,
     plane: Option<Arc<dyn Plane>>,
+    dispatch: tracing::Dispatch,
 }
 
 impl Task {
     fn run(self) {
-        let Self { job, source, plane } = self;
+        let Self { job, source, plane, dispatch } = self;
         let result = stream(&job, &source, plane.as_deref());
         match result {
             Ok(()) => job.ready.store(true, Ordering::Release),
             Err(refusal) => {
-                fail(&job, refusal.code);
+                let code = refusal.code;
+                tracing::dispatcher::with_default(&dispatch, || {
+                    diagnostics::worker_refused(&job, &SdkError::from(refusal));
+                });
+                // A poll cannot observe the stored failure before its diagnostic is emitted.
+                fail(&job, code);
                 // A failed import never leaves bytes behind and returns what it reserved.
                 let _ = fs::remove_dir_all(&job.dir);
                 job.release();
@@ -346,6 +374,14 @@ pub(crate) async fn read(
     account: &mut crate::bus::state::LocalBusAccountState,
     request: &LocalBusFrame,
 ) -> Result<LocalBusDispatchResult, SdkError> {
+    let job = diagnostics::job(request);
+    diagnostics::observe(job.as_deref(), read_inner(account, request).await)
+}
+
+async fn read_inner(
+    account: &mut crate::bus::state::LocalBusAccountState,
+    request: &LocalBusFrame,
+) -> Result<LocalBusDispatchResult, SdkError> {
     let body: ReadBody = serde_json::from_value(request.body.clone())?;
     if body.max_bytes == 0 || body.max_bytes > CHUNK {
         return Err(Refusal::new(CODE_STREAM_OFFSET).into());
@@ -386,6 +422,14 @@ pub(crate) async fn status(
     account: &mut crate::bus::state::LocalBusAccountState,
     request: &LocalBusFrame,
 ) -> Result<LocalBusDispatchResult, SdkError> {
+    let job = diagnostics::job(request);
+    diagnostics::observe(job.as_deref(), status_inner(account, request).await)
+}
+
+async fn status_inner(
+    account: &mut crate::bus::state::LocalBusAccountState,
+    request: &LocalBusFrame,
+) -> Result<LocalBusDispatchResult, SdkError> {
     let body: IdBody = serde_json::from_value(request.body.clone())?;
     let job = lookup(&body.import_id, request_account_id(request)?)?;
     current_gate(account, &job).await?;
@@ -410,17 +454,39 @@ pub(crate) async fn finish(
     account: &mut crate::bus::state::LocalBusAccountState,
     request: &LocalBusFrame,
 ) -> Result<LocalBusDispatchResult, SdkError> {
+    let job = diagnostics::job(request);
+    diagnostics::observe(job.as_deref(), finish_inner(account, request).await)
+}
+
+async fn finish_inner(
+    account: &mut crate::bus::state::LocalBusAccountState,
+    request: &LocalBusFrame,
+) -> Result<LocalBusDispatchResult, SdkError> {
     let body: IdBody = serde_json::from_value(request.body.clone())?;
+    request_account_id(request)?;
+    if let Some(response) = completion::replay(account, &body.import_id, None).await? {
+        return Ok(local_bus_ok(response));
+    }
     let job = lookup(&body.import_id, request_account_id(request)?)?;
     current_gate(account, &job).await?;
+    ready_or_refuse(&job)?;
+    let response = completion::save(&account.client, &body.import_id, &job)?;
     job.finished.store(true, Ordering::Release);
     remove(&body.import_id, &job);
-    Ok(local_bus_ok(json!({"import_id": body.import_id, "state": "finished"})))
+    Ok(local_bus_ok(response))
 }
 
 /// # Errors
 /// Returns `not_owner` when the handle belongs to another account.
 pub(crate) fn cancel(
+    account: &mut crate::bus::state::LocalBusAccountState,
+    request: &LocalBusFrame,
+) -> Result<LocalBusDispatchResult, SdkError> {
+    let job = diagnostics::job(request);
+    diagnostics::observe(job.as_deref(), cancel_inner(account, request))
+}
+
+fn cancel_inner(
     _account: &mut crate::bus::state::LocalBusAccountState,
     request: &LocalBusFrame,
 ) -> Result<LocalBusDispatchResult, SdkError> {
@@ -742,6 +808,7 @@ pub(crate) fn test_register_job(import_id: &str, account: &str, message_id: &str
         failed: Mutex::new(None),
         cancelled: AtomicBool::new(false),
         finished: AtomicBool::new(false),
+        refusal_reported: AtomicBool::new(false),
         meter: budget::Meter::default(),
         privacy: Mutex::new(None),
     });
