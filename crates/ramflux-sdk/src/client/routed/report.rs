@@ -35,6 +35,8 @@ pub(crate) struct SealedRouted {
     pub metadata_commitment: Option<String>,
     /// Receipts, typing, presence, and call invites must not mint a message wake.
     pub suppress_wake: bool,
+    /// Exact authored Message bytes travel to the final signed envelope, only in RAM.
+    pub authored_inner: Option<Zeroizing<Vec<u8>>>,
 }
 
 impl SealedRouted {

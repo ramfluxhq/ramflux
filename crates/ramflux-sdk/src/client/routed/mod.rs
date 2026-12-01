@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 mod federated_async;
 pub(crate) use federated_async::SealForward;
 mod archive;
+mod authored_origin;
 mod auth;
 pub(crate) use auth::{PreparedInbound, verify_sender_record};
 pub(crate) mod bootstrap_sequence;
@@ -281,6 +282,9 @@ fn complete_routed_seal(
             message.ttl,
         )?,
         suppress_wake: false,
+        authored_inner: generated_transport::identified_inner(body)
+            .filter(|inner| inner.kind == 1)
+            .map(|_| zeroize::Zeroizing::new(body.to_vec())),
     };
     Ok(wake_stamp::apply(sealed, &kind, body))
 }
