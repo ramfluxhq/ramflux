@@ -261,6 +261,8 @@ async fn pairing_registry_fresh_process_helper() -> TestResult {
             sas_out: Some(Path::new(&socket).with_extension("sas")),
             action: match action.as_str() {
                 "join" => PairingAction::Join {
+                    #[cfg(feature = "itest-memory-vault")]
+                    itest_noninteractive: false,
                     display_name: "B".into(),
                     invitation_file: std::env::var("RF_PAIRING_REGISTRY_TEST_FILE")?.into(),
                     device_label: None,

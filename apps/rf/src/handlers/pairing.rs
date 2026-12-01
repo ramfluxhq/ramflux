@@ -21,6 +21,8 @@ use std::{
     path::{Path, PathBuf},
 };
 use zeroize::Zeroizing;
+#[cfg(feature = "itest-memory-vault")]
+mod itest_input;
 mod output;
 mod registry;
 mod sas;
@@ -36,6 +38,17 @@ pub(crate) async fn handle(socket: PathBuf, command: PairingCommand) -> Result<(
     handle_attended(socket, command).await.map_err(output::failure)
 }
 async fn handle_attended(socket: PathBuf, command: PairingCommand) -> Result<(), RfError> {
+    let provider: std::sync::Arc<dyn ramflux_sdk::custody::pairing::LocalCredentialProvider> =
+        std::sync::Arc::new(TerminalProvider);
+    #[cfg(feature = "itest-memory-vault")]
+    let provider =
+        if matches!(&command.action, PairingAction::Join { itest_noninteractive: true, .. }) {
+            crate::cli::require_itest_noninteractive()?;
+            std::sync::Arc::new(itest_input::StdinProvider)
+                as std::sync::Arc<dyn ramflux_sdk::custody::pairing::LocalCredentialProvider>
+        } else {
+            provider
+        };
     let prepared = sas::preflight(&command.action, command.sas_out.as_deref())?;
     let display = sas::Display {
         socket: &socket,
@@ -43,9 +56,18 @@ async fn handle_attended(socket: PathBuf, command: PairingCommand) -> Result<(),
         account: &command.account,
         prepared: std::cell::RefCell::new(prepared),
     };
-    let mut bus = PairingBusClient::connect(&socket, std::sync::Arc::new(TerminalProvider)).await?;
-    let full_status = matches!(&command.action, PairingAction::TransferStatus(_));
-    match command.action {
+    let mut bus = PairingBusClient::connect(&socket, provider).await?;
+    dispatch(&mut bus, &command.account, command.action, &display).await
+}
+
+async fn dispatch(
+    bus: &mut PairingBusClient,
+    account: &str,
+    action: PairingAction,
+    display: &sas::Display<'_>,
+) -> Result<(), RfError> {
+    let full_status = matches!(&action, PairingAction::TransferStatus(_));
+    match action {
         PairingAction::Begin {
             display_name,
             capabilities,
@@ -56,8 +78,8 @@ async fn handle_attended(socket: PathBuf, command: PairingCommand) -> Result<(),
             platform,
         } => {
             begin(
-                &mut bus,
-                &command.account,
+                bus,
+                account,
                 Begin {
                     schema: "ramflux.pairing.Begin.v2".into(),
                     version: 2,
@@ -69,18 +91,18 @@ async fn handle_attended(socket: PathBuf, command: PairingCommand) -> Result<(),
                     platform,
                 },
                 invitation_out,
-                &display,
+                display,
             )
             .await
         }
 
-        PairingAction::Join { display_name, invitation_file, device_label, platform } => {
+        PairingAction::Join { display_name, invitation_file, device_label, platform, .. } => {
             join(
-                &mut bus,
-                &command.account,
+                bus,
+                account,
                 display_name,
                 &invitation_file,
-                &display,
+                display,
                 DeviceFace { label: device_label, platform },
             )
             .await
@@ -93,9 +115,9 @@ async fn handle_attended(socket: PathBuf, command: PairingCommand) -> Result<(),
             peer_sas_attended,
         } => {
             sas::confirm(
-                &mut bus,
-                &command.account,
-                &display,
+                bus,
+                account,
+                display,
                 Confirm {
                     schema: "ramflux.pairing.Confirm.v2".into(),
                     version: 2,
@@ -110,10 +132,10 @@ async fn handle_attended(socket: PathBuf, command: PairingCommand) -> Result<(),
             .await
         }
         PairingAction::Approve { operation, transcript_hash, proposal_hash, approved } => finish(
-            &display,
+            display,
             invoke(
-                &mut bus,
-                &command.account,
+                bus,
+                account,
                 "approve",
                 &Approve {
                     schema: "ramflux.pairing.Approve.v2".into(),
@@ -128,13 +150,14 @@ async fn handle_attended(socket: PathBuf, command: PairingCommand) -> Result<(),
             .await?,
         ),
         PairingAction::Status(operation) | PairingAction::TransferStatus(operation) => {
-            status(&mut bus, &command.account, &display, operation, full_status).await
+            status(bus, account, display, operation, full_status).await
         }
         PairingAction::Cancel(operation) => {
-            cancel(&mut bus, &command.account, &display, operation, "cancel").await
+            cancel(bus, account, display, operation, "cancel").await
         }
     }
 }
+
 async fn status(
     bus: &mut PairingBusClient,
     account: &str,

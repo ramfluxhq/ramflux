@@ -82,6 +82,15 @@ const KNOWN_CODES: &[&str] = &[
     "IdempotencyConflict",
     "PayloadTooLarge",
     "FrameLimit",
+    "credential_input_refused",
+    "InvalidAccountCode",
+    "ItestNoninteractiveDisabled",
+    "pairing_tls_required",
+    "pairing_forwarded_client_invalid",
+    "pairing_request_rejected",
+    "pairing_method_not_allowed",
+    "pairing_endpoint_not_found",
+    "pairing_node_unavailable",
 ];
 /// The fixed category for a code outside the allowlist.
 const UNKNOWN: &str = "unknown";

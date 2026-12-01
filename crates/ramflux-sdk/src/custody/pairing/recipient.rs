@@ -660,7 +660,7 @@ fn wire(error: &WireError) -> SdkError {
 /// Unlock through the ordinary data-store path after a private provider returns a secret.
 ///
 /// # Errors
-/// `VaultUnavailable` on provider refusal; existing data-store errors on a wrong secret.
+/// `credential_input_refused` on provider refusal; data-store errors on a wrong secret.
 pub fn unlock_with_provider(
     client: &mut crate::RamfluxClient,
     account_id: &str,

@@ -44,6 +44,10 @@ pub(crate) enum PairingAction {
     },
     /// Join using a private invitation file; bearer tokens are never accepted in argv.
     Join {
+        /// Read one six-digit setup code from stdin (test-only); requires `RAMFLUX_ITEST_BUILD=1`.
+        #[cfg(feature = "itest-memory-vault")]
+        #[arg(long)]
+        itest_noninteractive: bool,
         #[arg(long)]
         display_name: String,
         #[arg(long)]
