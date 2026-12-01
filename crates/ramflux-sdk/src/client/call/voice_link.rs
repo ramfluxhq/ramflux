@@ -285,7 +285,7 @@ fn queue_description(
         return Err(invalid("call not live"));
     };
     let action = ramflux_protocol::CallAction::Sdp {
-        generation: call.row.media_generation,
+        generation: call.signaling_generation,
         sdp_type: description.sdp_type.clone(),
         sdp: description.sdp.clone(),
         fingerprint,
@@ -307,7 +307,7 @@ fn queue_local_candidates(account: &mut LocalBusAccountState, id: &str) -> Resul
         };
         let Some(call) = account.client.voice_calls.get_mut(id) else { break };
         let action = ramflux_protocol::CallAction::Ice {
-            generation: call.row.media_generation,
+            generation: call.signaling_generation,
             mid: candidate.mid,
             mline_index: candidate.mline_index,
             candidate: candidate.candidate,

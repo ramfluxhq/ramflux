@@ -290,9 +290,12 @@ impl RamfluxClient {
     }
     fn plan_call(&self, c: &CallControl, now: i64) -> Result<LiveCall, SdkError> {
         if let Some(old) = self.voice_calls.get(&c.call_id) {
+            let signaling_admitted = old.admits_signaling(c)?;
             let mut next = old.clone();
             next.apply(c, now)?;
-            self.voice.remember(&c.call_id, &c.body);
+            if signaling_admitted {
+                self.voice.remember(&c.call_id, &c.body);
+            }
             Ok(next)
         } else {
             if self.voice_calls.len() >= 8
