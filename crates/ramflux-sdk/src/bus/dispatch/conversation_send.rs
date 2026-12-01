@@ -134,6 +134,7 @@ pub(in crate::bus) async fn send_account(
         .ok_or_else(|| {
             invalid("conversation.send requires operation_id", "operation_id_required")
         })?;
+    replay_identity_refusal(account.client.account_db()?, operation, &request.body)?;
     let message_id = ramflux_crypto::blake3_256_base64url(
         "ramflux.conversation.send.v1",
         &ramflux_protocol::canonical_json_bytes(&(account_id, operation))?,
@@ -473,29 +474,54 @@ fn take_paused(client: &RamfluxClient, operation: &str) -> Result<bool, SdkError
     })
 }
 
+fn intent_fingerprint(body: &Value) -> Result<String, SdkError> {
+    let canonical = zeroize::Zeroizing::new(ramflux_protocol::canonical_json_bytes(body)?);
+    Ok(ramflux_crypto::blake3_256_base64url("ramflux.conversation.send.intent.v1", &canonical))
+}
+
+fn check_intent_fingerprint(saved: &str, incoming: &str, body: &Value) -> Result<(), SdkError> {
+    if saved == incoming {
+        return Ok(());
+    }
+    if prepares_present(body) {
+        return Err(
+            crate::attachment_send::Refusal::new(crate::attachment_send::CODE_DUPLICATE).into()
+        );
+    }
+    Err(crate::bindings::AdapterError::new(
+        crate::bindings::GeneratedErrorCode::InvalidArgument,
+        "operation_id reused",
+    )
+    .into())
+}
+
+/// Replay a saved identity refusal, preserving the independent send-intent fingerprint.
+/// Does not reserve, prune or refresh either journal.
+pub(in crate::bus) fn replay_identity_refusal(
+    db: &ramflux_storage::AccountDb,
+    operation: &str,
+    body: &Value,
+) -> Result<(), SdkError> {
+    let Some(contact) = crate::client::trust_pins::terminal_contact(db, operation)? else {
+        return Ok(());
+    };
+    if let Some(saved) =
+        db.load_actor_state::<send_journal::SendRecord>(&send_journal::key(operation))?
+    {
+        check_intent_fingerprint(&saved.fingerprint, &intent_fingerprint(body)?, body)?;
+    }
+    Err(crate::client::trust_pins::identity_pending(&contact))
+}
+
 fn reserve_intent(client: &RamfluxClient, operation: &str, body: &Value) -> Result<(), SdkError> {
     let key = send_journal::key(operation);
-    let canonical = zeroize::Zeroizing::new(ramflux_protocol::canonical_json_bytes(body)?);
-    let fingerprint =
-        ramflux_crypto::blake3_256_base64url("ramflux.conversation.send.intent.v1", &canonical);
+    let fingerprint = intent_fingerprint(body)?;
     let db = client.account_db()?;
     let now = now_unix_timestamp();
     db.write_transaction(|| {
         super::conversation_journal::prune(client, now)?;
         if let Some(old) = db.load_actor_state::<send_journal::SendRecord>(&key)? {
-            if old.fingerprint != fingerprint {
-                if prepares_present(body) {
-                    return Err(crate::attachment_send::Refusal::new(
-                        crate::attachment_send::CODE_DUPLICATE,
-                    )
-                    .into());
-                }
-                return Err(crate::bindings::AdapterError::new(
-                    crate::bindings::GeneratedErrorCode::InvalidArgument,
-                    "operation_id reused",
-                )
-                .into());
-            }
+            check_intent_fingerprint(&old.fingerprint, &fingerprint, body)?;
             return Ok(());
         }
         super::conversation_journal::capacity(client, "conversation-send/")?;
