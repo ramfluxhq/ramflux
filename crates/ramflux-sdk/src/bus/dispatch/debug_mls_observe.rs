@@ -194,8 +194,11 @@ fn inventory(client: &RamfluxClient) -> Result<Value, SdkError> {
     let mut groups: BTreeSet<Vec<u8>> = debug_groups(client)?.ids.into_iter().collect();
     let kv = SqlMlsKv::new(db.mls_kv());
     let store = ConvStore::new(&kv);
+    let mut scope_kinds = Vec::new();
     for key in scopes {
         let Some(row) = db.load_actor_state::<Value>(&key)? else { continue };
+        scope_kinds
+            .push(json!({"kind":row.get("kind"),"unconsented":row.get("unconsented").is_some()}));
         let id = match row.get("kind").and_then(Value::as_str) {
             Some("self") => Scope::own(&client.own_account_anchor()?).conversation_id,
             Some("dm") => {
@@ -232,7 +235,8 @@ fn inventory(client: &RamfluxClient) -> Result<Value, SdkError> {
             Err(error) => return Err(error.into()),
         }
     }
-    Ok(json!({"groups":rows}))
+    let admission_rows = db.actor_state_keys("mls-admission/")?.len();
+    Ok(json!({"groups":rows, "scope_rows":scope_kinds, "admission_rows":admission_rows}))
 }
 
 mod records {

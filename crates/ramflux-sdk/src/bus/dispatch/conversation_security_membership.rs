@@ -12,6 +12,10 @@ pub(super) async fn remove_known_revoked(
     engine: &mut impl crate::gateway::access::MlsFrameAccess,
     scope: &Scope,
 ) -> Result<(), SdkError> {
+    // No Remove commit before consent either: a quiet scope sends nothing.
+    if super::quiet::is_quiet_scope(client, scope)? {
+        return Ok(());
+    }
     let roots: Vec<_> = scope.anchors.iter().map(String::as_str).collect();
     let runtime = crate::mls::MlsRuntime::open_for(client, &roots)?;
     let store = ConvStore::new(runtime.mls().kv());

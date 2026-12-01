@@ -206,6 +206,22 @@ impl RamfluxClient {
     /// # Errors
     /// Returns an error when the account state cannot be read or the bucket cannot be charged.
     pub(crate) fn admit_stranger_welcome(&self, peer: &str) -> Result<bool, SdkError> {
+        if !self.stranger_welcome_admissible(peer)? {
+            return Ok(false);
+        }
+        let db = self.account_db()?;
+        let now = now_unix_timestamp();
+        Ok(db.charge_contact_request(&format!("welcome:{peer}"), 4, 3600, now)?
+            && db.charge_contact_request("welcome-account", 64, 3600, now)?)
+    }
+
+    /// Read-only half of [`Self::admit_stranger_welcome`]: whether a join would be admitted now
+    /// (primary device, no fence or closed request, capacity and both buckets available). A
+    /// parked Welcome is replayed when this turns true after the buckets refill.
+    ///
+    /// # Errors
+    /// Returns an error when the account state cannot be read.
+    pub(crate) fn stranger_welcome_admissible(&self, peer: &str) -> Result<bool, SdkError> {
         let Some(born) = self.born_v3_account.as_deref() else { return Ok(false) };
         if born.record().body.master_certificate.body.primary_device_ref.device_id
             != born.local_device_id()?
@@ -225,8 +241,8 @@ impl RamfluxClient {
         {
             return Ok(false);
         }
-        Ok(db.charge_contact_request(&format!("welcome:{peer}"), 4, 3600, now)?
-            && db.charge_contact_request("welcome-account", 64, 3600, now)?)
+        Ok(db.contact_request_budget_available(&format!("welcome:{peer}"), 4, now)?
+            && db.contact_request_budget_available("welcome-account", 64, now)?)
     }
 
     pub(crate) fn contact_route_gate(
@@ -273,6 +289,18 @@ impl RamfluxClient {
                 ));
             }
             self.verify_contact_control(entry, route, body)?;
+        }
+        // A stranger that holds our MLS group (joined before consent) may deliver nothing but
+        // its contact request: any other Control from an unconsented root with no pending
+        // inbound request is refused, not held.
+        let root = source.root_commitment();
+        if route.kind == Kind::Control
+            && root != self.own_account_anchor()?
+            && !self.friend_link_peer_is_accepted(root)?
+            && !self.pending_contact_root(root)?
+            && super::native::decode(body)?.is_none()
+        {
+            return Err(invalid("control from an unconsented root without a contact request"));
         }
 
         Ok(())

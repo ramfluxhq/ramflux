@@ -29,6 +29,10 @@ pub(crate) async fn reestablish_known_scope(
     engine: &mut impl crate::gateway::access::GatewaySessionAccess,
     scope: &Scope,
 ) -> Result<(), SdkError> {
+    // A scope joined before consent never re-establishes: that would commit toward a stranger.
+    if super::quiet::is_quiet_scope(client, scope)? {
+        return Err(SdkError::NetworkingPending);
+    }
     let conversation = if scope.kind == order::DmGroupKind::SelfGroup {
         format!("self:{}", ramflux_protocol::encode_base64url(&scope.conversation_id))
     } else {
@@ -125,6 +129,9 @@ async fn recover_scopes(
         client.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?.device_id.clone();
     for row in scopes(client)? {
         let Some(scope) = scope_of_row(&row) else { continue };
+        if super::quiet::is_quiet(client, &row)? {
+            continue;
+        }
         let kv = open_kv(client)?;
         if ConvStore::new(&kv).get(&scope.conversation_id)?.is_some_and(|state| state.removed) {
             continue;

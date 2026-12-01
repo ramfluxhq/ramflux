@@ -579,6 +579,29 @@ impl<'a, K: MlsKv> ConvStore<'a, K> {
         self.delete_row(CONV_GROUP_LABEL, group_id)
     }
 
+    /// Forget a scope locally without any commit: delete every group it names (current and
+    /// old), their index entries, the conversation row and a staged first commit. Returns the
+    /// deleted group ids. Used for a stranger scope whose request ended; nothing is sent.
+    ///
+    /// # Errors
+    /// Storage failure.
+    pub(crate) fn remove_scope(
+        &self,
+        mls: &Mls<K>,
+        scope_id: &[u8],
+    ) -> Result<Vec<Vec<u8>>, SdkError> {
+        let Some(state) = self.get(scope_id)? else { return Ok(Vec::new()) };
+        let ids: Vec<Vec<u8>> = std::iter::once(state.group_id.clone())
+            .chain(state.old.iter().map(|old| old.group_id.clone()))
+            .collect();
+        for id in &ids {
+            forget_group(mls, self, id)?;
+        }
+        self.delete_row(CONV_LABEL, scope_id)?;
+        self.establish_delete(scope_id)?;
+        Ok(ids)
+    }
+
     fn write_row(&self, label: &str, key: &[u8], value: Vec<u8>) -> Result<(), SdkError> {
         self.kv
             .commit_batch(
@@ -875,7 +898,7 @@ fn delete_local_group<K: MlsKv>(mls: &Mls<K>, group_id: &[u8]) -> Result<(), Sdk
     }
 }
 
-fn forget_group<K: MlsKv>(
+pub(crate) fn forget_group<K: MlsKv>(
     mls: &Mls<K>,
     store: &ConvStore<'_, K>,
     group_id: &[u8],

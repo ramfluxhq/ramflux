@@ -400,7 +400,17 @@ impl RamfluxClient {
                 }
             }
             Ok(())
-        })
+        })?;
+        if state == "declined" || state == "blocked" {
+            // Outside the decision transaction: a failed cleanup never undoes the decision.
+            if let Err(error) = crate::bus::dispatch::conversation_security::on_contact_closed(
+                self,
+                &request.contact_identity_commitment,
+            ) {
+                tracing::warn!(%error, "stranger MLS scope cleanup after a closed request deferred");
+            }
+        }
+        Ok(())
     }
     fn replicate_contact_acceptance(&self, request: &ContactRequestRecord) -> Result<(), SdkError> {
         let manifest: crate::prekey::SdkDeviceManifestResponse = self
