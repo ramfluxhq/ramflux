@@ -373,6 +373,7 @@ pub(in crate::bus) async fn seal_assigned(
         target.federation.clone(),
     )?;
     let envelope = crate::dm::gateway_envelope_from_sealed(
+        &account.client,
         &engine.sealing_config()?,
         &mut message,
         sealed,

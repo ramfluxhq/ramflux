@@ -67,6 +67,7 @@ impl RamfluxClient {
                 Some((g::outer::CANDIDATE_ENVELOPE_SCHEMA, 2)),
             )?;
             crate::dm::gateway_generated_envelope_from_sealed(
+                self,
                 &engine.sealing_config()?,
                 &mut message,
                 sealed,

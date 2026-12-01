@@ -87,8 +87,12 @@ impl RamfluxClient {
                 Route::from_inner(&inner)?,
                 material,
             )?;
-            let envelope =
-                crate::dm::gateway_generated_envelope_from_sealed(config, &mut message, sealed)?;
+            let envelope = crate::dm::gateway_generated_envelope_from_sealed(
+                self,
+                config,
+                &mut message,
+                sealed,
+            )?;
             envelopes.push((sibling.device_id, envelope));
         }
         Ok(envelopes)

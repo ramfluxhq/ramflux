@@ -66,6 +66,7 @@ impl Fixture {
                 material,
             )?;
             crate::dm::gateway_generated_envelope_from_sealed(
+                &self.client,
                 &crate::bus::connection_manager::SessionMetadata::sealing_config_for(&self.config)?,
                 &mut message,
                 sealed,

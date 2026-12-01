@@ -72,7 +72,13 @@ impl Draft {
         if self.drift_ttl {
             self.message.ttl = self.message.ttl.saturating_add(1);
         }
-        crate::dm::gateway_envelope_from_sealed(&self.config, &mut self.message, sealed, None)
+        crate::dm::gateway_envelope_from_sealed(
+            &account.client,
+            &self.config,
+            &mut self.message,
+            sealed,
+            None,
+        )
     }
 }
 pub(in crate::bus) fn own_targets(account: &LocalBusAccountState) -> Result<Vec<Target>, SdkError> {

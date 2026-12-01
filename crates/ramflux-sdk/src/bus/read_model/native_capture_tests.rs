@@ -89,6 +89,7 @@ fn seal(
             material,
         )?;
         crate::dm::gateway_generated_envelope_from_sealed(
+            &source.client,
             &crate::bus::connection_manager::SessionMetadata::sealing_config_for(&source.config)?,
             message,
             sealed,

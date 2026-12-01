@@ -71,6 +71,7 @@ pub(super) async fn seal_content_with_identity(
     let route = crate::client::routed::Route::from_inner(&inner)?;
     let sealed = Box::pin(account.client.seal_routed_as(engine, &message, &inner, route)).await?;
     let envelope = crate::dm::gateway_generated_envelope_from_sealed(
+        &account.client,
         &engine.sealing_config()?,
         &mut message,
         sealed,

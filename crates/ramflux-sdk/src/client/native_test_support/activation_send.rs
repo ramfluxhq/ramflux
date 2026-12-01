@@ -315,6 +315,7 @@ pub(crate) mod tests {
                         .map_err(|e| crate::SdkError::LocalBus(e.to_string()))?,
                 )?;
                 crate::dm::gateway_generated_envelope_from_sealed(
+                    &source.client,
                     &crate::bus::connection_manager::SessionMetadata::sealing_config_for(
                         &source.config,
                     )?,
@@ -472,6 +473,7 @@ pub(crate) mod tests {
             source.material_for(target)?,
         )?;
         let retransmitted = crate::dm::gateway_generated_envelope_from_sealed(
+            &source.client,
             &crate::bus::connection_manager::SessionMetadata::sealing_config_for(&source.config)?,
             &mut retry,
             sealed,
@@ -660,7 +662,7 @@ pub(crate) mod tests {
                 let sealed = source.client.seal_generated_routed_prepared(&crate::bus::connection_manager::SessionMetadata::sealing_config_for(&source.config)?, &outgoing,
                     &prepared.wire, Route::direct(), source.material_for(&target)
                         .map_err(|error| SdkError::LocalBus(error.to_string()))?)?;
-                crate::dm::gateway_generated_envelope_from_sealed(&crate::bus::connection_manager::SessionMetadata::sealing_config_for(&source.config)?, &mut outgoing, sealed)
+                crate::dm::gateway_generated_envelope_from_sealed(&source.client, &crate::bus::connection_manager::SessionMetadata::sealing_config_for(&source.config)?, &mut outgoing, sealed)
             })?;
             target.receive(envelope.clone(), 1).await?;
             target.receive(envelope, 1).await?;
@@ -795,6 +797,7 @@ pub(crate) mod tests {
                         .map_err(|error| SdkError::LocalBus(error.to_string()))?,
                 )?;
                 crate::dm::gateway_generated_envelope_from_sealed(
+                    &source.client,
                     &crate::bus::connection_manager::SessionMetadata::sealing_config_for(
                         &source.config,
                     )?,

@@ -138,6 +138,7 @@ impl NativeCallAccount {
             },
         )?;
         let envelope = crate::dm::gateway_generated_envelope_from_sealed(
+            source,
             &crate::SealingConfig::from_live_session(source_config)?,
             &mut message,
             sealed,
@@ -202,6 +203,7 @@ impl NativeCallAccount {
             },
         )?;
         let envelope = crate::dm::gateway_generated_envelope_from_sealed(
+            &self.client,
             &crate::SealingConfig::from_live_session(&self.config)?,
             &mut message,
             sealed,

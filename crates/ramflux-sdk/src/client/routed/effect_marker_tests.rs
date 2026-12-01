@@ -385,6 +385,7 @@ pub(super) fn generated_control_entry(
     request.target_delivery_id = receiver.config()?.target_delivery_id;
     let (mut request, sealed) = seal_native_fixture(sender, receiver, request, exact, route)?;
     let envelope = crate::dm::gateway_generated_envelope_from_sealed(
+        &sender.client,
         &crate::bus::connection_manager::SessionMetadata::sealing_config_for(&sender.config()?)?,
         &mut request,
         sealed,

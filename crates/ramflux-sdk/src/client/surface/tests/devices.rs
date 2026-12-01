@@ -87,6 +87,7 @@ pub(super) fn entry(
             SendMaterial { manifest: None, bundle: Some(bundle) },
         )?;
         crate::dm::gateway_generated_envelope_from_sealed(
+            source,
             &crate::bus::connection_manager::SessionMetadata::sealing_config_for(&config)?,
             &mut message,
             sealed,

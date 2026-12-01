@@ -624,6 +624,7 @@ async fn helper_a0_drift(alice: u8, bob: u8, id: &str) -> Result<(), SdkError> {
     let (mut message, sealed) = nested_text(&a, &b, message(id, "c"), b"drift", Route::direct())?;
     message.ttl = message.ttl.saturating_add(1);
     match gateway_envelope_from_sealed(
+        &a.client,
         &crate::bus::connection_manager::SessionMetadata::sealing_config_for(&a.config()?)?,
         &mut message,
         sealed,

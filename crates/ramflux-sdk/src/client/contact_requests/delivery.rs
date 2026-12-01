@@ -553,6 +553,7 @@ async fn send_one(
         .await?;
     // Control carrier; no Direct report payload.
     let envelope = crate::dm::gateway_generated_envelope_from_sealed(
+        client,
         &engine.sealing_config()?,
         &mut message,
         sealed,

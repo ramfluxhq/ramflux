@@ -202,6 +202,7 @@ fn generated_delivery(
     let (mut request, sealed) =
         seal_native_fixture(sender, receiver, request, &prepared.wire, Route::direct())?;
     let envelope = crate::dm::gateway_generated_envelope_from_sealed(
+        &sender.client,
         &crate::bus::connection_manager::SessionMetadata::sealing_config_for(&own)?,
         &mut request,
         sealed,

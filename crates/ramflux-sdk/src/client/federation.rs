@@ -129,6 +129,7 @@ impl RamfluxClient {
     ) -> Result<PendingForward, SdkError> {
         let _ = options.franking;
         let envelope = crate::dm::gateway_envelope_from_sealed(
+            self,
             &engine.sealing_config()?,
             message,
             sealed,

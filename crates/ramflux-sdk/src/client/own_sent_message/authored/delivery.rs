@@ -359,8 +359,12 @@ impl RamfluxClient {
                 Route::from_inner(&exact)?,
                 material,
             )?;
-            let envelope =
-                crate::dm::gateway_generated_envelope_from_sealed(config, &mut message, sealed)?;
+            let envelope = crate::dm::gateway_generated_envelope_from_sealed(
+                self,
+                config,
+                &mut message,
+                sealed,
+            )?;
             work.envelope = Some(envelope.clone());
             let (_, used) = db.actor_state_usage(PENDING)?;
             let old = db

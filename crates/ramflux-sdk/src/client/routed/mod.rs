@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 mod federated_async;
 pub(crate) use federated_async::SealForward;
 mod archive;
-mod authored_origin;
 mod auth;
+mod authored_origin;
 pub(crate) use auth::{PreparedInbound, verify_sender_record};
 pub(crate) mod bootstrap_sequence;
 mod committed;
@@ -416,6 +416,7 @@ impl RamfluxClient {
                 SealPair { local: &engine.config().device_id, remote: &recipient },
             )?;
             let envelope = crate::dm::gateway_envelope_from_sealed(
+                self,
                 &engine.sealing_config()?,
                 &mut message,
                 sealed,
