@@ -1595,7 +1595,7 @@ jobs:
         uses: actions/checkout@b9e0990d219a03df7633c93f6f005a8fecbcab22
         with:
           repository: openprx/prx
-          ref: 439a72e02de1283863f272b37af2bb237fdedadd
+          ref: ed39efe37861f717d28e5e1b5abb286c331a7219
           path: prx
           persist-credentials: false
 
@@ -1614,7 +1614,7 @@ jobs:
       - name: Build prx at the pinned commit
         working-directory: prx
         env:
-          PRX_BUILD_COMMIT: 439a72e02de1283863f272b37af2bb237fdedadd
+          PRX_BUILD_COMMIT: ed39efe37861f717d28e5e1b5abb286c331a7219
         run: cargo build --bin prx
 
       - name: Contract tests against the real daemon
