@@ -11,7 +11,7 @@ pub struct Control {
     pub operation: i32,
     #[prost(
         oneof = "control::Payload",
-        tags = "16, 17, 18, 21, 22, 23, 24, 25, 26, 27, 28, 30, 31, 32, 34, 35"
+        tags = "16, 17, 18, 21, 22, 23, 24, 25, 26, 27, 28, 30, 31, 32, 34, 36"
     )]
     pub payload: ::core::option::Option<control::Payload>,
 }
@@ -50,7 +50,7 @@ pub mod control {
         /// Tag 33 is reserved by a parked branch; own layer renewal takes the next free tag.
         #[prost(message, tag = "34")]
         OwnLayerRenewal(super::OwnLayerRenewal),
-        #[prost(message, tag = "35")]
+        #[prost(message, tag = "36")]
         OwnGroup(super::OwnGroupControl),
     }
 }

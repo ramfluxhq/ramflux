@@ -8,8 +8,12 @@
 //! that list into the peer connection. Fetch, cache and `calls.always_relay`
 //! stay in [`super::ice`].
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard};
+mod hub;
+pub(crate) use hub::VoiceHub;
+#[cfg(feature = "itest-mls-debug")]
+pub(crate) use hub::key_state::read as debug_key_state;
+use hub::{Phase, Startup};
+use std::collections::VecDeque;
 
 use ramflux_mls::CallKeying;
 use ramflux_webrtc::{CallMaterial, TransportConfig, VoiceTransport};
@@ -19,195 +23,29 @@ use crate::SdkError;
 use crate::client::RamfluxClient;
 use crate::client::call::ice::IceServers;
 use crate::client::call::state::LiveCall;
-use crate::mls::epoch_event::{self, EpochListener};
+use crate::mls::MlsRuntime;
 use crate::mls::order::{ConvStore, Scope};
-use crate::mls::{MlsRuntime, SqlMlsKv};
 use crate::prelude::*;
 use crate::time::now_unix_timestamp;
-use ramflux_mls::Mls;
 
 const SESSION_CAP: usize = 4;
 const INBOX_CAP: usize = 32;
 const CANDIDATE_CAP: usize = 32;
 const USED_CAP: usize = 4096;
 
-#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
-struct UsedSend {
-    call_id: String,
+/// The canonical conversation scope and its current group; neither field contains a key.
+#[derive(Clone, Eq, PartialEq)]
+struct KeySource {
+    scope_id: Vec<u8>,
     group_id: Vec<u8>,
-    epoch: u64,
-    leaf: u32,
-    stream: u8,
-}
-
-struct Session {
-    transport: VoiceTransport,
-    group_id: Vec<u8>,
-    epoch: u64,
-    call_id: String,
-    bump: bool,
-}
-
-struct Inner {
-    sessions: HashMap<String, Session>,
-    inbox: HashMap<String, VecDeque<ramflux_protocol::CallAction>>,
-    used: BTreeSet<UsedSend>,
-}
-
-/// Voice transports for one account. Not a process-wide table.
-pub(crate) struct VoiceHub {
-    inner: Mutex<Inner>,
-}
-
-impl VoiceHub {
-    pub(crate) fn new() -> Arc<Self> {
-        let hub = Arc::new(Self {
-            inner: Mutex::new(Inner {
-                sessions: HashMap::new(),
-                inbox: HashMap::new(),
-                used: BTreeSet::new(),
-            }),
-        });
-        let listener: Arc<dyn EpochListener> = hub.clone();
-        epoch_event::register(&listener);
-        hub
-    }
-
-    fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Remember a validated media control until the driver applies it.
-    pub(crate) fn remember(&self, call_id: &str, action: &ramflux_protocol::CallAction) {
-        if !matches!(
-            action,
-            ramflux_protocol::CallAction::Sdp { .. }
-                | ramflux_protocol::CallAction::Ice { .. }
-                | ramflux_protocol::CallAction::Restart { .. }
-        ) {
-            return;
-        }
-        let mut guard = self.lock();
-        let queue = guard.inbox.entry(call_id.to_owned()).or_default();
-        if queue.len() >= INBOX_CAP {
-            return;
-        }
-        queue.push_back(action.clone());
-    }
-
-    pub(crate) fn transport(&self, call_id: &str) -> Result<VoiceTransport, SdkError> {
-        self.lock()
-            .sessions
-            .get(call_id)
-            .map(|session| session.transport.clone())
-            .ok_or_else(|| invalid("voice transport is not open"))
-    }
-
-    pub(crate) fn take_transport(&self, call_id: &str) -> Result<VoiceTransport, SdkError> {
-        self.lock()
-            .sessions
-            .remove(call_id)
-            .map(|session| session.transport)
-            .ok_or_else(|| invalid("voice transport is not open"))
-    }
-
-    pub(crate) fn take_bumps(&self) -> Vec<String> {
-        let mut guard = self.lock();
-        let mut ids = Vec::new();
-        for session in guard.sessions.values_mut() {
-            if session.bump {
-                session.bump = false;
-                ids.push(session.call_id.clone());
-            }
-        }
-        ids
-    }
-
-    fn calls_in(&self, group_id: &[u8]) -> Vec<(String, u64)> {
-        self.lock()
-            .sessions
-            .values()
-            .filter(|session| session.group_id.as_slice() == group_id)
-            .map(|session| (session.call_id.clone(), session.epoch))
-            .collect()
-    }
-
-    fn insert(
-        &self,
-        call_id: &str,
-        transport: VoiceTransport,
-        group_id: Vec<u8>,
-        epoch: u64,
-    ) -> Result<(), SdkError> {
-        let mut guard = self.lock();
-        if guard.sessions.len() >= SESSION_CAP && !guard.sessions.contains_key(call_id) {
-            return Err(invalid("voice transport session cap"));
-        }
-        let _ = guard.sessions.insert(
-            call_id.to_owned(),
-            Session { transport, group_id, epoch, call_id: call_id.to_owned(), bump: false },
-        );
-        Ok(())
-    }
-
-    fn install_key(&self, call_id: &str, material: &CallMaterial) {
-        let mut guard = self.lock();
-        let Some(session) = guard.sessions.get_mut(call_id) else { return };
-        if session.transport.install_material(material).is_err() {
-            return;
-        }
-        session.epoch = material.epoch;
-        session.bump = true;
-    }
-}
-
-impl EpochListener for VoiceHub {
-    fn on_epoch(&self, group_id: &[u8], mls: &Mls<SqlMlsKv>) {
-        for (call_id, epoch) in self.calls_in(group_id) {
-            let Ok(keying) = mls.call_keying(group_id, &call_id) else { continue };
-            if keying.epoch == epoch {
-                continue;
-            }
-            if self.consume_send(&call_id, group_id, &keying).is_err() {
-                continue;
-            }
-            self.install_key(&call_id, &material_of(&keying));
-        }
-    }
-}
-
-impl VoiceHub {
-    fn consume_send(
-        &self,
-        call_id: &str,
-        group_id: &[u8],
-        keying: &CallKeying,
-    ) -> Result<(), SdkError> {
-        let tuple = UsedSend {
-            call_id: call_id.to_owned(),
-            group_id: group_id.to_vec(),
-            epoch: keying.epoch,
-            leaf: keying.own_leaf,
-            stream: 0,
-        };
-        let mut guard = self.lock();
-        if guard.used.contains(&tuple) {
-            return Err(refused("key_used"));
-        }
-        if guard.used.len() >= USED_CAP {
-            return Err(refused("rate_limited"));
-        }
-        let _ = guard.used.insert(tuple);
-        Ok(())
-    }
 }
 
 /// Work the driver runs outside the account lock.
 pub(crate) enum Work {
     /// Create the caller offer.
-    Offer(CallMaterial, Vec<u8>),
+    Offer(Box<Startup>),
     /// Accept the offer and build the answer.
-    Answer(CallMaterial, Vec<u8>, String),
+    Answer(Box<Startup>, String),
     /// Apply the remote answer.
     Complete(VoiceTransport, String),
     /// Apply trickle candidates and a restart.
@@ -217,9 +55,15 @@ pub(crate) enum Work {
 }
 
 /// What [`run`] produced for [`commit`].
+pub(crate) struct Started {
+    startup: Box<Startup>,
+    transport: VoiceTransport,
+    description: ramflux_webrtc::SessionDescription,
+}
+
 pub(crate) enum Done {
-    /// A local description to sign and send.
-    Description(ramflux_webrtc::SessionDescription),
+    /// A local transport and description awaiting account-writer admission.
+    Description(Box<Started>),
     /// Remote controls were applied. A restart may have a fresh offer.
     Restarted(Option<ramflux_webrtc::SessionDescription>),
     /// No description to send.
@@ -230,7 +74,7 @@ pub(crate) enum Done {
 #[must_use]
 pub(crate) fn needs_ice(work: &Work) -> bool {
     match work {
-        Work::Offer(_, _) | Work::Answer(_, _, _) => true,
+        Work::Offer(_) | Work::Answer(_, _) => true,
         Work::Remote(_, actions, _) => actions
             .iter()
             .any(|action| matches!(action, ramflux_protocol::CallAction::Restart { .. })),
@@ -255,9 +99,10 @@ pub(crate) fn direct_config() -> TransportConfig {
 
 /// Apply epoch generation bumps recorded by the merge hook.
 pub(crate) fn apply_bumps(client: &mut RamfluxClient) {
-    for id in client.voice.take_bumps() {
+    let database = client.account_db().ok().map(ramflux_storage::AccountDb::mls_kv);
+    for (id, bumps) in client.voice.reconcile(&client.voice_calls, database.as_ref()) {
         if let Some(call) = client.voice_calls.get_mut(&id) {
-            call.row.media_generation = call.row.media_generation.saturating_add(1);
+            call.row.media_generation = call.row.media_generation.saturating_add(bumps);
         }
     }
 }
@@ -272,26 +117,30 @@ pub(crate) fn prepare(account: &LocalBusAccountState, id: &str) -> Result<Work, 
         return Ok(Work::Idle);
     }
     let hub = &account.client.voice;
-    let open = hub.lock().sessions.contains_key(id);
+    let open = match hub.phase(id) {
+        Phase::Starting | Phase::Failed => return Ok(Work::Idle),
+        Phase::Active => true,
+        Phase::Absent => false,
+    };
     let caller = call.local == call.caller;
-    let mut inbox = hub.lock().inbox.remove(id).unwrap_or_default();
+    let mut inbox = hub.take_inbox(id);
     if !open && caller {
-        put_inbox(hub, id, inbox);
+        hub.put_inbox(id, inbox);
         return owned_work(&account.client, call, None);
     }
     if !open && !caller {
         if let Some(sdp) = take_sdp(&mut inbox, "offer") {
-            put_inbox(hub, id, inbox);
+            hub.put_inbox(id, inbox);
             return owned_work(&account.client, call, Some(sdp));
         }
-        put_inbox(hub, id, inbox);
+        hub.put_inbox(id, inbox);
         return Ok(Work::Idle);
     }
     if open
         && caller
         && let Some(sdp) = take_sdp(&mut inbox, "answer")
     {
-        put_inbox(hub, id, inbox);
+        hub.put_inbox(id, inbox);
         let transport = hub.transport(id)?;
         return Ok(Work::Complete(transport, sdp));
     }
@@ -313,9 +162,13 @@ pub(crate) async fn run(
     config: &TransportConfig,
 ) -> Result<Done, SdkError> {
     match work {
-        Work::Offer(material, group_id) => offer(hub, call_id, material, group_id, config).await,
-        Work::Answer(material, group_id, sdp) => {
-            answer(hub, call_id, material, group_id, &sdp, config).await
+        Work::Offer(startup) => {
+            startup.check(hub, call_id)?;
+            offer(startup, config).await
+        }
+        Work::Answer(startup, sdp) => {
+            startup.check(hub, call_id)?;
+            answer(startup, &sdp, config).await
         }
         Work::Complete(transport, sdp) => {
             transport.complete(&sdp).await.map_err(map_error)?;
@@ -338,44 +191,57 @@ pub(crate) fn commit(
     done: Done,
 ) -> Result<(), SdkError> {
     apply_bumps(&mut account.client);
-    match done {
-        Done::Description(description) | Done::Restarted(Some(description)) => {
+    let startup = match done {
+        Done::Description(started) => Some(activate(account, id, *started)?),
+        Done::Restarted(Some(description)) => {
             queue_description(account, id, &description)?;
+            None
         }
-        Done::Restarted(None) | Done::Idle => {}
-    }
+        Done::Restarted(None) | Done::Idle => None,
+    };
     queue_local_candidates(account, id)?;
     account.client.attach_voice_pump(id);
+    if let Some(startup) = startup {
+        (*startup).publish();
+    }
     Ok(())
 }
 
-async fn offer(
-    hub: &VoiceHub,
-    call_id: &str,
-    material: CallMaterial,
-    group_id: Vec<u8>,
-    config: &TransportConfig,
-) -> Result<Done, SdkError> {
-    let epoch = material.epoch;
+fn activate(
+    account: &mut LocalBusAccountState,
+    id: &str,
+    started: Started,
+) -> Result<Box<Startup>, SdkError> {
+    let Started { startup, transport, description } = started;
+    startup.check(&account.client.voice, id)?;
+    let call = account.client.voice_calls.get(id).ok_or_else(|| invalid("call not live"))?;
+    if call.media_held || call.row.state != "active" {
+        return Err(invalid("voice startup no longer admitted"));
+    }
+    let (source, keying) = load_keying(&account.client, call)?;
+    let database = account.client.account_db()?.mls_kv();
+    startup.activate(&database, &source, &keying, &transport)?;
+    apply_bumps(&mut account.client);
+    queue_description(account, id, &description)?;
+    Ok(startup)
+}
+
+async fn offer(mut startup: Box<Startup>, config: &TransportConfig) -> Result<Done, SdkError> {
     let (transport, description) =
-        VoiceTransport::offer(&material, config).await.map_err(map_error)?;
-    hub.insert(call_id, transport, group_id, epoch)?;
-    Ok(Done::Description(description))
+        VoiceTransport::offer(&startup.material, config).await.map_err(map_error)?;
+    startup.erase_setup_key();
+    Ok(Done::Description(Box::new(Started { startup, transport, description })))
 }
 
 async fn answer(
-    hub: &VoiceHub,
-    call_id: &str,
-    material: CallMaterial,
-    group_id: Vec<u8>,
+    mut startup: Box<Startup>,
     sdp: &str,
     config: &TransportConfig,
 ) -> Result<Done, SdkError> {
-    let epoch = material.epoch;
     let (transport, description) =
-        VoiceTransport::answer(&material, config, sdp).await.map_err(map_error)?;
-    hub.insert(call_id, transport, group_id, epoch)?;
-    Ok(Done::Description(description))
+        VoiceTransport::answer(&startup.material, config, sdp).await.map_err(map_error)?;
+    startup.erase_setup_key();
+    Ok(Done::Description(Box::new(Started { startup, transport, description })))
 }
 
 async fn apply_remote(
@@ -461,16 +327,22 @@ fn owned_work(
     call: &LiveCall,
     answer_sdp: Option<String>,
 ) -> Result<Work, SdkError> {
-    let (group_id, keying) = load_keying(client, call)?;
-    client.voice.consume_send(&call.row.call_id, &group_id, &keying)?;
-    let material = material_of(&keying);
+    let (source, keying) = load_keying(client, call)?;
+    let database = client.account_db()?.mls_kv();
+    let startup = client.voice.begin(&call.row.call_id, &database, source, &keying)?;
     Ok(match answer_sdp {
-        Some(sdp) => Work::Answer(material, group_id, sdp),
-        None => Work::Offer(material, group_id),
+        Some(sdp) => Work::Answer(startup, sdp),
+        None => Work::Offer(startup),
     })
 }
 
-fn load_keying(client: &RamfluxClient, call: &LiveCall) -> Result<(Vec<u8>, CallKeying), SdkError> {
+fn load_keying(
+    client: &RamfluxClient,
+    call: &LiveCall,
+) -> Result<(KeySource, CallKeying), SdkError> {
+    if client.account_db()?.in_transaction()? {
+        return Err(SdkError::InboundPending("voice startup awaits durable MLS state".into()));
+    }
     let peer = if call.local == call.caller { &call.callee } else { &call.caller };
     let own = client.own_account_anchor()?;
     let peer_anchor = crate::identity_root_public_key_commitment(&peer.root_public_key)?;
@@ -483,7 +355,7 @@ fn load_keying(client: &RamfluxClient, call: &LiveCall) -> Result<(Vec<u8>, Call
         return Err(invalid("local device was removed from the call group"));
     }
     let keying = runtime.mls().call_keying(&state.group_id, &call.row.call_id)?;
-    Ok((state.group_id.clone(), keying))
+    Ok((KeySource { scope_id: scope.conversation_id, group_id: state.group_id }, keying))
 }
 
 fn material_of(keying: &CallKeying) -> CallMaterial {
@@ -507,12 +379,6 @@ fn take_sdp(inbox: &mut VecDeque<ramflux_protocol::CallAction>, kind: &str) -> O
     };
     let _ = inbox.remove(index);
     Some(sdp)
-}
-
-fn put_inbox(hub: &VoiceHub, id: &str, inbox: VecDeque<ramflux_protocol::CallAction>) {
-    if !inbox.is_empty() {
-        let _ = hub.lock().inbox.insert(id.to_owned(), inbox);
-    }
 }
 
 fn fingerprint_of(sdp: &str) -> Result<String, SdkError> {

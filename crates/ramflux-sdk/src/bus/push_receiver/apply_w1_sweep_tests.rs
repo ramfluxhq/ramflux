@@ -984,8 +984,8 @@ async fn serve_manifest(
 
 #[tokio::test(flavor = "current_thread")]
 async fn manifest_wait_drives_real_cache_verified_fetch() -> Result<(), SdkError> {
-    // A peer-authored native message whose sender root the receiver has never fetched: the
-    // receive must resolve it through a real cache-verified directory fetch.
+    // The established MLS conversation has no cached sender authority at receive time:
+    // resolve it through a real cache-verified directory fetch.
     let (account, entry, manifest) = Box::pin(real::open_peer_authored(activate)).await?;
     let root = tempfile::tempdir().expect("tmp");
     let mut harness = Harness { root, account, real: None };

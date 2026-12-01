@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Span Brain
 
-//! Hidden `debug.mls.*` bus methods (MLS-0c). The methods are registered in the method table so
+//! Hidden `debug.mls.*` and `debug.call.key_state` bus methods. The methods are registered in the method table so
 //! the router knows them, but they are local-bus only (never in the C ABI policy) and every
 //! handler answers the typed `debug_disabled` unless the SDK is built with `itest-mls-debug`.
 //!
@@ -21,7 +21,7 @@ mod submit_barrier;
 #[cfg(feature = "itest-mls-debug")]
 pub(super) use submit_barrier::before_recovery;
 
-/// Route one `debug.mls.*` request.
+/// Route one MLS or call-key debug request.
 #[cfg_attr(not(feature = "itest-mls-debug"), allow(clippy::unused_async))]
 pub(crate) async fn dispatch(
     request: &LocalBusFrame,
@@ -36,7 +36,7 @@ pub(crate) async fn dispatch(
         let _ = (request, state);
         Err(SdkError::LocalBusRefused {
             code: "debug_disabled".to_owned(),
-            message: "debug.mls requires an itest-mls-debug build".to_owned(),
+            message: "debug methods require an itest-mls-debug build".to_owned(),
             body: Box::new(serde_json::json!({ "reason_code": "debug_disabled" })),
         })
     }
@@ -69,6 +69,25 @@ mod enabled {
         let method = request.method.clone();
         let body = request.body.clone();
         let account = local_bus_account_mut(state, &account_id)?;
+        if method == "debug.call.key_state" {
+            account.client.require_native_operation(
+                &account.client.owned_device_identity()?,
+                crate::client::identity_authority::NativeOperation::Call,
+            )?;
+            let call_id = body
+                .get("call_id")
+                .and_then(Value::as_str)
+                .filter(|id| {
+                    !id.is_empty() && id.len() <= 255 && id.is_ascii() && !id.contains('\0')
+                })
+                .ok_or_else(|| {
+                    SdkError::LocalBus("debug.call requires a valid call_id".to_owned())
+                })?;
+            return Ok(local_bus_ok(crate::client::call::voice_link::debug_key_state(
+                &account.client,
+                call_id,
+            )?));
+        }
         if method == "debug.mls.observe" {
             return Ok(local_bus_ok(super::observe::dispatch(account, &body).await?));
         }

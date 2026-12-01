@@ -13,6 +13,48 @@ enum Class {
 
 const DURABLE_INGRESS: &[(&str, Class)] = &[
     (
+        "large_group/authority.rs:admin",
+        Class::NonIngress(
+            "typed MLS-group Envelope; not a messaging envelope with delivery-mode markers",
+        ),
+    ),
+    (
+        "large_group/authority.rs:advance_authority",
+        Class::NonIngress(
+            "typed MLS-group Envelope; not a messaging envelope with delivery-mode markers",
+        ),
+    ),
+    (
+        "large_group/authority.rs:check_prefix",
+        Class::NonIngress(
+            "typed MLS-group Envelope; not a messaging envelope with delivery-mode markers",
+        ),
+    ),
+    (
+        "large_group/authority.rs:lifecycle_replay",
+        Class::NonIngress(
+            "typed MLS-group Envelope; not a messaging envelope with delivery-mode markers",
+        ),
+    ),
+    (
+        "large_group/authority.rs:save_lifecycle",
+        Class::NonIngress(
+            "typed MLS-group Envelope; not a messaging envelope with delivery-mode markers",
+        ),
+    ),
+    (
+        "large_group/ban.rs:policy_replay",
+        Class::NonIngress(
+            "typed MLS-group Envelope; not a messaging envelope with delivery-mode markers",
+        ),
+    ),
+    (
+        "large_group/wakes.rs:enqueue_post_wakes",
+        Class::NonIngress(
+            "typed MLS-group Envelope; not a messaging envelope with delivery-mode markers",
+        ),
+    ),
+    (
         "federation_store.rs:inbound_forward_committed",
         Class::NonIngress("read-only committed replay lookup; no envelope delivery or persistence"),
     ),
@@ -231,7 +273,7 @@ fn durable_ingress_registry_refuses_marked_envelopes() -> Result<(), Box<dyn std
         DURABLE_INGRESS.iter().filter(|(_, class)| matches!(class, Class::NonIngress(_))).count();
     assert_eq!(
         (ingress_count, sink_count, non_ingress_count),
-        (20, 7, 45),
+        (20, 7, 52),
         "registry counts match the classified live functions"
     );
     for (entry, class) in DURABLE_INGRESS {

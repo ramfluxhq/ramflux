@@ -30,6 +30,7 @@ mod clock;
 mod constants;
 mod conversation_helpers;
 mod database;
+pub use database::MlsCommitOutcome;
 #[cfg(feature = "itest-work-budget")]
 mod database_work;
 pub mod writer_budget;
@@ -123,7 +124,7 @@ pub use account_db::large_segments::{
 };
 pub use account_db::mac_subkeys::full::FullImportedMacDomain;
 pub use account_db::mls_kv::{
-    MlsKvCommitError, MlsKvParam, MlsKvStats, MlsKvStore, MlsKvTx, MlsKvWrite,
+    MlsKvCommitError, MlsKvIdentity, MlsKvParam, MlsKvStats, MlsKvStore, MlsKvTx, MlsKvWrite,
 };
 pub use account_db::object_retention::{
     ObjectReferenceAdmission, ObjectReferenceOwner, ObjectResourceRetirement, ObjectRetention,

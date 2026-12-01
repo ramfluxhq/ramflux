@@ -19,7 +19,7 @@ default = []
 itest-memory-vault = []
 # MLS-0c: hidden `debug.mls.*` bus methods (scratch store, tamper builders, pinned roster, bulk
 # members). Never enabled by production builds (scripts/check-production-features.py).
-itest-mls-debug = ["ramflux-mls/itest-mls-debug"]
+itest-mls-debug = ["ramflux-mls/itest-mls-debug", "ramflux-webrtc/itest-mls-debug"]
 test-support = []
 # Default-off short registration-proof lifetime for integration tests only.
 itest-identity-proof = []

@@ -4,18 +4,19 @@
 //! Authenticated live outgoing copies preserve source identity without explicit history sync.
 use super::*;
 use crate::bus::runtime_tests;
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::Arc;
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 #[tokio::test]
 async fn sent_dm_arrives_on_an_active_sibling_as_one_outgoing_row_despite_retries() -> TestResult {
     let root = runtime_tests::root("own-sent-dm");
-    let mut source = runtime_tests::account(
-        &root.join("source"),
+    let mut source = crate::client::native_test_support::Fixture::blocking_with_principal_at(
+        ramflux_test_support::TestPath::new()?,
         "sender",
-        None,
-        Arc::new(AtomicBool::new(false)),
-    )?;
+        "device-sender",
+        "sender",
+    )?
+    .into_bus();
     let (mut sibling, config, receiver, directory) =
         super::own_tests::sibling_fixture(&root, &mut source).await?;
     let captured = Arc::default();
@@ -95,12 +96,13 @@ async fn sent_dm_arrives_on_an_active_sibling_as_one_outgoing_row_despite_retrie
 #[tokio::test]
 async fn same_root_ordinary_dm_refuses_before_submission_or_projection() -> TestResult {
     let root = runtime_tests::root("own-original-pair");
-    let mut source = runtime_tests::account(
-        &root.join("source"),
+    let mut source = crate::client::native_test_support::Fixture::blocking_with_principal_at(
+        ramflux_test_support::TestPath::new()?,
         "sender",
-        None,
-        Arc::new(AtomicBool::new(false)),
-    )?;
+        "device-sender",
+        "sender",
+    )?
+    .into_bus();
     let (sibling, config, _receiver, directory) =
         super::own_tests::sibling_fixture(&root, &mut source).await?;
     let captured = Arc::default();

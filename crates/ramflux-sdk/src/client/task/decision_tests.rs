@@ -330,7 +330,7 @@ fn writer_restart_preserves_committed_decision_and_global_replay_protection() ->
     assert!(project(&f.agent, &intent)?.accepted);
     let before = f.agent.task_get(Some("thread"), "task")?;
     drop(f.agent.active_account_db.take());
-    f.agent.unlock_account("agent", b"task-test-secret")?;
+    f.agent.unlock_account("agent", b"native fixture data passphrase")?;
     assert_eq!(f.agent.task_get(Some("thread"), "task")?, before);
     assert!(project(&f.agent, &intent)?.accepted);
     open(&f, "other")?;

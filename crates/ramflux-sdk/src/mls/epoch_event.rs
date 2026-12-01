@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Span Brain
 
-//! Epoch notices from an MLS merge. Storage emits; the call module subscribes.
+//! Key-source notices after MLS key or conversation-state writes. Storage emits; calls subscribe.
 //!
-//! The subscriber runs before [`emit`] returns, so a voice session can install
-//! the new exporter key before the merge hook returns.
+//! The subscriber runs after the durable outer commit and before its writer phase
+//! returns. A savepoint or captured preview never publishes an exporter.
 
 use std::sync::{Mutex, OnceLock, Weak};
 
@@ -12,10 +12,12 @@ use ramflux_mls::Mls;
 
 use super::SqlMlsKv;
 
-/// What a merged group tells a subscriber. The call module installs keys here.
+/// Account key availability after a durable merge. The call module installs keys here.
 pub(crate) trait EpochListener: Send + Sync {
-    /// Install the current exporter for `group_id` before the caller returns.
-    fn on_epoch(&self, group_id: &[u8], mls: &Mls<SqlMlsKv>);
+    /// Observe a durable account commit. Captured receive overlays do not call this.
+    fn on_commit(&self, kv: &SqlMlsKv);
+    /// Key publication could not be bound to a durable commit; fence media.
+    fn on_unavailable(&self, kv: &SqlMlsKv);
 }
 
 fn sinks() -> &'static Mutex<Vec<Weak<dyn EpochListener>>> {
@@ -34,14 +36,30 @@ pub(crate) fn register(listener: &std::sync::Arc<dyn EpochListener>) {
     guard.push(std::sync::Arc::downgrade(listener));
 }
 
-/// Tell every live subscriber about `group_id`, then return.
-pub(crate) fn emit(group_id: &[u8], mls: &Mls<SqlMlsKv>) {
+/// Coalesce explicit group hooks with storage notifications at the durable outer commit.
+pub(crate) fn emit(_group_id: &[u8], mls: &Mls<SqlMlsKv>) {
+    mls.kv().notify_group_keys_committed();
+}
+
+/// Observe epoch/key availability only after the authoritative database commit succeeds.
+pub(crate) fn committed(kv: &SqlMlsKv) {
     let listeners = {
         let mut guard = lock();
         guard.retain(|item| item.strong_count() > 0);
         guard.iter().filter_map(Weak::upgrade).collect::<Vec<_>>()
     };
     for listener in listeners {
-        listener.on_epoch(group_id, mls);
+        listener.on_commit(kv);
+    }
+}
+
+pub(crate) fn unavailable(kv: &SqlMlsKv) {
+    let listeners = {
+        let mut guard = lock();
+        guard.retain(|item| item.strong_count() > 0);
+        guard.iter().filter_map(Weak::upgrade).collect::<Vec<_>>()
+    };
+    for listener in listeners {
+        listener.on_unavailable(kv);
     }
 }

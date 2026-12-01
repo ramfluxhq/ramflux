@@ -106,6 +106,8 @@ pub(crate) async fn deliver_pages(
     stop_after: Option<usize>,
     first_sequence: u64,
 ) -> TestResult<usize> {
+    // History delivery assumes an established self group; group bootstrap is tested separately.
+    super::mls::ensure_dm(&source.client, &target.client, 0)?;
     let mut delivered = 0;
     for _ in 0..MAX_STEPS {
         due(&source.client)?;

@@ -5,8 +5,9 @@ use super::*;
 use ramflux_protocol::message::{
     Call, CallAction, CallActionAnswer, CallActionAnsweredElsewhere, CallActionBusy,
     CallActionFailed, CallActionHangup, CallActionIce, CallActionInvite, CallActionReject,
-    CallActionRestart, CallActionRinging, CallActionSdp, CallActionTimeout, CallControl,
-    CallEndpoint, QualifiedDevice, VoiceAllocationRequest, VoiceLeaseConsent, call_action, content,
+    CallActionRestart, CallActionRinging, CallActionSdp, CallActionTimeout, CallActionVideoTrack,
+    CallControl, CallEndpoint, QualifiedDevice, VoiceAllocationRequest, VoiceLeaseConsent,
+    call_action, content,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -98,6 +99,16 @@ fn call_actions_and_native_lease_fields_round_trip() -> TestResult {
             candidate: "candidate:1 1 udp 1 192.0.2.1 9 typ host".into(),
         }),
         call_action::Value::Restart(CallActionRestart { generation: 2 }),
+        call_action::Value::VideoTrack(CallActionVideoTrack {
+            revision: 1,
+            enabled: true,
+            max_rung: 2,
+        }),
+        call_action::Value::VideoTrack(CallActionVideoTrack {
+            revision: 2,
+            enabled: false,
+            max_rung: 0,
+        }),
     ];
     assert_eq!(actions.len(), 14);
     for (index, action) in actions.into_iter().enumerate() {

@@ -246,8 +246,8 @@ fn round_trip_all_operations() -> TestResult {
     assert_eq!(CONTROLS.len(), 16);
     let operations: BTreeSet<u32> = CONTROLS.iter().map(|binding| binding.operation).collect();
     let tags: BTreeSet<u32> = CONTROLS.iter().map(|binding| binding.tag).collect();
-    assert_eq!(operations, (1..=19).filter(|n| !matches!(n, 4 | 5 | 14)).collect());
-    assert_eq!(tags, (16..=32).filter(|n| !matches!(n, 19 | 20 | 29)).chain(34..=35).collect());
+    assert_eq!(operations, (1..=18).filter(|n| !matches!(n, 4 | 5 | 14)).chain([21]).collect());
+    assert_eq!(tags, (16..=32).filter(|n| !matches!(n, 19 | 20 | 29)).chain([34, 36]).collect());
     let mut events = stream();
     let mut seen = BTreeSet::new();
     for (index, control) in samples()?.into_iter().enumerate() {
@@ -285,7 +285,7 @@ fn round_trip_all_operations() -> TestResult {
         );
         RamfluxClient::validate_generated_control(&decoded_control)?;
     }
-    assert_eq!(seen.len(), 15);
+    assert_eq!(seen.len(), 16);
     Ok(())
 }
 

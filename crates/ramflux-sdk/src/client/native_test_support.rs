@@ -198,6 +198,7 @@ impl Fixture {
         device: &str,
         record: ramflux_protocol::custody::Envelope<ramflux_protocol::custody::DeviceSet>,
     ) -> TestResult<Self> {
+        crate::mls::init_process_crypto()?;
         let Home { root, account_root } = home;
         let anchor = record.body.account_anchor.clone();
         let identity = client.owned_device_identity()?;
@@ -273,6 +274,8 @@ mod authored_delete;
 mod authored_edit;
 
 mod authored_epoch;
+#[cfg(test)]
+pub(crate) mod late_history;
 
 mod authored_edit_erasure;
 

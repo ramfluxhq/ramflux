@@ -719,7 +719,7 @@ impl RamfluxClient {
 
         let control = g::Control::decode(scanned.body)
             .map_err(|_| invalid("control authority fields missing"))?;
-        if (1..=17).contains(&control.operation)
+        if crate::client::generated_control::requires_control_binding(control.operation)
             && crate::client::generated_control::validate_control_operation(&control).is_err()
         {
             return Err(SdkError::GeneratedRefused {

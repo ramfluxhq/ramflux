@@ -21,13 +21,13 @@ where
     Box::pin(async move {
         let session = account.session_client().await?;
         account.apply_session_metadata(session);
+        let (sender, mut receive) = mpsc::channel(2);
         let context = account
             .connection
             .as_ref()
             .ok_or(SdkError::GatewaySessionNotEstablished)?
-            .test_context();
+            .test_context_with_work(sender.clone());
         let generation = context.generation;
-        let (sender, mut receive) = mpsc::channel(2);
         let future = pass(context, Writer::new(sender, generation));
         tokio::pin!(future);
         loop {
@@ -35,7 +35,8 @@ where
                 result=&mut future=>return result,
                 work=receive.recv()=>match work {
                     Some(AccountWork::Courier(work)) if work.generation==generation=>work.apply(account),
-                    _=>return Err(SdkError::GatewaySessionNotEstablished),
+                    Some(work)=>crate::bus::connection_manager::test_work::apply(account,work).await?,
+                    None=>return Err(SdkError::GatewaySessionNotEstablished),
                 }
             }
         }

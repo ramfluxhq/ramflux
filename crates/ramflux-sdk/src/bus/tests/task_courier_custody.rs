@@ -13,6 +13,7 @@ pub(super) struct NativeGateway {
     store: Arc<ramflux_node_core::RouterRedbStore>,
     service: ramflux_node_core::CustodyService,
     node: VerifiedNodeRecord,
+    dm_order: ramflux_node_core::DmOrderService,
 }
 impl NativeGateway {
     pub(super) fn new(root: &Path) -> Result<Self> {
@@ -28,7 +29,13 @@ impl NativeGateway {
             Arc::new(ramflux_node_core::RouterRedbStore::open(root.join("custody-router.redb"))?);
         store.save_router(&router)?;
         let service = ramflux_node_core::CustodyService::new(node.clone(), false, &store, now)?;
-        Ok(Self { router, store, service, node })
+        Ok(Self {
+            router,
+            store,
+            service,
+            node,
+            dm_order: ramflux_node_core::DmOrderService::new(),
+        })
     }
     pub(super) fn dispatch(
         &self,
@@ -61,6 +68,61 @@ impl NativeGateway {
             _ => None,
         })
     }
+    /// MLS frames use the same real node store as the admitted custody session.
+    pub(super) fn mls_frame(
+        &self,
+        device: &DeviceRef,
+        frame: &crate::GatewayClientFrame,
+    ) -> Result<Option<crate::GatewayServerFrame>> {
+        use crate::{GatewayClientFrame as Client, GatewayServerFrame as Server};
+        let now = crate::custody::network_now()?;
+        let response =
+            match frame {
+                Client::KeyPackageStatus {} => Server::KeyPackageStatus {
+                    response: serde_json::from_value(serde_json::to_value(
+                        self.store.key_package_status(
+                            &device.account_anchor,
+                            &device.device_id,
+                            now,
+                        )?,
+                    )?)?,
+                },
+                Client::KeyPackagePublish { request } => {
+                    let request = serde_json::from_value(serde_json::to_value(request)?)?;
+                    Server::KeyPackagePublished {
+                        response: serde_json::from_value(serde_json::to_value(
+                            self.store.key_package_publish(
+                                &device.account_anchor,
+                                &device.device_id,
+                                &request,
+                                now,
+                            )?,
+                        )?)?,
+                    }
+                }
+                Client::KeyPackageFetch { anchor } => Server::KeyPackages {
+                    response: serde_json::from_value(serde_json::to_value(
+                        self.store.key_package_fetch(anchor, now)?,
+                    )?)?,
+                },
+                Client::DmOrder { request } => {
+                    let request = serde_json::from_value(serde_json::to_value(request)?)?;
+                    let caller = ramflux_node_core::DmCaller {
+                        anchor: &device.account_anchor,
+                        origin_node: "node",
+                        local: true,
+                    };
+                    Server::DmOrder {
+                        reply: serde_json::from_value(serde_json::to_value(
+                            self.dm_order.handle(&self.store, &caller, &request, now)?,
+                        )?)?,
+                    }
+                }
+                _ => return Ok(None),
+            };
+        Ok(Some(response))
+    }
+
     pub(super) fn disconnect(&self, connection: &str) {
         self.service.disconnect("ramflux-gateway", connection);
     }

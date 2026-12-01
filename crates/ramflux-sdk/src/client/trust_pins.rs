@@ -242,7 +242,26 @@ pub(crate) fn pin_sync_json(
 }
 
 pub(crate) fn terminal_stored(client: &RamfluxClient, operation: &str) -> Result<bool, SdkError> {
-    Ok(client.account_db()?.load_actor_state::<TerminalRow>(&terminal_key(operation))?.is_some())
+    Ok(terminal_contact(client.account_db()?, operation)?.is_some())
+}
+
+fn terminal_contact(
+    db: &ramflux_storage::AccountDb,
+    operation: &str,
+) -> Result<Option<String>, SdkError> {
+    Ok(db.load_actor_state::<TerminalRow>(&terminal_key(operation))?.map(|row| row.contact))
+}
+
+/// Replay a retained refusal without consulting the current contact or writing state.
+/// The saved contact is part of the terminal result, even after identity acceptance.
+pub(crate) fn replay_terminal(
+    db: &ramflux_storage::AccountDb,
+    operation: &str,
+) -> Result<(), SdkError> {
+    if let Some(contact) = terminal_contact(db, operation)? {
+        return Err(identity_pending(&contact));
+    }
+    Ok(())
 }
 
 /// Remember that `operation` was refused for `contact`. The 1025th live row is `rate_limited`.

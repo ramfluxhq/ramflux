@@ -21,6 +21,10 @@ pub(crate) async fn dispatch(
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let account_id = request_account_id(request)?;
     let account = local_bus_account_mut(state, account_id)?;
+    if request.method == "call.invite" {
+        let operation = request.operation_id.as_deref().unwrap_or(request.request_id.as_str());
+        crate::client::trust_pins::replay_terminal(account.client.account_db()?, operation)?;
+    }
     recover(account)?;
     if request.method.starts_with("call.transport.") {
         return call_transport::dispatch(account, request).await;
@@ -136,9 +140,6 @@ async fn invite(
         .collect();
     let id = new_call_id()?;
     let operation = request.operation_id.as_deref().unwrap_or(request.request_id.as_str());
-    if crate::client::trust_pins::terminal_stored(&account.client, operation)? {
-        return Err(crate::client::trust_pins::identity_pending(root));
-    }
     if crate::client::trust_pins::load_pin(&account.client, root)?
         .is_some_and(|pin| pin.pending_anchor.is_some())
     {

@@ -29,6 +29,7 @@ pub(crate) struct MutationIntent<'a> {
     pub key: Option<&'a str>,
     fingerprint: Option<String>,
     method: &'a str,
+    call_identity_operation: Option<&'a str>,
     resumes: bool,
 }
 
@@ -55,6 +56,8 @@ impl<'a> MutationIntent<'a> {
             key,
             fingerprint,
             method: request.method.as_str(),
+            call_identity_operation: (request.method == "call.invite")
+                .then_some(request.operation_id.as_deref().unwrap_or(request.request_id.as_str())),
             resumes: matches!(
                 request.method.as_str(),
                 "conversation.send" | "group.message.delete"
@@ -99,11 +102,27 @@ impl<'a> MutationIntent<'a> {
             && body.get("state").and_then(Value::as_str) == Some("pending")
     }
 
+    fn replay_call_identity(&self, db: &AccountDb) -> Result<(), SdkError> {
+        if let Some(operation) = self.call_identity_operation {
+            crate::client::trust_pins::replay_terminal(db, operation)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn lookup(&self, db: &AccountDb) -> Result<Option<Value>, SdkError> {
         let (Some(key), Some(fingerprint)) = (self.key, self.fingerprint.as_deref()) else {
+            self.replay_call_identity(db)?;
             return Ok(None);
         };
-        match db.lookup_operation(key, fingerprint)? {
+        let receipt = db.lookup_operation(key, fingerprint)?;
+        // A call's first identity refusal can coexist with its pending generic
+        // reservation. Replay that terminal result before network admission or
+        // pending reconciliation. Completed receipts and mismatched inputs keep
+        // their existing precedence.
+        if matches!(receipt, OperationLookup::Absent | OperationLookup::Pending) {
+            self.replay_call_identity(db)?;
+        }
+        match receipt {
             OperationLookup::Absent => Ok(None),
             OperationLookup::Completed(body)
                 if body.get("object_erased").and_then(Value::as_bool) == Some(true) =>

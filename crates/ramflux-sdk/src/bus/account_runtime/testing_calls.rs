@@ -207,6 +207,7 @@ impl NativeCallAccount {
         custodian: Option<&Self>,
         names: &Names,
     ) -> Result<Self, SdkError> {
+        crate::mls::init_process_crypto()?;
         std::fs::create_dir_all(root)?;
         let vault = Arc::new(Vault::default());
         let (id, device, passphrase, record) = match custodian {

@@ -65,7 +65,7 @@ There is no `account.profile.set`. The local display name is the existing `profi
 
 `author.display`, `group.members[].display`, and `group.requests.list[].display` use the viewer's contact name when the anchor is a contact, otherwise `self_name`, otherwise null. `display_source` is `contact`, `self`, or null. `is_me` uses the local profile name and `display_source: self`. No directory fetch and no home-node profile fetch.
 
-`self_name` is UTF-8, NFC, at most 64 bytes after normalisation. C0, C1, U+202A–U+202E, and U+2066–U+2069 are removed. Empty after cleaning is absent. It is set in the join roster entry and replaced by a later `state profile` post from the same P. A post signed by another P is dropped. It is not a leaf credential.
+`self_name` is UTF-8, NFC, at most 64 bytes after normalisation. C0, C1, U+202A–U+202E, and U+2066–U+2069 are removed. Empty after cleaning is absent. Clearing the local name sends an empty `self_name` in the signed encrypted profile post and removes the optional roster name. Clears use the same ten-minute rate limit and coalescing as renames. It is set in the join roster entry and replaced by a later `state profile` post from the same P. A post signed by another P is dropped. It is not a leaf credential.
 
 ## 4. History row
 

@@ -38,21 +38,21 @@ pub(crate) enum GroupAction {
 
 #[derive(Args)]
 pub(crate) struct AccountOnly {
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub(crate) account: String,
 }
 
 #[derive(Args)]
 pub(crate) struct GroupScoped {
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub(crate) account: String,
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub(crate) group_id: String,
 }
 
 #[derive(Args)]
 pub(crate) struct GroupCreate {
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub(crate) account: String,
     #[arg(long)]
     pub(crate) name: String,
@@ -64,9 +64,9 @@ pub(crate) struct GroupCreate {
 
 #[derive(Args)]
 pub(crate) struct GroupList {
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub(crate) account: String,
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub(crate) cursor: Option<String>,
     #[arg(long)]
     pub(crate) limit: Option<u32>,
@@ -76,7 +76,7 @@ pub(crate) struct GroupList {
 pub(crate) struct GroupPage {
     #[command(flatten)]
     pub(crate) group: GroupScoped,
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub(crate) cursor: Option<String>,
     #[arg(long)]
     pub(crate) limit: Option<u32>,
@@ -109,16 +109,16 @@ pub(crate) struct InviteCreate {
 pub(crate) struct InviteRevoke {
     #[command(flatten)]
     pub(crate) group: GroupScoped,
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub(crate) invite_id: String,
 }
 
 #[derive(Args)]
 #[command(args_conflicts_with_subcommands = true)]
 pub(crate) struct GroupJoin {
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub(crate) account: String,
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub(crate) link: Option<String>,
     #[command(subcommand)]
     pub(crate) pending: Option<JoinPending>,
@@ -147,7 +147,7 @@ pub(crate) enum RequestsAction {
 pub(crate) struct RequestId {
     #[command(flatten)]
     pub(crate) group: GroupScoped,
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub(crate) request_id: String,
 }
 
@@ -165,13 +165,13 @@ pub(crate) struct GroupSend {
     /// Stream this file through the shared attachment prepare pipeline.
     #[arg(long, requires = "operation_id", conflicts_with_all = ["media", "prepare", "card_json"])]
     pub(crate) attach: Vec<std::path::PathBuf>,
-    #[arg(long, requires = "operation_id", conflicts_with_all = ["media", "attach", "card_json"])]
+    #[arg(long, requires = "operation_id", conflicts_with_all = ["media", "attach", "card_json"], allow_hyphen_values = true)]
     pub(crate) prepare: Vec<String>,
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub(crate) operation_id: Option<String>,
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub(crate) reply_to: Option<String>,
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub(crate) mention: Vec<String>,
 }
 
@@ -189,9 +189,9 @@ pub(crate) struct GroupHistory {
 
 #[derive(Args)]
 pub(crate) struct GroupRefresh {
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub(crate) account: String,
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub(crate) group_id: Option<String>,
 }
 
@@ -218,7 +218,7 @@ pub(crate) enum MessageAction {
 pub(crate) struct MessageDelete {
     #[command(flatten)]
     pub(crate) group: GroupScoped,
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub(crate) post_id: String,
 }
 
@@ -238,7 +238,7 @@ pub(crate) enum MemberAction {
 pub(crate) struct MemberAnchor {
     #[command(flatten)]
     pub(crate) group: GroupScoped,
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub(crate) anchor: String,
 }
 
@@ -257,7 +257,7 @@ pub(crate) enum RoleAction {
 pub(crate) struct RoleSet {
     #[command(flatten)]
     pub(crate) group: GroupScoped,
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub(crate) anchor: String,
     #[arg(long)]
     pub(crate) role: String,

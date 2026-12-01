@@ -348,6 +348,10 @@ impl Fixture {
                 )?;
             }
         }
+        let clients = std::iter::once(&peer.client)
+            .chain(peer2.iter().map(|second| &second.client))
+            .collect::<Vec<_>>();
+        crate::client::native_test_support::mls::ensure_dm_cohort(&source.client, &clients)?;
         seed_pair(&source.client, &peer.client)?;
         seed_pair(&source.client, &sibling.client)?;
         if let Some(second) = &peer2 {
@@ -539,6 +543,7 @@ async fn serve(
     let connection = ramflux_protocol::encode_base64url(ramflux_crypto::random_32()?);
     let _disconnect = native::Connection(native, connection.clone());
     let mut native_session = None;
+    let mut native_device = None;
     let mut push = false;
     let mut call_generation: Option<String> = None;
     let mut session_target = String::new();
@@ -569,6 +574,7 @@ async fn serve(
                 } = &response
                 {
                     native_session = Some(session.session_id.clone());
+                    native_device = Some(session.device_ref.clone());
                 }
                 ramflux_transport::write_gateway_session_json(&mut stream, &response).await?;
             }
@@ -604,6 +610,14 @@ async fn serve(
             fetch_entry_response(shared, &value)?
         } else {
             let frame: GatewayClientFrame = serde_json::from_value(value)?;
+            let mls_response = match native_device.as_ref() {
+                Some(device) => native.mls_frame(device, &frame)?,
+                None => None,
+            };
+            if let Some(response) = mls_response {
+                ramflux_transport::write_gateway_session_json(&mut stream, &response).await?;
+                continue;
+            }
             let response = match frame {
                 GatewayClientFrame::Open { open } => {
                     session_target = open.target_delivery_id.clone();

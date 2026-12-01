@@ -112,7 +112,7 @@ pub const CONTROLS: [ControlBinding; 16] = [
     ControlBinding { operation: 16, tag: 31, body: "FriendControl" },
     ControlBinding { operation: 17, tag: 32, body: "AgentHostPacket" },
     ControlBinding { operation: 18, tag: 34, body: "OwnLayerRenewal" },
-    ControlBinding { operation: 19, tag: 35, body: "OwnGroupControl" },
+    ControlBinding { operation: 21, tag: 36, body: "OwnGroupControl" },
 ];
 
 /// Immutable descriptor shared by scanners and operation/field consumers.

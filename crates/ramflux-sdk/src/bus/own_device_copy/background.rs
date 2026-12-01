@@ -509,16 +509,22 @@ pub(crate) async fn drive_once(account: &mut LocalBusAccountState) -> Result<boo
     };
     let client = account.session_client().await?;
     account.apply_session_metadata(client);
-    let context =
-        account.connection.as_ref().ok_or(SdkError::GatewaySessionNotEstablished)?.test_context();
     let (writer, mut work) = mpsc::channel(2);
+    let context = account
+        .connection
+        .as_ref()
+        .ok_or(SdkError::GatewaySessionNotEstablished)?
+        .test_context_with_work(writer.clone());
     let pass = deliver_plan(&context, &writer, plan);
     tokio::pin!(pass);
     loop {
         tokio::select! {
             result=&mut pass=>return result,
-            work=work.recv()=>{let Some(AccountWork::OwnCopy(work))=work else {return Err(stopped())};
-                if work.generation()==context.generation {apply(account,*work)}
+            work=work.recv()=>{match work {
+                Some(AccountWork::OwnCopy(work)) if work.generation()==context.generation=>apply(account,*work),
+                Some(work)=>crate::bus::connection_manager::test_work::apply(account,work).await?,
+                None=>return Err(stopped()),
+            }
             }
         }
     }

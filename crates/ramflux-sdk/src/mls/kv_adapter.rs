@@ -33,6 +33,10 @@ impl SqlMlsKv {
         Self { store, capture: None }
     }
 
+    pub(crate) fn is_owned_by(&self, identity: &ramflux_storage::MlsKvIdentity) -> bool {
+        identity.matches(&self.store)
+    }
+
     pub(crate) fn capturing(mut self, capture: ReceiveCapture) -> Self {
         self.capture = Some(capture);
         self
@@ -59,10 +63,40 @@ impl SqlMlsKv {
     pub fn is_on(&self, store: &MlsKvStore) -> bool {
         self.store.same_database(store)
     }
+
+    pub(super) fn notify_group_keys_committed(&self) {
+        if self.capture.is_some() {
+            return;
+        }
+        let committed = self.clone();
+        if let Err(error) = self.store.after_group_keys_commit(move |outcome| match outcome {
+            ramflux_storage::MlsCommitOutcome::Durable => {
+                super::epoch_event::committed(&committed);
+            }
+            ramflux_storage::MlsCommitOutcome::Uncertain => {
+                super::epoch_event::unavailable(&committed);
+            }
+        }) {
+            // Storage already accepted the writes. Fence media rather than exposing
+            // an uncommitted exporter or reporting a false database rollback.
+            tracing::warn!(%error, "MLS key publication unavailable; media fenced");
+            super::epoch_event::unavailable(self);
+        }
+    }
 }
 
 fn backend(error: &ramflux_storage::StorageError) -> MlsKvError {
     MlsKvError::Backend(error.to_string())
+}
+
+fn affects_call_source(batch: &WriteBatch) -> bool {
+    batch.affects_group_keys()
+        || batch.ops.iter().any(|op| {
+            let label = match op {
+                WriteOp::Put { label, .. } | WriteOp::Delete { label, .. } => label,
+            };
+            label == super::order::CONV_LABEL
+        })
 }
 
 impl MlsKv for SqlMlsKv {
@@ -113,6 +147,7 @@ impl MlsKv for SqlMlsKv {
             }
             saved.writes.epoch_changed |= batch.epoch_changed;
         }
+        let notify = self.capture.is_none() && affects_call_source(&batch);
         let WriteBatch { ops, epoch_changed } = batch;
         let writes = ops
             .into_iter()
@@ -121,9 +156,18 @@ impl MlsKv for SqlMlsKv {
                 WriteOp::Delete { label, key } => MlsKvWrite::Delete { label, key },
             })
             .collect();
-        self.store.commit_batch(writes, epoch_changed, caller).map_err(|error| match error {
-            MlsKvCommitError::Storage(error) => backend(&error),
-            MlsKvCommitError::Caller(error) => error,
-        })
+        if let Err(error) = self.store.commit_batch(writes, epoch_changed, caller) {
+            if notify {
+                super::epoch_event::unavailable(self);
+            }
+            return Err(match error {
+                MlsKvCommitError::Storage(error) => backend(&error),
+                MlsKvCommitError::Caller(error) => error,
+            });
+        }
+        if notify {
+            self.notify_group_keys_committed();
+        }
+        Ok(())
     }
 }
