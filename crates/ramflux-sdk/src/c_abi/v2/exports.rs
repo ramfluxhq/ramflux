@@ -719,8 +719,7 @@ pub extern "C" fn ramflux_v2_event_poll(handle: u64, out: *mut *mut RamfluxBuffe
         super::super::clear_out_ptr(out)?;
         let client = client(handle)?;
         let mut deliver = || {
-            if let Some(bytes) = client.shared.controls.lock().map_err(|_| internal())?.pop_front()
-            {
+            if let Some(bytes) = client.shared.pop_control().map_err(|_| internal())? {
                 super::buffer::write_buffer(out, bytes.to_vec())?;
                 return Ok(());
             }
