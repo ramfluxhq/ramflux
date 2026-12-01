@@ -296,12 +296,24 @@ async fn held_copies_are_never_couriered_before_confirmation_and_failed_submissi
         let mut message = f.message(id)?;
         let prepared =
             f.source.client.prepare_authored_content(&mut message, &text_content("held body"))?;
-        f.source.client.send_direct_message(
-            &message.conversation_id,
-            &message.message_id,
-            "device-sender",
-            b"cipher",
-        )?;
+        let sealing =
+            crate::bus::connection_manager::SessionMetadata::sealing_config_for(&f.config)?;
+        // A released sibling delivery reuses the original DM seal; preparation alone
+        // cannot supply that committed origin, and fabricated ciphertext is not one.
+        f.source.client.account_db()?.write_transaction(|| -> Result<(), SdkError> {
+            let sealed = f.source.client.seal_generated_routed_prepared(
+                &sealing,
+                &message,
+                &prepared.wire,
+                crate::client::routed::Route::from_inner(&prepared.wire)?,
+                crate::client::routed::SendMaterial { manifest: None, bundle: None },
+            )?;
+            message.encrypted_body = serde_json::to_vec(&sealed.packet)?;
+            let _original =
+                crate::dm::gateway_generated_envelope_from_sealed(&sealing, &mut message, sealed)?;
+            f.source.client.project_authored_message(&message, &prepared.exact, &[])?;
+            Ok(())
+        })?;
         f.source.client.stage_own_sent_message(crate::client::own_sent_message::OwnSentInput {
             envelope: id,
             conversation: &message.conversation_id,
@@ -310,7 +322,7 @@ async fn held_copies_are_never_couriered_before_confirmation_and_failed_submissi
             original_recipients: &[],
             peer: Some("peer"),
             body: &prepared.exact,
-            ciphertext: b"cipher",
+            ciphertext: &message.encrypted_body,
             at: now_unix_timestamp(),
         })?;
         assert_eq!(crate::bus::own_device_copy::flush(&mut f.source).await?, 0);
@@ -352,11 +364,18 @@ async fn a_rejected_primary_dm_discards_its_staged_copy() -> TestResult {
 }
 #[tokio::test]
 async fn offline_authored_dates_do_not_expire_freshly_staged_live_copies() -> TestResult {
+    let _clock = crate::time::FixedClock::set(now_unix_timestamp());
     let mut f = Fixture::new("own-copy-offline-date").await?;
     let mut message = f.message("offline")?;
-    message.created_at -= 3600;
     message.ttl = 7200;
-    let authored = message.created_at;
+    // Author the immutable Inner before the offline interval, then retry that same
+    // operation when connectivity returns. The outer envelope is not its author clock.
+    let prepared = f
+        .source
+        .client
+        .prepare_authored_content(&mut message.clone(), &text_content("composed offline"))?;
+    let authored = prepared.created_at;
+    crate::time::FixedClock::advance_to(authored + 3600);
     let gateway = super::fixture::RecordingGateway::new(Arc::default());
     let own = Arc::clone(&gateway.own);
     let mut engine = GatewaySessionEngine::with_test_transport(f.config.clone(), Box::new(gateway));
