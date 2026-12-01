@@ -17,14 +17,8 @@ use tokio::sync::{oneshot, watch};
 pub(super) struct Started {
     pub actor: AccountActor,
     pub router: tokio::task::JoinHandle<()>,
-    peer: LocalBusAccountState,
     pub root: ramflux_test_support::TestPath,
     pub conversation: String,
-}
-impl Started {
-    pub(super) fn peer(&mut self) -> &mut LocalBusAccountState {
-        &mut self.peer
-    }
 }
 #[tokio::test(flavor = "current_thread")]
 async fn held_inbox_ack_does_not_occupy_the_actor_or_its_readers() -> Case {
@@ -120,7 +114,7 @@ pub(super) async fn controls(actor: &AccountActor) -> Case {
 }
 
 pub(super) async fn start(fixture: Fixture) -> Case<Started> {
-    let Fixture { root, mut source, peer, .. } = fixture;
+    let Fixture { root, mut source, .. } = fixture;
     let conversation = super::fixture::direct_conversation(&source.client)?;
     let mut engine = source.engine.take().ok_or("fixture engine")?;
     engine.frame_timeout = Duration::from_secs(600);
@@ -130,7 +124,7 @@ pub(super) async fn start(fixture: Fixture) -> Case<Started> {
     drop(source);
     let resume = ResumeConfig { config, commitment, relay_options };
     let (actor, router) = launch(&root, &resume, Some(engine)).await?;
-    Ok(Started { actor, router, peer, root, conversation })
+    Ok(Started { actor, router, root, conversation })
 }
 #[derive(Clone)]
 struct ResumeConfig {

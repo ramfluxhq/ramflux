@@ -374,34 +374,6 @@ impl RamfluxClient {
             .map(|message| self.routed_send_material_request(config, message))
             .collect()
     }
-
-    #[allow(dead_code, reason = "MLS: allowance removed in D16")]
-    fn persist_own_device_receipt(
-        &self,
-        key: &str,
-        context: &PrivateContext,
-        fingerprint: String,
-        scope: ReceiptScope,
-        source: &ramflux_crypto::RootQualifiedDeviceRef,
-    ) -> Result<(), SdkError> {
-        let owner = if matches!(scope, ReceiptScope::Private { .. }) {
-            self.own_sent_receipt_owner(source, &context.message)?
-        } else {
-            None
-        };
-        self.account_db()?.persist_message_actor_state(
-            owner.as_deref().unwrap_or(&context.message),
-            key,
-            &Receipt {
-                fingerprint,
-                scope,
-                valid_until: context.expires_at,
-                expires_at: context.expires_at.saturating_add(300),
-                acknowledged: false,
-            },
-        )?;
-        Ok(())
-    }
 }
 pub(crate) fn copy_id(root: &str, source: &str, message: &str) -> Result<String, SdkError> {
     Ok(ramflux_protocol::hash_base64url(

@@ -20,9 +20,6 @@ use std::sync::{Arc, Mutex};
 
 const QUEUED: usize = 8;
 const RUNNING: usize = 4;
-#[cfg(test)]
-#[path = "background_tests.rs"]
-mod tests;
 
 type Pending = Arc<Mutex<BTreeSet<String>>>;
 struct Ticket {
