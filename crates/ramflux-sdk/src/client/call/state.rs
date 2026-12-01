@@ -735,8 +735,15 @@ impl LiveCall {
         self.media_loss.is_some()
     }
     pub(crate) fn expired(&self, now: i64) -> bool {
-        matches!(self.row.state.as_str(), "outgoing_ringing" | "incoming_ringing" | "connecting")
-            && self.row.answered_at.is_none()
+        // A peer Answer can select an active endpoint before its gateway decision arrives.
+        // That held operation still has the original signed Start deadline.
+        let awaiting_answer =
+            self.row.state == "active" && self.media_held && !self.gateway_answered;
+        (awaiting_answer
+            || (matches!(
+                self.row.state.as_str(),
+                "outgoing_ringing" | "incoming_ringing" | "connecting"
+            ) && self.row.answered_at.is_none()))
             && !self.gateway_answered
             && now >= self.ring_deadline
     }
