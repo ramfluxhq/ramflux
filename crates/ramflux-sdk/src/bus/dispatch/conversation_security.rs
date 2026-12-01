@@ -1202,9 +1202,10 @@ async fn fetch_foreign(
         return Ok(row.packages);
     }
     let base = crate::client::recipient_home::required_public_base(client, anchor, None).await?;
-    let body = serde_json::to_vec(&json!({ "anchor": anchor }))?;
+    // The foreign home's public listener serves this as GET `/v1/key-packages/{anchor}`
+    // (docs/federation_http.md); the router's internal `/mvp1/key-package/fetch` is not public.
     let response: key_packages::KeyPackageFetchResponse =
-        crate::prekey::http_async::post_json(&base, "/mvp1/key-package/fetch", body, timeout)
+        crate::prekey::http_async::get(&base, &format!("/v1/key-packages/{anchor}"), timeout)
             .await?;
     let packages = key_packages::check_fetched(response);
     client
