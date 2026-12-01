@@ -29,9 +29,12 @@ fn payload_operation_and_tag(payload: &g::control::Payload) -> (u32, u32) {
         g::control::Payload::OwnContactTombstone(_) => (13, 28),
         g::control::Payload::OwnMessageCopy(_) => (15, 30),
         g::control::Payload::OwnLayerRenewal(_) => (18, 34),
-        g::control::Payload::OwnGroup(_) => (21, 36),
+        g::control::Payload::OwnDeviceLabel(_) => (20, 35),
+        g::control::Payload::Avatar(_) => (21, 36),
+        g::control::Payload::OwnGroup(_) => (22, 37),
         g::control::Payload::Friend(_) => (16, 31),
         g::control::Payload::AgentSync(_) => (17, 32),
+        g::control::Payload::BlockSync(_) => (19, 33),
     }
 }
 
@@ -78,6 +81,24 @@ pub(crate) fn requires_control_binding(operation: i32) -> bool {
 /// Bounded shape of an own-layer renewal request; the primary authenticates its content on receipt.
 /// # Errors
 /// Refuses a missing primary or an empty or oversized declaration.
+fn validate_avatar_author(body: &g::AvatarAuthor) -> Result<(), SdkError> {
+    if body.signed_record_json.is_empty()
+        || body.signed_record_json.len() > ramflux_protocol::avatar::MAX_SIGNED_RECORD_BYTES
+    {
+        return Err(refused("avatar author record must be one bounded signed record"));
+    }
+    Ok(())
+}
+
+fn validate_own_device_label(body: &g::OwnDeviceLabel) -> Result<(), SdkError> {
+    if body.signed_record_json.is_empty()
+        || body.signed_record_json.len() > ramflux_protocol::device_label::MAX_SIGNED_RECORD_BYTES
+    {
+        return Err(refused("device label requires one bounded signed record"));
+    }
+    Ok(())
+}
+
 fn validate_own_layer_renewal(body: &g::OwnLayerRenewal) -> Result<(), SdkError> {
     if body.primary.is_none()
         || body.signed_declaration_json.is_empty()
@@ -93,6 +114,7 @@ pub fn validate_control_native(control: &g::Control) -> Result<(), SdkError> {
     match control.payload.as_ref() {
         Some(g::control::Payload::Reset(_) | g::control::Payload::ResetAck(_)) => Ok(()),
         Some(g::control::Payload::OwnLayerRenewal(body)) => validate_own_layer_renewal(body),
+        Some(g::control::Payload::OwnDeviceLabel(body)) => validate_own_device_label(body),
         Some(g::control::Payload::OwnGroup(body)) => crate::mls::group::validate_own_control(body),
         Some(g::control::Payload::ContactControl(body)) => require_canonical(
             body.consent.as_ref().map(|leaf| leaf.canonical.as_slice()),
@@ -130,8 +152,30 @@ pub fn validate_control_native(control: &g::Control) -> Result<(), SdkError> {
         Some(g::control::Payload::OwnMessageCopy(body)) => validate_own_message_copy(body),
         Some(g::control::Payload::Friend(body)) => validate_friend(body),
         Some(g::control::Payload::AgentSync(body)) => validate_agent_sync(body),
+        Some(g::control::Payload::BlockSync(body)) => validate_block_sync(body),
+        Some(g::control::Payload::Avatar(body)) => validate_avatar_author(body),
         None => Err(operation_mismatch()),
     }
+}
+
+/// Structural checks of a block-set packet: a source, a bounded set and known kinds.
+/// # Errors
+/// Refuses a missing source, an oversized set or an unknown decision kind.
+fn validate_block_sync(body: &g::BlockDecisionSync) -> Result<(), SdkError> {
+    if body.source.is_none() || body.owner_anchor.is_empty() {
+        return Err(refused("block sync requires an owner and a source"));
+    }
+    if body.decisions.len() > super::block_sync::MAX_BLOCK_DECISIONS {
+        return Err(refused("block set too large"));
+    }
+    if body
+        .decisions
+        .iter()
+        .any(|decision| !matches!(decision.kind.as_str(), "contact_request" | "friend_link"))
+    {
+        return Err(refused("block decision kind"));
+    }
+    Ok(())
 }
 
 /// Sender must own the received object reference.

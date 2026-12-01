@@ -18,6 +18,7 @@ pub(crate) mod contact_verification_cas;
 pub mod conversation;
 pub(crate) mod conversation_projection;
 mod deferred_attachment;
+pub(crate) mod device_label;
 pub(crate) mod device_unlock;
 pub(crate) mod foreign_manifest;
 pub(crate) mod manifest_demand;
@@ -34,6 +35,7 @@ mod authored_delete;
 mod authored_send;
 #[cfg(test)]
 mod authored_send_owner_tests;
+pub(crate) mod block_sync;
 pub(crate) mod delivery_receipts;
 pub mod dm;
 pub mod dm_session;
@@ -163,6 +165,7 @@ pub struct RamfluxClient {
     pub(crate) attachment_plane: Option<std::sync::Arc<dyn crate::attachment_send::Plane>>,
     /// Set only while one attachment message is being authored; binds its grants to the id.
     pub(crate) attachment_binding: Option<crate::attachment_send::Binding>,
+    pub(crate) conversation_send: Option<crate::attachment_send::send_reconcile::Context>,
     pub(crate) mcp_registry: McpRegistry,
     #[cfg(test)]
     pub(crate) native_bus_fixture: Option<Box<native_test_support::bus::Material>>,
@@ -212,6 +215,7 @@ impl Default for RamfluxClient {
             object_store: ObjectStore::new(),
             attachment_plane: None,
             attachment_binding: None,
+            conversation_send: None,
             mcp_registry: McpRegistry::new(),
         }
     }

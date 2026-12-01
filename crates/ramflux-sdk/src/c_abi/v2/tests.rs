@@ -311,7 +311,7 @@ fn completed_operations_retain_credit_until_explicit_release() {
 fn subscription_cancel_is_dispatched_and_allows_replacement() {
     let fixture = Fixture::open();
     let request = serde_json::to_vec(&json!({"sdk_api":"backup","method":"bus.subscribe",
-        "body":{"topics":["account.backup.job.changed"]},"deadline_ms":deadline()}))
+        "body":{"topics":["account.backup.job.changed"],"attended_frontend":true},"deadline_ms":deadline()}))
     .expect("test: backup subscription");
     let mut subscription = 0;
     assert_eq!(
@@ -453,6 +453,15 @@ fn shared_error_classes_keep_the_binding_numeric_contract() {
         (crate::SdkError::NoNodeSelected, 9),
         (crate::SdkError::Transport(ramflux_transport::TransportError::NotAuthenticated), 5),
         (crate::SdkError::CustodyPublicationFailed, 1),
+        (crate::SdkError::OperationReconciliationRequired("lifecycle-key".into()), 1),
+        (
+            crate::SdkError::Storage(
+                ramflux_storage::StorageError::OperationReconciliationRequired {
+                    key: "mutation-key".into(),
+                },
+            ),
+            1,
+        ),
     ] {
         let name = crate::bus::io::local_bus_error_code(&error);
         assert_eq!(
@@ -461,6 +470,18 @@ fn shared_error_classes_keep_the_binding_numeric_contract() {
             "shared SDK classification {name} lost its binding code"
         );
     }
+    let error = crate::SdkError::OperationReconciliationRequired("lifecycle-key".into());
+    let body = crate::bus::io::local_bus_error_body(&error);
+    let mut value = json!({
+        "code": error_code(&body.code),
+        "effects": "unknown",
+        "response": {"kind":"error","error": body},
+    });
+    super::native_error::completion(&mut value);
+    assert_eq!(value["code"], 1);
+    assert_eq!(value["reason_code"], "OperationReconciliationRequired");
+    assert_eq!(value["effects"], "unknown");
+    assert_eq!(value["response"]["error"]["reason_code"], "OperationReconciliationRequired");
 }
 
 #[test]
@@ -676,7 +697,7 @@ fn daemon_stop_is_refused_before_supervisor_admission() {
 #[test]
 fn stale_event_reset_cannot_clear_a_replacement_subscription() {
     let fixture = Fixture::open();
-    let body = json!({"topics":["account.backup.job.changed"]});
+    let body = json!({"topics":["account.backup.job.changed"],"attended_frontend":true});
     let first = fixture.submit_body("subscription.open", &body, deadline());
     let first_reply = fixture.result(first);
     let first_generation = first_reply["subscription_generation"]

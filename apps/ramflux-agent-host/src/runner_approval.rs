@@ -9,8 +9,8 @@ use crate::{
 use serde_json::{Value, json};
 
 const MAX_APPROVALS: usize = 64;
-const MCP_SERVER_ID: &str = "ramflux-prx-bridge";
-const MCP_TOOL_NAME: &str = "prx_pending_approval";
+pub(crate) const MCP_SERVER_ID: &str = "ramflux-prx-bridge";
+pub(crate) const MCP_TOOL_NAME: &str = "prx_pending_approval";
 
 pub(crate) struct ApprovalRequest {
     pub(crate) conversation_id: String,
@@ -21,6 +21,38 @@ pub(crate) struct ApprovalRequest {
 }
 
 impl<E: EngineProvider> AgentHost<E> {
+    pub(crate) async fn initialize_approval_policy(
+        &mut self,
+        bus: &mut impl AgentBus,
+    ) -> Result<()> {
+        if !self.engine.signed_bridge_approvals() {
+            return Ok(());
+        }
+        let own =
+            crate::participant::directory_find(bus, "identity.directory", "identities", |row| {
+                row.get("is_self").and_then(Value::as_bool) == Some(true)
+                    && row.get("principal_id").and_then(Value::as_str)
+                        == Some(self.state.principal_id.as_str())
+            })
+            .await?
+            .ok_or(Error::IdentityLost)?;
+        let anchor = field(&own, "contact_identity_commitment")?;
+        let owner = self.owner_account().ok_or(Error::Unauthorized)?;
+        let mut owner_bus = crate::RfdBus::connect_owner(&self.config.socket, owner).await?;
+        let value = owner_bus.request("agent.get", json!({"agent_anchor":anchor}), None).await?;
+        let result: ramflux_protocol::message::AgentConfigResult =
+            serde_json::from_value(value).map_err(|_| Error::Config)?;
+        let Some(ramflux_protocol::message::agent_config_result::Value::Record(record)) =
+            result.value
+        else {
+            return Err(Error::Config);
+        };
+        if record.agent_anchor != anchor {
+            return Err(Error::Unauthorized);
+        }
+        self.engine.configure_authorization(&record)
+    }
+
     pub(crate) async fn start_approval(
         &mut self,
         bus: &mut impl AgentBus,
@@ -31,11 +63,12 @@ impl<E: EngineProvider> AgentHost<E> {
         if let Some(existing) = self.state.approvals.get(&conversation_id) {
             if existing.decision_id == decision_id && existing.message_id == message_id {
                 self.ensure_proposal(bus, &conversation_id).await?;
+                self.publish_pending_approval(bus, &conversation_id).await?;
                 return Ok(true);
             }
             return Err(Error::Limit);
         }
-        if self.state.approvals.len() >= MAX_APPROVALS {
+        if !self.engine.signed_bridge_approvals() && self.state.approvals.len() >= MAX_APPROVALS {
             return Err(Error::Limit);
         }
         let task_hash = ramflux_protocol::hash_base64url(
@@ -69,9 +102,7 @@ impl<E: EngineProvider> AgentHost<E> {
                 json!({
                     "server_id":MCP_SERVER_ID,
                     "tool_name":MCP_TOOL_NAME,
-                    "arguments":{"decision_id":decision_id,"pending_tool":approval.tool,
-                        "arguments_summary":approval.arguments_summary,"effect":approval.effect,
-                        "call_digest":approval.call_digest,"deadline_ms":approval.deadline_ms},
+                    "arguments":grant_arguments(&decision_id, &approval),
                     "operation_origin":"ai_mcp"
                 }),
                 Some(&operation("approval")),
@@ -110,7 +141,26 @@ impl<E: EngineProvider> AgentHost<E> {
         self.state.approvals.insert(conversation_id.clone(), bridge);
         self.save_state()?;
         self.ensure_proposal(bus, &conversation_id).await?;
+        self.publish_pending_approval(bus, &conversation_id).await?;
         Ok(true)
+    }
+
+    async fn publish_pending_approval(
+        &mut self,
+        bus: &mut impl AgentBus,
+        conversation: &str,
+    ) -> Result<()> {
+        if !self.engine.signed_bridge_approvals() {
+            return Ok(());
+        }
+        let bridge = self.state.approvals.get(conversation).ok_or(Error::State)?;
+        bus.request("agent.approval.publish", json!({
+            "approval_id":bridge.decision_id,"conversation_id":bridge.conversation_id,
+            "source":"prx","status":"pending","tool":bridge.pending_tool,
+            "preview":format!("Approval requested for {}", bridge.pending_tool),
+            "bridge_binding":{"native_approval_id":bridge.approval_id,"task_id":bridge.task_id,"step_id":bridge.step_id}
+        }), Some(&task_operation(bridge, "card-pending"))).await?;
+        Ok(())
     }
 
     async fn ensure_proposal(
@@ -179,87 +229,135 @@ impl<E: EngineProvider> AgentHost<E> {
         bridge: &ApprovalBridge,
         now_ms: u64,
     ) -> Result<Vec<EngineEvent>> {
-        let conversation_id = bridge.conversation_id.clone();
         let mut events = Vec::new();
         let view = self.task_view(bus, bridge).await?;
         if view.is_null() {
             if bridge.phase == ApprovalPhase::Proposed {
-                self.ensure_proposal(bus, &conversation_id).await?;
+                self.ensure_proposal(bus, &bridge.conversation_id).await?;
                 return Ok(events);
             }
             return Err(Error::State);
         }
         validate_task(&view, bridge, &self.state.principal_id)?;
-        if bridge.phase != ApprovalPhase::Resuming && now_ms >= bridge.deadline_ms {
+        if self.engine.signed_bridge_approvals()
+            && self.engine.approval_result((
+                &bridge.conversation_id,
+                &bridge.message_id,
+                &bridge.decision_id,
+            ))? == Some(false)
+        {
+            return Ok(events);
+        }
+        if !self.engine.signed_bridge_approvals()
+            && bridge.phase != ApprovalPhase::Resuming
+            && bridge.deadline_ms.is_some_and(|deadline| now_ms >= deadline)
+        {
             self.decline_bridge(bridge, now_ms).await?;
             self.fail_approval(bus, bridge, &view, EngineFailure::ApprovalTimeout, &mut events)
                 .await?;
             return Ok(events);
         }
+        if bridge.phase != ApprovalPhase::Resuming && terminal(&view) {
+            self.drive_terminal_approval(bus, bridge, &view, now_ms, &mut events).await?;
+            return Ok(events);
+        }
         match bridge.phase {
             ApprovalPhase::Proposed => {
-                if terminal(&view) {
-                    self.retire_terminal_approval(bridge, &view, now_ms, &mut events).await?;
-                } else if awaiting_decision(&view, bridge) {
-                    self.mark_awaiting_decision(&conversation_id)?;
+                if awaiting_decision(&view, bridge) {
+                    self.mark_awaiting_decision(&bridge.conversation_id)?;
                 } else if view["state"] == "running" {
                     self.open_needs_me(bus, bridge, &view).await?;
                 }
             }
-            ApprovalPhase::AwaitingDecision => {
-                if terminal(&view) {
-                    self.retire_terminal_approval(bridge, &view, now_ms, &mut events).await?;
-                } else if resolved(&view, bridge) {
-                    let approved = decision(&view, bridge)?;
-                    match self
-                        .engine
-                        .decide(
-                            &bridge.conversation_id,
-                            &bridge.message_id,
-                            &bridge.decision_id,
-                            approved,
-                            now_ms,
-                        )
-                        .await
-                    {
-                        Ok(()) if approved => {
-                            if let Some(saved) = self.state.approvals.get_mut(&conversation_id) {
-                                saved.phase = ApprovalPhase::Resuming;
-                            }
-                            self.save_state()?;
-                        }
-                        Ok(()) => {
-                            self.fail_approval(
-                                bus,
-                                bridge,
-                                &view,
-                                EngineFailure::ApprovalDeclined,
-                                &mut events,
-                            )
-                            .await?;
-                        }
-                        Err(
-                            Error::EngineUnavailable
-                            | Error::EngineTimeout
-                            | Error::RateLimited { .. },
-                        ) => {}
-                        Err(error) if error.stops_host() => return Err(error),
-                        Err(_) => {
-                            self.fail_approval(
-                                bus,
-                                bridge,
-                                &view,
-                                EngineFailure::ApprovalUnavailable,
-                                &mut events,
-                            )
-                            .await?;
-                        }
-                    }
-                }
+            ApprovalPhase::AwaitingDecision if resolved(&view, bridge) => {
+                self.drive_resolved_approval(bus, bridge, &view, now_ms, &mut events).await?;
             }
-            ApprovalPhase::Resuming => {}
+            ApprovalPhase::AwaitingDecision | ApprovalPhase::Resuming => {}
         }
         Ok(events)
+    }
+
+    async fn drive_terminal_approval(
+        &mut self,
+        bus: &mut impl AgentBus,
+        bridge: &ApprovalBridge,
+        view: &Value,
+        now_ms: u64,
+        events: &mut Vec<EngineEvent>,
+    ) -> Result<()> {
+        if self.engine.signed_bridge_approvals()
+            && decision(view, bridge).is_ok_and(|approved| !approved)
+        {
+            match self
+                .engine
+                .decide_task(
+                    (&bridge.conversation_id, &bridge.message_id, &bridge.decision_id),
+                    false,
+                    view,
+                    &Value::Null,
+                    now_ms,
+                )
+                .await
+            {
+                Ok(()) => {
+                    self.fail_approval(bus, bridge, view, EngineFailure::ApprovalDeclined, events)
+                        .await?;
+                }
+                Err(Error::EngineUnavailable | Error::EngineTimeout) => {}
+                Err(error) => return Err(error),
+            }
+        } else {
+            self.retire_terminal_approval(bridge, view, now_ms, events).await?;
+        }
+        Ok(())
+    }
+
+    async fn drive_resolved_approval(
+        &mut self,
+        bus: &mut impl AgentBus,
+        bridge: &ApprovalBridge,
+        view: &Value,
+        now_ms: u64,
+        events: &mut Vec<EngineEvent>,
+    ) -> Result<()> {
+        let approved = decision(view, bridge)?;
+        let grants = if self.engine.signed_bridge_approvals() && approved {
+            bus.request("grant.list", json!({}), None).await?
+        } else {
+            Value::Null
+        };
+        match self
+            .engine
+            .decide_task(
+                (&bridge.conversation_id, &bridge.message_id, &bridge.decision_id),
+                approved,
+                view,
+                &grants,
+                now_ms,
+            )
+            .await
+        {
+            Ok(()) if approved => {
+                if let Some(saved) = self.state.approvals.get_mut(&bridge.conversation_id) {
+                    saved.phase = ApprovalPhase::Resuming;
+                }
+                self.save_state()?;
+            }
+            Ok(()) => {
+                self.fail_approval(bus, bridge, view, EngineFailure::ApprovalDeclined, events)
+                    .await?;
+            }
+            Err(Error::EngineUnavailable | Error::EngineTimeout | Error::RateLimited { .. }) => {}
+            Err(error) if error.stops_host() => return Err(error),
+            Err(_) => {
+                if self.engine.signed_bridge_approvals() {
+                    self.decline_bridge(bridge, now_ms).await?;
+                }
+                self.fail_approval(bus, bridge, view, EngineFailure::ApprovalUnavailable, events)
+                    .await?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) async fn abandon_approval(
@@ -280,7 +378,8 @@ impl<E: EngineProvider> AgentHost<E> {
         {
             self.decline_bridge(&bridge, now_ms).await?;
         }
-        if let Err(error) = self.engine.cancel(conversation_id).await
+        if !self.engine.signed_bridge_approvals()
+            && let Err(error) = self.engine.cancel(conversation_id).await
             && error.stops_host()
         {
             return Err(error);
@@ -372,6 +471,159 @@ impl<E: EngineProvider> AgentHost<E> {
         self.save_state()
     }
 
+    pub(crate) async fn prepare_bridge_approval_receipt(
+        &mut self,
+        bus: &mut impl AgentBus,
+        conversation: &str,
+        message: Option<&str>,
+        now_ms: u64,
+    ) -> Result<bool> {
+        if !self.engine.signed_bridge_approvals() {
+            return Ok(false);
+        }
+        let Some(bridge) = self
+            .state
+            .approvals
+            .get(conversation)
+            .filter(|bridge| message.is_none_or(|message| bridge.message_id == message))
+            .cloned()
+        else {
+            return Ok(false);
+        };
+        match self.engine.approval_result((
+            &bridge.conversation_id,
+            &bridge.message_id,
+            &bridge.decision_id,
+        ))? {
+            Some(true) => {
+                if bridge.phase != ApprovalPhase::Resuming {
+                    self.state.approvals.get_mut(conversation).ok_or(Error::State)?.phase =
+                        ApprovalPhase::Resuming;
+                    self.save_state()?;
+                }
+                Ok(true)
+            }
+            Some(false) => {
+                let view = self.task_view(bus, &bridge).await?;
+                if view.is_null()
+                    || validate_task(&view, &bridge, &self.state.principal_id).is_err()
+                {
+                    self.state.approvals.remove(conversation);
+                    self.save_state()?;
+                } else {
+                    let reason = if bridge.deadline_ms.is_some_and(|deadline| now_ms >= deadline) {
+                        EngineFailure::ApprovalTimeout
+                    } else {
+                        EngineFailure::ApprovalUnavailable
+                    };
+                    let mut notice = Vec::new();
+                    // The engine already owns the timeline outcome; retire only the RF task here.
+                    self.fail_approval(bus, &bridge, &view, reason, &mut notice).await?;
+                }
+                Ok(false)
+            }
+            None => Ok(bridge.phase == ApprovalPhase::Resuming),
+        }
+    }
+
+    pub(crate) async fn apply_approval_outcome(
+        &mut self,
+        bus: &mut impl AgentBus,
+        event: &EngineEvent,
+    ) -> Result<()> {
+        let EngineEvent::ApprovalResolved {
+            conversation_id,
+            decision_id,
+            tool,
+            outcome,
+            reason,
+            error_code,
+            decided_at,
+            decider,
+            ..
+        } = event
+        else {
+            return Err(Error::State);
+        };
+        let human_decision = matches!(
+            outcome,
+            crate::EngineApprovalOutcome::Approved | crate::EngineApprovalOutcome::Denied
+        );
+        if human_decision && decider.is_none() {
+            return Err(Error::Unauthorized);
+        }
+        let summary = match outcome {
+            crate::EngineApprovalOutcome::Approved => "Tool request approved.",
+            crate::EngineApprovalOutcome::Denied => "Tool request denied.",
+            crate::EngineApprovalOutcome::Expired => "Tool request expired.",
+            crate::EngineApprovalOutcome::Cancelled => "Tool request cancelled.",
+        };
+        let operation = ramflux_protocol::hash_base64url(
+            "ramflux.agent.bridge.approval.outcome.v1",
+            &ramflux_protocol::canonical_json_bytes(&(
+                conversation_id,
+                decision_id,
+                outcome,
+                reason,
+                error_code,
+                decided_at,
+                decider,
+            ))
+            .map_err(|_| Error::State)?,
+        );
+        // Update the admitted pending record; the peer observation never mints a grant.
+        bus.request("agent.approval.publish", json!({
+            "approval_id":decision_id,"conversation_id":conversation_id,"session":conversation_id,
+            "source":"prx","status":"decided","outcome":outcome,
+            "decision":human_decision.then_some(outcome),
+            "reason":error_code.is_none().then_some(reason),"error_code":error_code,
+            "decided_at":decided_at,"decider":decider,
+            "tool":safe_tool_label(tool),"preview":summary
+        }), Some(&operation)).await?;
+        self.retire_approval_outcome(bus, event).await
+    }
+
+    async fn retire_approval_outcome(
+        &mut self,
+        bus: &mut impl AgentBus,
+        event: &EngineEvent,
+    ) -> Result<()> {
+        let EngineEvent::ApprovalResolved {
+            conversation_id, message_id, decision_id, outcome, ..
+        } = event
+        else {
+            return Err(Error::State);
+        };
+        if *outcome == crate::EngineApprovalOutcome::Approved {
+            return Ok(());
+        }
+        let Some(bridge) = self
+            .state
+            .approvals
+            .get(conversation_id)
+            .filter(|bridge| bridge.message_id == *message_id && bridge.decision_id == *decision_id)
+            .cloned()
+        else {
+            return Ok(());
+        };
+        let view = self.task_view(bus, &bridge).await?;
+        if !view.is_null() && validate_task(&view, &bridge, &self.state.principal_id).is_ok() {
+            let failure = match outcome {
+                crate::EngineApprovalOutcome::Denied => EngineFailure::ApprovalDeclined,
+                crate::EngineApprovalOutcome::Expired => EngineFailure::ApprovalTimeout,
+                crate::EngineApprovalOutcome::Cancelled
+                | crate::EngineApprovalOutcome::Approved => EngineFailure::ApprovalUnavailable,
+            };
+            // Closing the card emits its existing update event, never a new chat-text intent.
+            let mut ignored_notice = Vec::new();
+            self.fail_approval(bus, &bridge, &view, failure, &mut ignored_notice).await?;
+        } else {
+            self.state.approvals.remove(conversation_id);
+            self.save_state()?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn complete_resumed_task(
         &mut self,
         bus: &mut impl AgentBus,
@@ -390,7 +642,13 @@ impl<E: EngineProvider> AgentHost<E> {
             &bridge,
             &view,
             if succeeded { "done" } else { "failed" },
-            if succeeded { "PRX turn completed" } else { "PRX turn failed" },
+            if !succeeded {
+                "PRX turn failed"
+            } else if self.engine.signed_bridge_approvals() {
+                "PRX tool approval accepted"
+            } else {
+                "PRX turn completed"
+            },
         )
         .await?;
         self.state.approvals.remove(conversation_id);
@@ -453,8 +711,8 @@ impl<E: EngineProvider> AgentHost<E> {
     }
 }
 
-pub(crate) fn valid(state: &crate::Checkpoint) -> bool {
-    state.approvals.len() <= MAX_APPROVALS
+pub(crate) fn valid(state: &crate::Checkpoint, signed_bridge: bool) -> bool {
+    (signed_bridge || state.approvals.len() <= MAX_APPROVALS)
         && state.approvals.iter().all(|(conversation, bridge)| {
             conversation == &bridge.conversation_id
                 && [
@@ -470,6 +728,12 @@ pub(crate) fn valid(state: &crate::Checkpoint) -> bool {
                 .into_iter()
                 .all(|value| !value.is_empty() && value.len() <= 1024)
         })
+}
+
+pub(crate) fn grant_arguments(decision: &str, approval: &EngineApproval) -> Value {
+    json!({"decision_id":decision,"pending_tool":approval.tool,
+        "arguments_summary":approval.arguments_summary,"effect":approval.effect,
+        "call_digest":approval.call_digest,"deadline_ms":approval.deadline_ms})
 }
 
 fn validate_task(view: &Value, bridge: &ApprovalBridge, principal_id: &str) -> Result<()> {
@@ -823,7 +1087,7 @@ mod tests {
             arguments_summary: json!({"path":"report.txt"}),
             effect: "file_write".into(),
             call_digest: "abc123".into(),
-            deadline_ms: 600_010,
+            deadline_ms: Some(600_010),
         }
     }
 
@@ -851,7 +1115,7 @@ mod tests {
             erase_session_on_delete: false,
         };
         config.rules.clear();
-        config.engine = Some(crate::EngineConfig { prx: prx.clone() });
+        config.engine = Some(crate::EngineConfig::Prx { prx: prx.clone() });
         let engine = crate::PrxEngine::new(&prx, 8)?;
         let mut host = AgentHost::new(config, engine)?;
         host.state.principal_id = "agent-principal".into();
@@ -919,7 +1183,11 @@ mod tests {
             let (_root, mut host) = prx_host(&server)?;
             let mut bus = TestBus::default();
             request_approval(&mut host, &mut bus).await?;
-            assert_eq!(host.state.approvals["conversation"].deadline_ms, 1000);
+            assert_eq!(
+                host.state.approvals["conversation"].deadline_ms,
+                Some(1000),
+                "finite HTTP approval expiry must survive optional-expiry conversion"
+            );
             if !timeout {
                 human_decision(&mut bus, false);
             }
@@ -1003,11 +1271,21 @@ mod tests {
         let first_task = bus.task["task_id"].clone();
         let config = host.config.clone();
         drop(host);
-        let engine =
-            crate::PrxEngine::new(&config.engine.as_ref().ok_or("missing engine config")?.prx, 8)?;
+        let engine = crate::PrxEngine::new(
+            config
+                .engine
+                .as_ref()
+                .and_then(crate::EngineConfig::prx)
+                .ok_or("missing engine config")?,
+            8,
+        )?;
         let mut host = AgentHost::new(config, engine)?;
         assert!(host.state.approvals["conversation"].phase == ApprovalPhase::AwaitingDecision);
-        assert_eq!(host.state.approvals["conversation"].deadline_ms, 300_000);
+        assert_eq!(
+            host.state.approvals["conversation"].deadline_ms,
+            Some(300_000),
+            "restored approval must retain the remote finite deadline"
+        );
         human_decision(&mut bus, true);
         host.drive_approvals(&mut bus, 4).await?;
         let events = host.engine.poll(5).await?;
@@ -1211,15 +1489,22 @@ mod tests {
         let (_root, mut host) = prx_host(&server)?;
         let mut bus = TestBus::default();
         request_approval(&mut host, &mut bus).await?;
-        host.state.approvals.get_mut("conversation").ok_or("bridge")?.deadline_ms = u64::MAX;
+        host.state.approvals.get_mut("conversation").ok_or("bridge")?.deadline_ms = Some(u64::MAX);
         host.save_state()?;
         let config = host.config.clone();
         drop(host);
-        let engine = crate::PrxEngine::new(&config.engine.as_ref().ok_or("config")?.prx, 8)?;
+        let engine = crate::PrxEngine::new(
+            config.engine.as_ref().and_then(crate::EngineConfig::prx).ok_or("config")?,
+            8,
+        )?;
         let before = crate::bus::now_ms();
         let host = AgentHost::new(config, engine)?;
-        let deadline = host.state.approvals["conversation"].deadline_ms;
-        assert!(deadline >= before + 600_000 && deadline <= crate::bus::now_ms() + 600_000);
+        let deadline =
+            host.state.approvals["conversation"].deadline_ms.ok_or("missing HTTP deadline")?;
+        assert!(
+            deadline >= before + 600_000 && deadline <= crate::bus::now_ms() + 600_000,
+            "HTTP recovery must still cap restored deadlines to the configured bound"
+        );
         Ok(())
     }
 }

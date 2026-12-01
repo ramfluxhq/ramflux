@@ -6,11 +6,13 @@ pub mod account_reach;
 pub mod agent_profile;
 pub mod attachment_wire;
 
+pub mod builtin_key_rotation;
 mod canonical_json;
 pub mod client_discovery;
 pub mod custody;
 pub mod large_attachment;
 pub mod message;
+pub use builtin_key_rotation::*;
 pub use client_discovery::*;
 pub mod a2ui;
 mod core_types;
@@ -145,14 +147,17 @@ pub use call_resolution::*;
 
 mod wake_v2;
 pub use wake_v2::{
-    CALL_MAX_LIFETIME_SECONDS, CLOCK_UNCERTAINTY_SECONDS, CallIntentAction, CallIntentKind,
-    CallIntentV1, GATEWAY_CALL_INTENT_AUDIENCE, MAX_NOTIFICATION_ID_BYTES,
-    MESSAGE_MAX_LIFETIME_SECONDS, NOTIFY_WAKE_AUDIENCE, SignedCallIntentV1, SignedWakeV2,
-    TEST_MAX_LIFETIME_SECONDS, WakeAction, WakeClass, WakeSignatureAlg, WakeV2, call_intent_digest,
-    call_intent_signing_bytes, effective_expiry, parse_signed_call_intent_v1, parse_signed_wake_v2,
-    remaining_whole_seconds, wake_request_digest, wake_signing_bytes,
+    CALL_MAX_LIFETIME_SECONDS, CLEAR_MAX_LIFETIME_SECONDS, CLOCK_UNCERTAINTY_SECONDS,
+    CallIntentAction, CallIntentKind, CallIntentV1, GATEWAY_CALL_INTENT_AUDIENCE,
+    MAX_NOTIFICATION_ID_BYTES, MESSAGE_MAX_LIFETIME_SECONDS, NOTIFY_WAKE_AUDIENCE,
+    SignedCallIntentV1, SignedWakeV2, TEST_MAX_LIFETIME_SECONDS, WakeAction, WakeClass,
+    WakeSignatureAlg, WakeV2, call_intent_digest, call_intent_signing_bytes, effective_expiry,
+    parse_signed_call_intent_v1, parse_signed_wake_v2, remaining_whole_seconds,
+    wake_request_digest, wake_signing_bytes,
 };
 
+pub mod avatar;
+pub mod device_label;
 mod identity_name;
 mod identity_profile;
 pub use identity_name::{

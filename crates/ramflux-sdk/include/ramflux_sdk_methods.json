@@ -1,5 +1,23 @@
 {
   "abi_major": 2,
+  "events": [
+    {
+      "agent_id_namespace": "prx_target",
+      "delivery": "account_journal",
+      "fields": {
+        "agent_id": "string|null",
+        "attempt": "u8:1..8",
+        "conversation_id": "string",
+        "state": "in_progress|completed|failed_final"
+      },
+      "name": "prx.history.erase.changed",
+      "states": [
+        "in_progress",
+        "completed",
+        "failed_final"
+      ]
+    }
+  ],
   "methods": [
     {
       "bridge_allowed": true,
@@ -293,6 +311,15 @@
       "bridge_allowed": true,
       "capability": "account",
       "key_export": false,
+      "name": "account.presence.note",
+      "secret_input": false,
+      "secret_output": false,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "account",
+      "key_export": false,
       "name": "account.recover.begin",
       "secret_input": true,
       "secret_output": true,
@@ -490,6 +517,15 @@
     {
       "bridge_allowed": true,
       "capability": "agent",
+      "key_export": false,
+      "name": "agent.turn.stop",
+      "secret_input": false,
+      "secret_output": false,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "agent",
       "key_export": true,
       "name": "agent.create",
       "secret_input": false,
@@ -627,6 +663,15 @@
       "capability": "account",
       "key_export": false,
       "name": "attachment.import.cancel",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "account",
+      "key_export": false,
+      "name": "attachment.import.export",
       "secret_input": true,
       "secret_output": true,
       "show_once": false
@@ -1203,9 +1248,9 @@
       "capability": "contact.verify.cas",
       "contract": "CONTACT-VERIFY-CAS-01",
       "key_export": false,
-      "message_descriptor_blake3": "7ab980865804f76e391c44f6b83f9ddaa6d9003182d07742db2dda57b7344005",
+      "message_descriptor_blake3": "5eb1832c8daa94136f65d27f3ebec8c27e706440b9d0ad95d82d7b599816ff6c",
       "name": "contact.verify",
-      "product_pin": "d4f7eb90bbae611e19018f434849567bf87bd9ef",
+      "product_pin": "a45c9acf4ee34f070f07eae14c214c242e49bd97",
       "request_type": "ramflux.message.v1.ContactSafetyVerifyRequest",
       "response_type": "ramflux.message.v1.ContactSafetyVerifyResult",
       "secret_input": true,
@@ -1236,6 +1281,15 @@
       "key_export": false,
       "name": "conversation.disappearing.set",
       "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "conversation",
+      "key_export": false,
+      "name": "conversation.dm.id",
+      "secret_input": false,
       "secret_output": true,
       "show_once": false
     },
@@ -1360,6 +1414,15 @@
       "bridge_allowed": true,
       "capability": "device",
       "key_export": false,
+      "name": "device.pair.compare",
+      "secret_input": false,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "device",
+      "key_export": false,
       "name": "device.pair.confirm",
       "secret_input": true,
       "secret_output": true,
@@ -1424,6 +1487,15 @@
       "capability": "device",
       "key_export": false,
       "name": "device.refresh",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "device",
+      "key_export": false,
+      "name": "device.rename",
       "secret_input": true,
       "secret_output": true,
       "show_once": false
@@ -2035,6 +2107,24 @@
       "bridge_allowed": true,
       "capability": "conversation",
       "key_export": false,
+      "name": "conversation.send.pending",
+      "secret_input": false,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "conversation",
+      "key_export": false,
+      "name": "conversation.send.status",
+      "secret_input": false,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "conversation",
+      "key_export": false,
       "name": "conversation.edit",
       "secret_input": true,
       "secret_output": true,
@@ -2126,6 +2216,15 @@
       "capability": "node",
       "key_export": false,
       "name": "node.set_enabled",
+      "secret_input": false,
+      "secret_output": false,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "notification",
+      "key_export": false,
+      "name": "notification.items",
       "secret_input": false,
       "secret_output": false,
       "show_once": false
@@ -2577,6 +2676,42 @@
       "key_export": false,
       "name": "profile.update",
       "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "profile",
+      "key_export": false,
+      "name": "profile.avatar.set",
+      "secret_input": true,
+      "secret_output": false,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "profile",
+      "key_export": false,
+      "name": "profile.avatar.remove",
+      "secret_input": false,
+      "secret_output": false,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "profile",
+      "key_export": false,
+      "name": "profile.avatar.get",
+      "secret_input": false,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "contact",
+      "key_export": false,
+      "name": "contact.avatar.get",
+      "secret_input": false,
       "secret_output": true,
       "show_once": false
     }

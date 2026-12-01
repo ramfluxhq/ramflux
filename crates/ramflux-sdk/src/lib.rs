@@ -67,6 +67,7 @@ mod attachment_send;
 pub use attachment_send::PlaintextDigester;
 mod agent_record;
 pub mod custody;
+pub mod prx_history;
 pub mod prx_host;
 mod prx_owner;
 mod surface;
@@ -137,9 +138,9 @@ pub use bus::{
     LocalBusConversationDisappearingSetRequest, LocalBusConversationMuteRequest,
     LocalBusConversationRequest, LocalBusCreatedAccount, LocalBusCreatedAccountState,
     LocalBusCreationClient, LocalBusDeviceListResponse, LocalBusDeviceRecord,
-    LocalBusDeviceRevokeRequest, LocalBusDeviceSyncExportRequest, LocalBusErrorBody,
-    LocalBusFederationRoute, LocalBusFrame, LocalBusFrameKind, LocalBusGrantRequest,
-    LocalBusGrantRevokeRequest, LocalBusGrantStandingApprovalCreateRequest,
+    LocalBusDeviceRenameRequest, LocalBusDeviceRevokeRequest, LocalBusDeviceSyncExportRequest,
+    LocalBusErrorBody, LocalBusFederationRoute, LocalBusFrame, LocalBusFrameKind,
+    LocalBusGrantRequest, LocalBusGrantRevokeRequest, LocalBusGrantStandingApprovalCreateRequest,
     LocalBusGrantStandingApprovalRevokeRequest, LocalBusIoCause,
     LocalBusMcpApprovalDecisionRequest, LocalBusMcpApprovalGrantRequest,
     LocalBusMcpServerAddRequest, LocalBusMcpToolCallRequest, LocalBusMemberRoute,

@@ -3,6 +3,7 @@
 
 mod account_local;
 pub(crate) mod account_runtime;
+mod avatar;
 mod background;
 #[cfg(test)]
 pub(crate) use account_runtime::apply_ack_flush;
@@ -54,6 +55,7 @@ mod host_branch;
 mod host_manage;
 pub mod io;
 mod journal;
+pub(crate) use journal::retention as retain_events;
 mod lifecycle;
 mod lifecycle_registry;
 mod metadata;
@@ -69,6 +71,7 @@ pub(crate) mod read_model;
 mod readers;
 mod requests;
 pub(crate) mod secrets;
+pub(crate) mod session_event;
 mod session_lease;
 pub use session_lease::SessionLeasePriority;
 pub(crate) mod push_receiver;
@@ -76,6 +79,8 @@ pub mod shared_snapshot;
 mod socket;
 pub mod state;
 mod subscription;
+#[cfg(feature = "c-abi")]
+pub(crate) use subscription::access_revoked as subscription_access_revoked;
 mod supervisor;
 pub(crate) mod sync_driver;
 mod sync_status;

@@ -108,6 +108,22 @@ pub(crate) struct AccountUnlock {
 pub(crate) struct AccountCreate {
     #[arg(long)]
     pub(crate) display_name: String,
+    /// Create from one PIN line on stdin and print recovery JSON (test-only).
+    /// Intended for daemons started with --itest-memory-vault; requires `RAMFLUX_ITEST_BUILD=1`.
+    #[cfg(feature = "itest-memory-vault")]
+    #[arg(long)]
+    pub(crate) itest_noninteractive: bool,
+}
+
+#[cfg(feature = "itest-memory-vault")]
+pub(crate) fn require_itest_noninteractive() -> Result<(), crate::RfError> {
+    if std::env::var("RAMFLUX_ITEST_BUILD").as_deref() != Ok("1") {
+        return Err(crate::RfError::Refused {
+            code: "ItestNoninteractiveDisabled",
+            message: "--itest-noninteractive requires RAMFLUX_ITEST_BUILD=1 at runtime".into(),
+        });
+    }
+    Ok(())
 }
 
 #[derive(Args)]

@@ -1,7 +1,15 @@
 {
-  "census_hash": "dxPMgUPTsFkTH7Hopg9LvWQXs5fbDxyD9CAG4MqkOR8",
+  "census_hash": "fpYSa_STK09SemQiyC6d4CIeYsNNHNxP6WUR1svtXo0",
   "reference_sha256": "11735f50be9f369cc4148ae41f14ede97de850120e90176e862f8e0907abe139",
   "rule_hashes": [
+    {
+      "hash": "j6nlsetqHnlpQ6SsM0kw5XUoKkTESNaQdsO0y9xIb5o",
+      "id": "actor/branch-lease/status"
+    },
+    {
+      "hash": "2GFX6IMHcw6iLqf8n81cQGKgllhHCQDccxlq5cbFNz4",
+      "id": "actor/custody-authority-refresh-owner"
+    },
     {
       "hash": "q6HM8YAKXD0r02_CO96C1bkTJjlyApKGgD7kgILy0TY",
       "id": "actor/identity/safety-verification-migration/v1"
@@ -47,7 +55,7 @@
       "id": "sql/bot_trust_pin"
     },
     {
-      "hash": "Age-yuHNcUlrTfXJlzr7tIBXHkt9v9SC_h36PkLOB_E",
+      "hash": "DaHL-6EJiaX7qWoU-H9IPwPqnsBkey5H2Pa_KUeivAE",
       "id": "sql/contact_link_decision"
     },
     {
@@ -67,7 +75,7 @@
       "id": "sql/contact_request_authority_floor"
     },
     {
-      "hash": "SnDgBtYuP3LwKjE8SnjvnwksLbEBKL6WN99D_iMbT44",
+      "hash": "0dYYv2l07uSnLiA5G9IIEmt71Riyg41MscpZGVXrceg",
       "id": "sql/contact_request_decision"
     },
     {
@@ -493,6 +501,10 @@
     {
       "hash": "nDBucivX0RYKfaZP7tC22r7caeLbnp1NTcb_ISgLOkA",
       "id": "sql/runtime_actor_state"
+    },
+    {
+      "hash": "bOPDE1uy_Ya0gGrtnsb4D4iNsTcez_cYdzc9AvsyP_4",
+      "id": "sql/runtime_actor_state/custody-issued-revision"
     },
     {
       "hash": "bZM4xsBIx0WcTF7XpWqIo5gs_WJ49dxTw9vMZxe9iLk",

@@ -373,6 +373,7 @@ fn agent_plan(
         previous_agent_head_hash: None,
         previous_master_certificate_hash: None,
         next_range: 1,
+        parent: None,
     })
 }
 pub struct NativeScenario {

@@ -52,19 +52,29 @@ methods! {
     LocalRead(Always) => Actor: ["debug.call.key_state"];
     LocalRead(Always) => Reader: ["search.query", "search.index.status"];
     LocalRead(Always) => Supervisor: ["search.cancel", "search.cursor.close", "search.index.rebuild.cancel"];
-    LocalRead(Always) => Reader: ["attachment.limits", "attachment.transfer.list"];
+    LocalRead(Always) => Reader: [
+        "attachment.limits",
+        "attachment.transfer.list",
+        "attachment.import.status",
+        "attachment.import.read",
+        "attachment.import.export",
+    ];
     LocalMutation(Always) => Supervisor: ["attachment.transfer.pause", "attachment.transfer.resume"];
     LocalMutation(Always) => Actor: ["search.index.rebuild"];
-    LocalRead(Always) => Actor: ["account.config.get", "diag.residue", "call.media.status"];
+    LocalRead(Always) => Actor: ["account.config.get", "diag.residue", "call.media.status", "conversation.send.status"];
     LocalMutation(Always) => Actor: ["call.media.open", "call.media.set_muted", "call.media.audio_active", "call.media.audio_route", "call.media.close"];
     LocalRead(Always) => Actor: ["call.transport.status"];
     LocalMutation(Always) => Actor: ["call.transport.push_pcm", "call.transport.push_frame", "call.transport.take_pcm", "call.transport.close"];
     NeedsNetwork(RelaySelected) => Actor: ["object.put", "object.put.finish", "object.delete"];
     NeedsNetwork(AuthorityFromNode) => Actor: ["attachment.enable"];
     LocalFirst(Always) => Actor: ["object.get", "object.get.begin", "username.mutate", "profile.update", "account.reach.set"];
-    LocalRead(Always) => Actor: ["a2i.list_pending", "agent.approval.list", "agent.catalog", "agent.job.list", "agent.job.sessions", "device.pair.status", "device.transfer.status", "push.keyset.get"];
+    LocalRead(Always) => Actor: ["profile.avatar.get", "contact.avatar.get"];
+    LocalMutation(Always) => Actor: ["profile.avatar.set", "profile.avatar.remove"];
+    LocalRead(Always) => Actor: ["a2i.list_pending", "agent.approval.list", "agent.catalog", "agent.job.list", "agent.job.sessions", "conversation.send.pending", "device.pair.compare", "device.pair.status", "device.transfer.status", "notification.items", "push.keyset.get"];
     LocalMutation(Always) => Actor: [
         "account.config.set",
+        "account.presence.note",
+        "device.rename",
         "a2i.acknowledge",
         "agent.approval.decide",
         "agent.approval.publish",
@@ -74,13 +84,12 @@ methods! {
         "agent.job.session",
         "agent.pause",
         "agent.progress",
+        "agent.turn.stop",
         "agent.resume",
         "agent.update",
         "attachment.import.begin",
         "attachment.import.cancel",
         "attachment.import.finish",
-        "attachment.import.read",
-        "attachment.import.status",
         "attachment.prepare.begin",
         "attachment.prepare.cancel",
         "attachment.prepare.chunk",
@@ -207,6 +216,7 @@ methods! {
         "contact.verification.status",
         "conversation.security",
         "conversation.directory",
+        "conversation.dm.id",
         "conversation.list",
         "device.list",
         "grant.list",
@@ -406,7 +416,7 @@ mod pairing_tests {
     use super::*;
     #[test]
     fn pairing_status_uses_coordinator_without_ordinary_network() -> Result<(), &'static str> {
-        for name in ["device.pair.status", "device.transfer.status"] {
+        for name in ["device.pair.compare", "device.pair.status", "device.transfer.status"] {
             let method = classify(name).ok_or("missing pairing status route")?;
             assert_eq!(
                 method.route,

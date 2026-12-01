@@ -5,11 +5,13 @@
 
 use crate::{DeliveryClass, NotificationDeliveryClass, ProtocolError};
 
-/// Decision 4 client classes. Only invitation production is `CallWake`.
+/// Decision 4 client classes, plus the clear wake. Only invitation production is `CallWake`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ClientDeliveryClass {
     Message,
     CallWake,
+    /// Content-free clear of another device's notification.
+    Clear,
 }
 
 /// Provider mapping after class/mode. Typing never reaches here.
@@ -17,6 +19,8 @@ pub enum ClientDeliveryClass {
 pub enum ProviderPush {
     MessageWake,
     CallWakeVoip,
+    /// Content-free clear. Not a message alert and not `VoIP`.
+    Clear,
     None,
 }
 
@@ -47,6 +51,7 @@ pub fn client_class_from_notification(class: &NotificationDeliveryClass) -> Clie
     match class {
         NotificationDeliveryClass::CallWakeNotification
         | NotificationDeliveryClass::ConferenceWakeNotification => ClientDeliveryClass::CallWake,
+        NotificationDeliveryClass::ClearNotification => ClientDeliveryClass::Clear,
         NotificationDeliveryClass::SelfDeviceControlNotification
         | NotificationDeliveryClass::UserContentNotification
         | NotificationDeliveryClass::AiTaskNotification
@@ -64,6 +69,7 @@ pub fn provider_push(class: ClientDeliveryClass, ephemeral: bool) -> ProviderPus
     match class {
         ClientDeliveryClass::Message => ProviderPush::MessageWake,
         ClientDeliveryClass::CallWake => ProviderPush::CallWakeVoip,
+        ClientDeliveryClass::Clear => ProviderPush::Clear,
     }
 }
 
@@ -103,6 +109,7 @@ mod tests {
             match want {
                 ClientDeliveryClass::Message => assert_eq!(durable, ProviderPush::MessageWake),
                 ClientDeliveryClass::CallWake => assert_eq!(durable, ProviderPush::CallWakeVoip),
+                ClientDeliveryClass::Clear => assert_eq!(durable, ProviderPush::Clear),
             }
         }
     }

@@ -143,3 +143,5 @@ crates/ramflux-storage/src/account_db/username_directory.rs | decode_name | 1 | 
 crates/ramflux-storage/src/account_db/backup_media.rs | backup_media_state | 1 | E | excluded=bounded encrypted media recovery records; not Envelope/Ack/Nack admission
 crates/ramflux-storage/src/account_db/backup_media.rs | backup_media_state | 2 | E | excluded=bounded encrypted media recovery records; not Envelope/Ack/Nack admission
 crates/ramflux-storage/src/account_db/backup_account_reach.rs | decode | 1 | E | excluded=account reach policy or local message intent metadata; no message Envelope/Ack/Nack admission
+crates/ramflux-storage/src/account_db/pairing/issued_revision.rs | decode | 1 | E | excluded=closed bounded range and issued revision floor; never admits an Envelope/Ack/Nack
+crates/ramflux-storage/src/account_db/runtime/operations.rs | pending_operation_responses | 1 | E | excluded=bounded internal account operation progress outside Envelope/Ack/Nack containment closure

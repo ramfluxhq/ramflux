@@ -16,11 +16,12 @@ crates/ramflux-sdk/src/attachment_send/bus.rs | renew | 1 | E | excluded=local b
 crates/ramflux-sdk/src/attachment_send/bus.rs | revoke | 1 | E | excluded=local bus request body; SDK authorizes the account before any attachment admission
 crates/ramflux-sdk/src/attachment_send/bus.rs | status | 1 | E | excluded=local bus request body; SDK authorizes the account before any attachment admission
 crates/ramflux-sdk/src/attachment_send/grant_wrap.rs | load | 1 | E | excluded=account-local grant book; not signed Envelope/Ack/Nack ingress
-crates/ramflux-sdk/src/attachment_send/handles.rs | begin_inner | 1 | E | excluded=local bus request body; SDK authorizes the account before any attachment admission
-crates/ramflux-sdk/src/attachment_send/handles.rs | cancel_inner | 1 | E | excluded=local bus request body; SDK authorizes the account before any attachment admission
-crates/ramflux-sdk/src/attachment_send/handles.rs | finish_inner | 1 | E | excluded=local bus request body; SDK authorizes the account before any attachment admission
-crates/ramflux-sdk/src/attachment_send/handles.rs | read_inner | 1 | E | excluded=local bus request body; SDK authorizes the account before any attachment admission
-crates/ramflux-sdk/src/attachment_send/handles.rs | status_inner | 1 | E | excluded=local bus request body; SDK authorizes the account before any attachment admission
+crates/ramflux-sdk/src/attachment_send/handles.rs | begin_with_pause | 1 | E | excluded=local bus request body; SDK authorizes the account before any attachment admission
+crates/ramflux-sdk/src/attachment_send/handles.rs | cancel | 1 | E | excluded=local bus request body; SDK authorizes the account before any attachment admission
+crates/ramflux-sdk/src/attachment_send/handles.rs | finish | 1 | E | excluded=local bus request body; SDK authorizes the account before any attachment admission
+crates/ramflux-sdk/src/attachment_send/handles.rs | import_resume | 1 | E | excluded=local bus request body; SDK authorizes the account before any attachment admission
+crates/ramflux-sdk/src/attachment_send/handles.rs | read | 1 | E | excluded=local bus request body; SDK authorizes the account before any attachment admission
+crates/ramflux-sdk/src/attachment_send/handles.rs | status | 1 | E | excluded=local bus request body; SDK authorizes the account before any attachment admission
 crates/ramflux-sdk/src/attachment_send/owner_wire.rs | reply_object | 1 | E | excluded=attachment plane owner-result object id; not signed Envelope/Ack/Nack ingress
 crates/ramflux-sdk/src/attachment_send/retire.rs | load_record | 1 | E | excluded=account-local retirement record; not signed Envelope/Ack/Nack ingress
 crates/ramflux-sdk/src/attachment_send/retire.rs | settle | 1 | E | excluded=attachment plane retirement reply of the home relay; not signed Envelope/Ack/Nack ingress
@@ -46,8 +47,7 @@ crates/ramflux-sdk/src/bus/backup_jobs/output_ownership.rs | recover | 1 | E | e
 crates/ramflux-sdk/src/bus/backup_jobs/reclamation.rs | complete | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/bus/backup_jobs/reclamation.rs | full_install_ready | 1 | E | excluded=closed device-local pairing registry, selection, reference or display metadata outside signed Envelope/Ack/Nack closure
 crates/ramflux-sdk/src/bus/backup_jobs/recovery.rs | recover_jobs_excluding | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
-crates/ramflux-sdk/src/bus/backup_jobs/service.rs | fail_install | 1 | E | excluded=target type is not in Envelope/Ack/Nack containment closure
-crates/ramflux-sdk/src/bus/backup_jobs/service.rs | fail_install | 2 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
+crates/ramflux-sdk/src/bus/backup_jobs/failure.rs | project | 1 | E | excluded=typed account-local BackupFailure metadata; outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/bus/backup_jobs/workers.rs | archive_counts | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/bus/client_prompt.rs | replyable | 1 | C | admission=crates/ramflux-sdk/src/bus/io.rs#read_local_bus_frame#1,crates/ramflux-sdk/src/bus/io.rs#read_json_after_discriminator#1
 crates/ramflux-sdk/src/bus/connection.rs | open_subscription | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
@@ -73,8 +73,6 @@ crates/ramflux-sdk/src/bus/dispatch/contact.rs | dispatch_contact_bus_request | 
 crates/ramflux-sdk/src/bus/dispatch/contact.rs | dispatch_contact_bus_request | 3 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/bus/dispatch/contact.rs | dispatch_contact_bus_request | 4 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/bus/dispatch/contact.rs | dispatch_contact_bus_request | 5 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
-crates/ramflux-sdk/src/bus/dispatch/contact.rs | dispatch_contact_bus_request | 6 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
-crates/ramflux-sdk/src/bus/dispatch/contact.rs | dispatch_contact_bus_request | 7 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/bus/dispatch/contact.rs | dispatch_contact_verify | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/bus/dispatch/contact.rs | provisional_safety | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/bus/dispatch/contact_resolution.rs | parse_selector | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
@@ -87,6 +85,7 @@ crates/ramflux-sdk/src/bus/dispatch/deferred_attachment.rs | dispatch_until | 1 
 crates/ramflux-sdk/src/bus/dispatch/device.rs | dispatch_device_bus_request | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/bus/dispatch/device.rs | dispatch_device_bus_request | 2 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/bus/dispatch/device.rs | dispatch_device_bus_request | 3 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
+crates/ramflux-sdk/src/bus/dispatch/device.rs | dispatch_device_bus_request | 4 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/bus/dispatch/device.rs | dispatch_push_route_set | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/bus/dispatch/device.rs | dispatch_push_route_test | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/bus/dispatch/device.rs | stored_device_policy | 1 | D | admitted-before-persist; stored row is not an ingress decoder
@@ -218,6 +217,9 @@ crates/ramflux-sdk/src/client/contact_requests/metadata.rs | read | 2 | D | admi
 crates/ramflux-sdk/src/client/contact_requests/metadata.rs | read | 3 | D | admitted-before-persist; stored row is not an ingress decoder
 crates/ramflux-sdk/src/client/contact_roots.rs | contact_root_source | 1 | D | admitted-before-persist; stored row is not an ingress decoder
 crates/ramflux-sdk/src/client/delivery_receipts.rs | restage_failed_delivery_receipt | 1 | D | admitted-before-persist; stored row is not an ingress decoder
+crates/ramflux-sdk/src/client/device_label.rs | pending_from_checkpoint | 1 | E | excluded=account-local pending label written by this device; not signed Envelope/Ack/Nack ingress
+crates/ramflux-sdk/src/client/device_label.rs | read_pending_file | 1 | E | excluded=account-local pending label written by this device; not signed Envelope/Ack/Nack ingress
+crates/ramflux-sdk/src/client/device_label.rs | receive_device_label | 1 | A | strict=parse_i_json; admission=own-device signed label verified before the local label store
 crates/ramflux-sdk/src/client/dm.rs | franking_report_metadata_for_delivery | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/client/dm.rs | receive_gateway_plaintext_deliveries | 1 | D | admitted-before-persist; stored row is not an ingress decoder
 crates/ramflux-sdk/src/client/generated_fields.rs | shape | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
@@ -311,6 +313,8 @@ crates/ramflux-sdk/src/custody/pairing/participant/full/source_reconciliation.rs
 crates/ramflux-sdk/src/custody/pairing/private_credential/frontend.rs | prompt | 1 | C | admission=crates/ramflux-sdk/src/bus/io.rs#read_local_bus_frame#1
 crates/ramflux-sdk/src/custody/pairing/publication.rs | decode_candidate | 1 | E | excluded=local own-db pairing head (Publication wrapping an Envelope); not network ingress
 crates/ramflux-sdk/src/custody/pairing/publication.rs | decode_ref | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
+crates/ramflux-sdk/src/custody/pairing/sas_comparison.rs | compare_bus | 1 | E | excluded=local bus request body; the scanned SAS record is checked against the current local ceremony, not admitted as a signed envelope
+crates/ramflux-sdk/src/custody/pairing/sas_comparison.rs | peer_matches | 1 | E | excluded=closed device-local pairing comparison record outside signed Envelope/Ack/Nack closure
 crates/ramflux-sdk/src/custody/pairing/transfer_payload.rs | decode_retained_floors | 1 | A | strict=parse_i_json_secret; admission=assembled SAS-channel floor artifact then exact count length hash and canonical validation
 crates/ramflux-sdk/src/custody/pairing/transfer_payload.rs | open_payload | 1 | A | strict=parse_i_json_secret; admission=decrypted Auth HPKE original-byte strict payload then transcript/selection validation
 crates/ramflux-sdk/src/custody/primary_signing.rs | read | 1 | A | strict=parse_i_json; admission=retained pairing publication or signed receipt bytes decoded before current native verification and scoped recovery
@@ -334,6 +338,7 @@ crates/ramflux-sdk/src/mls/group/post.rs | is_profile | 1 | E | excluded=local o
 crates/ramflux-sdk/src/mls/group/store.rs | read | 1 | D | admitted-before-persist: device-local group rows are serialized from typed state into mls_kv by this module; not an ingress decoder
 crates/ramflux-sdk/src/mls/order.rs | decode_establish_row | 1 | D | admitted-before-persist: the establish row is written by this module before submit from a typed EstablishRow; not an ingress decoder
 crates/ramflux-sdk/src/mls/order.rs | get | 1 | D | admitted-before-persist: the conversation row is written by this module through put from a typed ConvState; not an ingress decoder
+crates/ramflux-sdk/src/node/discovery.rs | fetch_builtin_key_rotation | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure; strict=parse_i_json
 crates/ramflux-sdk/src/node/discovery.rs | fetch_client_record | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/node/probe.rs | app_challenge | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/node/store.rs | load | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
@@ -389,8 +394,13 @@ crates/ramflux-sdk/src/bus/username_directory.rs | prepare | 3 | E | excluded=ac
 crates/ramflux-sdk/src/bus/username_directory/open_messages.rs | prepare_reply | 1 | E | excluded=account reach policy or local message intent metadata; no message Envelope/Ack/Nack admission
 crates/ramflux-sdk/src/bus/username_directory/reach.rs | prepare_set | 1 | E | excluded=account reach policy or local message intent metadata; no message Envelope/Ack/Nack admission
 crates/ramflux-sdk/src/c_abi/v2/native_error.rs | details | 1 | E | excluded=typed public reach-conflict error projection after authenticated SDK validation; no signed message Envelope/Ack/Nack ingress
+crates/ramflux-sdk/src/c_abi/v2/session_events.rs | account_key | 1 | E | excluded=SDK-owned account.session.changed frame already built by this daemon; no signed envelope admission
 crates/ramflux-sdk/src/bus/attachment_plane.rs | upload_status | 1 | A | strict=parse_i_json; admission=A ingress boundary: attachment upload-status reply from the home relay (untrusted peer bytes)
+crates/ramflux-sdk/src/bus/avatar/apply.rs | apply_avatar_author | 1 | A | strict=parse_i_json; admission=signed personal avatar record inside an authenticated Control before any pixel is shown
 crates/ramflux-sdk/src/client/layer_renewal.rs | receive_own_layer_renewal | 1 | A | admission=strict parse_i_json, then canonical re-encode equality, then verify_enrollment_layer against the current roster certificate and endorsed sequence before any write
+crates/ramflux-sdk/src/attachment_send/handles.rs | export | 1 | E | excluded=local bus request body; SDK authorizes the account before any attachment admission
+crates/ramflux-sdk/src/attachment_send/import_journal.rs | decode | 1 | E | excluded=account-local import record in the encrypted account DB; not signed Envelope/Ack/Nack ingress
+crates/ramflux-sdk/src/attachment_send/import_journal.rs | load_binding | 1 | E | excluded=account-local operation binding in the encrypted account DB; not signed Envelope/Ack/Nack ingress
 crates/ramflux-sdk/src/bus/dispatch/call_media.rs | parse | 1 | E | excluded=typed closed call.media body from the in-process host; no signed envelope is admitted here
 crates/ramflux-sdk/src/c_abi/v2/media.rs | bind_open | 1 | E | excluded=completion JSON written by this SDK execute path for its own open; no signed envelope is admitted here
 crates/ramflux-sdk/src/c_abi/v2/diag.rs | ramflux_v2_diag_init | 1 | E | excluded=local host diagnostics config, size-capped, no message Envelope/Ack/Nack ingress; only registered keys survive
@@ -403,3 +413,14 @@ crates/ramflux-sdk/src/custody/gateway_mls_fixture.rs | answer | 4 | E | exclude
 crates/ramflux-sdk/src/custody/gateway_mls_fixture.rs | answer | 5 | E | excluded=native MLS gateway test fixture; outside the signed-envelope closure
 crates/ramflux-sdk/src/custody/gateway_mls_fixture.rs | answer | 6 | E | excluded=native MLS gateway test fixture; outside the signed-envelope closure
 crates/ramflux-sdk/src/custody/gateway_mls_fixture.rs | send_frame | 1 | E | excluded=native MLS gateway test fixture; outside the signed-envelope closure
+crates/ramflux-sdk/src/client/agent_activity/approval.rs | binding | 1 | E | excluded=account-local immutable bridge binding from an SDK-admitted native MCP task request; outside signed-envelope ingress
+crates/ramflux-sdk/src/bus/dispatch/agent_approval.rs | decode_claim | 1 | E | excluded=typed local bus binding reference; actual native source and argument commitment are verified before storage
+crates/ramflux-sdk/src/custody/pairing/refresh_owner.rs | decode | 1 | E | excluded=bounded encrypted device-local repair metadata; candidate authority is independently verified before use
+crates/ramflux-sdk/src/bus/account_runtime/branch_lease.rs | load_status | 1 | E | excluded=bounded device-local retry scheduling metadata; no authority capability or portable payload
+crates/ramflux-sdk/src/attachment_send/store.rs | rows_for_operation | 1 | E | excluded=account-local prepare metadata; not signed Envelope/Ack/Nack ingress
+crates/ramflux-sdk/src/bus/dispatch/conversation_send_status.rs | status | 1 | E | excluded=local bus status request; target type is outside Envelope/Ack/Nack containment closure
+crates/ramflux-sdk/src/bus/dispatch/conversation_send_pending.rs | intent_view | 1 | E | excluded=account-local unfinished-send intent; not signed Envelope/Ack/Nack ingress
+crates/ramflux-sdk/src/attachment_send/send_journal.rs | prepare_ids | 1 | E | excluded=account-local unfinished-send intent; not signed Envelope/Ack/Nack ingress
+crates/ramflux-sdk/src/bus/dispatch/contact.rs | fence_avatar | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
+crates/ramflux-sdk/src/bus/dispatch/contact.rs | fence_avatar | 2 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
+crates/ramflux-sdk/src/prx_owner/history_retry.rs | decode_record | 1 | D | admitted-before-persist: private retry progress including the explicit request cycle is constructed by enqueue and attempt; event metadata commits in the same account writer transaction; not an ingress decoder

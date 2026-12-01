@@ -97,7 +97,25 @@ impl Fixture {
             loop {
                 let (socket, _) = listener.accept().await?;
                 context.script.lock().map_err(|_| "script lock")?.accepted += 1;
-                let stream = acceptor.accept(socket).await?;
+                let stream = match acceptor.accept(socket).await {
+                    Ok(stream) => stream,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+                        ) && context
+                            .script
+                            .lock()
+                            .map_err(|_| "script lock")?
+                            .ordinary
+                            .is_some() =>
+                    {
+                        // A preempted maintenance lookup may close before its handshake finishes.
+                        // Other sessions still own the fixture listener and its protocol assertions.
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                };
                 if context.script.lock().map_err(|_| "script lock")?.ordinary.is_some() {
                     let context = Arc::clone(&context);
                     sessions.spawn(async move {

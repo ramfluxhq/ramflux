@@ -41,8 +41,13 @@ pub(super) fn reject_suspended(command: &mut AccountCommand) {
         reject_private(private);
     }
     if let Some(reply) = command.reply.take() {
-        let _ = reply.send(Err(super::super::background::client_suspended()));
+        let _ = reply.send(Err(suspend_refusal()));
     }
+}
+
+/// `suspending` until this actor has released its files, then `suspended`.
+pub(super) fn suspend_refusal() -> SdkError {
+    super::super::background::client_suspended_while(files_released())
 }
 
 impl AccountRuntime {
@@ -53,6 +58,8 @@ impl AccountRuntime {
         if files_released() && self.wait_while_released().await? {
             return Ok(None);
         }
+        #[cfg(feature = "c-abi")]
+        self.resume_attachment_work().await?;
         // A pipelined `message.read` would otherwise skip connection work. Apply one resumed
         // receive item before the next read so the peer reply becomes visible inside the window.
         self.kick_resumed_receive();
@@ -84,17 +91,20 @@ impl AccountRuntime {
             return Err(super::super::background::live_call_refused());
         }
         self.resume_receive_until = None;
-        self.stop_connection().await;
-        self.stop_courier().await;
-        self.transfers.stop().await;
-        self.username.stop().await;
-        self.pairing.stop().await;
         if let Ok(readers) = self.readers.lock()
             && let Some(pool) = readers.as_ref()
         {
             pool.mark_suspend();
         }
+        let account = self.state.accounts.get(&self.id);
+        let drained = self.attachment_sends.suspend(&self.id, account).await;
         self.close_readers().await;
+        drained?;
+        self.stop_connection().await;
+        self.stop_courier().await;
+        self.transfers.stop().await;
+        self.username.stop().await;
+        self.pairing.stop().await;
         self.ledger = None;
         let released = self.drop_open_files();
         set_files_released(true);
@@ -104,11 +114,15 @@ impl AccountRuntime {
     #[cfg(feature = "c-abi")]
     pub(super) fn reopen_from_suspend(&mut self) -> Result<(), SdkError> {
         if !files_released() {
+            // A drain failure closed readers but left the database open for rollback.
+            self.initialize_readers()?;
             return Ok(());
         }
         self.reopen_account_db()?;
+        self.attachment_sends.clear_lifecycle_hold();
         if let Some(account) = self.state.accounts.get_mut(&self.id) {
             account.head_refresh.release_after_suspend();
+            account.branch_lease.wake();
         }
         if self.state.accounts.contains_key(&self.id) {
             self.initialize_readers()?;
@@ -273,15 +287,15 @@ fn reject_reply(
     >,
 ) {
     if let Some(reply) = reply {
-        let _ = reply.send(Err(super::super::background::client_suspended()));
+        let _ = reply.send(Err(suspend_refusal()));
     }
 }
 
 fn reject_private(private: PrivateCommand) {
-    let error = super::super::background::client_suspended();
+    let error = suspend_refusal();
     match private {
         PrivateCommand::Media { reply, .. } => {
-            let _ = reply.send(Err(super::super::background::client_suspended()));
+            let _ = reply.send(Err(error));
         }
         PrivateCommand::SearchRebuild { reply, .. } => {
             let _ = reply.send(Err(error));
@@ -293,6 +307,9 @@ fn reject_private(private: PrivateCommand) {
             let _ = reply.send(Err(error));
         }
         PrivateCommand::Capture(reply) => {
+            let _ = reply.send(Err(error));
+        }
+        PrivateCommand::JournalBackup { reply, .. } => {
             let _ = reply.send(Err(error));
         }
         PrivateCommand::CardSweep => {}

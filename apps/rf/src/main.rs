@@ -9,6 +9,7 @@ mod linux_paths;
 mod logging;
 #[cfg(unix)]
 mod prx;
+mod signals;
 mod utils;
 #[cfg(windows)]
 mod windows_paths;
@@ -26,6 +27,9 @@ pub(crate) enum RfError {
     #[cfg(unix)]
     #[error("Pairing command did not complete.")]
     PairingExit { code: i32 },
+    #[cfg(unix)]
+    #[error("{0}")]
+    PairingMessage(&'static str),
     #[cfg(not(unix))]
     #[error("{command} is unsupported on this platform.")]
     UnsupportedPlatform { command: &'static str },

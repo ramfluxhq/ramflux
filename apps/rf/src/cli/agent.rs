@@ -52,6 +52,17 @@ pub(crate) struct AgentModelArgs {
     pub(crate) tools: Option<Vec<String>>,
 }
 
+/// Parent link on `rf agent update`. Omit both flags to leave the parent unchanged.
+#[derive(Args)]
+pub(crate) struct AgentParentArgs {
+    /// Rf agent id of a top-level agent of this owner. Makes this agent its child.
+    #[arg(long, allow_hyphen_values = true, conflicts_with = "clear_parent")]
+    pub(crate) parent: Option<String>,
+    /// Make this agent top-level.
+    #[arg(long, conflicts_with = "parent")]
+    pub(crate) clear_parent: bool,
+}
+
 /// What `rf agent update` may change. Every field is optional; a field left out stays as it is.
 #[derive(Args)]
 pub(crate) struct AgentUpdateArgs {
@@ -67,6 +78,8 @@ pub(crate) struct AgentUpdateArgs {
     /// Reset the prompt to the one PRX composes (sends `prompt: null`).
     #[arg(long, conflicts_with = "prompt")]
     pub(crate) reset_prompt: bool,
+    #[command(flatten)]
+    pub(crate) parent: AgentParentArgs,
     /// Tool names, comma separated; `*` is all of Main's tools.
     #[arg(long, value_delimiter = ',')]
     pub(crate) tools: Option<Vec<String>>,
@@ -111,6 +124,9 @@ pub(crate) enum AgentAction {
         access: AgentAccessArgs,
         #[arg(long, default_value = "named")]
         role: String,
+        /// Rf agent id of an existing top-level agent. Omit for a top-level agent.
+        #[arg(long, allow_hyphen_values = true)]
+        parent: Option<String>,
         /// Confirm after the owner has reviewed the persona and access on this desktop.
         #[arg(long)]
         confirm: bool,

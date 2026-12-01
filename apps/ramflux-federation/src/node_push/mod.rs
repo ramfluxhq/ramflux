@@ -6,7 +6,25 @@
 //! Federation holds the identity seed, signs the requests and writes the push state file.
 
 mod frame;
+#[cfg(unix)]
 mod handoff;
+#[cfg(not(unix))]
+mod handoff {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use super::session::PushShared;
+
+    /// The handoff carrier is a Unix socket. Windows has no such socket.
+    /// # Errors
+    /// Always returns a configuration error.
+    pub(crate) fn serve(
+        _socket: PathBuf,
+        _shared: Arc<PushShared>,
+    ) -> std::future::Ready<Result<(), String>> {
+        std::future::ready(Err("push handoff socket is unsupported on this platform".into()))
+    }
+}
 mod session;
 mod state;
 

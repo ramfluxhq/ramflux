@@ -28,6 +28,8 @@ pub use media::{
 };
 pub use native::{ContentManifest, QualifiedOwner, VerifiedContentManifest};
 
+/// Ordinary file plaintext cap. Video output caps are a separate media contract.
+pub const MAX_FILE_BYTES: u64 = 2_147_483_648;
 mod format;
 pub(crate) use format::lp;
 pub use format::{FormatError, digest};

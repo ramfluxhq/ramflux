@@ -64,16 +64,27 @@ impl Supervisor {
                 "account.unlock",
                 serde_json::json!({}),
             );
-            let body = match supervisor.unlock_native_silently(&account_id).await {
-                Ok(_) => serde_json::json!({"state":"unlocked"}),
+            let failure = match supervisor.unlock_native_silently(&account_id).await {
+                Ok(_) => None,
                 Err(error) => {
                     tracing::warn!(%error, "native account did not reopen silently");
-                    serde_json::json!({"state":"locked", "reason_code": local_bus_error_code(&error)})
+                    Some(local_bus_error_code(&error).to_owned())
                 }
             };
             // A failed silent reopen leaves the account locked, never blocked: its code still
-            // opens it when the device secret is present.
+            // opens it when the device secret is present. The session event follows removal of
+            // the pending mark, so `account.list` already shows the committed state.
             supervisor.restore_states.borrow_mut().remove(&account_id);
+            let body = if let Some(reason_code) = failure {
+                serde_json::json!({"state":"locked", "reason_code": reason_code})
+            } else {
+                supervisor.emit_session_changed(
+                    &account_id,
+                    crate::bus::session_event::SessionState::Unlocked,
+                    crate::bus::session_event::SessionReason::Restored,
+                );
+                serde_json::json!({"state":"unlocked"})
+            };
             supervisor.broadcast(&[local_bus_event(
                 &request,
                 &account_id,

@@ -38,6 +38,7 @@ mod backup_selector_admission;
 mod backup_self_sync;
 #[cfg(test)]
 mod backup_self_sync_tests;
+pub mod block_sync;
 pub mod bot;
 pub(crate) mod checkpoint_writer;
 mod contact_consent;

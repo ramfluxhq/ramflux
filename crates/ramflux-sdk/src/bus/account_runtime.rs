@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as RoutingMutex};
 
 mod background;
+pub(crate) mod branch_lease;
 mod command_phase;
 mod commands;
 mod initial_receive;
@@ -590,8 +591,14 @@ impl AccountRuntime {
         }
         let account = self.state.accounts.get(&self.id);
         self.attachment_sends
-            .drain(&self.id, account, None, attachment_sends::shutdown_draining)
-            .await;
+            .drain(
+                &self.id,
+                account,
+                attachment_sends::DrainScope::Join,
+                attachment_sends::shutdown_draining,
+            )
+            .await?;
+        self.attachment_sends.abandon(attachment_sends::shutdown_draining);
         command_park::cancel(&self.id, || SdkError::NetworkingPending)?;
         Ok(())
     }
@@ -605,6 +612,18 @@ impl AccountRuntime {
         username_deadline: Option<tokio::time::Instant>,
     ) -> Result<bool, SdkError> {
         self.reap_transfer_jobs();
+        if self.release_ready_holds().await? {
+            return Ok(true);
+        }
+        if let Some(account) = self.state.accounts.get(&self.id)
+            && account.gateway_config.custody.is_some()
+            && account.client.born_v3_account.as_deref().is_some_and(|a| {
+                a.record().body.master_certificate.body.custody_kind
+                    == ramflux_protocol::custody::CustodyKind::LocalHuman
+            })
+        {
+            *next = (*next).min(tokio::time::Instant::now() + account.branch_lease.remaining());
+        }
         let pairing = crate::custody::pairing::work_signal(&self.state.config.data_root, &self.id);
         let command = tokio::select! {
             biased;
@@ -732,10 +751,22 @@ impl AccountRuntime {
     }
 
     async fn sync(&mut self) -> Result<bool, SdkError> {
+        let prx_activity = match self.state.accounts.get(&self.id) {
+            Some(account) => crate::prx_owner::resume_history_erases(
+                self.state.config.prx_client().as_deref(),
+                &account.client,
+                &self.state.config.data_root,
+            )
+            .await
+            .unwrap_or(false),
+            None => false,
+        };
+        let lease_activity = Box::pin(self.maintain_branch_lease()).await?;
         let deadline = tokio::time::Instant::now() + self.timeouts.sync;
         tokio::time::timeout_at(deadline, self.sync_pass())
             .await
             .map_err(|_| SdkError::LocalBus("background sync deadline exceeded".into()))?
+            .map(|active| active || lease_activity || prx_activity)
     }
 
     async fn sync_pass(&mut self) -> Result<bool, SdkError> {

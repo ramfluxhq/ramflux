@@ -23,8 +23,11 @@ pub enum ControlOperation {
     ControlOwnMessageCopy = 15,
     ControlFriend = 16,
     ControlAgentSync = 17,
+    ControlBlockSync = 19,
     ControlOwnLayerRenewal = 18,
-    ControlOwnGroup = 21,
+    ControlOwnDeviceLabel = 20,
+    ControlAvatar = 21,
+    ControlOwnGroup = 22,
 }
 impl ControlOperation {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -48,7 +51,10 @@ impl ControlOperation {
             Self::ControlOwnMessageCopy => "CONTROL_OWN_MESSAGE_COPY",
             Self::ControlFriend => "CONTROL_FRIEND",
             Self::ControlAgentSync => "CONTROL_AGENT_SYNC",
+            Self::ControlBlockSync => "CONTROL_BLOCK_SYNC",
             Self::ControlOwnLayerRenewal => "CONTROL_OWN_LAYER_RENEWAL",
+            Self::ControlOwnDeviceLabel => "CONTROL_OWN_DEVICE_LABEL",
+            Self::ControlAvatar => "CONTROL_AVATAR",
             Self::ControlOwnGroup => "CONTROL_OWN_GROUP",
         }
     }
@@ -70,7 +76,10 @@ impl ControlOperation {
             "CONTROL_OWN_MESSAGE_COPY" => Some(Self::ControlOwnMessageCopy),
             "CONTROL_FRIEND" => Some(Self::ControlFriend),
             "CONTROL_AGENT_SYNC" => Some(Self::ControlAgentSync),
+            "CONTROL_BLOCK_SYNC" => Some(Self::ControlBlockSync),
             "CONTROL_OWN_LAYER_RENEWAL" => Some(Self::ControlOwnLayerRenewal),
+            "CONTROL_OWN_DEVICE_LABEL" => Some(Self::ControlOwnDeviceLabel),
+            "CONTROL_AVATAR" => Some(Self::ControlAvatar),
             "CONTROL_OWN_GROUP" => Some(Self::ControlOwnGroup),
             _ => None,
         }
@@ -98,7 +107,10 @@ impl serde::Serialize for ControlOperation {
             Self::ControlOwnMessageCopy => "CONTROL_OWN_MESSAGE_COPY",
             Self::ControlFriend => "CONTROL_FRIEND",
             Self::ControlAgentSync => "CONTROL_AGENT_SYNC",
+            Self::ControlBlockSync => "CONTROL_BLOCK_SYNC",
             Self::ControlOwnLayerRenewal => "CONTROL_OWN_LAYER_RENEWAL",
+            Self::ControlOwnDeviceLabel => "CONTROL_OWN_DEVICE_LABEL",
+            Self::ControlAvatar => "CONTROL_AVATAR",
             Self::ControlOwnGroup => "CONTROL_OWN_GROUP",
         };
         serializer.serialize_str(variant)
@@ -126,7 +138,10 @@ impl<'de> serde::Deserialize<'de> for ControlOperation {
             "CONTROL_OWN_MESSAGE_COPY",
             "CONTROL_FRIEND",
             "CONTROL_AGENT_SYNC",
+            "CONTROL_BLOCK_SYNC",
             "CONTROL_OWN_LAYER_RENEWAL",
+            "CONTROL_OWN_DEVICE_LABEL",
+            "CONTROL_AVATAR",
             "CONTROL_OWN_GROUP",
         ];
         struct GeneratedVisitor;
@@ -173,7 +188,10 @@ impl<'de> serde::Deserialize<'de> for ControlOperation {
                     "CONTROL_OWN_MESSAGE_COPY" => Ok(ControlOperation::ControlOwnMessageCopy),
                     "CONTROL_FRIEND" => Ok(ControlOperation::ControlFriend),
                     "CONTROL_AGENT_SYNC" => Ok(ControlOperation::ControlAgentSync),
+                    "CONTROL_BLOCK_SYNC" => Ok(ControlOperation::ControlBlockSync),
                     "CONTROL_OWN_LAYER_RENEWAL" => Ok(ControlOperation::ControlOwnLayerRenewal),
+                    "CONTROL_OWN_DEVICE_LABEL" => Ok(ControlOperation::ControlOwnDeviceLabel),
+                    "CONTROL_AVATAR" => Ok(ControlOperation::ControlAvatar),
                     "CONTROL_OWN_GROUP" => Ok(ControlOperation::ControlOwnGroup),
                     _ => Err(serde::de::Error::unknown_variant(value, FIELDS)),
                 }

@@ -236,10 +236,23 @@ async fn next_networking_event(
     Ok(event)
 }
 
+async fn next_networking_frame(events: &mut LocalBusClient) -> Result<LocalBusFrame> {
+    // `account.session.changed` is delivered to every live connection, including one
+    // subscribed only to `account.networking.changed`.
+    for _ in 0..8 {
+        let event = tokio::time::timeout(Duration::from_secs(2), events.next_event()).await??;
+        if event.method == "account.session.changed" {
+            continue;
+        }
+        return Ok(event);
+    }
+    Err("account.networking.changed did not follow the session event".into())
+}
+
 async fn networking_batch(events: &mut LocalBusClient, count: usize) -> Result<Vec<LocalBusFrame>> {
     let mut batch = Vec::new();
     for _ in 0..count {
-        let event = tokio::time::timeout(Duration::from_secs(2), events.next_event()).await??;
+        let event = next_networking_frame(events).await?;
         assert_eq!(event.method, "account.networking.changed");
         batch.push(event);
     }

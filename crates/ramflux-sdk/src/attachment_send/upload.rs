@@ -68,6 +68,20 @@ pub(crate) enum JournalCall {
         body: serde_json::Value,
         reply: tokio::sync::oneshot::Sender<Result<(), Refusal>>,
     },
+    /// A download record write, guarded by the actor: it lands only while the stored record is
+    /// still `Pending`, so a worker can never undo a cancel. One transfer snapshot may follow it.
+    Import {
+        key: String,
+        record: Vec<u8>,
+        event: Option<(String, serde_json::Value)>,
+        reply: tokio::sync::oneshot::Sender<Result<(), Refusal>>,
+    },
+    /// Pause or resume snapshot for one live download. The actor owns the revision.
+    Pause {
+        import_id: String,
+        paused: bool,
+        reply: tokio::sync::oneshot::Sender<Result<(), Refusal>>,
+    },
 }
 
 /// Bounded: the worker has at most one call in flight, so this only absorbs scheduling jitter.
@@ -88,6 +102,36 @@ impl JournalSink {
     ) -> Self {
         self.fence = Some(fence);
         self
+    }
+}
+
+impl JournalSink {
+    /// Writes a download record through the actor, with its optional progress snapshot.
+    /// # Errors
+    /// Returns `cancelled` when the stored record is no longer pending, or a stable refusal when
+    /// the write is not durable.
+    pub(crate) fn import(
+        &self,
+        key: &str,
+        record: Vec<u8>,
+        event: Option<(String, serde_json::Value)>,
+    ) -> Result<(), Refusal> {
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        self.tx
+            .blocking_send(JournalCall::Import { key: key.to_owned(), record, event, reply })
+            .map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+        answer.blocking_recv().map_err(|_| Refusal::new(CODE_SEAL_FAILED))?
+    }
+
+    /// Queues a pause or resume snapshot. Does not wait: the caller is on the async bus.
+    /// # Errors
+    /// Returns `seal_failed` when the journal queue is full or closed.
+    pub(crate) fn try_pause(&self, import_id: &str, paused: bool) -> Result<(), Refusal> {
+        let (reply, _answer) = tokio::sync::oneshot::channel();
+        self.tx
+            .try_send(JournalCall::Pause { import_id: import_id.to_owned(), paused, reply })
+            .map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+        Ok(())
     }
 }
 
@@ -162,6 +206,9 @@ pub(super) fn put_segments(input: &PublishInput<'_>, row: &mut Row) -> Result<bo
             }
         }
         // The failure snapshot is best effort: the refusal itself is what the caller acts on.
+        Err(refusal) if refusal.code == super::codes::CODE_TRANSFER_STOPPED => {
+            let _ = publish_transfer(input, row, "paused", None, true, true);
+        }
         Err(refusal) => {
             let _ = publish_transfer(input, row, "failed", Some(refusal.code), true, true);
         }

@@ -365,6 +365,13 @@ impl RamfluxClient {
             self.apply_generated_metadata_control_once(entry, identity, bytes, || {
                 self.receive_own_layer_renewal(&source, renewal)
             })?;
+        } else if let Some(g::control::Payload::Avatar(author)) = control.payload.as_ref() {
+            self.apply_avatar_author(entry, author)?;
+        } else if let Some(g::control::Payload::OwnDeviceLabel(label)) = control.payload.as_ref() {
+            let source = self.authenticated_device_identity(HeadUse::NewAuthorization, entry)?;
+            self.apply_generated_metadata_control_once(entry, identity, bytes, || {
+                self.receive_device_label(&source, label)
+            })?;
         } else if let Some(g::control::Payload::OwnGroup(packet)) = control.payload.as_ref() {
             let source = self.authenticated_device_identity(HeadUse::NewAuthorization, entry)?;
             self.apply_generated_metadata_control_once(entry, identity, bytes, || {
@@ -382,6 +389,10 @@ impl RamfluxClient {
             self.apply_generated_object_revoke(opened, entry, identity, revoke, bytes)?;
         } else if let Some(g::control::Payload::AgentSync(packet)) = control.payload.as_ref() {
             self.apply_generated_agent_sync(opened, entry, packet)?;
+        } else if let Some(g::control::Payload::BlockSync(packet)) = control.payload.as_ref() {
+            self.apply_generated_metadata_control_once(entry, identity, bytes, || {
+                self.apply_generated_block_sync(entry, packet)
+            })?;
         } else if matches!(control.operation, 8 | 10) {
             return Err(SdkError::GeneratedRefused {
                 code: crate::error::GeneratedRefusalCode::Content,
@@ -743,7 +754,7 @@ impl RamfluxClient {
             });
         }
 
-        if matches!(control.operation, 6 | 7 | 13 | 14 | 15 | 17) {
+        if matches!(control.operation, 6 | 7 | 13 | 14 | 15 | 17 | 20) {
             if source.root_commitment() != self.own_account_anchor()? {
                 return Err(SdkError::InboundRejected("own control requires same root".into()));
             }

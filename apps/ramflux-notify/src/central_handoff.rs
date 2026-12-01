@@ -106,6 +106,7 @@ fn central_class(class: &NotificationDeliveryClass) -> Option<CentralClass> {
         NotificationDeliveryClass::UserContentNotification => Some(CentralClass::M),
         NotificationDeliveryClass::CallWakeNotification => Some(CentralClass::Call),
         NotificationDeliveryClass::PushTestNotification => Some(CentralClass::T),
+        NotificationDeliveryClass::ClearNotification => Some(CentralClass::X),
         _ => None,
     }
 }

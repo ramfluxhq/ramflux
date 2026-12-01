@@ -210,10 +210,17 @@ impl Store {
         if row.generation != generation {
             return Err(Refusal::new(CODE_STALE_GENERATION));
         }
-        row.phase = if matches!(row.phase, Phase::Committed | Phase::Granted | Phase::Admitted) {
-            Phase::Cleaning
-        } else {
-            Phase::Fenced
+        row.phase = match row.phase {
+            Phase::Cleaning | Phase::Committed | Phase::Granted | Phase::Admitted => {
+                Phase::Cleaning
+            }
+            Phase::Accepting
+            | Phase::Accepted
+            | Phase::Reserved
+            | Phase::Sealing
+            | Phase::Bound
+            | Phase::Uploading
+            | Phase::Fenced => Phase::Fenced,
         };
         Self::release_charge(&mut row);
         self.save(&row)?;
@@ -481,6 +488,74 @@ impl Store {
         serde_json::from_slice(&bytes).map_err(|_| Refusal::new(CODE_SEAL_FAILED))
     }
 
+    /// Opens the prepare directory when it already exists.
+    ///
+    /// Does not create the directory and does not run recovery.
+    ///
+    /// # Errors
+    /// Returns `seal_failed` when the directory cannot be inspected.
+    pub(crate) fn open_if_present(
+        account_dir: &Path,
+        account: &str,
+    ) -> Result<Option<Self>, Refusal> {
+        let root = account_dir.join("attachment-prepares");
+        match root.metadata() {
+            Ok(meta) if meta.is_dir() => {
+                Ok(Some(Self { root, account: account.to_owned(), account_secret: [0_u8; 32] }))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Ok(_) | Err(_) => Err(Refusal::new(CODE_SEAL_FAILED)),
+        }
+    }
+
+    /// Reads every prepare row of `operation_id` without writing.
+    ///
+    /// Rows are ordered by `prepare_id`. The index file is not consulted: it keeps one
+    /// prepare per operation, while a send can have several.
+    ///
+    /// # Errors
+    /// Returns `seal_failed` when a row cannot be read, and `layout_invalid` when the
+    /// operation has more prepares than `MAX_ATTACHMENTS`.
+    pub(crate) fn rows_for_operation(&self, operation_id: &str) -> Result<Vec<Row>, Refusal> {
+        let entries = match fs::read_dir(&self.root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(_) => return Err(Refusal::new(CODE_SEAL_FAILED)),
+        };
+        let mut rows = Vec::new();
+        let mut seen = 0_usize;
+        for entry in entries {
+            let entry = entry.map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+            seen = seen.saturating_add(1);
+            if seen > super::meta::MAX_ENTRIES.saturating_add(8) {
+                return Err(Refusal::new(CODE_SEAL_FAILED));
+            }
+            if !entry.file_type().map_err(|_| Refusal::new(CODE_SEAL_FAILED))?.is_dir() {
+                continue;
+            }
+            let meta = entry.path().join("meta.json");
+            if !meta.is_file() {
+                continue;
+            }
+            let row: Row = serde_json::from_slice(&read_capped(&meta)?)
+                .map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+            if row.account != self.account || row.operation_id != operation_id {
+                continue;
+            }
+            if rows.len() == super::meta::MAX_ATTACHMENTS {
+                return Err(Refusal::new(CODE_LAYOUT_INVALID));
+            }
+            rows.push(row);
+        }
+        rows.sort_by(|left, right| left.prepare_id.cmp(&right.prepare_id));
+        Ok(rows)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prepare_root(&self) -> &Path {
+        &self.root
+    }
+
     fn owned(&self, prepare_id: &str, generation: u64, now: u64) -> Result<Row, Refusal> {
         let row = self.load(prepare_id)?;
         if row.account != self.account {
@@ -507,7 +582,7 @@ impl Store {
         let need = budget::prepare_bytes(len)?;
         budget::reserve_disk(&self.root, need)?;
         row.charged = need;
-        if let Err(error) = self.copy_body(row, &mut file) {
+        if let Err(error) = self.copy_body(row, &mut file, len) {
             Self::release_charge(row);
             let _ = fs::remove_dir_all(self.dir(&row.prepare_id));
             return Err(error);
@@ -515,18 +590,21 @@ impl Store {
         Ok(())
     }
 
-    fn copy_body(&self, row: &mut Row, file: &mut File) -> Result<(), Refusal> {
-        let mut offset = 0_u64;
-        let cap = usize::try_from(CHUNK).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
-        let mut buf = vec![0_u8; cap];
-        loop {
-            let n = file.read(&mut buf).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
-            if n == 0 {
-                return Ok(());
-            }
-            accept(&self.dir(&row.prepare_id), row, offset, &buf[..n])?;
-            offset += u64::try_from(n).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+    fn copy_body(&self, row: &mut Row, file: &mut File, length: u64) -> Result<(), Refusal> {
+        // No progress is admitted until begin saves the row. Copy the bounded
+        // source once and fsync once, rather than fsyncing every network-sized
+        // chunk while holding the account actor.
+        let plain = self.dir(&row.prepare_id).join("plain.bin");
+        let mut output = File::create(&plain).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+        let copied = std::io::copy(&mut file.take(length.saturating_add(1)), &mut output)
+            .map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+        if copied != length {
+            return Err(Refusal::new(CODE_STREAM_OFFSET));
         }
+        output.sync_all().map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+        sync_parent(&plain)?;
+        row.accepted_through = copied;
+        Ok(())
     }
 
     /// # Errors
@@ -655,20 +733,32 @@ impl Store {
     }
 
     pub(super) fn save(&self, row: &Row) -> Result<(), Refusal> {
-        static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _write = WRITES.lock().map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+        let _guard = self.lock_row(&row.prepare_id)?;
         let destination = self.dir(&row.prepare_id).join("meta.json");
         if destination.try_exists().map_err(|_| Refusal::new(CODE_SEAL_FAILED))? {
             let current = self.load(&row.prepare_id)?;
-            if current.generation > row.generation
-                || (matches!(current.phase, Phase::Cleaning | Phase::Fenced)
-                    && !matches!(row.phase, Phase::Cleaning | Phase::Fenced))
+            if row.generation < current.generation {
+                return Err(Refusal::new(CODE_STALE_GENERATION));
+            }
+            if matches!(current.phase, Phase::Cleaning | Phase::Fenced)
+                && !matches!(row.phase, Phase::Cleaning | Phase::Fenced)
             {
-                return Err(Refusal::new(super::codes::CODE_CANCELLED));
+                return Err(Refusal::new(CODE_CANCELLED));
             }
         }
         let bytes = serde_json::to_vec(row).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
         write_atomic(&destination, &bytes)
+    }
+
+    /// Serializes local metadata and grant planning only. Never hold this across network I/O.
+    /// # Errors
+    /// Returns `seal_failed` when the lock file cannot be opened or locked.
+    pub(super) fn lock_row(&self, prepare_id: &str) -> Result<File, Refusal> {
+        let file =
+            crate::platform::fs::open_owner_only_no_follow(&self.dir(prepare_id).join("row.lock"))
+                .map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+        crate::platform::fs::lock_exclusive(&file).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+        Ok(file)
     }
 
     fn remember(&self, row: &Row) -> Result<(), Refusal> {
@@ -726,6 +816,21 @@ fn first_recovery(root: &Path) -> bool {
     }
     seen.push(root.to_path_buf());
     true
+}
+
+const MAX_META_BYTES: u64 = 1 << 20;
+
+fn read_capped(path: &Path) -> Result<Vec<u8>, Refusal> {
+    let file = File::open(path).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+    let len = file.metadata().map_err(|_| Refusal::new(CODE_SEAL_FAILED))?.len();
+    if len > MAX_META_BYTES {
+        return Err(Refusal::new(CODE_SEAL_FAILED));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_META_BYTES)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+    Ok(bytes)
 }
 
 fn check_intent(intent: &Intent<'_>) -> Result<(), Refusal> {
@@ -788,4 +893,38 @@ pub(super) fn sync_dir(dir: &Path) -> Result<(), Refusal> {
 #[cfg(not(unix))]
 pub(super) fn sync_dir(_dir: &Path) -> Result<(), Refusal> {
     Ok(())
+}
+
+#[cfg(test)]
+mod cancel_tests {
+    use super::*;
+
+    #[test]
+    fn cancel_keeps_a_cleaning_row_cleaning() {
+        let root = tempfile::tempdir().expect("test: dir");
+        let store = Store::open(root.path(), "acct", [3_u8; 32]).expect("test: open");
+        let intent = Intent {
+            account: "acct",
+            operation_id: "op",
+            recipient: Recipient::Dm { peer: "peer".into() },
+            file_name: "note.bin",
+            mime: "application/octet-stream",
+        };
+        let mut row = Row::fresh_with_kind(
+            intent,
+            "prep-clean".into(),
+            1,
+            crate::attachment_send::SnapshotKind::File,
+        );
+        row.phase = Phase::Cleaning;
+        std::fs::create_dir_all(store.dir(&row.prepare_id)).expect("test: prepare dir");
+        store.save(&row).expect("test: save");
+        let cancelled = store.cancel(&row.prepare_id, row.generation).expect("test: cancel");
+        assert_eq!(cancelled.phase, Phase::Cleaning, "cancel must not fence a cleaning row");
+        assert_eq!(
+            store.load(&row.prepare_id).expect("test: reload").phase,
+            Phase::Cleaning,
+            "the durable row stays cleaning",
+        );
+    }
 }

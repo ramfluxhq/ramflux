@@ -74,6 +74,10 @@ pub(super) enum PrivateCommand {
         reply: oneshot::Sender<Result<ramflux_storage::WrappedAccountDbKey, SdkError>>,
     },
     Capture(oneshot::Sender<Result<super::backup_jobs::CapturedAccount, SdkError>>),
+    JournalBackup {
+        row: Box<crate::backup::BackupJob>,
+        reply: oneshot::Sender<Result<(), SdkError>>,
+    },
     /// An agent creation command; boxed so the agent payloads do not grow this enum.
     Agent(Box<AgentPrivate>),
     /// Commits one owner copy of an agent-activity row. The supervisor routes it.
@@ -472,6 +476,15 @@ impl AccountActor {
         Ok(captured)
     }
 
+    pub(super) async fn journal_backup_job(
+        &self,
+        row: crate::backup::BackupJob,
+    ) -> Result<(), SdkError> {
+        let (reply, response) = oneshot::channel();
+        self.send_private(PrivateCommand::JournalBackup { row: Box::new(row), reply })?;
+        response.await.map_err(|_| stopped())?
+    }
+
     pub(super) fn authorize_backup_publication(&self, generation: i64) -> Result<(), SdkError> {
         let (reply, response) = oneshot::channel();
         let (outbound, _events) = mpsc::channel(1);
@@ -548,6 +561,14 @@ impl AccountActor {
     /// Whether both handles drive the same running actor.
     pub(super) fn same(&self, other: &Self) -> bool {
         self.sender.same_channel(&other.sender)
+    }
+
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+    /// Open, with a connection that has not reached `Live` yet.
+    pub(super) fn awaiting_live_networking(&self) -> bool {
+        self.readers
+            .lock()
+            .is_ok_and(|readers| readers.as_ref().is_some_and(AccountReaders::networking_not_live))
     }
 
     pub(super) fn is_open(&self) -> bool {

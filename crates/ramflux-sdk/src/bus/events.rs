@@ -95,7 +95,7 @@ fn lagged(subscriber: &LocalBusSubscriber, event: &LocalBusFrame) {
         "dropped_frame_id": event.frame_id,
         "dropped_topic": event.method,
     });
-    let _ = subscriber.outbound.try_send(frame);
+    subscriber.outbound.signal_lag(frame);
 }
 
 enum PageEnd {

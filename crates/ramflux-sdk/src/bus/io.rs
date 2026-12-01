@@ -71,10 +71,24 @@ pub(crate) fn local_bus_error_unlogged(request: &LocalBusFrame, error: &SdkError
         account_id: request.account_id.clone(),
         sdk_api: request.sdk_api.clone(),
         method: request.method.clone(),
-        body: match error {
-            SdkError::GeneratedApi(error) => serde_json::json!(error),
-            SdkError::LocalBusRefused { body, .. } => (**body).clone(),
-            _ => serde_json::Value::Null,
+        body: if crate::backup::BACKUP_JOB_METHODS.contains(&request.method.as_str()) {
+            let mut body = match error {
+                SdkError::LocalBusRefused { body, .. } => (**body).clone(),
+                _ => serde_json::json!({}),
+            };
+            if let Some(fields) = body.as_object_mut() {
+                fields.insert(
+                    "failure".into(),
+                    serde_json::json!(super::backup_jobs::failure::project(error)),
+                );
+            }
+            body
+        } else {
+            match error {
+                SdkError::GeneratedApi(error) => serde_json::json!(error),
+                SdkError::LocalBusRefused { body, .. } => (**body).clone(),
+                _ => serde_json::Value::Null,
+            }
         },
         trace_id: request.trace_id.clone(),
         seq: None,
@@ -82,7 +96,16 @@ pub(crate) fn local_bus_error_unlogged(request: &LocalBusFrame, error: &SdkError
         deadline_ms: None,
         operation_id: None,
         ok: Some(false),
-        error: Some(local_bus_error_body(error)),
+        error: Some(if crate::backup::BACKUP_JOB_METHODS.contains(&request.method.as_str()) {
+            let mut body = local_bus_error_body(error);
+            // Storage/provider errors can include paths or key-bearing SQL in their prose.
+            // Backup callers use body.failure and the stable outer code instead.
+            "backup operation refused".clone_into(&mut body.message);
+            body.details = None;
+            body
+        } else {
+            local_bus_error_body(error)
+        }),
     }
 }
 
@@ -173,6 +196,10 @@ fn refused_retry_after_ms(body: &serde_json::Value) -> Option<u64> {
 
 fn bus_reason_code(error: &SdkError) -> Option<String> {
     Some(match error {
+        SdkError::OperationReconciliationRequired(_)
+        | SdkError::Storage(StorageError::OperationReconciliationRequired { .. }) => {
+            "OperationReconciliationRequired".into()
+        }
         SdkError::AccountCommandBackpressure => "account_command_backpressure".into(),
         SdkError::PushRouteRefused(_) | SdkError::PushTestRefused { .. } => {
             "push_route_refused".into()
@@ -223,11 +250,19 @@ fn bus_error_details(error: &SdkError) -> Option<Box<serde_json::Value>> {
     }
 }
 
-/// Static pairing HTTPS tokens. Other pairing codes keep their existing empty details.
+/// Static pairing transport/input tokens. Other pairing codes keep empty details.
 fn pairing_https_token(code: &str) -> Option<&'static str> {
     Some(match code {
         "UntrustedPeer" => "UntrustedPeer",
         "ResumeRequired" => "ResumeRequired",
+        "credential_input_refused" => "credential_input_refused",
+        "InvalidAccountCode" => "InvalidAccountCode",
+        "pairing_tls_required" => "pairing_tls_required",
+        "pairing_forwarded_client_invalid" => "pairing_forwarded_client_invalid",
+        "pairing_request_rejected" => "pairing_request_rejected",
+        "pairing_method_not_allowed" => "pairing_method_not_allowed",
+        "pairing_endpoint_not_found" => "pairing_endpoint_not_found",
+        "pairing_node_unavailable" => "pairing_node_unavailable",
         _ => return None,
     })
 }

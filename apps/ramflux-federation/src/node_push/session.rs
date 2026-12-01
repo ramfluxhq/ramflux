@@ -4,13 +4,15 @@
 //! The `rfc-push-1` session: one persistent QUIC connection to the centre edge, `sync` frames, and
 //! wake batches for the handoff socket (at most four streams in flight).
 use std::net::SocketAddr;
-use std::os::unix::fs::DirBuilderExt;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 use ramflux_node_core::push_handoff::{
-    HandoffReply, HandoffResult, HandoffStatus, HandoffWake, MAX_WAKES, PushCentralState,
-    WakeOutcome, read_push_central_state, write_push_central_state,
+    HandoffReply, HandoffResult, HandoffStatus, MAX_WAKES, WakeOutcome,
+};
+use ramflux_node_core::push_handoff::{
+    HandoffWake, PushCentralState, read_push_central_state, write_push_central_state,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
@@ -157,6 +159,8 @@ impl PushShared {
         }
     }
 
+    /// True while a centre stop is still in force. Only the Unix handoff path asks.
+    #[cfg(unix)]
     fn is_stopped(&self) -> bool {
         match self.stopped_until.lock() {
             Ok(until) => until.is_some_and(|instant| instant > Instant::now()),
@@ -389,11 +393,14 @@ fn prepare_state_dir(state_path: &std::path::Path) -> Result<(), String> {
         return Ok(());
     };
     if !parent.exists() {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent)
-            .map_err(|error| format!("push state directory: {error}"))?;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(parent).map_err(|error| format!("push state directory: {error}"))?;
     }
     Ok(())
 }
@@ -557,6 +564,7 @@ fn refusal_wait(shared: &PushShared, reply: &Value) -> Duration {
 /// Results keep request order; any non-`ok` chunk makes the whole batch non-`ok`.
 /// Earlier chunks may already be accepted when a later chunk fails; a resend of the whole batch is
 /// safe because the centre dedups by wake id (A8 `duplicate`).
+#[cfg(unix)]
 pub(crate) async fn send_wakes(shared: &PushShared, wakes: &[HandoffWake]) -> HandoffReply {
     if wakes.is_empty() || wakes.len() > MAX_WAKES {
         return reply_status(HandoffStatus::Rejected, Some("malformed"), None, Vec::new());
@@ -639,6 +647,7 @@ pub(crate) async fn send_wakes(shared: &PushShared, wakes: &[HandoffWake]) -> Ha
 }
 
 /// Maps one centre reply for `chunk`. `Err` carries the batch reply to return instead.
+#[cfg(unix)]
 fn map_wake_reply(
     shared: &PushShared,
     reply: &Value,
@@ -718,10 +727,12 @@ fn map_wake_reply(
     }
 }
 
+#[cfg(unix)]
 fn millis(wait: Duration) -> u64 {
     u64::try_from(wait.as_millis()).unwrap_or(u64::MAX)
 }
 
+#[cfg(unix)]
 fn status_name(status: HandoffStatus) -> &'static str {
     match status {
         HandoffStatus::Throttled => "throttled",
@@ -729,6 +740,7 @@ fn status_name(status: HandoffStatus) -> &'static str {
     }
 }
 
+#[cfg(unix)]
 pub(crate) fn reply_status(
     status: HandoffStatus,
     why: Option<&str>,

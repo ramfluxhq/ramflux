@@ -18,10 +18,20 @@ pub(super) fn attach_conversation(
     row: &mut Value,
 ) -> Result<(), SdkError> {
     row["peer_kind"] = json!(peer_kind(client, row)?);
+    row[crate::VerifiedClassification::FIELD] = json!(peer_flag(client, row)?);
     row["preview"] = preview(client, conversation_id)?;
     Ok(())
 }
 
+fn peer_flag(client: &RamfluxClient, row: &Value) -> Result<Option<bool>, SdkError> {
+    if is_group(row) {
+        return Ok(None);
+    }
+    let Some(peer) = other_principal(row) else {
+        return Ok(None);
+    };
+    Ok(client.verified_classification(&peer)?.as_flag())
+}
 /// Avatar kind. Closed values are `person`, `group` and `agent`.
 /// The stored `kind` field stays `direct` or `group`.
 fn peer_kind(client: &RamfluxClient, row: &Value) -> Result<String, SdkError> {
@@ -85,7 +95,11 @@ fn preview(client: &RamfluxClient, conversation: &str) -> Result<Value, SdkError
         return Ok(preview_value("unsupported", None, at));
     }
     let class = classify_body(client, &message_id)?;
-    Ok(preview_value(class.kind(), class.text(), at))
+    let mut value = preview_value(class.kind(), class.text(), at);
+    if !matches!(class, PreviewClass::Unsupported) {
+        value["author"] = serde_json::to_value(client.original_message_author(&message_id)?)?;
+    }
+    Ok(value)
 }
 
 fn classify_body(client: &RamfluxClient, message_id: &str) -> Result<PreviewClass, SdkError> {
@@ -169,6 +183,7 @@ fn preview_value(kind: &str, text: Option<&str>, at: i64) -> Value {
         value.insert("text".to_owned(), json!(text));
     }
     value.insert("at".to_owned(), json!(at));
+    value.insert("author".to_owned(), Value::Null);
     Value::Object(value)
 }
 

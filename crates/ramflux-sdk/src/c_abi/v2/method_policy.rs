@@ -61,6 +61,7 @@ policies! {
     "account.list" => ("account", false, true, false, false),
     "account.lock" => ("account", true, true, false, false),
     "account.passphrase.rotate" => ("account", true, true, false, false),
+    "account.presence.note" => ("account", false, false, false, false),
     "account.recover.begin" => ("account", true, true, false, false),
     "account.recover.cancel" => ("account", false, false, false, false),
     "account.recover.confirm" => ("account", true, true, false, false),
@@ -83,6 +84,7 @@ policies! {
     "agent.job.session" => ("agent", false, false, false, false),
     "agent.job.sessions" => ("agent", false, false, false, false),
     "agent.progress" => ("agent", false, false, false, false),
+    "agent.turn.stop" => ("agent", false, false, false, false),
     "agent.create" => ("agent", false, false, false, true),
     "agent.creation.decide" => ("agent", false, false, false, true),
     "agent.get" => ("agent", false, false, false, false),
@@ -99,6 +101,7 @@ policies! {
     "attachment.enable" => ("account", true, true, false, false),
     "attachment.import.begin" => ("account", true, true, false, false),
     "attachment.import.cancel" => ("account", true, true, false, false),
+    "attachment.import.export" => ("account", true, true, false, false),
     "attachment.import.finish" => ("account", true, true, false, false),
     "attachment.import.read" => ("account", true, true, false, false),
     "attachment.import.status" => ("account", false, true, false, false),
@@ -170,6 +173,7 @@ policies! {
     "conversation.directory" => ("conversation", false, true, false, false),
     "conversation.disappearing.expire" => ("conversation", true, true, false, false),
     "conversation.disappearing.set" => ("conversation", true, true, false, false),
+    "conversation.dm.id" => ("conversation", false, true, false, false),
     "conversation.list" => ("conversation", false, true, false, false),
     "conversation.mute" => ("conversation", true, true, false, false),
     "daemon.status" => ("daemon", false, false, false, false),
@@ -183,6 +187,7 @@ policies! {
     "device.pair.approve" => ("device", true, true, false, false),
     "device.pair.begin" => ("device", true, true, false, false),
     "device.pair.cancel" => ("device", true, true, false, false),
+    "device.pair.compare" => ("device", false, true, false, false),
     "device.pair.confirm" => ("device", true, true, false, false),
     "device.pair.join" => ("device", true, true, false, false),
     "device.pair.status" => ("device", false, true, false, false),
@@ -191,6 +196,7 @@ policies! {
     "device.push_route.test" => ("device", true, true, false, false),
     "push.keyset.get" => ("push", false, true, false, false),
     "device.refresh" => ("device", true, true, false, false),
+    "device.rename" => ("device", true, true, false, false),
     "device.revoke" => ("device", true, true, false, false),
     "device.sync.export" => ("device", true, true, false, true),
     "device.transfer.affirm" => ("device", true, true, false, false),
@@ -258,6 +264,8 @@ policies! {
     "message.submit" => ("raw_message", true, true, false, false),
     "conversation.send" => ("conversation", true, true, false, false),
     "contact.trust.accept_change" => ("contact", true, true, false, false),
+    "conversation.send.pending" => ("conversation", false, true, false, false),
+    "conversation.send.status" => ("conversation", false, true, false, false),
     // Body requires `expected_revision` (the observed base). The bus refuses a missing base.
     "conversation.edit" => ("conversation", true, true, false, false),
     "conversation.react" => ("conversation", true, true, false, false),
@@ -270,6 +278,7 @@ policies! {
     "node.remove" => ("node", false, false, false, false),
     "node.set_default" => ("node", false, false, false, false),
     "node.set_enabled" => ("node", false, false, false, false),
+    "notification.items" => ("notification", false, false, false, false),
     "object.delete" => ("object", true, true, false, false),
     "object.directory" => ("object", false, true, false, false),
     "object.fetch" => ("object", true, true, false, false),
@@ -320,6 +329,10 @@ policies! {
     "username.resolve" => ("username", false, true, false, false),
     "username.contact.add" => ("username", true, true, false, false),
     "profile.update" => ("profile", true, true, false, false),
+    "profile.avatar.set" => ("profile", true, false, false, false),
+    "profile.avatar.remove" => ("profile", false, false, false, false),
+    "profile.avatar.get" => ("profile", false, true, false, false),
+    "contact.avatar.get" => ("contact", false, true, false, false),
 }
 
 // Search and daemon shutdown stay unavailable. Username methods and the
@@ -356,9 +369,9 @@ pub(super) const CONTACT_VERIFY_CAS_RESPONSE_TYPE: &str =
     "ramflux.message.v1.ContactSafetyVerifyResult";
 /// blake3 of the generated message descriptor set.
 pub(super) const CONTACT_VERIFY_CAS_DESCRIPTOR: &str =
-    "7ab980865804f76e391c44f6b83f9ddaa6d9003182d07742db2dda57b7344005";
+    "a02472fdbcb5f8d32e65134f9e31c569a70d21e1bfab0be2bb8c5f3935f3d9ef";
 /// Immutable product commit whose tree contains this CAS policy and descriptor.
-pub(super) const CONTACT_VERIFY_CAS_PRODUCT_PIN: &str = "d4f7eb90bbae611e19018f434849567bf87bd9ef";
+pub(super) const CONTACT_VERIFY_CAS_PRODUCT_PIN: &str = "a45c9acf4ee34f070f07eae14c214c242e49bd97";
 
 pub(super) fn loaded_cas_descriptor_matches(descriptor_hex: &str) -> bool {
     let mut rows = METHOD_POLICIES.iter().filter(|row| row.name == "contact.verify");
@@ -374,7 +387,7 @@ pub(super) fn loaded_cas_descriptor_matches(descriptor_hex: &str) -> bool {
         && CONTACT_VERIFY_CAS_CONTRACT == "CONTACT-VERIFY-CAS-01"
         && CONTACT_VERIFY_CAS_REQUEST_TYPE == "ramflux.message.v1.ContactSafetyVerifyRequest"
         && CONTACT_VERIFY_CAS_RESPONSE_TYPE == "ramflux.message.v1.ContactSafetyVerifyResult"
-        && CONTACT_VERIFY_CAS_PRODUCT_PIN == "d4f7eb90bbae611e19018f434849567bf87bd9ef"
+        && CONTACT_VERIFY_CAS_PRODUCT_PIN == "a45c9acf4ee34f070f07eae14c214c242e49bd97"
 }
 
 #[cfg(test)]
@@ -439,5 +452,23 @@ pub(super) fn manifest() -> serde_json::Value {
     // referenced here so that isolated compile still type-checks it.
     let _ = loaded_cas_descriptor_matches(CONTACT_VERIFY_CAS_DESCRIPTOR);
     let methods = METHOD_POLICIES.iter().map(method_value).collect::<Vec<_>>();
-    serde_json::json!({"abi_major":2,"policy_version":2,"methods":methods})
+    serde_json::json!({"abi_major":2,"policy_version":2,"methods":methods,"events":events()})
+}
+
+/// Typed native event extensions; other existing stream topics retain their contracts.
+pub(super) fn events() -> serde_json::Value {
+    serde_json::json!([
+        {
+            "name": "prx.history.erase.changed",
+            "fields": {
+                "conversation_id": "string",
+                "agent_id": "string|null",
+                "attempt": "u8:1..8",
+                "state": "in_progress|completed|failed_final"
+            },
+            "agent_id_namespace": "prx_target",
+            "delivery": "account_journal",
+            "states": ["in_progress", "completed", "failed_final"]
+        }
+    ])
 }

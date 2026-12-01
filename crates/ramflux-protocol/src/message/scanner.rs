@@ -121,12 +121,19 @@ fn scan_context(
                 return Err(ValidationError::MissingChoice);
             }
         }
-        if descriptor.name() == "Control"
-            && !registry::CONTROLS
+        if descriptor.name() == "Control" {
+            match registry::CONTROLS
                 .iter()
-                .any(|binding| u64::from(binding.operation) == operation && binding.tag == payload)
-        {
-            return Err(ValidationError::Operation);
+                .find(|binding| u64::from(binding.operation) == operation)
+            {
+                // A known operation with the wrong arm is a hard refusal.
+                Some(binding) if binding.tag != payload => {
+                    return Err(ValidationError::Operation);
+                }
+                // An operation this build does not know is retained, not malformed.
+                None => outcome = ScanOutcome::Unsupported,
+                Some(_) => {}
+            }
         }
     }
     Ok(outcome)

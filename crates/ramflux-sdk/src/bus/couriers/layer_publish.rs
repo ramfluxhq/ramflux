@@ -340,6 +340,19 @@ pub(crate) fn prepare(account: &mut LocalBusAccountState) -> Result<Option<Box<P
         // A blocked own renewal must not starve secondary endorsements behind it.
         return secondary::prepare_next(account, &config, now);
     }
+    if record
+        .body
+        .devices
+        .iter()
+        .filter(|d| {
+            d.status == ramflux_protocol::DeviceSetStatus::Active
+                && d.migration_state == ramflux_protocol::custody::MigrationState::Native
+        })
+        .filter_map(|d| d.branch_certificate.as_ref())
+        .any(|c| ramflux_crypto::custody::branch_renewal_due(&c.body, now))
+    {
+        return Ok(None);
+    }
     let operation_id = ramflux_protocol::encode_base64url(ramflux_crypto::random_32()?);
     let validity = DeclarationValidity { issued_at, expires_at };
     let write = layer_write(account, &config, operation_id, validity)?;
@@ -458,9 +471,11 @@ pub(crate) fn repair_on_unlock(
     account_id: &str,
     vault: &dyn custody::PrimaryVault,
 ) -> Result<(), SdkError> {
+    let drained = custody::pairing::refresh_owner::DrainedRefreshOwner::on_unlock(client)?;
     let db = client.account_db()?;
     let now = custody::network_now()?;
-    let mut repaired = false;
+    let mut repaired =
+        custody::pairing::refresh_owner::recover(root, db, vault, account_id, now, &drained)?;
     if let Some(head) = db.pairing_head()?
         && head.kind == "layer_update"
         && head.state == "acknowledged"
@@ -470,7 +485,9 @@ pub(crate) fn repair_on_unlock(
             publication,
             custodian_publication: None,
         };
-        custody::pairing::refresh_authority(root, db, vault, account_id, &authority, now)?;
+        custody::pairing::refresh_owner::refresh_after_drain(
+            root, db, vault, &authority, now, &drained,
+        )?;
         let adoption = db.pairing_adoption()?.ok_or(SdkError::PairingField("record_hash"))?;
         if adoption.operation_id == head.operation_id && adoption.record_hash == head.candidate_hash
         {
@@ -479,8 +496,9 @@ pub(crate) fn repair_on_unlock(
         repaired = true;
     }
     // An own-head observation that was cut short owns no journal row, only its marker.
-    repaired |=
-        custody::pairing::activate::settle_interrupted_refresh(root, db, vault, account_id, now)?;
+    repaired |= custody::pairing::activate::settle_interrupted_refresh(
+        root, db, vault, account_id, now, &drained,
+    )?;
     if repaired {
         client.born_v3_account =
             Some(Box::new(custody::load_account(client.account_index()?.root(), account_id, now)?));
@@ -495,6 +513,16 @@ pub(crate) fn repair_on_unlock(
 pub(crate) fn settle_for_other_writer(account: &mut LocalBusAccountState) -> Result<(), SdkError> {
     let Some(config) = account.gateway_config.custody.clone() else { return Ok(()) };
     let Some(head) = account.client.account_db()?.pairing_head()? else { return Ok(()) };
+    if head.kind == "branch_renewal" && head.state == "prepared" {
+        custody::pairing::refresh_owner::retire_prepared_renewal(
+            &config.account_root,
+            account.client.account_db()?,
+            &config.account_id,
+            &head.operation_id,
+            &head.candidate_hash,
+        )?;
+        return Ok(());
+    }
     if head.kind != "layer_update" {
         return Ok(());
     }

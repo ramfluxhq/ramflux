@@ -285,6 +285,7 @@ fn complete_routed_seal(
         authored_inner: generated_transport::identified_inner(body)
             .filter(|inner| matches!(inner.kind, 1 | 3))
             .map(|_| zeroize::Zeroizing::new(body.to_vec())),
+        clear_wake: false,
     };
     Ok(wake_stamp::apply(sealed, &kind, body))
 }

@@ -37,6 +37,8 @@ pub(crate) struct SealedRouted {
     pub suppress_wake: bool,
     /// Exact authored Message bytes travel to the final signed envelope, only in RAM.
     pub authored_inner: Option<Zeroizing<Vec<u8>>>,
+    /// Same-root read-through. The gateway mints a clear wake, not a message wake.
+    pub clear_wake: bool,
 }
 
 impl SealedRouted {

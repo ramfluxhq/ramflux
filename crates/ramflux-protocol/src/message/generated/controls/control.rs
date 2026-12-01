@@ -11,7 +11,7 @@ pub struct Control {
     pub operation: i32,
     #[prost(
         oneof = "control::Payload",
-        tags = "16, 17, 18, 21, 22, 23, 24, 25, 26, 27, 28, 30, 31, 32, 34, 36"
+        tags = "16, 17, 18, 21, 22, 23, 24, 25, 26, 27, 28, 30, 31, 32, 33, 34, 35, 36, 37"
     )]
     pub payload: ::core::option::Option<control::Payload>,
 }
@@ -47,10 +47,18 @@ pub mod control {
         Friend(super::FriendControl),
         #[prost(message, tag = "32")]
         AgentSync(super::AgentHostPacket),
-        /// Tag 33 is reserved by a parked branch; own layer renewal takes the next free tag.
+        #[prost(message, tag = "33")]
+        BlockSync(super::BlockDecisionSync),
         #[prost(message, tag = "34")]
         OwnLayerRenewal(super::OwnLayerRenewal),
+        /// Private own-device label. Never a field of the public device set.
+        #[prost(message, tag = "35")]
+        OwnDeviceLabel(super::OwnDeviceLabel),
+        /// Signed personal avatar record. The image stays in the encrypted object.
         #[prost(message, tag = "36")]
+        Avatar(super::AvatarAuthor),
+        /// Account-private commands addressed to the designated group-owner device.
+        #[prost(message, tag = "37")]
         OwnGroup(super::OwnGroupControl),
     }
 }
@@ -117,8 +125,17 @@ impl serde::Serialize for Control {
                 control::Payload::AgentSync(v) => {
                     struct_ser.serialize_field("agentSync", v)?;
                 }
+                control::Payload::BlockSync(v) => {
+                    struct_ser.serialize_field("blockSync", v)?;
+                }
                 control::Payload::OwnLayerRenewal(v) => {
                     struct_ser.serialize_field("ownLayerRenewal", v)?;
+                }
+                control::Payload::OwnDeviceLabel(v) => {
+                    struct_ser.serialize_field("ownDeviceLabel", v)?;
+                }
+                control::Payload::Avatar(v) => {
+                    struct_ser.serialize_field("avatar", v)?;
                 }
                 control::Payload::OwnGroup(v) => {
                     struct_ser.serialize_field("ownGroup", v)?;
@@ -161,8 +178,13 @@ impl<'de> serde::Deserialize<'de> for Control {
             "friend",
             "agent_sync",
             "agentSync",
+            "block_sync",
+            "blockSync",
             "own_layer_renewal",
             "ownLayerRenewal",
+            "own_device_label",
+            "ownDeviceLabel",
+            "avatar",
             "own_group",
             "ownGroup",
         ];
@@ -183,7 +205,10 @@ impl<'de> serde::Deserialize<'de> for Control {
             OwnMessageCopy,
             Friend,
             AgentSync,
+            BlockSync,
             OwnLayerRenewal,
+            OwnDeviceLabel,
+            Avatar,
             OwnGroup,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -231,9 +256,14 @@ impl<'de> serde::Deserialize<'de> for Control {
                             }
                             "friend" => Ok(GeneratedField::Friend),
                             "agentSync" | "agent_sync" => Ok(GeneratedField::AgentSync),
+                            "blockSync" | "block_sync" => Ok(GeneratedField::BlockSync),
                             "ownLayerRenewal" | "own_layer_renewal" => {
                                 Ok(GeneratedField::OwnLayerRenewal)
                             }
+                            "ownDeviceLabel" | "own_device_label" => {
+                                Ok(GeneratedField::OwnDeviceLabel)
+                            }
+                            "avatar" => Ok(GeneratedField::Avatar),
                             "ownGroup" | "own_group" => Ok(GeneratedField::OwnGroup),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
@@ -386,6 +416,14 @@ impl<'de> serde::Deserialize<'de> for Control {
                                 .next_value::<::std::option::Option<_>>()?
                                 .map(control::Payload::AgentSync);
                         }
+                        GeneratedField::BlockSync => {
+                            if payload__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("blockSync"));
+                            }
+                            payload__ = map_
+                                .next_value::<::std::option::Option<_>>()?
+                                .map(control::Payload::BlockSync);
+                        }
                         GeneratedField::OwnLayerRenewal => {
                             if payload__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("ownLayerRenewal"));
@@ -393,6 +431,22 @@ impl<'de> serde::Deserialize<'de> for Control {
                             payload__ = map_
                                 .next_value::<::std::option::Option<_>>()?
                                 .map(control::Payload::OwnLayerRenewal);
+                        }
+                        GeneratedField::OwnDeviceLabel => {
+                            if payload__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("ownDeviceLabel"));
+                            }
+                            payload__ = map_
+                                .next_value::<::std::option::Option<_>>()?
+                                .map(control::Payload::OwnDeviceLabel);
+                        }
+                        GeneratedField::Avatar => {
+                            if payload__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("avatar"));
+                            }
+                            payload__ = map_
+                                .next_value::<::std::option::Option<_>>()?
+                                .map(control::Payload::Avatar);
                         }
                         GeneratedField::OwnGroup => {
                             if payload__.is_some() {

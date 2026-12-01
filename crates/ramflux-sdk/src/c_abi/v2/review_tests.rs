@@ -34,7 +34,7 @@ fn public_exports_contain_unwinds_and_the_client_survives() {
 #[test]
 fn c_event_poll_fences_late_zero_and_already_queued_stale_generations() {
     let fixture = Fixture::open();
-    let body = json!({"topics":["account.backup.job.changed"]});
+    let body = json!({"topics":["account.backup.job.changed"],"attended_frontend":true});
     let first = fixture.result(fixture.submit_body("subscription.open", &body, deadline()));
     let old = first["subscription_generation"]
         .as_str()

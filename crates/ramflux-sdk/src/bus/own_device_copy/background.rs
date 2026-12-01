@@ -226,6 +226,7 @@ fn finish(
     })
 }
 fn prepare(account: &LocalBusAccountState) -> Result<Option<Plan>, SdkError> {
+    account.client.ensure_fanout()?;
     let now = now_unix_timestamp();
     for (key, mut work) in pending_ordered(&account.client, now)? {
         if work.intent.expiry() <= now
@@ -313,6 +314,9 @@ fn draft(
     if !current(account, &plan)? {
         return Ok(None);
     }
+    let Some(plan) = refresh_planned_block_broadcast(account, plan)? else {
+        return Ok(None);
+    };
     if let Some(generated) = plan.work.generated.clone() {
         return resume_generated(account, plan, generated)
             .map(|plan| plan.map(|plan| Prepared::Send(Box::new(plan))));
@@ -371,6 +375,21 @@ fn draft(
     }
     let requests = account.client.own_copy_material_requests(&plan.config, &draft)?;
     Ok(Some(Prepared::Draft(Box::new(DraftPlan { plan, draft, requests }))))
+}
+fn refresh_planned_block_broadcast(
+    account: &LocalBusAccountState,
+    plan: Plan,
+) -> Result<Option<Plan>, SdkError> {
+    if plan.work.generated.is_some() || plan.work.audience.is_some() {
+        return Ok(Some(plan));
+    }
+    let refreshed = account
+        .client
+        .refresh_block_broadcast_for_seal(&plan.work.intent.conversation, now_unix_timestamp())?;
+    if refreshed && !current(account, &plan)? {
+        return Ok(None);
+    }
+    Ok(Some(plan))
 }
 fn seal(
     account: &LocalBusAccountState,

@@ -446,6 +446,10 @@ impl BackupDatabase {
         }
         super::receive::erased_capture::reconcile_merge_capture(&self.db, crate::unix_now())?;
         super::pairing::merge_floor(&self.db)?;
+        super::pairing::issued_revision::merge_backup(&self.db)?;
+        if candidate {
+            super::pairing::strip_refresh_owner(&self.db)?;
+        }
         super::receive::ledger_backup::sanitize_backup(&self.db)?;
         super::backup_selector_admission::drop_scratch(&self.db)?;
         #[cfg(test)]
@@ -738,7 +742,7 @@ fn base_merge_filter(table: &str, native_data_only: bool) -> &'static str {
     if table == "runtime_actor_state" && native_data_only {
         super::backup_native::DATA_STATE_FILTER
     } else if table == "runtime_actor_state" {
-        "r.state_kind NOT LIKE 'self-sync/%' AND r.state_kind NOT LIKE 'backup/%' AND r.state_kind NOT LIKE 'dm-pair/active/%' AND r.state_kind NOT LIKE 'dm-pair/reset-work/%' AND r.state_kind NOT LIKE 'dm-pair/bootstrap/%' AND r.state_kind NOT LIKE 'own-copy/%' AND r.state_kind NOT LIKE 'own-device/%'"
+        "r.state_kind NOT IN ('custody-authority-refresh-owner','branch-lease/status') AND r.state_kind NOT LIKE 'custody-issued-revision/%' AND r.state_kind NOT LIKE 'self-sync/%' AND r.state_kind NOT LIKE 'backup/%' AND r.state_kind NOT LIKE 'dm-pair/active/%' AND r.state_kind NOT LIKE 'dm-pair/reset-work/%' AND r.state_kind NOT LIKE 'dm-pair/bootstrap/%' AND r.state_kind NOT LIKE 'own-copy/%' AND r.state_kind NOT LIKE 'own-device/%'"
     } else if table == "friend_link_projection" {
         "NOT ((r.blocked=1 OR r.state='rejected') AND EXISTS(SELECT 1 FROM contact_link_decision d WHERE d.link_id=r.link_id AND d.state='lifted'))"
     } else if table == "contact_request_projection" {

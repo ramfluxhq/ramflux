@@ -12,6 +12,8 @@ use ramflux_protocol::custody::pairing::{
     native::InviteToken,
 };
 use ramflux_sdk::custody::pairing::private_credential::PairingBusClient;
+
+pub(super) use super::terminal_provider::TerminalProvider;
 use std::{
     fs::{File, OpenOptions},
     io::{Read, Write},
@@ -19,6 +21,8 @@ use std::{
     path::{Path, PathBuf},
 };
 use zeroize::Zeroizing;
+#[cfg(feature = "itest-memory-vault")]
+mod itest_input;
 mod output;
 mod registry;
 mod sas;
@@ -34,6 +38,17 @@ pub(crate) async fn handle(socket: PathBuf, command: PairingCommand) -> Result<(
     handle_attended(socket, command).await.map_err(output::failure)
 }
 async fn handle_attended(socket: PathBuf, command: PairingCommand) -> Result<(), RfError> {
+    let provider: std::sync::Arc<dyn ramflux_sdk::custody::pairing::LocalCredentialProvider> =
+        std::sync::Arc::new(TerminalProvider);
+    #[cfg(feature = "itest-memory-vault")]
+    let provider =
+        if matches!(&command.action, PairingAction::Join { itest_noninteractive: true, .. }) {
+            crate::cli::require_itest_noninteractive()?;
+            std::sync::Arc::new(itest_input::StdinProvider)
+                as std::sync::Arc<dyn ramflux_sdk::custody::pairing::LocalCredentialProvider>
+        } else {
+            provider
+        };
     let prepared = sas::preflight(&command.action, command.sas_out.as_deref())?;
     let display = sas::Display {
         socket: &socket,
@@ -41,19 +56,30 @@ async fn handle_attended(socket: PathBuf, command: PairingCommand) -> Result<(),
         account: &command.account,
         prepared: std::cell::RefCell::new(prepared),
     };
-    let mut bus = PairingBusClient::connect(&socket, std::sync::Arc::new(TerminalProvider)).await?;
-    let full_status = matches!(&command.action, PairingAction::TransferStatus(_));
-    match command.action {
+    let mut bus = PairingBusClient::connect(&socket, provider).await?;
+    dispatch(&mut bus, &command.account, command.action, &display).await
+}
+
+async fn dispatch(
+    bus: &mut PairingBusClient,
+    account: &str,
+    action: PairingAction,
+    display: &sas::Display<'_>,
+) -> Result<(), RfError> {
+    let full_status = matches!(&action, PairingAction::TransferStatus(_));
+    match action {
         PairingAction::Begin {
             display_name,
             capabilities,
             lease_not_before,
             lease_expires_at,
             invitation_out,
+            device_label,
+            platform,
         } => {
             begin(
-                &mut bus,
-                &command.account,
+                bus,
+                account,
                 Begin {
                     schema: "ramflux.pairing.Begin.v2".into(),
                     version: 2,
@@ -61,15 +87,25 @@ async fn handle_attended(socket: PathBuf, command: PairingCommand) -> Result<(),
                     capabilities,
                     lease_not_before,
                     lease_expires_at,
+                    device_label,
+                    platform,
                 },
                 invitation_out,
-                &display,
+                display,
             )
             .await
         }
 
-        PairingAction::Join { display_name, invitation_file } => {
-            join(&mut bus, &command.account, display_name, &invitation_file, &display).await
+        PairingAction::Join { display_name, invitation_file, device_label, platform, .. } => {
+            join(
+                bus,
+                account,
+                display_name,
+                &invitation_file,
+                display,
+                DeviceFace { label: device_label, platform },
+            )
+            .await
         }
         PairingAction::Confirm {
             operation,
@@ -79,9 +115,9 @@ async fn handle_attended(socket: PathBuf, command: PairingCommand) -> Result<(),
             peer_sas_attended,
         } => {
             sas::confirm(
-                &mut bus,
-                &command.account,
-                &display,
+                bus,
+                account,
+                display,
                 Confirm {
                     schema: "ramflux.pairing.Confirm.v2".into(),
                     version: 2,
@@ -96,10 +132,10 @@ async fn handle_attended(socket: PathBuf, command: PairingCommand) -> Result<(),
             .await
         }
         PairingAction::Approve { operation, transcript_hash, proposal_hash, approved } => finish(
-            &display,
+            display,
             invoke(
-                &mut bus,
-                &command.account,
+                bus,
+                account,
                 "approve",
                 &Approve {
                     schema: "ramflux.pairing.Approve.v2".into(),
@@ -114,13 +150,14 @@ async fn handle_attended(socket: PathBuf, command: PairingCommand) -> Result<(),
             .await?,
         ),
         PairingAction::Status(operation) | PairingAction::TransferStatus(operation) => {
-            status(&mut bus, &command.account, &display, operation, full_status).await
+            status(bus, account, display, operation, full_status).await
         }
         PairingAction::Cancel(operation) => {
-            cancel(&mut bus, &command.account, &display, operation, "cancel").await
+            cancel(bus, account, display, operation, "cancel").await
         }
     }
 }
+
 async fn status(
     bus: &mut PairingBusClient,
     account: &str,
@@ -161,7 +198,12 @@ async fn cancel(
         },
     )
     .await?;
-    finish(display, result)
+    finish_with_cancel(display, result, action == "cancel")
+}
+
+pub(super) struct DeviceFace {
+    pub(super) label: Option<String>,
+    pub(super) platform: Option<String>,
 }
 
 async fn join(
@@ -170,8 +212,9 @@ async fn join(
     display_name: String,
     path: &Path,
     display: &sas::Display<'_>,
+    face: DeviceFace,
 ) -> Result<(), RfError> {
-    join_request(bus, account, ("join", display_name), path, display).await
+    join_request(bus, account, ("join", display_name), path, display, face).await
 }
 async fn join_request(
     bus: &mut PairingBusClient,
@@ -179,6 +222,7 @@ async fn join_request(
     (action, display_name): (&str, String),
     path: &Path,
     display: &sas::Display<'_>,
+    face: DeviceFace,
 ) -> Result<(), RfError> {
     let owned = registry::JoinedFile::open(path)?;
     let token = read_invitation(path)?;
@@ -192,7 +236,14 @@ async fn join_request(
         bus,
         account,
         action,
-        &Join { schema: "ramflux.pairing.Join.v2".into(), version: 2, token, display_name },
+        &Join {
+            schema: "ramflux.pairing.Join.v2".into(),
+            version: 2,
+            token,
+            display_name,
+            device_label: face.label,
+            platform: face.platform,
+        },
     )
     .await?;
     if matches!(&result.outcome, Outcome::Update { value } if value.operation_id!=expected_operation)
@@ -286,7 +337,7 @@ async fn begin_request<T: PairingWire + serde::Serialize>(
 }
 
 fn invalid() -> RfError {
-    RfError::Message("Invalid pairing response or invitation.".into())
+    RfError::PairingMessage("Invalid pairing response or invitation.")
 }
 async fn invoke<T: PairingWire + serde::Serialize>(
     bus: &mut PairingBusClient,
@@ -310,6 +361,14 @@ async fn invoke<T: PairingWire + serde::Serialize>(
     Ok(result)
 }
 fn finish(display: &sas::Display<'_>, result: LocalResult) -> Result<(), RfError> {
+    finish_with_cancel(display, result, false)
+}
+
+fn finish_with_cancel(
+    display: &sas::Display<'_>,
+    result: LocalResult,
+    requested_cancel: bool,
+) -> Result<(), RfError> {
     let terminal = match &result.outcome {
         Outcome::Update { value }
             if matches!(
@@ -343,16 +402,28 @@ fn finish(display: &sas::Display<'_>, result: LocalResult) -> Result<(), RfError
             );
         }
     }
-    show(display, result)
+    show_with_cancel(display, result, requested_cancel)
 }
 
-fn show(display: &sas::Display<'_>, mut result: LocalResult) -> Result<(), RfError> {
+fn show(display: &sas::Display<'_>, result: LocalResult) -> Result<(), RfError> {
+    show_with_cancel(display, result, false)
+}
+
+fn show_with_cancel(
+    display: &sas::Display<'_>,
+    mut result: LocalResult,
+    requested_cancel: bool,
+) -> Result<(), RfError> {
     if matches!(result.outcome, Outcome::Begin { .. }) {
         return Err(invalid());
     }
     sas::display(display, &mut result)?;
-    let exit = output::outcome(&result);
+    let cancelled = requested_cancel && output::cancelled(&result);
+    let exit = if cancelled { 0 } else { output::outcome(&result) };
     output::print(&serde_json::to_value(result)?)?;
+    if cancelled {
+        eprintln!("Pairing cancelled.");
+    }
     if exit == 0 { Ok(()) } else { Err(RfError::PairingExit { code: exit }) }
 }
 fn read_invitation(path: &Path) -> Result<InviteToken, RfError> {
@@ -368,8 +439,8 @@ fn read_invitation(path: &Path) -> Result<InviteToken, RfError> {
         || metadata.permissions().mode() & 0o077 != 0
         || metadata.uid() != rustix::process::geteuid().as_raw()
     {
-        return Err(RfError::Message(
-            "Invitation must be a same-user private regular file.".into(),
+        return Err(RfError::PairingMessage(
+            "Invitation must be a same-user private regular file.",
         ));
     }
     let mut bytes = Zeroizing::new(Vec::with_capacity(InviteToken::LIMIT + 1));
@@ -380,45 +451,3 @@ fn read_invitation(path: &Path) -> Result<InviteToken, RfError> {
 
 #[cfg(test)]
 mod tests;
-
-/// Secrets come exclusively from the controlling terminal, including phone-primary phrase input.
-pub(super) struct TerminalProvider;
-impl ramflux_sdk::custody::pairing::LocalCredentialProvider for TerminalProvider {
-    fn provide(
-        &self,
-        request: &ramflux_protocol::custody::pairing::local_dto::CredentialRequest,
-    ) -> Result<ramflux_sdk::custody::pairing::CredentialOutcome, ramflux_sdk::SdkError> {
-        use ramflux_sdk::custody::pairing::{CredentialOutcome, SecretUtf8};
-        let read = || -> Result<CredentialOutcome, RfError> {
-            let mut terminal = super::account_ceremony::Terminal::open()?;
-            let prompt = match request.action.as_str() {
-                "setup" => "New account code, 6 digits (hidden): ",
-                "unlock" => "Account code, 6 digits (hidden): ",
-                "phrase" => "Recovery phrase for this primary transfer (hidden): ",
-                _ => return Ok(CredentialOutcome::Refused),
-            };
-            let pass = terminal.line(prompt, true)?;
-            if request.action == "setup" {
-                ramflux_sdk::check_new_passphrase(&pass)
-                    .map_err(|error| RfError::Sdk(error.into()))?;
-            }
-            let confirmation = if request.action == "setup" {
-                let repeated = terminal.line("Repeat account code (hidden): ", true)?;
-                Some(SecretUtf8::from_bytes(repeated.as_bytes())?)
-            } else {
-                None
-            };
-            Ok(CredentialOutcome::Provided {
-                passphrase: SecretUtf8::from_bytes(pass.as_bytes())?,
-                confirmation,
-            })
-        };
-        // UI refusal/EOF/unavailable controlling terminal never falls back to stdin or env.
-        // A passphrase-policy refusal is the typed rule, not a terminal refusal.
-        match read() {
-            Ok(outcome) => Ok(outcome),
-            Err(RfError::Sdk(error @ ramflux_sdk::SdkError::PassphrasePolicy(_))) => Err(error),
-            Err(_) => Ok(CredentialOutcome::Refused),
-        }
-    }
-}

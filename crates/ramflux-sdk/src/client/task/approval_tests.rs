@@ -68,6 +68,11 @@ async fn a_requesters_second_device_reads_the_remote_approval_and_returns_a_task
         );
         let decision = sibling.decide_task_approval(id, true)?;
         assert_eq!(decision["decision_id"], "approval");
+        assert_eq!(
+            decision.pointer("/decider/device_id"),
+            Some(&serde_json::json!("human2-device")),
+            "accepted receipt must name the native signing sibling, not the reading device"
+        );
         assert_eq!(sibling.task_remote_approvals()?, Vec::<Value>::new());
         let jobs = sibling.account_db()?.task_record_page::<approval::Job>(
             "task/approval_decision_out/",

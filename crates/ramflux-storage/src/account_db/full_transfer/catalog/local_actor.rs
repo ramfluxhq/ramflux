@@ -2,7 +2,9 @@
 // Copyright (c) 2026 Span Brain
 
 //! Exact local migration markers. Unknown descendants are never excluded by prefix.
-use super::{CodecRule, Disposition, FamilyRule, FamilySelector, FieldRule, MergeRule, U64};
+use super::{
+    CellType, CodecRule, Disposition, FamilyRule, FamilySelector, FieldRule, MergeRule, U64,
+};
 use crate::{StorageError, database::Connection};
 use rusqlite::OptionalExtension as _;
 
@@ -44,6 +46,22 @@ pub(super) const SAFETY_RULE: FamilyRule = local_rule(
         field("state_json", CodecRule::Boolean),
     ],
 );
+pub(super) const REFRESH_OWNER_RULE: FamilyRule = local_rule(
+    "actor/custody-authority-refresh-owner",
+    "custody-authority-refresh-owner",
+    &[
+        field("state_kind", CodecRule::Enum { values: &["custody-authority-refresh-owner"] }),
+        field("state_json", CodecRule::Scalar { cell_type: CellType::Bytes }),
+    ],
+);
+pub(super) const LEASE_STATUS_RULE: FamilyRule = local_rule(
+    "actor/branch-lease/status",
+    "branch-lease/status",
+    &[
+        field("state_kind", CodecRule::Enum { values: &["branch-lease/status"] }),
+        field("state_json", CodecRule::Scalar { cell_type: CellType::Bytes }),
+    ],
+);
 fn unsupported() -> StorageError {
     StorageError::PairingField("UnsupportedRecord")
 }
@@ -55,6 +73,24 @@ pub(in crate::account_db::full_transfer) fn rows(
     rule: &FamilyRule,
     table_exists: bool,
 ) -> Result<u64, StorageError> {
+    // Explicit device-local records are counted but never decoded, emitted or imported.
+    let excluded = if exact(rule, &REFRESH_OWNER_RULE)? {
+        Some(("custody-authority-refresh-owner", 32_u64 * 1024 * 1024))
+    } else if exact(rule, &LEASE_STATUS_RULE)? {
+        Some(("branch-lease/status", 1024))
+    } else {
+        None
+    };
+    if let Some((kind, limit)) = excluded {
+        if !table_exists {
+            return Ok(0);
+        }
+        let (count,bad):(u64,u64)=input.query_row("SELECT count(*),coalesce(sum(typeof(state_json)<>'blob' OR length(state_json)>?2),0) FROM runtime_actor_state WHERE state_kind=?1",rusqlite::params![kind,limit],|row|Ok((row.get(0)?,row.get(1)?)))?;
+        if count > 1 || bad > 0 {
+            return Err(unsupported());
+        }
+        return Ok(count);
+    }
     let (kind, limit, boolean) = if exact(rule, &SAFETY_RULE)? {
         (SAFETY, 5, true)
     } else {
@@ -111,9 +147,27 @@ pub(in crate::account_db::full_transfer) fn unprojected_rows(
         .map(|rule| exact(rule, &SAFETY_RULE))
         .transpose()?
         .unwrap_or(false);
+    let owner = rules
+        .iter()
+        .find(|r| r.id == REFRESH_OWNER_RULE.id)
+        .map(|r| exact(r, &REFRESH_OWNER_RULE))
+        .transpose()?
+        .unwrap_or(false);
+    let status = rules
+        .iter()
+        .find(|r| r.id == LEASE_STATUS_RULE.id)
+        .map(|r| exact(r, &LEASE_STATUS_RULE))
+        .transpose()?
+        .unwrap_or(false);
+    let floor = rules
+        .iter()
+        .find(|r| r.id == super::signing_floor::RULE.id)
+        .map(|r| exact(r, &super::signing_floor::RULE))
+        .transpose()?
+        .unwrap_or(false);
     Ok(input.query_row(
-        "SELECT count(*) FROM runtime_actor_state WHERE NOT (?1 AND state_kind=?2)",
-        rusqlite::params![safety, SAFETY],
+        "SELECT count(*) FROM runtime_actor_state WHERE NOT ((?1 AND state_kind=?2) OR (?3 AND state_kind='custody-authority-refresh-owner') OR (?4 AND state_kind='branch-lease/status') OR (?5 AND state_kind>='custody-issued-revision/' AND state_kind<'custody-issued-revision0'))",
+        rusqlite::params![safety, SAFETY, owner, status, floor],
         |row| row.get(0),
     )?)
 }

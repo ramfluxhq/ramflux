@@ -27,12 +27,9 @@ fn failure(code: BackupFailureCode) -> BackupFailure {
     BackupFailure::new(code)
 }
 fn sdk_error(error: &crate::SdkError) -> BackupFailure {
-    match error {
-        crate::SdkError::ObjectErased => failure(BackupFailureCode::ObjectErased),
-        crate::SdkError::Storage(error) => storage_error(error),
-        _ => failure(BackupFailureCode::Interrupted),
-    }
+    super::failure::project(error)
 }
+
 pub(super) fn storage_error(error: &ramflux_storage::StorageError) -> BackupFailure {
     use ramflux_storage::StorageError as E;
     match error {
@@ -386,9 +383,7 @@ impl BackupJobs {
             .registry
             .written(&job.job_id, bytes, now())
             .map_err(|_| failure(BackupFailureCode::Interrupted))?;
-        state.head += 1;
-        let seq = state.head;
-        state.events.push_back((seq, row));
+        state.record(row).map_err(|error| super::failure::project(&error))?;
         output_guard.published = true;
         guard.published = true;
         Ok(())
@@ -466,6 +461,8 @@ impl BackupJobs {
         let original_input = db.original_input().clone();
         drop(db);
         let preview = self.archive_preview(&metadata, context.created_at, &job.job_id)?;
+        self.bind_app_account(&job.job_id, &preview.local_account_id)
+            .map_err(|error| super::failure::project(&error))?;
         format::save_metadata(&directory.join("identity.sealed"), &master, &metadata)
             .map_err(|_| failure(BackupFailureCode::NotWritable))?;
         std::fs::File::open(&directory)

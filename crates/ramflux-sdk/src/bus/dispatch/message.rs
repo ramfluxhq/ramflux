@@ -23,6 +23,8 @@ pub(crate) async fn dispatch_message_bus_request(
             Box::pin(super::conversation_mutation::dispatch(request, state)).await
         }
         "conversation.send" => Box::pin(super::conversation_send::send(request, state)).await,
+        "conversation.send.pending" => super::conversation_send_pending::pending(request, state),
+        "conversation.send.status" => super::conversation_send_status::status(request, state),
         "message.submit" => Box::pin(dispatch_message_submit_request(request, state)).await,
         "message.receive" => dispatch_message_receive_request(request, state, connection).await,
         "message.ack" => dispatch_message_ack_request(request, state).await,
@@ -61,7 +63,7 @@ pub(crate) async fn dispatch_message_bus_request(
         "conversation.list" => {
             let account_id = request_account_id(request)?;
             let account = local_bus_account(state, account_id)?;
-            let conversations = account.client.conversation_list()?;
+            let conversations = account.client.conversation_list_rows()?;
             Ok(local_bus_ok(serde_json::json!({ "conversations": conversations })))
         }
         "conversation.disappearing.set" => {
@@ -564,8 +566,11 @@ async fn dispatch_message_receipt_read(
         None => None,
     };
     // Replaying an already captured receipt must not rewrite or rewind the local read cursor.
+    // A cursor that moves also commits one same-root ReadThrough. A replay whose cursor
+    // does not move publishes nothing.
     if retained_at.is_none() {
         account.client.mark_read(&body.conversation_id, &actor, &body.message_id)?;
+        account.client.commit_read_through(&body.conversation_id, &body.message_id)?;
     }
     let mut response = serde_json::json!({
         "conversation_id": body.conversation_id,

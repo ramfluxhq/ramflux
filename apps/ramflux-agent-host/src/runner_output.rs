@@ -99,7 +99,14 @@ impl<E: EngineProvider> AgentHost<E> {
                         .unwrap_or(ramflux_sdk::SurfaceRefusalCode::InvalidRequest);
                     (value, Some(code))
                 }
-                Ok(value) => (value, None),
+                Ok(value) => {
+                    if pending.method == "group.send"
+                        && matches!(value["state"].as_str(), Some("rate_limited" | "failed"))
+                    {
+                        eprintln!("agent host group reply not sent: state={}", value["state"]);
+                    }
+                    (value, None)
+                }
             };
             if let Some(code) = refusal {
                 if self.handle_surface_refusal(bus, &pending, code).await? {
@@ -150,7 +157,19 @@ impl<E: EngineProvider> AgentHost<E> {
     }
 }
 fn output_scope_matches(state: &crate::Checkpoint, pending: &Pending) -> Result<bool> {
-    if pending.method == "surface.resync" {
+    if pending.method == "conversation.send" {
+        if pending.body.get("conversation_id").and_then(serde_json::Value::as_str)
+            != Some(pending.conversation_id.as_str())
+        {
+            return Err(Error::Unauthorized);
+        }
+    } else if pending.method == "group.send" {
+        if pending.body.get("group_id").and_then(serde_json::Value::as_str)
+            != Some(pending.conversation_id.as_str())
+        {
+            return Err(Error::Unauthorized);
+        }
+    } else if pending.method == "surface.resync" {
         participant::field(&pending.body, "surface_ref")?;
     } else if pending.method == "surface.send" {
         let bytes = ramflux_protocol::decode_base64url(

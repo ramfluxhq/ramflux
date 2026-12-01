@@ -243,13 +243,20 @@ impl RamfluxClient {
         }
         #[cfg(feature = "itest-rfd-fault")]
         crate::itest_rfd_fault::barrier(crate::itest_rfd_fault::Mode::DmSend).await?;
-        crate::client::recipient_home::submit_addressed(
+        crate::attachment_send::send_reconcile::delivery(self, &message, None)?;
+        let submitted = crate::client::recipient_home::submit_addressed(
             self,
             engine,
             envelope,
             message.recipient_principal_commitment.as_deref(),
         )
-        .await
+        .await;
+        crate::attachment_send::send_reconcile::delivery(
+            self,
+            &message,
+            Some(submitted.as_ref().map(|_| ())),
+        )?;
+        submitted
     }
 
     /// # Errors

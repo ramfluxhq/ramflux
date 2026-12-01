@@ -315,11 +315,18 @@ async fn native_fresh_restore_requires_install_setup_even_with_a_primary_availab
             let target = Supervisor::new(config)?;
             assert_eq!(vault.primary_for_public_key(&public)?.public_key(), public);
             let id = verify(&target, &archive).await?;
-            call(&target, "account.restore.install", None, json!({"job_id":id})).await?;
-            let row = finished(&target, &id, crate::backup::BackupJobState::Failed).await?;
-            let failure = row.error.ok_or("missing typed refusal")?;
+            let refusal = call(&target, "account.restore.install", None, json!({"job_id":id}))
+                .await
+                .expect_err("test: missing setup must refuse before consuming the verified job");
+            assert!(
+                matches!(&refusal, SdkError::RestoreSetupRequired),
+                "missing local setup must return the typed preflight refusal"
+            );
+            let failure = super::failure::project(&refusal);
             assert_eq!(failure.code, crate::backup::BackupFailureCode::RestoreSetupRequired);
-            assert!(failure.message.ok_or("setup instruction")?.contains("--new-passphrase-env"));
+            assert!(refusal.to_string().contains("--new-passphrase-env"));
+            let row = finished(&target, &id, crate::backup::BackupJobState::Verified).await?;
+            assert!(row.error.is_none(), "preflight refusal must preserve verified staging");
             assert_eq!(target.index.known_account_ids()?, Vec::<String>::new());
             assert!(!target_root.0.join("custody_accounts").exists());
             assert_eq!(vault.primary_for_public_key(&public)?.public_key(), public);

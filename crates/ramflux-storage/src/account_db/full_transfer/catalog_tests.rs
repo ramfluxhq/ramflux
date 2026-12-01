@@ -214,8 +214,8 @@ fn primary_transfer_full_census_every_family() -> TestResult {
     let rules = full_transfer_catalog();
     assert_eq!(
         rules.len(),
-        151,
-        "test: census counts every declared family and excludes the cleanup ledger"
+        154,
+        "test: census counts every declared family, signing floors and both local lease/refresh owners, and excludes the cleanup ledger"
     );
     let census = match db.inspect_full_transfer_schema(rules) {
         Ok(census) => census,

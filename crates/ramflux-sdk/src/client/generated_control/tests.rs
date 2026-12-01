@@ -111,6 +111,15 @@ fn samples() -> Result<Vec<Control>, SdkError> {
         friend()?,
         agent_sync()?,
         own_layer_renewal()?,
+        own_device_label()?,
+        avatar_author()?,
+        control_from_payload(control::Payload::BlockSync(
+            ramflux_protocol::message::BlockDecisionSync {
+                owner_anchor: "owner".into(),
+                source: Some(author()),
+                decisions: Vec::new(),
+            },
+        ))?,
         control_from_payload(control::Payload::OwnGroup(
             ramflux_protocol::message::OwnGroupControl {
                 delivery_nonce: vec![2; 16],
@@ -139,6 +148,18 @@ fn samples() -> Result<Vec<Control>, SdkError> {
             },
         ))?,
     ])
+}
+
+fn avatar_author() -> Result<Control, SdkError> {
+    control_from_payload(control::Payload::Avatar(ramflux_protocol::message::AvatarAuthor {
+        signed_record_json: b"{}".to_vec(),
+    }))
+}
+
+fn own_device_label() -> Result<Control, SdkError> {
+    control_from_payload(control::Payload::OwnDeviceLabel(
+        ramflux_protocol::message::OwnDeviceLabel { signed_record_json: b"{}".to_vec() },
+    ))
 }
 
 /// `CONTROL_OWN_LAYER_RENEWAL` (18, tag 34): the registry grew by one operation in RFCORE-139.
@@ -243,11 +264,11 @@ fn friend() -> Result<Control, SdkError> {
 }
 
 fn round_trip_all_operations() -> TestResult {
-    assert_eq!(CONTROLS.len(), 16);
+    assert_eq!(CONTROLS.len(), 19);
     let operations: BTreeSet<u32> = CONTROLS.iter().map(|binding| binding.operation).collect();
     let tags: BTreeSet<u32> = CONTROLS.iter().map(|binding| binding.tag).collect();
-    assert_eq!(operations, (1..=18).filter(|n| !matches!(n, 4 | 5 | 14)).chain([21]).collect());
-    assert_eq!(tags, (16..=32).filter(|n| !matches!(n, 19 | 20 | 29)).chain([34, 36]).collect());
+    assert_eq!(operations, [1, 2, 3].into_iter().chain(6..=13).chain(15..=22).collect());
+    assert_eq!(tags, [16, 17, 18].into_iter().chain(21..=28).chain(30..=37).collect());
     let mut events = stream();
     let mut seen = BTreeSet::new();
     for (index, control) in samples()?.into_iter().enumerate() {
@@ -285,7 +306,7 @@ fn round_trip_all_operations() -> TestResult {
         );
         RamfluxClient::validate_generated_control(&decoded_control)?;
     }
-    assert_eq!(seen.len(), 16);
+    assert_eq!(seen.len(), 19);
     Ok(())
 }
 

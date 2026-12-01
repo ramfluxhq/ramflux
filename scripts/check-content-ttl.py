@@ -17,6 +17,9 @@ EPHEMERAL = {
     'client/routed/reset_prepare.rs': 'crate::offline_retention::RESET_TTL_SECS',
 }
 FORWARD = {
+    # Avatar's input placeholder is replaced by the account retention in
+    # RamfluxClient::send_generated_content_via_gateway before preparation or sending.
+    'bus/avatar/publish.rs': '0,',
     # Mutation headers retain the first admitted content TTL across all recipient retries.
     'bus/dispatch/conversation_delivery.rs': ('prepared.ttl', 'Some(prepared.ttl)'),
     'dm.rs': 'message.ttl',

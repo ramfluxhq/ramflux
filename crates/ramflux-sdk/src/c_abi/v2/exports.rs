@@ -131,6 +131,19 @@ fn refuse_closed(client: &Client) -> Result<(), CAbiError> {
     }
     Ok(())
 }
+
+/// `suspending` is not a finished suspend. `suspended` is.
+fn refuse_lifecycle(client: &Client) -> Result<(), CAbiError> {
+    match client.shared.lifecycle_phase() {
+        super::state::LIFECYCLE_SUSPENDED => {
+            Err(CAbiError::with_status(RamfluxV2Status::Suspended as i32, "suspended"))
+        }
+        super::state::LIFECYCLE_SUSPENDING => {
+            Err(CAbiError::new(RamfluxErrorCode::AccountBusy, "suspending"))
+        }
+        _ => Ok(()),
+    }
+}
 fn internal() -> CAbiError {
     CAbiError::new(RamfluxErrorCode::Internal, "bridge lock poisoned")
 }
@@ -223,6 +236,9 @@ pub extern "C" fn ramflux_v2_negotiate(
         if major != 2 || min_minor > ABI_V2_MINOR {
             return Err(CAbiError::new(RamfluxErrorCode::UnsupportedVersion, "unsupported ABI"));
         }
+        let policy = super::method_policy::manifest();
+        let policy_bytes =
+            ramflux_protocol::canonical_json_bytes(&policy).map_err(|_| internal())?;
         super::buffer::write_json_buffer(
             out,
             &json!({
@@ -232,7 +248,9 @@ pub extern "C" fn ramflux_v2_negotiate(
                 "max_frame_bytes":MAX_FRAME_BYTES,"max_operations":MAX_OPERATIONS,
                 "max_events":state::MAX_EVENTS,"max_event_bytes":state::MAX_EVENT_BYTES,
                 "methods":crate::bus::inprocess::method_names().into_iter().filter(|name| super::method_policy::allowed(name)).collect::<Vec<_>>(),
-            "method_policy":super::method_policy::manifest(),
+            "method_policy":policy,
+                "method_event_manifest_blake3":blake3::hash(&policy_bytes).to_hex().to_string(),
+                "events":super::method_policy::events(),
                 "card_runtime":super::card::metadata(),
                 "voice_media":super::media::voice_media_capability(),
             }),
@@ -525,10 +543,8 @@ pub extern "C" fn ramflux_v2_execute(
                 _ => OperationKind::Request,
             };
         }
+        refuse_lifecycle(&client)?;
         let mut operations = client.shared.operations.lock().map_err(|_| internal())?;
-        if client.shared.suspended.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(CAbiError::with_status(RamfluxV2Status::Suspended as i32, "suspended"));
-        }
         if operations.len() >= MAX_OPERATIONS {
             return Err(busy());
         }
@@ -708,8 +724,11 @@ pub extern "C" fn ramflux_v2_event_poll(handle: u64, out: *mut *mut RamfluxBuffe
         super::super::clear_out_ptr(out)?;
         let client = client(handle)?;
         let mut deliver = || {
-            if let Some(bytes) = client.shared.controls.lock().map_err(|_| internal())?.pop_front()
-            {
+            if let Some(bytes) = client.shared.pop_control().map_err(|_| internal())? {
+                super::buffer::write_buffer(out, bytes.to_vec())?;
+                return Ok(());
+            }
+            if let Some(bytes) = client.shared.pop_session() {
                 super::buffer::write_buffer(out, bytes.to_vec())?;
                 return Ok(());
             }
@@ -769,7 +788,21 @@ fn is_card_code(name: &str) -> bool {
     )
 }
 
+fn hierarchy_code(name: &str) -> Option<i32> {
+    use RamfluxErrorCode as E;
+    match name {
+        "agent_parent_invalid" => Some(E::InvalidArgument as i32),
+        "agent_hierarchy_unavailable" => Some(E::UnsupportedVersion as i32),
+        "agent_referenced" => Some(E::PermissionDenied as i32),
+        _ => None,
+    }
+}
+
 pub(super) fn error_code(name: &str) -> i32 {
+    hierarchy_code(name).unwrap_or_else(|| status_code(name))
+}
+
+fn status_code(name: &str) -> i32 {
     use RamfluxErrorCode as E;
     match name {
         "InvalidArgument"
@@ -818,6 +851,7 @@ pub(super) fn error_code(name: &str) -> i32 {
         | "recipient_limit"
         | "expired"
         | "cancelled"
+        | "OperationReconciliationRequired"
         | "retirement_pending"
         | "large_attachments" => E::InvalidArgument as i32,
         name if is_card_code(name) => E::InvalidArgument as i32,

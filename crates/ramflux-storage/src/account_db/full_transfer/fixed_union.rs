@@ -116,6 +116,9 @@ pub(super) fn apply_fixed_base_in_transaction(
         .ok_or_else(unsupported)?;
     let cells = Cells::read(rule, header, input)?;
     match rule.id {
+        "sql/runtime_actor_state/custody-issued-revision" => {
+            super::super::pairing::issued_revision::merge_one(db, cells.text(0)?, cells.bytes(1)?)?;
+        }
         "sql/account_erasure_generation" => {
             let changed=db.execute("UPDATE account_erasure_generation SET generation=max(generation,?1) WHERE singleton=1",params![cells.integer(1)?])?;
             if changed != 1 {

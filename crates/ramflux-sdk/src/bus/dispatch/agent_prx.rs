@@ -15,8 +15,7 @@ pub(super) fn prx_client(
     account(request, state).map(|_| ())?;
     state
         .config
-        .prx
-        .clone()
+        .prx_client()
         .ok_or_else(|| refused("prx_unconfigured", "the desktop daemon has no PRX client"))
 }
 
@@ -61,6 +60,10 @@ pub(super) fn map_prx(error: &PrxError) -> SdkError {
         }
         PrxError::Api { code: ApiCode::StorageUnavailable, .. } => {
             refused("storage_unavailable", "storage_unavailable")
+        }
+        PrxError::AgentReferenced { referrers } => crate::prx_owner::referenced_from_prx(referrers),
+        PrxError::Api { code: ApiCode::AgentParentInvalid, .. } => {
+            crate::agent_record::parent_invalid()
         }
         PrxError::Unsupported { .. } => refused("prx_unsupported", "prx_unsupported"),
         PrxError::Unavailable | PrxError::Timeout => refused("prx_unavailable", "prx_unavailable"),

@@ -116,14 +116,12 @@ pub enum BatchItem {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireCounts {
     created: i64,
     touched: i64,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireForgotten {
     memories: WireCounts,
     documents: WireCounts,
@@ -149,7 +147,6 @@ where
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireAgentRuns {
     agent: String,
     runs: Vec<String>,
@@ -162,7 +159,6 @@ struct WireAgentRuns {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireDeleted {
     message_id: String,
     status: String,
@@ -170,7 +166,6 @@ struct WireDeleted {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireReplyDeleted {
     run_id: String,
     status: String,
@@ -183,7 +178,6 @@ struct WireReplyDeleted {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireItemError {
     code: String,
     #[serde(rename = "message")]
@@ -191,7 +185,6 @@ struct WireItemError {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireBatchItem {
     message_id: String,
     #[serde(default, deserialize_with = "present")]
@@ -203,7 +196,6 @@ struct WireBatchItem {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireBatch {
     results: Vec<WireBatchItem>,
 }

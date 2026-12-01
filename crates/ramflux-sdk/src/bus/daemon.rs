@@ -105,7 +105,10 @@ async fn dispatch_agent_methods(
         "agent.progress"
         | "agent.approval.publish"
         | "agent.approval.decide"
-        | "agent.approval.list" => crate::bus::dispatch::agent_activity::dispatch(request, state),
+        | "agent.approval.list" => {
+            crate::bus::dispatch::agent_activity::dispatch(request, state).await
+        }
+        "agent.turn.stop" => crate::bus::dispatch::agent_turn::dispatch(request, state),
         "agent.job.list" | "agent.job.pause" | "agent.job.resume" | "agent.job.remove"
         | "agent.job.session" | "agent.job.sessions" => {
             crate::bus::dispatch::agent_jobs::dispatch(request, state).await
@@ -194,6 +197,10 @@ async fn dispatch_routed_request(
         | "username.resolve"
         | "username.contact.add"
         | "profile.update" => Box::pin(super::username_directory::dispatch(request, state)).await,
+        "profile.avatar.set"
+        | "profile.avatar.remove"
+        | "profile.avatar.get"
+        | "contact.avatar.get" => crate::bus::avatar::dispatch(request, state).await,
         method if method.starts_with("node.") => {
             crate::bus::dispatch::node::dispatch_node_bus_request(request, state).await
         }
@@ -265,6 +272,7 @@ async fn dispatch_local_bus_remainder(
             crate::bus::dispatch::residue::dispatch_residue(request, state)
         }
         method if method.starts_with("agent.") => dispatch_agent_methods(request, state).await,
+        "notification.items" => crate::bus::dispatch::notification_class::dispatch(request, state),
         method if method.starts_with("group.") => {
             Box::pin(super::dispatch::group::dispatch(request, state, connection)).await
         }

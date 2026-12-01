@@ -63,7 +63,7 @@ impl AccountRuntime {
         })
     }
 
-    async fn preempt_network_tasks(&mut self) -> Result<(), SdkError> {
+    async fn preempt_network_tasks(&mut self, hold_transfers: bool) -> Result<(), SdkError> {
         if let Some(groups) = self.groups.take() {
             groups.stop().await;
         }
@@ -74,9 +74,14 @@ impl AccountRuntime {
         }
         super::command_park::cancel(&self.id, || self.preemption_error())?;
         let account = self.state.accounts.get(&self.id);
+        let scope = if hold_transfers {
+            super::attachment_sends::DrainScope::Hold
+        } else {
+            super::attachment_sends::DrainScope::Join
+        };
         self.attachment_sends
-            .drain(&self.id, account, None, super::attachment_sends::shutdown_draining)
-            .await;
+            .drain(&self.id, account, scope, super::attachment_sends::shutdown_draining)
+            .await?;
         self.username.stop().await;
         self.pairing.stop().await;
         self.transfers.stop().await;
@@ -137,6 +142,19 @@ impl AccountRuntime {
         };
         let _ = reply.send(result);
         Ok(())
+    }
+
+    fn journal_backup_job(
+        &self,
+        row: &crate::backup::BackupJob,
+        reply: tokio::sync::oneshot::Sender<Result<(), SdkError>>,
+    ) {
+        if !reply.is_closed() {
+            let result = local_bus_account(&self.state, &self.id)
+                .and_then(|account| account.client.account_db())
+                .and_then(|db| super::super::backup_jobs::account_events::journal(db, row));
+            let _ = reply.send(result);
+        }
     }
 
     async fn apply_private(
@@ -223,6 +241,9 @@ impl AccountRuntime {
                     let _ = reply.send(result);
                 }
             }
+            super::super::actor::PrivateCommand::JournalBackup { row, reply } => {
+                self.journal_backup_job(&row, reply);
+            }
             #[cfg(feature = "c-abi")]
             super::super::actor::PrivateCommand::ReleaseFiles { reply } => {
                 let _ = reply.send(self.release_for_suspend().await);
@@ -302,6 +323,75 @@ impl AccountRuntime {
         Ok(false)
     }
 
+    /// A download admitted by this command runs off the actor; its journal is served from the loop.
+    /// Parks an upload that reached its worker. `None` means the waiter stays with that worker.
+    fn park_upload_worker(
+        &mut self,
+        command: AccountCommand,
+        reply: CommandReply,
+    ) -> Option<(AccountCommand, CommandReply)> {
+        let Some(upload) = self
+            .state
+            .accounts
+            .get_mut(&self.id)
+            .and_then(|account| account.attachment_send.upload.take())
+        else {
+            return Some((command, reply));
+        };
+        let operation = command.request.operation_id.clone().unwrap_or_default();
+        self.attachment_sends.park(operation, command, reply, upload);
+        None
+    }
+
+    fn park_download_worker(&mut self) {
+        if let Some(import) = self
+            .state
+            .accounts
+            .get_mut(&self.id)
+            .and_then(|account| account.attachment_send.import.take())
+        {
+            self.attachment_sends.park_import(import);
+        }
+    }
+
+    fn lifecycle_method(method: &str) -> bool {
+        super::super::method_table::classify(method).is_some_and(|method| {
+            method.route == super::super::method_table::MethodRoute::Lifecycle
+        })
+    }
+
+    /// Stops transfers before a lifecycle command. `None` means the waiter was already answered.
+    async fn preempt_if_lifecycle(
+        &mut self,
+        command: &AccountCommand,
+        reply: CommandReply,
+    ) -> Result<Option<CommandReply>, SdkError> {
+        if !Self::lifecycle_method(&command.request.method) {
+            return Ok(Some(reply));
+        }
+        let hold_transfers = command.request.method == "account.lock";
+        if let Err(error) = self.preempt_network_tasks(hold_transfers).await {
+            let _ = reply.send(Err(error));
+            return Ok(None);
+        }
+        if command.request.method == "account.sign_out" {
+            self.attachment_sends.abandon(super::attachment_sends::shutdown_draining);
+        }
+        Ok(Some(reply))
+    }
+
+    fn settle_transfer_hold(
+        &mut self,
+        method: &str,
+        result: &Result<super::super::actor::ActorResponse, SdkError>,
+    ) {
+        let release = (method == "account.unlock" && result.is_ok())
+            || (method == "account.lock" && result.is_err());
+        if release {
+            self.attachment_sends.clear_lifecycle_hold();
+        }
+    }
+
     async fn apply_command(&mut self, mut command: AccountCommand) -> Result<bool, SdkError> {
         if self.park_command(&mut command).await? {
             return Ok(false);
@@ -328,13 +418,10 @@ impl AccountRuntime {
         if reply.is_closed() {
             return Ok(false);
         }
-        let lifecycle =
-            super::super::method_table::classify(&command.request.method).is_some_and(|method| {
-                method.route == super::super::method_table::MethodRoute::Lifecycle
-            });
-        if lifecycle {
-            self.preempt_network_tasks().await?;
-        }
+        let Some(reply) = self.preempt_if_lifecycle(&command, reply).await? else {
+            return Ok(false);
+        };
+        let lifecycle = Self::lifecycle_method(&command.request.method);
         if self.pairing.busy(&command.request.method) {
             let _ = reply.send(Err(SdkError::PairingCode("Busy")));
             return Ok(false);
@@ -361,6 +448,7 @@ impl AccountRuntime {
         #[cfg(test)]
         let receive_gate_hook = self.receive_gate_hook.take();
         let command_timeout = self.timeouts.command;
+        self.publish_live_sends();
         let (dispatched, stopping, cancelled, preempted) = self
             .ordinary_dispatch(
                 &command,
@@ -371,18 +459,10 @@ impl AccountRuntime {
                 receive_gate_hook,
             )
             .await;
-        if let Some(upload) = self
-            .state
-            .accounts
-            .get_mut(&self.id)
-            .and_then(|account| account.attachment_send.upload.take())
-        {
-            // The send reached its upload stage: the worker runs off the actor and the waiter
-            // stays open until the loop resumes this operation.
-            let operation = command.request.operation_id.clone().unwrap_or_default();
-            self.attachment_sends.park(operation, command, reply, upload);
+        self.park_download_worker();
+        let Some((command, reply)) = self.park_upload_worker(command, reply) else {
             return Ok(false);
-        }
+        };
         if let Some(account) = self.state.accounts.get_mut(&self.id) {
             super::super::control_state::trim(account);
         }
@@ -403,7 +483,10 @@ impl AccountRuntime {
                 Ok(false)
             }
             Dispatch::Park { .. } => Ok(false),
-            Dispatch::Done(result) => Ok(self.complete_command(&command, result, reply)),
+            Dispatch::Done(result) => {
+                self.settle_transfer_hold(&command.request.method, &result);
+                Ok(self.complete_command(&command, result, reply))
+            }
         }
     }
 
@@ -431,6 +514,13 @@ impl AccountRuntime {
             }
         }
         self.defer_initial_receive(command, reply)
+    }
+
+    fn publish_live_sends(&mut self) {
+        let live = self.attachment_sends.operation_ids();
+        if let Some(account) = self.state.accounts.get_mut(&self.id) {
+            account.attachment_send.live = live;
+        }
     }
 
     async fn ordinary_dispatch(
@@ -491,11 +581,28 @@ impl AccountRuntime {
             return;
         };
         let account = self.state.accounts.get(&self.id);
-        self.attachment_sends
-            .drain(&self.id, account, Some(prepare), || {
+        let _ = self
+            .attachment_sends
+            .drain(&self.id, account, super::attachment_sends::DrainScope::Cancel(prepare), || {
                 crate::attachment_send::Refusal::new(crate::attachment_send::CODE_CANCELLED).into()
             })
             .await;
+    }
+
+    fn prepare_ids(command: &AccountCommand) -> Vec<String> {
+        command
+            .request
+            .body
+            .get("prepares")
+            .and_then(serde_json::Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|row| {
+                        row.get("prepare_id").and_then(serde_json::Value::as_str).map(str::to_owned)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     fn admit_attachment_send(&mut self, command: &AccountCommand) -> Option<SdkError> {
@@ -519,7 +626,7 @@ impl AccountRuntime {
         if self.attachment_sends.take_resumed(operation) {
             return None;
         }
-        if self.attachment_sends.full() {
+        if self.attachment_sends.full(operation) {
             return Some(super::super::command_admission::unavailable(
                 "too many parked attachment sends",
             ));
@@ -528,6 +635,40 @@ impl AccountRuntime {
             account.attachment_send.parking = true;
         }
         None
+    }
+
+    /// Restarts held sends whose user pause and lifecycle hold are both clear.
+    ///
+    /// # Errors
+    /// Returns the error of the restarted command.
+    pub(super) async fn release_ready_holds(&mut self) -> Result<bool, SdkError> {
+        if self.attachment_sends.lifecycle_hold() {
+            return Ok(false);
+        }
+        let operations = self.attachment_sends.held_operations();
+        for operation in operations {
+            let prepares = self.attachment_sends.held_prepares(&operation);
+            let user_paused = match self.state.accounts.get(&self.id) {
+                Some(account) => super::super::dispatch::conversation_send::user_pause_blocks(
+                    &account.client,
+                    &self.id,
+                    &prepares,
+                )?,
+                None => true,
+            };
+            if user_paused {
+                continue;
+            }
+            let Some((mut command, reply)) = self.attachment_sends.take_held(&operation) else {
+                continue;
+            };
+            self.attachment_sends.mark_resumed(&operation);
+            command.reply = Some(reply);
+            if self.apply(command).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Serves one parked send's journal call, or applies its command again once the worker ended.
@@ -542,10 +683,30 @@ impl AccountRuntime {
                 }
                 Ok(false)
             }
+            super::attachment_sends::Event::ImportDone(import_id) => {
+                self.attachment_sends.finish_import(&import_id);
+                Ok(false)
+            }
             super::attachment_sends::Event::Finished(operation) => {
-                let Some((mut command, reply)) = self.attachment_sends.take(&operation) else {
+                let Some((command, reply)) = self.attachment_sends.take(&operation) else {
                     return Ok(false);
                 };
+                let prepares = Self::prepare_ids(&command);
+                let user_paused = match self.state.accounts.get(&self.id) {
+                    Some(account) => {
+                        super::super::dispatch::conversation_send::persist_user_pauses(
+                            &account.client,
+                            &self.id,
+                            &prepares,
+                        )?
+                    }
+                    None => true,
+                };
+                if self.attachment_sends.lifecycle_hold() || user_paused {
+                    self.attachment_sends.keep(operation, command, reply);
+                    return Ok(false);
+                }
+                let mut command = command;
                 self.attachment_sends.mark_resumed(&operation);
                 command.reply = Some(reply);
                 self.apply(command).await
@@ -574,6 +735,16 @@ impl AccountRuntime {
         if super::super::generated_typing::is_transient(
             &command.request.method,
             &command.request.body,
+        ) {
+            let _ = reply.send(result);
+            return false;
+        }
+        // These admissions have already persisted their local records. They emit no
+        // outbox-projected response state, and must not wait for an unrelated
+        // receive/publication backlog before returning their stable handle.
+        if matches!(
+            command.request.method.as_str(),
+            "attachment.import.begin" | "attachment.prepare.begin"
         ) {
             let _ = reply.send(result);
             return false;

@@ -94,7 +94,11 @@ pub(super) async fn accept<L: BusListener>(
             () = supervisor.reap_lifecycle_tasks() => {},
             _ = stopping.changed() => break,
             changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() { break; }
+                if changed.is_err() || *shutdown.borrow() {
+                    // An external stop (process signal) takes the `daemon.stop` path below.
+                    supervisor.request_stop();
+                    break;
+                }
             }
             accepted = listener.accept() => {
                 let stream = accepted?;
@@ -117,6 +121,9 @@ pub(super) async fn accept<L: BusListener>(
         }
     }
     let explicit_stop = *stopping.borrow();
+    supervisor.begin_connections_closing();
+    // Let every open connection record `shutdown` before sockets close and peer_eof can win.
+    tokio::task::yield_now().await;
     supervisor.close_lifecycle_admission();
     drop(listener);
     if let Some(socket) = &socket {
@@ -127,16 +134,19 @@ pub(super) async fn accept<L: BusListener>(
         // once by whichever caller came first) must finish before the reply wait begins; the
         // connections are torn down only after the reply was written and flushed.
         let _ = supervisor.shutdown().await;
-        let mut response = supervisor.stop_response();
-        supervisor
-            .bounded_phase("stop_response", STOP_RESPONSE_MS, async {
-                while !*response.borrow() {
-                    if response.changed().await.is_err() {
-                        break;
+        // A stop that came from a signal has no requester, hence no reply to wait for.
+        if supervisor.has_stop_requester() {
+            let mut response = supervisor.stop_response();
+            supervisor
+                .bounded_phase("stop_response", STOP_RESPONSE_MS, async {
+                    while !*response.borrow() {
+                        if response.changed().await.is_err() {
+                            break;
+                        }
                     }
-                }
-            })
-            .await;
+                })
+                .await;
+        }
     }
     supervisor
         .bounded_phase("connections", CONNECTIONS_MS, async {
@@ -157,6 +167,8 @@ pub(super) async fn handle<S: crate::platform::listener::BusStream>(
     let generations = stream.subscription_generations();
     let (reader, writer) = stream.into_halves();
     let (outbound, receiver) = super::outbound::LocalBusOutbound::channel(64, generations);
+    let close = Rc::new(CloseState::default());
+    let _close_log = CloseLog { id, state: Rc::clone(&close) };
     let outbound = outbound.with_fences(Arc::clone(&supervisor.app_fences));
     supervisor.controls.borrow_mut().insert(id, outbound.clone());
     let credential_input =
@@ -172,6 +184,7 @@ pub(super) async fn handle<S: crate::platform::listener::BusStream>(
         secret_receiver,
         Rc::clone(&supervisor),
         id,
+        Rc::clone(&close),
     ));
     let _cleanup =
         ConnectionTasks { reader: reader_task.abort_handle(), writer: writer_task.abort_handle() };
@@ -179,11 +192,25 @@ pub(super) async fn handle<S: crate::platform::listener::BusStream>(
         .with_credentials(credential_input.channel(), credential_prompts);
     let mut requests = JoinSet::new();
     let mut inflight = BTreeSet::new();
+    let mut closing = supervisor.connections_closing();
+    let mut closing_noted = false;
     let mut ceremony: Option<crate::custody::CreationCeremony> = None;
     let mut recovery: Option<crate::custody::RecoveryCeremony> = None;
     let result = loop {
         tokio::select! {
+            // Daemon-initiated close wins over a later peer_eof; the connection keeps serving
+            // (the stop reply must still be written) until the daemon tears it down.
+            _ = closing.changed(), if !closing_noted => {
+                closing_noted = true;
+                close.note("shutdown", outbound.queued());
+            }
             _ = disconnected.changed() => break Ok(()),
+            // The writer exited (write timeout, socket error): its half of the socket is gone, so
+            // the peer already reads EOF. End the whole connection and release its subscriptions.
+            () = outbound.closed() => {
+                close.note("outbound_closed", 0);
+                break Ok(());
+            }
             () = tokio::time::sleep_until(ceremony_deadline(ceremony.as_ref())), if ceremony_pending(ceremony.as_ref()) => {
                 if let Some(pending) = ceremony.as_mut() {
                     pending.expire();
@@ -217,8 +244,83 @@ pub(super) async fn handle<S: crate::platform::listener::BusStream>(
             }
         }
     };
+    match &result {
+        Ok(()) => close.note("peer_eof", outbound.queued()),
+        Err(_) => close.note("connection_error", outbound.queued()),
+    }
     finish_connection(credential_input, requests, &supervisor, id, reader_task, writer_task).await;
     result
+}
+
+/// Per-frame socket write deadline for a peer that stops reading.
+const WRITE_DEADLINE: Duration = Duration::from_secs(10);
+/// Deadline once a subscription on the connection was lagged: the peer is known to be slow, so
+/// the queued `stream.lagged` notice gets longer to drain. A fully blocked socket still closes
+/// without a notice.
+const LAGGED_WRITE_DEADLINE: Duration = Duration::from_secs(60);
+
+/// First recorded reason a connection ended, and the frames still queued at that moment.
+#[derive(Default)]
+struct CloseState {
+    first: std::cell::Cell<Option<(&'static str, usize)>>,
+}
+
+impl CloseState {
+    fn note(&self, reason: &'static str, queued: usize) {
+        if self.first.get().is_none() {
+            self.first.set(Some((reason, queued)));
+        }
+    }
+}
+
+/// Logs exactly one structured line when a local-bus connection ends, including when the
+/// connection task is aborted by daemon shutdown.
+struct CloseLog {
+    id: u64,
+    state: Rc<CloseState>,
+}
+
+impl Drop for CloseLog {
+    fn drop(&mut self) {
+        let (reason, queued) = self.state.first.get().unwrap_or(("shutdown", 0));
+        if matches!(reason, "peer_eof" | "shutdown") {
+            tracing::info!(target: "ramflux_sdk::bus", connection_id = self.id, reason, queued, "local bus connection closed");
+        } else {
+            tracing::warn!(target: "ramflux_sdk::bus", connection_id = self.id, reason, queued, "local bus connection closed");
+        }
+    }
+}
+
+/// Socket write with a deadline that grows once the peer was lagged; records why it failed.
+async fn bounded_write<F>(
+    write: F,
+    receiver: &super::outbound::Receiver,
+    close: &CloseState,
+) -> Result<(), SdkError>
+where
+    F: Future<Output = Result<(), SdkError>>,
+{
+    tokio::pin!(write);
+    let outcome = match tokio::time::timeout(WRITE_DEADLINE, &mut write).await {
+        Ok(done) => Some(done),
+        Err(_) if receiver.lag_signaled() => {
+            tokio::time::timeout(LAGGED_WRITE_DEADLINE.saturating_sub(WRITE_DEADLINE), &mut write)
+                .await
+                .ok()
+        }
+        Err(_) => None,
+    };
+    match outcome {
+        Some(Ok(())) => Ok(()),
+        Some(Err(error)) => {
+            close.note("write_error", receiver.queued());
+            Err(error)
+        }
+        None => {
+            close.note("write_timeout", receiver.queued());
+            Err(closed())
+        }
+    }
 }
 
 async fn finish_connection(
@@ -393,7 +495,9 @@ async fn local_method(
     }
     let method = incoming.frame()?.method.clone();
     if method == "agent.host.manage" {
-        return Ok(Some(super::host_manage::respond(incoming, Arc::clone(channel)).await?));
+        return Ok(Some(
+            super::host_manage::respond(incoming, Arc::clone(channel), supervisor).await?,
+        ));
     }
     if super::custody_setup::handles(&method) || super::agent_methods::handles(&method) {
         return Ok(Some(
@@ -482,12 +586,21 @@ pub(super) async fn configure_subscription(
     request: &LocalBusFrame,
 ) -> Result<(), SdkError> {
     let previous = connection.attended_account_id.clone();
+    let previous_outbound = connection.outbound.clone();
+    let was_daemon_attended =
+        supervisor.daemon_attended.borrow().contains(&connection.connection_id);
     let result = open_subscription(supervisor, connection, request).await;
     if result.is_err() && request.method != "subscription.close" {
         if previous.is_none() {
             supervisor.forget_attended(connection.connection_id);
         }
         connection.attended_account_id = previous;
+        connection.outbound = previous_outbound;
+        if was_daemon_attended {
+            supervisor.daemon_attended.borrow_mut().insert(connection.connection_id);
+        } else {
+            supervisor.daemon_attended.borrow_mut().remove(&connection.connection_id);
+        }
     }
     result
 }
@@ -518,8 +631,16 @@ async fn open_subscription(
         .borrow_mut()
         .insert(connection.connection_id, request.account_id.clone());
     connection.outbound = connection.outbound.subscribe(request.account_id.clone())?;
+    supervisor.controls.borrow_mut().insert(connection.connection_id, connection.outbound.clone());
     if request.body.get("attended_frontend").and_then(serde_json::Value::as_bool).unwrap_or(false) {
         connection.attended_account_id.clone_from(&request.account_id);
+    } else {
+        connection.attended_account_id = None;
+    }
+    // A previous daemon subscription cannot authorize an account/agent subscription.
+    supervisor.daemon_attended.borrow_mut().remove(&connection.connection_id);
+    if request.account_id.is_some() {
+        supervisor.backup_subscription_access(request, connection)?;
     }
     if super::pairing::events::requested(request) {
         return supervisor.subscribe_pairing_stream(request.clone(), connection).await;
@@ -570,6 +691,11 @@ async fn open_named_journal(
         return Ok(super::supervisor::OpenJournal::Unavailable);
     }
     let opened = supervisor.prepare_open_journal(request, connection).await?;
+    if matches!(opened, super::supervisor::OpenJournal::Unavailable)
+        && topics.iter().any(|topic| topic == crate::backup::BACKUP_JOB_TOPIC)
+    {
+        return Err(super::backup_jobs::refusal("account_locked"));
+    }
     // A wildcard before the account reader exists would otherwise acknowledge and deliver nothing.
     if matches!(opened, super::supervisor::OpenJournal::Unavailable)
         && topics.iter().any(|topic| topic == "*")
@@ -632,6 +758,7 @@ async fn write_responses<W: AsyncWrite + Unpin>(
     mut secret_receiver: mpsc::Receiver<SecretResponse>,
     supervisor: Rc<Supervisor>,
     id: u64,
+    close: Rc<CloseState>,
 ) -> Result<(), SdkError> {
     let _lifetime = WriterStopped { supervisor: Rc::clone(&supervisor), connection: id };
     loop {
@@ -647,12 +774,13 @@ async fn write_responses<W: AsyncWrite + Unpin>(
                     );
                     response.bytes = zeroize::Zeroizing::new(super::io::encode_local_bus_frame(&response.refusal)?);
                 }
-                tokio::time::timeout(Duration::from_secs(10),super::io::write_encoded_local_bus_frame(&mut writer,&response.bytes)).await.map_err(|_|closed())??;
+                bounded_write(super::io::write_encoded_local_bus_frame(&mut writer, &response.bytes), &receiver, &close).await?;
                 continue;
             }
             frame = receiver.recv() => frame,
         };
         let Some(mut frame) = frame else {
+            close.note("outbound_closed", 0);
             break;
         };
         let _delivery = Arc::clone(&supervisor.app_fences.delivery).read_owned().await;
@@ -660,11 +788,12 @@ async fn write_responses<W: AsyncWrite + Unpin>(
             && access.check().is_err()
         {
             super::secrets::wipe(&mut frame.frame.body);
-            if frame.frame.kind == LocalBusFrameKind::Event {
-                continue;
-            }
-            frame.frame =
-                super::io::local_bus_error(&frame.frame, &super::app_lock_fence::locked());
+            frame.frame = if frame.frame.kind == LocalBusFrameKind::Event {
+                super::subscription::access_revoked(&frame.frame)
+            } else {
+                super::io::local_bus_error(&frame.frame, &super::app_lock_fence::locked())
+            };
+            frame.access = None;
         }
         if frame.frame.method == "search.query" && frame.frame.ok == Some(true) {
             let encoded = (|| -> Result<zeroize::Zeroizing<Vec<u8>>, SdkError> {
@@ -678,16 +807,21 @@ async fn write_responses<W: AsyncWrite + Unpin>(
             })();
             match encoded {
                 Ok(bytes) => {
-                    tokio::time::timeout(
-                        Duration::from_secs(10),
+                    bounded_write(
                         super::io::write_encoded_local_bus_frame(&mut writer, &bytes),
+                        &receiver,
+                        &close,
                     )
-                    .await
-                    .map_err(|_| closed())??;
+                    .await?;
                 }
                 Err(error) => {
                     frame.frame = super::io::local_bus_error(&frame.frame, &error);
-                    write_local_bus_frame(&mut writer, &frame.frame).await?;
+                    bounded_write(
+                        write_local_bus_frame(&mut writer, &frame.frame),
+                        &receiver,
+                        &close,
+                    )
+                    .await?;
                 }
             }
             continue;
@@ -696,17 +830,15 @@ async fn write_responses<W: AsyncWrite + Unpin>(
             let encoded = super::io::encode_local_bus_frame(&frame.frame);
             super::secrets::wipe(&mut frame.frame.body);
             let encoded = zeroize::Zeroizing::new(encoded?);
-            tokio::time::timeout(
-                Duration::from_secs(10),
+            bounded_write(
                 super::io::write_encoded_local_bus_frame(&mut writer, &encoded),
+                &receiver,
+                &close,
             )
-            .await
-            .map_err(|_| closed())??;
+            .await?;
             continue;
         }
-        tokio::time::timeout(Duration::from_secs(10), super::outbound::write(&mut writer, &frame))
-            .await
-            .map_err(|_| closed())??;
+        bounded_write(super::outbound::write(&mut writer, &frame), &receiver, &close).await?;
         if frame.frame.method == "daemon.stop" {
             supervisor.finish_stop_response(id, &frame.frame.request_id);
         }

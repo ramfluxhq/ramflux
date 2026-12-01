@@ -285,7 +285,10 @@ async fn background_backfill_skipped_after_busy_sync_runs_on_next_idle_cycle() -
             let (_, stop, running) = start_runtime(f.source, &f.root.join("source"))?;
             entered(&mut observed).await?;
             wait_until(|| {
-                Ok(gateway.lock().map_err(|_| "gateway")?.manifest_requests.len() > before)
+                let requested =
+                    gateway.lock().map_err(|_| "gateway")?.manifest_requests.len() > before;
+                Ok(requested
+                    && reader.load_actor_state::<i64>("own-contact/last-refresh")?.is_some())
             })
             .await?;
             assert!(reader.load_actor_state::<i64>("own-contact/last-refresh")?.is_some());

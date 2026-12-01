@@ -311,7 +311,7 @@ impl RamfluxClient {
             };
             if own.pairing_adoption_required() {
                 if let Some(vault) = &self.born_v3_vault {
-                    crate::custody::pairing::refresh_authority(
+                    crate::custody::pairing::refresh_owner::observe(
                         root,
                         self.account_db()?,
                         vault.as_ref(),

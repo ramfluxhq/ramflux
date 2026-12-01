@@ -4,8 +4,12 @@
 //! One bounded outbound queue; immutable producer scopes preserve subscription generations.
 
 use crate::{LocalBusFrame, LocalBusFrameKind, SdkError};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::mpsc;
+
+#[path = "outbound_session.rs"]
+mod session;
 
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(0);
 
@@ -34,6 +38,8 @@ pub(crate) struct LocalBusOutbound {
     generations: bool,
     control: tokio::sync::watch::Sender<Option<Message>>,
     groups: GroupDeliveries,
+    /// Session frames stay off the app-lock watch slot and off the shared frame queue.
+    session: Arc<session::SessionQueue>,
 }
 
 #[derive(Clone)]
@@ -57,7 +63,11 @@ impl Drop for Message {
     }
 }
 pub(crate) enum Receiver {
-    Tagged(mpsc::Receiver<Message>, tokio::sync::watch::Receiver<Option<Message>>),
+    Tagged(
+        mpsc::Receiver<Message>,
+        tokio::sync::watch::Receiver<Option<Message>>,
+        Arc<session::SessionQueue>,
+    ),
 }
 
 impl From<mpsc::Sender<LocalBusFrame>> for LocalBusOutbound {
@@ -70,6 +80,7 @@ impl From<mpsc::Sender<LocalBusFrame>> for LocalBusOutbound {
             generations: false,
             control: tokio::sync::watch::channel(None).0,
             groups: std::sync::Arc::default(),
+            session: session::SessionQueue::new(),
         }
     }
 }
@@ -108,6 +119,7 @@ impl LocalBusOutbound {
     pub fn channel(capacity: usize, tagged: bool) -> (Self, Receiver) {
         let (sender, receiver) = mpsc::channel(capacity);
         let (control, changes) = tokio::sync::watch::channel(None);
+        let session = session::SessionQueue::new();
         (
             Self {
                 channel: Channel::Tagged(sender),
@@ -117,8 +129,9 @@ impl LocalBusOutbound {
                 generations: tagged,
                 control,
                 groups: std::sync::Arc::default(),
+                session: Arc::clone(&session),
             },
-            Receiver::Tagged(receiver, changes),
+            Receiver::Tagged(receiver, changes, session),
         )
     }
 
@@ -142,6 +155,7 @@ impl LocalBusOutbound {
             generations: self.generations,
             control: self.control.clone(),
             groups: self.groups.clone(),
+            session: Arc::clone(&self.session),
         })
     }
 
@@ -156,7 +170,15 @@ impl LocalBusOutbound {
             generations: self.generations,
             control: self.control.clone(),
             groups: self.groups.clone(),
+            session: Arc::clone(&self.session),
         }
+    }
+
+    /// Bind a daemon job frame to its account's lock epoch without changing its daemon cursor.
+    pub(in crate::bus) fn for_backup_job(&self, account: Option<&str>) -> Result<Self, SdkError> {
+        let mut outbound = self.clone();
+        outbound.access = self.fences.as_ref().map(|fences| fences.token(account)).transpose()?;
+        Ok(outbound)
     }
 
     fn generation(&self, frame: &LocalBusFrame) -> Option<u64> {
@@ -181,6 +203,11 @@ impl LocalBusOutbound {
         &self,
         frame: LocalBusFrame,
     ) -> Result<(), Box<mpsc::error::SendError<LocalBusFrame>>> {
+        if frame.method == super::session_event::METHOD {
+            return self
+                .enqueue_session(frame)
+                .map_err(|frame| Box::new(mpsc::error::SendError(*frame)));
+        }
         if frame.method == "account.app_lock.changed" {
             let generation = self.generation(&frame);
             self.control.send_replace(Some(Message { frame, generation, access: None }));
@@ -238,6 +265,11 @@ impl LocalBusOutbound {
         &self,
         frame: LocalBusFrame,
     ) -> Result<(), Box<mpsc::error::TrySendError<LocalBusFrame>>> {
+        if frame.method == super::session_event::METHOD {
+            return self
+                .enqueue_session(frame)
+                .map_err(|frame| Box::new(mpsc::error::TrySendError::Closed(*frame)));
+        }
         if frame.method == "account.app_lock.changed" {
             let generation = self.generation(&frame);
             self.control.send_replace(Some(Message { frame, generation, access: None }));
@@ -280,10 +312,70 @@ impl LocalBusOutbound {
         self.generations || self.scope.is_some()
     }
 
+    /// Close the current subscription through the bounded priority queue, even when
+    /// its ordinary event queue is full or its access epoch has already been revoked.
+    pub fn close_subscription(&self, account: &str) -> Result<(), SdkError> {
+        let account_id = self
+            .scope
+            .as_ref()
+            .map_or_else(|| Some(account.to_owned()), |scope| scope.account.clone());
+        let request = LocalBusFrame::request(
+            "subscription-closed",
+            account_id,
+            "stream",
+            "subscription.close",
+            serde_json::json!({}),
+        );
+        let mut frame = super::subscription::access_revoked(&request);
+        frame.body["locked_account_id"] = serde_json::json!(account);
+        match &self.channel {
+            Channel::Plain(sender) => match sender.try_send(frame) {
+                Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => Ok(()),
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    Err(SdkError::LocalBus("subscription close queue full".into()))
+                }
+            },
+            Channel::Tagged(_) => {
+                let generation = self.generation(&frame);
+                // Account queue keys are nonempty. This reserved slot coalesces the
+                // terminal notice for the connection's one current subscription.
+                self.session.push(String::new(), Message { frame, generation, access: None });
+                Ok(())
+            }
+        }
+    }
+
     pub fn capacity(&self) -> usize {
         match &self.channel {
             Channel::Plain(sender) => sender.capacity(),
             Channel::Tagged(sender) => sender.capacity(),
+        }
+    }
+
+    /// Frames currently queued for the socket writer.
+    pub fn queued(&self) -> usize {
+        match &self.channel {
+            Channel::Plain(sender) => sender.max_capacity().saturating_sub(sender.capacity()),
+            Channel::Tagged(sender) => sender.max_capacity().saturating_sub(sender.capacity()),
+        }
+    }
+
+    /// Queue the final `stream.lagged` frame of an overflowing subscription. FIFO order is kept
+    /// on purpose: the notice is the last frame of that subscription, after everything it
+    /// delivered. A frame that cannot be queued is logged, never dropped silently.
+    pub fn signal_lag(&self, frame: LocalBusFrame) {
+        self.session.mark_lagged();
+        if let Err(error) = self.try_send(frame) {
+            let reason = match *error {
+                mpsc::error::TrySendError::Full(_) => "outbound_full",
+                mpsc::error::TrySendError::Closed(_) => "outbound_closed",
+            };
+            tracing::warn!(
+                target: "ramflux_sdk::bus",
+                reason,
+                queued = self.queued(),
+                "stream.lagged notice could not be queued; the client sees EOF and must resubscribe"
+            );
         }
     }
 
@@ -300,21 +392,55 @@ impl LocalBusOutbound {
             Channel::Tagged(sender) => sender.closed().await,
         }
     }
+
+    /// Session frames never enter the app-lock slot or the shared bounded queue.
+    fn enqueue_session(&self, frame: LocalBusFrame) -> Result<(), Box<LocalBusFrame>> {
+        if self.is_closed() {
+            return Err(Box::new(frame));
+        }
+        let Some(account) = session::account_key(&frame) else {
+            return Ok(());
+        };
+        self.session.push(account, Message { frame, generation: None, access: None });
+        Ok(())
+    }
 }
 
 impl Receiver {
+    /// Frames queued behind the one being written.
+    pub fn queued(&self) -> usize {
+        match self {
+            Self::Tagged(receiver, _, _) => receiver.len(),
+        }
+    }
+
+    /// True once a subscription on this connection was lagged.
+    pub fn lag_signaled(&self) -> bool {
+        match self {
+            Self::Tagged(_, _, session) => session.lag_signaled(),
+        }
+    }
+
     pub async fn recv(&mut self) -> Option<Message> {
         match self {
-            Self::Tagged(receiver, changes) => {
+            Self::Tagged(receiver, changes, session) => loop {
+                if let Some(message) = session.pop() {
+                    return Some(message);
+                }
                 tokio::select! {
                     biased;
+                    () = session.notified() => {}
                     notification = changes.changed() => {
-                        if notification.is_err() { return receiver.recv().await; }
-                        changes.borrow_and_update().clone()
+                        if notification.is_err() {
+                            return receiver.recv().await;
+                        }
+                        if let Some(message) = changes.borrow_and_update().clone() {
+                            return Some(message);
+                        }
                     }
-                    frame = receiver.recv() => frame,
+                    frame = receiver.recv() => return frame,
                 }
-            }
+            },
         }
     }
 }

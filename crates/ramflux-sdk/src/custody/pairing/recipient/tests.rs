@@ -583,9 +583,12 @@ fn pairing_local_data_credential_survives_restart() -> TestResult {
     let expected = reopen_unlock(root.path(), RESTART)?;
     let Err(error) = unlock_with_provider(&mut client, RESTART, &expected, &Phrase::refuse())
     else {
-        return Err("expected VaultUnavailable".into());
+        return Err("expected credential input refusal".into());
     };
-    assert!(matches!(error, SdkError::PairingCode("VaultUnavailable")));
+    assert!(
+        matches!(error, SdkError::PairingCode("credential_input_refused")),
+        "provider refusal is distinct from vault failure"
+    );
     assert!(client.account_db().is_err());
     assert!(!ordinary_networking_allowed(root.path(), RESTART)?);
     let mut client = crate::RamfluxClient::new();
@@ -640,7 +643,10 @@ fn existing_target_leg(root: &Path, _staged: &super::StagedRecipient) -> TestRes
         branch_vault_ref: native.branch_vault_ref(),
         data_vault_ref: &data_ref,
     });
-    assert!(matches!(refused, Err(SdkError::PairingCode("VaultUnavailable"))));
+    assert!(
+        matches!(refused, Err(SdkError::PairingCode("credential_input_refused"))),
+        "refused setup reports its input refusal while preserving cleanup"
+    );
     assert_eq!(install_store::list_pending(dest_root.path(), "acct-exist")?.len(), 0);
     assert!(
         load_reservation(dest_root.path(), "acct-exist")?.is_none(),

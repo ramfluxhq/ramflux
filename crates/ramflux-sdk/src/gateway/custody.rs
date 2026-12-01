@@ -233,3 +233,15 @@ pub(crate) async fn discover_node(
     .await
     .map_err(|_| SdkError::PairingCode("ResumeRequired"))?
 }
+
+/// A fresh transport for one immutable renewal candidate; this returns no ordinary capability.
+pub(crate) async fn publish_branch_renewal(
+    gateway: GatewaySessionConfig,
+    vault: Arc<dyn PrimaryVault>,
+    publication: ramflux_protocol::custody::Publication,
+    current: ramflux_protocol::custody::CustodyAuthority,
+) -> Result<String, SdkError> {
+    let network = proof_network_config(&gateway)?;
+    let stream = super::auto_dial::open_native_tcp(&gateway).await?;
+    CustodyConnection::publish_branch_renewal(network, stream, vault, publication, current).await
+}

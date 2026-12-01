@@ -70,6 +70,11 @@ impl DataIdentity {
             &self.authority,
             crate::custody::network_now()?,
         )?;
+        if self.authority.publication.record.body.principal_kind
+            != ramflux_protocol::PrincipalKind::Human
+        {
+            return Err(refused("authorization_rejected"));
+        }
         Ok(())
     }
 }
