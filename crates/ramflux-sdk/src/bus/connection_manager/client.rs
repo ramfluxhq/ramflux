@@ -3,7 +3,7 @@
 
 //! A generation-fenced client capability; it never owns or reads a gateway stream.
 
-use super::{ConnectionHandle, SessionMetadata};
+use super::{CallClass, ConnectionHandle, SessionMetadata};
 use crate::gateway::access::{GatewayCallFuture, GatewayPushAccess, GatewaySessionAccess};
 use crate::gateway::protocol::GatewayDeviceClass;
 use crate::prelude::*;
@@ -16,6 +16,7 @@ pub(crate) struct SessionClient {
     handle: ConnectionHandle,
     generation: u64,
     deadline: Instant,
+    class: CallClass,
 }
 
 impl SessionClient {
@@ -31,7 +32,31 @@ impl SessionClient {
             generation: metadata.generation,
             handle,
             deadline,
+            class: CallClass::Bulk,
         }
+    }
+    /// Run every call of this capability in `class`. A client is bulk unless its owner says
+    /// the work cannot wait behind bulk traffic (a receipt that needs group material).
+    #[must_use]
+    pub(crate) fn with_class(mut self, class: CallClass) -> Self {
+        self.class = class;
+        self
+    }
+    fn call_generation<T, F>(
+        &self,
+        operation: F,
+        deadline: Instant,
+        generation: u64,
+    ) -> impl std::future::Future<Output = Result<T, SdkError>> + '_
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(
+                &'a mut crate::gateway::GatewaySessionEngine,
+            ) -> super::SessionFuture<'a, T>
+            + Send
+            + 'static,
+    {
+        self.handle.call_class_generation(operation, deadline, generation, self.class, None)
     }
     #[cfg(test)]
     pub(crate) async fn test_update_resume(
@@ -64,7 +89,7 @@ impl SessionClient {
         envelope: ramflux_protocol::Envelope,
     ) -> GatewayCallFuture<'_, Result<GatewayInboxEntry, crate::gateway::session_push::SubmitRefusal>>
     {
-        Box::pin(self.handle.call_generation(
+        Box::pin(self.call_generation(
             move |engine| {
                 Box::pin(async move { engine.submit_envelope_classified(envelope).await })
             },
@@ -79,7 +104,7 @@ impl SessionClient {
         extras: crate::gateway::engine::CallSubmitExtras,
     ) -> GatewayCallFuture<'_, crate::gateway::call_resolution::CallSubmitOutcome> {
         let deadline = self.deadline;
-        Box::pin(self.handle.call_generation(
+        Box::pin(self.call_generation(
             move |engine| {
                 Box::pin(
                     async move { engine.submit_correlated_call(envelope, extras, deadline).await },
@@ -98,7 +123,7 @@ impl SessionClient {
         &mut self,
         request: ramflux_protocol::attachment_wire::AttachmentFrame,
     ) -> GatewayCallFuture<'_, ramflux_protocol::attachment_wire::AttachmentReplyFrame> {
-        Box::pin(self.handle.call_generation(
+        Box::pin(self.call_generation(
             move |engine| Box::pin(async move { engine.attachment_call(request).await }),
             self.deadline,
             self.generation,
@@ -121,7 +146,7 @@ impl crate::gateway::access::ClassifiedSubmit for SessionClient {
         target_node: Option<String>,
     ) -> GatewayCallFuture<'_, Result<GatewayInboxEntry, crate::gateway::session_push::SubmitRefusal>>
     {
-        Box::pin(self.handle.call_generation(
+        Box::pin(self.call_generation(
             move |engine| {
                 Box::pin(async move {
                     engine.submit_envelope_classified_to(envelope, target_node).await
@@ -145,7 +170,7 @@ impl GatewaySessionAccess for SessionClient {
         self.ephemeral_negotiated
     }
     fn heartbeat(&mut self) -> GatewayCallFuture<'_, ()> {
-        Box::pin(self.handle.call_generation(
+        Box::pin(self.call_generation(
             move |engine| Box::pin(async move { engine.heartbeat().await }),
             self.deadline,
             self.generation,
@@ -155,7 +180,7 @@ impl GatewaySessionAccess for SessionClient {
         &mut self,
         envelope: ramflux_protocol::Envelope,
     ) -> GatewayCallFuture<'_, GatewayInboxEntry> {
-        Box::pin(self.handle.call_generation(
+        Box::pin(self.call_generation(
             move |engine| Box::pin(async move { engine.submit_envelope(envelope).await }),
             self.deadline,
             self.generation,
@@ -165,7 +190,7 @@ impl GatewaySessionAccess for SessionClient {
         &mut self,
         envelope: ramflux_protocol::Envelope,
     ) -> GatewayCallFuture<'_, crate::ephemeral::EphemeralSendOutcome> {
-        Box::pin(self.handle.call_generation(
+        Box::pin(self.call_generation(
             move |engine| Box::pin(async move { engine.submit_ephemeral(envelope).await }),
             self.deadline,
             self.generation,
@@ -174,7 +199,7 @@ impl GatewaySessionAccess for SessionClient {
     fn take_ephemeral_consumer(
         &mut self,
     ) -> GatewayCallFuture<'_, Option<crate::ephemeral::EphemeralConsumer>> {
-        Box::pin(self.handle.call_generation(
+        Box::pin(self.call_generation(
             move |engine| Box::pin(async move { Ok(engine.take_ephemeral_consumer()) }),
             self.deadline,
             self.generation,
@@ -188,7 +213,7 @@ impl GatewaySessionAccess for SessionClient {
     ) -> GatewayCallFuture<'_, GatewayOwnDeviceFanoutResponse> {
         let principal_id = principal_id.into();
         let source_device_id = source_device_id.into();
-        Box::pin(self.handle.call_generation(
+        Box::pin(self.call_generation(
             move |engine| {
                 Box::pin(async move {
                     engine.own_device_fanout(principal_id, source_device_id, envelope).await
@@ -199,14 +224,14 @@ impl GatewaySessionAccess for SessionClient {
         ))
     }
     fn ack(&mut self, ack: ramflux_protocol::Ack) -> GatewayCallFuture<'_, GatewayCursor> {
-        Box::pin(self.handle.call_generation(
+        Box::pin(self.call_generation(
             move |engine| Box::pin(async move { engine.ack(ack).await }),
             self.deadline,
             self.generation,
         ))
     }
     fn cursor(&mut self) -> GatewayCallFuture<'_, Option<GatewayCursor>> {
-        Box::pin(self.handle.call_generation(
+        Box::pin(self.call_generation(
             move |engine| Box::pin(async move { engine.cursor().await }),
             self.deadline,
             self.generation,
@@ -217,7 +242,7 @@ impl GatewaySessionAccess for SessionClient {
         after_inbox_seq: u64,
         limit: usize,
     ) -> GatewayCallFuture<'_, Vec<GatewayInboxEntry>> {
-        Box::pin(self.handle.call_generation(
+        Box::pin(self.call_generation(
             move |engine| {
                 Box::pin(
                     async move { engine.resume_authoritative_after(after_inbox_seq, limit).await },
@@ -231,7 +256,7 @@ impl GatewaySessionAccess for SessionClient {
         &mut self,
         request: SdkIdentityRegisterRequest,
     ) -> GatewayCallFuture<'_, SdkIdentityRegistrationResponse> {
-        Box::pin(self.handle.call_generation(
+        Box::pin(self.call_generation(
             move |engine| Box::pin(async move { engine.register_identity(request).await }),
             self.deadline,
             self.generation,
@@ -244,7 +269,7 @@ impl GatewaySessionAccess for SessionClient {
     ) -> GatewayCallFuture<'a, SdkPrekeyResponse> {
         let device_id = device_id.to_owned();
         let bundle = bundle.clone();
-        Box::pin(self.handle.call_generation(
+        Box::pin(self.call_generation(
             move |engine| {
                 Box::pin(async move { engine.publish_prekey_bundle(&device_id, &bundle).await })
             },
@@ -257,7 +282,7 @@ impl GatewaySessionAccess for SessionClient {
         principal: &'a str,
     ) -> GatewayCallFuture<'a, Option<SdkDeviceManifestResponse>> {
         let principal = principal.to_owned();
-        Box::pin(self.handle.call_generation(
+        Box::pin(self.call_generation(
             move |engine| {
                 Box::pin(async move { engine.fetch_principal_manifest(&principal).await })
             },
@@ -270,7 +295,7 @@ impl GatewaySessionAccess for SessionClient {
         device_id: &'a str,
     ) -> GatewayCallFuture<'a, SdkPrekeyResponse> {
         let device_id = device_id.to_owned();
-        Box::pin(self.handle.call_generation(
+        Box::pin(self.call_generation(
             move |engine| Box::pin(async move { engine.fetch_prekey_bundle(&device_id).await }),
             self.deadline,
             self.generation,
@@ -281,7 +306,7 @@ impl GatewaySessionAccess for SessionClient {
         &mut self,
         body: SdkRelayTokenV3IssueBody,
     ) -> GatewayCallFuture<'_, ramflux_protocol::RelayTokenV3> {
-        Box::pin(self.handle.call_generation(
+        Box::pin(self.call_generation(
             move |engine| Box::pin(async move { engine.issue_relay_token_v3(body).await }),
             self.deadline,
             self.generation,
@@ -291,14 +316,14 @@ impl GatewaySessionAccess for SessionClient {
         &mut self,
         body: ramflux_protocol::VoiceLeaseRequest,
     ) -> GatewayCallFuture<'_, ramflux_protocol::VoiceLeaseResponse> {
-        Box::pin(self.handle.call_generation(
+        Box::pin(self.call_generation(
             move |engine| Box::pin(async move { engine.voice_lease(body).await }),
             self.deadline,
             self.generation,
         ))
     }
     fn turn_credentials(&mut self) -> GatewayCallFuture<'_, ramflux_protocol::TurnCredentials> {
-        Box::pin(self.handle.call_generation(
+        Box::pin(self.call_generation(
             move |engine| Box::pin(async move { engine.turn_credentials().await }),
             self.deadline,
             self.generation,
@@ -308,14 +333,14 @@ impl GatewaySessionAccess for SessionClient {
         &mut self,
         route: Option<GatewayPushRouteRegistration>,
     ) -> GatewayCallFuture<'_, Option<u64>> {
-        Box::pin(self.handle.call_generation(
+        Box::pin(self.call_generation(
             move |engine| Box::pin(async move { engine.set_push_route(route).await }),
             self.deadline,
             self.generation,
         ))
     }
     fn test_push_route(&mut self, route_tag: String) -> GatewayCallFuture<'_, ()> {
-        Box::pin(self.handle.call_generation(
+        Box::pin(self.call_generation(
             move |engine| Box::pin(async move { engine.test_push_route(route_tag).await }),
             self.deadline,
             self.generation,
@@ -326,7 +351,7 @@ impl GatewaySessionAccess for SessionClient {
         device_class: GatewayDeviceClass,
         muted: bool,
     ) -> GatewayCallFuture<'_, ()> {
-        Box::pin(self.handle.call_generation(
+        Box::pin(self.call_generation(
             move |engine| {
                 Box::pin(async move { engine.send_device_policy(device_class, muted).await })
             },
@@ -335,21 +360,21 @@ impl GatewaySessionAccess for SessionClient {
         ))
     }
     fn send_activity(&mut self) -> GatewayCallFuture<'_, ()> {
-        Box::pin(self.handle.call_generation(
+        Box::pin(self.call_generation(
             move |engine| Box::pin(async move { engine.send_activity().await }),
             self.deadline,
             self.generation,
         ))
     }
     fn send_notifications_cleared(&mut self) -> GatewayCallFuture<'_, ()> {
-        Box::pin(self.handle.call_generation(
+        Box::pin(self.call_generation(
             move |engine| Box::pin(async move { engine.send_notifications_cleared().await }),
             self.deadline,
             self.generation,
         ))
     }
     fn register_push_route(&mut self) -> GatewayCallFuture<'_, Option<String>> {
-        Box::pin(self.handle.call_generation(
+        Box::pin(self.call_generation(
             move |engine| Box::pin(async move { engine.register_push_route().await }),
             self.deadline,
             self.generation,
@@ -357,7 +382,7 @@ impl GatewaySessionAccess for SessionClient {
     }
     fn close<'a>(&'a mut self, reason: &'a str) -> GatewayCallFuture<'a, ()> {
         let reason = reason.to_owned();
-        Box::pin(self.handle.call_generation(
+        Box::pin(self.call_generation(
             move |engine| Box::pin(async move { engine.close(&reason).await }),
             self.deadline,
             self.generation,
@@ -370,7 +395,7 @@ impl crate::gateway::access::MlsFrameAccess for SessionClient {
         &mut self,
         request: crate::mls::key_packages::KeyPackagePublishRequest,
     ) -> GatewayCallFuture<'_, crate::mls::key_packages::KeyPackagePublishOutcome> {
-        Box::pin(self.handle.call_generation(
+        Box::pin(self.call_generation(
             move |engine| Box::pin(async move { engine.publish_key_packages(request).await }),
             self.deadline,
             self.generation,
@@ -379,7 +404,7 @@ impl crate::gateway::access::MlsFrameAccess for SessionClient {
     fn key_package_status(
         &mut self,
     ) -> GatewayCallFuture<'_, crate::mls::key_packages::KeyPackageStatusResponse> {
-        Box::pin(self.handle.call_generation(
+        Box::pin(self.call_generation(
             move |engine| Box::pin(async move { engine.key_package_status().await }),
             self.deadline,
             self.generation,
@@ -390,7 +415,7 @@ impl crate::gateway::access::MlsFrameAccess for SessionClient {
         anchor: &'a str,
     ) -> GatewayCallFuture<'a, crate::mls::key_packages::KeyPackageFetchResponse> {
         let anchor = anchor.to_owned();
-        Box::pin(self.handle.call_generation(
+        Box::pin(self.call_generation(
             move |engine| Box::pin(async move { engine.fetch_key_packages(&anchor).await }),
             self.deadline,
             self.generation,
@@ -400,7 +425,7 @@ impl crate::gateway::access::MlsFrameAccess for SessionClient {
         &mut self,
         request: crate::mls::order::DmOrderOp,
     ) -> GatewayCallFuture<'_, crate::mls::order::DmOrderReply> {
-        Box::pin(self.handle.call_generation(
+        Box::pin(self.call_generation(
             move |engine| Box::pin(async move { engine.dm_order(request).await }),
             self.deadline,
             self.generation,
@@ -414,7 +439,7 @@ impl GatewayPushAccess for SessionClient {
         after_inbox_seq: u64,
         limit: usize,
     ) -> GatewayCallFuture<'_, crate::gateway::push_resume::PageReply> {
-        Box::pin(self.handle.call_generation(
+        Box::pin(self.call_generation(
             move |engine| Box::pin(async move { engine.resume_page(after_inbox_seq, limit).await }),
             self.deadline,
             self.generation,
@@ -424,7 +449,7 @@ impl GatewayPushAccess for SessionClient {
         &mut self,
         seq: u64,
     ) -> GatewayCallFuture<'_, crate::gateway::push_point::PointReply> {
-        Box::pin(self.handle.call_generation(
+        Box::pin(self.call_generation(
             move |engine| Box::pin(async move { engine.fetch_entry(seq).await }),
             self.deadline,
             self.generation,

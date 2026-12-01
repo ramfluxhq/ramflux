@@ -86,6 +86,7 @@ pub(crate) enum AccountWork {
         generation: u64,
         anchor: Option<(String, String)>,
         manifest: Option<Box<crate::SdkDeviceManifestResponse>>,
+        class: super::CallClass,
         reply: oneshot::Sender<Result<(), SdkError>>,
     },
     PrepareMlsReceive {

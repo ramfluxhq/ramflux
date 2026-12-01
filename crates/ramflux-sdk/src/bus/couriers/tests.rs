@@ -23,8 +23,11 @@ async fn wait_for_queued(handle: &ConnectionHandle, count: usize) {
     }
 }
 
+/// The receipt's group material is the C1 first-contact network call: the node's `KeyPackage`
+/// fetch. A client the receipt courier owns carries the priority class, so its fetch is served
+/// before the already queued bulk calls once the host frees its single in-flight exchange.
 #[tokio::test]
-async fn receipt_prekey_fetch_not_starved_by_bulk() -> Case {
+async fn receipt_key_package_fetch_not_starved_by_bulk() -> Case {
     watchdog(async {
         let (handle, mut io) = fixture().await?;
         let first = cursor(handle.clone(), Instant::now() + Duration::from_secs(600));
@@ -35,27 +38,86 @@ async fn receipt_prekey_fetch_not_starved_by_bulk() -> Case {
         }
         wait_for_queued(&handle, crate::bus::runtime_limits::CALL_QUEUE).await;
         let receipt = {
-            let context = handle.test_context();
-            let config = config()?;
+            let handle = handle.clone();
             tokio::spawn(async move {
-                crate::bus::delivery_receipts::background::test_fetch_material(&context, config).await
+                let metadata = handle.metadata().ok_or(crate::SdkError::NetworkingPending)?;
+                let mut client = crate::bus::connection_manager::SessionClient::new(
+                    handle,
+                    metadata,
+                    Instant::now() + Duration::from_secs(600),
+                )
+                .with_class(crate::bus::connection_manager::CallClass::Priority);
+                crate::mls::key_packages::fetch(&mut client, "receipt-peer").await
             })
         };
         wait_for_queued(&handle, crate::bus::runtime_limits::CALL_QUEUE + 1).await;
         assert_eq!(handle.queued_calls(), crate::bus::runtime_limits::CALL_QUEUE + 1);
         send(&io, &GatewayServerFrame::Cursor { cursor: None })?;
         first.await??;
-        assert!(matches!(io.output.recv().await, Some(GatewayClientFrame::PrekeyFetch { device_id }) if device_id == "receipt-peer"));
-        // No bundle is needed to prove scheduling: a missing prekey completes this exchange.
-        send(&io, &GatewayServerFrame::Prekey { response: crate::prekey::SdkPrekeyResponse {
-            device_id: "receipt-peer".into(), bundle: None, principal_commitment: String::new(), target_delivery_id: None,
-        } })?;
-        assert!(matches!(receipt.await?, Err(crate::SdkError::InboundPending(_) | crate::SdkError::SenderManifestRequired { .. } | crate::SdkError::FreshHeadRequired { .. })));
-        assert!(bulk.iter().all(|call| !call.is_finished()));
-        for call in bulk { call.abort(); let _ = call.await; }
+        assert!(
+            matches!(io.output.recv().await, Some(GatewayClientFrame::KeyPackageFetch { anchor }) if anchor == "receipt-peer"),
+            "the priority KeyPackage fetch must run before every queued bulk call"
+        );
+        send(
+            &io,
+            &GatewayServerFrame::KeyPackages {
+                response: crate::mls::key_packages::KeyPackageFetchResponse::default(),
+            },
+        )?;
+        assert!(
+            matches!(
+                receipt.await?,
+                Ok(crate::mls::key_packages::FetchOutcome::Fetched(packages)) if packages.is_empty()
+            ),
+            "an empty node answer is a completed fetch"
+        );
+        assert!(bulk.iter().all(|call| !call.is_finished()), "bulk calls stayed queued");
+        for call in bulk {
+            call.abort();
+            let _ = call.await;
+        }
         handle.stop().await;
         Ok(())
-    }).await
+    })
+    .await
+}
+
+/// The class a courier names travels with the `EnsureDm` work to the account writer, which
+/// runs the lifecycle's network calls in it (`apply_mls_prepare` and the test mirror).
+#[tokio::test]
+async fn ensure_dm_carries_the_courier_class_to_the_account_writer() -> Case {
+    use crate::bus::connection_manager::{AccountWork, CallClass};
+    watchdog(async {
+        let (handle, _io) = fixture().await?;
+        let (writer, mut checkpoints) = tokio::sync::mpsc::channel(2);
+        let context = handle.test_context_with_work(writer);
+        let config = config()?;
+        for class in [CallClass::Priority, CallClass::Bulk] {
+            let request = crate::client::routed::SendMaterialRequest {
+                root: None,
+                prekey: None,
+                dm: Some(("peer-anchor".into(), "receipt".into())),
+            };
+            let fetch = crate::bus::couriers::pair_material::fetch(&context, &config, request, class);
+            let consume = async {
+                let Some(AccountWork::EnsureDm { anchor, class: carried, reply, .. }) =
+                    checkpoints.recv().await
+                else {
+                    return Err("test: expected an EnsureDm checkpoint");
+                };
+                assert_eq!(anchor, Some(("peer-anchor".into(), "receipt".into())));
+                assert!(carried == class, "the courier's class must reach the account writer");
+                let _ = reply.send(Ok(()));
+                Ok(())
+            };
+            let (fetched, consumed) = tokio::join!(fetch, consume);
+            consumed?;
+            fetched?;
+        }
+        handle.stop().await;
+        Ok(())
+    })
+    .await
 }
 
 #[tokio::test]

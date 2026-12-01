@@ -13,7 +13,7 @@ pub(crate) fn apply(
     work: AccountWork,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), SdkError>> + '_>> {
     Box::pin(async move {
-        let AccountWork::EnsureDm { generation, anchor, manifest, reply } = work else {
+        let AccountWork::EnsureDm { generation, anchor, manifest, class, reply } = work else {
             return Err(SdkError::LocalBus("test: unexpected courier checkpoint".into()));
         };
         let handle = account.connection.as_ref().ok_or(SdkError::GatewaySessionNotEstablished)?;
@@ -27,7 +27,7 @@ pub(crate) fn apply(
             if let Some(manifest) = manifest {
                 account.client.accept_fetched_device_manifest(*manifest, &anchor, "mls-prepare")?;
             }
-            let mut engine = account.session_client().await?;
+            let mut engine = account.session_client().await?.with_class(class);
             let result = crate::bus::dispatch::conversation_security::ensure_dm(
                 &account.client,
                 &mut engine,

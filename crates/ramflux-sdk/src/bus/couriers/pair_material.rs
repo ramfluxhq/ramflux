@@ -28,9 +28,9 @@ pub(crate) async fn fetch(
     };
     if let Some((anchor, operation)) = request.dm {
         context
-            .ensure_dm(anchor, operation, manifest.as_ref().map(|(_, value)| value.clone()))
+            .ensure_dm(anchor, operation, manifest.as_ref().map(|(_, value)| value.clone()), class)
             .await?;
     }
-    let _ = (class, request.prekey);
+    let _ = request.prekey;
     Ok(SendMaterial { manifest, bundle: None })
 }
