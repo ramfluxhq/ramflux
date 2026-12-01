@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: BSD-3-Clause
 # path | enclosing fn | ordinal | class | admission provenance or exclusion reason
 apps/ramflux-gateway/src/attachment.rs | foreign_reader | 1 | A | strict=parse_i_json; admission=bounded same-node router mTLS reader reply
+apps/ramflux-gateway/src/call_composition_mls.rs | route | 1 | E | excluded=test-only authenticated gateway fixture decodes locally generated KeyPackageStatusCall; no signed Envelope/Ack/Nack admission
+apps/ramflux-gateway/src/call_composition_mls.rs | route | 2 | E | excluded=test-only authenticated gateway fixture decodes locally generated KeyPackagePublishCall; no signed Envelope/Ack/Nack admission
+apps/ramflux-gateway/src/call_composition_mls.rs | route | 3 | E | excluded=test-only authenticated gateway fixture decodes locally generated KeyPackageFetchCall; no signed Envelope/Ack/Nack admission
+apps/ramflux-gateway/src/call_composition_mls.rs | route | 4 | E | excluded=test-only authenticated gateway fixture decodes locally generated DmOrderCall; no signed Envelope/Ack/Nack admission
 apps/ramflux-gateway/src/clients.rs | router_get_json_blocking_async | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 apps/ramflux-gateway/src/clients.rs | router_post_json_until | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 apps/ramflux-gateway/src/custody.rs | is_open | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
@@ -48,6 +52,8 @@ apps/ramflux-gateway/src/serve.rs | handle_gateway_forward_request | 2 | C | adm
 apps/ramflux-gateway/src/session.rs | load_gateway_v3_issuer_material | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 apps/ramflux-gateway/src/session.rs | read_gateway_auth_frame | 1 | A | strict=parse_i_json; admission=A ingress boundary
 apps/ramflux-gateway/src/session.rs | run_gateway_session_loop_until_closed | 1 | A | strict=parse_i_json; admission=A ingress boundary
+apps/ramflux-gateway/src/session/submission.rs | handle_gateway_own_device_fanout | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
+apps/ramflux-gateway/src/session/submission.rs | handle_gateway_submit | 1 | E | excluded=router response decoding; not a received signed-envelope ingress
 apps/ramflux-gateway/src/session_push.rs | handle_bound | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 apps/ramflux-gateway/src/session_push.rs | mesh_result | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 apps/ramflux-gateway/src/session_push.rs | recognizes | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
@@ -58,6 +64,4 @@ apps/ramflux-gateway/src/session_push/ephemeral_negotiation.rs | open_frame | 1 
 apps/ramflux-gateway/src/session_push/test_support.rs | send_frame | 1 | E | excluded=test support frame fixture; not a received production ingress
 apps/ramflux-gateway/src/session_push/test_support.rs | serve | 1 | E | excluded=test support server fixture; not a received production ingress
 apps/ramflux-gateway/src/submit_fixtures.rs | signed_submit | 1 | E | excluded=signed submit test fixture decoding; not a received production ingress
-apps/ramflux-gateway/src/session/submission.rs | handle_gateway_own_device_fanout | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
-apps/ramflux-gateway/src/session/submission.rs | handle_gateway_submit | 1 | E | excluded=router response decoding; not a received signed-envelope ingress
 apps/ramflux-gateway/src/turn_credentials.rs | decode_credentials | 1 | E | excluded=authenticated mesh TURN credential response outside Envelope/Ack/Nack containment
