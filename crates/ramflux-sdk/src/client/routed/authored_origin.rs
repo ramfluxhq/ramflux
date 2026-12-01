@@ -138,4 +138,32 @@ impl RamfluxClient {
     }
 }
 
+impl RamfluxClient {
+    /// Make an applied peer Edit the target's current-edit evidence from the sender envelope it
+    /// arrived in, so enrollment history can carry the edited Message with its original header.
+    pub(crate) fn retain_received_edit_evidence(
+        &self,
+        opened: &super::Opened,
+        entry: &crate::GatewayInboxEntry,
+        exact: &[u8],
+        identity: Option<&g::EventIdentity>,
+    ) -> Result<(), SdkError> {
+        let Some(origin) = self.capture_retained_origin(opened, entry)? else {
+            return Ok(());
+        };
+        let identity = identity.ok_or(EvidenceError::OriginCommitmentMismatch)?;
+        origin.verify(identity, exact)?;
+        let inner = g::Inner::decode(exact).map_err(|_| EvidenceError::OriginCommitmentMismatch)?;
+        let target = g::Edit::decode(inner.body.as_slice())
+            .map_err(|_| EvidenceError::EditTargetMismatch)?
+            .target
+            .ok_or(EvidenceError::EditTargetMismatch)?;
+        self.promote_authored_edit_evidence(
+            &ramflux_protocol::encode_base64url(&target.id),
+            exact,
+            origin.evidence,
+        )
+    }
+}
+
 const EDIT_PROOF: &str = "routed/authored-edit-proof/";
