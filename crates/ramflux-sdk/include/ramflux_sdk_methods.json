@@ -1,5 +1,23 @@
 {
   "abi_major": 2,
+  "events": [
+    {
+      "agent_id_namespace": "prx_target",
+      "delivery": "account_journal",
+      "fields": {
+        "agent_id": "string|null",
+        "attempt": "u8:1..8",
+        "conversation_id": "string",
+        "state": "in_progress|completed|failed_final"
+      },
+      "name": "prx.history.erase.changed",
+      "states": [
+        "in_progress",
+        "completed",
+        "failed_final"
+      ]
+    }
+  ],
   "methods": [
     {
       "bridge_allowed": true,

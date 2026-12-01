@@ -435,5 +435,23 @@ pub(super) fn manifest() -> serde_json::Value {
     // referenced here so that isolated compile still type-checks it.
     let _ = loaded_cas_descriptor_matches(CONTACT_VERIFY_CAS_DESCRIPTOR);
     let methods = METHOD_POLICIES.iter().map(method_value).collect::<Vec<_>>();
-    serde_json::json!({"abi_major":2,"policy_version":2,"methods":methods})
+    serde_json::json!({"abi_major":2,"policy_version":2,"methods":methods,"events":events()})
+}
+
+/// Typed native event extensions; other existing stream topics retain their contracts.
+pub(super) fn events() -> serde_json::Value {
+    serde_json::json!([
+        {
+            "name": "prx.history.erase.changed",
+            "fields": {
+                "conversation_id": "string",
+                "agent_id": "string|null",
+                "attempt": "u8:1..8",
+                "state": "in_progress|completed|failed_final"
+            },
+            "agent_id_namespace": "prx_target",
+            "delivery": "account_journal",
+            "states": ["in_progress", "completed", "failed_final"]
+        }
+    ])
 }

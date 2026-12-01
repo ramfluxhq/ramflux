@@ -55,6 +55,7 @@ mod host_branch;
 mod host_manage;
 pub mod io;
 mod journal;
+pub(crate) use journal::retention as retain_events;
 mod lifecycle;
 mod lifecycle_registry;
 mod metadata;

@@ -445,3 +445,4 @@ crates/ramflux-sdk/src/bus/dispatch/conversation_send_pending.rs | intent_view |
 crates/ramflux-sdk/src/attachment_send/send_journal.rs | prepare_ids | 1 | E | excluded=account-local unfinished-send intent; not signed Envelope/Ack/Nack ingress
 crates/ramflux-sdk/src/bus/dispatch/contact.rs | fence_avatar | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/bus/dispatch/contact.rs | fence_avatar | 2 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
+crates/ramflux-sdk/src/prx_owner/history_retry.rs | decode_record | 1 | D | admitted-before-persist: private retry progress including the explicit request cycle is constructed by enqueue and attempt; event metadata commits in the same account writer transaction; not an ingress decoder

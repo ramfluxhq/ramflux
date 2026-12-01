@@ -30,7 +30,7 @@ pub(super) fn metadata(value: &Value, fields: &[&str]) -> Value {
     }
     Value::Object(result)
 }
-pub(super) fn retention(db: &AccountDb) -> Result<(), SdkError> {
+pub(crate) fn retention(db: &AccountDb) -> Result<(), SdkError> {
     let count = env_u64("RAMFLUX_EVENT_MAX_COUNT", 10_000)?.clamp(1, 1_000_000);
     let age = env_u64("RAMFLUX_EVENT_MAX_AGE_SECONDS", 604_800)?;
     db.retain_journal(

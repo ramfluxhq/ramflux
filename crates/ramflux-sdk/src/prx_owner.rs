@@ -17,6 +17,9 @@ use std::path::Path;
 
 use crate::SdkError;
 
+mod history_retry;
+pub(crate) use history_retry::{erase_if_configured, resume_history_erases};
+
 /// The config of an `agent.create` body, copied off before the account writer takes it.
 pub(crate) struct ConfigPublish {
     config: AgentConfig,
@@ -168,20 +171,6 @@ pub(crate) async fn fill_revision(
     result
 }
 
-/// Best-effort session erase after an everyone-delete has already committed locally.
-pub(crate) async fn erase_if_configured(
-    client: Option<&PrxClient>,
-    data_root: &Path,
-    conversation_id: &str,
-) {
-    let Some(client) = client else {
-        return;
-    };
-    if let Ok(erased) = erase_session(client, conversation_id).await {
-        let _ = write_json(data_root, "history", conversation_id, &erased);
-    }
-}
-
 async fn publish_config(
     client: &PrxClient,
     anchor: &str,
@@ -223,33 +212,6 @@ async fn purge_agent(client: &PrxClient, data_root: &Path, anchor: &str) -> Resu
         "completed_at": receipt.completed_at,
     });
     write_json(data_root, "purge", name.as_str(), &body)
-}
-
-async fn erase_session(
-    client: &PrxClient,
-    conversation_id: &str,
-) -> Result<serde_json::Value, SdkError> {
-    let caps = client.capabilities().await.map_err(|error| map_prx(&error))?;
-    let prefix = stable_key("rf-hist-", conversation_id);
-    let erased = client
-        .erase_session_history(&caps, conversation_id, &prefix)
-        .await
-        .map_err(|error| map_prx(&error))?;
-    let rows: Vec<serde_json::Value> = erased
-        .iter()
-        .map(|row| {
-            serde_json::json!({
-                "erase_id": row.erase_id,
-                "generation": row.generation,
-                "remaining": row.remaining,
-                "incarnation": row.incarnation,
-                "session": row.scope.session,
-                "agent": row.scope.agent,
-                "scope_incarnation": row.scope.incarnation,
-            })
-        })
-        .collect();
-    Ok(serde_json::Value::Array(rows))
 }
 
 fn custody_anchor(result: &g::AgentConfigResult) -> Option<&str> {
