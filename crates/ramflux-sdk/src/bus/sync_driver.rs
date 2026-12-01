@@ -854,6 +854,7 @@ fn append_pending_entries(
 
 /// Bounded local housekeeping is available even while admission is pending.
 pub(crate) fn maintain_local(account: &mut LocalBusAccountState) -> Result<usize, SdkError> {
+    wake_due_inbox_retries(account)?;
     account.client.account_db()?.expire_backup_pairs(now_unix_timestamp())?;
     if let Err(error) = account.client.account_db().and_then(|db| {
         db.retain_delivery_receipts(now_unix_timestamp(), 128).map_err(SdkError::from)
@@ -870,6 +871,24 @@ pub(crate) fn maintain_local(account: &mut LocalBusAccountState) -> Result<usize
     }
     super::dispatch::call::expire_due(account)?;
     account.client.retry_pending_tasks(now_unix_timestamp())
+}
+
+/// Retained ciphertext has its own retry deadline, independent of the push safety sweep.
+fn wake_due_inbox_retries(account: &LocalBusAccountState) -> Result<(), SdkError> {
+    let Some(connection) = &account.connection else { return Ok(()) };
+    if connection.snapshot().state != super::connection_manager::NetworkingState::Live
+        || connection.resync_needed()
+    {
+        return Ok(());
+    }
+    redrive_if_state_changed(&account.client)?;
+    let due = account.client.account_db()?.due_inbox_retry_keys(now_unix_timestamp())?;
+    // The bounded durable page owns the backoff, lifetime and attempt budget. A parked head
+    // waits for its refresh; no maintenance tick grants it another receive attempt.
+    if due.iter().any(|key| !head_inbound::head_waiting(account, key)) {
+        connection.redrive_receive();
+    }
+    Ok(())
 }
 
 #[cfg(test)]
