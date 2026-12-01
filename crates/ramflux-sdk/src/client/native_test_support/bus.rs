@@ -165,43 +165,6 @@ pub(crate) fn config_for(
     Ok(config)
 }
 
-/// Apply an actual primary-signed revocation and reload the still-active local branch.
-pub(crate) fn revoke_device(account: &mut LocalBusAccountState, device: &str) -> TestResult {
-    let mut fixture = Fixture::take_bus(account)?;
-    let mut native = fixture.manifest.custody.clone().ok_or("native manifest")?;
-    let now = crate::custody::network_now()?.max(native.publication.record.body.issued_at);
-    let current = fixture
-        .client
-        .current_custody_authority(&fixture.manifest.principal_commitment, now)?
-        .ok_or("native authority")?;
-    let primary = fixture.vault.primary_for_public_key(
-        &native.publication.record.body.master_certificate.body.self_signing_public_key,
-    )?;
-    native.publication.record = primary.revoke_device(&current, device, now)?;
-    native.devices.retain(|entry| entry.device_ref.device_id != device);
-    fixture.manifest.devices.retain(|entry| entry.device_id != device);
-    fixture.manifest.custody = Some(native.clone());
-    let id = fixture.client.account_db()?.local_account_id.clone();
-    crate::custody::accept_publication(
-        &fixture.root.0,
-        &id,
-        &ramflux_protocol::custody::CustodyAuthority {
-            publication: native.publication,
-            custodian_publication: native.custodian_publication,
-        },
-        now,
-    )?;
-    fixture
-        .client
-        .initialize_born_v3_branch_for_fixture(&fixture.config.device_id, fixture.vault.as_ref())?;
-    fixture.client.persist_observed_identity_directory_now(&fixture.manifest)?;
-    let updated = fixture.into_bus();
-    account.client = updated.client;
-    account.native_setup = updated.native_setup;
-    account.gateway_config = updated.gateway_config;
-    Ok(())
-}
-
 /// Reopen account storage and load the actual native branch from its retained test vault.
 pub(crate) fn reopen_account(
     account: &mut LocalBusAccountState,

@@ -194,6 +194,6 @@ fn original_dm(
             crate::client::routed::Route::direct(),
             SendMaterial { manifest: None, bundle: Some(bundle) },
         )?;
-        crate::dm::gateway_generated_envelope_from_sealed(&sealing, &mut message, sealed)
+        crate::dm::gateway_generated_envelope_from_sealed(sender, &sealing, &mut message, sealed)
     })?)
 }

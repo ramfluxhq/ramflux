@@ -239,8 +239,12 @@ async fn held_copies_are_never_couriered_before_confirmation_and_failed_submissi
                 crate::client::routed::SendMaterial { manifest: None, bundle: None },
             )?;
             message.encrypted_body = serde_json::to_vec(&sealed.packet)?;
-            let _original =
-                crate::dm::gateway_generated_envelope_from_sealed(&sealing, &mut message, sealed)?;
+            let _original = crate::dm::gateway_generated_envelope_from_sealed(
+                &f.source.client,
+                &sealing,
+                &mut message,
+                sealed,
+            )?;
             f.source.client.project_authored_message(&message, &prepared.exact, &[])?;
             Ok(())
         })?;
@@ -291,9 +295,6 @@ async fn a_rejected_primary_dm_discards_its_staged_copy() -> TestResult {
     assert_eq!(own.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len(), 0);
     f.cleanup();
     Ok(())
-}
-fn revoke_sibling(f: &mut Fixture) -> TestResult {
-    crate::client::native_test_support::bus::revoke_device(&mut f.source, "device-sibling")
 }
 #[tokio::test]
 async fn a_single_active_device_sends_without_any_copy_state_writes_or_manifest_fetch() -> TestResult
