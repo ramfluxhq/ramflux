@@ -105,6 +105,7 @@ pub(super) fn own_copy(fixture: &Fixture) -> Case<GatewayInboxEntry> {
             })),
         },
     )?;
+    let original = original_dm(fixture, &config, &id, &exact)?;
     let body = g::OwnSentMessage {
         envelope_id: "incoming-sibling-envelope".into(),
         message_id: id,
@@ -148,10 +149,51 @@ pub(super) fn own_copy(fixture: &Fixture) -> Case<GatewayInboxEntry> {
         return Err("test: one sibling envelope required".into());
     };
     let envelope = envelope.clone();
+    assert_eq!(
+        crate::client::routed::decode(&original)?.ciphertext.ciphertext,
+        crate::client::routed::decode(&envelope)?.ciphertext.ciphertext,
+        "a sent-message sibling copy must reuse the actually sealed original DM"
+    );
     Ok(GatewayInboxEntry {
         forwarded: false,
         inbox_seq: 1,
         target_delivery_id: envelope.target_delivery_id.clone(),
         envelope,
     })
+}
+
+/// Seal the actual peer DM before requesting a copy for an already-admitted sibling.
+fn original_dm(
+    fixture: &Fixture,
+    config: &GatewaySessionConfig,
+    id: &str,
+    exact: &[u8],
+) -> Case<ramflux_protocol::Envelope> {
+    let sender = &fixture.sibling.client;
+    let peer = fixture.peer.client.owned_device_identity()?;
+    let mut message = GatewayDirectMessage {
+        conversation_id: super::fixture::direct_conversation(sender)?,
+        message_id: id.into(),
+        envelope_id: "original-peer-envelope".into(),
+        source_principal_id: config.principal_id.clone(),
+        sender_id: config.device_id.clone(),
+        recipient_device_id: Some(peer.device_id().into()),
+        recipient_principal_commitment: Some(peer.root_commitment().into()),
+        target_delivery_id: peer.storage_key().into(),
+        encrypted_body: Vec::new(),
+        created_at: now_unix_timestamp(),
+        ttl: 300,
+    };
+    let sealing = crate::bus::connection_manager::SessionMetadata::sealing_config_for(config)?;
+    let bundle = fixture.peer.client.load_x3dh_private_state(&peer)?.bundle;
+    Ok(sender.account_db()?.write_transaction(|| {
+        let sealed = sender.seal_generated_routed_prepared(
+            &sealing,
+            &message,
+            exact,
+            crate::client::routed::Route::direct(),
+            SendMaterial { manifest: None, bundle: Some(bundle) },
+        )?;
+        crate::dm::gateway_generated_envelope_from_sealed(&sealing, &mut message, sealed)
+    })?)
 }

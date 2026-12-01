@@ -359,6 +359,7 @@ impl Fixture {
             }
         }
         let clients = std::iter::once(&peer.client)
+            .chain(std::iter::once(&sibling.client))
             .chain(peer2.iter().map(|second| &second.client))
             .collect::<Vec<_>>();
         crate::client::native_test_support::mls::ensure_dm_cohort(&source.client, &clients)?;
