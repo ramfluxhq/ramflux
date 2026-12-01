@@ -223,8 +223,11 @@ pub(crate) mod tests {
                     &content.media,
                 )
                 .await?;
-            let opened = target.client.open_routed(&first, &target.config.device_id)?;
-            let (identity, exact) = RamfluxClient::decode_generated_inner(&opened.body)?;
+            let (_, preview) = target
+                .client
+                .preview_inbound_route(&first, &target.config.device_id)?
+                .ok_or("test: first media receive preview missing")?;
+            let (identity, exact) = RamfluxClient::decode_generated_inner(&preview)?;
             let Some(g::content::Value::Message(actual)) = exact.value else {
                 return Err("test: high-level send lost generated Message".into());
             };
@@ -536,9 +539,10 @@ pub(crate) mod tests {
     ) -> TestResult<Vec<String>> {
         use crate::client::own_device_copy::{OwnMessageInput, OwnPayloadKind};
         let mut sibling = source.enroll_sibling("activation-history-one", "history-one").await?;
-        let _other = source.enroll_sibling("activation-history-other", "history-other").await?;
+        let other = source.enroll_sibling("activation-history-other", "history-other").await?;
         sibling.manifest = source.manifest.clone();
         sibling.client.persist_observed_identity_directory_now(&source.manifest)?;
+        super::super::mls::ensure_own_cohort(&source.client, &[&sibling.client, &other.client])?;
         let target = sibling.client.owned_device_identity()?;
         let audience = g::QualifiedDevice {
             account_anchor: target.root_commitment().into(),

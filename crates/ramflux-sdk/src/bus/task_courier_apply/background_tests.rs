@@ -28,21 +28,15 @@ async fn cached_material_writer_wait_does_not_spend_the_network_deadline()
                 return Err("test: typed Task content missing".into());
             };
             let task_bytes = task.encode_to_vec();
+            crate::client::native_test_support::mls::ensure_dm(&source.client, &peer.client, 0)?;
+            let delivery = remote.storage_key().to_owned();
             let mut account = source.into_bus();
-            let local = account.client.owned_device_identity()?;
-            let pair = ramflux_crypto::DmSession::initiator(
-                [17; 32],
-                dm_device_id_hash(local.device_id()),
-                dm_device_id_hash(remote.device_id()),
-                [3; 32],
-            )?;
-            account.client.persist_pair(&local, &remote, &[4; 32], &pair)?;
             let draft = Draft::new(
                 &account,
                 Target {
                     device: remote.device_id().into(),
                     identity: remote,
-                    delivery: "peer".into(),
+                    delivery,
                     federation: None,
                     own: false,
                 },
@@ -53,8 +47,9 @@ async fn cached_material_writer_wait_does_not_spend_the_network_deadline()
             assert!(draft.request.root.is_none(), "verified authority is cached");
             assert!(
                 draft.request.prekey.is_none(),
-                "the established pair needs no network material"
+                "the established conversation needs no prekey fetch"
             );
+            assert!(draft.request.dm.is_none(), "the established MLS group needs no network setup");
             let mut limits = crate::bus::runtime_limits::RuntimeTimeouts::held_for_test();
             limits.network_wait =
                 crate::bus::runtime_limits::RuntimeTimeouts::default().network_wait;
