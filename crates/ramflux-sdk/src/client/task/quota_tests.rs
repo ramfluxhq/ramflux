@@ -134,7 +134,7 @@ fn an_assignees_updates_beyond_the_signer_byte_budget_cannot_spend_the_requester
     // exceeding it; 288 KiB keeps the signed payload volume small. Production stays 8 MiB.
     assert_eq!(super::super::quota::SIGNER_HISTORY_BYTES, 8 * 1024 * 1024);
     let _budget = super::super::quota::small_signer_budget(288 * 1024);
-    let f = Fixture::new()?;
+    let mut f = Fixture::new()?;
     seed_large_assignee_history(&f)?;
     let mut rejected = 0;
     for index in 7..15 {
@@ -193,14 +193,13 @@ fn an_assignees_updates_beyond_the_signer_byte_budget_cannot_spend_the_requester
     f.human.maintain_task_lifecycle(crate::time::now_unix_timestamp())?;
     assert!(f.human.task_history("thread", "task-1")?.events.is_empty());
     assert_eq!(f.human.task_get(Some("thread"), "task-1")?["compacted"], true);
-    let mut reopened = RamfluxClient::new();
-    reopened.open_account_index(f.root.join("human"))?;
-    reopened.unlock_account("human", b"native fixture data passphrase")?;
+    crate::client::native_test_support::bus::reopen_account(&mut f.human.0, "human")?;
+    let reopened = &f.human;
     let revision =
         reopened.task_get(Some("thread"), "task-1")?["version"].as_u64().ok_or("revision")?;
     assert!(
         project(
-            &reopened,
+            reopened,
             &sign(
                 &f.human,
                 "thread",
@@ -214,7 +213,6 @@ fn an_assignees_updates_beyond_the_signer_byte_budget_cannot_spend_the_requester
         .accepted
     );
     assert_eq!(reopened.task_get(Some("thread"), "task-1")?["state"], "cancelled");
-    drop(reopened);
     drop(other);
     Ok(())
 }
