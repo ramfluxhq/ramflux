@@ -338,9 +338,21 @@ impl RamfluxClient {
         } else if let Some(g::control::Payload::OwnContactSync(contact)) = control.payload.as_ref()
         {
             let source = self.authenticated_device_identity(HeadUse::NewAuthorization, entry)?;
-            self.apply_generated_metadata_control_once(entry, identity, bytes, || {
-                self.receive_generated_own_contact_with_origin(contact, &source, identity, bytes)
-            })?;
+            let applied =
+                self.apply_generated_metadata_control_once(entry, identity, bytes, || {
+                    self.receive_generated_own_contact_with_origin(
+                        contact, &source, identity, bytes,
+                    )
+                })?;
+            if applied {
+                // The primary's consent just landed: replay parked Welcomes now, outside the
+                // consent transaction so a failed join can never undo the accepted link.
+                if let Err(error) =
+                    crate::bus::dispatch::conversation_security::replay_admitted_strangers(self)
+                {
+                    tracing::warn!(%error, "parked Welcome replay after own-contact consent");
+                }
+            }
         } else if let Some(g::control::Payload::OwnContactTombstone(tombstone)) =
             control.payload.as_ref()
         {

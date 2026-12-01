@@ -164,6 +164,8 @@ fn status(client: &RamfluxClient, view: &AccountView) -> Result<Value, SdkError>
     status[crate::VerifiedClassification::FIELD] =
         json!(client.verified_classification(&view.principal)?);
     native_status(client, view, &mut status)?;
+    status["welcomes_parked"] =
+        crate::bus::dispatch::conversation_security::parked_summary(client)?;
     if let Some(connection) = &view.connection {
         let mut snapshot = connection.snapshot();
         // The actor refreshes its cached receive status on networking observations.

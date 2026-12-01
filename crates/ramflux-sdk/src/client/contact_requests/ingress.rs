@@ -229,6 +229,14 @@ impl RamfluxClient {
             && !self.friend_link_peer_is_accepted(source.root_commitment())?
             && route.kind != Kind::Direct
         {
+            // A sibling may not have received the primary's consent yet. A non-consent control
+            // from this root is held for the receive retry instead of being dead-lettered; once
+            // own-device sync lands the accepted link the retry passes the gate.
+            if super::native::decode(body)?.is_none() {
+                return Err(SdkError::InboundPending(
+                    "contact consent has not reached this device".into(),
+                ));
+            }
             self.verify_contact_control(entry, route, body)?;
         }
 

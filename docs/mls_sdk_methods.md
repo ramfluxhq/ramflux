@@ -1,6 +1,6 @@
 # MLS SDK methods
 
-Direct messages. The first send to a peer establishes one MLS group and fans the Welcome only after the orderer's merge. A lost race deletes only the losing group. While an identity change is pending, `conversation.send` with that same operation id returns `identity_change_pending` and does not send. `contact.trust.accept_change` records the acceptance and does not send; the client sends again with a new operation id. `conversation.security` reports the group's phase, epoch, and members.
+Direct messages. The first send to a peer establishes one MLS group and fans the Welcome only after the orderer's merge. A lost race deletes only the losing group. While an identity change is pending, `conversation.send` with that same operation id returns `identity_change_pending` and does not send. `contact.trust.accept_change` records the acceptance and does not send; the client sends again with a new operation id. `conversation.security` reports the group's phase, epoch, and members. A sibling device that holds a Welcome from a peer its primary has not yet accepted reports `{state: awaiting_primary_consent, peer, parked, epoch: 0, members: []}`; when the primary's consent arrives through own-device sync the parked Welcomes are replayed at once and the state becomes `ok`. `account.status` carries `welcomes_parked{parked, cap, dropped}`; `dropped` counts Welcomes refused at the 100-row cap. The event `conversation.welcome_state` has body `{state: awaiting_primary_consent|joined|cap_reached, peer?, parked, cap, dropped?}`.
 
 ## 1. Methods
 

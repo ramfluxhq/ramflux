@@ -9,6 +9,13 @@
 
 #[path = "conversation_security_membership.rs"]
 mod membership;
+#[path = "conversation_security_parked.rs"]
+mod parked;
+pub(crate) use parked::parked_summary;
+use parked::{
+    AWAITING_PRIMARY_CONSENT, WELCOME_DROPPED_KEY, emit_welcome_state, note_stranger_overflow,
+    parked_for_peer, parked_rows, peer_of,
+};
 #[path = "conversation_security_recovery.rs"]
 mod recovery;
 use recovery::local_scope_lost;
@@ -412,6 +419,8 @@ pub(crate) fn store_event(
 pub(crate) fn event_kind(state_kind: &str) -> Option<(&'static str, &str)> {
     if let Some(id) = state_kind.strip_prefix("mls-event/identity-changed/") {
         Some(("contact.identity_changed", id))
+    } else if let Some(id) = state_kind.strip_prefix("mls-event/welcome-state/") {
+        Some(("conversation.welcome_state", id))
     } else {
         state_kind
             .strip_prefix("mls-event/devices-changed/")
@@ -621,8 +630,9 @@ fn note_stranger_welcome_client(
     if db.load_actor_state::<StrangerWelcome>(&key)?.is_some() {
         return Ok(());
     }
-    if admit_stranger(db.actor_state_keys(STRANGER_PREFIX)?.len()).is_err() {
-        return Ok(());
+    let stored = db.actor_state_keys(STRANGER_PREFIX)?.len();
+    if admit_stranger(stored).is_err() {
+        return note_stranger_overflow(client, stored);
     }
     db.persist_actor_state(
         &key,
@@ -633,6 +643,9 @@ fn note_stranger_welcome_client(
             expires_at: later(now_u64(), STRANGER_TTL),
         },
     )?;
+    if !from_own && let Some(peer) = peer_of(&client.own_account_anchor()?, peers) {
+        emit_welcome_state(client, AWAITING_PRIMARY_CONSENT, peer, stored.saturating_add(1))?;
+    }
     Ok(())
 }
 
@@ -827,6 +840,11 @@ pub(crate) fn accept_stranger_welcome(
         .map_err(|_| SdkError::LocalBus("stored welcome is not base64url".into()))?;
     join_welcome(client, &welcome, row.from_own, &row.peers)?;
     client.account_db()?.remove_actor_state(&key)?;
+    if !row.from_own
+        && let Some(peer) = peer_of(&client.own_account_anchor()?, &row.peers)
+    {
+        emit_welcome_state(client, "joined", peer, parked_rows(client)?.len())?;
+    }
     Ok(())
 }
 
@@ -1490,6 +1508,18 @@ pub(crate) fn view(client: &RamfluxClient, request: &LocalBusFrame) -> Result<Va
     } else {
         (0, Vec::new(), "pending")
     };
+    if state.is_none() && parked_for_peer(client, &own, &anchor)? {
+        let mut body = security_view(&ViewInput {
+            phase: AWAITING_PRIMARY_CONSENT,
+            reason: None,
+            epoch: 0,
+            members: &[],
+            fork_at: None,
+        });
+        body["peer"] = json!(anchor);
+        body["parked"] = json!(parked_rows(client)?.len());
+        return Ok(body);
+    }
     let fork = fork_at(client, &scope)?;
     let reason_str = reason.as_deref().or(if phase == "pending" { Some("creating") } else { None });
     Ok(security_view(&ViewInput {
@@ -1796,7 +1826,9 @@ fn drain_pin_sync(account: &mut LocalBusAccountState) -> Result<(), SdkError> {
     Ok(())
 }
 
-fn drain_admitted_strangers(client: &RamfluxClient) -> Result<(), SdkError> {
+/// Replay parked Welcomes whose peer is now accepted. Called on unlock, on MLS prepare, and
+/// the moment a sibling's consent lands through own-device sync.
+pub(crate) fn replay_admitted_strangers(client: &RamfluxClient) -> Result<(), SdkError> {
     let automatic = client.contact_request_policy()?.as_str() == "auto_accept";
     let own = client.own_account_anchor()?;
     let db = client.account_db()?;
@@ -1825,6 +1857,9 @@ fn drain_admitted_strangers(client: &RamfluxClient) -> Result<(), SdkError> {
         }
         note_error(accept_stranger_welcome(client, suffix), "mls stranger welcome");
     }
+    if db.actor_state_keys(STRANGER_PREFIX)?.len() < STRANGER_CAP {
+        db.remove_actor_state(WELCOME_DROPPED_KEY)?;
+    }
     Ok(())
 }
 
@@ -1835,7 +1870,7 @@ pub(crate) async fn on_unlock(account: &mut LocalBusAccountState) -> Result<(), 
     if account.native_setup.is_some() && account.connection_work.is_none() {
         return Ok(());
     }
-    drain_admitted_strangers(&account.client)?;
+    replay_admitted_strangers(&account.client)?;
     let mut engine = match account.session_client().await {
         Ok(engine) => engine,
         Err(error) if order::is_not_yet_available(&error) => return Ok(()),
