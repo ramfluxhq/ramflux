@@ -680,11 +680,20 @@ fn handle_dm_order_peer(
         Ok(response) => ramflux_transport::write_mesh_json_response(stream, "200 OK", &response),
         Err(error) => {
             tracing::debug!(%error, "dm_order peer call refused");
-            ramflux_transport::write_mesh_text_response(
-                stream,
-                "403 Forbidden",
-                "federation request authentication failed",
-            )
+            match error {
+                ramflux_node_core::NodeCoreError::Capacity { resource } => {
+                    ramflux_transport::write_mesh_json_response(
+                        stream,
+                        "429 Too Many Requests",
+                        &serde_json::json!({"error":"capacity","reason_code":"capacity","resource":resource}),
+                    )
+                }
+                _ => ramflux_transport::write_mesh_text_response(
+                    stream,
+                    "403 Forbidden",
+                    "federation request authentication failed",
+                ),
+            }
         }
     }
     .map_err(|error| mesh_transport_error(&error))

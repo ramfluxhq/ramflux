@@ -3,11 +3,13 @@
 
 //! The one node-to-node call of the MLS DM track (MLS-SPEC 3.2): a `dm_order` operation moves
 //! from the home of the submitting device to the home of the orderer and the reply comes back in
-//! the same call. The call is signed with the sending node's federation key and travels over the
-//! mTLS mesh between federation services, like the migration hop. The orderer accepts it from any
-//! pinned peer (no origin-is-home check, M2) and keeps no replay window: a replayed `submit`
-//! fails the exact-epoch compare-and-swap or the fresh group id check, `since` and `status` only
-//! read.
+//! the same call. The call is an anonymous-TLS request: the sender verifies the receiver by its
+//! pinned CA and presents no client certificate, because the peer may not have pinned the sender
+//! yet. The orderer authenticates the call by the source node's Ed25519 signature over the
+//! canonical `DmOrder` object under the `FEDERATION_DM_ORDER_V1` domain; an unknown source is
+//! pinned on first use under the shared inbound budgets, and the call is refused after 600 s.
+//! The orderer keeps no replay window: a replayed `submit` fails the exact-epoch compare-and-swap
+//! or the fresh group id check, `since` and `status` only read.
 use crate::{
     FederationDiscoverySurface, RouterMeshClient, SharedFederationTrustState,
     inbound_trust::{self, SignedPeerCall},
@@ -103,7 +105,8 @@ impl SignedPeerCall for FederatedDmOrderRequest {
         &self.source_node_id
     }
     fn precheck(&self, local: &str, now: u64) -> Result<(), NodeCoreError> {
-        if self.target_node_id != local
+        if self.version != FEDERATED_DM_ORDER_VERSION
+            || self.target_node_id != local
             || self.source_node_id == local
             || !peer_pin::node_id_ok(&self.source_node_id)
             || self.request_id.is_empty()
@@ -115,7 +118,7 @@ impl SignedPeerCall for FederatedDmOrderRequest {
         {
             return Err(refused("dm_order call rejected"));
         }
-        Ok(())
+        inbound_trust::check_signed_fields(&self.signed, &self.source_node_id)
     }
     fn verify(&self, key: &str) -> Result<(), NodeCoreError> {
         ramflux_node_core::verify_federated_dm_order(self, key)

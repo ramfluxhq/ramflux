@@ -111,7 +111,6 @@ fn precheck(
 ) -> Result<(), NodeCoreError> {
     let envelope = &request.envelope;
     let created = u64::try_from(envelope.created_at).map_err(|_| refused())?;
-    let signature = &request.signed.signature;
     if request.target_node_id != local
         || !peer_pin::node_id_ok(&request.source_node_id)
         || request.source_node_id == local
@@ -120,16 +119,37 @@ fn precheck(
         || envelope.ttl > 604_800
         || created > now.saturating_add(60)
         || created.saturating_add(u64::from(envelope.ttl)) <= now
-        || request.signed.signing_key_id != format!("{}#federation", request.source_node_id)
-        || request.signed.signature_alg != ramflux_protocol::SignatureAlg::Ed25519
-        || signature.len() > 128
-        || ramflux_protocol::decode_base64url(signature).map_err(|_| refused())?.len() != 64
         || serde_json::to_vec(request).map_err(|_| refused())?.len()
             > crate::mesh_auth::ENVELOPE_BODY_LIMIT
     {
         return Err(refused());
     }
+    check_signed_fields(&request.signed, &request.source_node_id)
+}
+
+/// The signature policy every node-signed peer call shares before any lookup: the key id is the
+/// source's `#federation` key, the algorithm is Ed25519 and the signature is 64 bytes.
+pub(crate) fn check_signed_fields(
+    signed: &ramflux_protocol::SignedFields,
+    source_node_id: &str,
+) -> Result<(), NodeCoreError> {
+    let signature = &signed.signature;
+    if signed.signing_key_id != format!("{source_node_id}#federation")
+        || signed.signature_alg != ramflux_protocol::SignatureAlg::Ed25519
+        || signature.len() > 128
+        || ramflux_protocol::decode_base64url(signature).map_err(|_| refused())?.len() != 64
+    {
+        return Err(refused());
+    }
     Ok(())
+}
+
+/// Keeps capacity refusals distinct (they answer 429); every other failure is the generic refusal.
+fn keep_capacity(error: NodeCoreError) -> NodeCoreError {
+    match error {
+        NodeCoreError::Capacity { .. } => error,
+        _ => refused(),
+    }
 }
 
 /// Pinned sources never enter discovery or change their capability snapshot.
@@ -144,7 +164,7 @@ pub(crate) fn authenticate<R: SignedPeerCall>(
     let now = crate::now_unix_seconds()?;
     request.precheck(&local.node_id, now)?;
     crate::node_directory::sanction::release_revoked_pin(request.source_node_id(), state, store)
-        .map_err(|_| refused())?;
+        .map_err(keep_capacity)?;
     let snapshot = state.snapshot()?;
     let pinned_key = snapshot.pinned_node_public_key(request.source_node_id());
     crate::node_directory::sanction::check_peer(
@@ -156,7 +176,7 @@ pub(crate) fn authenticate<R: SignedPeerCall>(
     if pinned(request, &snapshot, now)? {
         return Ok(());
     }
-    snapshot.admit_inbound_peer_pin(request.source_node_id(), now).map_err(|_| refused())?;
+    snapshot.admit_inbound_peer_pin(request.source_node_id(), now).map_err(keep_capacity)?;
     let node = candidate(request.source_node_id(), now)?;
     // Wait on the same node's work within this request's deadline, without another charge.
     let _owner = node.claim(deadline)?;
@@ -173,7 +193,7 @@ pub(crate) fn authenticate<R: SignedPeerCall>(
         LocalNode { node_id: local.node_id.clone(), capabilities: local.node_capabilities.clone() };
     let context = Bootstrap { request, state, store, local: &local, ip, deadline, now };
     let result = context.authenticate_candidate(&mut candidate);
-    result.map_err(|_| refused())
+    result.map_err(keep_capacity)
 }
 
 fn pinned<R: SignedPeerCall>(
