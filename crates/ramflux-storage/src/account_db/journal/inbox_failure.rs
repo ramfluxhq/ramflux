@@ -205,9 +205,7 @@ impl AccountDb {
             "SELECT envelope_key FROM runtime_inbox_retry \
              WHERE next_at<=?1 ORDER BY created_at,envelope_key LIMIT 64",
         )?;
-        Ok(query
-            .query_map(params![at], |row| row.get(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?)
+        Ok(query.query_map(params![at], |row| row.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?)
     }
     /// Reads a bounded due retry page.
     /// # Errors
