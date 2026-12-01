@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Span Brain
 //! Sequential bounded event application with write-ahead output and durable cursor recovery.
 use crate::checkpoint::Pending;
+use crate::loop_guard::{AuthorKind, Verdict};
 use crate::{
     AgentBus, Checkpoint, CheckpointStore, Config, ConversationInput, EngineEvent, EngineInput,
     EngineProvider, Error, InboundDisposition, Intent, Result, participant,
@@ -22,6 +23,13 @@ pub struct AgentHost<E> {
     pub(crate) held_owner: Vec<crate::runner_retry::HeldOwner>,
     /// Events that arrived while a submit retry still owns an earlier bus sequence.
     deferred_events: VecDeque<LocalBusFrame>,
+    loop_guard: crate::loop_guard::LoopGuard,
+}
+struct GroupInbound<'a> {
+    conversation_id: &'a str,
+    message_id: &'a str,
+    own_anchor: &'a str,
+    now_ms: u64,
 }
 struct IntentDelivery<'a> {
     conversation_id: &'a str,
@@ -75,6 +83,7 @@ impl<E: EngineProvider> AgentHost<E> {
             state,
             held_owner: Vec::new(),
             deferred_events: VecDeque::new(),
+            loop_guard: crate::loop_guard::LoopGuard::default(),
         })
     }
     pub(crate) fn save_state(&mut self) -> Result<()> {
@@ -319,6 +328,14 @@ impl<E: EngineProvider> AgentHost<E> {
                 crate::bridge::map_in::reply_author(&message),
                 &anchor,
             ) {
+                // Not for this agent, but a human message still ends agent chains.
+                if participant::author_kind(bus, &message).await? == AuthorKind::Human {
+                    self.loop_guard.human_message(conversation_id);
+                }
+                return Ok(());
+            }
+            let inbound = GroupInbound { conversation_id, message_id, own_anchor: &anchor, now_ms };
+            if !self.group_loop_admit(bus, &message, &inbound).await? {
                 return Ok(());
             }
         }
@@ -364,6 +381,48 @@ impl<E: EngineProvider> AgentHost<E> {
         self.handle_engine_events(bus, events, seq, now_ms).await
     }
 
+    /// Self-echo filter and agent-to-agent loop guard for a group message that would be forwarded.
+    async fn group_loop_admit(
+        &mut self,
+        bus: &mut impl AgentBus,
+        message: &serde_json::Value,
+        inbound: &GroupInbound<'_>,
+    ) -> Result<bool> {
+        let author = participant::field(&message["author"], "account_anchor")?;
+        if author == inbound.own_anchor {
+            return Ok(false);
+        }
+        match participant::author_kind(bus, message).await? {
+            AuthorKind::Human => {
+                self.loop_guard.human_message(inbound.conversation_id);
+                Ok(true)
+            }
+            AuthorKind::Unknown => Ok(true),
+            AuthorKind::Agent => {
+                let admission = self.loop_guard.admit(
+                    inbound.conversation_id,
+                    inbound.own_anchor,
+                    author,
+                    inbound.message_id,
+                    inbound.now_ms,
+                );
+                if admission.verdict == Verdict::Forward {
+                    return Ok(true);
+                }
+                eprintln!(
+                    "agent host loop_guard blocked a group forward: reason={} conversation={} own_anchor={} peer_anchor={} hops={} window={}",
+                    admission.verdict.reason(),
+                    inbound.conversation_id,
+                    inbound.own_anchor,
+                    author,
+                    admission.hops,
+                    admission.window,
+                );
+                Ok(false)
+            }
+        }
+    }
+
     async fn set_bridge_facts(
         &mut self,
         bus: &mut impl AgentBus,
@@ -378,7 +437,16 @@ impl<E: EngineProvider> AgentHost<E> {
         let count = self.member_count(bus, conversation).await?;
         let title = conversation["title"].as_str().filter(|title| !title.is_empty());
         let wire_kind = if conversation["group_id"].is_string() { "group" } else { "dm" };
-        let wire_mentioned = if wire_kind == "group" { true } else { mentioned };
+        let wire_mentioned = if wire_kind == "group" {
+            let anchor = participant::self_anchor(bus, &self.state).await?;
+            crate::bridge::map_in::group_forward(
+                mentioned,
+                crate::bridge::map_in::reply_author(message),
+                &anchor,
+            )
+        } else {
+            mentioned
+        };
         let chat = crate::bridge::map_in::chat_body(
             wire_kind,
             conversation_id,

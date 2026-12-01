@@ -9,6 +9,7 @@ mod bus;
 mod checkpoint;
 mod config;
 mod engine;
+mod loop_guard;
 mod message_input;
 mod participant;
 mod provisioning;

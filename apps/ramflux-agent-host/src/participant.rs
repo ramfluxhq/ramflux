@@ -224,6 +224,21 @@ pub(crate) async fn bridge_sender(bus: &mut impl AgentBus, message: &Value) -> R
     )
 }
 
+/// Directory kind (the SDK-verified AI marker) of the message author.
+pub(crate) async fn author_kind(
+    bus: &mut impl AgentBus,
+    message: &Value,
+) -> Result<crate::loop_guard::AuthorKind> {
+    let root = field(&message["author"], "account_anchor")?;
+    let identity = directory_find(bus, "identity.directory", "identities", |row| {
+        row["contact_identity_commitment"] == root
+    })
+    .await?;
+    Ok(crate::loop_guard::AuthorKind::from_directory(
+        identity.as_ref().and_then(|row| row["kind"].as_str()),
+    ))
+}
+
 pub(crate) async fn sender_display_name(
     bus: &mut impl AgentBus,
     message: &Value,
