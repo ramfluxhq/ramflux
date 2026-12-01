@@ -712,8 +712,23 @@ fn failure_error(failure: &Failure) -> SdkError {
     }
 }
 
-fn status_error(status: reqwest::StatusCode, _body: &[u8]) -> SdkError {
-    SdkError::LocalBus(format!("pairing HTTPS status {status}"))
+fn status_error(status: reqwest::StatusCode, body: &[u8]) -> SdkError {
+    if let Ok(failure) = Failure::from_wire_bytes(body) {
+        return failure_error(&failure);
+    }
+    // The public node surface also has fixed plaintext rejections. Compare exact
+    // bytes and return static codes; never echo untrusted error bodies or HTML.
+    let code = match body {
+        b"tls required" => "pairing_tls_required",
+        b"forwarded client invalid" => "pairing_forwarded_client_invalid",
+        b"request rejected" => "pairing_request_rejected",
+        b"method not allowed" => "pairing_method_not_allowed",
+        b"not found" => "pairing_endpoint_not_found",
+        b"internal server error" => "pairing_node_unavailable",
+        b"too many requests" => "Busy",
+        _ => return SdkError::LocalBus(format!("pairing HTTPS status {status}")),
+    };
+    SdkError::PairingCode(code)
 }
 
 pub(super) fn require_https_origin(origin: &str) -> Result<(), SdkError> {

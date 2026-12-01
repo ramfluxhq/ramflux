@@ -250,11 +250,19 @@ fn bus_error_details(error: &SdkError) -> Option<Box<serde_json::Value>> {
     }
 }
 
-/// Static pairing HTTPS tokens. Other pairing codes keep their existing empty details.
+/// Static pairing transport/input tokens. Other pairing codes keep empty details.
 fn pairing_https_token(code: &str) -> Option<&'static str> {
     Some(match code {
         "UntrustedPeer" => "UntrustedPeer",
         "ResumeRequired" => "ResumeRequired",
+        "credential_input_refused" => "credential_input_refused",
+        "InvalidAccountCode" => "InvalidAccountCode",
+        "pairing_tls_required" => "pairing_tls_required",
+        "pairing_forwarded_client_invalid" => "pairing_forwarded_client_invalid",
+        "pairing_request_rejected" => "pairing_request_rejected",
+        "pairing_method_not_allowed" => "pairing_method_not_allowed",
+        "pairing_endpoint_not_found" => "pairing_endpoint_not_found",
+        "pairing_node_unavailable" => "pairing_node_unavailable",
         _ => return None,
     })
 }

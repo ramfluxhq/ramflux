@@ -54,7 +54,7 @@ pub(super) async fn create(socket: &Path, display_name: &str) -> Result<(), RfEr
     Ok(())
 }
 
-fn read_pin() -> Result<Zeroizing<String>, RfError> {
+pub(super) fn read_pin() -> Result<Zeroizing<String>, RfError> {
     // Six digits plus CRLF, with one extra byte to detect an oversized first line.
     const MAX_PIN_LINE_BYTES: u64 = 9;
     let mut bytes = Zeroizing::new(Vec::new());

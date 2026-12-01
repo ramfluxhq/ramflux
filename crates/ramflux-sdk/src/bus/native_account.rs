@@ -723,9 +723,9 @@ mod pairing_provider_unlock {
             },
         )?;
         let Err(error) = unlock_from_provider(&mut state, "acct", &expected, &Refuse, None) else {
-            return Err("expected VaultUnavailable".into());
+            return Err("expected credential_input_refused".into());
         };
-        assert!(matches!(error, SdkError::PairingCode("VaultUnavailable")));
+        assert!(matches!(error, SdkError::PairingCode("credential_input_refused")));
         Ok(())
     }
 }

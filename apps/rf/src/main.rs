@@ -26,6 +26,9 @@ pub(crate) enum RfError {
     #[cfg(unix)]
     #[error("Pairing command did not complete.")]
     PairingExit { code: i32 },
+    #[cfg(unix)]
+    #[error("{0}")]
+    PairingMessage(&'static str),
     #[cfg(not(unix))]
     #[error("{command} is unsupported on this platform.")]
     UnsupportedPlatform { command: &'static str },
