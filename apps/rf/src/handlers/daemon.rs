@@ -70,7 +70,8 @@ pub(crate) async fn handle_daemon(socket: PathBuf, command: DaemonCommand) -> Re
                 config.builtin_nodes = serde_json::from_slice(&std::fs::read(path)?)?;
             }
             // The process exits explicitly: lingering blocking work must not keep it alive.
-            let code = match ramflux_sdk::serve_local_bus(config).await {
+            let stop = crate::signals::install()?;
+            let code = match ramflux_sdk::serve_local_bus_until(config, stop).await {
                 Ok(()) => 0,
                 Err(error) => {
                     eprintln!("{error}");

@@ -194,7 +194,7 @@ pub(super) fn lagged(
         "stream.lagged",
         serde_json::json!({"last_delivered_seq":seq}),
     );
-    let _ = outbound.try_send(frame);
+    outbound.signal_lag(frame);
 }
 
 /// Terminal subscription notice after its authenticated access was revoked.

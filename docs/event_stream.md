@@ -51,9 +51,35 @@ On refusal, reload the account's read models and subscribe from the returned
 head, retaining subsequent events while reconciling the snapshot. The ordinary
 read-model/snapshot APIs and the subscription cursor must both participate in
 this reconciliation; an old cached view alone cannot fill a journal gap.
-A slow client receives `stream.lagged` with `last_delivered_seq`, `dropped_frame_id` and `dropped_topic` and reconnects
+A client whose daemon-side queue overflows receives `stream.lagged` with `last_delivered_seq`, `dropped_frame_id` and `dropped_topic` and reconnects
 from that cursor. Replay is bounded and the account writer never waits for a
 slow subscriber. Account lock or daemon stop closes the stream.
+
+## Slow consumers and connection close
+
+A slow consumer is handled in two distinct ways:
+
+1. **Queue overflow (lag notice).** `stream.lagged` is sent only when the daemon-side
+   per-connection outbound queue (64 frames) nearly fills while the socket still accepts writes.
+   The daemon then queues one final `stream.lagged` frame for the overflowing subscription
+   (existing frame shape; no new reason value) and drops that subscription. The notice keeps FIFO
+   order: it arrives after every frame the subscription already delivered.
+2. **Blocked socket (write deadline).** Each socket write has a 10 second deadline, extended to
+   60 seconds once a subscription on the connection has lagged. A client that stops reading
+   altogether blocks the socket before the queue can overflow, so no lag frame can be delivered:
+   after the deadline the daemon closes the whole connection and the client reads EOF ("local
+   bus closed") without a `stream.lagged` frame, possibly after draining frames already in the
+   socket buffer. The daemon keeps running and accepts a new connection.
+
+Clients must treat EOF as "reconnect, then resubscribe from the last applied cursor (or take a
+new snapshot)". EOF is never an account lock: a lock arrives as an explicit app-lock frame.
+Do not rely on receiving `stream.lagged` before EOF.
+
+Every close is logged once at target `ramflux_sdk::bus` with `connection_id`, a typed `reason`
+and `queued` (frames still queued): `peer_eof`, `write_timeout`, `write_error`,
+`outbound_closed`, `connection_error` or `shutdown`. Every connection still open when the daemon
+shuts down logs exactly one line with reason `shutdown`. A `stream.lagged` that cannot be queued is
+logged with reason `outbound_full` or `outbound_closed`. No payloads or secrets are logged.
 
 ## Bounded journal pages
 

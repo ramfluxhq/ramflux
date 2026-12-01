@@ -295,6 +295,33 @@ impl LocalBusOutbound {
         }
     }
 
+    /// Frames currently queued for the socket writer.
+    pub fn queued(&self) -> usize {
+        match &self.channel {
+            Channel::Plain(sender) => sender.max_capacity().saturating_sub(sender.capacity()),
+            Channel::Tagged(sender) => sender.max_capacity().saturating_sub(sender.capacity()),
+        }
+    }
+
+    /// Queue the final `stream.lagged` frame of an overflowing subscription. FIFO order is kept
+    /// on purpose: the notice is the last frame of that subscription, after everything it
+    /// delivered. A frame that cannot be queued is logged, never dropped silently.
+    pub fn signal_lag(&self, frame: LocalBusFrame) {
+        self.session.mark_lagged();
+        if let Err(error) = self.try_send(frame) {
+            let reason = match *error {
+                mpsc::error::TrySendError::Full(_) => "outbound_full",
+                mpsc::error::TrySendError::Closed(_) => "outbound_closed",
+            };
+            tracing::warn!(
+                target: "ramflux_sdk::bus",
+                reason,
+                queued = self.queued(),
+                "stream.lagged notice could not be queued; the client sees EOF and must resubscribe"
+            );
+        }
+    }
+
     pub fn is_closed(&self) -> bool {
         match &self.channel {
             Channel::Plain(sender) => sender.is_closed(),
@@ -323,6 +350,20 @@ impl LocalBusOutbound {
 }
 
 impl Receiver {
+    /// Frames queued behind the one being written.
+    pub fn queued(&self) -> usize {
+        match self {
+            Self::Tagged(receiver, _, _) => receiver.len(),
+        }
+    }
+
+    /// True once a subscription on this connection was lagged.
+    pub fn lag_signaled(&self) -> bool {
+        match self {
+            Self::Tagged(_, _, session) => session.lag_signaled(),
+        }
+    }
+
     pub async fn recv(&mut self) -> Option<Message> {
         match self {
             Self::Tagged(receiver, changes, session) => loop {

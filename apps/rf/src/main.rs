@@ -9,6 +9,7 @@ mod linux_paths;
 mod logging;
 #[cfg(unix)]
 mod prx;
+mod signals;
 mod utils;
 #[cfg(windows)]
 mod windows_paths;
