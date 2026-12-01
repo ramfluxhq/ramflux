@@ -46,6 +46,9 @@ async fn a_requesters_second_device_reads_the_remote_approval_and_returns_a_task
         // The same-root history carries the task and verified peer device key, never an executable grant.
         super::own::manifests(&f)?;
         sibling.import_own_task_packets(&f.human.own_task_packets("human2-device")?)?;
+        // The import persists the peer's verified manifest as evidence only. A new approval from
+        // that peer needs a head this device has itself just fetched, as its courier would.
+        sibling.persist_observed_identity_directory_now(&super::own::manifest(&f.agent)?)?;
         sibling.accept_task_approval(&packet)?;
         let rows = sibling.task_remote_approvals()?;
         assert_eq!(rows.len(), 1);
