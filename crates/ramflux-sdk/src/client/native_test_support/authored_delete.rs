@@ -61,6 +61,7 @@ async fn pair() -> TestResult<(Fixture, Fixture, String)> {
     target.client.persist_observed_identity_directory_now(&source.manifest)?;
     source.accept_peer(&target)?;
     target.accept_peer(&source)?;
+    super::mls::ensure_dm(&source.client, &target.client, 0)?;
     let conversation = g::dm_scope::derive(
         &source.client.own_account_anchor()?,
         &target.client.own_account_anchor()?,

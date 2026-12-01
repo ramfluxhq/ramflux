@@ -100,6 +100,9 @@ pub(crate) fn engine_capture(
     target: &Fixture,
     nack: bool,
 ) -> TestResult<(GatewaySessionEngine, Captured)> {
+    // This recording wire exercises feature delivery on an established conversation.
+    // It deliberately has no orderer; use the shared real Add/Welcome fixture first.
+    super::mls::ensure_dm(&source.client, &target.client, 0)?;
     let bundle =
         target.client.load_x3dh_private_state(&target.client.owned_device_identity()?)?.bundle;
     let captured = Captured::default();
@@ -538,6 +541,7 @@ async fn durable_edit_retry() -> TestResult {
     for peer in [&first, &second] {
         peer.client.establish_friend_link("durable-source", &own, &remote)?;
     }
+    super::mls::ensure_dm_cohort(&source.client, &[&first.client, &second.client])?;
     let conversation = g::dm_scope::derive(&own, &remote)?;
     let (target, recipients) =
         Box::pin(seed_durable_edit(&mut source, &mut first, &mut second, &conversation))

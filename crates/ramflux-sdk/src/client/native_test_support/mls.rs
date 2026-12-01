@@ -240,6 +240,81 @@ fn ensure_own_devices(
     Ok(group_id)
 }
 
+/// Establish all already-enrolled siblings together, or deliver a later real Add to every
+/// existing leaf. Sequential pair setup leaves an earlier sibling behind at an old epoch.
+#[cfg(test)]
+pub(crate) fn ensure_own_cohort(
+    creator: &RamfluxClient,
+    peers: &[&RamfluxClient],
+) -> Result<(), SdkError> {
+    if peers.is_empty() || peers.len() > 8 {
+        return Err(SdkError::LocalBus("test: own cohort requires one to eight siblings".into()));
+    }
+    init_process_crypto()?;
+    let anchor = creator.own_account_anchor()?;
+    let scope = Scope::own(&anchor);
+    let group = ensure_self(creator, &anchor, 0)?;
+    let source = MlsRuntime::open_for(creator, &[])?;
+    let mut existing = Vec::new();
+    let mut joining = Vec::new();
+    let mut packages = Vec::new();
+    let mut devices = std::collections::BTreeSet::from([creator
+        .owned_device_identity()?
+        .storage_key()
+        .to_owned()]);
+    for peer in peers {
+        if peer.own_account_anchor()? != anchor
+            || !devices.insert(peer.owned_device_identity()?.storage_key().to_owned())
+        {
+            return Err(SdkError::LocalBus(
+                "test: own cohort requires distinct own devices".into(),
+            ));
+        }
+        let runtime = MlsRuntime::open_for(peer, &[])?;
+        match live_group(peer, &scope)? {
+            Some(id) if id == group => {
+                if runtime.mls().status(&group)?.epoch != source.mls().status(&group)?.epoch {
+                    return Err(SdkError::LocalBus(
+                        "test: existing own cohort epochs differ".into(),
+                    ));
+                }
+                existing.push(runtime);
+            }
+            None => {
+                packages.push(
+                    runtime
+                        .mls()
+                        .key_package(GroupKind::Own, false)?
+                        .commit_plain()
+                        .map_err(kv_error)?
+                        .bytes,
+                );
+                joining.push(runtime);
+            }
+            _ => return Err(SdkError::LocalBus("test: own cohort groups differ".into())),
+        }
+    }
+    if joining.is_empty() {
+        return Ok(());
+    }
+    let added = source.mls().add(&group, &packages)?.commit_plain().map_err(kv_error)?;
+    source.mls().merge_own(&group)?.commit_plain().map_err(kv_error)?;
+    for peer in &existing {
+        let received = peer.mls().receive(&added.commit)?.commit_plain().map_err(kv_error)?;
+        if !matches!(received, ramflux_mls::ReceivedMessage::Commit { .. }) {
+            return Err(SdkError::LocalBus("test: own cohort did not apply its Add".into()));
+        }
+    }
+    for peer in &joining {
+        join_welcome(peer.mls(), &added.welcome, &ExpectedPrincipals::own(&anchor))?;
+        record(peer, &scope, &group, 0)?;
+    }
+    for peer in existing.iter().chain(&joining) {
+        sync_generation(source.mls(), peer.mls(), &group)?;
+    }
+    Ok(())
+}
+
 fn join_dm_member(
     creator: &RamfluxClient,
     joiner: &RamfluxClient,

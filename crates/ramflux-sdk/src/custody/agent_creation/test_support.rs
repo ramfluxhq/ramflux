@@ -20,7 +20,6 @@ use crate::bus::dispatch::surface_transport::fixture::RecordingGateway;
 use crate::bus::own_device_copy;
 use crate::bus::state::LocalBusAccountState;
 use crate::client::native_test_support::bus::receive_copy;
-use crate::client::native_test_support::bus::seed_pair;
 use crate::client::native_test_support::people::native_person_keeping_phrase;
 use crate::client::native_test_support::people::{
     install_native_directories, native_person, native_sibling,
@@ -619,9 +618,10 @@ pub(crate) fn transfer_fixture(id: &str) -> TestResult<Transfer> {
     laptop.client.native_bus_fixture.as_mut().ok_or("test: the laptop fixture")?.manifest =
         manifest;
     install_native_directories(&[&phone, &laptop, &new_primary])?;
-    seed_pair(&phone.client, &laptop.client)?;
-    seed_pair(&phone.client, &new_primary.client)?;
-    seed_pair(&laptop.client, &new_primary.client)?;
+    crate::client::native_test_support::mls::ensure_own_cohort(
+        &phone.client,
+        &[&laptop.client, &new_primary.client],
+    )?;
     let master = MasterKey::from_phrase(&RecoveryPhrase::parse(phrase.as_str())?)?;
     Ok(Transfer { pair: Pair { phone, laptop }, new_primary, master, third: None })
 }
@@ -664,7 +664,10 @@ pub(crate) fn transfer_fixture_two(id: &str) -> TestResult<Transfer> {
             manifest.clone();
     }
     install_native_directories(&[&t.pair.phone, &t.pair.laptop, &t.new_primary, &third])?;
-    seed_pair(&t.pair.laptop.client, &third.client)?;
+    crate::client::native_test_support::mls::ensure_own_cohort(
+        &t.pair.phone.client,
+        &[&t.pair.laptop.client, &t.new_primary.client, &third.client],
+    )?;
     t.third = Some(third);
     Ok(t)
 }
