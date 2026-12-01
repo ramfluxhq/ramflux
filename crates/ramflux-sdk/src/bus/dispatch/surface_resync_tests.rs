@@ -190,7 +190,8 @@ impl Group {
         ));
         assert_eq!(
             super::super::surface::request_resync(peer, &reference).await?["submitted_devices"],
-            1
+            2,
+            "the author owns two enrolled terminals and a resync request reaches each of them"
         );
         let result = sent
             .lock()
