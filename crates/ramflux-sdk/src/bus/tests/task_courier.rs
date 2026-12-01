@@ -256,7 +256,7 @@ fn forward(account: &LocalBusAccountState, key: &str, carrier: &Carrier) -> Case
 }
 
 pub(super) fn runtime(
-    mut account: LocalBusAccountState,
+    account: LocalBusAccountState,
     root: &Path,
 ) -> (
     AccountRuntime,
@@ -264,7 +264,6 @@ pub(super) fn runtime(
     watch::Sender<bool>,
     mpsc::UnboundedReceiver<CourierEvent>,
 ) {
-    account.test_task_deliveries_applied = Some(Arc::new(tokio::sync::Semaphore::new(0)));
     let (sender, receiver) = mpsc::channel(64);
     let (stop, shutdown) = watch::channel(false);
     let (events, mut batches) = mpsc::channel::<EventBatch>(64);
@@ -580,12 +579,13 @@ async fn r6_real_preparation_charges_only_the_stalled_item_and_keeps_healthy_att
         let root = fixture.root.clone();
         let gateway = fixture.gateway.clone();
         let (mut actor, _sender, stop, mut events) = runtime(fixture.source, &root.join("source"));
-        let deliveries_applied = actor
+        let (delivery_committed, mut deliveries_applied) = mpsc::channel(16);
+        actor
             .state
             .accounts
-            .get("sender")
-            .and_then(|account| account.test_task_deliveries_applied.clone())
-            .ok_or("delivery completion barrier")?;
+            .get_mut("sender")
+            .ok_or("delivery completion barrier")?
+            .test_task_deliveries_applied = Some(delivery_committed);
         // Use the default five-second deadline on the real manifest-fetch path.
         if let Some(courier) = actor.courier.take() {
             courier.stop().await;
@@ -637,11 +637,19 @@ async fn r6_real_preparation_charges_only_the_stalled_item_and_keeps_healthy_att
                     .is_some_and(|index| index == 2),
                 "healthy results must be returned before the stalled deadline: {rows:?}"
             );
-            // Preparation observation precedes delivery; wait for the writer-owned commit event.
-            let _applied = tokio::time::timeout(
-                Duration::from_secs(15),
-                deliveries_applied.acquire_many_owned(3),
-            )
+            // Repeated stalled outcomes cannot stand in for either healthy item's commit.
+            tokio::time::timeout(Duration::from_secs(15), async {
+                let mut pending = BTreeSet::from([
+                    "task/ack/000-stalled".to_owned(),
+                    "task/ack/100-healthy".to_owned(),
+                    "task/forward/healthy".to_owned(),
+                ]);
+                while !pending.is_empty() {
+                    let key = deliveries_applied.recv().await.ok_or("delivery observer closed")?;
+                    pending.remove(&key);
+                }
+                Ok::<_, Box<dyn std::error::Error>>(())
+            })
             .await
             .expect("courier delivery-commit hang guard expired")?;
             stop.send(true)?;

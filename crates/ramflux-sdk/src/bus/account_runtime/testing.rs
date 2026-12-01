@@ -217,7 +217,10 @@ impl AccountSessionHarness {
                 })
                 .await
                 .map_err(|_| {
-                    SdkError::GatewaySessionRejected("fixture initial catch-up deadline".into())
+                    SdkError::GatewaySessionRejected(format!(
+                        "fixture initial catch-up deadline: {:?}",
+                        handle.snapshot()
+                    ))
                 })
             })
             .await?;

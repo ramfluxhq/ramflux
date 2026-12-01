@@ -94,7 +94,7 @@ pub(crate) struct LocalBusAccountState {
     #[cfg(test)]
     pub(crate) test_pre_send_hold: Option<ramflux_storage::PreSendObjectHold>,
     #[cfg(test)]
-    pub(crate) test_task_deliveries_applied: Option<std::sync::Arc<tokio::sync::Semaphore>>,
+    pub(crate) test_task_deliveries_applied: Option<tokio::sync::mpsc::Sender<String>>,
     /// Per-account relay QUIC connection pool (T24-A2), shared via `Arc`. Lazily built on first
     /// relay transfer and then owned by the account for its whole lifetime; each relay request
     /// takes only an `Arc::clone` (never moving the instance out), so a cancelled or failing

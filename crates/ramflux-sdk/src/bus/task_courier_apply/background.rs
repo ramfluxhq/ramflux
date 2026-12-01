@@ -138,7 +138,7 @@ async fn pass(
             if applied.is_ok()
                 && let Some(completed) = &account.test_task_deliveries_applied
             {
-                completed.add_permits(1);
+                let _ = completed.try_send(failure_item.key.clone());
             }
             applied
         })
@@ -191,7 +191,7 @@ fn prepare(
             charge(account, &item, reason)?;
             #[cfg(test)]
             if let Some(completed) = &account.test_task_deliveries_applied {
-                completed.add_permits(1);
+                let _ = completed.try_send(item.key.clone());
             }
             return Ok(None);
         }

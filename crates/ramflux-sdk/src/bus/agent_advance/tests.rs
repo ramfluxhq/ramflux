@@ -218,6 +218,7 @@ async fn advance_checks_the_home_node_capability_and_never_the_default_node() ->
                 "the request stays authorized"
             );
             assert!(!setup.store.account_committed(&setup.account_id)?, "nothing is committed");
+            supervisor.shutdown().await?;
             Ok::<(), Box<dyn std::error::Error>>(())
         })
         .await

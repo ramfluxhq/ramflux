@@ -422,34 +422,69 @@ fn revoke_sibling(f: &mut Fixture) -> TestResult {
 #[tokio::test]
 async fn a_single_active_device_sends_without_any_copy_state_writes_or_manifest_fetch() -> TestResult
 {
-    let mut f = Fixture::new("own-copy-no-siblings").await?;
-    revoke_sibling(&mut f)?;
-    let before = f.source.client.account_db()?.actor_state_usage("own-device/")?;
+    let root = runtime_tests::root("own-copy-no-siblings");
+    let mut source = runtime_tests::account(
+        &root.join("source"),
+        "sender",
+        None,
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    )?;
+    // Start with one active own device; revocation would introduce an unrelated MLS Remove.
+    let mut peer = Box::pin(super::dm_tests::peer_fixture(&root, &mut source)).await?;
+    assert_eq!(
+        super::fixture::manifest(&source.client)?.devices.len(),
+        1,
+        "the no-copy fixture has never enrolled an own sibling"
+    );
+    let before = source.client.account_db()?.actor_state_usage("own-device/")?;
     let gateway = super::fixture::RecordingGateway::new(Arc::default());
     let own = Arc::clone(&gateway.own);
-    let mut engine = GatewaySessionEngine::with_test_transport(f.config.clone(), Box::new(gateway));
+    let mut engine =
+        GatewaySessionEngine::with_test_transport(peer.config.clone(), Box::new(gateway));
     for id in ["single-one", "single-two"] {
-        f.source
+        source
             .client
             .send_plaintext_direct_message_via_gateway(
                 &mut engine,
-                f.message(id)?,
+                GatewayDirectMessage {
+                    conversation_id: super::dm_tests::conversation(&source.client)?,
+                    message_id: id.into(),
+                    envelope_id: format!("env-{id}"),
+                    source_principal_id: "sender".into(),
+                    sender_id: "device-sender".into(),
+                    recipient_device_id: Some("device-peer-one".into()),
+                    recipient_principal_commitment: Some(
+                        peer.peers.first().ok_or("peer")?.client.own_account_anchor()?,
+                    ),
+                    target_delivery_id: peer
+                        .peers
+                        .first()
+                        .ok_or("peer")?
+                        .client
+                        .owned_device_identity()?
+                        .storage_key()
+                        .into(),
+                    encrypted_body: Vec::new(),
+                    created_at: now_unix_timestamp(),
+                    ttl: 300,
+                },
                 b"single device",
             )
             .await?;
     }
-    f.source.install_test_session(engine);
-    assert_eq!(f.source.client.account_db()?.actor_state_usage("own-device/")?, before);
-    assert!(f.source.client.account_db()?.client_record("message", "single-one")?.is_none());
-    assert_eq!(f.source.client.account_db()?.actor_state_usage("own-device/send/")?.0, 0);
-    f.directory.abort();
-    let _ = (&mut f.directory).await;
+    source.install_test_session(engine);
+    assert_eq!(source.client.account_db()?.actor_state_usage("own-device/")?, before);
+    assert!(source.client.account_db()?.client_record("message", "single-one")?.is_none());
+    assert_eq!(source.client.account_db()?.actor_state_usage("own-device/send/")?.0, 0);
+    peer.directory.abort();
+    let _ = (&mut peer.directory).await;
     assert_eq!(
-        usize::from(crate::bus::couriers::authored_history::drive_once(&mut f.source).await?),
+        usize::from(crate::bus::couriers::authored_history::drive_once(&mut source).await?),
         0
     );
     assert_eq!(own.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len(), 0);
-    f.cleanup();
+    drop(source);
+    drop(peer);
     Ok(())
 }
 #[tokio::test]

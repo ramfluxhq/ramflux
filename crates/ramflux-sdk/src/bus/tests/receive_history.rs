@@ -35,6 +35,7 @@ async fn case() -> Case {
         gateway.manifest_hold = Some((root, Arc::clone(&hold)));
     }
     let gateway = Arc::clone(&fixture.gateway);
+    let diagnostic = fixture.source.client.account_db()?.open_reader()?;
     let started = Box::pin(start(fixture)).await?;
     tokio::time::timeout(Duration::from_secs(10), hold.entered.notified())
         .await
@@ -51,7 +52,18 @@ async fn case() -> Case {
         }
     })
     .await
-    .map_err(|_| "generated history entry not acknowledged")??;
+    .map_err(|_| {
+        let codes = diagnostic
+            .journal_bounds()
+            .and_then(|bounds| diagnostic.journal_after(bounds.head_seq.saturating_sub(16), 16))
+            .map(|events| {
+                events
+                    .into_iter()
+                    .map(|event| (event.topic, event.body.get("error_code").cloned()))
+                    .collect::<Vec<_>>()
+            });
+        format!("generated history entry not acknowledged; recent receive codes: {codes:?}")
+    })??;
     let response = started
         .actor
         .request(command(

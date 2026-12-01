@@ -181,16 +181,7 @@ async fn prepare_case(
     let gateway = std::sync::Arc::clone(&fixture.gateway);
     let started = Box::pin(start(fixture)).await?;
     let handle = started.actor.connection_for_test().ok_or("connection handle")?;
-    let initial = initial_frame(&mut io, &gateway).await?;
-    assert!(
-        matches!(initial, GatewayClientFrame::Resume { resume } if resume.after_inbox_seq == 0)
-    );
-    send(&io, &GatewayServerFrame::Resume { entries: Vec::new() })?;
-    wait_for(
-        handle.test_wait_receive(ReceiveTrigger::Connected),
-        "Connected receive completion event",
-    )
-    .await?;
+    initial_connected(&mut io, &gateway, &handle).await?;
     let mut slow = subscribers.then(|| handle.subscribe([FrameKind::Deliver]));
     let (drained_tx, mut drained_rx) = tokio::sync::mpsc::channel(512);
     let draining = subscribers.then(|| {
@@ -450,6 +441,31 @@ async fn next_recovery_resume(
         }
         reply_to_courier(io, gateway, frame)?;
     }
+}
+
+async fn initial_connected(
+    io: &mut crate::bus::connection_manager::tests::SessionIo,
+    gateway: &std::sync::Arc<std::sync::Mutex<super::fixture::Gateway>>,
+    handle: &ConnectionHandle,
+) -> Case {
+    let initial = initial_frame(io, gateway).await?;
+    assert!(
+        matches!(initial, GatewayClientFrame::Resume { resume } if resume.after_inbox_seq == 0)
+    );
+    send(io, &GatewayServerFrame::Resume { entries: Vec::new() })?;
+    // Catch-up verifies that the authoritative inbox is still empty before opening the drain.
+    let verification = initial_frame(io, gateway).await?;
+    assert!(
+        matches!(verification, GatewayClientFrame::Resume { resume } if resume.after_inbox_seq == 0),
+        "the drain-opening probe must preserve the initial authoritative cursor"
+    );
+    send(io, &GatewayServerFrame::Resume { entries: Vec::new() })?;
+    wait_for(
+        handle.test_wait_receive(ReceiveTrigger::Connected),
+        "Connected receive completion event",
+    )
+    .await?;
+    Ok(())
 }
 
 /// Complete only real MLS startup RPCs before inspecting the first receive frame.

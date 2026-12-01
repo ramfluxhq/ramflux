@@ -731,7 +731,11 @@ async fn connected_and_sweep_real() -> Case {
     }
     let within = resume_elapsed.unwrap_or_else(|| live_at.elapsed());
     let in_100 = gateway.lock().map_err(|_| "gateway")?.resumes.len();
-    assert_eq!(in_100, 1, "Connected catch-up Resume within 100ms: {in_100} elapsed={within:?}");
+    // One empty page ends catch-up; a second authoritative page verifies the drain may open.
+    assert_eq!(
+        in_100, 2,
+        "Connected catch-up and drain probe within 100ms: {in_100} elapsed={within:?}"
+    );
     assert!(within <= catch_up, "first Resume measured at {within:?}");
     assert_eq!(
         handle.snapshot().state,
@@ -746,8 +750,8 @@ async fn connected_and_sweep_real() -> Case {
     }
     assert_eq!(
         gateway.lock().map_err(|_| "gateway")?.resumes.len(),
-        1,
-        "exactly one Resume before the virtual 100ms deadline"
+        2,
+        "only catch-up and its drain-opening probe before the virtual 100ms deadline"
     );
     assert_eq!(
         handle.test_context().keepalive_idle(),
@@ -1111,8 +1115,8 @@ async fn reorder_and_gap_case() -> Case {
     pump_anchored(&mut runtime, &handle).await?;
     assert_eq!(
         gateway.lock().map_err(|_| "gateway")?.resumes.len(),
-        1,
-        "no Resume before the sibling arrives"
+        2,
+        "no Resume beyond the completed startup probes before the sibling arrives"
     );
     publish_deliver(&handle, seq1);
     pump_anchored(&mut runtime, &handle).await?;
