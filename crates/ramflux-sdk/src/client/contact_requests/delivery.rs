@@ -38,8 +38,15 @@ pub(super) fn key(intent: &Intent) -> String {
 fn queue(client: &RamfluxClient) -> Result<Vec<Intent>, SdkError> {
     let db = client.account_db()?;
     let now = now_unix_timestamp();
+    let signer = client.signs_contact_consent_locally()?;
     let mut retained = Vec::new();
     for intent in db.list_actor_states::<Intent>(PREFIX)? {
+        if intent.kind != Decision::Request && !signer {
+            // A sibling cannot sign consent (PrimaryRequired); the primary sends it.
+            tracing::warn!("dropping queued contact consent control on a non-signing device");
+            db.remove_actor_state(&key(&intent))?;
+            continue;
+        }
         let closed = if intent.kind == Decision::Request {
             db.contact_request(&intent.peer_root, "outbound")?
                 .is_none_or(|row| row.request_id != intent.request_id || row.state != "pending")
@@ -326,6 +333,22 @@ impl RamfluxClient {
         request: &ContactRequestRecord,
         kind: Decision,
     ) -> Result<(), SdkError> {
+        if !self.signs_contact_consent_locally()? {
+            // Only the primary signs consent. A sibling learns the decision through own-device
+            // sync (`replicate_contact_acceptance` / `apply_own_contact`) and the primary sends
+            // the control, so a sibling queues nothing and clears any deferred reply marker.
+            let mut metadata = super::Metadata::read(request)?;
+            if metadata.needs_reply.take().is_some() {
+                self.account_db()?.update_contact_request_metadata(
+                    &request.contact_identity_commitment,
+                    "inbound",
+                    &request.request_id,
+                    &metadata.bytes()?,
+                )?;
+            }
+            tracing::debug!("contact response not queued: this device is not the consent signer");
+            return Ok(());
+        }
         let own = self.owned_device_identity()?;
         let metadata = super::Metadata::read(request)?;
         let issued_at = now_unix_timestamp();

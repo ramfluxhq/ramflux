@@ -643,6 +643,17 @@ impl BornAccount {
     pub(crate) fn branch_vault_ref(&self) -> &str {
         &self.stored.branch_vault_ref
     }
+    /// Whether this device is the one that signs the account's contact consent: the primary
+    /// device, or the device that hosts a headless agent (the same rule as `contact_signer`).
+    /// A paired sibling is not, so it must never queue a consent control it cannot sign.
+    ///
+    /// # Errors
+    /// Returns an error when the local device id cannot be read.
+    pub(crate) fn signs_contact_consent_locally(&self) -> Result<bool, SdkError> {
+        Ok(self.hosts_agent_locally()?
+            || self.record().body.master_certificate.body.primary_device_ref.device_id
+                == self.local_device_id()?)
+    }
     #[must_use]
     pub(crate) fn primary_vault_ref(&self) -> &str {
         &self.stored.primary_vault_ref
