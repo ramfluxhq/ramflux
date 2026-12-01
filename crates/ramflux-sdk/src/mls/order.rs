@@ -215,6 +215,8 @@ pub enum DmRefusal {
     StorageCapacity,
     /// The node is not the home of the group's orderer anchor.
     NotOrderer,
+    /// The claimed anchor is not homed on the node that signed the call.
+    NotMemberHome,
 }
 
 /// One commit of a `since` answer.

@@ -116,6 +116,12 @@ fn dm_order_inbound(body: &[u8], router: &RouterHandle, now: u64) -> anyhow::Res
     if !owns_group(router, &call.op) {
         return reply(&not_orderer());
     }
+    // A foreign node cannot act for an account homed on this node. The service binds every other
+    // claimed anchor to the node that signed its first call and refuses a different node later.
+    if router.state().homes_anchor(&call.anchor) {
+        tracing::warn!("dm_order call refused: anchor is homed on this node, not the caller");
+        return reply(&DmOrderReply::Refused { code: DmRefusal::NotMemberHome });
+    }
     let caller = DmCaller { anchor: &call.anchor, origin_node: &call.origin_node, local: false };
     let reply_value = router.dm_order().handle(router.store(), &caller, &call.op, now)?;
     log_establish(&call.op, &reply_value, false);

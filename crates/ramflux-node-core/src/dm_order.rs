@@ -207,6 +207,8 @@ pub enum DmRefusal {
     StorageCapacity,
     /// This node is not the home of the group's orderer anchor, so it does not order the group.
     NotOrderer,
+    /// The claimed anchor is not homed on the node that signed the call.
+    NotMemberHome,
 }
 
 /// One commit of a `since` answer.
@@ -473,6 +475,11 @@ fn ordinary(
         if !head.anchors.iter().any(|anchor| anchor == caller.anchor) {
             return Ok(DmWrite::Abort(refused(DmRefusal::NotMember)));
         }
+        match check_home(&head, caller) {
+            Err(code) => return Ok(DmWrite::Abort(refused(code))),
+            Ok(Some(index)) => bind_home(&mut head, index, caller),
+            Ok(None) => {}
+        }
         if let Some(replacement) = head.replaced_by {
             return Ok(DmWrite::Abort(DmOrderReply::Replaced { group_id: replacement.to_vec() }));
         }
@@ -547,6 +554,76 @@ fn check_binding(
     }
 }
 
+/// The home check of a foreign caller against the group's recorded anchor homes: `Ok(None)` when
+/// it passes (or the caller is local), `Ok(Some(index))` when the caller's anchor is not yet bound
+/// and its first signed source must be recorded, `Err` when another node is recorded.
+fn check_home(head: &DmHead, caller: &DmCaller<'_>) -> Result<Option<usize>, DmRefusal> {
+    if caller.local {
+        return Ok(None);
+    }
+    let Some(index) = head.anchors.iter().position(|anchor| anchor == caller.anchor) else {
+        return Err(DmRefusal::NotMember);
+    };
+    match head.homes.get(index).map(String::as_str) {
+        Some("") => Ok(Some(index)),
+        Some(home) if home == caller.origin_node => Ok(None),
+        _ => {
+            tracing::warn!("dm_order call refused: anchor is not homed on the calling node");
+            Err(DmRefusal::NotMemberHome)
+        }
+    }
+}
+
+fn bind_home(head: &mut DmHead, index: usize, caller: &DmCaller<'_>) {
+    if let Some(home) = head.homes.get_mut(index) {
+        caller.origin_node.clone_into(home);
+    }
+}
+
+/// Homes of a new head: carried over from the group it replaces, plus the caller's own anchor
+/// bound to the node that signed the call. A local caller binds nothing.
+fn fresh_homes(anchors: &[String], caller: &DmCaller<'_>, old: Option<&DmHead>) -> Vec<String> {
+    anchors
+        .iter()
+        .map(|anchor| {
+            if !caller.local && anchor == caller.anchor {
+                return caller.origin_node.to_owned();
+            }
+            old.and_then(|head| {
+                let index = head.anchors.iter().position(|known| known == anchor)?;
+                head.homes.get(index).cloned()
+            })
+            .unwrap_or_default()
+        })
+        .collect()
+}
+
+/// Record the first signed source of a foreign caller's anchor before a read-only operation, or
+/// return the refusal when another node is recorded.
+fn bind_foreign_home(
+    store: &RouterRedbStore,
+    caller: &DmCaller<'_>,
+    group: &GroupId,
+) -> Result<Option<DmRefusal>, NodeCoreError> {
+    if caller.local {
+        return Ok(None);
+    }
+    store.dm_order_write(|tx| {
+        let Some(mut head) = tx.head(group)? else {
+            return Ok(DmWrite::Abort(None));
+        };
+        match check_home(&head, caller) {
+            Err(code) => Ok(DmWrite::Abort(Some(code))),
+            Ok(None) => Ok(DmWrite::Abort(None)),
+            Ok(Some(index)) => {
+                bind_home(&mut head, index, caller);
+                tx.put_head(group, &head)?;
+                Ok(DmWrite::Commit(None))
+            }
+        }
+    })
+}
+
 fn same_anchors(left: &[String], right: &[String]) -> bool {
     left.len() == right.len() && left.iter().all(|anchor| right.contains(anchor))
 }
@@ -572,6 +649,7 @@ fn establish(
             return Ok(DmWrite::Abort(DmOrderReply::GroupTaken));
         }
         let mut row = DmScopeRow { group_id: group, re_established: Vec::new() };
+        let mut carried: Option<DmHead> = None;
         match (flag, tx.scope(kind, &request.scope_id)?) {
             (DmSubmitFlag::Create, Some(taken)) => {
                 return Ok(DmWrite::Abort(DmOrderReply::ScopeTaken {
@@ -587,6 +665,10 @@ fn establish(
                 if !old.anchors.iter().any(|anchor| anchor == caller.anchor) {
                     return Ok(DmWrite::Abort(refused(DmRefusal::NotMember)));
                 }
+                if let Err(code) = check_home(&old, caller) {
+                    return Ok(DmWrite::Abort(refused(code)));
+                }
+                carried = Some(old.clone());
                 if !same_anchors(&old.anchors, &request.anchors) {
                     return Ok(DmWrite::Abort(refused(DmRefusal::ScopeMismatch)));
                 }
@@ -627,6 +709,7 @@ fn establish(
                 kind,
                 scope_id: request.scope_id.clone(),
                 anchors: request.anchors.clone(),
+                homes: fresh_homes(&request.anchors, caller, carried.as_ref()),
                 epoch: 1,
                 log_seq: 1,
                 replaced_by: None,
@@ -661,6 +744,9 @@ fn since(
     let Some(group) = group_array(&request.group_id) else {
         return Ok(refused(DmRefusal::BadRequest));
     };
+    if let Some(code) = bind_foreign_home(store, caller, &group)? {
+        return Ok(refused(code));
+    }
     store.dm_order_read(|view| {
         let Some(head) = view.head(&group)? else {
             return Ok(refused(DmRefusal::UnknownGroup));
@@ -698,6 +784,14 @@ fn status(
 ) -> Result<DmOrderReply, NodeCoreError> {
     if !scope_ok(&request.scope_id) {
         return Ok(refused(DmRefusal::BadRequest));
+    }
+    let current = store.dm_order_read(|view| {
+        Ok(view.scope(request.kind.byte(), &request.scope_id)?.map(|row| row.group_id))
+    })?;
+    if let Some(group) = current
+        && let Some(code) = bind_foreign_home(store, caller, &group)?
+    {
+        return Ok(refused(code));
     }
     store.dm_order_read(|view| {
         let Some(row) = view.scope(request.kind.byte(), &request.scope_id)? else {

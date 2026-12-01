@@ -50,6 +50,9 @@ pub(crate) struct DmHead {
     pub(crate) kind: u8,
     pub(crate) scope_id: Vec<u8>,
     pub(crate) anchors: Vec<String>,
+    /// Node a foreign anchor was bound to from the signed source of its first call, parallel to
+    /// `anchors`; empty when no foreign node has acted for that anchor yet.
+    pub(crate) homes: Vec<String>,
     pub(crate) epoch: u64,
     pub(crate) log_seq: u64,
     pub(crate) replaced_by: Option<GroupId>,
@@ -126,7 +129,10 @@ impl DmHead {
     fn encode(&self) -> Result<Vec<u8>, NodeCoreError> {
         let mut out = vec![self.kind];
         let scope_len = u16::try_from(self.scope_id.len()).map_err(|_| corrupt())?;
-        if self.scope_id.len() > SCOPE_ID_MAX_BYTES || self.anchors.len() > ANCHORS_MAX {
+        if self.scope_id.len() > SCOPE_ID_MAX_BYTES
+            || self.anchors.len() > ANCHORS_MAX
+            || self.homes.len() != self.anchors.len()
+        {
             return Err(corrupt());
         }
         out.extend_from_slice(&scope_len.to_be_bytes());
@@ -134,6 +140,9 @@ impl DmHead {
         out.push(u8::try_from(self.anchors.len()).map_err(|_| corrupt())?);
         for anchor in &self.anchors {
             put_string(&mut out, anchor)?;
+        }
+        for home in &self.homes {
+            put_string(&mut out, home)?;
         }
         out.extend_from_slice(&self.epoch.to_be_bytes());
         out.extend_from_slice(&self.log_seq.to_be_bytes());
@@ -163,6 +172,10 @@ impl DmHead {
         for _ in 0..count {
             anchors.push(reader.string()?);
         }
+        let mut homes = Vec::with_capacity(count);
+        for _ in 0..count {
+            homes.push(reader.string()?);
+        }
         let epoch = reader.u64()?;
         let log_seq = reader.u64()?;
         let replaced_by = match reader.u8()? {
@@ -171,7 +184,7 @@ impl DmHead {
             _ => return Err(corrupt()),
         };
         reader.finish()?;
-        Ok(Self { kind, scope_id, anchors, epoch, log_seq, replaced_by })
+        Ok(Self { kind, scope_id, anchors, homes, epoch, log_seq, replaced_by })
     }
 }
 
