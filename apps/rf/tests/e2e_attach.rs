@@ -133,6 +133,29 @@ fn import(
     )
 }
 
+/// Observe asynchronous retirement without accepting another CLI failure as pending.
+fn revoke_status(daemon: &Daemon, account: &Account, message: &str) -> e2e::Result<Value> {
+    let args = ["object", "revoke", "--account", &account.id, "--message", message];
+    let output = rf_output_with_timeout(&daemon.socket, &args, CALL)?;
+    let value: Value = serde_json::from_slice(&output.stdout)?;
+    let settled = output.status.success() && value["state"] == "relay_erased";
+    // The CLI deliberately exits 1 until the authenticated source acknowledges erasure.
+    // Only that exact status, state and refusal may reach the existing bounded poll loop.
+    let pending = output.status.code() == Some(1)
+        && value["state"] == "retirement_pending"
+        && String::from_utf8_lossy(&output.stderr).trim() == "retirement_pending";
+    if settled || pending {
+        return Ok(value);
+    }
+    Err(format!(
+        "rf {args:?} unexpected retirement result ({}): stdout={} stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+    .into())
+}
+
 /// Imports until it succeeds: the message may still be settling on the receiving daemon.
 fn import_ok(
     daemon: &Daemon,
@@ -252,11 +275,7 @@ fn a_file_is_sent_received_imported_revoked_and_then_refused() -> e2e::Result<()
     // the earlier output untouched.
     let deadline = Instant::now() + STEP;
     let erased = loop {
-        let state = rf_json_timeout(
-            &alice_d.socket,
-            &["object", "revoke", "--account", &alice.id, "--message", &sent_id],
-            CALL,
-        )?;
+        let state = revoke_status(&alice_d, &alice, &sent_id)?;
         if state["state"] == "relay_erased" || Instant::now() >= deadline {
             break state;
         }

@@ -585,31 +585,40 @@ fn handle_public(shared: &Shared, bytes: &[u8]) -> Result<bool, SdkError> {
             shared.complete(id, completed);
         }
     } else if !is_credential_request(&frame) {
-        // Session frames are not journal events. They do not need a subscription generation,
-        // and they must not use the single app-lock control slot.
-        let session = frame.get("method").and_then(serde_json::Value::as_str)
-            == Some(crate::bus::session_event::METHOD);
-        if session {
-            super::native_error::frame(&mut frame);
-            shared.push_session(serde_json::to_vec(&frame)?);
-            crate::bus::inprocess::erase_value(&mut frame);
-            return Ok(stop_requested);
-        }
-        // A prompt that escaped the credential bridge has no subscription generation.
-        // Treating it as an event closes the worker.
-        let generation = generation
-            .ok_or_else(|| SdkError::LocalBus("event missing subscription generation".into()))?;
-        super::native_error::frame(&mut frame);
-        if frame.get("method").and_then(serde_json::Value::as_str)
-            == Some("account.app_lock.changed")
-        {
-            shared.push_control(serde_json::to_vec(&frame)?);
-        } else {
-            shared.push_event(serde_json::to_vec(&frame)?, generation);
-        }
+        handle_event(shared, &mut frame, generation)?;
     }
     crate::bus::inprocess::erase_value(&mut frame);
     Ok(stop_requested)
+}
+
+fn handle_event(
+    shared: &Shared,
+    frame: &mut serde_json::Value,
+    generation: Option<u64>,
+) -> Result<(), SdkError> {
+    let method = frame.get("method").and_then(serde_json::Value::as_str);
+    if method == Some(crate::bus::session_event::METHOD) {
+        super::native_error::frame(frame);
+        shared.push_session(serde_json::to_vec(frame)?);
+        return Ok(());
+    }
+    let app_lock = method == Some("account.app_lock.changed");
+    let terminal = method == Some("stream.lagged")
+        && frame["body"]["terminal"] == true
+        && frame["body"]["reason"] == "app_locked";
+    let generation = generation
+        .ok_or_else(|| SdkError::LocalBus("event missing subscription generation".into()))?;
+    super::native_error::frame(frame);
+    let bytes = serde_json::to_vec(frame)?;
+    if app_lock {
+        shared.push_control(bytes)?;
+    } else if terminal {
+        // A lock has already deactivated native data events; this close still has to arrive.
+        shared.push_subscription_close(bytes, generation)?;
+    } else {
+        shared.push_event(bytes, generation);
+    }
+    Ok(())
 }
 
 fn is_credential_request(frame: &serde_json::Value) -> bool {

@@ -196,6 +196,24 @@ pub(super) fn lagged(
     );
     let _ = outbound.try_send(frame);
 }
+
+/// Terminal subscription notice after its authenticated access was revoked.
+/// The original event payload is never copied into this control frame.
+pub(crate) fn access_revoked(request: &LocalBusFrame) -> LocalBusFrame {
+    let mut frame = super::io::local_bus_error(request, &super::app_lock_fence::locked());
+    frame.kind = LocalBusFrameKind::Event;
+    frame.sdk_api = "stream".into();
+    frame.method = "stream.lagged".into();
+    frame.seq = None;
+    frame.body = serde_json::json!({
+        "last_delivered_seq": null,
+        "reason": "app_locked",
+        "terminal": true,
+        "resubscribe": true,
+    });
+    frame
+}
+
 fn closed() -> SdkError {
     SdkError::LocalBus("subscription closed".to_owned())
 }

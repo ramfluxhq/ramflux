@@ -196,29 +196,26 @@ impl Supervisor {
         Ok(())
     }
     pub(super) fn close_app_subscriptions(&self, id: &str) {
-        let ids = self
+        let mut ids = self
             .subscribers
             .borrow()
             .iter()
             .filter_map(|(key, subscriber)| (subscriber.account_id == id).then_some(*key))
-            .collect::<Vec<_>>();
+            .collect::<std::collections::BTreeSet<_>>();
+        // Journal tails and unified streams may not have an ephemeral subscriber.
+        ids.extend(self.stream_accounts.borrow().iter().filter_map(|(key, account)| {
+            account.as_deref().is_none_or(|account| account == id).then_some(*key)
+        }));
         for key in ids {
+            if let Some(outbound) = self.controls.borrow().get(&key)
+                && let Err(error) = outbound.close_subscription(id)
+            {
+                tracing::warn!(%error, "app-locked subscription close could not be queued");
+            }
             self.clear_stream(key);
+            self.stream_accounts.borrow_mut().remove(&key);
+            self.subscribers.borrow_mut().remove(&key);
         }
-        // Journal streams do not all have an ephemeral subscriber. Their producer epoch fences
-        // delivery even if a tail has already enqueued a page; abort the account-bound tails.
-        let ids = self
-            .stream_accounts
-            .borrow()
-            .iter()
-            .filter_map(|(key, account)| {
-                account.as_deref().is_none_or(|account| account == id).then_some(*key)
-            })
-            .collect::<Vec<_>>();
-        for key in ids {
-            self.clear_stream(key);
-        }
-        self.subscribers.borrow_mut().retain(|_, subscriber| subscriber.account_id != id);
     }
 
     /// Clears leftover silent wraps before any account can open. A failure is logged;

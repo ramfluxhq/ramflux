@@ -232,7 +232,12 @@ impl Fences {
     ) -> Result<Epoch, SdkError> {
         let mut state = self.state.lock();
         let epoch = state.accounts.entry(account.into()).or_default();
-        epoch.generation = epoch.generation.checked_add(1).ok_or_else(locked)?;
+        // Reconfiguring an already-open account does not revoke authenticated readers.
+        // Expired/locked epochs and every authentication/security transition still revoke.
+        let revoke = reason != "configured" || epoch.blocks_access() || is_locked;
+        if revoke {
+            epoch.generation = epoch.generation.checked_add(1).ok_or_else(locked)?;
+        }
         epoch.locked = is_locked && enabled;
         epoch.reason = reason;
         epoch.deadline = None;

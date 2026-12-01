@@ -255,6 +255,39 @@ impl LocalBusOutbound {
         }
     }
 
+    /// Close the current subscription through the bounded priority queue, even when
+    /// its ordinary event queue is full or its access epoch has already been revoked.
+    pub fn close_subscription(&self, account: &str) -> Result<(), SdkError> {
+        let account_id = self
+            .scope
+            .as_ref()
+            .map_or_else(|| Some(account.to_owned()), |scope| scope.account.clone());
+        let request = LocalBusFrame::request(
+            "subscription-closed",
+            account_id,
+            "stream",
+            "subscription.close",
+            serde_json::json!({}),
+        );
+        let mut frame = super::subscription::access_revoked(&request);
+        frame.body["locked_account_id"] = serde_json::json!(account);
+        match &self.channel {
+            Channel::Plain(sender) => match sender.try_send(frame) {
+                Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => Ok(()),
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    Err(SdkError::LocalBus("subscription close queue full".into()))
+                }
+            },
+            Channel::Tagged(_) => {
+                let generation = self.generation(&frame);
+                // Account queue keys are nonempty. This reserved slot coalesces the
+                // terminal notice for the connection's one current subscription.
+                self.session.push(String::new(), Message { frame, generation, access: None });
+                Ok(())
+            }
+        }
+    }
+
     pub fn capacity(&self) -> usize {
         match &self.channel {
             Channel::Plain(sender) => sender.capacity(),

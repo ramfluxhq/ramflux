@@ -84,7 +84,7 @@ pub(super) struct Events {
 #[derive(Default)]
 pub(super) struct Shared {
     pub app_fences: std::sync::OnceLock<Arc<crate::bus::app_lock_fence::Fences>>,
-    pub controls: Mutex<VecDeque<Zeroizing<Vec<u8>>>>,
+    pub controls: Mutex<VecDeque<Event>>,
     pub sessions: Mutex<super::session_events::Pending>,
     pub allow_secret_exports: std::sync::atomic::AtomicBool,
     pub allow_raw_messages: std::sync::atomic::AtomicBool,

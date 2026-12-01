@@ -529,6 +529,7 @@ async fn open_subscription(
         .borrow_mut()
         .insert(connection.connection_id, request.account_id.clone());
     connection.outbound = connection.outbound.subscribe(request.account_id.clone())?;
+    supervisor.controls.borrow_mut().insert(connection.connection_id, connection.outbound.clone());
     if request.body.get("attended_frontend").and_then(serde_json::Value::as_bool).unwrap_or(false) {
         connection.attended_account_id.clone_from(&request.account_id);
     } else {
@@ -678,11 +679,12 @@ async fn write_responses<W: AsyncWrite + Unpin>(
             && access.check().is_err()
         {
             super::secrets::wipe(&mut frame.frame.body);
-            if frame.frame.kind == LocalBusFrameKind::Event {
-                continue;
-            }
-            frame.frame =
-                super::io::local_bus_error(&frame.frame, &super::app_lock_fence::locked());
+            frame.frame = if frame.frame.kind == LocalBusFrameKind::Event {
+                super::subscription::access_revoked(&frame.frame)
+            } else {
+                super::io::local_bus_error(&frame.frame, &super::app_lock_fence::locked())
+            };
+            frame.access = None;
         }
         if frame.frame.method == "search.query" && frame.frame.ok == Some(true) {
             let encoded = (|| -> Result<zeroize::Zeroizing<Vec<u8>>, SdkError> {

@@ -83,6 +83,8 @@ pub(crate) mod push_receiver;
 mod socket;
 pub mod state;
 mod subscription;
+#[cfg(feature = "c-abi")]
+pub(crate) use subscription::access_revoked as subscription_access_revoked;
 mod supervisor;
 pub(crate) mod sync_driver;
 mod sync_status;
