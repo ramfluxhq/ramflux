@@ -126,10 +126,13 @@ async fn execute(
 }
 fn unchanged(
     state: &LocalBusDaemonState,
-    allowed: &[String],
+    ratchet: &[u8],
     expected: &BTreeMap<String, Vec<[u8; 32]>>,
 ) -> TestResult {
-    let actual = account(state)?.client.account_db()?.test_table_fingerprints(allowed)?;
+    let actual = crate::client::native_test_support::ratchet_guard::fingerprints(
+        &account(state)?.client,
+        ratchet,
+    )?;
     let keys = actual.keys().chain(expected.keys()).collect::<BTreeSet<_>>();
     let changed =
         keys.into_iter().filter(|key| actual.get(*key) != expected.get(*key)).collect::<Vec<_>>();
@@ -141,13 +144,10 @@ async fn typing_generated_send_bypasses_durable_operation_capture() -> TestResul
     let (a, b) = Box::pin(crate::client::routed::native_typing_pair_fixture()).await?;
     let conversation =
         g::dm_scope::derive(&a.client.own_account_anchor()?, &b.client.own_account_anchor()?)?;
-    let local = a.client.owned_device_identity()?;
-    let remote = b.client.owned_device_identity()?;
-    let session = a.client.sendable_pair(&local, &remote)?.ok_or("pair")?.0;
-    let allowed = vec![
-        format!("dm-pair/session/{}", session.session_id),
-        format!("dm-pair/ephemeral-seals/{}", session.session_id),
-    ];
+    // The only legitimate change is the conversation's message ratchet value; every other
+    // cell and row stays fingerprinted.
+    let allowed =
+        crate::client::native_test_support::ratchet_guard::dm_ratchet_key(&a.client, &b.client)?;
     let capture = Arc::new(Mutex::new(Capture::default()));
     let mut config = a.config.clone();
     config.capability_scope.extend([
@@ -169,7 +169,10 @@ async fn typing_generated_send_bypasses_durable_operation_capture() -> TestResul
         attended_accounts: BTreeSet::new(),
         subscribers: BTreeMap::new(),
     };
-    let snapshot = account(&state)?.client.account_db()?.test_table_fingerprints(&allowed)?;
+    let snapshot = crate::client::native_test_support::ratchet_guard::fingerprints(
+        &account(&state)?.client,
+        &allowed,
+    )?;
     assert_durable_passthrough(&mut state, &conversation).await?;
     unchanged(&state, &allowed, &snapshot)?;
     let focus = command(
@@ -227,7 +230,7 @@ async fn reopen_forgets_correlation(
     vault: Arc<crate::custody::tests::TestVault>,
     send: &g::MessageRequest,
     capture: &Arc<Mutex<Capture>>,
-    allowed: &[String],
+    allowed: &[u8],
 ) -> TestResult {
     let source = state.accounts.get_mut("ephemeral-source").ok_or("account")?;
     source.client.active_account_db = None;
@@ -238,7 +241,8 @@ async fn reopen_forgets_correlation(
         return Err("send".into());
     };
     source.client.set_typing_focus(Some(&body.conversation_id))?;
-    let snapshot = source.client.account_db()?.test_table_fingerprints(allowed)?;
+    let snapshot =
+        crate::client::native_test_support::ratchet_guard::fingerprints(&source.client, allowed)?;
     let _ = Box::pin(execute(state, send)).await?;
     assert_eq!(
         capture.lock().map_err(|_| "capture")?.envelopes.len(),

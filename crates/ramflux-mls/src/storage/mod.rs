@@ -57,6 +57,14 @@ pub struct MlsStorage<'k, K: MlsKv> {
     rows: RowStore<'k, K>,
 }
 
+/// The `mls_kv` row key under which openmls keeps the `MessageSecrets` (message ratchet) of
+/// `group_id`: the serialized openmls `GroupId`, exactly as `write_message_secrets` keys it.
+/// # Errors
+/// Returns an error when the group id does not serialize.
+pub fn message_secrets_row_key(group_id: &[u8]) -> Result<Vec<u8>, MlsKvError> {
+    key_of(&openmls::group::GroupId::from_slice(group_id))
+}
+
 fn key_of<V: Serialize + ?Sized>(value: &V) -> Result<Vec<u8>, MlsKvError> {
     Ok(serde_json::to_vec(value)?)
 }
