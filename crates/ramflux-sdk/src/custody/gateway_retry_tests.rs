@@ -41,17 +41,51 @@ pub(super) async fn public_lookup(
     };
     assert_eq!(request.method, "GET");
     assert!(request.path.starts_with("/mvp1/device-manifest/"));
-    let body = script
-        .lock()
-        .map_err(|_| "script lock")?
-        .ordinary
-        .as_ref()
-        .and_then(|session| {
-            session.manifests.get(request.path.trim_start_matches("/mvp1/device-manifest/"))
-        })
-        .map(serde_json::to_value)
-        .transpose()?
-        .unwrap_or(serde_json::Value::Null);
+    let root = request.path.trim_start_matches("/mvp1/device-manifest/");
+    let (manifest, live) = {
+        let script = script.lock().map_err(|_| "script lock")?;
+        let session = script.ordinary.as_ref();
+        (
+            session.and_then(|session| session.manifests.get(root)).cloned(),
+            session.and_then(|session| session.live_head.clone()),
+        )
+    };
+    let manifest = match (manifest, live) {
+        (Some(mut manifest), Some((account_root, account_id)))
+            if manifest.custody.is_some() =>
+        {
+            let account = crate::custody::load_account(
+                &account_root,
+                &account_id,
+                crate::custody::network_now()?,
+            )?;
+            if account.record().body.account_anchor == manifest.principal_commitment
+                && let Some(custody) = manifest.custody.as_mut()
+            {
+                // The projection carries the layer declarations the current head endorses.
+                let endorsed = |id: &str, epoch: u64| {
+                    account
+                        .record()
+                        .body
+                        .devices
+                        .iter()
+                        .find(|entry| entry.device_id == id && entry.device_epoch == epoch)
+                        .and_then(|entry| entry.message_layer.clone())
+                };
+                for device in &mut custody.devices {
+                    device.message_layer =
+                        endorsed(&device.device_ref.device_id, device.device_ref.device_epoch);
+                }
+                for device in &mut manifest.devices {
+                    device.message_layer = endorsed(&device.device_id, device.device_epoch);
+                }
+                custody.publication = account.publication();
+            }
+            Some(manifest)
+        }
+        (manifest, _) => manifest,
+    };
+    let body = manifest.map(serde_json::to_value).transpose()?.unwrap_or(serde_json::Value::Null);
     ramflux_transport::write_gateway_session_json(
         stream,
         &ramflux_transport::GatewayQuicResponse { status: 200, body },
@@ -175,6 +209,9 @@ pub(super) struct SessionScript {
     pub acknowledgements: usize,
     pub acked_sequences: std::collections::BTreeMap<u64, usize>,
     pub held_ack: Option<Arc<HeldAck>>,
+    /// The account whose directory head the node serves as the account currently holds it. A
+    /// node follows the heads its account publishes, so a scripted manifest must not freeze one.
+    pub live_head: Option<(std::path::PathBuf, String)>,
 }
 pub(super) struct HeldAck {
     pub id: String,
