@@ -21,39 +21,44 @@ pub(crate) const MAX_HOSTS: usize = 64;
 pub(crate) struct Settings {
     pub(crate) binary: PathBuf,
     pub(crate) client: std::sync::Arc<ramflux_prx_client::PrxClient>,
-    bridge_root: PathBuf,
+    workspace: PathBuf,
     probes: std::sync::Arc<tokio::sync::Semaphore>,
     pub(crate) bridge_sockets: BTreeMap<String, PathBuf>,
 }
 
 impl Settings {
     pub(crate) fn bridge(
-        token_file: &Path,
+        workspace: &Path,
         client: std::sync::Arc<ramflux_prx_client::PrxClient>,
     ) -> Result<Self, SdkError> {
         Ok(Self {
             binary: PathBuf::from("ramflux-agent-host"),
             client,
             probes: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
-            bridge_root: Self::root(token_file)?,
+            workspace: Self::checked_workspace(workspace)?,
             bridge_sockets: BTreeMap::new(),
         })
     }
 
-    fn root(token_file: &Path) -> Result<PathBuf, SdkError> {
-        let token = std::path::absolute(token_file)?;
-        Ok(token
-            .parent()
-            .ok_or_else(|| super::refused("field_invalid", "runtime directory"))?
-            .join("workspace/ramflux/run"))
+    fn checked_workspace(workspace: &Path) -> Result<PathBuf, SdkError> {
+        let workspace = std::fs::canonicalize(workspace).map_err(|_| {
+            super::refused("host_workspace_invalid", "PRX workspace is unavailable")
+        })?;
+        if !workspace.is_dir() {
+            return Err(super::refused(
+                "host_workspace_invalid",
+                "PRX workspace must be a directory",
+            ));
+        }
+        Ok(workspace)
     }
 
     pub(crate) fn attach(
         &mut self,
-        token_file: &Path,
+        workspace: &Path,
         client: std::sync::Arc<ramflux_prx_client::PrxClient>,
     ) -> Result<(), SdkError> {
-        self.bridge_root = Self::root(token_file)?;
+        self.workspace = Self::checked_workspace(workspace)?;
         self.client = client;
         Ok(())
     }
@@ -67,20 +72,13 @@ impl Settings {
             for byte in hash.iter().take(8) {
                 let _ = write!(name, "{byte:02x}");
             }
-            self.bridge_root.join(format!("{name}.sock"))
+            self.workspace.join("ramflux/run").join(format!("{name}.sock"))
         })
-    }
-
-    fn workspace(&self) -> Result<&Path, SdkError> {
-        self.bridge_root
-            .parent()
-            .and_then(Path::parent)
-            .ok_or_else(|| super::refused("host_path_invalid", "PRX workspace"))
     }
 
     fn config(&self, launch: &Launch, socket: &Path, state_file: &Path) -> Result<Value, SdkError> {
         let bridge = self.bridge_socket(&launch.account);
-        let workspace = self.workspace()?;
+        let workspace = &self.workspace;
         super::validate_bridge_object_workspace(state_file, &launch.account, workspace)?;
         Ok(
             json!({"socket": path_text(socket)?, "state_file": path_text(state_file)?, "account_id": launch.account,

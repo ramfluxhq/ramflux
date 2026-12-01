@@ -36,8 +36,8 @@ or retries a refused intent after restart.
 
 ## Managed lifecycle
 
-Start rfd with its existing `--prx-state-dir` option, or the paired `--prx-base-url` and
-`--prx-token-file` options. Put `ramflux-agent-host` on the daemon's PATH. Completing
+Start rfd with its existing `--prx-state-dir` option, or the explicit `--prx-base-url`,
+`--prx-token-file` and `--prx-workspace` options. Put `ramflux-agent-host` on the daemon's PATH. Completing
 `agent.create` automatically starts one host per local, active, enabled agent while its
 owner and agent accounts are unlocked. No hand-written participant config or credential
 export is required. `rf prx bootstrap --via-bus` attaches a newly installed runtime
@@ -143,8 +143,9 @@ rf prx status
 `rf prx status` prints the runtime path, `api_base`, pid, and `started_at`. It does not print
 the token. Point the agent host at the printed `api_base` and at `<state>/owner.token`.
 `rf daemon start --prx-state-dir <state>` does the same when the runtime is already fresh.
-It does not install or start PRX. The explicit `--prx-base-url` and `--prx-token-file` pair
-remains for a fake daemon and is not combined with `--prx-state-dir`.
+It does not install or start PRX. The explicit `--prx-base-url`, `--prx-token-file` and `--prx-workspace` combination
+attaches an existing loopback runtime. The workspace must already exist and is independent
+of the token file location. These options are not combined with `--prx-state-dir`.
 
 Do not put the bearer in the agent configuration. Select PRX instead of `rules` with an
 `engine.prx` object:
