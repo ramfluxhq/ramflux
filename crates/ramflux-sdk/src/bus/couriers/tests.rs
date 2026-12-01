@@ -98,7 +98,8 @@ async fn ensure_dm_carries_the_courier_class_to_the_account_writer() -> Case {
                 prekey: None,
                 dm: Some(("peer-anchor".into(), "receipt".into())),
             };
-            let fetch = crate::bus::couriers::pair_material::fetch(&context, &config, request, class);
+            let fetch =
+                crate::bus::couriers::pair_material::fetch(&context, &config, request, class);
             let consume = async {
                 let Some(AccountWork::EnsureDm { anchor, class: carried, reply, .. }) =
                     checkpoints.recv().await

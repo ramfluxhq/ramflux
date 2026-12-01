@@ -51,9 +51,7 @@ pub(super) async fn public_lookup(
         )
     };
     let manifest = match (manifest, live) {
-        (Some(mut manifest), Some((account_root, account_id)))
-            if manifest.custody.is_some() =>
-        {
+        (Some(mut manifest), Some((account_root, account_id))) if manifest.custody.is_some() => {
             let account = crate::custody::load_account(
                 &account_root,
                 &account_id,
