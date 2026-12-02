@@ -30,7 +30,7 @@ const MEMBER_IDLE: Duration = Duration::from_secs(300);
 /// An ident session must send its one op within this time.
 const IDENT_WAIT: Duration = Duration::from_secs(10);
 /// How often a subscribed member session asks the host whether the log grew.
-const SUBSCRIBE_POLL: Duration = Duration::from_secs(3);
+const SUBSCRIBE_POLL: Duration = Duration::from_secs(1);
 /// Longest echoed request id.
 const REQUEST_ID_MAX: usize = 64;
 /// Largest frame (the transport's complete-frame bound).

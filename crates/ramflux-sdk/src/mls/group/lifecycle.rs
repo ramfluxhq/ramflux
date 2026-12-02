@@ -134,13 +134,29 @@ async fn background(
     sender: mpsc::Sender<AccountWork>,
 ) {
     let mut foreground = false;
+    let mut notices = Vec::new();
     loop {
-        let notices = tokio::select! { biased; _ = cancel.changed() => break, result = session::notices(&root, &account) => result };
+        let buffered = tokio::select! { biased; _ = cancel.changed() => break, result = session::notices(&root, &account) => result };
+        notices.extend(buffered);
         let (reply, done) = oneshot::channel();
-        let work = AccountWork::GroupPoll { generation, notices, foreground, reply };
+        let work = AccountWork::GroupPoll {
+            generation,
+            notices: std::mem::take(&mut notices),
+            foreground,
+            reply,
+        };
         tokio::select! { biased; _ = cancel.changed() => break, result = sender.send(work) => if result.is_err() { break; } }
         tokio::select! { biased; _ = cancel.changed() => break, _ = done => {} }
-        foreground = tokio::select! { biased; _ = cancel.changed() => break, () = demand.notified() => true, () = tokio::time::sleep(std::time::Duration::from_secs(POLL_SECONDS)) => false };
+        foreground = tokio::select! {
+            biased;
+            _ = cancel.changed() => break,
+            () = demand.notified() => true,
+            () = tokio::time::sleep(std::time::Duration::from_secs(POLL_SECONDS)) => false,
+            id = session::wait_for_notice(&root, &account) => {
+                notices.push(id);
+                false
+            }
+        };
     }
 }
 

@@ -180,7 +180,29 @@ pub(crate) fn reply_bytes(reply: &GroupHostReply) -> Result<Vec<u8>, SdkError> {
 }
 
 type PoolKey = (std::path::PathBuf, String, [u8; 32]);
-type SocketSlot = Arc<tokio::sync::Mutex<Option<GroupSocket>>>;
+struct HeldSocket {
+    socket: tokio::sync::Mutex<Option<GroupSocket>>,
+    interrupt: tokio::sync::Notify,
+}
+
+impl HeldSocket {
+    async fn acquire(&self) -> tokio::sync::MutexGuard<'_, Option<GroupSocket>> {
+        let acquire = self.socket.lock();
+        tokio::pin!(acquire);
+        std::future::poll_fn(|cx| {
+            let result = std::future::Future::poll(acquire.as_mut(), cx);
+            // Queue for the fair mutex BEFORE interrupting its idle reader. Otherwise
+            // the reader could consume the notification and reacquire before we queue.
+            if result.is_pending() {
+                self.interrupt.notify_one();
+            }
+            result
+        })
+        .await
+    }
+}
+
+type SocketSlot = Arc<HeldSocket>;
 static HELD: tokio::sync::Mutex<std::collections::BTreeMap<PoolKey, SocketSlot>> =
     tokio::sync::Mutex::const_new(std::collections::BTreeMap::new());
 
@@ -209,9 +231,14 @@ where
         .lock()
         .await
         .entry(key)
-        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None)))
+        .or_insert_with(|| {
+            Arc::new(HeldSocket {
+                socket: tokio::sync::Mutex::new(None),
+                interrupt: tokio::sync::Notify::new(),
+            })
+        })
         .clone();
-    let mut socket = slot.lock().await;
+    let mut socket = slot.acquire().await;
     if let Some(live) = socket.as_mut() {
         match live.call(op, body).await {
             Ok(reply) => return Ok(reply),
@@ -246,48 +273,78 @@ pub(crate) async fn ident_call(
     socket.call(op, body).await
 }
 
-/// Only already-held sockets are observed; an idle read retains partial frames on cancellation.
-pub(crate) async fn notices(root: &Path, account: &str) -> Vec<[u8; 32]> {
-    let slots: Vec<_> = HELD
-        .lock()
+async fn account_slots(root: &Path, account: &str) -> Vec<([u8; 32], SocketSlot)> {
+    HELD.lock()
         .await
         .iter()
         .filter(|((owner, id, _), _)| owner == root && id == account)
         .map(|((_, _, group), slot)| (*group, Arc::clone(slot)))
-        .collect();
+        .collect()
+}
+
+/// Collect notices consumed by foreground exchanges without doing any idle I/O.
+pub(crate) async fn notices(root: &Path, account: &str) -> Vec<[u8; 32]> {
     let mut ready = Vec::new();
-    for (id, slot) in slots {
-        let Ok(mut held) = slot.try_lock() else { continue };
-        let Some(socket) = held.as_mut() else { continue };
-        if socket.last_log_seq.take().is_some() {
+    for (id, slot) in account_slots(root, account).await {
+        let Ok(mut held) = slot.socket.try_lock() else { continue };
+        if let Some(socket) = held.as_mut()
+            && socket.last_log_seq.take().is_some()
+        {
             ready.push(id);
         }
-        let incoming = tokio::time::timeout(
-            std::time::Duration::from_millis(1),
-            socket.stream.recv_idle_frame(),
-        )
-        .await;
-        match incoming {
-            Ok(Ok(bytes)) => match crate::gateway::engine::decode_gateway_server_frame_bytes(bytes)
-            {
-                Ok((GatewayServerFrame::GroupLogGrew { .. }, _)) => ready.push(id),
-                Ok((GatewayServerFrame::Close { .. } | GatewayServerFrame::Nack { .. }, _))
-                | Err(_) => {
-                    *held = None;
-                    ready.push(id);
-                }
-                _ => {}
-            },
-            Ok(Err(_)) => {
-                *held = None;
-                ready.push(id);
+    }
+    ready
+}
+
+/// Wait on the existing transports. Dropping these futures releases every socket
+/// lock; the transport itself retains partial frames and their read deadlines.
+pub(crate) async fn wait_for_notice(root: &Path, account: &str) -> [u8; 32] {
+    let slots = account_slots(root, account).await;
+    let mut readers: Vec<_> =
+        slots.iter().map(|(id, slot)| Box::pin(wait_on_socket(*id, slot))).collect();
+    std::future::poll_fn(|cx| {
+        for reader in &mut readers {
+            if let std::task::Poll::Ready(id) = std::future::Future::poll(reader.as_mut(), cx) {
+                return std::task::Poll::Ready(id);
             }
-            Err(_) => {}
+        }
+        std::task::Poll::Pending
+    })
+    .await
+}
+
+async fn wait_on_socket(id: [u8; 32], slot: &HeldSocket) -> [u8; 32] {
+    loop {
+        let mut held = slot.socket.lock().await;
+        let Some(socket) = held.as_mut() else {
+            // Reconnection belongs to the next scheduled turn, not an idle spin.
+            drop(held);
+            return std::future::pending().await;
+        };
+        if socket.last_log_seq.is_some() {
+            return id;
+        }
+        let incoming = tokio::select! {
+            biased;
+            () = slot.interrupt.notified() => continue,
+            incoming = socket.stream.recv_idle_frame() => incoming,
+        };
+        match incoming
+            .map_err(SdkError::from)
+            .and_then(crate::gateway::engine::decode_gateway_server_frame_bytes)
+        {
+            Ok((GatewayServerFrame::GroupLogGrew { log_seq }, _)) => {
+                socket.last_log_seq = Some(log_seq);
+                return id;
+            }
+            Ok((GatewayServerFrame::Close { .. } | GatewayServerFrame::Nack { .. }, _))
+            | Err(_) => {
+                *held = None;
+                return id;
+            }
+            _ => {}
         }
     }
-    ready.sort_unstable();
-    ready.dedup();
-    ready
 }
 
 pub(super) async fn held_groups(root: &Path, account: &str) -> Vec<[u8; 32]> {
@@ -307,6 +364,6 @@ pub(crate) async fn close(root: &Path, account: &str) {
         keys.into_iter().filter_map(|key| held.remove(&key)).collect::<Vec<_>>()
     };
     for socket in sockets {
-        socket.lock().await.take();
+        socket.acquire().await.take();
     }
 }
