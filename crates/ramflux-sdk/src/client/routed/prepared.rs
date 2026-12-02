@@ -141,7 +141,7 @@ impl RamfluxClient {
         }
         let inner = g::Inner::decode(body).map_err(|_| invalid("generated Inner malformed"))?;
         if inner.kind == 12 {
-            Self::require_self_sync_floor_bootstrap()?;
+            Self::require_self_sync_live_read_body(&inner.body)?;
         }
         self.account_db()?.write_transaction(|| {
             self.prepared_send_gate(
