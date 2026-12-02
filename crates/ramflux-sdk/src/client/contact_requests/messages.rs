@@ -86,6 +86,9 @@ impl RamfluxClient {
                 if sender.root_commitment() != root {
                     return Err(super::invalid("held message root mismatch"));
                 }
+                if self.contact_entry_group_revoked(&held.entry)? {
+                    return Err(super::invalid("held message belongs to a revoked contact epoch"));
+                }
                 for attachment in &held.attachments {
                     let prepared = attachment.key.as_ref().map(|key| {
                         crate::client::object::DeferredObjectKeySlot {

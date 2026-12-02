@@ -748,6 +748,9 @@ impl RamfluxClient {
             return Err(invalid("direct message requires current root consent at commit"));
         }
         self.commit_prepared_mls(entry, opened)?;
+        if self.commit_revoked_contact_entry(opened, entry, body, receipt)? {
+            return Ok((None, Vec::new(), false));
+        }
         let pending = opened.routing.kind == Kind::Direct
             && !self.contact_entry_group_revoked(entry)?
             && self.pending_contact_root(source.root_commitment())?
@@ -800,6 +803,27 @@ impl RamfluxClient {
             commit_fault::take(commit_fault::projection(&opened.routing.kind))?;
         }
         Ok((plaintext, admitted, pending))
+    }
+
+    fn commit_revoked_contact_entry(
+        &self,
+        opened: &Opened,
+        entry: &GatewayInboxEntry,
+        body: &[u8],
+        receipt: &str,
+    ) -> Result<bool, SdkError> {
+        if !self.contact_entry_group_revoked(entry)? || Self::native_contact_root(body)?.is_some() {
+            return Ok(false);
+        }
+        self.account_db()?.reject_inbox_message(
+            &opened.routing.conversation_id,
+            &opened.routing.message_id,
+            &entry.envelope.source_principal_id,
+            "friend.capability_revoked",
+            crate::time::now_unix_timestamp(),
+        )?;
+        self.persist_routed_marker(opened, entry, body, receipt)?;
+        Ok(true)
     }
 
     fn persist_routed_marker(

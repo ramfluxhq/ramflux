@@ -77,7 +77,12 @@ impl RamfluxClient {
         };
         let db = self.account_db()?;
         // A delayed tombstone for an older link must not revoke newer live consent.
-        if db.friend_link_for_peer(peer)?.is_some_and(|current| current.link_id != link.link_id) {
+        if db.friend_link_for_peer(peer)?.is_some_and(|current| {
+            current.link_id != link.link_id
+                && current.state == "accepted"
+                && !current.blocked
+                && current.capability_revoked_at.is_none()
+        }) {
             return Ok(());
         }
         let scope = crate::mls::order::Scope::dm(&own, peer)?;
@@ -93,8 +98,9 @@ impl RamfluxClient {
                     Err(error) => return Err(error.into()),
                 }
             }
-            db.persist_actor_state(&rekey_key(&state.group_id), &true)?;
         }
+        // A later Welcome may replace the group while this peer is still removed.
+        db.persist_actor_state(&rekey_key(peer), &true)?;
         db.discard_contact_messages(peer)?;
         Ok(())
     }
@@ -148,7 +154,11 @@ impl RamfluxClient {
         let packet = super::routed::decode(&entry.envelope)?;
         let header = crate::mls::channel::outer_header(&packet.ciphertext.ciphertext)?;
         let db = self.account_db()?;
-        Ok(db.load_actor_state::<bool>(&rekey_key(&header.group_id))?.unwrap_or(false)
+        let peer = packet
+            .source_principal_commitment
+            .as_deref()
+            .ok_or_else(|| SdkError::InboundRejected("contact entry has no source root".into()))?;
+        Ok(db.load_actor_state::<bool>(&rekey_key(peer))?.unwrap_or(false)
             || db
                 .load_actor_state::<u64>(&group_key(&header.group_id))?
                 .is_some_and(|floor| header.epoch <= floor))
@@ -159,13 +169,17 @@ impl RamfluxClient {
         engine: &mut impl crate::gateway::access::GatewaySessionAccess,
         scope: &crate::mls::order::Scope,
     ) -> Result<(), SdkError> {
-        let kv = crate::mls::SqlMlsKv::new(self.account_db()?.mls_kv());
-        let store = crate::mls::order::ConvStore::new(&kv);
-        let Some(state) = store.get(&scope.conversation_id)? else { return Ok(()) };
-        let key = rekey_key(&state.group_id);
+        let own = self.own_account_anchor()?;
+        let Some(peer) = scope.anchors.iter().find(|anchor| anchor.as_str() != own.as_str()) else {
+            return Ok(());
+        };
+        let key = rekey_key(peer);
         if !self.account_db()?.load_actor_state::<bool>(&key)?.unwrap_or(false) {
             return Ok(());
         }
+        let kv = crate::mls::SqlMlsKv::new(self.account_db()?.mls_kv());
+        let store = crate::mls::order::ConvStore::new(&kv);
+        let Some(state) = store.get(&scope.conversation_id)? else { return Ok(()) };
         let peers: Vec<&str> = scope.anchors.iter().map(String::as_str).collect();
         let runtime = crate::mls::MlsRuntime::open_for(self, &peers)?;
         let outcome = crate::mls::lifecycle::update_own_leaf(
@@ -188,6 +202,6 @@ impl RamfluxClient {
     }
 }
 
-fn rekey_key(group: &[u8]) -> String {
-    format!("contact/rekey-mls/{}", ramflux_protocol::encode_base64url(group))
+fn rekey_key(peer: &str) -> String {
+    format!("contact/rekey-peer/{peer}")
 }

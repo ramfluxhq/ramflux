@@ -1452,6 +1452,7 @@ pub(crate) async fn ensure_dm(
     match order::reconcile(engine, runtime.mls(), &ConvStore::new(&kv), &scope, now_u64()).await? {
         ReconcileOutcome::InSync { .. } | ReconcileOutcome::Switched { .. } => {
             remember_scope(client, &scope, now_u64())?;
+            client.rotate_revoked_contact_channel(engine, &scope).await?;
             return Ok(());
         }
         ReconcileOutcome::WaitingForWelcome { .. } | ReconcileOutcome::NotYetAvailable => {
@@ -1476,7 +1477,7 @@ pub(crate) async fn ensure_dm(
         drain_welcomes(client, engine).await?;
     }
     match held.prepared {
-        PreparedSend::Ready => Ok(()),
+        PreparedSend::Ready => client.rotate_revoked_contact_channel(engine, &scope).await,
         PreparedSend::Held { .. } => Err(SdkError::NetworkingPending),
     }
 }
