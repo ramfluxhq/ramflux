@@ -108,8 +108,8 @@ impl AccountDb {
         self.friend_link(link_id)
     }
 
-    /// Selects an existing consent decision before a new pending request. Revoked or
-    /// blocked links still take precedence, so a request cannot hide either consent or denial.
+    /// Selects blocked or revoked links first, then an accepted link. Otherwise the
+    /// newest relationship wins, so a new request remains visible after an old refusal.
     ///
     /// # Errors
     /// Returns an error when validation, serialization, storage, or state checks fail.
@@ -123,7 +123,7 @@ impl AccountDb {
                   FROM friend_link_projection
                   WHERE requester_id = ?1 OR target_id = ?1
                   ORDER BY (blocked != 0 OR capability_revoked_at IS NOT NULL) DESC,
-                           (state = 'pending') ASC,
+                           (state = 'accepted') DESC,
                            updated_at DESC,
                            link_id DESC
                   LIMIT 1",
