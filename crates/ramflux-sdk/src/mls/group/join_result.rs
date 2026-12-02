@@ -609,6 +609,41 @@ pub(super) fn cancel_value(request_id: &str, outcome: &JoinOutcome, group_id: &[
     }
 }
 
+pub(super) fn inspection_id(
+    p: &[u8; 32],
+    nonce: &[u8; 16],
+    authority: &[u8; 32],
+    bans: &[u8; 32],
+) -> [u8; 32] {
+    let mut e = LgWriter::new(b"rf-lg-join-note-view-v1");
+    e.fixed(p).fixed(nonce).fixed(authority).fixed(bans);
+    *blake3::hash(&e.finish()).as_bytes()
+}
+
+pub(super) fn retire_inspection(
+    store: &Store,
+    group_id: &[u8; 32],
+    id: &[u8; 32],
+    terminal: bool,
+) -> Result<(), SdkError> {
+    let mut key = group_id.to_vec();
+    key.extend_from_slice(id);
+    if let Some(raw) = store.read::<Vec<u8>>("rf/lg/join-note-prepared", &key)? {
+        let note = JoinNotePlain::decode(&raw).map_err(invalid)?;
+        let mut submission = group_id.to_vec();
+        submission.extend_from_slice(&note.note_id);
+        store.remove("rf/lg/join-note-submission", &submission)?;
+    }
+    store.remove("rf/lg/join-note-prepared", &key)?;
+    if terminal {
+        let mut attempts: Vec<([u8; 32], u64)> =
+            store.read("rf/lg/join-note-attempts", group_id)?.unwrap_or_default();
+        attempts.retain(|(old, _)| old != id);
+        store.write("rf/lg/join-note-attempts", group_id, &attempts)?;
+    }
+    Ok(())
+}
+
 pub(super) async fn emit_inspection_note(
     parts: &Parts<'_>,
     group: &super::store::GroupRow,
@@ -619,12 +654,7 @@ pub(super) async fn emit_inspection_note(
     if group.approval && !group.admin && super::display::our_p(&group.owner_seed) != group.owner_p {
         return Ok(());
     }
-    let mut e = LgWriter::new(b"rf-lg-join-note-view-v1");
-    e.fixed(&row.p)
-        .fixed(&row.request_nonce)
-        .fixed(&group.authority_hash)
-        .fixed(&group.ban_set_hash);
-    let id = *blake3::hash(&e.finish()).as_bytes();
+    let id = inspection_id(&row.p, &row.request_nonce, &group.authority_hash, &group.ban_set_hash);
     let mut attempts: Vec<([u8; 32], u64)> =
         parts.store.read("rf/lg/join-note-attempts", &group.group_id)?.unwrap_or_default();
     attempts.retain(|(_, at)| now.saturating_sub(*at) < 24 * 60 * 60 * 1000);

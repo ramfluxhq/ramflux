@@ -202,7 +202,7 @@ pub(crate) async fn approve(
         &group,
         &join::parse_opened(&ready.entry.admission.raw)?,
     )?;
-    super::election::approve(parts.store, &group, &row)?;
+    super::election::approve(parts.store, &group, &row, now_ms)?;
     Ok(0)
 }
 

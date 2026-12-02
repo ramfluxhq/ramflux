@@ -4,7 +4,7 @@
 //! Per-request private inspection notes, durably deferred behind admission funding.
 
 use super::{
-    Parts, commit, host, join,
+    Parts, commit, host, join, join_result,
     store::{GroupRow, Store},
 };
 use crate::SdkError;
@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 const QUEUE: &str = "rf/lg/inspection-work";
 const MAX_NOTES: usize = 2000;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Note {
     p: [u8; 32],
     nonce: [u8; 16],
@@ -36,11 +36,12 @@ pub(super) fn enqueue(
     group: &GroupRow,
     row: &commit::QueuedJoin,
     opened: &join::OpenedRoster,
+    now: u64,
 ) -> Result<(), SdkError> {
     if group.approval && !group.admin {
         return Ok(());
     }
-    let mut notes: Vec<Note> = store.read(QUEUE, &group.group_id)?.unwrap_or_default();
+    let mut notes = prune(store, group, now)?;
     if notes.iter().any(|note| {
         note.p == row.p
             && note.nonce == row.request_nonce
@@ -50,7 +51,9 @@ pub(super) fn enqueue(
         return Ok(());
     }
     if notes.len() >= MAX_NOTES {
-        return Err(host::fail("rate_limited", "durable inspection queue"));
+        // The host retains the exact pending request; selection will reconstruct this work.
+        tracing::debug!("inspection enqueue deferred to durable pending request");
+        return Ok(());
     }
     notes.push(Note {
         p: row.p,
@@ -71,32 +74,70 @@ pub(super) fn enqueue(
     store.write(QUEUE, &group.group_id, &notes)
 }
 
+fn note_id(note: &Note) -> [u8; 32] {
+    join_result::inspection_id(&note.p, &note.nonce, &note.authority, &note.bans)
+}
+
+fn prune(store: &Store, group: &GroupRow, now: u64) -> Result<Vec<Note>, SdkError> {
+    let notes: Vec<Note> = store.read(QUEUE, &group.group_id)?.unwrap_or_default();
+    store.project(|pending| {
+        let mut live = Vec::new();
+        for note in notes {
+            if note.completed || note.expires <= now {
+                join_result::retire_inspection(
+                    pending,
+                    &group.group_id,
+                    &note_id(&note),
+                    note.terminal_receipt.is_some() || note.expires <= now,
+                )?;
+            } else {
+                live.push(note);
+            }
+        }
+        pending.write(QUEUE, &group.group_id, &live)?;
+        Ok(live)
+    })
+}
+
+fn complete(
+    store: &Store,
+    group: &GroupRow,
+    notes: &mut Vec<Note>,
+    note: &Note,
+    terminal: bool,
+) -> Result<(), SdkError> {
+    let id = note_id(note);
+    notes.retain(|old| note_id(old) != id);
+    store.project(|pending| {
+        join_result::retire_inspection(pending, &group.group_id, &id, terminal)?;
+        pending.write(QUEUE, &group.group_id, notes)
+    })
+}
+
 pub(super) async fn drain(parts: &Parts<'_>, group: &GroupRow, now: u64) -> Result<(), SdkError> {
     if (group.approval && !group.admin) || super::admit::pending(parts.store, &group.group_id)? {
         return Ok(());
     }
-    let mut notes: Vec<Note> = parts.store.read(QUEUE, &group.group_id)?.unwrap_or_default();
-    let Some(note) = notes.iter_mut().find(|note| !note.completed && note.retry_at <= now) else {
+    let mut notes = prune(parts.store, group, now)?;
+    let Some(mut note) = notes.iter().find(|note| note.retry_at <= now).cloned() else {
         return Ok(());
     };
     let current = match commit::fetch_request_receipt(parts, group, &host::b64(&note.p)).await {
         Ok(current) => current,
         Err(error) => {
             note.retry_at = now.saturating_add(60_000);
-            parts.store.write(QUEUE, &group.group_id, &notes)?;
             tracing::debug!(%error, "inspection receipt lookup deferred");
-            return Ok(());
+            return retry(parts.store, group, &mut notes, note);
         }
     };
     if current.request_nonce != note.nonce || current.request_hash != note.request_hash {
-        return Err(host::fail("policy_rejected", "inspection request binding changed"));
+        tracing::debug!("inspection note superseded by a different request binding");
+        return complete(parts.store, group, &mut notes, &note, true);
     }
-    if let Some(receipt) = current.outcome {
-        // fetch_request_receipt independently verifies the signature and exact request binding.
-        note.terminal_receipt = Some(receipt.encode());
-        note.completed = true;
+    if current.outcome.is_some() {
+        // fetch_request_receipt verifies the signature and exact request binding independently.
         tracing::debug!("inspection note superseded by verified terminal receipt");
-        return parts.store.write(QUEUE, &group.group_id, &notes);
+        return complete(parts.store, group, &mut notes, &note, true);
     }
     if !super::tokens::can_spend(parts.store, group, super::election::reserve(group) + 1, now)? {
         return Ok(());
@@ -116,14 +157,22 @@ pub(super) async fn drain(parts: &Parts<'_>, group: &GroupRow, now: u64) -> Resu
         request_hash: note.request_hash,
         outcome: None,
     };
-    // The queue order and retry interval do not depend on ban status or note contents.
-    match Box::pin(super::join_result::emit_inspection_note(parts, group, &row, &opened, now)).await
-    {
-        Ok(()) => note.completed = true,
+    // Queue order and retry interval do not depend on ban status or note contents.
+    match Box::pin(join_result::emit_inspection_note(parts, group, &row, &opened, now)).await {
+        Ok(()) => complete(parts.store, group, &mut notes, &note, false),
         Err(error) => {
             note.retry_at = now.saturating_add(60_000);
-            tracing::debug!(%error,"private inspection note deferred");
+            tracing::debug!(%error, "private inspection note deferred");
+            retry(parts.store, group, &mut notes, note)
         }
     }
-    parts.store.write(QUEUE, &group.group_id, &notes)
+}
+
+fn retry(store: &Store, group: &GroupRow, notes: &mut [Note], note: Note) -> Result<(), SdkError> {
+    let id = note_id(&note);
+    let Some(saved) = notes.iter_mut().find(|old| note_id(old) == id) else {
+        return Err(host::fail("internal", "inspection retry disappeared"));
+    };
+    *saved = note;
+    store.write(QUEUE, &group.group_id, &notes)
 }

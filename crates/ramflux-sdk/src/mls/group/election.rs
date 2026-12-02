@@ -27,6 +27,7 @@ struct Approval {
     authority: [u8; 32],
     approver: [u8; 32],
     withdrawn: bool,
+    expires: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -35,15 +36,21 @@ struct Rejected {
     nonce: [u8; 16],
     request_hash: [u8; 32],
     reason: String,
+    expires: u64,
 }
 
 pub(super) fn reserve(group: &GroupRow) -> u32 {
     if group.admin { 5 } else { 9 }
 }
 
-pub(super) fn approve(store: &Store, group: &GroupRow, row: &QueuedJoin) -> Result<(), SdkError> {
+pub(super) fn approve(
+    store: &Store,
+    group: &GroupRow,
+    row: &QueuedJoin,
+    now: u64,
+) -> Result<(), SdkError> {
     super::admin::require_admin(group)?;
-    let mut approvals: Vec<Approval> = store.read(APPROVALS, &group.group_id)?.unwrap_or_default();
+    let mut approvals = live_approvals(store, group, now)?;
     if let Some(existing) = approvals.iter().find(|approval| {
         approval.p == row.p
             && approval.nonce == row.request_nonce
@@ -71,6 +78,7 @@ pub(super) fn approve(store: &Store, group: &GroupRow, row: &QueuedJoin) -> Resu
         authority: group.authority_hash,
         approver: super::display::our_p(&group.owner_seed),
         withdrawn: false,
+        expires: row.expires_at,
     });
     store.project(|pending| {
         pending.write(APPROVALS, &group.group_id, &approvals)?;
@@ -118,14 +126,22 @@ pub(super) fn withdrawn(
     }))
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Withdrawal {
+    pub p: [u8; 32],
+    pub nonce: [u8; 16],
+    pub request_hash: [u8; 32],
+    pub expires: u64,
+}
+
 pub(super) fn withdraw(
     store: &Store,
     group: &GroupRow,
-    p: [u8; 32],
-    nonce: [u8; 16],
-    request_hash: [u8; 32],
+    target: Withdrawal,
+    now: u64,
 ) -> Result<(), SdkError> {
-    let mut approvals: Vec<Approval> = store.read(APPROVALS, &group.group_id)?.unwrap_or_default();
+    let Withdrawal { p, nonce, request_hash, expires } = target;
+    let mut approvals = live_approvals(store, group, now)?;
     approvals.retain(|approval| approval.p != p);
     if approvals.len() >= 200 {
         return Err(host::fail("rate_limited", "approval intent capacity"));
@@ -137,8 +153,34 @@ pub(super) fn withdraw(
         authority: group.authority_hash,
         approver: super::display::our_p(&group.owner_seed),
         withdrawn: true,
+        expires,
     });
     store.write(APPROVALS, &group.group_id, &approvals)
+}
+
+fn live_approvals(store: &Store, group: &GroupRow, now: u64) -> Result<Vec<Approval>, SdkError> {
+    let mut approvals: Vec<Approval> = store.read(APPROVALS, &group.group_id)?.unwrap_or_default();
+    approvals.retain(|approval| approval.expires > now);
+    store.write(APPROVALS, &group.group_id, &approvals)?;
+    Ok(approvals)
+}
+
+pub(super) fn retire(
+    store: &Store,
+    group: &GroupRow,
+    p: [u8; 32],
+    nonce: [u8; 16],
+    request_hash: [u8; 32],
+) -> Result<(), SdkError> {
+    store.project(|pending| {
+        super::admit::retire_request(pending, group, &p, &nonce, &request_hash)?;
+        let mut approvals: Vec<Approval> =
+            pending.read(APPROVALS, &group.group_id)?.unwrap_or_default();
+        approvals.retain(|approval| {
+            !(approval.p == p && approval.nonce == nonce && approval.request_hash == request_hash)
+        });
+        pending.write(APPROVALS, &group.group_id, &approvals)
+    })
 }
 
 pub(super) fn ready_allowed(
@@ -203,7 +245,31 @@ pub(super) fn prepare(
         entry: admission::Entry { admission: entry, nonce: row.request_nonce, package_ref },
         package: row.key_package.clone(),
         request_hash: row.request_hash,
+        expires: row.expires_at,
     })
+}
+
+pub(super) fn reject_ready(
+    store: &Store,
+    group: &GroupRow,
+    ready: &Ready,
+    error: &SdkError,
+) -> Result<(), SdkError> {
+    let row = QueuedJoin {
+        p: join::parse_opened(&ready.entry.admission.raw)?.p,
+        join_pk_id: ready.entry.admission.join_pk_id,
+        key_package: Vec::new(),
+        sealed: Vec::new(),
+        kind: JoinKind::from_code(ready.entry.admission.kind)
+            .map_err(|e| host::fail("internal", e.to_string()))?,
+        requested_at: 0,
+        expires_at: ready.expires,
+        request_nonce: ready.entry.nonce,
+        reply_hpke_pk: [0; 32],
+        request_hash: ready.request_hash,
+        outcome: None,
+    };
+    reject(store, group, &row, error)
 }
 
 fn reject(
@@ -214,8 +280,9 @@ fn reject(
 ) -> Result<(), SdkError> {
     let mut rejected: Vec<Rejected> = store.read(OUTCOMES, &group.group_id)?.unwrap_or_default();
     rejected.retain(|old| old.p != row.p);
+    rejected.retain(|old| old.expires > row.requested_at);
     if rejected.len() >= 200 {
-        return Err(host::fail("rate_limited", "admission outcome capacity"));
+        rejected.drain(..rejected.len().saturating_sub(199));
     }
     let reason = match error {
         SdkError::Mls { code, .. } => *code,
@@ -226,6 +293,7 @@ fn reject(
         nonce: row.request_nonce,
         request_hash: row.request_hash,
         reason: reason.to_owned(),
+        expires: row.expires_at,
     });
     store.write(OUTCOMES, &group.group_id, &rejected)
 }
@@ -255,6 +323,7 @@ pub(super) async fn run(parts: &Parts<'_>, group: &mut GroupRow, now: u64) -> Re
         parts.store.read(OUTCOMES, &group.group_id)?.unwrap_or_default();
     rejected.retain(|old| live.contains(&(old.p, old.nonce)));
     parts.store.write(OUTCOMES, &group.group_id, &rejected)?;
+    live_approvals(parts.store, group, now)?;
     let selected = select(parts, group, queued, &rejected, now)?;
     if !selected.is_empty() && tokens::can_spend(parts.store, group, reserve(group), now)? {
         admit::begin(parts.store, group, selected)?;
@@ -306,7 +375,7 @@ fn select(
             Err(error) => return Err(error),
         };
         let opened = join::parse_opened(&ready.entry.admission.raw)?;
-        super::inspection::enqueue(parts.store, group, &row, &opened)?;
+        super::inspection::enqueue(parts.store, group, &row, &opened, now)?;
         if super::ban_policy::banned(
             parts.store,
             &group.group_id,

@@ -973,6 +973,19 @@ fn read_frame_tail(dec: &mut LgReader<'_>) -> (Vec<String>, Option<String>) {
     (mentions, reply_to)
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StateTag {
+    Roster,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(serde::Deserialize)]
+struct StateKind {
+    kind: Option<StateTag>,
+}
+
 fn apply_state(
     parts: &Parts<'_>,
     group: &mut GroupRow,
@@ -983,6 +996,12 @@ fn apply_state(
 ) -> Result<(), SdkError> {
     let now_ms = entry.appended_at_ms;
     let log_seq = entry.seq;
+    if bytes.len() > super::admission::MAX_BYTES
+        && serde_json::from_slice::<StateKind>(bytes)
+            .is_ok_and(|state| matches!(state.kind, Some(StateTag::Roster)))
+    {
+        return Err(fail("too_large", "admission State exceeds 1 MiB"));
+    }
     let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
         if !entry.envelope.header.revoke_ban_ids.is_empty() {
             return Err(fail("policy_rejected", "malformed unban plaintext"));

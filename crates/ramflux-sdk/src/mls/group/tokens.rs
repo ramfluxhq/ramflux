@@ -99,11 +99,27 @@ pub(crate) async fn take(
     now_ms: u64,
     seed: &[u8; 32],
 ) -> Result<Vec<TokenSecret>, SdkError> {
+    reserve(store, group, data_root, bucket, count, now_ms, seed).await?;
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    consume_reserved(store, group, bucket, count, now_ms)
+}
+
+pub(super) async fn reserve(
+    store: &Store,
+    group: &GroupRow,
+    data_root: &Path,
+    bucket: TokenBucket,
+    count: usize,
+    now_ms: u64,
+    seed: &[u8; 32],
+) -> Result<(), SdkError> {
     if bucket != TokenBucket::Open {
         super::ownership::require_active(&super::commit::load_group(store, &group.group_id)?)?;
     }
     if count == 0 {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let mut wallet = store.wallet(&group.group_id)?;
     roll_day(&mut wallet, now_ms);
@@ -135,10 +151,37 @@ pub(crate) async fn take(
     if bucket != TokenBucket::Open {
         super::ownership::require_active(&super::commit::load_group(store, &group.group_id)?)?;
     }
+    store.put_wallet(&group.group_id, &wallet)
+}
+
+pub(super) fn consume_reserved(
+    store: &Store,
+    group: &GroupRow,
+    bucket: TokenBucket,
+    count: usize,
+    now_ms: u64,
+) -> Result<Vec<TokenSecret>, SdkError> {
+    let current = if bucket == TokenBucket::Open {
+        store.group(&group.group_id)?.unwrap_or_else(|| group.clone())
+    } else {
+        super::commit::load_group(store, &group.group_id)?
+    };
+    if bucket != TokenBucket::Open {
+        super::ownership::require_active(&current)?;
+    }
+    let mut wallet = store.wallet(&group.group_id)?;
+    roll_day(&mut wallet, now_ms);
+    let width = count_u32(count)?;
+    if wallet.te != current.te
+        || (bucket != TokenBucket::Open
+            && spent(&wallet, bucket).saturating_add(width) > limit_of(bucket, &current, now_ms))
+        || list(&mut wallet, bucket).len() < count
+    {
+        return Err(limited(bucket, None));
+    }
     let mut out = Vec::with_capacity(count);
-    let pool = list(&mut wallet, bucket);
     for _ in 0..count {
-        let part = pool.pop().ok_or_else(|| limited(bucket, None))?;
+        let part = list(&mut wallet, bucket).pop().ok_or_else(|| limited(bucket, None))?;
         out.push(TokenSecret::from_parts(part.te, bucket, part.input, part.output));
     }
     add_spent(&mut wallet, bucket, width);

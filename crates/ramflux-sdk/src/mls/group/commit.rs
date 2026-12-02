@@ -956,6 +956,9 @@ pub(super) async fn fetch_request_receipt(
             return Err(fail("policy_rejected", "request decision binding"));
         }
     }
+    if row.outcome.is_some() {
+        super::election::retire(parts.store, group, row.p, row.request_nonce, row.request_hash)?;
+    }
     Ok(row)
 }
 
