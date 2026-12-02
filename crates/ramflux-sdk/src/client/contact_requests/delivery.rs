@@ -124,7 +124,13 @@ impl RamfluxClient {
             }
             return Ok(());
         };
-        if request.state == "accepted" {
+        // An obsolete request cannot gate a separately accepted new relationship.
+        let superseded = self.friend_link_peer_is_accepted(&root)?
+            && self
+                .account_db()?
+                .find_friend_link(&request.link_id)?
+                .is_some_and(|link| link.capability_revoked_at.is_some());
+        if request.state == "accepted" || superseded {
             return Ok(());
         }
         if request.state != "pending" || request.expires_at <= now_unix_timestamp() {

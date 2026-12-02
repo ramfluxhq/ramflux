@@ -128,7 +128,7 @@ impl AccountDb {
     /// # Errors
     /// Returns SQL failures. This does not clear a local block or grant device authority.
     pub fn confirm_reciprocal_contact(&self, root: &str, now: i64) -> Result<(), StorageError> {
-        self.connection.execute("UPDATE contact_request_projection SET state='accepted',updated_at=?2 WHERE contact_identity_commitment=?1 AND direction='outbound' AND state IN ('pending','declined','expired') AND EXISTS(SELECT 1 FROM contact_request_projection r WHERE r.contact_identity_commitment=?1 AND r.direction='inbound' AND r.state='accepted')",params![root,now])?;
+        self.connection.execute("UPDATE contact_request_projection SET state='accepted',updated_at=?2 WHERE contact_identity_commitment=?1 AND direction='outbound' AND state IN ('pending','declined','expired') AND EXISTS(SELECT 1 FROM contact_request_projection r WHERE r.contact_identity_commitment=?1 AND r.direction='inbound' AND r.state='accepted') AND EXISTS(SELECT 1 FROM friend_link_projection p WHERE p.link_id=contact_request_projection.link_id AND p.state='accepted' AND p.blocked=0 AND p.capability_revoked_at IS NULL)",params![root,now])?;
         Ok(())
     }
     /// # Errors
@@ -195,7 +195,7 @@ impl AccountDb {
         };
         Ok(retained || floor < 4096)
     }
-    /// Refresh expiry for a single selected request, independently of periodic maintenance.
+    /// Expire a selected request after its deadline or its exact link's revocation.
     /// # Errors
     /// Returns SQL failures.
     pub fn expire_contact_request(
@@ -204,7 +204,7 @@ impl AccountDb {
         direction: &str,
         now: i64,
     ) -> Result<(), StorageError> {
-        self.connection.execute("UPDATE contact_request_projection SET state='expired',updated_at=?3 WHERE contact_identity_commitment=?1 AND direction=?2 AND state='pending' AND expires_at<=?3",params![root,direction,now])?;
+        self.connection.execute("UPDATE contact_request_projection SET state='expired',updated_at=?3 WHERE contact_identity_commitment=?1 AND direction=?2 AND ((state='pending' AND expires_at<=?3) OR (state IN ('pending','accepted') AND EXISTS(SELECT 1 FROM friend_link_projection p WHERE p.link_id=contact_request_projection.link_id AND p.capability_revoked_at IS NOT NULL)))",params![root,direction,now])?;
         Ok(())
     }
     /// Consume one bounded rolling-window bucket. Invalid requests cannot roll this write back.

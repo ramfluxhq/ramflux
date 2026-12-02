@@ -443,6 +443,11 @@ impl RamfluxClient {
         Ok(())
     }
     fn replicate_contact_acceptance(&self, request: &ContactRequestRecord) -> Result<(), SdkError> {
+        self.record_outbound_contact_state(
+            &request.contact_identity_commitment,
+            "accepted",
+            now_unix_timestamp(),
+        )?;
         let manifest: crate::prekey::SdkDeviceManifestResponse = self
             .account_db()?
             .load_actor_state(&format!(
