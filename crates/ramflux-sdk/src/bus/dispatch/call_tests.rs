@@ -4,13 +4,23 @@
 //! Real account storage and mutation-boundary regressions for public rows and secret media replies.
 use super::*;
 use crate::client::call;
-use std::sync::{Arc, atomic::AtomicBool};
-pub(crate) fn fixture(
+pub(crate) async fn fixture(
     name: &str,
 ) -> Result<(ramflux_test_support::TestPath, LocalBusDaemonState, String), SdkError> {
     let root = crate::bus::runtime_tests::root(name);
-    let mut account =
-        crate::bus::runtime_tests::account(&root, "alice", None, Arc::new(AtomicBool::new(false)))?;
+    let mut account = crate::client::native_test_support::watchdog::within(
+        crate::bus::runtime_tests::born_account(
+            &root,
+            "alice",
+            "alice",
+            "device-alice",
+            b"actor-test-secret",
+            "target",
+        ),
+    )
+    .await
+    .map_err(|_| invalid("test: native call fixture exceeded its watchdog"))??
+    .state;
     let local = account.client.call_local_endpoint()?;
     let peer = CallEndpoint {
         principal_id: "bob".into(),
@@ -48,10 +58,10 @@ pub(crate) fn fixture(
 fn request(method: &str, id: &str) -> LocalBusFrame {
     LocalBusFrame::request("call-test", Some("alice".into()), "test", method, json!({"call_id":id}))
 }
-#[test]
-fn daemon_restart_ends_unrecoverable_calls_and_retains_a_public_timeline_record()
+#[tokio::test]
+async fn daemon_restart_ends_unrecoverable_calls_and_retains_a_public_timeline_record()
 -> Result<(), SdkError> {
-    let (_root, mut state, id) = fixture("call-restart")?;
+    let (_root, mut state, id) = fixture("call-restart").await?;
     let account = local_bus_account_mut(&mut state, "alice")?;
     account.client.voice_calls.clear();
     recover(account)?;
@@ -82,10 +92,10 @@ fn daemon_restart_ends_unrecoverable_calls_and_retains_a_public_timeline_record(
     Ok(())
 }
 
-#[test]
-fn committed_call_cache_refresh_is_idempotent_and_cannot_revive_a_restarted_call()
+#[tokio::test]
+async fn committed_call_cache_refresh_is_idempotent_and_cannot_revive_a_restarted_call()
 -> Result<(), SdkError> {
-    let (_root, mut state, _) = fixture("call-control-cache")?;
+    let (_root, mut state, _) = fixture("call-control-cache").await?;
     let account = local_bus_account_mut(&mut state, "alice")?;
     account.client.voice_calls.clear();
     recover(account)?;

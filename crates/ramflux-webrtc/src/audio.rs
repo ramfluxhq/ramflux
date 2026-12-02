@@ -22,6 +22,16 @@ pub const MIN_BITRATE: i32 = 6_000;
 /// Highest bitrate GCC may ask the encoder for.
 pub const MAX_BITRATE: i32 = 64_000;
 
+/// Per-second packet overhead at 50 audio frames: the largest `SFrame` header (17 bytes),
+/// AES-GCM tag (16), RTP header (12), and negotiated TWCC extension with padding (8).
+const PACKET_OVERHEAD_BPS: u64 = (17 + 16 + 12 + 8) * 8 * 50;
+
+/// Reserve packet overhead and ten percent for RTCP before assigning the pacer's budget
+/// to Opus. Giving the encoder the full paced rate makes encrypted packets accumulate.
+pub(crate) fn encoder_bitrate(transport_bps: u64) -> u64 {
+    transport_bps.saturating_mul(9).saturating_div(10).saturating_sub(PACKET_OVERHEAD_BPS)
+}
+
 /// One 20 ms mono frame.
 pub type PcmFrame = [i16; FRAME_SAMPLES];
 

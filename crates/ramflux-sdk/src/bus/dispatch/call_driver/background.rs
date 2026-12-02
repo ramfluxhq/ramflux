@@ -97,11 +97,14 @@ pub(crate) async fn pass(context: SessionContext, writer: Writer) -> Result<bool
         match crate::client::call::voice_link::run(&hub, &id, work, &config).await {
             Ok(done) => {
                 let voice_id = id.clone();
-                let _ = writer
+                let result = writer
                     .apply(move |account| {
                         crate::client::call::voice_link::commit(account, &voice_id, done)
                     })
                     .await;
+                if let Err(error) = result {
+                    tracing::debug!(call_id = %id, %error, "voice completion deferred");
+                }
             }
             Err(error) => {
                 tracing::debug!(%error, "voice transport deferred");
@@ -524,6 +527,16 @@ fn apply_one_resolution(
         ramflux_protocol::CallResolutionState::Ended
             | ramflux_protocol::CallResolutionState::Cancelled
     ) {
+        // Each invited device has its own Start. Cancelling a losing sibling
+        // after AnsweredElsewhere must not end the selected device's call.
+        if next.local == next.caller && next.row.answered_at.is_some() && bound.peer != next.callee
+        {
+            next.hold_media_for(&bound.peer);
+            tracing::debug!(call_id = %next.row.call_id, action = ?resolved.action,
+                decision = ?resolved.decision.state,
+                "voice terminal resolution retained selected peer");
+            return Ok(());
+        }
         let reason = if next.row.answered_at.is_some() {
             "completed"
         } else if next.local == next.caller {
@@ -804,7 +817,7 @@ mod tests {
     async fn transient_manifest_fetch_preserves_call_lease_and_contact_retry()
     -> Result<(), Box<dyn std::error::Error>> {
         let (root, mut state, id) =
-            crate::bus::dispatch::call::tests::fixture("call-directory-retry")?;
+            crate::bus::dispatch::call::tests::fixture("call-directory-retry").await?;
         let account = state.accounts.get_mut("alice").ok_or("account")?;
         account.client.account_db()?.persist_client_record(
             "conversation",

@@ -198,7 +198,10 @@ impl RamfluxClient {
                     db.write_transaction(|| self.import_history_page_item(entry, &source, item));
                 let code = match imported {
                     Ok(()) => continue,
-                    Err(error) => item_refusal(error)?,
+                    Err(error) => {
+                        tracing::debug!(item = index, %error, "own history item deferred or refused");
+                        item_refusal(error)?
+                    }
                 };
                 if state.refusals.len() >= RETIRED_CAPACITY {
                     state.refusals.pop_front();

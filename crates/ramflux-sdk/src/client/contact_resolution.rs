@@ -208,6 +208,16 @@ impl RamfluxClient {
                 .await
                 .map_err(manifest_failure)?;
         let db = self.account_db()?;
+        if self.contact_request_rejection_reason(&manifest.principal_commitment)?.is_some() {
+            return Err(SdkError::InboundRejected("contact peer is blocked".into()));
+        }
+        let live = db.friend_link_for_peer(&manifest.principal_commitment)?.filter(|link| {
+            link.state == "accepted" && !link.blocked && link.capability_revoked_at.is_none()
+        });
+        let link_id = live.as_ref().map_or_else(
+            || self.fresh_contact_link_id(&link_id),
+            |link| Ok(link.link_id.clone()),
+        )?;
         let replacement = self.contact_replacement(
             &old,
             principal,
@@ -230,7 +240,9 @@ impl RamfluxClient {
             } else {
                 (&own_commitment, &manifest.principal_commitment)
             };
-            self.establish_friend_link(&link_id, requester, target)?;
+            if live.is_none() {
+                self.establish_friend_link(&link_id, requester, target)?;
+            }
             self.resolve_contact_safety(
                 &mut identity,
                 &own_manifest,

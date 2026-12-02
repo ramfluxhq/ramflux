@@ -110,7 +110,8 @@ impl RamfluxClient {
             return Err(super::invalid("generated native contact consent missing"));
         }
         let verified = self.verify_contact_control(entry, route, bytes)?;
-        self.apply_contact_control(&verified)
+        self.apply_contact_control(&verified)?;
+        self.observe_contact_epoch(entry, &verified)
     }
 }
 

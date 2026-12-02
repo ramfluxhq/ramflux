@@ -117,17 +117,25 @@ impl AccountDb {
     ) -> Result<bool, StorageError> {
         let id = id.to_owned();
         let device_id = self.local_block_device_id();
+        let removal = matches!(&change, LinkConsentChange::Remove { .. });
         self.write_transaction(|| self.connection.call(move |db| {
             let (state,changed)=match change {
                 LinkConsentChange::Establish {requester,target,at} => ("lifted",db.execute("INSERT OR REPLACE INTO friend_link_projection(link_id,requester_id,target_id,state,remove_scope,blocked,capability_revoked_at,updated_at) VALUES(?1,?2,?3,'accepted',NULL,0,NULL,?4)",params![id,requester,target,at])?),
                 LinkConsentChange::Block(at) => ("blocked",db.execute("UPDATE friend_link_projection SET state='blocked',blocked=1,capability_revoked_at=coalesce(capability_revoked_at,?2),updated_at=?2 WHERE link_id=?1",params![id,at])?),
-                // The legacy decision vocabulary has no `removed` state, so removal uses the
-                // restrictive `blocked` decision until ID-01-FU-02 adds a dedicated state.
-                LinkConsentChange::Remove {scope,at} => ("blocked",db.execute("UPDATE friend_link_projection SET state='removed',remove_scope=?2,capability_revoked_at=coalesce(capability_revoked_at,?3),updated_at=?3 WHERE link_id=?1",params![id,scope,at])?),
+                // This decision restricts this exact link, not future requests from its peer.
+                LinkConsentChange::Remove {scope,at} => {
+                    let changed = db.execute("UPDATE friend_link_projection SET state='removed',remove_scope=?2,capability_revoked_at=coalesce(capability_revoked_at,?3),updated_at=?3 WHERE link_id=?1",params![id,scope,at])?;
+                    db.execute("UPDATE contact_request_projection SET state='expired',updated_at=?2 WHERE link_id=?1 AND state IN ('pending','accepted')",params![id,at])?;
+                    ("removed",changed)
+                },
                 LinkConsentChange::Unblock(at) => ("lifted",db.execute("UPDATE friend_link_projection SET state='accepted',blocked=0,capability_revoked_at=NULL,updated_at=?2 WHERE link_id=?1",params![id,at])?),
                 LinkConsentChange::Decline(at) => ("declined",db.execute("UPDATE friend_link_projection SET state='rejected',updated_at=?2 WHERE link_id=?1 AND state='pending'",params![id,at])?),
             };
             if changed==0 {return Ok(false)}
+            if removal {
+                db.execute("DELETE FROM contact_link_decision WHERE link_id=?1 AND NOT EXISTS(SELECT 1 FROM friend_link_projection p WHERE p.link_id=?1 AND p.blocked<>0)", [&id])?;
+                return Ok(true);
+            }
             let previous=db.query_row("SELECT decided_at FROM contact_link_decision WHERE link_id=?1",[&id],|r|r.get(0)).optional()?.unwrap_or(0);
             let counter = next_block_counter(db)?;
             db.execute("INSERT INTO contact_link_decision(link_id,state,decided_at,counter,device_id) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(link_id) DO UPDATE SET state=excluded.state,decided_at=excluded.decided_at,counter=excluded.counter,device_id=excluded.device_id",params![id,state,next_stamp(previous)?,counter,device_id])?;

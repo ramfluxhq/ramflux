@@ -10,6 +10,7 @@ pub(crate) mod attachment_roster;
 mod backup_activation;
 pub(crate) mod call;
 pub mod contact;
+mod contact_readd;
 pub(crate) mod contact_requests;
 pub(crate) mod contact_resolution;
 pub(crate) mod contact_roots;

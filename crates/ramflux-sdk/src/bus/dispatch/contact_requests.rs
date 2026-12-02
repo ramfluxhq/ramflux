@@ -94,6 +94,18 @@ pub(super) async fn dispatch(
         }
         Ok::<_, SdkError>(response)
     })?;
+    if decision == "accepted" {
+        let mut engine = account.session_client().await?;
+        let result = crate::bus::dispatch::conversation_security::ensure_dm(
+            &account.client,
+            &mut engine,
+            &record.contact_identity_commitment,
+            "contact-accept",
+        )
+        .await;
+        account.apply_session_metadata(engine);
+        result?;
+    }
     Ok(Some(local_bus_ok(response)))
 }
 

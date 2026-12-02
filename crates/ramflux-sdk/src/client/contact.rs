@@ -309,6 +309,7 @@ impl RamfluxClient {
     ) -> Result<FriendLinkRecord, SdkError> {
         let link = self.account_db()?.write_transaction(|| -> Result<_, SdkError> {
             let link = self.account_db()?.remove_friend_link(link_id, scope, removed_at)?;
+            self.revoke_contact_channel(&link)?;
             // Removal has no row in contact_link_decision; retain its own immutable journal token.
             self.account_db()?.persist_actor_state(
                 &format!("contact/removal-event/{link_id}"),
@@ -317,6 +318,9 @@ impl RamfluxClient {
             self.remove_principal_pairs(&link.requester_id)?;
             self.remove_principal_pairs(&link.target_id)?;
             self.append_contact_control_event("friend.removed", &link)?;
+            if matches!(link.remove_scope.as_deref(), Some("own_devices" | "both")) {
+                self.stage_own_contact_removal(&link)?;
+            }
             self.cascade_object_share_revocations(&link, "friend_removed", removed_at)?;
             Ok(link)
         })?;
@@ -435,6 +439,14 @@ impl RamfluxClient {
         &self,
         sender_id: &str,
     ) -> Result<Option<String>, SdkError> {
+        self.friend_rejection_reason_inner(sender_id, false)
+    }
+
+    pub(super) fn friend_rejection_reason_inner(
+        &self,
+        sender_id: &str,
+        allow_removed_request: bool,
+    ) -> Result<Option<String>, SdkError> {
         let commitment =
             self.account_db()?.client_record("identity", sender_id)?.and_then(|record| {
                 record
@@ -447,7 +459,9 @@ impl RamfluxClient {
                 if link.blocked {
                     return Ok(Some("friend.blocked".to_owned()));
                 }
-                if link.capability_revoked_at.is_some() {
+                if link.capability_revoked_at.is_some()
+                    && !(allow_removed_request && link.state == "removed")
+                {
                     return Ok(Some("friend.capability_revoked".to_owned()));
                 }
             }

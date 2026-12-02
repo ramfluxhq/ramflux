@@ -69,6 +69,11 @@ impl RamfluxClient {
             return Ok(());
         }
         let link = self.account_db()?.friend_link(link)?;
+        if link.state == "accepted"
+            && self.defer_own_contact_until_rekey(&manifest.principal_commitment, &link.link_id)?
+        {
+            return Ok(());
+        }
         let body = Contact { manifest: manifest.clone(), link }.bytes()?;
         self.stage_own_contact_body(&body)
     }
@@ -85,6 +90,16 @@ impl RamfluxClient {
         )?;
         Ok(true)
     }
+    pub(crate) fn stage_own_contact_removal(
+        &self,
+        link: &ramflux_storage::FriendLinkRecord,
+    ) -> Result<(), SdkError> {
+        if self.own_contact_roster()?.is_none_or(|(_, active, _)| active < 2) {
+            return Ok(());
+        }
+        self.stage_own_contact_body(&tombstone::encode(self, link)?)
+    }
+
     fn stage_own_contact_body(&self, body: &[u8]) -> Result<(), SdkError> {
         self.stage_own_contact_payload(
             body,
@@ -380,7 +395,13 @@ impl RamfluxClient {
         let existing = self
             .account_db()?
             .friend_link_for_peer(peer)?
-            .or(self.account_db()?.friend_link_for_peer(&contact.manifest.principal_id)?);
+            .or(self.account_db()?.friend_link_for_peer(&contact.manifest.principal_id)?)
+            .filter(|old| {
+                !(old.state == "removed"
+                    && old.capability_revoked_at.is_some()
+                    && !old.blocked
+                    && old.link_id != link.link_id)
+            });
         let pending = self.account_db()?.contact_request(peer, "inbound")?.filter(|request| {
             request.state == "pending" && request.expires_at > crate::prelude::now_unix_timestamp()
         });
@@ -397,9 +418,13 @@ impl RamfluxClient {
         if link_by_id.as_ref().is_some_and(|link| link.state == "accepted") {
             return Ok(OwnContactReceiveOutcome::AlreadyPresent);
         }
-        // An existing local block/revocation always wins over a delayed sibling acceptance.
-        if self.friend_rejection_reason(&contact.manifest.principal_id)?.is_none() {
+        // Exact old ids and peer-wide blocks still win over delayed sibling copies.
+        if link_by_id.as_ref().is_some_and(super::own_contact::contact_link_restricted) {
+            return Ok(OwnContactReceiveOutcome::AlreadyPresent);
+        }
+        if self.contact_request_rejection_reason(&contact.manifest.principal_id)?.is_none() {
             self.establish_friend_link(&link.link_id, &link.requester_id, &link.target_id)?;
+            self.adopt_contact_rekey(peer)?;
             if let Some(request) = pending {
                 self.decide_inbound_contact(&request, "accepted")?;
             }
