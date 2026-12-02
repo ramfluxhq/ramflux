@@ -132,7 +132,13 @@ async fn progress(rig: &Rig, baseline: usize) -> Case {
         snapshot().map_or_else(
             |error| format!("progress: {error}"),
             |(acked, submitted, stored)| {
-                format!("progress: acked={acked} submitted={submitted} stored={stored}")
+                let journal = rig.reader.journal_bounds().and_then(|bounds| {
+                    rig.reader.journal_after(bounds.head_seq.saturating_sub(16), 16)
+                });
+                format!(
+                    "progress: acked={acked} submitted={submitted} stored={stored} later={} journal={journal:?}",
+                    rig.later_message
+                )
             },
         )
     })?

@@ -294,6 +294,7 @@ fn unified_tampered_commitment_never_reaches_the_reader_after_restart() -> e2e::
     let bob_d = e2e::spawn_daemon_with_env(socket, root, &env)?;
     unlock_account_with_timeout(&bob_d, &bob, Duration::from_secs(10))?;
     e2e::wait_json(&bob_d, &["account", "status", "--account", &bob.id], |_| marker.exists())?;
+    eprintln!("unified gate: first binding mutation observed");
     assert_tampered_absent(&bob_d, &bob, &conversation, &calibration, secret)?;
     let (socket, root) = crash_daemon(bob_d)?;
     std::fs::remove_file(&marker)?;
@@ -301,6 +302,7 @@ fn unified_tampered_commitment_never_reaches_the_reader_after_restart() -> e2e::
     unlock_account_with_timeout(&bob_d, &bob, Duration::from_secs(10))?;
     // The bad entry must be retried from durable state, never converted into a visible row.
     e2e::wait_json(&bob_d, &["account", "status", "--account", &bob.id], |_| marker.exists())?;
+    eprintln!("unified gate: binding mutation retried after restart");
     assert_tampered_absent(&bob_d, &bob, &conversation, &calibration, secret)?;
     Ok(())
 }
