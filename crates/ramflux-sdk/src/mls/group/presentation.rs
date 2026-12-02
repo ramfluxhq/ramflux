@@ -308,6 +308,13 @@ impl GroupEngine<'_> {
             view.pending = None;
             return parts.store.put_view(&group.group_id, &view);
         }
+        // Log notices and foreground commands must not turn the pending desk into a
+        // fresh signed connection for every local read or replayed group entry.
+        let last: u64 = parts.store.read("rf/lg/requests-polled-at", &group.group_id)?.unwrap_or(0);
+        if now_ms >= last && now_ms - last < super::lifecycle::PENDING_POLL_MS {
+            return Ok(());
+        }
+        parts.store.write("rf/lg/requests-polled-at", &group.group_id, &now_ms)?;
         let rows = tokio::time::timeout(
             std::time::Duration::from_secs(90),
             super::admin::requests(parts, &group.group_id, now_ms),

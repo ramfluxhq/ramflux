@@ -251,7 +251,7 @@ impl<'a> GroupEngine<'a> {
         join::welcome_poll(self.client, self.runtime.mls(), &store, group_id, now_ms).await
     }
 
-    pub(crate) async fn delete_own(
+    pub(crate) async fn delete_post(
         &self,
         group_id: &[u8; 32],
         post_id: &str,
@@ -260,7 +260,7 @@ impl<'a> GroupEngine<'a> {
         let store = self.store_handle()?;
         let parts =
             Parts { mls: self.runtime.mls(), store: &store, root: join::data_root(self.client)? };
-        post::delete_own(&parts, group_id, post_id, now_ms).await
+        post::delete_post(&parts, group_id, post_id, now_ms).await
     }
 
     pub(crate) async fn apply(

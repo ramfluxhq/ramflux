@@ -62,7 +62,9 @@ impl AccountRuntime {
         let deadline = if attachment_enable {
             admission.command_deadline
         } else {
-            admission.admitted_at + self.timeouts.network_wait
+            // Queue residence must not consume the readiness window. Allow one
+            // bounded reconnect retry while preserving the absolute command fence.
+            admission.network_deadline(self.timeouts.network_wait)
         };
         // Subscribe before checking readiness or enqueueing a head request.
         let changed = connection.snapshot_watch();
@@ -71,6 +73,12 @@ impl AccountRuntime {
             admission.set_readiness_pending(!live);
         }
         if !live {
+            tracing::debug!(
+                admitted_elapsed_ms = admission.admitted_at.elapsed().as_millis(),
+                readiness_remaining_ms =
+                    deadline.saturating_duration_since(Instant::now()).as_millis(),
+                "command awaiting account reconnect"
+            );
             #[cfg(test)]
             if let Some(gate) = &self.state.config.test_network_command_gate {
                 gate.waiting.notify_one();

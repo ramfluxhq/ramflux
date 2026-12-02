@@ -14,6 +14,7 @@ use crate::{RamfluxClient, SdkError};
 
 pub(super) const DEVICE_JOBS: &str = "rf/lg/device-jobs";
 const POLL_SECONDS: u64 = 10;
+pub(super) const PENDING_POLL_MS: u64 = POLL_SECONDS * 1000;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct DeviceJob {

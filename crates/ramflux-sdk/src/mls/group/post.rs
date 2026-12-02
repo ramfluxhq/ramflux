@@ -56,7 +56,7 @@ pub(crate) async fn submit_application(
     .await
 }
 
-pub(crate) async fn delete_own(
+pub(crate) async fn delete_post(
     parts: &Parts<'_>,
     group_id: &[u8; 32],
     post_id: &str,
@@ -66,9 +66,12 @@ pub(crate) async fn delete_own(
     super::ownership::require_active(&group)?;
     super::ban_policy::require_ready(parts.store, group_id)?;
     let rows = parts.store.history(group_id)?;
-    let Some(row) = rows.iter().find(|row| row.post_id == post_id && row.is_me) else {
+    let Some(row) = rows.iter().find(|row| row.post_id == post_id) else {
         return Err(fail("not_found", "post"));
     };
+    if !row.is_me && !group.admin {
+        return Err(fail("not_author", post_id));
+    }
     if row.log_seq.is_none() {
         mark_deleted(parts, group_id, post_id, 0)?;
         return Ok(SendState::Sent { log_seq: 0 });

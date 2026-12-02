@@ -347,7 +347,7 @@ fn apply_one(
         | EnvKind::Post
         | EnvKind::State
         | EnvKind::Tombstone => {
-            if header.kind == EnvKind::State {
+            if matches!(header.kind, EnvKind::State | EnvKind::Tombstone) {
                 super::roster::cache_tree(parts, &group.group_id)?;
             }
             if header.kind == EnvKind::Commit {
@@ -703,12 +703,24 @@ fn record_application(
     let header = &entry.envelope.header;
     if header.kind == EnvKind::Tombstone {
         let post_id = b64(&header.post_id);
-        super::media::erase(parts.store, &group.group_id, &header.post_id)?;
         let mut rows = parts.store.history(&group.group_id)?;
         if let Some(row) = rows.iter_mut().find(|row| row.post_id == post_id) {
+            let tree: Vec<([u8; 32], u32)> =
+                parts.store.read("rf/lg/tree", &group.group_id)?.unwrap_or_default();
+            let sender = tree
+                .iter()
+                .find(|(_, leaf)| *leaf == sender_leaf)
+                .map(|(p, _)| p)
+                .ok_or_else(|| fail("policy_rejected", "delete sender"))?;
+            if b64(sender) != row.author_p {
+                require_state_admin(parts, group, sender_leaf)?;
+            }
             "deleted".clone_into(&mut row.state);
+            row.body.clear();
             row.attachments.clear();
+            row.send = None;
         }
+        super::media::erase(parts.store, &group.group_id, &header.post_id)?;
         parts.store.put_history(&group.group_id, &rows)?;
         let post_log_seq = parts
             .store

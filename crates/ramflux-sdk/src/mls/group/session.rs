@@ -6,20 +6,25 @@
 use super::store::Store;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::SdkError;
-use crate::gateway::{
-    GatewayClientFrame, GatewayServerFrame, GatewaySessionConfig, GroupHostReply,
-};
+use crate::gateway::{GatewayClientFrame, GatewayServerFrame, GroupHostReply};
 
 use super::host::{b64, b64_bytes, fail};
 
 struct GroupSocket {
-    _transport: crate::gateway::engine::GatewaySessionClientTransport,
+    _transport: ramflux_transport::QuicGatewayClient,
     stream: Box<dyn ramflux_transport::GatewaySessionTransport + Send>,
     seq: u64,
     last_log_seq: Option<u64>,
 }
+
+// The frame budget covers large catch-up pages. Connection liveness is separate:
+// QUIC keep-alives must detect a lost gateway before the account command expires.
+const GROUP_CONNECTION_IDLE: Duration = Duration::from_secs(3);
+const GROUP_KEEP_ALIVE: Duration = Duration::from_secs(1);
+const GROUP_FRAME_TIMEOUT: Duration = Duration::from_secs(60);
 
 async fn open(
     endpoint: &str,
@@ -44,10 +49,23 @@ async fn open(
             },
         )
         .await?;
-    let mut config = GatewaySessionConfig::quic(quic);
-    config.timeout = std::time::Duration::from_secs(60);
-    let (transport, mut stream, _kind) =
-        crate::gateway::engine::open_gateway_session_transport(&config).await?;
+    let config = ramflux_transport::quic_gateway_session_client_config(
+        &quic.ca_cert,
+        GROUP_CONNECTION_IDLE,
+        GROUP_KEEP_ALIVE,
+    )?;
+    let transport = ramflux_transport::QuicGatewayClient::connect_pooled(
+        quic.bind_addr,
+        quic.gateway_addr,
+        &quic.server_name,
+        config,
+        GROUP_FRAME_TIMEOUT,
+        GROUP_FRAME_TIMEOUT,
+    )
+    .await
+    .map_err(group_connect_error)?;
+    let mut stream: Box<dyn ramflux_transport::GatewaySessionTransport + Send> =
+        Box::new(transport.open_bidi_stream().await?);
     crate::gateway::engine::write_gateway_client_frame(&mut *stream, &first).await?;
     let opened =
         tokio::time::timeout(std::time::Duration::from_secs(60), read_opened(&mut *stream))
@@ -66,6 +84,17 @@ async fn open(
     Ok(socket)
 }
 
+fn group_connect_error(error: ramflux_transport::QuicConnectPhase) -> SdkError {
+    use ramflux_transport::{QuicConnectPhase, TransportError};
+    match error {
+        QuicConnectPhase::Setup(message) | QuicConnectPhase::HandshakeFailed(message) => {
+            TransportError::Quic(message).into()
+        }
+        QuicConnectPhase::HandshakeTimeout => fail("host_unreachable", "group handshake timed out"),
+        QuicConnectPhase::HandshakeSecurity(message) => TransportError::Tls(message).into(),
+    }
+}
+
 async fn read_opened(
     stream: &mut (dyn ramflux_transport::GatewaySessionTransport + Send),
 ) -> Result<String, SdkError> {
@@ -75,7 +104,7 @@ async fn read_opened(
         match frame {
             GatewayServerFrame::GroupOpened { status } => return Ok(status),
             GatewayServerFrame::Nack { reason } | GatewayServerFrame::Close { reason } => {
-                return Err(fail("internal", reason));
+                return Err(fail(status_code(&reason), reason));
             }
             _ => {}
         }
@@ -112,7 +141,7 @@ impl GroupSocket {
                     self.last_log_seq = Some(log_seq);
                 }
                 GatewayServerFrame::Nack { reason } | GatewayServerFrame::Close { reason } => {
-                    return Err(fail("internal", reason));
+                    return Err(fail(status_code(&reason), reason));
                 }
                 _ => {}
             }
@@ -169,7 +198,7 @@ pub(crate) fn status_code(status: &str) -> &'static str {
         "already_joined" => "already_member",
         "pending_full" => "queue_full",
         "leaf_cap" => "group_full",
-        "quota" | "paced" => "rate_limited",
+        "rate_limited" | "quota" | "paced" => "rate_limited",
         "unauthorized" => "unauthorized",
         _ => "internal",
     }
@@ -240,15 +269,26 @@ where
         .clone();
     let mut socket = slot.acquire().await;
     if let Some(live) = socket.as_mut() {
-        match live.call(op, body).await {
-            Ok(reply) => return Ok(reply),
-            Err(_) => {
-                *socket = None;
-            }
+        let started = std::time::Instant::now();
+        tracing::debug!(op, "group cached exchange begin");
+        if let Ok(reply) = live.call(op, body).await {
+            return Ok(reply);
         }
+        tracing::debug!(
+            op,
+            elapsed_ms = started.elapsed().as_millis(),
+            "group cached exchange lost connection"
+        );
+        *socket = None;
     }
+    let started = std::time::Instant::now();
+    tracing::debug!("group session reopen begin");
     let first = open_frame().await?;
     let mut fresh = open(endpoint, data_root, first, true).await?;
+    tracing::debug!(
+        elapsed_ms = started.elapsed().as_millis(),
+        "group session reopened and subscribed"
+    );
     let result = fresh.call(op, body).await;
     if result.is_ok() {
         *socket = Some(fresh);
@@ -339,6 +379,7 @@ async fn wait_on_socket(id: [u8; 32], slot: &HeldSocket) -> [u8; 32] {
             }
             Ok((GatewayServerFrame::Close { .. } | GatewayServerFrame::Nack { .. }, _))
             | Err(_) => {
+                tracing::debug!("group idle connection lost; scheduling resubscription");
                 *held = None;
                 return id;
             }
