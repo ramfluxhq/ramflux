@@ -173,9 +173,10 @@ impl RamfluxClient {
             return self.apply_contact_response(control);
         }
         match self.account_db()?.write_transaction(|| {
-            match self.apply_contact_request(control).map_err(ContactApplyError::Failure)? {
-                true => Ok(()),
-                false => Err(ContactApplyError::Unchanged),
+            if self.apply_contact_request(control).map_err(ContactApplyError::Failure)? {
+                Ok(())
+            } else {
+                Err(ContactApplyError::Unchanged)
             }
         }) {
             Ok(()) | Err(ContactApplyError::Unchanged) => Ok(()),
