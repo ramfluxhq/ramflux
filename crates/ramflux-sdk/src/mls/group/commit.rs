@@ -801,10 +801,9 @@ pub(crate) async fn elect(
         )? {
             continue;
         }
-        if group.approval
-            && !group.admin
-            && row.kind == ramflux_crypto::large_group::JoinKind::Invite
-        {
+        // Invite approval is an explicit admin action, never a background election.
+        // Own-device requests still use the existing automatic admission path.
+        if group.approval && row.kind == ramflux_crypto::large_group::JoinKind::Invite {
             continue;
         }
         if !election_ready(group, &roster, &opened, row.kind, now_ms)? {
