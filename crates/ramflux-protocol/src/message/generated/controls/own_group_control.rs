@@ -5,12 +5,9 @@
 #[allow(unused_imports)]
 use super::super::*;
 
-/// Account-private commands addressed to the designated group-owner device.
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
 pub struct OwnGroupControl {
-    #[prost(bytes = "vec", tag = "3")]
     pub delivery_nonce: ::prost::alloc::vec::Vec<u8>,
-    #[prost(oneof = "own_group_control::Packet", tags = "1, 2, 4")]
     pub packet: ::core::option::Option<own_group_control::Packet>,
 }
 /// Nested message and enum types in `OwnGroupControl`.
