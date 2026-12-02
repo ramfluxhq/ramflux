@@ -638,10 +638,12 @@ impl GroupEngine<'_> {
         let rows = store.history(group_id)?;
         match rows.iter().find(|row| row.post_id == post_id) {
             None => return Err(fail("message_not_found", post_id)),
-            Some(row) if !row.is_me => return Err(fail("not_author", post_id)),
+            Some(row) if !row.is_me && !super::commit::load_group(&store, group_id)?.admin => {
+                return Err(fail("not_author", post_id));
+            }
             Some(_) => {}
         }
-        let state = self.delete_own(group_id, post_id, now_ms).await?;
+        let state = self.delete_post(group_id, post_id, now_ms).await?;
         let group = super::commit::load_group(&store, group_id)?;
         let wallet = store.wallet(group_id)?;
         let quota = super::tokens::quota_view(&group, &wallet, now_ms);
@@ -662,9 +664,10 @@ impl GroupEngine<'_> {
         self.require_current(group, now).await?;
         self.media_group_gate(group)?;
         let store = self.store_handle()?;
+        let current = super::commit::load_group(&store, group)?;
         let rows = store.history(group)?;
         match rows.iter().find(|row| row.post_id == post) {
-            Some(row) if row.is_me => Ok(()),
+            Some(row) if row.is_me || current.admin => Ok(()),
             Some(_) => Err(fail("not_author", post)),
             None => Err(fail("message_not_found", post)),
         }

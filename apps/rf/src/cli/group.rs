@@ -18,7 +18,7 @@ pub(crate) enum GroupAction {
     Info(GroupScoped),
     Members(GroupPage),
     Invite(GroupInvite),
-    /// `rf group join --account --link` or `rf group join pending --account`.
+    /// `rf group join --account --link` or `rf group join --account pending`.
     Join(GroupJoin),
     Requests(GroupRequests),
     Send(GroupSend),
@@ -114,7 +114,6 @@ pub(crate) struct InviteRevoke {
 }
 
 #[derive(Args)]
-#[command(args_conflicts_with_subcommands = true)]
 pub(crate) struct GroupJoin {
     #[arg(long, allow_hyphen_values = true)]
     pub(crate) account: String,

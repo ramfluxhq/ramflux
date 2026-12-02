@@ -747,6 +747,11 @@ pub(crate) async fn elect(
     if group.last_commit_ms != 0 && now_ms.saturating_sub(group.last_commit_ms) < gap {
         return Ok(());
     }
+    let last: u64 = parts.store.read("rf/lg/election-polled-at", &group.group_id)?.unwrap_or(0);
+    if now_ms >= last && now_ms - last < super::lifecycle::PENDING_POLL_MS {
+        return Ok(());
+    }
+    parts.store.write("rf/lg/election-polled-at", &group.group_id, &now_ms)?;
     let roster = parts.store.roster(&group.group_id)?;
     let signed = SignedReq::sign("join.pending", &group.group_id, &group.owner_seed, Vec::new());
     let reply = ident_call(
