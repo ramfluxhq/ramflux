@@ -39,8 +39,13 @@ pub(super) fn require_not_revoked(client: &RamfluxClient) -> Result<(), SdkError
     client.require_native_pair_device_not_revoked()
 }
 
-/// The own-account authority for a removal turn. `None` means uncertain: do nothing this turn.
-fn removal_authority(client: &RamfluxClient) -> Option<VerifiedRecord> {
+/// Whether this device is currently authorized for group use. `false` means uncertain: do
+/// nothing this turn. The device-root record is only consulted here, never for the roster.
+fn removal_ready(client: &RamfluxClient) -> bool {
+    removal_check(client).is_some()
+}
+
+fn removal_check(client: &RamfluxClient) -> Option<()> {
     let own = client.owned_device_identity().ok()?;
     let branch = client.device_branch.as_ref()?;
     let authority = current(client, own.root_commitment()).ok()?;
@@ -53,7 +58,7 @@ fn removal_authority(client: &RamfluxClient) -> Option<VerifiedRecord> {
     let cert = authority.authorize(&reference, "group", now).ok()?;
     let key = host::b64_fixed::<32>(&cert.branch_signing_public_key).ok()?;
     (branch.device_id == own.device_id() && key == branch.signing_key.verifying_key().to_bytes())
-        .then_some(authority)
+        .then_some(())
 }
 
 fn credential_binding(credential: &[u8]) -> Result<(DeviceRef, [u8; 32]), SdkError> {
@@ -317,7 +322,11 @@ pub(super) async fn remove(
     {
         return Ok(false);
     }
-    let Some(authority) = removal_authority(client) else { return Ok(false) };
+    if !removal_ready(client) {
+        return Ok(false);
+    }
+    let Ok(anchor) = client.own_account_anchor() else { return Ok(false) };
+    let Ok(authority) = current(client, &anchor) else { return Ok(false) };
     let ours = display::our_p(&group.owner_seed);
     let roster = parts.store.roster(&group.group_id)?;
     if !roster
