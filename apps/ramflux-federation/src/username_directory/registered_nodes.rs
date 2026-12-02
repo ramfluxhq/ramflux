@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Span Brain
 
-//! Centre-provisioned list of home nodes the witness accepts reports from (K7B-WITNESS-01).
+//! Centre-provisioned list of home nodes the witness accepts reports from (witness reporting).
 //! The producer writes the file with tmp + rename; the witness polls it and keeps the last good
 //! list when an update is invalid. An expired list refuses every node until a fresh one arrives.
 use super::{Error, Result, error, refuse};

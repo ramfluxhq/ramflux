@@ -51,7 +51,8 @@ fn generated_identity(sender: &Fixture, id: &str) -> Result<g::EventIdentity, Sd
     };
     let mut sequence_bytes = [0; 8];
     sequence_bytes.copy_from_slice(&blake3::hash(id.as_bytes()).as_bytes()[..8]);
-    let sequence = u64::from_be_bytes(sequence_bytes).max(1);
+    // The high bit is reserved for imported snapshot identities.
+    let sequence = (u64::from_be_bytes(sequence_bytes) & i64::MAX as u64).max(1);
     Ok(g::EventIdentity {
         id: g::identity::derive(&author, "c", sequence)
             .map_err(|_| invalid("test identity"))?

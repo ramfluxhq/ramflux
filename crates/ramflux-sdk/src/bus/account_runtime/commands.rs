@@ -157,6 +157,18 @@ impl AccountRuntime {
         }
     }
 
+    fn apply_media(
+        &mut self,
+        command: super::super::media::MediaCommand,
+    ) -> Result<super::super::media::MediaResult, SdkError> {
+        let account = self
+            .state
+            .accounts
+            .get_mut(&self.id)
+            .ok_or_else(|| SdkError::AccountNotOpen(self.id.clone()))?;
+        super::super::media::apply(account, command)
+    }
+
     async fn apply_private(
         &mut self,
         backup: super::super::actor::PrivateCommand,
@@ -165,13 +177,7 @@ impl AccountRuntime {
         match backup {
             super::super::actor::PrivateCommand::Media { command, reply } => {
                 if !reply.is_closed() {
-                    let result = self
-                        .state
-                        .accounts
-                        .get_mut(&self.id)
-                        .ok_or_else(|| SdkError::AccountNotOpen(self.id.clone()))
-                        .and_then(|account| super::super::media::apply(account, command));
-                    let _ = reply.send(result);
+                    let _ = reply.send(self.apply_media(command));
                 }
             }
             #[cfg(test)]

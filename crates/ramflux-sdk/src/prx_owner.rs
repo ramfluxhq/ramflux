@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Span Brain
 
 //! PRX follow-up for the desktop daemon. The account writer does not call PRX.
-//! The full config of an agent is published after `agent.create` returns a plan anchor (AGENT-MGMT-01A:
+//! The full config of an agent is published after `agent.create` returns a plan anchor (agent management:
 //! provider, model, autonomy, prompt, tools, enabled and limits, with or without limits). Purge runs
 //! after local `agent.delete`. History erase uses the conversation id as the
 //! session id, which matches PRX only when that session was created with the

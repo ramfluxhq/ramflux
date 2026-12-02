@@ -534,7 +534,7 @@ impl<E: EngineProvider> AgentHost<E> {
         if !self.engine.bridge_lifecycle() {
             return Ok(());
         }
-        let count = self.member_count(bus, conversation).await?;
+        let count = Self::member_count(conversation)?;
         let title = conversation["title"].as_str().filter(|title| !title.is_empty());
         let wire_kind = if conversation["group_id"].is_string() { "group" } else { "dm" };
         let wire_mentioned = if wire_kind == "group" {
@@ -652,11 +652,7 @@ impl<E: EngineProvider> AgentHost<E> {
         Ok(Some(participant::bridge_sender(bus, message).await?))
     }
 
-    async fn member_count(
-        &mut self,
-        _bus: &mut impl AgentBus,
-        conversation: &serde_json::Value,
-    ) -> Result<u32> {
+    fn member_count(conversation: &serde_json::Value) -> Result<u32> {
         let len = if conversation["group_id"].is_string() {
             conversation["member_count"]
                 .as_u64()

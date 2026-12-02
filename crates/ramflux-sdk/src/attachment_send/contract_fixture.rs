@@ -66,10 +66,18 @@ impl Fixture {
         let request =
             LocalBusFrame::request("media-contract", Some(id), "ramflux.sdk.v1", method, body);
         let result = match method {
-            "attachment.import.begin" => handles::begin(&mut self.account, &request).await?,
-            "attachment.import.read" => handles::read(&mut self.account, &request).await?,
-            "attachment.import.status" => handles::status(&mut self.account, &request).await?,
-            "attachment.import.finish" => handles::finish(&mut self.account, &request).await?,
+            "attachment.import.begin" => {
+                Box::pin(handles::begin(&mut self.account, &request)).await?
+            }
+            "attachment.import.read" => {
+                Box::pin(handles::read(&mut self.account, &request)).await?
+            }
+            "attachment.import.status" => {
+                Box::pin(handles::status(&mut self.account, &request)).await?
+            }
+            "attachment.import.finish" => {
+                Box::pin(handles::finish(&mut self.account, &request)).await?
+            }
             "attachment.import.cancel" => handles::cancel(&mut self.account, &request)?,
             _ => return Err("unsupported fixture method".into()),
         };
@@ -85,6 +93,10 @@ impl Fixture {
     pub(crate) async fn ready(&mut self, operation: &str) -> TestResult<Value> {
         let begun = self.begin(operation).await?;
         tokio::time::timeout(Duration::from_secs(10), async {
+            crate::bus::account_runtime::attachment_sends::complete_fixture_import(
+                &mut self.account,
+            )
+            .await;
             loop {
                 let status = self
                     .call("attachment.import.status", json!({"import_id":begun["import_id"]}))

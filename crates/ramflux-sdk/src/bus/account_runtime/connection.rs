@@ -322,14 +322,13 @@ impl AccountRuntime {
             }
             AccountWork::EnsureDm { generation, anchor, manifest, class, reply } => {
                 if generation == handle.generation() && !reply.is_closed() {
-                    let result = Self::apply_mls_prepare(account, anchor, manifest, class).await;
-                    let _ = reply.send(result);
+                    let _ =
+                        reply.send(Self::apply_mls_prepare(account, anchor, manifest, class).await);
                 }
             }
             AccountWork::PrepareMlsReceive { generation, entry, reply } => {
                 if generation == handle.generation() && !reply.is_closed() {
-                    let result = Self::apply_mls_receive(account, &entry).await;
-                    let _ = reply.send(result);
+                    let _ = reply.send(Self::apply_mls_receive(account, &entry).await);
                 }
             }
             AccountWork::Courier(work) => {
@@ -386,16 +385,27 @@ impl AccountRuntime {
                 let _ = reply.send(result);
             }
             AccountWork::Failed { generation, error } => {
-                if generation == handle.generation() && account.client.born_v3_account.is_some() {
-                    super::super::native_account::record_networking(account, Some(&error))?;
-                    publish_networking = true;
-                    if super::super::host_branch::stop_if_revoked(account, &error).await {
-                        handle.signal_stop();
-                    }
-                }
+                publish_networking =
+                    Self::apply_connection_failure(account, &handle, generation, &error).await?;
             }
         }
         Ok(publish_networking)
+    }
+
+    async fn apply_connection_failure(
+        account: &mut LocalBusAccountState,
+        handle: &crate::bus::connection_manager::ConnectionHandle,
+        generation: u64,
+        error: &SdkError,
+    ) -> Result<bool, SdkError> {
+        if generation != handle.generation() || account.client.born_v3_account.is_none() {
+            return Ok(false);
+        }
+        super::super::native_account::record_networking(account, Some(error))?;
+        if super::super::host_branch::stop_if_revoked(account, error).await {
+            handle.signal_stop();
+        }
+        Ok(true)
     }
 
     async fn apply_group_poll(

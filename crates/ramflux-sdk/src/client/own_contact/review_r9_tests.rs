@@ -42,7 +42,7 @@ async fn removed_and_blocked_contacts_arrive_before_acceptances_and_cannot_be_re
         assert_eq!(own.stage_contact_backfill_batch()?, 2);
         assert_eq!(own.stage_contact_backfill_batch()?, 4);
         let work = own.account_db()?.list_actor_states::<serde_json::Value>("own-device/send/")?;
-        // BLOCK-PERSIST-01 also queues one full-set broadcast. Contact order is the assertion.
+        // block-decision sync also queues one full-set broadcast. Contact order is the assertion.
         let mut staged = work
             .iter()
             .filter(|job| {
@@ -111,7 +111,13 @@ async fn missing_peer_manifest_leaves_cursor_retryable_until_authority_arrives()
         own.persist_identity_directory(&manifest)?;
         assert_eq!(own.stage_contact_backfill_batch()?, 1);
         assert_eq!(own.stage_contact_backfill_batch()?, 0);
-        assert_eq!(own.account_db()?.actor_state_usage("own-device/send/")?.0, 1);
+        let contact_jobs = own
+            .account_db()?
+            .list_actor_states::<serde_json::Value>("own-device/send/")?
+            .into_iter()
+            .filter(|job| job["intent"]["conversation"] == "own-contact")
+            .count();
+        assert_eq!(contact_jobs, 1, "contact backfill must stage exactly one contact job");
         Ok(())
     })
     .await?
@@ -179,7 +185,13 @@ async fn unreachable_contact_manifest_is_throttled_then_parked_without_blocking_
         assert_eq!(parked.len(), 1);
         assert_eq!(parked[0]["reason"], "manifest_retry_exhausted");
         assert_eq!(parked[0]["attempts"], 5);
-        assert_eq!(own.account_db()?.actor_state_usage("own-device/send/")?.0, 1);
+        let contact_jobs = own
+            .account_db()?
+            .list_actor_states::<serde_json::Value>("own-device/send/")?
+            .into_iter()
+            .filter(|job| job["intent"]["conversation"] == "own-contact")
+            .count();
+        assert_eq!(contact_jobs, 1, "contact backfill must stage exactly one contact job");
         Ok(())
     })
     .await?

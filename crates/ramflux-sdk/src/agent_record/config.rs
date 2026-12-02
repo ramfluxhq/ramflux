@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Span Brain
 
-//! The config mirror of an agent record (AGENT-MGMT-01A) and the checks `agent.create`,
+//! The config mirror of an agent record (agent management) and the checks `agent.create`,
 //! `agent.update` and the record store share. PRX owns the real config; the desktop keeps this
 //! mirror so `agent.get` can show it. Every check here is closed: a value outside it is refused
 //! before any effect.

@@ -510,7 +510,13 @@ mod tests {
             assert_eq!(own.stage_contact_backfill_batch()?, 0); // Restriction pass precedes acceptances.
             assert_eq!(own.stage_contact_backfill_batch()?, 1);
             assert_eq!(own.stage_contact_backfill_batch()?, 0);
-            assert_eq!(own.account_db()?.actor_state_usage("own-device/send/")?.0, 1);
+            let contact_jobs = own
+                .account_db()?
+                .list_actor_states::<serde_json::Value>("own-device/send/")?
+                .into_iter()
+                .filter(|job| job["intent"]["conversation"] == "own-contact")
+                .count();
+            assert_eq!(contact_jobs, 1, "contact backfill must stage exactly one contact job");
             Ok(())
         })
         .await?

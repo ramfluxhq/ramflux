@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Span Brain
 
-//! Block decisions replicated between the account's own devices (BLOCK-PERSIST-01).
+//! Block decisions replicated between the account's own devices (block-decision sync).
 //!
 //! Order key: `(counter, device_id, state rank)`. `counter` is a Lamport value: a local decision
 //! takes one above the largest counter in the decision tables, and an applied remote decision

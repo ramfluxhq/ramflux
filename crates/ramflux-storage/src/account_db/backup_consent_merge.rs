@@ -5,7 +5,7 @@
 use super::backup_database::BackupDatabase;
 use crate::StorageError;
 /// Order tuple of one decision: `(counter, device_id, state rank)`; a larger tuple supersedes.
-/// BLOCK-PERSIST-01: the Lamport counter is the only ordering key (`decided_at` is display only).
+/// block-decision sync: the Lamport counter is the only ordering key (`decided_at` is display only).
 /// A block outranks a decline, and a decline outranks a lift, on an exact tie.
 fn consent_rank(state: &str) -> String {
     format!("CASE {state} WHEN 'blocked' THEN 2 WHEN 'declined' THEN 1 ELSE 0 END")
@@ -83,7 +83,7 @@ impl BackupDatabase {
         ))?;
         self.merge_link_consent_decisions()?;
         // A restored device may hold a stale block set: stay fail-closed until a sibling answers
-        // or the bounded window ends (BLOCK-PERSIST-01 block_sync).
+        // or the bounded window ends (block-decision sync block_sync).
         self.db.execute_batch(&format!("INSERT OR REPLACE INTO main.runtime_actor_state(state_kind,state_json) VALUES('{}',CAST(CAST(unixepoch()+{} AS TEXT) AS BLOB))", super::block_sync::BLOCK_SYNC_PENDING_KEY, super::block_sync::BLOCK_SYNC_WINDOW_SECS))?;
         Ok(())
     }

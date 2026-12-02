@@ -5,7 +5,7 @@
 use serde_json::{Map, Value, json};
 use tracing::field::{Field, Visit};
 
-/// Field registry (DIAGNOSTIC-LOGGING-01 6.3). Shipped as `ramflux_diag_fields.json`.
+/// Field registry (diagnostic logging 6.3). Shipped as `ramflux_diag_fields.json`.
 /// Types: `count` (unsigned or signed integer), `bool`, `token` (`[A-Za-z0-9_.]{1,48}`),
 /// `hash:<class>` (keyed hash made by the SDK, never by a host; the value is `h:` + 10 hex).
 /// `suppressed` is the count of refused-call lines withheld by the 60-second rate rule.

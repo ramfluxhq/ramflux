@@ -92,6 +92,21 @@ pub(crate) struct ParkedImport {
     pub(crate) resume: ImportResume,
 }
 
+/// Drive the real account journal for component fixtures that call import handles directly.
+#[cfg(test)]
+pub(crate) async fn complete_fixture_import(account: &mut LocalBusAccountState) {
+    let Some(mut import) = account.attachment_send.import.take() else {
+        return;
+    };
+    loop {
+        tokio::select! {
+            biased;
+            Some(call) = import.calls.recv() => answer(account, call),
+            _ = &mut import.done => return,
+        }
+    }
+}
+
 struct Parked {
     command: AccountCommand,
     reply: Reply,

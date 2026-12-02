@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Span Brain
 
-//! Video offer/selection and per-peer video track admission (CALLS-VIDEO-V1).
+//! Video offer/selection and per-peer video track admission (video calls).
 //! Signed controls are verified by the caller before they reach this module;
 //! keys are admitted here only after every check passes.
 use super::state::invalid;

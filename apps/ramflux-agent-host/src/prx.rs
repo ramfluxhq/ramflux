@@ -18,7 +18,7 @@ use std::{
     time::Instant,
 };
 
-/// PRX keeps `client_message_id` dedup for 15 days (PRX-58); older resends would start a new turn.
+/// PRX keeps `client_message_id` dedup for 15 days (upstream history retention); older resends would start a new turn.
 const PRX_DEDUP_WINDOW_MS: u64 = 15 * 86_400_000;
 const MAX_TOKEN_BYTES: u64 = 8192;
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;

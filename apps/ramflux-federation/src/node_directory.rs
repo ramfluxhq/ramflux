@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Span Brain
 
-//! Node side of the central node directory (K4), frozen in
-//! `NN-CENTRAL-OVERNIGHT-PLAN-2026-11-26.md` section 3 and amended by section 3a.
+//! Node side of the central node directory.
 //!
 //! Session `rfc-dir-1` is the only source (own session with the centre, never peers). A snapshot
 //! is verified, fenced by `seq`, and then learned into sticky sanction state: the latest sanction per

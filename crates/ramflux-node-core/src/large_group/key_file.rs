@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Span Brain
 
-//! Per-group host key files (from 6ed, LARGE-GROUP-01 2.4.2): directory 0700 with a
+//! Per-group host key files (from 6ed, large-group design 2.4.2): directory 0700 with a
 //! group/other-writable check, file created with `create_new` and mode 0600, staged publish,
 //! directory `sync_all`. The 64 key bytes (POPRF root seed, head-signing seed) are never written to
 //! the node database.

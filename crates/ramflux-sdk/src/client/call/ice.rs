@@ -10,8 +10,11 @@
 //! `calls.always_relay` is set, which returns [`IceServersError::RelayUnavailable`].
 //! Credential fields are not logged. Lock and sign-out call [`clear_account`].
 //!
-//! W-VOICE is the caller and is not on this branch, so the fetch API has no use yet.
-#![allow(dead_code, reason = "W-VOICE calls this fetch API; that lane is not on this branch")]
+//! The voice call transport is the caller and is not on this branch, so the fetch API has no use yet.
+#![allow(
+    dead_code,
+    reason = "voice call transport calls this fetch API; that lane is not on this branch"
+)]
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};

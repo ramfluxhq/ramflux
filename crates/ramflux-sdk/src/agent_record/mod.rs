@@ -104,7 +104,7 @@ pub(crate) struct StoredAgentRecord {
     /// Rf agent id of the parent. Absent is top-level. A file without the field stays top-level.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) parent: Option<String>,
-    /// The desktop's mirror of the PRX config (AGENT-MGMT-01A); PRX owns the real one. Every
+    /// The desktop's mirror of the PRX config (agent management); PRX owns the real one. Every
     /// field is absent until it is known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) provider: Option<String>,

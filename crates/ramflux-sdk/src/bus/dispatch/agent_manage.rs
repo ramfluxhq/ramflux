@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Span Brain
 
-//! Desktop agent management (AGENT-MGMT-01A): `agent.update`, `agent.pause`, `agent.resume` and
+//! Desktop agent management (agent management): `agent.update`, `agent.pause`, `agent.resume` and
 //! `agent.catalog`. PRX owns the config; the agent record keeps a mirror so `agent.get` can show
 //! it. An update reads PRX first, refuses a stale view with `revision_conflict`, writes the merged
 //! config through `apply_agent`, and only then writes the mirror. The bodies are closed JSON: an
