@@ -97,11 +97,14 @@ pub(crate) async fn pass(context: SessionContext, writer: Writer) -> Result<bool
         match crate::client::call::voice_link::run(&hub, &id, work, &config).await {
             Ok(done) => {
                 let voice_id = id.clone();
-                let _ = writer
+                let result = writer
                     .apply(move |account| {
                         crate::client::call::voice_link::commit(account, &voice_id, done)
                     })
                     .await;
+                if let Err(error) = result {
+                    tracing::debug!(call_id = %id, %error, "voice completion deferred");
+                }
             }
             Err(error) => {
                 tracing::debug!(%error, "voice transport deferred");
@@ -524,6 +527,16 @@ fn apply_one_resolution(
         ramflux_protocol::CallResolutionState::Ended
             | ramflux_protocol::CallResolutionState::Cancelled
     ) {
+        // Each invited device has its own Start. Cancelling a losing sibling
+        // after AnsweredElsewhere must not end the selected device's call.
+        if next.local == next.caller && next.row.answered_at.is_some() && bound.peer != next.callee
+        {
+            next.hold_media_for(&bound.peer);
+            tracing::debug!(call_id = %next.row.call_id, action = ?resolved.action,
+                decision = ?resolved.decision.state,
+                "voice terminal resolution retained selected peer");
+            return Ok(());
+        }
         let reason = if next.row.answered_at.is_some() {
             "completed"
         } else if next.local == next.caller {
