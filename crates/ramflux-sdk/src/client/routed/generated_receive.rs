@@ -727,7 +727,9 @@ impl RamfluxClient {
             }
         }
         if scanned.kind == 12 {
-            self.authorize_self_sync(&source, &opened.routing.conversation_id)?;
+            let value = g::self_sync::decode_stored_body(scanned.body)
+                .map_err(|_| invalid("SelfSync body malformed"))?;
+            self.authorize_self_sync_value(&source, &opened.routing.conversation_id, Some(&value))?;
         }
         if scanned.kind == 8 {
             self.authorize_generated_control_fields(opened, entry, scanned)?;

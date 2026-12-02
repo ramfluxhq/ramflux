@@ -70,10 +70,10 @@ pub(super) fn seal_plaintext(
     }
     let mut inner =
         identified_inner(body).ok_or_else(|| invalid("generated transport identity missing"))?;
-    inner.body.zeroize();
     if inner.kind == 12 {
-        crate::RamfluxClient::require_self_sync_floor_bootstrap()?;
+        crate::RamfluxClient::require_self_sync_live_read_body(&inner.body)?;
     }
+    inner.body.zeroize();
     generated_plaintext(body)?;
     Ok(zeroize::Zeroizing::new(body.to_vec()))
 }
