@@ -54,6 +54,9 @@ pub(super) fn schedule(
         if !group.member || group.removed || group.dissolved_seq.is_some() {
             continue;
         }
+        if super::super::leave::pending(store, id)? {
+            continue;
+        }
         let roster = store.roster(id)?;
         for peer in peers.iter().filter(|peer| *peer != local) {
             if roster.iter().any(|row| {
@@ -149,6 +152,9 @@ fn start_one(
         return Ok(true);
     };
     if !group.member || group.removed || group.dissolved_seq.is_some() {
+        return Ok(true);
+    }
+    if super::super::leave::pending(store, &job.group_id)? {
         return Ok(true);
     }
     let Some(target) = peers.iter().find(|peer| peer.device_id == job.device_id) else {

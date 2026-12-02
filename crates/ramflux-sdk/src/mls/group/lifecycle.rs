@@ -380,35 +380,40 @@ impl GroupEngine<'_> {
         // but only on groups whose replay cursor was already at the head before this turn.
         // A client that keeps issuing group commands makes every turn a foreground turn, so
         // gating on `!foreground` would starve admission while the UI is in use.
-        {
-            let active =
-                session::held_groups(&join::data_root(self.client)?, store.session_owner()?).await;
-            for (id, before) in caught_up_before {
-                if !active.contains(&id) {
-                    continue;
-                }
-                let Some(group) = store.group(&id)? else { continue };
-                if !group.member
-                    || group.removed
-                    || group.dissolved_seq.is_some()
-                    || group.applied_seq != group.log_seq
-                    || group.applied_seq != before
-                    || store.pending()?.iter().any(|row| row.group_id == id)
-                {
-                    continue;
-                }
-                let parts = Parts {
-                    mls: self.runtime.mls(),
-                    store: &store,
-                    root: join::data_root(self.client)?,
-                };
-                let mut events = Vec::new();
-                tracing::debug!(group_id = %host::b64(&id), "group maintenance turn");
-                let result = super::apply::maintain(&parts, &id, now_ms, &mut events).await;
-                self.events.borrow_mut().extend(events);
-                if let Err(error) = result {
-                    tracing::debug!(group_id = %host::b64(&id), %error, "group maintenance deferred");
-                }
+        self.maintain_caught_up(&store, caught_up_before, now_ms).await?;
+        super::leave::poll(self, &store, now_ms).await?;
+        Ok(())
+    }
+    async fn maintain_caught_up(
+        &self,
+        store: &Store,
+        caught_up_before: Vec<([u8; 32], u64)>,
+        now_ms: u64,
+    ) -> Result<(), SdkError> {
+        let active =
+            session::held_groups(&join::data_root(self.client)?, store.session_owner()?).await;
+        for (id, before) in caught_up_before {
+            if !active.contains(&id) {
+                continue;
+            }
+            let Some(group) = store.group(&id)? else { continue };
+            if !group.member
+                || group.removed
+                || group.dissolved_seq.is_some()
+                || group.applied_seq != group.log_seq
+                || group.applied_seq != before
+                || store.pending()?.iter().any(|row| row.group_id == id)
+            {
+                continue;
+            }
+            let parts =
+                Parts { mls: self.runtime.mls(), store, root: join::data_root(self.client)? };
+            let mut events = Vec::new();
+            tracing::debug!(group_id = %host::b64(&id), "group maintenance turn");
+            let result = super::apply::maintain(&parts, &id, now_ms, &mut events).await;
+            self.events.borrow_mut().extend(events);
+            if let Err(error) = result {
+                tracing::debug!(group_id = %host::b64(&id), %error, "group maintenance deferred");
             }
         }
         Ok(())

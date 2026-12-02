@@ -224,6 +224,9 @@ pub(crate) async fn maintain(
         return Ok(());
     }
     super::rotation::publish(parts, &mut group, now_ms).await?;
+    if super::leave::pending(parts.store, group_id)? {
+        return Ok(());
+    }
     if parts.store.read::<bool>("rf/lg/snapshot-due", group_id)?.unwrap_or(false) {
         super::roster::publish_snapshot(parts, &mut group, now_ms).await?;
     }

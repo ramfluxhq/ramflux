@@ -18,77 +18,9 @@ use super::commit;
 use super::display::our_p;
 use super::host::{b64, fail, random_bytes};
 use super::join::{self, parse_opened, roster_checks};
-use super::routes;
 use super::session::{ident_call, reply_bytes};
 use super::store::{GroupRow, RosterEntry};
 use crate::SdkError;
-
-pub(crate) async fn leave(
-    client: &crate::RamfluxClient,
-    parts: &Parts<'_>,
-    group_id: &[u8; 32],
-    now_ms: u64,
-) -> Result<(), SdkError> {
-    let mut group = commit::load_group(parts.store, group_id)?;
-    super::ownership::require_active(&group)?;
-    if our_p(&group.owner_seed) == group.owner_p {
-        return Err(fail("owner_must_transfer", "owner"));
-    }
-    let before = parts.store.roster(group_id)?;
-    let local = client.owned_device_identity()?;
-    if before.iter().any(|row| row.anchor == local.root_commitment() && row.p == group.owner_p) {
-        return Err(fail("owner_must_transfer", "owner account"));
-    }
-    // A member may remove its own sibling leaves using the existing OwnSibling
-    // policy. The final signed Leave then removes the calling leaf as usual.
-    let ours = our_p(&group.owner_seed);
-    for sibling in
-        before.iter().filter(|row| row.anchor == local.root_commitment() && row.p != ours)
-    {
-        let leaf = sibling.leaf.ok_or_else(|| fail("policy_rejected", "sibling leaf"))?;
-        remove_leaf(parts, &mut group, sibling.p, leaf, RemoveGround::OwnSibling, now_ms).await?;
-    }
-    routes::delete_route(parts, &group).await?;
-    let p = our_p(&group.owner_seed);
-    let envelope = signed_plain(&group, EnvKind::Leave, p.as_ref(), false)?;
-    let reply =
-        ident_call(&group.host_node_id, &parts.root, group.group_id, "leave", &envelope).await?;
-    if reply.status != "ok" {
-        return Err(host_error(
-            &reply.status,
-            reply.retry_at_ms,
-            group.log_seq,
-            "admin",
-            Some(now_ms),
-        ));
-    }
-    let receipt = commit::parse_receipt(&reply_bytes(&reply)?)?;
-    let pending = parts.store.staging();
-    let subject = super::presentation::subject(&pending, &group, &p)?;
-    pending.service(
-        &group,
-        super::presentation::ServiceRow {
-            log_seq: receipt.log_seq,
-            appended_at: receipt.appended_at_ms,
-            kind: "membership".to_owned(),
-            body: json!({"changes":[super::presentation::change(&subject,&group,"left")]}),
-        },
-    )?;
-    group.member = false;
-    group.join_sk = [0; 32];
-    pending.put_retired(group_id, &[])?;
-    pending.clear_membership_outbox(group_id)?;
-    super::ban::clear_projection_undo(&pending, group_id)?;
-    super::media::fence_unpublished(&pending, &group.group_id)?;
-    group.log_seq = group.log_seq.max(receipt.log_seq);
-    pending.put_group_progress(&group)?;
-    let retired = parts.mls.delete_group(group_id)?;
-    client.account_db()?.join_write(|| {
-        super::departure::stage(client, &group, &before, now_ms)?;
-        pending.commit_staged(parts.mls, group_id, retired)
-    })?;
-    Ok(())
-}
 
 pub(crate) async fn remove(
     parts: &Parts<'_>,
@@ -274,7 +206,7 @@ fn find_anchor(
         .ok_or_else(|| fail("bad_request", "anchor"))
 }
 
-fn host_error(
+pub(super) fn host_error(
     status: &str,
     retry_at_ms: Option<u64>,
     head: u64,
@@ -305,7 +237,7 @@ fn quota_detail(retry_at_ms: Option<u64>, now_ms: Option<u64>) -> String {
     }
 }
 
-fn signed_plain(
+pub(super) fn signed_plain(
     group: &GroupRow,
     kind: EnvKind,
     payload: &[u8],

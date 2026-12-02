@@ -23,6 +23,7 @@ mod join_moderation;
 mod join_operation;
 mod join_result;
 mod json_out;
+mod leave;
 mod lifecycle;
 mod media;
 mod members;

@@ -678,9 +678,9 @@ impl GroupEngine<'_> {
     }
 
     pub(crate) async fn leave(&self, group_id: &[u8; 32], now_ms: u64) -> Result<(), SdkError> {
-        self.require_current(group_id, now_ms).await?;
+        self.push_events(self.apply(group_id, now_ms).await?);
         open_parts!(self, store, parts);
-        let result = admin::leave(self.client, &parts, group_id, now_ms).await;
+        let result = super::leave::request(self.client, &parts, group_id, now_ms).await;
         if result.is_ok() {
             crate::attachment_send::fence_group(group_id);
             crate::attachment_send::group_journal::fence_group(self.client, group_id)?;
