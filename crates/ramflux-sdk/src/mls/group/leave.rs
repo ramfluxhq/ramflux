@@ -40,6 +40,9 @@ pub(super) async fn request(
     if group.applied_seq != group.log_seq {
         return Err(fail("catch_up_running", "replay is still running"));
     }
+    if parts.store.pending()?.iter().any(|row| row.group_id == *group_id) {
+        return Err(fail("rejoin_needed", "rejoining"));
+    }
     let previous: Option<Intent> = parts.store.read(INTENT, group_id)?;
     if previous.is_none_or(|intent| intent.p != our_p(&group.owner_seed)) {
         parts.store.write(INTENT, group_id, &Intent { p: our_p(&group.owner_seed), before })?;
@@ -68,7 +71,10 @@ pub(super) async fn poll(
             store.remove(INTENT, &id)?;
             continue;
         }
-        if store.outbox(&id)?.is_some() || group.applied_seq != group.log_seq {
+        if store.outbox(&id)?.is_some()
+            || group.applied_seq != group.log_seq
+            || store.pending()?.iter().any(|row| row.group_id == id)
+        {
             continue;
         }
         let parts = Parts {
