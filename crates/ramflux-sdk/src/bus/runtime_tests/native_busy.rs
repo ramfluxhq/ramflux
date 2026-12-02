@@ -368,9 +368,9 @@ async fn network_command_answers_networking_pending_within_bound() -> Case {
             let command = submit_command(&fixture)?;
             let request = tokio::task::spawn_local(async move { actor.request(command).await });
             let connection = wait_for_gate(&fixture).await?;
-            tokio::time::advance(Duration::from_secs(5)).await;
+            tokio::time::advance(Duration::from_secs(10)).await;
             let error = request.await?.err().ok_or("offline network command succeeded")?;
-            assert_eq!(admitted.elapsed(), Duration::from_secs(5));
+            assert_eq!(admitted.elapsed(), Duration::from_secs(10));
             assert_eq!(crate::bus::io::local_bus_error_code(&error), "NetworkingPending");
             let wire = crate::bus::io::local_bus_error_body(&error);
             assert!(
@@ -381,12 +381,12 @@ async fn network_command_answers_networking_pending_within_bound() -> Case {
             assert_eq!(wire.retry_after_ms, connection.snapshot().retry_after_ms);
             let wall = std::time::Instant::now();
             // Since #580 a later command parks for its own network budget, measured from its own
-            // admission, instead of inheriting the expired budget of the held attempt.
+            // preparation, including one reconnect retry, instead of inheriting the held attempt.
             let actor = fixture.actor.clone();
             let command = submit_command(&fixture)?;
             let second = tokio::task::spawn_local(async move { actor.request(command).await });
             wait_for_gate(&fixture).await?;
-            tokio::time::advance(Duration::from_secs(5)).await;
+            tokio::time::advance(Duration::from_secs(10)).await;
             let second = second.await?;
             assert!(matches!(second, Err(SdkError::NetworkingPendingContext { .. })));
             assert!(wall.elapsed() < super::HANG);

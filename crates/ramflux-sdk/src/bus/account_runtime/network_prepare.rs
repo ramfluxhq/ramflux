@@ -64,8 +64,7 @@ impl AccountRuntime {
         } else {
             // Queue residence must not consume the readiness window. Allow one
             // bounded reconnect retry while preserving the absolute command fence.
-            (Instant::from_std(admission.network_started()) + self.timeouts.network_wait * 2)
-                .min(admission.command_deadline)
+            admission.network_deadline(self.timeouts.network_wait)
         };
         // Subscribe before checking readiness or enqueueing a head request.
         let changed = connection.snapshot_watch();

@@ -159,7 +159,7 @@ async fn case() -> Case {
     while connection.test_live_waiters() == 0 {
         tokio::task::yield_now().await;
     }
-    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::time::advance(Duration::from_secs(10)).await;
     let error = refused.await?.err().ok_or("offline request succeeded")?;
     assert_eq!(crate::bus::io::local_bus_error_code(&error), "NetworkingPending");
     assert!(
