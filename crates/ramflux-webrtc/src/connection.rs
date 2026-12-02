@@ -13,7 +13,7 @@ use rtc::statistics::report::RTCStatsReportEntry;
 use tokio::sync::{mpsc, watch};
 use webrtc::peer_connection::{PeerConnection, StatsSelector};
 
-use crate::audio::{Decoder, Encoder, PcmFrame};
+use crate::audio::{Decoder, Encoder, PcmFrame, encoder_bitrate};
 use crate::crypto::{CallMaterial, FrameCrypto, MAX_FRAME};
 use crate::error::Error;
 use crate::factory::{TransportConfig, build, load_bps};
@@ -145,7 +145,7 @@ impl VoiceTransport {
         let target = load_bps(&self.inner.target_bits);
         let opus = {
             let mut encoder = lock(&self.inner.encoder)?;
-            encoder.set_target_bps(target)?;
+            encoder.set_target_bps(encoder_bitrate(target))?;
             if self.inner.muted.load(Ordering::SeqCst)
                 && !self.inner.mute_reset.swap(true, Ordering::SeqCst)
             {
