@@ -85,7 +85,7 @@ impl GroupEngine<'_> {
             self.events.borrow_mut().extend(events);
             let current = commit::load_group(&store, group_id)?;
             prepare(&current, &mut operation)?;
-            store.write(OPERATIONS, &key, &operation)?;
+            save_prepared(&store, &key, &current, &operation)?;
         }
         let current =
             crate::push_keyset::unix_millis_now().ok_or_else(|| invalid("decline clock"))?;
@@ -132,6 +132,24 @@ impl GroupEngine<'_> {
         Ok(result)
     }
 }
+fn save_prepared(
+    store: &super::store::Store,
+    key: &[u8; 32],
+    group: &GroupRow,
+    operation: &Operation,
+) -> Result<(), SdkError> {
+    store.project(|pending| {
+        super::election::withdraw(
+            pending,
+            group,
+            operation.target.p,
+            operation.target.nonce,
+            operation.target.request_hash,
+        )?;
+        pending.write(OPERATIONS, key, operation)
+    })
+}
+
 fn prepare(group: &GroupRow, operation: &mut Operation) -> Result<(), SdkError> {
     super::ownership::require_active(group)?;
     super::admin::require_admin(group)?;

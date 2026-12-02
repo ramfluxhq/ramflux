@@ -56,10 +56,6 @@ pub(super) fn pending(store: &Store, id: &[u8; 32]) -> Result<bool, SdkError> {
     Ok(store.read::<Work>(WORK, id)?.is_some())
 }
 
-pub(super) fn completed(store: &Store, id: &[u8; 32]) -> Result<Option<u64>, SdkError> {
-    Ok(store.read::<Work>(WORK, id)?.and_then(|work| work.committed))
-}
-
 pub(super) fn begin(store: &Store, group: &GroupRow, requests: Vec<Ready>) -> Result<(), SdkError> {
     if pending(store, &group.group_id)? || store.outbox(&group.group_id)?.is_some() {
         return Err(host::fail("queued", "pending group submission"));
@@ -136,6 +132,12 @@ pub(super) async fn resume(
     {
         abandon(parts, group)?;
         return Ok(false);
+    }
+    for request in &work.requests {
+        if !super::election::ready_allowed(parts.store, group, request)? {
+            abandon(parts, group)?;
+            return Ok(false);
+        }
     }
     if work.state.is_none() {
         prepare_state(parts, group, &mut work, now).await?;

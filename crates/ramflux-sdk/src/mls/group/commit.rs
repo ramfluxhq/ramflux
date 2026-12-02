@@ -899,6 +899,29 @@ pub(super) async fn fetch_request(
     group: &GroupRow,
     request_id: &str,
 ) -> Result<QueuedJoin, SdkError> {
+    let row = fetch_request_receipt(parts, group, request_id).await?;
+    if let Some(receipt) = &row.outcome {
+        let state = match receipt.decision {
+            ramflux_crypto::large_group::join_decision::JoinDecision::Joined { .. } => "joined",
+            ramflux_crypto::large_group::join_decision::JoinDecision::Refused { .. } => "refused",
+            ramflux_crypto::large_group::join_decision::JoinDecision::Cancelled { .. } => {
+                "cancelled"
+            }
+            ramflux_crypto::large_group::join_decision::JoinDecision::Expired { .. } => "expired",
+            ramflux_crypto::large_group::join_decision::JoinDecision::Dissolved { .. } => {
+                "group_dissolved"
+            }
+        };
+        return Err(fail("request_decided", state));
+    }
+    Ok(row)
+}
+
+pub(super) async fn fetch_request_receipt(
+    parts: &Parts<'_>,
+    group: &GroupRow,
+    request_id: &str,
+) -> Result<QueuedJoin, SdkError> {
     let p: [u8; 32] = super::host::b64_fixed(request_id)?;
     let request = SignedReq::sign("join.pending", &group.group_id, &group.owner_seed, p.to_vec());
     let reply = ident_call(
@@ -932,18 +955,6 @@ pub(super) async fn fetch_request(
         {
             return Err(fail("policy_rejected", "request decision binding"));
         }
-        let state = match receipt.decision {
-            ramflux_crypto::large_group::join_decision::JoinDecision::Joined { .. } => "joined",
-            ramflux_crypto::large_group::join_decision::JoinDecision::Refused { .. } => "refused",
-            ramflux_crypto::large_group::join_decision::JoinDecision::Cancelled { .. } => {
-                "cancelled"
-            }
-            ramflux_crypto::large_group::join_decision::JoinDecision::Expired { .. } => "expired",
-            ramflux_crypto::large_group::join_decision::JoinDecision::Dissolved { .. } => {
-                "group_dissolved"
-            }
-        };
-        return Err(fail("request_decided", state));
     }
     Ok(row)
 }

@@ -17,7 +17,7 @@ use super::Parts;
 use super::commit;
 use super::display::our_p;
 use super::host::{b64, fail, random_bytes};
-use super::join::{self, parse_opened, roster_checks};
+use super::join::{self, parse_opened};
 use super::routes;
 use super::session::{ident_call, reply_bytes};
 use super::store::{GroupRow, RosterEntry};
@@ -157,6 +157,11 @@ pub(crate) async fn requests(
     let queued = commit::fetch_pending(parts, &group).await?;
     let mut out = Vec::new();
     for row in queued {
+        if super::election::approved(parts.store, &group, &row)?
+            || super::election::withdrawn(parts.store, &group, &row)?
+        {
+            continue;
+        }
         let id = b64(&row.p);
         let opened = open_row(parts, &group, &row, now_ms)?;
         let anchor = join::credential_anchor(&opened.credential)?;
@@ -178,26 +183,27 @@ pub(crate) async fn approve(
     request_id: &str,
     now_ms: u64,
 ) -> Result<u64, SdkError> {
-    let mut group = commit::load_group(parts.store, group_id)?;
+    let group = commit::load_group(parts.store, group_id)?;
     super::ownership::require_active(&group)?;
     require_admin(&group)?;
-    let row = commit::fetch_request(parts, &group, request_id).await?;
-    let opened = open_row(parts, &group, &row, now_ms)?;
-    if opened.p != row.p {
-        return Err(fail("host_unusual", "roster p"));
-    }
-    roster_checks(&group.group_id, &opened, &row.join_pk_id)?;
-    super::ban_policy::admit(parts.store, &group, &opened)?;
-    let added = ramflux_mls::key_package_signature_key(&row.key_package).map_err(SdkError::from)?;
-    if added != opened.p {
-        return Err(fail("host_unusual", "key package"));
+    let row = commit::fetch_request_receipt(parts, &group, request_id).await?;
+    if let Some(receipt) = &row.outcome {
+        if let ramflux_crypto::large_group::join_decision::JoinDecision::Joined {
+            commit_seq, ..
+        } = receipt.decision
+        {
+            return Ok(if group.applied_seq >= commit_seq { commit_seq } else { 0 });
+        }
+        return Err(fail("request_decided", "terminal"));
     }
     let ready = super::election::prepare(parts, &group, &row, now_ms)?;
+    super::ban_policy::admit(
+        parts.store,
+        &group,
+        &join::parse_opened(&ready.entry.admission.raw)?,
+    )?;
     super::election::approve(parts.store, &group, &row)?;
-    super::admit::begin(parts.store, &group, vec![ready])?;
-    super::admit::resume(parts, &mut group, now_ms).await?;
-    super::admit::completed(parts.store, group_id)?
-        .ok_or_else(|| fail("queued", "approved admission pending"))
+    Ok(0)
 }
 
 fn own_removal(

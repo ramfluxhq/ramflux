@@ -26,6 +26,7 @@ struct Approval {
     request_hash: [u8; 32],
     authority: [u8; 32],
     approver: [u8; 32],
+    withdrawn: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -43,7 +44,23 @@ pub(super) fn reserve(group: &GroupRow) -> u32 {
 pub(super) fn approve(store: &Store, group: &GroupRow, row: &QueuedJoin) -> Result<(), SdkError> {
     super::admin::require_admin(group)?;
     let mut approvals: Vec<Approval> = store.read(APPROVALS, &group.group_id)?.unwrap_or_default();
-    approvals.retain(|approval| approval.authority == group.authority_hash && approval.p != row.p);
+    if let Some(existing) = approvals.iter().find(|approval| {
+        approval.p == row.p
+            && approval.nonce == row.request_nonce
+            && approval.request_hash == row.request_hash
+    }) {
+        if existing.withdrawn {
+            return Err(host::fail("request_decided", "declining"));
+        }
+        if existing.authority == group.authority_hash
+            && existing.approver == super::display::our_p(&group.owner_seed)
+        {
+            return Ok(());
+        }
+    }
+    approvals.retain(|approval| {
+        approval.withdrawn || (approval.authority == group.authority_hash && approval.p != row.p)
+    });
     if approvals.len() >= 200 {
         return Err(host::fail("rate_limited", "pending approvals"));
     }
@@ -53,22 +70,101 @@ pub(super) fn approve(store: &Store, group: &GroupRow, row: &QueuedJoin) -> Resu
         request_hash: row.request_hash,
         authority: group.authority_hash,
         approver: super::display::our_p(&group.owner_seed),
+        withdrawn: false,
     });
-    store.write(APPROVALS, &group.group_id, &approvals)
+    store.project(|pending| {
+        pending.write(APPROVALS, &group.group_id, &approvals)?;
+        let mut view = pending.view(&group.group_id)?;
+        if let Some(rows) = &mut view.pending {
+            let id = host::b64(&row.p);
+            rows.retain(|value| {
+                value.get("request_id").and_then(serde_json::Value::as_str) != Some(id.as_str())
+            });
+        }
+        pending.put_view(&group.group_id, &view)
+    })
 }
 
-fn approved(store: &Store, group: &GroupRow, row: &QueuedJoin) -> Result<bool, SdkError> {
+pub(super) fn approved(
+    store: &Store,
+    group: &GroupRow,
+    row: &QueuedJoin,
+) -> Result<bool, SdkError> {
     if !group.admin {
         return Ok(false);
     }
     let approvals: Vec<Approval> = store.read(APPROVALS, &group.group_id)?.unwrap_or_default();
     Ok(approvals.iter().any(|approval| {
-        approval.p == row.p
+        !approval.withdrawn
+            && approval.p == row.p
             && approval.nonce == row.request_nonce
             && approval.request_hash == row.request_hash
             && approval.authority == group.authority_hash
             && approval.approver == super::display::our_p(&group.owner_seed)
     }))
+}
+
+pub(super) fn withdrawn(
+    store: &Store,
+    group: &GroupRow,
+    row: &QueuedJoin,
+) -> Result<bool, SdkError> {
+    let approvals: Vec<Approval> = store.read(APPROVALS, &group.group_id)?.unwrap_or_default();
+    Ok(approvals.iter().any(|approval| {
+        approval.withdrawn
+            && approval.p == row.p
+            && approval.nonce == row.request_nonce
+            && approval.request_hash == row.request_hash
+    }))
+}
+
+pub(super) fn withdraw(
+    store: &Store,
+    group: &GroupRow,
+    p: [u8; 32],
+    nonce: [u8; 16],
+    request_hash: [u8; 32],
+) -> Result<(), SdkError> {
+    let mut approvals: Vec<Approval> = store.read(APPROVALS, &group.group_id)?.unwrap_or_default();
+    approvals.retain(|approval| approval.p != p);
+    if approvals.len() >= 200 {
+        return Err(host::fail("rate_limited", "approval intent capacity"));
+    }
+    approvals.push(Approval {
+        p,
+        nonce,
+        request_hash,
+        authority: group.authority_hash,
+        approver: super::display::our_p(&group.owner_seed),
+        withdrawn: true,
+    });
+    store.write(APPROVALS, &group.group_id, &approvals)
+}
+
+pub(super) fn ready_allowed(
+    store: &Store,
+    group: &GroupRow,
+    ready: &Ready,
+) -> Result<bool, SdkError> {
+    let p = join::parse_opened(&ready.entry.admission.raw)?.p;
+    let approvals: Vec<Approval> = store.read(APPROVALS, &group.group_id)?.unwrap_or_default();
+    let matches = |approval: &&Approval| {
+        approval.p == p
+            && approval.nonce == ready.entry.nonce
+            && approval.request_hash == ready.request_hash
+    };
+    if approvals.iter().filter(matches).any(|approval| approval.withdrawn) {
+        return Ok(false);
+    }
+    if group.approval && ready.entry.admission.kind == JoinKind::Invite.code() {
+        return Ok(group.admin
+            && approvals.iter().filter(matches).any(|approval| {
+                !approval.withdrawn
+                    && approval.authority == group.authority_hash
+                    && approval.approver == super::display::our_p(&group.owner_seed)
+            }));
+    }
+    Ok(true)
 }
 
 pub(super) fn prepare(
@@ -218,7 +314,11 @@ fn select(
         )? {
             continue;
         }
-        if group.approval && row.kind == JoinKind::Invite && !approved(parts.store, group, &row)? {
+        if withdrawn(parts.store, group, &row)?
+            || (group.approval
+                && row.kind == JoinKind::Invite
+                && !approved(parts.store, group, &row)?)
+        {
             continue;
         }
         if !commit::election_ready(group, &roster, &opened, row.kind, now)? {
