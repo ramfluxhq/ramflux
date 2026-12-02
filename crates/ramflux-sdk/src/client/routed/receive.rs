@@ -747,6 +747,7 @@ impl RamfluxClient {
             self.defer_admitted_contact_message(entry, opened)?;
             return Err(invalid("direct message requires current root consent at commit"));
         }
+        self.defer_contact_rekey(entry, body)?;
         self.commit_prepared_mls(entry, opened)?;
         if self.commit_revoked_contact_entry(opened, entry, body, receipt)? {
             return Ok((None, Vec::new(), false));

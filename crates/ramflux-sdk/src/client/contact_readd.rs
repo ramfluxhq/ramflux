@@ -33,34 +33,6 @@ impl RamfluxClient {
         Ok(requested.to_owned())
     }
 
-    /// Retire the previous consent before recording a fresh, independently signed request.
-    pub(crate) fn retire_previous_contact_links(
-        &self,
-        root: &str,
-        principal: &str,
-        keep: Option<&str>,
-    ) -> Result<(), SdkError> {
-        let mut after = String::new();
-        loop {
-            let page = self.account_db()?.friend_link_page(&after, 64)?;
-            let Some(last) = page.last() else { break };
-            after.clone_from(&last.link_id);
-            for link in page {
-                if Some(link.link_id.as_str()) != keep
-                    && link.state == "accepted"
-                    && !link.blocked
-                    && link.capability_revoked_at.is_none()
-                    && [&link.requester_id, &link.target_id]
-                        .into_iter()
-                        .any(|peer| peer == root || peer == principal)
-                {
-                    self.remove_friend_link(&link.link_id, "me")?;
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Preserve the old epoch denial while allowing authenticated contact controls through.
     /// The next sender rotates its own leaf with the existing ordered MLS Update.
     pub(crate) fn revoke_contact_channel(&self, link: &FriendLinkRecord) -> Result<(), SdkError> {
@@ -164,6 +136,62 @@ impl RamfluxClient {
                 .is_some_and(|floor| header.epoch <= floor))
     }
 
+    /// Wait for the accepted relationship's pending rotation without consuming its frame.
+    pub(crate) fn defer_contact_rekey(
+        &self,
+        entry: &GatewayInboxEntry,
+        body: &[u8],
+    ) -> Result<(), SdkError> {
+        if Self::native_contact_root(body)?.is_some() {
+            return Ok(());
+        }
+        let packet = super::routed::decode(&entry.envelope)?;
+        let Some(peer) = packet.source_principal_commitment.as_deref() else {
+            return Ok(());
+        };
+        if self.account_db()?.load_actor_state::<bool>(&rekey_key(peer))?.unwrap_or(false)
+            && self.friend_link_peer_is_accepted(peer)?
+        {
+            return Err(SdkError::InboundPending(
+                "accepted contact awaits its ordered rekey".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Own-device acceptance copies are published only after the deciding device's rotation.
+    pub(crate) fn adopt_contact_rekey(&self, peer: &str) -> Result<(), SdkError> {
+        self.account_db()?.remove_actor_state(&rekey_key(peer))?;
+        Ok(())
+    }
+
+    pub(crate) fn defer_own_contact_until_rekey(
+        &self,
+        peer: &str,
+        link: &str,
+    ) -> Result<bool, SdkError> {
+        if !self.account_db()?.load_actor_state::<bool>(&rekey_key(peer))?.unwrap_or(false) {
+            return Ok(false);
+        }
+        self.account_db()?
+            .persist_actor_state(&format!("contact/publish-after-rekey/{peer}"), &link)?;
+        Ok(true)
+    }
+
+    fn publish_rekeyed_contact(&self, peer: &str) -> Result<(), SdkError> {
+        let key = format!("contact/publish-after-rekey/{peer}");
+        let Some(link) = self.account_db()?.load_actor_state::<String>(&key)? else {
+            return Ok(());
+        };
+        let manifest: crate::prekey::SdkDeviceManifestResponse = self
+            .account_db()?
+            .load_actor_state(&format!("identity/manifest-root/{peer}"))?
+            .ok_or(SdkError::NetworkingPending)?;
+        self.stage_own_contact(&manifest, &link)?;
+        self.account_db()?.remove_actor_state(&key)?;
+        Ok(())
+    }
+
     pub(crate) async fn rotate_revoked_contact_channel(
         &self,
         engine: &mut impl crate::gateway::access::GatewaySessionAccess,
@@ -175,7 +203,7 @@ impl RamfluxClient {
         };
         let key = rekey_key(peer);
         if !self.account_db()?.load_actor_state::<bool>(&key)?.unwrap_or(false) {
-            return Ok(());
+            return self.publish_rekeyed_contact(peer);
         }
         let kv = crate::mls::SqlMlsKv::new(self.account_db()?.mls_kv());
         let store = crate::mls::order::ConvStore::new(&kv);
@@ -196,6 +224,7 @@ impl RamfluxClient {
                 self.revoke_contact_epochs(&state.group_id, floor)?;
             }
             self.account_db()?.remove_actor_state(&key)?;
+            self.publish_rekeyed_contact(peer)?;
             return Ok(());
         }
         Err(SdkError::NetworkingPending)

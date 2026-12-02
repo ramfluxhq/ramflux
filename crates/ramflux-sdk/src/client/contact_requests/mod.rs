@@ -33,6 +33,16 @@ pub(crate) use wire::{Control, Decision, conversation};
 use wire::{TTL, invalid};
 pub(super) const DECLINE_COOLDOWN_SECONDS: i64 = 24 * 3600;
 
+enum ContactApplyError {
+    Unchanged,
+    Failure(SdkError),
+}
+impl From<StorageError> for ContactApplyError {
+    fn from(error: StorageError) -> Self {
+        Self::Failure(error.into())
+    }
+}
+
 impl RamfluxClient {
     pub(crate) fn contact_request_policy(&self) -> Result<String, SdkError> {
         Ok(self
@@ -159,14 +169,27 @@ impl RamfluxClient {
     }
 
     pub(crate) fn apply_contact_control(&self, control: &Control) -> Result<(), SdkError> {
+        if control.body.kind != Decision::Request {
+            return self.apply_contact_response(control);
+        }
+        match self.account_db()?.write_transaction(|| {
+            match self.apply_contact_request(control).map_err(ContactApplyError::Failure)? {
+                true => Ok(()),
+                false => Err(ContactApplyError::Unchanged),
+            }
+        }) {
+            Ok(()) | Err(ContactApplyError::Unchanged) => Ok(()),
+            Err(ContactApplyError::Failure(error)) => Err(error),
+        }
+    }
+    fn apply_contact_request(&self, control: &Control) -> Result<bool, SdkError> {
         let body = &control.body;
         let db = self.account_db()?;
         let now = now_unix_timestamp();
-        db.expire_contact_requests(now)?;
-        tracing::debug!(kind = ?body.kind, "authenticated contact control reached consent projection");
-        if body.kind != Decision::Request {
-            return self.apply_contact_response(control);
+        if db.friend_link_decided_at(&body.requester_root)?.is_some_and(|at| body.issued_at < at) {
+            return Ok(false);
         }
+        db.expire_contact_requests(now)?;
         let root = &body.requester_root;
         if let Some((state, until)) = db.retained_contact_request_fence(root)?
             && (state == "blocked"
@@ -175,9 +198,8 @@ impl RamfluxClient {
         {
             return Err(invalid("contact request is fenced or predates the last decline"));
         }
-        if let Some(reason) = self.contact_request_rejection_reason(&body.actor_root)? {
-            tracing::debug!(%reason, "authenticated contact request refused before pending projection");
-            return Ok(());
+        if self.contact_request_rejection_reason(&body.actor_root)?.is_some() {
+            return Ok(false);
         }
         if let Some(old) = db.contact_request(root, "inbound")? {
             if old.state == "blocked"
@@ -185,7 +207,7 @@ impl RamfluxClient {
                     && (now < old.updated_at.saturating_add(DECLINE_COOLDOWN_SECONDS)
                         || body.issued_at <= old.updated_at))
             {
-                return Ok(());
+                return Ok(false);
             }
             if old.request_id == body.request_id {
                 if old.state == "accepted" {
@@ -194,8 +216,9 @@ impl RamfluxClient {
                         &old.principal_id,
                     )?;
                     self.stage_contact_response(&old, Decision::Accept)?;
+                    return Ok(true);
                 }
-                return Ok(());
+                return Ok(false);
             }
             let legacy_pending = old.state == "pending"
                 && !Metadata::read(&old)?.valid_for(root, &old.request_id)?;
@@ -220,7 +243,7 @@ impl RamfluxClient {
                 "contact request rate limit exceeded".into(),
             ));
         }
-        let (link_id, reciprocal) = self.prepare_inbound_contact_link(body, now)?;
+        let (link_id, reciprocal) = self.prepare_inbound_contact_link(body)?;
         let request = ContactRequestRecord {
             contact_identity_commitment: root.clone(),
             direction: "inbound".into(),
@@ -238,7 +261,7 @@ impl RamfluxClient {
             }
             other => other.into(),
         })? {
-            return Ok(());
+            return Ok(false);
         }
         self.record_pending_friend_link(&request.link_id, root, &body.target_root)?;
         if reciprocal
@@ -249,23 +272,11 @@ impl RamfluxClient {
         } else {
             self.accept_pending_own_agent(&request)?;
         }
-        Ok(())
+        Ok(true)
     }
-    fn prepare_inbound_contact_link(
-        &self,
-        body: &wire::Body,
-        now: i64,
-    ) -> Result<(String, bool), SdkError> {
-        let root = &body.requester_root;
-        let db = self.account_db()?;
-        let reciprocal = self.friend_link_peer_is_accepted(root)?
-            && db
-                .contact_request(root, "outbound")?
-                .is_some_and(|request| request.state == "pending" && request.expires_at > now);
-        if !reciprocal {
-            self.retire_previous_contact_links(root, &body.manifest.principal_id, None)?;
-        }
-        let prior = db.friend_link_for_peer(root)?.filter(|link| {
+    fn prepare_inbound_contact_link(&self, body: &wire::Body) -> Result<(String, bool), SdkError> {
+        let reciprocal = self.friend_link_peer_is_accepted(&body.requester_root)?;
+        let prior = self.account_db()?.friend_link_for_peer(&body.requester_root)?.filter(|link| {
             !link.blocked && link.capability_revoked_at.is_none() && link.state != "removed"
         });
         Ok((

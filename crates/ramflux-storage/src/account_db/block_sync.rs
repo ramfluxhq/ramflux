@@ -100,7 +100,7 @@ impl AccountDb {
                 records.push(row?);
             }
             let mut links = db.prepare(
-                "SELECT link_id,state,counter,device_id,decided_at FROM contact_link_decision WHERE state IN ('blocked','lifted') ORDER BY link_id LIMIT ?1",
+                "SELECT link_id,state,counter,device_id,decided_at FROM contact_link_decision d WHERE state IN ('blocked','lifted') AND NOT EXISTS(SELECT 1 FROM friend_link_projection p WHERE p.link_id=d.link_id AND p.state='removed' AND p.blocked=0) ORDER BY link_id LIMIT ?1",
             )?;
             for row in links.query_map([limit], |r| {
                 Ok(BlockDecisionRecord {

@@ -130,7 +130,7 @@ impl AccountDb {
                 "SELECT link_id, requester_id, target_id, state, remove_scope, blocked, capability_revoked_at
                   FROM friend_link_projection
                   WHERE requester_id = ?1 OR target_id = ?1
-                  ORDER BY (blocked != 0) DESC,
+                  ORDER BY (blocked != 0 OR (capability_revoked_at IS NOT NULL AND state <> 'removed')) DESC,
                            (capability_revoked_at IS NULL AND state <> 'removed') DESC,
                            (state = 'accepted') DESC,
                            updated_at DESC,
@@ -141,6 +141,16 @@ impl AccountDb {
             )
             .optional()
             .map_err(StorageError::from)
+    }
+
+    /// Latest accept/removal time, in the signed contact request's Unix-second units.
+    /// # Errors
+    /// Returns storage errors while reading the peer's consent history.
+    pub fn friend_link_decided_at(&self, peer: &str) -> Result<Option<i64>, StorageError> {
+        Ok(self.connection.query_row(
+            "SELECT max(updated_at) FROM friend_link_projection WHERE (requester_id=?1 OR target_id=?1) AND (state IN ('accepted','removed') OR capability_revoked_at IS NOT NULL)",
+            params![peer], |row| row.get(0),
+        )?)
     }
 
     /// Whether this peer has a removed relationship whose capability stays revoked.
