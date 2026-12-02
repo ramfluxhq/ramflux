@@ -205,16 +205,17 @@ impl RamfluxClient {
         self.require_native_pair_device_not_revoked()?;
         let prepared = self.prepared_for_group_sibling(&mut message)?;
         let mut sealed = self.account_db()?.write_transaction(|| {
-            self.seal_routed_for_group_sibling(
-                &engine.config().device_id,
-                &message,
-                &prepared.wire,
-            )
+            self.seal_routed_for_group_sibling(&engine.config().device_id, &message, &prepared.wire)
         })?;
         // The original seal owns the sender evidence; a handoff never replaces it.
         sealed.authored_inner = None;
-        let envelope =
-            gateway_envelope_from_sealed(self, &engine.sealing_config()?, &mut message, sealed, None)?;
+        let envelope = gateway_envelope_from_sealed(
+            self,
+            &engine.sealing_config()?,
+            &mut message,
+            sealed,
+            None,
+        )?;
         crate::client::recipient_home::submit_addressed(
             self,
             engine,
