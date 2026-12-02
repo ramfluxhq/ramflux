@@ -21,6 +21,8 @@ pub mod own_group_control {
         /// Private per-group KeyPackage exchange between current devices of one account.
         #[prost(message, tag = "4")]
         DeviceExchange(super::OwnGroupDeviceExchange),
+        #[prost(message, tag = "5")]
+        ReadThrough(super::OwnGroupReadThrough),
     }
 }
 impl serde::Serialize for OwnGroupControl {
@@ -58,6 +60,9 @@ impl serde::Serialize for OwnGroupControl {
                 own_group_control::Packet::DeviceExchange(v) => {
                     struct_ser.serialize_field("deviceExchange", v)?;
                 }
+                own_group_control::Packet::ReadThrough(v) => {
+                    struct_ser.serialize_field("readThrough", v)?;
+                }
             }
         }
         struct_ser.end()
@@ -76,6 +81,8 @@ impl<'de> serde::Deserialize<'de> for OwnGroupControl {
             "reply",
             "device_exchange",
             "deviceExchange",
+            "read_through",
+            "readThrough",
         ];
         #[allow(clippy::enum_variant_names)]
         enum GeneratedField {
@@ -83,6 +90,7 @@ impl<'de> serde::Deserialize<'de> for OwnGroupControl {
             Request,
             Reply,
             DeviceExchange,
+            ReadThrough,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -110,6 +118,7 @@ impl<'de> serde::Deserialize<'de> for OwnGroupControl {
                             "deviceExchange" | "device_exchange" => {
                                 Ok(GeneratedField::DeviceExchange)
                             }
+                            "readThrough" | "read_through" => Ok(GeneratedField::ReadThrough),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -166,6 +175,14 @@ impl<'de> serde::Deserialize<'de> for OwnGroupControl {
                             packet__ = map_
                                 .next_value::<::std::option::Option<_>>()?
                                 .map(own_group_control::Packet::DeviceExchange);
+                        }
+                        GeneratedField::ReadThrough => {
+                            if packet__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("readThrough"));
+                            }
+                            packet__ = map_
+                                .next_value::<::std::option::Option<_>>()?
+                                .map(own_group_control::Packet::ReadThrough);
                         }
                     }
                 }

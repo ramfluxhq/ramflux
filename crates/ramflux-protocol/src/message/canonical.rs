@@ -84,6 +84,9 @@ impl Message for OwnGroupControl {
         if let Some(Packet::DeviceExchange(value)) = &self.packet {
             encoding::message::encode(4, value, buf);
         }
+        if let Some(Packet::ReadThrough(value)) = &self.packet {
+            encoding::message::encode(5, value, buf);
+        }
     }
 
     fn merge_field(
@@ -94,7 +97,7 @@ impl Message for OwnGroupControl {
         ctx: DecodeContext,
     ) -> Result<(), DecodeError> {
         match tag {
-            1 | 2 | 4 => Packet::merge(&mut self.packet, tag, wire, buf, ctx),
+            1 | 2 | 4 | 5 => Packet::merge(&mut self.packet, tag, wire, buf, ctx),
             3 => encoding::bytes::merge(wire, &mut self.delivery_nonce, buf, ctx),
             _ => encoding::skip_field(wire, tag, buf, ctx),
         }

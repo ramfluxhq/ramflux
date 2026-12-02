@@ -866,6 +866,9 @@ AgentMetadata	parent	9	7
 AgentRecord	parent	13	7
 AgentRecord	children	14	7
 OwnGroupControl	device_exchange	4	7
+OwnGroupControl	read_through	5	7
+OwnGroupReadThrough	group_id	1	7
+OwnGroupReadThrough	log_seq	2	7
 OwnGroupDeviceExchange	exchange_id	1	7
 OwnGroupDeviceExchange	group_id	2	7
 OwnGroupDeviceExchange	host_node	3	7

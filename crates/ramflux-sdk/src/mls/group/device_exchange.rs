@@ -320,11 +320,18 @@ fn accept_offer(
     }
     let mut state = if packet.expires_at_ms <= now { Some(TerminalState::Expired) } else { None };
     if let Some(group) = store.group(&group_id(packet)?)? {
-        if group.host_node_id != packet.host_node || group.join_pk.as_slice() != packet.join_pk {
+        if group.host_node_id != packet.host_node {
             return Err(refused("device exchange known group binding"));
         }
+        // Authenticated retries can arrive after an independent Welcome or a
+        // removal rotated the join key. A live membership needs no bootstrap;
+        // consuming that obsolete offer must not block unrelated own-device mail.
         if group.member && !group.removed {
             state = Some(TerminalState::Joined);
+        } else if group.removed || group.dissolved_seq.is_some() || group.applied_seq > 0 {
+            state = Some(TerminalState::Expired);
+        } else if group.join_pk.as_slice() != packet.join_pk {
+            return Err(refused("device exchange known group binding"));
         }
     }
     save(

@@ -403,6 +403,8 @@ impl Store {
             return staged.commit_projection();
         }
         let mut row = row.clone();
+        let read_position: u64 = self.read(super::read_sync::POSITION, &row.group_id)?.unwrap_or(0);
+        row.read_log_seq = row.read_log_seq.max(read_position);
         if row.removed || !row.member {
             row.warnings.retain(|warning| {
                 !matches!(warning.code.as_str(), "host_ip_visible" | "admission_needs_online")
@@ -413,6 +415,7 @@ impl Store {
                 return Err(fail("group_dissolved", "stale group completion after dissolution"));
             }
             row.open_spent = row.open_spent.max(fresh.open_spent);
+            row.read_log_seq = row.read_log_seq.max(fresh.read_log_seq);
             super::presentation::warning_changes(self, &fresh, &row)?;
         }
         super::presentation::catch_up(self, &row)?;

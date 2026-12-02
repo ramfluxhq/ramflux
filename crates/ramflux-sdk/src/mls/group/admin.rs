@@ -24,6 +24,7 @@ use super::store::{GroupRow, RosterEntry};
 use crate::SdkError;
 
 pub(crate) async fn leave(
+    client: &crate::RamfluxClient,
     parts: &Parts<'_>,
     group_id: &[u8; 32],
     now_ms: u64,
@@ -32,6 +33,20 @@ pub(crate) async fn leave(
     super::ownership::require_active(&group)?;
     if our_p(&group.owner_seed) == group.owner_p {
         return Err(fail("owner_must_transfer", "owner"));
+    }
+    let before = parts.store.roster(group_id)?;
+    let local = client.owned_device_identity()?;
+    if before.iter().any(|row| row.anchor == local.root_commitment() && row.p == group.owner_p) {
+        return Err(fail("owner_must_transfer", "owner account"));
+    }
+    // A member may remove its own sibling leaves using the existing OwnSibling
+    // policy. The final signed Leave then removes the calling leaf as usual.
+    let ours = our_p(&group.owner_seed);
+    for sibling in
+        before.iter().filter(|row| row.anchor == local.root_commitment() && row.p != ours)
+    {
+        let leaf = sibling.leaf.ok_or_else(|| fail("policy_rejected", "sibling leaf"))?;
+        remove_leaf(parts, &mut group, sibling.p, leaf, RemoveGround::OwnSibling, now_ms).await?;
     }
     routes::delete_route(parts, &group).await?;
     let p = our_p(&group.owner_seed);
@@ -60,12 +75,17 @@ pub(crate) async fn leave(
         },
     )?;
     group.member = false;
+    group.join_sk = [0; 32];
+    pending.put_retired(group_id, &[])?;
+    super::ban::clear_projection_undo(&pending, group_id)?;
     super::media::fence_unpublished(&pending, &group.group_id)?;
     group.log_seq = group.log_seq.max(receipt.log_seq);
     pending.put_group_progress(&group)?;
-    pending.commit_projection()?;
-    crate::mls::epoch_event::emit(&group.group_id, parts.mls);
-    let _ = stage_leave_proposal(parts, &group, now_ms).await;
+    let retired = parts.mls.delete_group(group_id)?;
+    client.account_db()?.join_write(|| {
+        super::departure::stage(client, &group, &before, now_ms)?;
+        pending.commit_staged(parts.mls, group_id, retired)
+    })?;
     Ok(())
 }
 
@@ -463,47 +483,6 @@ pub(super) async fn admin_state_revoking(
     parts.store.clear_outbox(&group.group_id)?;
     let _ = now_ms;
     Ok(seq)
-}
-
-async fn stage_leave_proposal(
-    parts: &Parts<'_>,
-    group: &GroupRow,
-    now_ms: u64,
-) -> Result<(), SdkError> {
-    let staged = parts.mls.leave(&group.group_id).map_err(SdkError::from)?;
-    let output = staged.commit_plain().map_err(super::host::kv_err)?;
-    let mut secrets = super::tokens::take(
-        parts.store,
-        group,
-        &parts.root,
-        TokenBucket::Commit,
-        1,
-        now_ms,
-        &group.owner_seed,
-    )
-    .await?;
-    let Some(secret) = secrets.pop() else {
-        return Ok(());
-    };
-    let mut header = blank_header(group, EnvKind::Proposal, random_bytes()?);
-    header.bucket = Some(TokenBucket::Commit);
-    let hash = header.bind_hash(&output.message);
-    header.auth = EnvAuth::Token(secret.bind(&hash));
-    header.check().map_err(|error| fail("internal", error.to_string()))?;
-    let envelope = Envelope { header, payload: output.message }.encode();
-    let reply = super::session::member_op(
-        &group.host_node_id,
-        super::session::MemberContext { root: &parts.root, store: parts.store },
-        group.group_id,
-        "submit",
-        &envelope,
-        || commit::open_frame(parts.store, group, &parts.root, now_ms, &group.owner_seed),
-    )
-    .await?;
-    if reply.status != "ok" {
-        return Err(fail(super::session::status_code(&reply.status), reply.status));
-    }
-    Ok(())
 }
 
 fn open_row(

@@ -359,13 +359,14 @@ fn apply_one(
                     group.log_seq = group.log_seq.max(entry.seq);
                     note_head(&pending, group, entry)?;
                     pending.put_group_progress(group)?;
-                    let staged = if matches!(
-                        header.lifecycle,
-                        ramflux_crypto::large_group::Lifecycle::Transfer(_)
-                    ) || header
-                        .removed
-                        .iter()
-                        .any(|r| r.ground == ramflux_crypto::large_group::RemoveGround::Ban)
+                    let staged = if !group.removed
+                        && (matches!(
+                            header.lifecycle,
+                            ramflux_crypto::large_group::Lifecycle::Transfer(_)
+                        ) || header
+                            .removed
+                            .iter()
+                            .any(|r| r.ground == ramflux_crypto::large_group::RemoveGround::Ban))
                     {
                         staged
                             .with_owner_undo(&group.group_id, entry.seq, header.epoch, group.epoch)
@@ -1213,6 +1214,11 @@ fn project_received(
                 super::media::fence_unpublished(parts.store, &group.group_id)?;
             }
             project_commit(parts, group, entry, now_ms)?;
+            if *removed {
+                group.join_sk = [0; 32];
+                parts.store.put_retired(&group.group_id, &[])?;
+                super::ban::clear_projection_undo(parts.store, &group.group_id)?;
+            }
         }
         ramflux_mls::ReceivedMessage::Proposal { .. }
         | ramflux_mls::ReceivedMessage::Own { .. } => {
