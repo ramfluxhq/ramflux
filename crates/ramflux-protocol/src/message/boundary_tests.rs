@@ -32,10 +32,10 @@ fn every_interleaved_oneof_has_a_field_order_encoder() -> TestResult {
     let pool = descriptors()?;
     assert_eq!(
         pool.all_messages().filter(|message| !message.is_map_entry()).count(),
-        234,
-        "descriptor inventory: account-private group owner commands, BlockDecision, BlockDecisionSync, OwnDeviceLabel, AvatarAuthor"
+        235,
+        "descriptor inventory: account-private group owner commands, BlockDecision, BlockDecisionSync, OwnDeviceLabel, AvatarAuthor, OwnGroupDeviceExchange"
     );
-    assert_eq!(pool.all_messages().count(), 235, "v3 descriptor inventory includes the map entry");
+    assert_eq!(pool.all_messages().count(), 236, "v3 descriptor inventory includes the map entry");
     let mut interleaved = Vec::new();
     for message in pool.all_messages() {
         for choice in message.oneofs().filter(|choice| !choice.is_synthetic()) {
@@ -50,7 +50,11 @@ fn every_interleaved_oneof_has_a_field_order_encoder() -> TestResult {
             }
         }
     }
-    assert_eq!(interleaved, [("OwnMessageCopy".into(), "payload".into())]);
+    assert_eq!(
+        interleaved,
+        [("OwnGroupControl".into(), "packet".into()), ("OwnMessageCopy".into(), "payload".into()),],
+        "every interleaved choice must have its field-ordered Message implementation in canonical.rs"
+    );
     Ok(())
 }
 
