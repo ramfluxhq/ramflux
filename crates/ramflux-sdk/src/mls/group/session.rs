@@ -166,11 +166,10 @@ pub(crate) fn status_code(status: &str) -> &'static str {
         "invite_invalid" => "invite_invalid",
         "join_key_stale" => "join_key_stale",
         "join_rate_limited" => "join_rate_limited",
-        "rate_limited" => "rate_limited",
         "already_joined" => "already_member",
         "pending_full" => "queue_full",
         "leaf_cap" => "group_full",
-        "quota" | "paced" => "rate_limited",
+        "rate_limited" | "quota" | "paced" => "rate_limited",
         "unauthorized" => "unauthorized",
         _ => "internal",
     }
