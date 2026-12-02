@@ -24,7 +24,7 @@ pub enum VoiceCallFailureReason {
     #[default]
     SignalingUnavailable,
 }
-/// Video offer carried by the caller's Invite (CALLS-VIDEO-V1). Carries no key material.
+/// Video offer carried by the caller's Invite (video calls). Carries no key material.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct VideoOffer {

@@ -593,7 +593,7 @@ message CallEndpoint {
 }
 message CallActionInvite {
   reserved 1;
-  // Layer 6 (CALLS-VIDEO-V1): absent on voice-only invites. Call media keys are not on the wire.
+  // Layer 6 (video calls): absent on voice-only invites. Call media keys are not on the wire.
   CallVideoOffer video_offer = 2;
 }
 message CallActionRinging {
@@ -601,7 +601,7 @@ message CallActionRinging {
 }
 message CallActionAnswer {
   reserved 1;
-  // Layer 6 (CALLS-VIDEO-V1): an explicit decline is a selection with accepted = false.
+  // Layer 6 (video calls): an explicit decline is a selection with accepted = false.
   CallVideoSelection video_selection = 2;
 }
 message CallActionReject {
@@ -637,7 +637,7 @@ message CallActionIce {
 message CallActionRestart {
   uint64 generation = 1;
 }
-// Video offer carried in the caller's Invite; no key material (CALLS-VIDEO-V1).
+// Video offer carried in the caller's Invite; no key material (video calls).
 message CallVideoOffer {
   uint32 version = 1;
   string codec = 2;
@@ -676,7 +676,7 @@ message CallAction {
     CallActionTimeout timeout = 9;
     CallActionFailed failed = 10;
     CallActionAnsweredElsewhere answered_elsewhere = 11;
-    // Layer 6 (CALLS-VIDEO-V1).
+    // Layer 6 (video calls).
     CallActionVideoTrack video_track = 14;
     CallActionSdp sdp = 15;
     CallActionIce ice = 16;
@@ -1572,7 +1572,7 @@ message ContactSafetyVerifyResult {
   string verification_state = 2;
   optional bool sibling_delivery_pending = 3;
 }
-// Block decisions replicated between the account's own devices (BLOCK-PERSIST-01).
+// Block decisions replicated between the account's own devices (block-decision sync).
 // Each decision is ordered by (counter, device_id): counter is a per-account Lamport value
 // advanced to the maximum seen on apply; decided_at is informational only.
 message BlockDecisionSync {

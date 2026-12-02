@@ -7,7 +7,7 @@ use super::super::*;
 
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CallActionAnswer {
-    /// Layer 6 (CALLS-VIDEO-V1): an explicit decline is a selection with accepted = false.
+    /// Layer 6 (video calls): an explicit decline is a selection with accepted = false.
     #[prost(message, optional, tag = "2")]
     pub video_selection: ::core::option::Option<CallVideoSelection>,
 }

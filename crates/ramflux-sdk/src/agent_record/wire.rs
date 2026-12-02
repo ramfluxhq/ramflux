@@ -4,7 +4,7 @@
 //! The wire view of a stored agent record (AGENT-IDENTITY-01 E4, contract 1 `AgentRecord`). The
 //! fields that belong to later modules (`host`, `observation`, `cleanup`) are present in the message
 //! and always absent or empty here. `config` and `revision` are the desktop's mirror of the PRX
-//! config (AGENT-MGMT-01A). `base` is the stored event identity.
+//! config (agent management). `base` is the stored event identity.
 use super::StoredAgentRecord;
 use ramflux_protocol::message as g;
 

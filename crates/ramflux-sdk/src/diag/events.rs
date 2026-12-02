@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Span Brain
 
-//! Typed diagnostic events (DIAGNOSTIC-LOGGING-01 section 4.4, phases 0 and 1).
+//! Typed diagnostic events (diagnostic logging section 4.4, phases 0 and 1).
 //! Every writer goes through `emit`, which keeps only registered fields. Identifiers
 //! are hashed here, never by the caller, and no free text is accepted.
 use super::logging::{self, fields};

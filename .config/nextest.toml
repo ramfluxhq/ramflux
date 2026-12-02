@@ -106,9 +106,10 @@ slow-timeout = { period = "60s", terminate-after = 2 }
 [profile.shutdown.junit]
 path = "junit.xml"
 
-# This pairing row owns four real product services and its own 120-second deadline.
+# Both pairing rows own four real product services and a 120-second semantic deadline.
+# Let that deadline release their processes before the runner terminates them.
 [[profile.default.overrides]]
-filter = 'package(ramflux-federation) & test(=pairing_http::continuity_tests::native_devices::history::pairing_tls_enrollment_delivers_existing_dm_through_ordinary_object_relay)'
+filter = 'package(ramflux-federation) & (test(=pairing_http::continuity_tests::native_devices::history::pairing_tls_enrollment_delivers_existing_dm_through_ordinary_object_relay) | test(=pairing_http::continuity_tests::native_devices::history::pairing_tls_approve_after_custody_deadline_enrolls_and_delivers_to_both_devices))'
 slow-timeout = { period = "60s", terminate-after = 2 }
 
 # Full primary handoff first enrolls two native stores, then performs authenticated

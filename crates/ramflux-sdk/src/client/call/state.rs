@@ -51,7 +51,7 @@ pub(crate) struct LiveCall {
     pub(crate) media_held: bool,
     /// The callee asked to answer while media was still held. Promoted once a resolution releases it.
     pub(crate) held_answer: HeldAnswer,
-    /// Video state of the selected peer device (CALLS-VIDEO-V1). Starts refused.
+    /// Video state of the selected peer device (video calls). Starts refused.
     pub(crate) video: super::video_signaling::VideoTrackPeer,
     /// Caller: the offer it attached. Callee: the offer received on its Invite.
     pub(crate) video_offer: Option<ramflux_protocol::VideoOffer>,

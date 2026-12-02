@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Span Brain
 
-//! Group-host cryptographic core (MLS-SPEC r1.1 section 2; reused from LARGE-GROUP-01 P1): genesis
+//! Group-host cryptographic core (MLS-SPEC r1.1 section 2; reused from large-group design P1): genesis
 //! v2 and `group_id`, POPRF posting tokens in four buckets, the host-signed head chain, the
 //! `rf-lg-env-v2` envelope, join kinds, the commit election order and the pure host and client
 //! rules. MLS itself lives in `ramflux-mls`; this module holds only what the host may see.

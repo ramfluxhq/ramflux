@@ -7,7 +7,7 @@ use super::super::*;
 
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CallActionInvite {
-    /// Layer 6 (CALLS-VIDEO-V1): absent on voice-only invites. Call media keys are not on the wire.
+    /// Layer 6 (video calls): absent on voice-only invites. Call media keys are not on the wire.
     #[prost(message, optional, tag = "2")]
     pub video_offer: ::core::option::Option<CallVideoOffer>,
 }

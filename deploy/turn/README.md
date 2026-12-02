@@ -28,11 +28,11 @@ join `RAMFLUX_TURN_GID`. Use a dedicated private group on the deployment host.
 Allow public UDP/TCP 3478, TCP 5349 and UDP 49160–49259. Host networking follows the upstream
 container recommendation; NAT must preserve the relay port mapping. TCP/TLS denotes the
 client-to-TURN connection; relay media sockets remain UDP (`no-tcp-relay` disables RFC 6062,
-not TCP client connections). Network changes/restart and encrypted media require W-VOICE.
+not TCP client connections). Network changes/restart and encrypted media require voice call transport.
 Coturn logging is disabled to keep even random credential usernames out of logs. Diagnose with
 redacted counters/client results, never credentials, SDP or candidates in logs/pushes.
 
-## W-VOICE integration boundary
+## voice call transport integration boundary
 
 Method: `POST /calls/v1/relays` (`ramflux_protocol::TURN_CREDENTIAL_PATH`).
 The request DTO `TurnCredentialRequest {}` is intentionally empty: there is no call,
@@ -62,7 +62,7 @@ Username is `{expiry}:{random_nonce}` and the password is standard base64 HMAC-S
 There are no account/call/device identifiers in it. Credentials are bearer secrets;
 coturn does not restrict them to Ramflux calls or revoke them on hangup.
 
-W-VOICE's call actor, outside the account writer, calls
+voice call transport's call actor, outside the account writer, calls
 `client::call::ice_servers(&SessionContext, &IceAccount, restart)`. Read `IceAccount`
 with `ice_account` while the writer is held, then drop the writer before the await.
 The cache is per account until 60 seconds before `expires_at`. `restart` refetches
@@ -85,4 +85,4 @@ nonfunctional ChannelData handler. Its ports are now owned by coturn. Retained c
 `apps/ramflux-relay/src/media.rs` uses `SignalingState`, private TURN relay tokens and source
 binding; `apps/ramflux-relay/src/voice.rs`, node-core `voice*`, SDK `client/call*` and
 `ramflux-media` consume private voice allocations/rebinding. They must move together in
-W-VOICE. Their existing HMAC-SHA256 token helpers are not coturn credentials.
+voice call transport. Their existing HMAC-SHA256 token helpers are not coturn credentials.

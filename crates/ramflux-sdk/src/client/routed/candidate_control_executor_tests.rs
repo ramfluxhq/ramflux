@@ -252,10 +252,10 @@ async fn known_control_payload_mismatch_is_refused_before_unsupported_retention(
     );
     // Refusal rolls back the receive ratchet; use an independent established pair for the future operation.
     let (a, mut b) = pair(169, 171).await?;
-    // 19 is block-decision sync (BLOCK-PERSIST-01) and 20 is the device label (DEVICE-LABEL-01).
-    // AvatarAuthor owns 21; the first future operation is 22.
+    // Block sync, device labels, avatar and own-group controls occupy 19 through 22.
+    // The first unregistered operation is 23.
     let future = g::Control {
-        operation: 22,
+        operation: 23,
         payload: Some(g::control::Payload::Reset(g::PairReset { rejected_bootstrap_floor: 0 })),
     };
     let entry = control_entry(&a, &b, "future-control-operation", &future, false)?;

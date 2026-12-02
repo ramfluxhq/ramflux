@@ -169,7 +169,7 @@ fn merge_prefers_restrictions_on_tied_link_and_request_decisions_and_newer_other
         local.fence_contact_request("peer", denied, 0)?;
         local.clear_contact_request_fence("peer", None)?;
         local.connection.execute_batch("INSERT INTO contact_request_projection VALUES('peer','inbound','req','bob','link','accepted',x'7b7d',999,10)")?;
-        // Pin the Lamport counters (BLOCK-PERSIST-01: the only ordering key) so a tie is exercised exactly.
+        // Pin the Lamport counters (block-decision sync: the only ordering key) so a tie is exercised exactly.
         source.connection.execute(
             "UPDATE contact_request_decision SET counter=?1 WHERE root='peer'",
             rusqlite::params![denied_at],

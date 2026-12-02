@@ -591,8 +591,8 @@ async fn after_commit_cell(sweep: Sweep, mode: Mode) -> Result<(), SdkError> {
 }
 
 async fn sweep_kind(sweep: Sweep) -> Result<(), SdkError> {
-    before_commit_cell(sweep, Mode::Wal).await?;
-    before_commit_cell(sweep, Mode::RedbOnly).await?;
+    Box::pin(before_commit_cell(sweep, Mode::Wal)).await?;
+    Box::pin(before_commit_cell(sweep, Mode::RedbOnly)).await?;
     after_commit_cell(sweep, Mode::Wal).await?;
     after_commit_cell(sweep, Mode::RedbOnly).await?;
     Ok(())

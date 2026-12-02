@@ -29,7 +29,7 @@ fn refuse(token: &'static str) -> SdkError {
     SdkError::AgentCreationRefused(token)
 }
 
-/// Refuses a config outside the closed shapes before any effect (AGENT-MGMT-01A).
+/// Refuses a config outside the closed shapes before any effect (agent management).
 fn refuse_bad_config(config: &g::AgentConfigData) -> Result<(), SdkError> {
     use crate::agent_record::config as fields;
     let (turns, cost) = config.limits.as_ref().map_or((None, None), |limits| {

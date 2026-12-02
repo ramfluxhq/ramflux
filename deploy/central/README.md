@@ -1,7 +1,7 @@
 # Username centre artefact (K7)
 
-Status: the centre runs OUR `ramflux-federation` image under Podman Quadlet (plan
-`NN-CENTRAL-OVERNIGHT-PLAN-2026-11-26` section 1). The centre writes its own units; `quadlet/`
+Status: the centre runs our `ramflux-federation` image under Podman Quadlet.
+The centre writes its own units; `quadlet/`
 holds reference units only. Digest and commit are filled in by the lead when the image is built.
 
 ## (a) Image

@@ -92,50 +92,7 @@ impl Fixture {
             node: proxy,
             mls: Arc::clone(&mls),
         });
-        let server = tokio::spawn(async move {
-            let mut sessions = tokio::task::JoinSet::new();
-            loop {
-                let (socket, _) = listener.accept().await?;
-                context.script.lock().map_err(|_| "script lock")?.accepted += 1;
-                let stream = match acceptor.accept(socket).await {
-                    Ok(stream) => stream,
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
-                        ) && context
-                            .script
-                            .lock()
-                            .map_err(|_| "script lock")?
-                            .ordinary
-                            .is_some() =>
-                    {
-                        // A preempted maintenance lookup may close before its handshake finishes.
-                        // Other sessions still own the fixture listener and its protocol assertions.
-                        continue;
-                    }
-                    Err(error) => return Err(error.into()),
-                };
-                if context.script.lock().map_err(|_| "script lock")?.ordinary.is_some() {
-                    let context = Arc::clone(&context);
-                    sessions.spawn(async move {
-                        if let Err(error) = handle(stream, &context).await {
-                            context
-                                .script
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .protocol_errors
-                                .push(error.to_string());
-                        }
-                    });
-                    continue;
-                }
-                if let Err(error) = handle(stream, &context).await {
-                    eprintln!("custody retry server failed: {error}");
-                    return Err(error);
-                }
-            }
-        });
+        let server = tokio::spawn(serve(listener, acceptor, context));
         let config = CustodyNetworkConfig {
             pairing_admission: None,
             account_root: root.path().into(),
@@ -158,6 +115,50 @@ impl Fixture {
         Ok(Self { mls, _root: root, config, vault, script, server })
     }
 }
+async fn serve(
+    listener: tokio::net::TcpListener,
+    acceptor: tokio_rustls::TlsAcceptor,
+    context: Arc<Context>,
+) -> Result {
+    let mut sessions = tokio::task::JoinSet::new();
+    loop {
+        let (socket, _) = listener.accept().await?;
+        context.script.lock().map_err(|_| "script lock")?.accepted += 1;
+        let stream = match acceptor.accept(socket).await {
+            Ok(stream) => stream,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+                ) && context.script.lock().map_err(|_| "script lock")?.ordinary.is_some() =>
+            {
+                // A preempted maintenance lookup may close before its handshake finishes.
+                // Other sessions still own the fixture listener and its protocol assertions.
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if context.script.lock().map_err(|_| "script lock")?.ordinary.is_some() {
+            let context = Arc::clone(&context);
+            sessions.spawn(async move {
+                if let Err(error) = handle(stream, &context).await {
+                    context
+                        .script
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .protocol_errors
+                        .push(error.to_string());
+                }
+            });
+            continue;
+        }
+        if let Err(error) = handle(stream, &context).await {
+            eprintln!("custody retry server failed: {error}");
+            return Err(error);
+        }
+    }
+}
+
 fn create(root: &Path, vault: &MemoryPrimaryVault) -> Result {
     let now = crate::custody::network::now()?;
     let mut ceremony = CreationCeremony::begin(root, crate::custody::tests::input("alice"), now)?;

@@ -5,7 +5,7 @@
 #[allow(unused_imports)]
 use super::super::*;
 
-/// Video offer carried in the caller's Invite; no key material (CALLS-VIDEO-V1).
+/// Video offer carried in the caller's Invite; no key material (video calls).
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CallVideoOffer {
     #[prost(uint32, tag = "1")]

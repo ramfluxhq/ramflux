@@ -191,7 +191,7 @@ pub(crate) enum AgentAction {
         #[arg(long)]
         confirm: bool,
     },
-    /// Change the PRX config of an agent (AGENT-MGMT-01A). `--revision` is the `revision` of the
+    /// Change the PRX config of an agent (agent management). `--revision` is the `revision` of the
     /// record shown last; PRX refuses a stale view with `revision_conflict`.
     Update {
         #[arg(long, allow_hyphen_values = true)]

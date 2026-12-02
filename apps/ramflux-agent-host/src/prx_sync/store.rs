@@ -266,7 +266,7 @@ impl Mirror {
         next.ready = page.next.is_none();
         let mut removed = 0;
         if next.ready {
-            // The cut is complete (PRX-58): a local turn absent from it no longer exists at PRX.
+            // The cut is complete (upstream history retention): a local turn absent from it no longer exists at PRX.
             if next.resync && page.retained_since.is_some() {
                 let before = next.turns.len();
                 let kept = std::mem::take(&mut next.cut_turns);

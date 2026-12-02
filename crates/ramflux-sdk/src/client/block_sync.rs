@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Span Brain
 
-//! Block decisions replicated between the account's own devices (BLOCK-PERSIST-01).
+//! Block decisions replicated between the account's own devices (block-decision sync).
 //!
 //! After a local block or unblock, the full block set (every `blocked` and `lifted` decision
 //! with its Lamport counter) is staged to the other devices of this root as one
