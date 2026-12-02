@@ -1097,8 +1097,13 @@ mod tests {
     }
 
     #[test]
-    fn dm_send_friend_gate_rejects_non_friend_and_allows_self() -> Result<(), SdkError> {
-        let (_root, client) = unlocked_client("dm-send-friend-gate")?;
+    fn dm_send_friend_gate_rejects_non_friend_and_allows_self()
+    -> crate::client::native_test_support::TestResult {
+        let fixture = crate::client::native_test_support::Fixture::blocking(
+            "principal_contact",
+            "device_contact",
+        )?;
+        let client = fixture.client;
 
         let rejected = client.require_accepted_friend_link_for_dm_send(
             "principal_contact",
