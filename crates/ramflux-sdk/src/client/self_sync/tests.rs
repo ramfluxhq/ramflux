@@ -372,12 +372,14 @@ fn self_sync_local_state_preserves_exact_body_and_independent_read_while_publica
     let state = client.self_sync_state("c", &greater_read)?.ok_or("read state")?;
     assert_eq!(state.read_marker_body.ok_or("read body")?.exact_body, greater_read.encode_to_vec());
     assert_eq!(state.value.revision, 20);
-    assert!(matches!(
-        client
-            .account_db()?
-            .write_transaction(|| client.self_sync_publication_inner("c", &greater_read)),
-        Err(SdkError::InboundPending(_))
-    ));
+    let published = client
+        .account_db()?
+        .write_transaction(|| client.self_sync_publication_inner("c", &greater_read))?;
+    assert_eq!(
+        g::Inner::decode(published.as_slice())?.body,
+        greater_read.encode_to_vec(),
+        "read publication must preserve the independent exact marker while other registers defer"
+    );
     drop(fixture);
     Ok(())
 }
@@ -458,6 +460,12 @@ fn self_sync_repair_max_read_change_invalidates_old_revision_deduplication() -> 
     let old = db.actor_state_keys("self-sync/repair/")?.pop().ok_or("old read repair")?;
     assert!(apply(client, &read("m2", 1))?);
     assert!(!db.actor_state_exists(&old)?, "new max read retires an obsolete exact repair body");
+    assert_eq!(
+        db.actor_state_usage("self-sync/repair/")?.0,
+        0,
+        "live read propagation must not automatically requeue the deferred repair path"
+    );
+    queue_local_repair(client, &read("m2", 1))?;
     let next = db.actor_state_keys("self-sync/repair/")?.pop().ok_or("updated read repair")?;
     let repair: serde_json::Value = db.load_actor_state(&next)?.ok_or("repair")?;
     assert_eq!(

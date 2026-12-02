@@ -804,7 +804,7 @@ mod tests {
     async fn transient_manifest_fetch_preserves_call_lease_and_contact_retry()
     -> Result<(), Box<dyn std::error::Error>> {
         let (root, mut state, id) =
-            crate::bus::dispatch::call::tests::fixture("call-directory-retry")?;
+            crate::bus::dispatch::call::tests::fixture("call-directory-retry").await?;
         let account = state.accounts.get_mut("alice").ok_or("account")?;
         account.client.account_db()?.persist_client_record(
             "conversation",
