@@ -100,7 +100,7 @@ pub(super) fn validate(packet: &g::OwnGroupDeviceExchange) -> Result<(), SdkErro
     Ok(())
 }
 
-/// Exchange-only authority. Absence is refused before the general feature-scope API is used.
+/// Exchange binding adds same-account, Group and exact-epoch checks to native Sync authority.
 /// Removal can reuse this live lookup; no revocation snapshot is retained here.
 fn authorize(
     client: &RamfluxClient,
@@ -118,7 +118,6 @@ fn authorize(
         device_id: device.device_id.clone(),
         device_epoch: device.device_epoch,
     };
-    current.authorize(&reference, "sync", now)?;
     current.authorize(&reference, "group", now)?;
     let identity = RootQualifiedDeviceRef::from_custody_record(&current, &device.device_id)?;
     client.require_native_operation(&identity, NativeOperation::Sync)?;
