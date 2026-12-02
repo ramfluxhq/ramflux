@@ -1,0 +1,259 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) 2026 Span Brain
+
+//! Oldest-ready admission selection, explicit approvals and bounded funded commit turns.
+
+use ramflux_crypto::large_group::JoinKind;
+use serde::{Deserialize, Serialize};
+
+use super::{
+    Parts, admission,
+    admit::{self, Ready},
+    commit::{self, QueuedJoin},
+    host, join, roster,
+    store::{GroupRow, Store},
+    tokens,
+};
+use crate::SdkError;
+
+const APPROVALS: &str = "rf/lg/admission-approvals";
+const OUTCOMES: &str = "rf/lg/admission-outcomes";
+
+#[derive(Serialize, Deserialize)]
+struct Approval {
+    p: [u8; 32],
+    nonce: [u8; 16],
+    request_hash: [u8; 32],
+    authority: [u8; 32],
+    approver: [u8; 32],
+}
+
+#[derive(Serialize, Deserialize)]
+struct Rejected {
+    p: [u8; 32],
+    nonce: [u8; 16],
+    request_hash: [u8; 32],
+    reason: String,
+}
+
+pub(super) fn reserve(group: &GroupRow) -> u32 {
+    if group.admin { 5 } else { 9 }
+}
+
+pub(super) fn approve(store: &Store, group: &GroupRow, row: &QueuedJoin) -> Result<(), SdkError> {
+    super::admin::require_admin(group)?;
+    let mut approvals: Vec<Approval> = store.read(APPROVALS, &group.group_id)?.unwrap_or_default();
+    approvals.retain(|approval| approval.authority == group.authority_hash && approval.p != row.p);
+    if approvals.len() >= 200 {
+        return Err(host::fail("rate_limited", "pending approvals"));
+    }
+    approvals.push(Approval {
+        p: row.p,
+        nonce: row.request_nonce,
+        request_hash: row.request_hash,
+        authority: group.authority_hash,
+        approver: super::display::our_p(&group.owner_seed),
+    });
+    store.write(APPROVALS, &group.group_id, &approvals)
+}
+
+fn approved(store: &Store, group: &GroupRow, row: &QueuedJoin) -> Result<bool, SdkError> {
+    if !group.admin {
+        return Ok(false);
+    }
+    let approvals: Vec<Approval> = store.read(APPROVALS, &group.group_id)?.unwrap_or_default();
+    Ok(approvals.iter().any(|approval| {
+        approval.p == row.p
+            && approval.nonce == row.request_nonce
+            && approval.request_hash == row.request_hash
+            && approval.authority == group.authority_hash
+            && approval.approver == super::display::our_p(&group.owner_seed)
+    }))
+}
+
+pub(super) fn prepare(
+    parts: &Parts<'_>,
+    group: &GroupRow,
+    row: &QueuedJoin,
+    now: u64,
+) -> Result<Ready, SdkError> {
+    if row.outcome.is_some() || row.expires_at <= now {
+        return Err(host::fail("request_decided", "not live"));
+    }
+    let retired = parts.store.retired(&group.group_id)?;
+    if !commit::join_key_known(group, &retired, &row.join_pk_id, now) {
+        return Err(host::fail("policy_rejected", "unknown admission join key"));
+    }
+    let plain = commit::open_with_keys(group, &retired, &row.sealed, now)?;
+    let opened = join::parse_opened(&plain)?;
+    if opened.p != row.p {
+        return Err(host::fail("policy_rejected", "request pseudonym"));
+    }
+    if parts.store.roster(&group.group_id)?.iter().any(|member| member.p == row.p) {
+        return Err(host::fail("policy_rejected", "request pseudonym is already a member"));
+    }
+    let entry = roster::Admission {
+        kind: row.kind.code(),
+        join_pk_id: row.join_pk_id,
+        raw: roster::raw(&opened),
+    };
+    roster::verify(parts.store, group, &entry)?;
+    if ramflux_mls::key_package_signature_key(&row.key_package).map_err(SdkError::from)? != opened.p
+    {
+        return Err(host::fail("policy_rejected", "KeyPackage pseudonym"));
+    }
+    let package_ref = parts.mls.validate_add_package(&group.group_id, &row.key_package)?;
+    Ok(Ready {
+        entry: admission::Entry { admission: entry, nonce: row.request_nonce, package_ref },
+        package: row.key_package.clone(),
+        request_hash: row.request_hash,
+    })
+}
+
+fn reject(
+    store: &Store,
+    group: &GroupRow,
+    row: &QueuedJoin,
+    error: &SdkError,
+) -> Result<(), SdkError> {
+    let mut rejected: Vec<Rejected> = store.read(OUTCOMES, &group.group_id)?.unwrap_or_default();
+    rejected.retain(|old| old.p != row.p);
+    if rejected.len() >= 200 {
+        return Err(host::fail("rate_limited", "admission outcome capacity"));
+    }
+    let reason = match error {
+        SdkError::Mls { code, .. } => *code,
+        _ => "invalid_request",
+    };
+    rejected.push(Rejected {
+        p: row.p,
+        nonce: row.request_nonce,
+        request_hash: row.request_hash,
+        reason: reason.to_owned(),
+    });
+    store.write(OUTCOMES, &group.group_id, &rejected)
+}
+
+pub(super) async fn run(parts: &Parts<'_>, group: &mut GroupRow, now: u64) -> Result<(), SdkError> {
+    if admit::pending(parts.store, &group.group_id)? {
+        admit::resume(parts, group, now).await?;
+        return Ok(());
+    }
+    let gap = if group.admin {
+        ramflux_crypto::large_group::ADMIN_COMMIT_GAP_MS
+    } else {
+        ramflux_crypto::large_group::MEMBER_COMMIT_GAP_MS
+    };
+    if group.last_commit_ms != 0 && now.saturating_sub(group.last_commit_ms) < gap {
+        return Ok(());
+    }
+    let last: u64 = parts.store.read("rf/lg/election-polled-at", &group.group_id)?.unwrap_or(0);
+    if now >= last && now - last < super::lifecycle::PENDING_POLL_MS {
+        return Ok(());
+    }
+    parts.store.write("rf/lg/election-polled-at", &group.group_id, &now)?;
+    let mut queued = commit::fetch_pending(parts, group).await?;
+    queued.sort_by_key(|row| (row.requested_at, row.p, row.request_nonce));
+    let live: Vec<_> = queued.iter().map(|row| (row.p, row.request_nonce)).collect();
+    let mut rejected: Vec<Rejected> =
+        parts.store.read(OUTCOMES, &group.group_id)?.unwrap_or_default();
+    rejected.retain(|old| live.contains(&(old.p, old.nonce)));
+    parts.store.write(OUTCOMES, &group.group_id, &rejected)?;
+    let selected = select(parts, group, queued, &rejected, now)?;
+    if !selected.is_empty() && tokens::can_spend(parts.store, group, reserve(group), now)? {
+        admit::begin(parts.store, group, selected)?;
+        admit::resume(parts, group, now).await?;
+    }
+    super::inspection::drain(parts, group, now).await
+}
+
+fn select(
+    parts: &Parts<'_>,
+    group: &GroupRow,
+    queued: Vec<QueuedJoin>,
+    rejected: &[Rejected],
+    now: u64,
+) -> Result<Vec<Ready>, SdkError> {
+    let roster = parts.store.roster(&group.group_id)?;
+    let mut selected: Vec<Ready> = Vec::new();
+    for row in queued {
+        if selected.len() >= admission::MAX_ENTRIES {
+            break;
+        }
+        if row.outcome.is_some()
+            || row.expires_at <= now
+            || rejected.iter().any(|old| {
+                old.p == row.p
+                    && old.nonce == row.request_nonce
+                    && old.request_hash == row.request_hash
+            })
+        {
+            continue;
+        }
+        let ready = match prepare(parts, group, &row, now) {
+            Ok(ready) => ready,
+            Err(
+                error @ SdkError::Mls {
+                    code:
+                        "policy_rejected"
+                        | "credential_rejected"
+                        | "bad_request"
+                        | "host_unusual"
+                        | "mls"
+                        | "too_large",
+                    ..
+                },
+            ) => {
+                reject(parts.store, group, &row, &error)?;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let opened = join::parse_opened(&ready.entry.admission.raw)?;
+        super::inspection::enqueue(parts.store, group, &row, &opened)?;
+        if super::ban_policy::banned(
+            parts.store,
+            &group.group_id,
+            &join::credential_anchor(&opened.credential)?,
+        )? {
+            continue;
+        }
+        if group.approval && row.kind == JoinKind::Invite && !approved(parts.store, group, &row)? {
+            continue;
+        }
+        if !commit::election_ready(group, &roster, &opened, row.kind, now)? {
+            continue;
+        }
+        let replacement = roster::replacement(parts.store, group, &ready.entry.admission)?;
+        if replacement.is_some() && !selected.is_empty() {
+            continue;
+        }
+        if replacement.is_none()
+            && usize::try_from(group.leaf_count)
+                .unwrap_or(usize::MAX)
+                .saturating_add(selected.len())
+                .saturating_add(1)
+                > ramflux_mls::LEAF_CAP
+        {
+            break;
+        }
+        if selected.iter().any(|old| {
+            old.entry.package_ref == ready.entry.package_ref
+                || join::parse_opened(&old.entry.admission.raw).is_ok_and(|old| old.p == opened.p)
+        }) {
+            reject(
+                parts.store,
+                group,
+                &row,
+                &host::fail("policy_rejected", "duplicate batch request"),
+            )?;
+            continue;
+        }
+        selected.push(ready);
+        admission::encode(&selected.iter().map(|ready| ready.entry.clone()).collect::<Vec<_>>())?;
+        if replacement.is_some() {
+            break;
+        }
+    }
+    Ok(selected)
+}

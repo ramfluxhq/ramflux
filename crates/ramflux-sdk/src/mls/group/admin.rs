@@ -192,19 +192,12 @@ pub(crate) async fn approve(
     if added != opened.p {
         return Err(fail("host_unusual", "key package"));
     }
-    let seq = commit::admit(
-        parts,
-        &mut group,
-        &row.key_package,
-        &opened,
-        row.kind,
-        row.join_pk_id,
-        now_ms,
-        row.request_nonce,
-    )
-    .await?;
-    remember_opened(parts, group_id, &opened)?;
-    Ok(seq)
+    let ready = super::election::prepare(parts, &group, &row, now_ms)?;
+    super::election::approve(parts.store, &group, &row)?;
+    super::admit::begin(parts.store, &group, vec![ready])?;
+    super::admit::resume(parts, &mut group, now_ms).await?;
+    super::admit::completed(parts.store, group_id)?
+        .ok_or_else(|| fail("queued", "approved admission pending"))
 }
 
 fn own_removal(
@@ -515,14 +508,6 @@ fn open_row(
     let retired = parts.store.retired(&group.group_id)?;
     let plain = commit::open_with_keys(group, &retired, &row.sealed, now_ms)?;
     parse_opened(&plain)
-}
-
-fn remember_opened(
-    parts: &Parts<'_>,
-    group_id: &[u8; 32],
-    opened: &join::OpenedRoster,
-) -> Result<(), SdkError> {
-    join::remember_roster(parts.store, group_id, opened)
 }
 
 fn drop_roster(parts: &Parts<'_>, group_id: &[u8; 32], p: &[u8; 32]) -> Result<(), SdkError> {

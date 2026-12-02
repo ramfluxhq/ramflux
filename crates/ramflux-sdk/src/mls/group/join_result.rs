@@ -623,14 +623,16 @@ pub(super) async fn emit_inspection_note(
     e.fixed(&row.p)
         .fixed(&row.request_nonce)
         .fixed(&group.authority_hash)
-        .fixed(&group.ban_set_hash)
-        .u64(group.epoch);
+        .fixed(&group.ban_set_hash);
     let id = *blake3::hash(&e.finish()).as_bytes();
     let mut attempts: Vec<([u8; 32], u64)> =
         parts.store.read("rf/lg/join-note-attempts", &group.group_id)?.unwrap_or_default();
     attempts.retain(|(_, at)| now.saturating_sub(*at) < 24 * 60 * 60 * 1000);
-    if attempts.iter().any(|(old, _)| *old == id) || attempts.len() >= 2000 {
+    if attempts.iter().any(|(old, _)| *old == id) {
         return Ok(());
+    }
+    if attempts.len() >= 2000 {
+        return Err(host::fail("rate_limited", "inspection attempts"));
     }
     let body = match super::ban_policy::evidence_for(parts.store, group, opened)? {
         Some(evidence) => JoinNoteBody::BanEvidence {
@@ -639,8 +641,14 @@ pub(super) async fn emit_inspection_note(
         },
         None => JoinNoteBody::Eligibility { hint: 2 },
     };
-    attempts.push((id, now));
-    parts.store.write("rf/lg/join-note-attempts", &group.group_id, &attempts)?;
+    let mut prepared_key = group.group_id.to_vec();
+    prepared_key.extend_from_slice(&id);
+    if let Some(raw) = parts.store.read::<Vec<u8>>("rf/lg/join-note-prepared", &prepared_key)? {
+        let note = JoinNotePlain::decode(&raw).map_err(invalid)?;
+        emit_note(parts, group, row, &note, now).await?;
+        attempts.push((id, now));
+        return parts.store.write("rf/lg/join-note-attempts", &group.group_id, &attempts);
+    }
     let note_id = host::random_bytes()?;
     let note = JoinNotePlain {
         group_id: group.group_id,
@@ -649,7 +657,14 @@ pub(super) async fn emit_inspection_note(
         note_id,
         body,
     };
-    emit_note(parts, group, row, &note, now).await
+    parts.store.write(
+        "rf/lg/join-note-prepared",
+        &prepared_key,
+        &note.encode().map_err(invalid)?,
+    )?;
+    emit_note(parts, group, row, &note, now).await?;
+    attempts.push((id, now));
+    parts.store.write("rf/lg/join-note-attempts", &group.group_id, &attempts)
 }
 pub(super) async fn emit_note(
     parts: &Parts<'_>,
@@ -658,48 +673,59 @@ pub(super) async fn emit_note(
     note: &JoinNotePlain,
     now: u64,
 ) -> Result<(), SdkError> {
-    let raw = note.encode().map_err(invalid)?;
-    let mut padded = LgWriter::default();
-    padded.var(&raw);
-    let mut plain = padded.finish();
-    if plain.len() > NOTE_PLAIN_BYTES {
-        return Err(invalid("note evidence size"));
-    }
-    plain.resize(NOTE_PLAIN_BYTES, 0);
-    let cipher = seal(
-        &row.reply_hpke_pk,
-        &aad(&group.group_id, &row.p, &row.request_nonce, &note.note_id),
-        &plain,
-    )?;
-    if cipher.len() != NOTE_BYTES {
-        return Err(invalid("fixed note size"));
-    }
-    let mut body = LgWriter::default();
-    body.fixed(&row.p).fixed(&row.request_nonce).fixed(&note.note_id).var(&cipher);
-    let mut tokens = super::tokens::take(
-        parts.store,
-        group,
-        &parts.root,
-        ramflux_crypto::large_group::TokenBucket::Commit,
-        1,
-        now,
-        &group.owner_seed,
-    )
-    .await?;
-    let secret = tokens.pop().ok_or_else(|| host::fail("rate_limited", "commit"))?;
-    let bind = ramflux_crypto::large_group::op_bind("join.note", &group.group_id, &body.finish());
-    let mut body = LgWriter::default();
-    body.fixed(&row.p)
-        .fixed(&row.request_nonce)
-        .fixed(&note.note_id)
-        .var(&cipher)
-        .fixed(&secret.bind(&bind).to_bytes());
+    let mut key = group.group_id.to_vec();
+    key.extend_from_slice(&note.note_id);
+    let submission =
+        if let Some(saved) = parts.store.read::<Vec<u8>>("rf/lg/join-note-submission", &key)? {
+            saved
+        } else {
+            let raw = note.encode().map_err(invalid)?;
+            let mut padded = LgWriter::default();
+            padded.var(&raw);
+            let mut plain = padded.finish();
+            if plain.len() > NOTE_PLAIN_BYTES {
+                return Err(invalid("note evidence size"));
+            }
+            plain.resize(NOTE_PLAIN_BYTES, 0);
+            let cipher = seal(
+                &row.reply_hpke_pk,
+                &aad(&group.group_id, &row.p, &row.request_nonce, &note.note_id),
+                &plain,
+            )?;
+            if cipher.len() != NOTE_BYTES {
+                return Err(invalid("fixed note size"));
+            }
+            let mut body = LgWriter::default();
+            body.fixed(&row.p).fixed(&row.request_nonce).fixed(&note.note_id).var(&cipher);
+            let mut tokens = super::tokens::take(
+                parts.store,
+                group,
+                &parts.root,
+                ramflux_crypto::large_group::TokenBucket::Commit,
+                1,
+                now,
+                &group.owner_seed,
+            )
+            .await?;
+            let secret = tokens.pop().ok_or_else(|| host::fail("rate_limited", "commit"))?;
+            let bind =
+                ramflux_crypto::large_group::op_bind("join.note", &group.group_id, &body.finish());
+            let mut body = LgWriter::default();
+            body.fixed(&row.p)
+                .fixed(&row.request_nonce)
+                .fixed(&note.note_id)
+                .var(&cipher)
+                .fixed(&secret.bind(&bind).to_bytes());
+            let submission = body.finish();
+            parts.store.write("rf/lg/join-note-submission", &key, &submission)?;
+            submission
+        };
     let response = session::member_op(
         &group.host_node_id,
         session::MemberContext { root: &parts.root, store: parts.store },
         group.group_id,
         "join.note",
-        &body.finish(),
+        &submission,
         || commit::open_frame(parts.store, group, &parts.root, now, &group.owner_seed),
     )
     .await?;

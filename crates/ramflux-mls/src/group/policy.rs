@@ -24,6 +24,21 @@ pub trait CommitPolicy: Send + Sync {
         added: &MemberIdentity,
     ) -> Result<(), MlsError>;
 
+    /// Bind an Add to the exact MLS `KeyPackage` reference, in addition to its identity.
+    ///
+    /// # Errors
+    /// The policy's typed refusal.
+    fn may_add_package(
+        &self,
+        ctx: &CommitCtx<'_>,
+        committer: &MemberIdentity,
+        added: &MemberIdentity,
+        package_ref: &[u8],
+    ) -> Result<(), MlsError> {
+        let _ = package_ref;
+        self.may_add(ctx, committer, added)
+    }
+
     /// May `committer` remove `removed`, as proposed by `proposer` (the committer itself for an
     /// inline proposal)?
     ///

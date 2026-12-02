@@ -4,6 +4,8 @@
 //! SDK group engine. Decisions take the caller's `now_ms` and do not read a clock.
 
 mod admin;
+mod admission;
+mod admit;
 mod apply;
 mod authority;
 mod ban;
@@ -15,8 +17,10 @@ mod device;
 mod device_exchange;
 mod display;
 pub(crate) use device::debug_dispatch;
+mod election;
 mod events;
 mod host;
+mod inspection;
 mod join;
 mod join_moderation;
 mod join_operation;

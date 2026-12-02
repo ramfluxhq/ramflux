@@ -450,6 +450,14 @@ fn apply_own(
                 group.epoch = staged.output().epoch;
                 group.last_commit_ms = now_ms;
                 project_commit(&projected, group, entry, now_ms)?;
+                commit::assign_from_members(
+                    &pending,
+                    &group.group_id,
+                    &header.added_p,
+                    &staged.output().members,
+                )?;
+                group.leaf_count = u32::try_from(staged.output().members.len())
+                    .map_err(|_| fail("internal", "merged leaf count"))?;
                 note_head(&pending, group, entry)?;
                 pending.put_group_progress(group)?;
                 let staged = if matches!(
@@ -517,6 +525,7 @@ fn project_own_state(
     if let Some(plaintext) = parts.store.read::<Vec<u8>>("rf/lg/own-state", &key)? {
         super::roster::cache_tree(parts, &group.group_id)?;
         apply_state(parts, group, &plaintext, group.own_leaf, entry, events)?;
+        super::admit::accepted(parts.store, &entry.envelope.header, entry.seq)?;
         parts.store.remove("rf/lg/own-state", &key)?;
     } else if !entry.envelope.header.revoke_ban_ids.is_empty() {
         return Err(fail("policy_rejected", "missing own unban plaintext"));
@@ -531,6 +540,7 @@ fn project_commit(
     now_ms: u64,
 ) -> Result<(), SdkError> {
     let header = &entry.envelope.header;
+    super::admit::accepted(parts.store, header, entry.seq)?;
     let mut key = group.group_id.to_vec();
     key.extend_from_slice(&entry.seq.to_be_bytes());
     let before = parts
@@ -559,6 +569,9 @@ fn project_commit(
     roster.retain(|row| !header.removed.iter().any(|removal| removal.p == row.p));
     parts.store.put_roster(&group.group_id, &roster)?;
     super::roster::prune(parts.store, &group.group_id, &header.removed)?;
+    for entry in super::admission::covering(parts.store, group, header)? {
+        super::roster::remember(parts.store, &group.group_id, &entry.admission)?;
+    }
     super::roster::activate(parts.store, &group.group_id, &header.added_p)?;
     super::authority::transfer(parts, group, entry)?;
     presentation::commit_membership(parts.store, group, entry, &before)?;
@@ -851,6 +864,9 @@ async fn fetch_blob(
 }
 
 async fn resubmit(parts: &Parts<'_>, group: &mut GroupRow, now_ms: u64) -> Result<(), SdkError> {
+    if super::admit::resume(parts, group, now_ms).await? {
+        return Ok(());
+    }
     let Some(out) = parts.store.outbox(&group.group_id)? else {
         return Ok(());
     };
@@ -1016,7 +1032,12 @@ fn apply_state(
             )?;
         }
         Some("unban") => super::ban::apply_unban(parts, group, entry, sender_leaf, &value)?,
-        Some("roster") => super::roster::apply_state(parts.store, group, &value)?,
+        Some("roster") => {
+            if bytes.len() > super::admission::MAX_BYTES {
+                return Err(fail("too_large", "admission State exceeds 1 MiB"));
+            }
+            super::roster::apply_state(parts.store, group, &value)?;
+        }
         Some("snapshot") => {
             super::roster::apply_snapshot(
                 parts,

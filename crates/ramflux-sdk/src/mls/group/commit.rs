@@ -11,14 +11,14 @@ use ramflux_crypto::large_group::{
     TAG_SLOTS, TIER_1000, Token, TokenBucket, TokenSecret, blob_put_body, election_delay_ms,
     election_order, op_bind, post_padded_len,
 };
-use ramflux_mls::{CommitMeta, Tier, key_package_signature_key};
+use ramflux_mls::Tier;
 
 use super::host::{
     CHUNK_BYTES, GENESIS_SIG_DOMAIN, OPEN_PER_DAY_PLACEHOLDER, b64, blob_put_chunk, chunk_count,
     fail, finish_dec, invite_expiry_ok, kv_err, put_var, random_bytes, read_fixed, read_var,
     storage_err,
 };
-use super::join::{open_sealed, parse_opened, roster_checks};
+use super::join::open_sealed;
 use super::session::{ident_call, member_op, reply_bytes, status_code};
 use super::store::{GroupRow, OutboxRow, RetiredJoinSk, Store};
 use super::tokens::take;
@@ -44,11 +44,6 @@ pub(crate) struct QueuedJoin {
     pub reply_hpke_pk: [u8; 32],
     pub request_hash: [u8; 32],
     pub outcome: Option<ramflux_crypto::large_group::join_decision::JoinOutcomeReceipt>,
-}
-
-pub(crate) struct SealedCommit {
-    pub envelope: Vec<u8>,
-    pub welcome: Vec<u8>,
 }
 
 pub(crate) fn load_group(store: &Store, id: &[u8; 32]) -> Result<GroupRow, SdkError> {
@@ -502,91 +497,6 @@ pub(crate) fn seal_application(
     Ok(Envelope { header, payload: output.message }.encode())
 }
 
-pub(crate) fn seal_commit(
-    parts: &Parts<'_>,
-    group: &GroupRow,
-    added_p: [u8; 32],
-    key_package: &[u8],
-    secrets: Option<&[TokenSecret; 4]>,
-    request_nonce: [u8; 16],
-) -> Result<SealedCommit, SdkError> {
-    let mut header = header_of(
-        group,
-        EnvKind::Commit,
-        random_bytes()?,
-        if group.admin {
-            EnvAuth::AdminSig([0; 64])
-        } else {
-            EnvAuth::CommitTokens(dummy_commits(group.te))
-        },
-        vec![added_p],
-        None,
-        None,
-        [[0u8; 16]; TAG_SLOTS],
-    );
-    header.added_nonces = vec![request_nonce];
-    if group.admin {
-        // An admin-signed commit spends no token, so `EnvHeader::check` requires no bucket.
-        header.bucket = None;
-    }
-    let admission = super::roster::admission(parts.store, &group.group_id, &added_p)?;
-    let removed = if let Some((old, leaf, ground)) =
-        super::roster::replacement(parts.store, group, &admission)?
-    {
-        if old == group.owner_p {
-            return Err(fail("owner_protected", "owner"));
-        }
-        header.removed.push(ramflux_crypto::large_group::Removal { p: old, ground });
-        header.join_pk_new = Some(super::rotation::prepare(parts, group, group.last_commit_ms)?);
-        Some(leaf)
-    } else {
-        None
-    };
-    let aad = header.aad_bytes();
-    super::roster::prepare(parts.store, &header)?;
-    let output = match removed {
-        Some(leaf) => {
-            parts.mls.replace_with(&group.group_id, leaf, key_package, CommitMeta { aad: &aad })
-        }
-        None => {
-            parts.mls.add_with(&group.group_id, &[key_package.to_vec()], CommitMeta { aad: &aad })
-        }
-    }
-    .map_err(SdkError::from)?
-    .commit_plain()
-    .map_err(kv_err)?;
-    if output.epoch != group.epoch {
-        discard_quiet(parts, &group.group_id);
-        return Err(fail("internal", "commit epoch"));
-    }
-    header.welcome_ref = Some(*blake3::hash(&output.welcome).as_bytes());
-    header.auth = if group.admin {
-        EnvAuth::AdminSig(ramflux_crypto::large_group::sign_envelope(
-            &group.owner_seed,
-            &header,
-            &output.commit,
-        ))
-    } else {
-        let hash = header.bind_hash(&output.commit);
-        let [first, second, third, fourth] =
-            secrets.ok_or_else(|| fail("internal", "commit tokens missing"))?;
-        EnvAuth::CommitTokens([
-            first.bind(&hash),
-            second.bind(&hash),
-            third.bind(&hash),
-            fourth.bind(&hash),
-        ])
-    };
-    if let Err(error) = header.check() {
-        discard_quiet(parts, &group.group_id);
-        return Err(fail("internal", error.to_string()));
-    }
-    Ok(SealedCommit {
-        envelope: Envelope { header, payload: output.commit }.encode(),
-        welcome: output.welcome,
-    })
-}
-
 pub(crate) fn merge_own(
     parts: &Parts<'_>,
     group: &mut GroupRow,
@@ -611,227 +521,15 @@ pub(crate) fn discard_quiet(parts: &Parts<'_>, group_id: &[u8; 32]) {
     }
 }
 
-pub(crate) async fn admit(
-    parts: &Parts<'_>,
-    group: &mut GroupRow,
-    key_package: &[u8],
-    opened: &super::join::OpenedRoster,
-    kind: ramflux_crypto::large_group::JoinKind,
-    join_pk_id: [u8; 32],
-    now_ms: u64,
-    request_nonce: [u8; 16],
-) -> Result<u64, SdkError> {
-    if parts.store.outbox(&group.group_id)?.is_some() {
-        return Err(fail("queued", "pending group submission"));
-    }
-    super::ban_policy::admit(parts.store, group, opened)?;
-    let added_p = opened.p;
-    let admission =
-        super::roster::Admission { kind: kind.code(), join_pk_id, raw: super::roster::raw(opened) };
-    super::roster::verify(parts.store, group, &admission)?;
-    let plain = padded(super::roster::state(&admission))?;
-    let mut one =
-        take(parts.store, group, &parts.root, TokenBucket::Commit, 1, now_ms, &group.owner_seed)
-            .await?;
-    let secret = one.pop().ok_or_else(|| fail("rate_limited", "commit"))?;
-    let state_id = random_bytes::<16>()?;
-    let state = seal_application(
-        parts,
-        group,
-        EnvKind::State,
-        state_id,
-        &plain,
-        &secret,
-        None,
-        [[0u8; 16]; TAG_SLOTS],
-    )?;
-    super::roster::remember(parts.store, &group.group_id, &admission)?;
-    remember_outbox(parts.store, group, state.clone(), "state", now_ms)?;
-    let _state_receipt = submit(parts, group, &state, "commit", now_ms).await?;
-    super::roster::remember(parts.store, &group.group_id, &admission)?;
-    parts.store.clear_outbox(&group.group_id)?;
-    let secrets = if group.admin {
-        None
-    } else {
-        Some(four(
-            take(
-                parts.store,
-                group,
-                &parts.root,
-                TokenBucket::Commit,
-                4,
-                now_ms,
-                &group.owner_seed,
-            )
-            .await?,
-        )?)
-    };
-    let sealed = seal_commit(parts, group, added_p, key_package, secrets.as_ref(), request_nonce)?;
-    if let Err(error) = put_welcome(parts, group, &sealed.welcome, now_ms).await {
-        discard_quiet(parts, &group.group_id);
-        return Err(error);
-    }
-    remember_outbox(parts.store, group, sealed.envelope.clone(), "commit", now_ms)?;
-    parts.store.write("rf/lg/snapshot-due", &group.group_id, &true)?;
-    let receipt = submit(parts, group, &sealed.envelope, "commit", now_ms).await?;
-    merge_own(parts, group, now_ms)?;
-    parts.store.clear_outbox(&group.group_id)?;
-    group.last_commit_ms = now_ms;
-    if let Ok(status) = parts.mls.status(&group.group_id) {
-        group.leaf_count =
-            u32::try_from(status.leaves).map_err(|_| fail("internal", "leaf count"))?;
-        group.own_leaf = status.own_leaf;
-        group.epoch = status.epoch;
-    }
-    let accepted = ramflux_crypto::large_group::Envelope::decode(&sealed.envelope)
-        .map_err(|error| fail("internal", error.to_string()))?;
-    let mut roster = parts.store.roster(&group.group_id)?;
-    roster.retain(|row| !accepted.header.removed.iter().any(|removal| removal.p == row.p));
-    parts.store.put_roster(&group.group_id, &roster)?;
-    super::roster::prune(parts.store, &group.group_id, &accepted.header.removed)?;
-    if let Some(public) = accepted.header.join_pk_new {
-        super::rotation::note_public(parts.store, group, public, receipt.appended_at_ms)?;
-    }
-    super::roster::activate(parts.store, &group.group_id, &[added_p])?;
-    own_admit(parts, group, added_p, kind, receipt.log_seq, receipt.appended_at_ms)?;
-    assign_added_leaves(parts, &group.group_id, &[added_p])?;
-    parts.store.put_group_merged(parts.mls, group)?;
-    super::rotation::publish(parts, group, now_ms).await?;
-    super::roster::publish_snapshot(parts, group, now_ms).await?;
-    Ok(receipt.log_seq)
-}
-
-fn own_admit(
-    parts: &Parts<'_>,
-    group: &GroupRow,
-    added: [u8; 32],
-    kind: ramflux_crypto::large_group::JoinKind,
-    log_seq: u64,
-    appended_at: u64,
-) -> Result<(), SdkError> {
-    let roster = parts.store.roster(&group.group_id)?;
-    let Some(subject) = roster.iter().find(|row| row.p == added) else {
-        return Ok(());
-    };
-    let shares_anchor = roster.iter().any(|old| old.p != added && old.anchor == subject.anchor);
-    let label = super::presentation::admit_label(
-        kind == ramflux_crypto::large_group::JoinKind::OwnDevice,
-        shares_anchor,
-    );
-    let change = super::presentation::change(subject, group, label);
-    let ours = super::display::our_p(&group.owner_seed);
-    let by = (group.approval && kind == ramflux_crypto::large_group::JoinKind::Invite)
-        .then(|| roster.iter().find(|row| row.p == ours))
-        .flatten()
-        .map(|row| super::presentation::member(row, group));
-    super::presentation::own_membership(
-        parts.store,
-        group,
-        log_seq,
-        appended_at,
-        &[change],
-        by.as_ref(),
-    )
-}
-
 pub(crate) async fn elect(
     parts: &Parts<'_>,
     group: &mut GroupRow,
     now_ms: u64,
 ) -> Result<(), SdkError> {
-    let gap = if group.admin {
-        ramflux_crypto::large_group::ADMIN_COMMIT_GAP_MS
-    } else {
-        ramflux_crypto::large_group::MEMBER_COMMIT_GAP_MS
-    };
-    if group.last_commit_ms != 0 && now_ms.saturating_sub(group.last_commit_ms) < gap {
-        return Ok(());
-    }
-    let last: u64 = parts.store.read("rf/lg/election-polled-at", &group.group_id)?.unwrap_or(0);
-    if now_ms >= last && now_ms - last < super::lifecycle::PENDING_POLL_MS {
-        return Ok(());
-    }
-    parts.store.write("rf/lg/election-polled-at", &group.group_id, &now_ms)?;
-    let roster = parts.store.roster(&group.group_id)?;
-    let signed = SignedReq::sign("join.pending", &group.group_id, &group.owner_seed, Vec::new());
-    let reply = ident_call(
-        &group.host_node_id,
-        &parts.root,
-        group.group_id,
-        "join.pending",
-        &signed.encode(),
-    )
-    .await?;
-    if reply.status != "ok" {
-        return Ok(());
-    }
-    let queued = parse_pending(&reply_bytes(&reply)?, &group.group_id)?;
-    let retired = parts.store.retired(&group.group_id)?;
-    for row in queued {
-        if !join_key_known(group, &retired, &row.join_pk_id, now_ms) {
-            tracing::warn!("invalid queued group admission rejected");
-            continue;
-        }
-        let Ok(plain) = open_with_keys(group, &retired, &row.sealed, now_ms) else {
-            tracing::warn!("invalid queued group admission rejected");
-            continue;
-        };
-        let Ok(opened) = parse_opened(&plain) else {
-            tracing::warn!("invalid queued group admission rejected");
-            continue;
-        };
-        if opened.p != row.p || roster_checks(&group.group_id, &opened, &row.join_pk_id).is_err() {
-            tracing::warn!("invalid queued group admission rejected");
-            continue;
-        }
-        let Ok(added) = key_package_signature_key(&row.key_package) else {
-            tracing::warn!("invalid queued group admission rejected");
-            continue;
-        };
-        if added != opened.p {
-            tracing::warn!("invalid queued group admission rejected");
-            continue;
-        }
-        // Every verified request uses the same note operation before admission policy branches.
-        if let Err(error) =
-            Box::pin(super::join_result::emit_inspection_note(parts, group, &row, &opened, now_ms))
-                .await
-        {
-            tracing::debug!(%error, "generic join note deferred");
-        }
-        if super::ban_policy::banned(
-            parts.store,
-            &group.group_id,
-            &super::join::credential_anchor(&opened.credential)?,
-        )? {
-            continue;
-        }
-        // Invite approval is an explicit admin action, never a background election.
-        // Own-device requests still use the existing automatic admission path.
-        if group.approval && row.kind == ramflux_crypto::large_group::JoinKind::Invite {
-            continue;
-        }
-        if !election_ready(group, &roster, &opened, row.kind, now_ms)? {
-            continue;
-        }
-        admit(
-            parts,
-            group,
-            &row.key_package,
-            &opened,
-            row.kind,
-            row.join_pk_id,
-            now_ms,
-            row.request_nonce,
-        )
-        .await?;
-        return Ok(());
-    }
-    parts.store.put_group_merged(parts.mls, group)?;
-    Ok(())
+    super::election::run(parts, group, now_ms).await
 }
 
-fn election_ready(
+pub(super) fn election_ready(
     group: &GroupRow,
     roster: &[super::store::RosterEntry],
     opened: &super::join::OpenedRoster,
@@ -854,6 +552,11 @@ fn election_ready(
     let candidates: Vec<ElectCandidate> = roster
         .iter()
         .filter(|entry| !sibling_removal || entry.anchor == target_anchor)
+        .filter(|entry| {
+            !(group.approval && kind == ramflux_crypto::large_group::JoinKind::Invite)
+                || entry.p == group.owner_p
+                || entry.role == super::host::ROLE_ADMIN
+        })
         .filter_map(|entry| {
             entry.leaf.map(|leaf| ElectCandidate {
                 leaf,
@@ -866,12 +569,20 @@ fn election_ready(
     let Some(position) = order.iter().position(|item| item.leaf == group.own_leaf) else {
         return Ok(false);
     };
-    if now_ms
-        < group.last_commit_ms.max(group.created_at_ms).saturating_add(election_delay_ms(position))
-    {
-        return Ok(false);
-    }
-    Ok(true)
+    let windows = order.len().div_ceil(ramflux_crypto::large_group::ELECT_WINDOW_SIZE);
+    let windows = u64::try_from(windows).map_err(|_| fail("internal", "election windows"))?;
+    let cycle = windows.saturating_mul(ramflux_crypto::large_group::ELECT_WINDOW_MS).max(1);
+    let elapsed = now_ms.saturating_sub(group.last_commit_ms.max(group.created_at_ms)) % cycle;
+    let start = election_delay_ms(position);
+    let offset = position % ramflux_crypto::large_group::ELECT_WINDOW_SIZE;
+    let first = position - offset;
+    let count =
+        order.len().saturating_sub(first).min(ramflux_crypto::large_group::ELECT_WINDOW_SIZE);
+    let width = ramflux_crypto::large_group::ELECT_WINDOW_MS
+        / u64::try_from(count).map_err(|_| fail("internal", "election slot count"))?.max(1);
+    let offset = u64::try_from(offset).map_err(|_| fail("internal", "election slot"))?;
+    let slot = start.saturating_add(offset.saturating_mul(width));
+    Ok(elapsed >= slot && elapsed < slot.saturating_add(width))
 }
 
 pub(super) async fn put_welcome(
@@ -913,7 +624,7 @@ pub(super) async fn put_welcome(
     Ok(blob_ref)
 }
 
-fn four(mut secrets: Vec<TokenSecret>) -> Result<[TokenSecret; 4], SdkError> {
+pub(super) fn four(mut secrets: Vec<TokenSecret>) -> Result<[TokenSecret; 4], SdkError> {
     if secrets.len() != 4 {
         return Err(fail("rate_limited", "commit"));
     }
@@ -932,11 +643,11 @@ fn dummy_token(te: u32, mark: u8) -> Token {
     Token { te, input, tag: [0; 32] }
 }
 
-fn dummy_commits(te: u32) -> [Token; 4] {
+pub(super) fn dummy_commits(te: u32) -> [Token; 4] {
     [dummy_token(te, 1), dummy_token(te, 2), dummy_token(te, 3), dummy_token(te, 4)]
 }
 
-fn header_of(
+pub(super) fn header_of(
     group: &GroupRow,
     kind: EnvKind,
     post_id: [u8; 16],
@@ -978,10 +689,18 @@ pub(crate) fn assign_added_leaves(
         return Ok(());
     }
     let status = parts.mls.status(group_id).map_err(SdkError::from)?;
-    let mut rows = parts.store.roster(group_id)?;
+    assign_from_members(parts.store, group_id, added, &status.members)
+}
+
+pub(super) fn assign_from_members(
+    store: &Store,
+    group_id: &[u8; 32],
+    added: &[[u8; 32]],
+    members: &[ramflux_mls::MemberSummary],
+) -> Result<(), SdkError> {
+    let mut rows = store.roster(group_id)?;
     for p in added {
-        let leaf = status
-            .members
+        let leaf = members
             .iter()
             .find(|member| member.pseudonym_pk == Some(*p))
             .map(|member| member.leaf)
@@ -992,7 +711,7 @@ pub(crate) fn assign_added_leaves(
             return Err(fail("policy_rejected", "added roster absent"));
         }
     }
-    parts.store.put_roster(group_id, &rows)
+    store.put_roster(group_id, &rows)
 }
 
 pub(crate) fn padded(raw: Vec<u8>) -> Result<Vec<u8>, SdkError> {
@@ -1003,7 +722,7 @@ pub(crate) fn padded(raw: Vec<u8>) -> Result<Vec<u8>, SdkError> {
     Ok(out)
 }
 
-fn join_key_known(
+pub(super) fn join_key_known(
     group: &GroupRow,
     retired: &[RetiredJoinSk],
     join_pk_id: &[u8; 32],

@@ -186,6 +186,8 @@ pub struct MergeOutput {
     pub authenticated: Box<AuthenticatedCommit>,
     /// Epoch the group is in after the merge.
     pub epoch: u64,
+    /// Resulting tree for atomic application roster projection with this merge.
+    pub members: Vec<MemberSummary>,
 }
 
 /// Group status.
@@ -691,6 +693,23 @@ impl<K: MlsKv> Mls<K> {
         Self::add_parsed(op, group_id, &key_packages, meta)
     }
 
+    /// Validate one prospective Add before staging any group change.
+    /// Returns its MLS `KeyPackage` reference for binding application admission evidence.
+    ///
+    /// # Errors
+    /// Invalid package signatures, lifetimes, credentials or current directory authority,
+    /// or the storage errors from loading the group.
+    pub fn validate_add_package(&self, group_id: &[u8], bytes: &[u8]) -> Result<Vec<u8>, MlsError> {
+        let package = parse_key_package(bytes, &self.crypto)?;
+        let op = self.begin()?;
+        let loaded = Self::load(&op, group_id)?;
+        op.gate(loaded.kind).check_key_package(&package, true)?;
+        package
+            .hash_ref(op.provider.crypto())
+            .map(|reference| reference.as_slice().to_vec())
+            .map_err(MlsError::mls)
+    }
+
     /// Add already parsed `KeyPackages` (also used by the debug bulk path).
     pub(crate) fn add_parsed<'a>(
         op: Op<'a, K>,
@@ -1004,7 +1023,8 @@ impl<K: MlsKv> Mls<K> {
         let authenticated =
             op.gate(loaded.kind).own_commit_context(&loaded.group, loaded.leaf_cap)?;
         let epoch = op.gate(loaded.kind).merge_staged_own(&mut loaded.group)?;
-        op.finish(MergeOutput { epoch, authenticated: Box::new(authenticated) })
+        let members = Self::summarize(&op, loaded.kind, &loaded.group)?;
+        op.finish(MergeOutput { epoch, authenticated: Box::new(authenticated), members })
     }
 
     /// Drop a staged own commit. `true` when one was dropped, `false` when the group had none.

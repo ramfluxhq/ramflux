@@ -799,7 +799,7 @@ async fn seed_owner(
     };
     let parts =
         Parts { mls: engine.runtime.mls(), store: &store, root: join::data_root(engine.client)? };
-    let body = super::roster::state(&admission);
+    let body = super::roster::state(&admission)?;
     let seq = super::admin::admin_state(&parts, &mut group, &body, now_ms).await?;
     super::roster::remember(&store, group_id, &admission)?;
     super::roster::activate(&store, group_id, &[opened.p])?;
