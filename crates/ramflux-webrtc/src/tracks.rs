@@ -24,6 +24,8 @@ use crate::stats::Stats;
 const FRAME: Duration = Duration::from_millis(20);
 /// A sequence jump larger than this is a restart, not a gap to conceal.
 const MAX_CONCEAL_GAP: u16 = 64;
+/// One next-epoch packet may wait for an admitted MLS commit, never indefinitely.
+const EPOCH_KEY_WAIT: Duration = Duration::from_secs(2);
 
 /// Writes one already-sealed frame as an Opus sample.
 ///
@@ -64,6 +66,8 @@ pub struct RemoteReader {
     pub pcm: mpsc::Sender<PcmFrame>,
     pub stats: Arc<Stats>,
     pub cancel: watch::Receiver<bool>,
+    pub key_updates: watch::Receiver<u64>,
+    pub waited_epoch: Option<u64>,
 }
 
 /// Reads remote Opus until cancelled or the track ends.
@@ -86,7 +90,10 @@ pub async fn read_remote(mut reader: RemoteReader) {
                     None => current = None,
                     Some(TrackRemoteEvent::OnRtpPacket(packet)) => {
                         note_gap(packet.header.sequence_number, &mut last_seq, &reader);
-                        deliver(&packet.payload, &reader);
+                        let opened = open_after_epoch(&packet.payload, &mut reader).await;
+                        if !cancel_is_set(&reader.cancel) {
+                            deliver(opened, &reader);
+                        }
                     }
                     Some(_) => {}
                 },
@@ -126,11 +133,46 @@ fn note_gap(seq: u16, last_seq: &mut Option<u16>, reader: &RemoteReader) {
     *last_seq = Some(seq);
 }
 
-fn deliver(payload: &[u8], reader: &RemoteReader) {
-    let opened = match reader.crypto.lock() {
-        Ok(mut crypto) => crypto.open(payload),
-        Err(_) => return,
+async fn open_after_epoch(payload: &[u8], reader: &mut RemoteReader) -> Opened {
+    // Mark the watch before opening so an install between the check and wait
+    // cannot be missed. No crypto lock survives the await.
+    let _ = *reader.key_updates.borrow_and_update();
+    let (opened, epoch, future) = match reader.crypto.lock() {
+        Ok(mut crypto) => {
+            let opened = crypto.open(payload);
+            let future = matches!(opened, Opened::UnknownKid) && crypto.awaits_next_epoch(payload);
+            (opened, crypto.epoch(), future)
+        }
+        Err(_) => return Opened::Auth,
     };
+    if !matches!(opened, Opened::UnknownKid) || !future || reader.waited_epoch == Some(epoch) {
+        return opened;
+    }
+    reader.waited_epoch = Some(epoch);
+    tracing::debug!(epoch, "voice receive waiting for next epoch");
+    // Retain only this packet. A forged next-epoch header cannot cause a wait
+    // on every packet: the budget resets only after a durable key installation.
+    let changed = tokio::select! {
+        biased;
+        _ = reader.cancel.changed() => false,
+        result = tokio::time::timeout(
+            EPOCH_KEY_WAIT,
+            reader.key_updates.wait_for(|installed| *installed > epoch),
+        ) => {
+            matches!(result, Ok(Ok(_)))
+        }
+    };
+    tracing::debug!(epoch, changed, "voice receive epoch wait completed");
+    if !changed || cancel_is_set(&reader.cancel) {
+        return opened;
+    }
+    match reader.crypto.lock() {
+        Ok(mut crypto) => crypto.open(payload),
+        Err(_) => Opened::Auth,
+    }
+}
+
+fn deliver(opened: Opened, reader: &RemoteReader) {
     match opened {
         Opened::UnknownKid => Stats::add(&reader.stats.unknown_kid),
         Opened::Replay => Stats::add(&reader.stats.replay_rejected),
