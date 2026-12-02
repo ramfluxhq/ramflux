@@ -17,6 +17,7 @@ mod durable_mode;
 mod ephemeral;
 mod ephemeral_forward;
 mod group_direct;
+mod group_watch;
 mod group_gate;
 mod hub_index;
 #[cfg(all(test, feature = "itest-http"))]
