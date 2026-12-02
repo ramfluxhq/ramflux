@@ -356,8 +356,22 @@ pub(super) async fn remove(
         parts.store.remove(RETRY, &group.group_id)?;
         return Ok(gate("no-revoked-row"));
     };
-    let leaf =
-        target.leaf.ok_or_else(|| host::fail("policy_rejected", "revoked group leaf index"))?;
+    let leaf = match target.leaf {
+        Some(leaf) => leaf,
+        // A roster row that has not been assigned its leaf yet: the MLS tree is authoritative.
+        None => parts
+            .mls
+            .status(&group.group_id)
+            .ok()
+            .and_then(|status| {
+                status
+                    .members
+                    .iter()
+                    .find(|member| member.pseudonym_pk == Some(target.p))
+                    .map(|member| member.leaf)
+            })
+            .ok_or_else(|| host::fail("policy_rejected", "revoked group leaf index"))?,
+    };
     super::admin::remove_leaf(parts, group, target.p, leaf, RemoveGround::OwnSibling, now_ms)
         .await?;
     parts.store.remove(RETRY, &group.group_id)?;
@@ -396,6 +410,14 @@ pub(super) fn removal_failed(
     now_ms: u64,
 ) -> Result<(), SdkError> {
     settle_refusal(parts, group_id, error)?;
+    let (class, why) = match error {
+        SdkError::Mls { code: "policy_rejected", detail } => {
+            ("policy_rejected", detail.chars().take(48).collect::<String>())
+        }
+        SdkError::Mls { code, .. } => (*code, String::new()),
+        _ => ("other", String::new()),
+    };
+    tracing::debug!(class, why, "revocation removal failed");
     let attempts = parts
         .store
         .read::<Retrying>(RETRY, group_id)?
