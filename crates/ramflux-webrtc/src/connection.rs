@@ -88,6 +88,7 @@ struct Inner {
     role: Role,
     send_kid: AtomicU64,
     epoch: AtomicU64,
+    key_updates: watch::Sender<u64>,
 }
 
 /// One encrypted Opus peer connection.
@@ -282,6 +283,9 @@ impl VoiceTransport {
         crypto.install_epoch(material)?;
         self.inner.send_kid.store(crypto.send_kid(), Ordering::Relaxed);
         self.inner.epoch.store(crypto.epoch(), Ordering::Relaxed);
+        let epoch = crypto.epoch();
+        drop(crypto);
+        self.inner.key_updates.send_replace(epoch);
         Ok(())
     }
 
@@ -390,6 +394,7 @@ impl VoiceTransport {
         let built = Box::pin(build(config)).await?;
         let (pcm_tx, pcm_rx) = mpsc::channel(PCM_QUEUE);
         let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (key_updates, key_rx) = watch::channel(epoch);
         let stats = Arc::new(Stats::new());
         let decoder = Arc::new(Mutex::new(Decoder::new()?));
         let crypto = Arc::new(Mutex::new(crypto));
@@ -400,6 +405,8 @@ impl VoiceTransport {
             pcm: pcm_tx,
             stats: Arc::clone(&stats),
             cancel: cancel_rx,
+            key_updates: key_rx,
+            waited_epoch: None,
         }));
         let encoder = Encoder::new()?;
         Ok(Self {
@@ -424,6 +431,7 @@ impl VoiceTransport {
                 role,
                 send_kid: AtomicU64::new(send_kid),
                 epoch: AtomicU64::new(epoch),
+                key_updates,
                 rtt_ms: AtomicU64::new(0),
                 lost: AtomicU64::new(0),
                 muted: AtomicBool::new(false),
