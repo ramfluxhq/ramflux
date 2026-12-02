@@ -7,7 +7,7 @@
 //! authorisation of the DM frames (`mls_dm.rs`) is never called here.
 //!
 //! The gateway keeps only the session kind, the group, the 32 MiB upload reservation and a
-//! subscribe cursor in this task's memory, plus the per-source counters of `group_gate`. Calls to
+//! subscription in this task's memory, plus the per-source counters of `group_gate`. Calls to
 //! the router carry the kind, the group and the op body, nothing about the source. This module
 //! writes no log line and no trace event: no source key, address, session id or op can reach one.
 use std::time::Duration;
@@ -29,8 +29,8 @@ type Source = Box<dyn ramflux_transport::GatewaySessionFrameSource + Send>;
 const MEMBER_IDLE: Duration = Duration::from_secs(300);
 /// An ident session must send its one op within this time.
 const IDENT_WAIT: Duration = Duration::from_secs(10);
-/// How often a subscribed member session asks the host whether the log grew.
-const SUBSCRIBE_POLL: Duration = Duration::from_secs(1);
+/// A stalled notice writer cannot retain a subscription indefinitely.
+const NOTICE_WRITE_WAIT: Duration = Duration::from_secs(5);
 /// Longest echoed request id.
 const REQUEST_ID_MAX: usize = 64;
 /// Largest frame (the transport's complete-frame bound).
@@ -45,7 +45,7 @@ struct State {
     kind: GroupDirectKind,
     group_id: String,
     uploads: UploadCap,
-    subscribed: Option<u64>,
+    subscribed: Option<crate::group_watch::Subscription>,
 }
 
 /// Runs one group session from its first frame to its end.
@@ -70,9 +70,7 @@ pub(crate) async fn run(
     let Some(mut state) = open(&mut *send, &context, first).await? else {
         return Ok(());
     };
-    let ticker =
-        tokio::time::interval_at(tokio::time::Instant::now() + SUBSCRIBE_POLL, SUBSCRIBE_POLL);
-    serve(&mut send, &mut recv, &context, &mut state, &guard, ticker).await
+    serve(&mut send, &mut recv, &context, &mut state, &guard).await
 }
 
 async fn open(
@@ -91,7 +89,7 @@ async fn open(
                 let mut body = nonce.to_vec();
                 body.extend_from_slice(&token);
                 let body = ramflux_protocol::encode_base64url(&body);
-                call(context, GroupDirectKind::Member, &group_id, "open", body).await.status
+                call(&context.router, GroupDirectKind::Member, &group_id, "open", body).await.status
             } else {
                 "bad_request".to_owned()
             };
@@ -118,9 +116,7 @@ async fn serve(
     context: &GatewayQuicContext,
     state: &mut State,
     guard: &SourceGuard,
-    mut ticker: tokio::time::Interval,
 ) -> anyhow::Result<()> {
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let wait = match state.kind {
         GroupDirectKind::Member => MEMBER_IDLE,
         GroupDirectKind::Ident => IDENT_WAIT,
@@ -135,8 +131,11 @@ async fn serve(
                     Ok(Ok(bytes)) => break bytes,
                     _ => return Ok(()),
                 },
-                _ = ticker.tick(), if state.subscribed.is_some() => {
-                    poll(send, context, state).await?;
+                notice = notice(&mut state.subscribed) => {
+                    let frame = Server::GroupLogGrew { log_seq: notice? };
+                    tokio::time::timeout(
+                        NOTICE_WRITE_WAIT, write_gateway_frame(&mut **send, &frame),
+                    ).await.map_err(|_| anyhow::anyhow!("group notice write timed out"))??;
                 }
             }
         };
@@ -184,14 +183,19 @@ async fn answer(
     }
     match op {
         "subscribe" => {
-            let reply = call(context, state.kind, &state.group_id, "status", String::new()).await;
+            let mut subscription =
+                match context.hub.group_watches.subscribe(&context.router, &state.group_id) {
+                    Ok(subscription) => subscription,
+                    Err(status) => return GroupHostReply::status(status),
+                };
+            let reply = subscription.initial().await;
             if reply.status == "ok" {
-                state.subscribed = Some(log_seq(&reply).unwrap_or(0));
+                state.subscribed = Some(subscription);
             }
             reply
         }
         "blob.put" => upload(context, state, body).await,
-        _ => call(context, state.kind, &state.group_id, op, body).await,
+        _ => call(&context.router, state.kind, &state.group_id, op, body).await,
     }
 }
 
@@ -210,7 +214,7 @@ async fn upload(context: &GatewayQuicContext, state: &mut State, body: String) -
     } else if !state.uploads.holds(&head.blob_ref) {
         return GroupHostReply::status("blob_bad");
     }
-    let reply = call(context, state.kind, &state.group_id, op, body).await;
+    let reply = call(&context.router, state.kind, &state.group_id, op, body).await;
     let complete = reply_bytes(&reply).and_then(|bytes| bytes.get(4).copied()) == Some(1);
     if reply.status != "ok" || complete {
         state.uploads.finish(&head.blob_ref);
@@ -218,21 +222,14 @@ async fn upload(context: &GatewayQuicContext, state: &mut State, body: String) -
     reply
 }
 
-/// Tells a subscribed session the log grew (the client reads to fetch the entries).
-async fn poll(
-    send: &mut Sink,
-    context: &GatewayQuicContext,
-    state: &mut State,
-) -> anyhow::Result<()> {
-    let reply = call(context, state.kind, &state.group_id, "status", String::new()).await;
-    let (Some(seen), Some(now)) = (state.subscribed, log_seq(&reply)) else {
-        return Ok(());
-    };
-    if now > seen {
-        state.subscribed = Some(now);
-        write_gateway_frame(&mut **send, &Server::GroupLogGrew { log_seq: now }).await?;
+/// With no subscription this branch parks; cancellation preserves the latest sequence.
+async fn notice(
+    subscription: &mut Option<crate::group_watch::Subscription>,
+) -> anyhow::Result<u64> {
+    match subscription {
+        Some(subscription) => subscription.notice().await,
+        None => std::future::pending().await,
     }
-    Ok(())
 }
 
 fn reply_bytes(reply: &GroupHostReply) -> Option<Vec<u8>> {
@@ -240,7 +237,7 @@ fn reply_bytes(reply: &GroupHostReply) -> Option<Vec<u8>> {
 }
 
 /// `log_seq` of a `status` reply (`epoch u64, log_seq u64, ...`).
-fn log_seq(reply: &GroupHostReply) -> Option<u64> {
+pub(crate) fn log_seq(reply: &GroupHostReply) -> Option<u64> {
     if reply.status != "ok" {
         return None;
     }
@@ -248,20 +245,16 @@ fn log_seq(reply: &GroupHostReply) -> Option<u64> {
     Some(u64::from_be_bytes(bytes.get(8..16)?.try_into().ok()?))
 }
 
-async fn call(
-    context: &GatewayQuicContext,
+pub(crate) async fn call(
+    router: &crate::state::RouterMeshClient,
     session: GroupDirectKind,
     group_id: &str,
     op: &str,
     body: String,
 ) -> GroupHostReply {
     let call = GroupHostCall { session, group_id: group_id.to_owned(), op: op.to_owned(), body };
-    match crate::router_post_json_async::<_, GroupHostReply>(
-        &context.router,
-        GROUP_HOST_ROUTER_PATH,
-        &call,
-    )
-    .await
+    match crate::router_post_json_async::<_, GroupHostReply>(router, GROUP_HOST_ROUTER_PATH, &call)
+        .await
     {
         Ok(reply) => reply,
         Err(TransportError::HttpStatus { status: 503, .. }) => {

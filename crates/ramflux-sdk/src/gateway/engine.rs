@@ -1487,14 +1487,32 @@ async fn open_quic_gateway_session_transport(
     (GatewaySessionClientTransport, Box<dyn ramflux_transport::GatewaySessionTransport + Send>),
     SdkError,
 > {
-    let mut client = ramflux_transport::QuicGatewayClient::connect(
+    let tls = ramflux_transport::quic_gateway_session_client_config(
+        &config.ca_cert,
+        ramflux_transport::SESSION_MAX_IDLE_TIMEOUT,
+        ramflux_transport::SESSION_KEEP_ALIVE_INTERVAL,
+    )?;
+    let mut client = ramflux_transport::QuicGatewayClient::connect_pooled(
         config.bind_addr,
         config.gateway_addr,
         &config.server_name,
-        &config.ca_cert,
+        tls,
         timeout,
+        config.timeout,
     )
-    .await?;
+    .await
+    .map_err(|phase| {
+        use ramflux_transport::{QuicConnectPhase, TransportError};
+        match phase {
+            QuicConnectPhase::Setup(message) | QuicConnectPhase::HandshakeFailed(message) => {
+                TransportError::Quic(message)
+            }
+            QuicConnectPhase::HandshakeTimeout => {
+                TransportError::Quic("gateway QUIC handshake timed out".to_owned())
+            }
+            QuicConnectPhase::HandshakeSecurity(message) => TransportError::Tls(message),
+        }
+    })?;
     client.set_session_timeout(config.timeout);
     let stream = client.open_bidi_stream().await?;
     Ok((GatewaySessionClientTransport::Quic { _client: client }, Box::new(stream)))

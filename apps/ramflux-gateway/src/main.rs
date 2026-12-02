@@ -18,6 +18,7 @@ mod ephemeral;
 mod ephemeral_forward;
 mod group_direct;
 mod group_gate;
+mod group_watch;
 mod hub_index;
 #[cfg(all(test, feature = "itest-http"))]
 mod ijson_ingress_tests;
