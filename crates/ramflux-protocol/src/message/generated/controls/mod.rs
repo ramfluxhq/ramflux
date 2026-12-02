@@ -164,6 +164,12 @@ pub use own_device_label_types::*;
 #[path = "own_group_control.rs"]
 mod own_group_control_types;
 pub use own_group_control_types::*;
+#[path = "own_group_device_exchange.rs"]
+mod own_group_device_exchange_types;
+pub use own_group_device_exchange_types::*;
+#[path = "own_group_device_phase.rs"]
+mod own_group_device_phase_types;
+pub use own_group_device_phase_types::*;
 #[path = "own_group_owner.rs"]
 mod own_group_owner_types;
 pub use own_group_owner_types::*;

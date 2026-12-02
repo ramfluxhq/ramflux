@@ -104,6 +104,9 @@ pub(crate) fn validate_own_control(control: &g::OwnGroupControl) -> Result<(), S
         return Err(invalid("own group delivery nonce"));
     }
     match control.packet.as_ref() {
+        Some(g::own_group_control::Packet::DeviceExchange(packet)) => {
+            super::device_exchange::validate(packet)
+        }
         Some(g::own_group_control::Packet::Request(request)) => bounded_request(request),
         Some(g::own_group_control::Packet::Reply(reply)) => {
             bounded_request(
@@ -169,6 +172,17 @@ pub(crate) fn receive_own_control(
     control: &g::OwnGroupControl,
 ) -> Result<(), SdkError> {
     validate_own_control(control)?;
+    if let Some(g::own_group_control::Packet::DeviceExchange(packet)) = control.packet.as_ref() {
+        return super::device_exchange::receive(client, source, packet);
+    }
+    receive_owner_control(client, source, control)
+}
+
+fn receive_owner_control(
+    client: &RamfluxClient,
+    source: &RootQualifiedDeviceRef,
+    control: &g::OwnGroupControl,
+) -> Result<(), SdkError> {
     if source.root_commitment() != client.own_account_anchor()? {
         return Err(host::fail("unauthorized", "own group sender root"));
     }
@@ -257,6 +271,9 @@ pub(crate) fn receive_own_control(
             pending.retain(|pending| pending != &key);
             store.write("rf/lg/own-outgoing-index", b"all", &pending)?;
             store.write(OUTGOING, &key, &outgoing)
+        }
+        Some(g::own_group_control::Packet::DeviceExchange(_)) => {
+            Err(invalid("device exchange dispatch"))
         }
         None => Err(invalid("own group packet")),
     }

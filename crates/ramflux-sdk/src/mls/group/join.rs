@@ -946,6 +946,12 @@ pub(super) fn prepare_device(
         return Err(fail("bad_request", "host node"));
     }
     let held = store.pending()?.into_iter().find(|row| row.group_id == group_id);
+    if let Some(row) = &held {
+        require_device_preparation(store, row, host, &join_pk)?;
+        if row.expires_at <= now_ms {
+            return Err(fail("request_expired", "device preparation"));
+        }
+    }
     let minted = if let Some(row) = &held {
         Minted { p: row.p, seed: row.seed, key_package: row.key_package.clone() }
     } else {
@@ -975,7 +981,14 @@ pub(super) fn prepare_device(
     } else {
         fresh_pending(&minted, group_id, host.to_owned(), String::new(), mention_key, now_ms)?
     };
-    let outcome = save_pending(store, ticket)?;
+    let outcome = store.project(|pending| {
+        pending.write(
+            "rf/lg/device-preparation-binding",
+            &group_id,
+            &(host.to_owned(), *blake3::hash(&join_pk).as_bytes(), ticket.request_id.clone()),
+        )?;
+        save_pending(pending, ticket)
+    })?;
 
     if let super::JoinOutcome::Refused { reason, .. } = outcome {
         return Err(fail("queue_full", reason));
@@ -1011,6 +1024,7 @@ pub(super) fn sign_device_request(
         .into_iter()
         .find(|r| r.group_id == *gid)
         .ok_or_else(|| fail("request_not_found", "device preparation"))?;
+    require_device_preparation(store, &row, &row.host_node_id, join_pk)?;
     let opened = parse_opened(raw)?;
     let identity = identity_of(client)?;
     if opened.p != row.p
@@ -1178,4 +1192,43 @@ async fn read_add_page(
     }
     ramflux_crypto::large_group::ReadReply::decode(&reply_bytes(&read)?)
         .map_err(|error| fail("bad_request", error.to_string()))
+}
+
+fn require_device_preparation(
+    store: &Store,
+    row: &PendingRow,
+    host: &str,
+    join_pk: &[u8; 32],
+) -> Result<(), SdkError> {
+    let binding: Option<(String, [u8; 32], String)> =
+        store.read("rf/lg/device-preparation-binding", &row.group_id)?;
+    if binding != Some((host.to_owned(), *blake3::hash(join_pk).as_bytes(), row.request_id.clone()))
+        || row.host_node_id != host
+    {
+        return Err(fail("operation_conflict", "device preparation host or join key changed"));
+    }
+    Ok(())
+}
+
+pub(super) fn expire_device_preparation(
+    store: &Store,
+    id: &[u8; 32],
+    host: &str,
+    join_pk: &[u8],
+) -> Result<(), SdkError> {
+    let join_pk: [u8; 32] =
+        join_pk.try_into().map_err(|_| fail("bad_request", "device preparation key"))?;
+    let mut rows = store.pending()?;
+    if let Some(row) = rows.iter().find(|row| row.group_id == *id) {
+        let binding: Option<(String, [u8; 32], String)> =
+            store.read("rf/lg/device-preparation-binding", id)?;
+        if binding
+            == Some((host.to_owned(), *blake3::hash(&join_pk).as_bytes(), row.request_id.clone()))
+            && row.host_node_id == host
+        {
+            rows.retain(|row| row.group_id != *id);
+            store.put_pending(&rows)?;
+        }
+    }
+    Ok(())
 }

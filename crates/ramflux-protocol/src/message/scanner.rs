@@ -231,6 +231,11 @@ fn scan_field(
         Kind::String => validate_string(schema, field.bytes)?,
         Kind::Bytes => {
             let cap = match (schema.parent_message().name(), schema.name()) {
+                ("OwnGroupDeviceExchange", "exchange_id") => 16,
+                ("OwnGroupDeviceExchange", "group_id" | "join_pk") => 32,
+                ("OwnGroupDeviceExchange", "key_package") => 16 * 1024,
+                ("OwnGroupDeviceExchange", "roster") => 12 * 1024,
+                ("OwnGroupDeviceExchange", "join_request") => 40 * 1024,
                 ("Thumbnail", "encoded_image") => 16 * 1024,
                 (_, "native_authority_proof") | ("CallControl", "call_start") => 8 * 1024,
                 ("NativeCustodyManifest", "canonical") => super::validation::MAX_INNER_BYTES,
@@ -247,6 +252,12 @@ fn scan_field(
 }
 
 fn validate_string(schema: &FieldDescriptor, bytes: &[u8]) -> Result<(), ValidationError> {
+    if schema.parent_message().name() == "OwnGroupDeviceExchange"
+        && schema.name() == "host_node"
+        && bytes.len() > 256
+    {
+        return Err(ValidationError::Limit);
+    }
     let identifier = schema.name().ends_with("_id")
         || schema.name().ends_with("_anchor")
         || schema.name().ends_with("_principal")

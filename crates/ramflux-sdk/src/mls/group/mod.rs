@@ -12,6 +12,7 @@ mod ban_policy;
 mod closure;
 mod commit;
 mod device;
+mod device_exchange;
 mod display;
 pub(crate) use device::debug_dispatch;
 mod events;
