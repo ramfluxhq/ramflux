@@ -761,7 +761,10 @@ impl AccountRuntime {
         };
         self.start_connection_or_defer();
         if (command.request.method == "account.unlock"
-            || command.request.method.starts_with("group."))
+            || (command.request.method.starts_with("group.")
+                && super::super::method_table::classify(&command.request.method).is_some_and(
+                    |method| method.class == super::super::method_table::MethodClass::NeedsNetwork,
+                )))
             && let Some(groups) = &self.groups
         {
             groups.request_read();

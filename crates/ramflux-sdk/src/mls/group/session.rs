@@ -75,7 +75,7 @@ async fn read_opened(
         match frame {
             GatewayServerFrame::GroupOpened { status } => return Ok(status),
             GatewayServerFrame::Nack { reason } | GatewayServerFrame::Close { reason } => {
-                return Err(fail("internal", reason));
+                return Err(fail(status_code(&reason), reason));
             }
             _ => {}
         }
@@ -112,7 +112,7 @@ impl GroupSocket {
                     self.last_log_seq = Some(log_seq);
                 }
                 GatewayServerFrame::Nack { reason } | GatewayServerFrame::Close { reason } => {
-                    return Err(fail("internal", reason));
+                    return Err(fail(status_code(&reason), reason));
                 }
                 _ => {}
             }
@@ -166,6 +166,7 @@ pub(crate) fn status_code(status: &str) -> &'static str {
         "invite_invalid" => "invite_invalid",
         "join_key_stale" => "join_key_stale",
         "join_rate_limited" => "join_rate_limited",
+        "rate_limited" => "rate_limited",
         "already_joined" => "already_member",
         "pending_full" => "queue_full",
         "leaf_cap" => "group_full",
