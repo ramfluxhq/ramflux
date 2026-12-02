@@ -199,6 +199,22 @@ impl FrameCrypto {
         Ok(bytes.to_vec())
     }
 
+    /// Whether a bounded frame names a current member with the next epoch's low bits.
+    /// This is only a scheduling hint; it never authorizes or authenticates a frame.
+    #[must_use]
+    pub(crate) fn awaits_next_epoch(&self, bytes: &[u8]) -> bool {
+        if bytes.is_empty() || bytes.len() > MAX_FRAME {
+            return false;
+        }
+        let Ok(frame) = EncryptedFrame::try_new(bytes) else { return false };
+        let Ok(parts) = kid::decode(frame.header().key_id()) else { return false };
+        let Some(next) = self.epoch.checked_add(1) else { return false };
+        if parts.stream != Stream::Audio || parts.epoch_bits != kid::epoch_bits(next) {
+            return false;
+        }
+        audio_id(parts.leaf, self.epoch).is_ok_and(|id| self.receive.contains_key(&id))
+    }
+
     /// Opens one `SFrame` ciphertext.
     ///
     /// An unknown key id is counted by the caller and does not touch the replay window.

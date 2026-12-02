@@ -33,6 +33,35 @@ impl RamfluxClient {
         }
         Ok(())
     }
+    /// This account's own authority advanced (device added or removed) and the directory cache
+    /// has not caught up yet. A running device keeps its native authority only if the newer
+    /// durable record still authorizes it; a removed device fails closed.
+    fn native_authority_for(
+        &self,
+        device: &RootQualifiedDeviceRef,
+        cached: ramflux_crypto::custody::VerifiedRecord,
+        now: u64,
+    ) -> Result<ramflux_crypto::custody::VerifiedRecord, SdkError> {
+        let Some(durable) =
+            self.owned_custody_floor_mismatch(device.root_commitment(), &cached, now)?
+        else {
+            self.require_cached_root_authority(HeadUse::NewAuthorization, device)?;
+            return Ok(cached);
+        };
+        if durable.envelope().body.device_set_epoch <= cached.envelope().body.device_set_epoch {
+            return Err(SdkError::InboundPending(
+                "own custody cache is behind the durable authority floor".into(),
+            ));
+        }
+        if self
+            .account_db()?
+            .load_actor_state::<bool>(&Self::device_revocation_key(device))?
+            .unwrap_or(false)
+        {
+            return Err(super::invalid("device is locally fenced by a pending root revocation"));
+        }
+        Ok(durable)
+    }
     pub(crate) fn require_native_operation(
         &self,
         device: &RootQualifiedDeviceRef,
@@ -42,7 +71,7 @@ impl RamfluxClient {
         let Some(current) = self.current_custody_authority(device.root_commitment(), now)? else {
             return Err(SdkError::InboundPending("native operation authority unavailable".into()));
         };
-        self.require_cached_root_authority(HeadUse::NewAuthorization, device)?;
+        let current = self.native_authority_for(device, current, now)?;
         let entry = current
             .envelope()
             .body
