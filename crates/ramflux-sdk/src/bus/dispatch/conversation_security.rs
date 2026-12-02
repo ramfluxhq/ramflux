@@ -375,6 +375,22 @@ fn pending_reason(client: &RamfluxClient, conversation: &str) -> Result<Option<S
     Ok(None)
 }
 
+/// A joined Welcome ends every hold that only waited for it. Holds raised by operations that
+/// never complete a send (for example the contact-control prepare that lost the establish
+/// race) have no other owner, so without this they keep the conversation `pending` forever.
+fn release_awaiting_welcome(client: &RamfluxClient, conversation: &str) -> Result<(), SdkError> {
+    let db = client.account_db()?;
+    for key in db.actor_state_keys(&queue_prefix(conversation))? {
+        if db
+            .load_actor_state::<PendingSend>(&key)?
+            .is_some_and(|row| row.reason == "awaiting_welcome")
+        {
+            db.remove_actor_state(&key)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn complete_pending_send(
     client: &RamfluxClient,
     conversation: &str,
@@ -739,7 +755,16 @@ fn join_welcome(
             &joined.epoch,
         )?;
         // Joining never selects the current group. A status pass will select the orderer's group.
-        remember_scope_joined(client, &scope, now_u64(), before_consent.then_some(&joined.group_id))
+        remember_scope_joined(
+            client,
+            &scope,
+            now_u64(),
+            before_consent.then_some(&joined.group_id),
+        )?;
+        if let Ok(conversation) = String::from_utf8(scope.conversation_id.clone()) {
+            release_awaiting_welcome(client, &conversation)?;
+        }
+        Ok(())
     })
 }
 
