@@ -1444,6 +1444,7 @@ pub(crate) async fn ensure_dm(
         }
         remember_scope(client, &scope, now_u64())?;
         Box::pin(membership::remove_known_revoked(client, engine, &scope)).await?;
+        client.rotate_revoked_contact_channel(engine, &scope).await?;
         return Ok(());
     }
     // A Welcome can already be installed while the orderer's scope has not been reconciled.

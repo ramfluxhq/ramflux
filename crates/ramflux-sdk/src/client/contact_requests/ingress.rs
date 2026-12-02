@@ -233,7 +233,7 @@ impl RamfluxClient {
         {
             return Ok(false);
         }
-        if self.friend_rejection_reason(peer)?.is_some() {
+        if self.contact_request_rejection_reason(peer)?.is_some() {
             return Ok(false);
         }
         let db = self.account_db()?;

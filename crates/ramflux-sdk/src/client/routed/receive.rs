@@ -749,6 +749,7 @@ impl RamfluxClient {
         }
         self.commit_prepared_mls(entry, opened)?;
         let pending = opened.routing.kind == Kind::Direct
+            && !self.contact_entry_group_revoked(entry)?
             && self.pending_contact_root(source.root_commitment())?
             && !self.accepted_contact_source(
                 source.root_commitment(),

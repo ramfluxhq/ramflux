@@ -80,10 +80,18 @@ fn close_reason(
     if db.contact_request_fence(peer, at)?.is_some() {
         return Ok(Some("declined_or_blocked"));
     }
-    if client.friend_rejection_reason(peer)?.is_some() {
+    if client.contact_request_rejection_reason(peer)?.is_some() {
         return Ok(Some("rejected"));
     }
-    match db.contact_request(peer, "inbound")? {
+    let request = db.contact_request(peer, "inbound")?;
+    let retired = if let Some(request) = &request {
+        db.find_friend_link(&request.link_id)?.is_some_and(|link| {
+            link.state == "removed" && !link.blocked && link.capability_revoked_at.is_some()
+        })
+    } else {
+        false
+    };
+    match request.filter(|_| !retired) {
         Some(request) => Ok(match request.state.as_str() {
             "declined" | "blocked" | "expired" => Some("request_closed"),
             "pending" if request.expires_at <= at => Some("request_expired"),

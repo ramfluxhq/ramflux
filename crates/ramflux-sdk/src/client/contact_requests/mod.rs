@@ -163,6 +163,7 @@ impl RamfluxClient {
         let db = self.account_db()?;
         let now = now_unix_timestamp();
         db.expire_contact_requests(now)?;
+        tracing::debug!(kind = ?body.kind, "authenticated contact control reached consent projection");
         if body.kind != Decision::Request {
             return self.apply_contact_response(control);
         }
@@ -174,7 +175,8 @@ impl RamfluxClient {
         {
             return Err(invalid("contact request is fenced or predates the last decline"));
         }
-        if self.friend_rejection_reason(&body.actor_root)?.is_some() {
+        if let Some(reason) = self.contact_request_rejection_reason(&body.actor_root)? {
+            tracing::debug!(%reason, "authenticated contact request refused before pending projection");
             return Ok(());
         }
         if let Some(old) = db.contact_request(root, "inbound")? {
@@ -218,17 +220,13 @@ impl RamfluxClient {
                 "contact request rate limit exceeded".into(),
             ));
         }
-        let prior = db.friend_link_for_peer(root)?;
-        let reciprocal = self.friend_link_peer_is_accepted(root)?;
+        let (link_id, reciprocal) = self.prepare_inbound_contact_link(body, now)?;
         let request = ContactRequestRecord {
             contact_identity_commitment: root.clone(),
             direction: "inbound".into(),
             request_id: body.request_id.clone(),
             principal_id: body.manifest.principal_id.clone(),
-            link_id: prior.map_or_else(
-                || super::contact_roots::contact_link_id(root, &body.target_root),
-                |link| Ok(link.link_id),
-            )?,
+            link_id,
             state: "pending".into(),
             request_json: Metadata::from_control(control).bytes()?,
             expires_at: body.expires_at,
@@ -252,6 +250,28 @@ impl RamfluxClient {
             self.accept_pending_own_agent(&request)?;
         }
         Ok(())
+    }
+    fn prepare_inbound_contact_link(
+        &self,
+        body: &wire::Body,
+        now: i64,
+    ) -> Result<(String, bool), SdkError> {
+        let root = &body.requester_root;
+        let db = self.account_db()?;
+        let reciprocal = self.friend_link_peer_is_accepted(root)?
+            && db
+                .contact_request(root, "outbound")?
+                .is_some_and(|request| request.state == "pending" && request.expires_at > now);
+        if !reciprocal {
+            self.retire_previous_contact_links(root, &body.manifest.principal_id, None)?;
+        }
+        let prior = db.friend_link_for_peer(root)?.filter(|link| {
+            !link.blocked && link.capability_revoked_at.is_none() && link.state != "removed"
+        });
+        Ok((
+            prior.map_or_else(|| format!("contact:{}", body.request_id), |link| link.link_id),
+            reciprocal,
+        ))
     }
     fn apply_contact_response(&self, control: &Control) -> Result<(), SdkError> {
         let body = &control.body;
