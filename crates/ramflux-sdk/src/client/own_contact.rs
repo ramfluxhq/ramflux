@@ -90,6 +90,16 @@ impl RamfluxClient {
         )?;
         Ok(true)
     }
+    pub(crate) fn stage_own_contact_removal(
+        &self,
+        link: &ramflux_storage::FriendLinkRecord,
+    ) -> Result<(), SdkError> {
+        if self.own_contact_roster()?.is_none_or(|(_, active, _)| active < 2) {
+            return Ok(());
+        }
+        self.stage_own_contact_body(&tombstone::encode(self, link)?)
+    }
+
     fn stage_own_contact_body(&self, body: &[u8]) -> Result<(), SdkError> {
         self.stage_own_contact_payload(
             body,

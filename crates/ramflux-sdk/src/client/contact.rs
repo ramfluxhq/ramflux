@@ -318,6 +318,9 @@ impl RamfluxClient {
             self.remove_principal_pairs(&link.requester_id)?;
             self.remove_principal_pairs(&link.target_id)?;
             self.append_contact_control_event("friend.removed", &link)?;
+            if matches!(link.remove_scope.as_deref(), Some("own_devices" | "both")) {
+                self.stage_own_contact_removal(&link)?;
+            }
             self.cascade_object_share_revocations(&link, "friend_removed", removed_at)?;
             Ok(link)
         })?;
