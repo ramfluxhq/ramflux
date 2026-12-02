@@ -1232,3 +1232,23 @@ pub(super) fn expire_device_preparation(
     }
     Ok(())
 }
+
+/// A new authenticated exchange may resume the same native request and Welcome keys.
+/// Keeping its nonce, hash and private `KeyPackage` state prevents a second native Add.
+pub(super) fn resume_device_preparation(
+    store: &Store,
+    id: &[u8; 32],
+    host: &str,
+    join_pk: &[u8],
+    expires_at: u64,
+) -> Result<(), SdkError> {
+    let join_pk: [u8; 32] =
+        join_pk.try_into().map_err(|_| fail("bad_request", "device preparation key"))?;
+    let mut rows = store.pending()?;
+    if let Some(row) = rows.iter_mut().find(|row| row.group_id == *id) {
+        require_device_preparation(store, row, host, &join_pk)?;
+        row.expires_at = row.expires_at.max(expires_at);
+        store.put_pending(&rows)?;
+    }
+    Ok(())
+}

@@ -3,8 +3,11 @@
 
 //! Durable, account-private bootstrap of a new per-group device leaf.
 
+mod diagnostics;
 mod driver;
 mod reconcile;
+
+pub(super) use diagnostics::warn_failure;
 
 use prost::Message as _;
 use ramflux_crypto::RootQualifiedDeviceRef;
@@ -43,6 +46,10 @@ struct Exchange {
 
 fn refused(detail: &str) -> SdkError {
     host::fail("policy_rejected", detail)
+}
+
+fn authority_pending() -> SdkError {
+    SdkError::InboundPending("device exchange authority unavailable".into())
 }
 
 fn endpoint(value: Option<&g::QualifiedDevice>) -> Result<&g::QualifiedDevice, SdkError> {
@@ -112,7 +119,7 @@ fn authorize(
     let now = crate::custody::network_now()?;
     let current = client
         .current_custody_authority(&device.account_anchor, now)?
-        .ok_or_else(|| refused("device exchange current authority absent"))?;
+        .ok_or_else(authority_pending)?;
     let reference = DeviceRef {
         account_anchor: device.account_anchor.clone(),
         device_id: device.device_id.clone(),
@@ -139,7 +146,7 @@ fn local_device(client: &RamfluxClient) -> Result<g::QualifiedDevice, SdkError> 
     let now = crate::custody::network_now()?;
     let current = client
         .current_custody_authority(&local.account_anchor, now)?
-        .ok_or_else(|| refused("device exchange local authority absent"))?;
+        .ok_or_else(authority_pending)?;
     let cert = current.authorize(
         &DeviceRef {
             account_anchor: local.account_anchor.clone(),
@@ -222,13 +229,10 @@ fn terminal(store: &Store, record: &mut Exchange, state: TerminalState) -> Resul
     save(store, record)
 }
 
-// A new offer can replace an expired attempt only before a request could have been submitted.
+// Expired attempts may resume under a new binding; completed tuple tombstones never reopen.
 // The old expiry remains the high-water mark until a strictly newer binding is stored.
 fn can_restart(record: &Exchange, now: u64) -> bool {
-    record.terminal == Some(TerminalState::Expired)
-        && record.packet.phase < SIGNED
-        && !record.submitted
-        && record.packet.expires_at_ms < now
+    record.terminal == Some(TerminalState::Expired) && record.packet.expires_at_ms < now
 }
 
 pub(super) fn receive(
@@ -261,7 +265,18 @@ pub(super) fn receive(
         && packet.expires_at_ms > record.packet.expires_at_ms
         && packet.exchange_id != record.packet.exchange_id
     {
-        return accept_offer(&store, packet, now);
+        return store.project(|pending| {
+            if record.packet.phase == SIGNED && record.packet.target.as_ref() == Some(&local) {
+                join::resume_device_preparation(
+                    pending,
+                    &group_id(packet)?,
+                    &packet.host_node,
+                    &packet.join_pk,
+                    packet.expires_at_ms,
+                )?;
+            }
+            accept_offer(pending, packet, now)
+        });
     }
     if record.terminal.is_some() || packet.expires_at_ms <= now {
         return Ok(());
@@ -344,7 +359,9 @@ fn advance_received(
     }
     record.packet = packet.clone();
     record.last_sent_ms = 0;
-    save(store, record)
+    save(store, record)?;
+    tracing::debug!(phase = packet.phase, "own-device group phase accepted");
+    Ok(())
 }
 
 fn expire(
@@ -364,7 +381,9 @@ fn expire(
             )?;
         }
         terminal(pending, record, TerminalState::Expired)
-    })
+    })?;
+    tracing::warn!(phase = record.packet.phase, "own-device group exchange expired");
+    Ok(())
 }
 
 fn target_roster(
@@ -386,7 +405,7 @@ fn target_roster(
     let now = crate::custody::network_now()?;
     let current = client
         .current_custody_authority(&target.account_anchor, now)?
-        .ok_or_else(|| refused("roster current authority absent"))?;
+        .ok_or_else(authority_pending)?;
     let cert = current.authorize(
         &DeviceRef {
             account_anchor: target.account_anchor.clone(),
@@ -410,7 +429,7 @@ fn target_roster(
 fn stage(
     client: &RamfluxClient,
     packet: &g::OwnGroupDeviceExchange,
-    _now: u64,
+    now: u64,
 ) -> Result<(), SdkError> {
     validate(packet)?;
     authorize_pair(client, packet)?;
@@ -423,8 +442,19 @@ fn stage(
     if packet.source.as_ref() != Some(&local) && packet.target.as_ref() != Some(&local) {
         return Err(refused("device exchange local endpoint"));
     }
-    let encoded = packet.encode_to_vec();
-    let nonce = blake3::hash(&encoded);
+    if now >= packet.expires_at_ms {
+        return Err(refused("device exchange delivery expired"));
+    }
+    // At most TTL_MS / RETRY_MS + 1 identities per phase. One interval has one stable id,
+    // while a later interval must bypass the own-copy outbox's terminal submitted status.
+    let attempt = now.saturating_sub(packet.expires_at_ms.saturating_sub(TTL_MS)) / RETRY_MS;
+    if attempt > TTL_MS / RETRY_MS {
+        return Err(refused("device exchange delivery attempt limit"));
+    }
+    let mut digest = blake3::Hasher::new();
+    digest.update(&packet.encode_to_vec());
+    digest.update(&attempt.to_be_bytes());
+    let nonce = digest.finalize();
     let control = g::OwnGroupControl {
         delivery_nonce: nonce
             .as_bytes()
@@ -449,5 +479,7 @@ fn stage(
             body: &body,
         },
         &authorize(client, target)?,
-    )
+    )?;
+    tracing::debug!(phase = packet.phase, attempt, "own-device group phase staged");
+    Ok(())
 }

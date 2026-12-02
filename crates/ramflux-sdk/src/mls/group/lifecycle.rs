@@ -61,6 +61,9 @@ fn schedule_device(
             job.replace |= replace;
         } else {
             if jobs.len() >= 1000 {
+                if replace {
+                    return Err(host::fail("rate_limited", "group device replacement queue"));
+                }
                 backlog = backlog.saturating_add(1);
                 continue;
             }
@@ -177,7 +180,7 @@ pub(crate) async fn poll_account(
     let now = now_ms()?;
     engine.drain_owner_controls(now).await?;
     if let Err(error) = engine.poll_device_exchanges(now).await {
-        tracing::debug!(%error, "own-device group reconciliation deferred");
+        super::device_exchange::warn_failure(&error, 0, now);
     }
     let outcome = Box::pin(engine.poll(notices, foreground, now)).await;
     journal_events(&account.client, &engine.take_events())?;

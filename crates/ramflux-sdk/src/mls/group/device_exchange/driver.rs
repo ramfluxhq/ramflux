@@ -40,7 +40,7 @@ impl GroupEngine<'_> {
             };
             let original = record.clone();
             if let Err(error) = self.drive_exchange(&store, &local, &mut record, now).await {
-                tracing::debug!(group_id = %host::b64(&record.packet.group_id), %error, "own-device group exchange deferred");
+                super::warn_failure(&error, record.packet.phase, now);
                 // Rotate even a deferred record so a bad peer cannot starve the bounded window.
                 save(&store, &original)?;
             }
