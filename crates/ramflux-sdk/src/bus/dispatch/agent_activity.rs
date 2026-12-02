@@ -66,7 +66,13 @@ fn progress(
         "source": "prx",
     });
     copy_text(&mut record, body, "text", 4096)?;
-    copy_label(&mut record, body, "tool");
+    if let Some(tool) = body
+        .get("tool")
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty() && text.len() <= 512 && !text.chars().any(char::is_control))
+    {
+        record["tool"] = json!(tool);
+    }
     copy_label(&mut record, body, "phase");
     copy_label(&mut record, body, "cause");
     copy_label(&mut record, body, "child_run_id");

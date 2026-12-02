@@ -6,6 +6,7 @@ use super::wire;
 use serde_json::{Value, json};
 
 const TEXT_CAP: usize = 4096;
+const TOOL_NAME_CAP: usize = 512;
 
 /// One bus body, or nothing when this frame is not activity.
 #[must_use]
@@ -114,11 +115,15 @@ fn tool_body(body: &mut Value, params: &Value) -> Option<()> {
     if cancelled {
         body["state"] = json!("cancelled");
     }
-    if let Ok(id) = wire::field(params, "tool_call_id") {
+    if let Ok(id) = wire::field(params, "tool_call_id")
+        && id_ok(id)
+    {
         body["tool_call_id"] = json!(id);
     }
     if let Ok(tool) = wire::field(params, "tool_name")
-        && id_ok(tool)
+        && !tool.is_empty()
+        && tool.len() <= TOOL_NAME_CAP
+        && !tool.chars().any(char::is_control)
     {
         body["tool"] = json!(tool);
     }

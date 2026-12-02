@@ -20,6 +20,12 @@ pub(crate) struct RuntimeView {
     pub pid: u32,
     pub owner_id: String,
     pub started_at: String,
+    /// Reported metadata only; managed workspace selection requires its own trust policy.
+    #[expect(
+        dead_code,
+        reason = "runtime metadata is not yet used for managed workspace selection"
+    )]
+    pub workspace_dir: Option<PathBuf>,
     pub fresh: bool,
     pub alive: bool,
 }
@@ -33,6 +39,7 @@ struct Wire {
     owner_id: String,
     started_at: String,
     capabilities_url: String,
+    workspace_dir: Option<String>,
 }
 
 pub(crate) fn check_dir(path: &Path, memory: bool) -> Result<(), SdkError> {
@@ -93,6 +100,7 @@ pub(crate) async fn inspect(dir: &Path) -> Result<Option<RuntimeView>, SdkError>
         pid: wire.pid,
         owner_id: wire.owner_id,
         started_at: wire.started_at,
+        workspace_dir: wire.workspace_dir.map(PathBuf::from),
         fresh,
         alive,
     }))
@@ -185,6 +193,9 @@ fn read_runtime(path: &Path) -> Result<Wire, SdkError> {
         || wire.capabilities_url != format!("{}/api/capabilities", wire.api_base)
         || wire.pid == 0
         || parse_rfc3339(&wire.started_at).is_none()
+        || wire.workspace_dir.as_deref().is_some_and(|workspace| {
+            !field_ok(workspace, 4096) || !Path::new(workspace).is_absolute()
+        })
     {
         return Err(refused("runtime_invalid", "runtime.json"));
     }
