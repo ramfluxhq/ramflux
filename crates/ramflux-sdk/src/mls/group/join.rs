@@ -29,7 +29,7 @@ use crate::SdkError;
 use crate::mls::kv_adapter::SqlMlsKv;
 use crate::mls::process_crypto;
 
-const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+pub(super) const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 const PENDING_CAP: usize = 100;
 const RETRY_AFTER_S: u64 = 10;
 

@@ -4,7 +4,11 @@
 //! Bounded scheduler turns; network retries always reauthorize the persisted binding.
 
 use super::super::{GroupEngine, Parts, commit};
-use super::*;
+use super::{
+    ACTIVE, Exchange, OFFER, PREPARED, PROOF, RECORDS, RETRY_MS, SIGNED, SdkError, Store,
+    TARGET_WINDOW, TerminalState, authorize_pair, endpoint, expire, g, group_id, host, join,
+    local_device, reconcile, refused, save, stage, target_roster, terminal, validate,
+};
 
 fn bytes(value: &serde_json::Value, name: &str) -> Result<Vec<u8>, SdkError> {
     host::b64_bytes(
@@ -27,7 +31,7 @@ impl GroupEngine<'_> {
     pub(crate) async fn poll_device_exchanges(&self, now: u64) -> Result<(), SdkError> {
         let store = self.store_handle()?;
         let local = local_device(self.client)?;
-        reconcile::schedule(self.client, &store, &local)?;
+        reconcile::schedule(self.client, &store, &local, now)?;
         reconcile::start(self.client, &store, &local, now)?;
         let active: Vec<[u8; 32]> = store.read(ACTIVE, b"all")?.unwrap_or_default();
         for key in active.into_iter().take(8) {
@@ -53,26 +57,14 @@ impl GroupEngine<'_> {
     ) -> Result<(), SdkError> {
         let id = group_id(&record.packet)?;
         let is_source = record.packet.source.as_ref() == Some(local);
-        if record.terminal {
+        if record.terminal.is_some() {
             return Ok(());
         }
-        let joined = if is_source {
-            present(store, &record.packet)?
-        } else {
-            store.group(&id)?.is_some_and(|group| group.member && !group.removed)
-        };
-        if joined || record.packet.expires_at_ms <= now {
-            return store.project(|pending| {
-                if !joined && !is_source {
-                    join::expire_device_preparation(
-                        pending,
-                        &id,
-                        &record.packet.host_node,
-                        &record.packet.join_pk,
-                    )?;
-                }
-                terminal(pending, record)
-            });
+        if self.observe_exchange_joined(store, local, record)? {
+            return Ok(());
+        }
+        if record.packet.expires_at_ms <= now {
+            return expire(store, local, record);
         }
         authorize_pair(self.client, &record.packet)?;
         let incoming = if is_source {
@@ -145,8 +137,8 @@ impl GroupEngine<'_> {
                 let opened = target_roster(self.client, &record.packet)?;
                 let group = commit::load_group(store, &id)?;
                 require_group_binding(&group, &record.packet)?;
-                if present(store, &record.packet)? {
-                    return terminal(store, record);
+                if self.observe_exchange_joined(store, &local_device(self.client)?, record)? {
+                    return Ok(());
                 }
                 let request =
                     ramflux_crypto::large_group::JoinRequest::decode(&record.packet.join_request)
@@ -168,6 +160,27 @@ impl GroupEngine<'_> {
             }
             _ => Err(refused("device exchange phase")),
         }
+    }
+
+    fn observe_exchange_joined(
+        &self,
+        store: &Store,
+        local: &g::QualifiedDevice,
+        record: &mut Exchange,
+    ) -> Result<bool, SdkError> {
+        self.client.account_db()?.join_write(|| {
+            let joined = if record.packet.source.as_ref() == Some(local) {
+                present(store, &record.packet)?
+            } else {
+                store
+                    .group(&group_id(&record.packet)?)?
+                    .is_some_and(|group| group.member && !group.removed)
+            };
+            if joined {
+                terminal(store, record, TerminalState::Joined)?;
+            }
+            Ok(joined)
+        })
     }
 
     fn prepare_exchange(

@@ -233,10 +233,11 @@ fn scan_field(
             let cap = match (schema.parent_message().name(), schema.name()) {
                 ("OwnGroupDeviceExchange", "exchange_id") => 16,
                 ("OwnGroupDeviceExchange", "group_id" | "join_pk") => 32,
-                ("OwnGroupDeviceExchange", "key_package") => 16 * 1024,
+                ("OwnGroupDeviceExchange", "key_package") | ("Thumbnail", "encoded_image") => {
+                    16 * 1024
+                }
                 ("OwnGroupDeviceExchange", "roster") => 12 * 1024,
                 ("OwnGroupDeviceExchange", "join_request") => 40 * 1024,
-                ("Thumbnail", "encoded_image") => 16 * 1024,
                 (_, "native_authority_proof") | ("CallControl", "call_start") => 8 * 1024,
                 ("NativeCustodyManifest", "canonical") => super::validation::MAX_INNER_BYTES,
                 (name, "canonical") if name.starts_with("Native") => 8 * 1024,

@@ -20,17 +20,23 @@ const ACTIVE: &str = "rf/lg/device-exchange-active";
 const MAX_ACTIVE: usize = 64;
 const MAX_RECORDS: u64 = 65_536;
 const TARGET_WINDOW: usize = 16;
-const TTL_MS: u64 = 600_000;
+const TTL_MS: u64 = super::join::DAY_MS;
 const RETRY_MS: u64 = 10_000;
 const OFFER: i32 = 1;
 const PREPARED: i32 = 2;
 const PROOF: i32 = 3;
 const SIGNED: i32 = 4;
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum TerminalState {
+    Joined,
+    Expired,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Exchange {
     packet: g::OwnGroupDeviceExchange,
-    terminal: bool,
+    terminal: Option<TerminalState>,
     submitted: bool,
     last_sent_ms: u64,
 }
@@ -198,7 +204,7 @@ fn save(store: &Store, record: &Exchange) -> Result<(), SdkError> {
         }
         let mut active: Vec<[u8; 32]> = pending.read(ACTIVE, b"all")?.unwrap_or_default();
         active.retain(|old| old != &key);
-        if !record.terminal {
+        if record.terminal.is_none() {
             if active.len() >= MAX_ACTIVE {
                 return Err(host::fail("rate_limited", "device exchange active window"));
             }
@@ -209,12 +215,21 @@ fn save(store: &Store, record: &Exchange) -> Result<(), SdkError> {
     })
 }
 
-fn terminal(store: &Store, record: &mut Exchange) -> Result<(), SdkError> {
-    record.terminal = true;
+fn terminal(store: &Store, record: &mut Exchange, state: TerminalState) -> Result<(), SdkError> {
+    record.terminal = Some(state);
     record.packet.key_package.clear();
     record.packet.roster.clear();
     record.packet.join_request.clear();
     save(store, record)
+}
+
+// A new offer can replace an expired attempt only before a request could have been submitted.
+// The old expiry remains the high-water mark until a strictly newer binding is stored.
+fn can_restart(record: &Exchange, now: u64) -> bool {
+    record.terminal == Some(TerminalState::Expired)
+        && record.packet.phase < SIGNED
+        && !record.submitted
+        && record.packet.expires_at_ms < now
 }
 
 pub(super) fn receive(
@@ -225,12 +240,42 @@ pub(super) fn receive(
     validate(packet)?;
     authorize_pair(client, packet)?;
     let now = crate::push_keyset::unix_millis_now().ok_or_else(|| refused("clock"))?;
-    if packet.expires_at_ms <= now
-        || packet.expires_at_ms > now.saturating_add(TTL_MS).saturating_add(30_000)
-    {
-        return Err(refused("device exchange expired or invalid lifetime"));
+    if packet.expires_at_ms > now.saturating_add(TTL_MS).saturating_add(30_000) {
+        return Err(refused("device exchange invalid lifetime"));
     }
     let local = local_device(client)?;
+    authenticate_endpoints(client, source, packet, &local)?;
+    let store = Store::open(client.account_db()?.mls_kv());
+    let key = record_key(packet)?;
+    let Some(mut record) = store.read::<Exchange>(RECORDS, &key)? else {
+        if packet.expires_at_ms <= now && packet.phase != OFFER {
+            return Ok(());
+        }
+        return accept_offer(&store, packet, now);
+    };
+    if record.terminal.is_none() && record.packet.expires_at_ms <= now {
+        expire(&store, &local, &mut record)?;
+    }
+    if packet.phase == OFFER
+        && packet.expires_at_ms > now
+        && can_restart(&record, now)
+        && packet.expires_at_ms > record.packet.expires_at_ms
+        && packet.exchange_id != record.packet.exchange_id
+    {
+        return accept_offer(&store, packet, now);
+    }
+    if record.terminal.is_some() || packet.expires_at_ms <= now {
+        return Ok(());
+    }
+    advance_received(&store, &mut record, packet)
+}
+
+fn authenticate_endpoints(
+    client: &RamfluxClient,
+    source: &RootQualifiedDeviceRef,
+    packet: &g::OwnGroupDeviceExchange,
+    local: &g::QualifiedDevice,
+) -> Result<(), SdkError> {
     let sender = if matches!(packet.phase, OFFER | PROOF) {
         endpoint(packet.source.as_ref())?
     } else {
@@ -243,50 +288,42 @@ pub(super) fn receive(
     };
     if sender.account_anchor != source.root_commitment()
         || sender.device_id != source.device_id()
-        || recipient != &local
+        || recipient != local
         || client.device_epoch_of(source)? != sender.device_epoch
     {
         return Err(refused("device exchange authenticated endpoints"));
     }
-    let store = Store::open(client.account_db()?.mls_kv());
-    let key = record_key(packet)?;
-    let Some(mut record) = store.read::<Exchange>(RECORDS, &key)? else {
-        if packet.phase != OFFER {
-            return Err(refused("unsolicited device exchange phase"));
-        }
-        if let Some(group) = store.group(&group_id(packet)?)? {
-            if group.host_node_id != packet.host_node || group.join_pk.as_slice() != packet.join_pk
-            {
-                return Err(refused("device exchange known group binding"));
-            }
-            if group.member && !group.removed {
-                return save(
-                    &store,
-                    &Exchange {
-                        packet: packet.clone(),
-                        terminal: true,
-                        submitted: false,
-                        last_sent_ms: 0,
-                    },
-                );
-            }
-        }
-        return save(
-            &store,
-            &Exchange {
-                packet: packet.clone(),
-                terminal: false,
-                submitted: false,
-                last_sent_ms: 0,
-            },
-        );
-    };
-    if record.terminal {
-        return Ok(());
+    Ok(())
+}
+
+fn accept_offer(
+    store: &Store,
+    packet: &g::OwnGroupDeviceExchange,
+    now: u64,
+) -> Result<(), SdkError> {
+    if packet.phase != OFFER {
+        return Err(refused("unsolicited device exchange phase"));
     }
-    if record.packet.expires_at_ms <= now {
-        return Err(refused("expired device exchange"));
+    let mut state = if packet.expires_at_ms <= now { Some(TerminalState::Expired) } else { None };
+    if let Some(group) = store.group(&group_id(packet)?)? {
+        if group.host_node_id != packet.host_node || group.join_pk.as_slice() != packet.join_pk {
+            return Err(refused("device exchange known group binding"));
+        }
+        if group.member && !group.removed {
+            state = Some(TerminalState::Joined);
+        }
     }
+    save(
+        store,
+        &Exchange { packet: packet.clone(), terminal: state, submitted: false, last_sent_ms: 0 },
+    )
+}
+
+fn advance_received(
+    store: &Store,
+    record: &mut Exchange,
+    packet: &g::OwnGroupDeviceExchange,
+) -> Result<(), SdkError> {
     if !same_binding(&record.packet, packet) {
         return Err(refused("device exchange binding changed"));
     }
@@ -308,7 +345,27 @@ pub(super) fn receive(
     }
     record.packet = packet.clone();
     record.last_sent_ms = 0;
-    save(&store, &record)
+    save(store, record)
+}
+
+fn expire(
+    store: &Store,
+    local: &g::QualifiedDevice,
+    record: &mut Exchange,
+) -> Result<(), SdkError> {
+    store.project(|pending| {
+        // A signed pending row may already have an accepted Welcome. Preserve its read path;
+        // expiry forbids sending the old request again, not reading its immutable outcome.
+        if record.packet.target.as_ref() == Some(local) && record.packet.phase < SIGNED {
+            join::expire_device_preparation(
+                pending,
+                &group_id(&record.packet)?,
+                &record.packet.host_node,
+                &record.packet.join_pk,
+            )?;
+        }
+        terminal(pending, record, TerminalState::Expired)
+    })
 }
 
 fn target_roster(

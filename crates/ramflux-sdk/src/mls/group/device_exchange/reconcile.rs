@@ -4,7 +4,10 @@
 //! Reconcile existing group rosters with current sibling authority using a persistent cursor.
 
 use super::super::lifecycle::{DEVICE_JOBS, DeviceJob};
-use super::*;
+use super::{
+    ACTIVE, Exchange, MAX_ACTIVE, OFFER, RECORDS, RamfluxClient, SdkError, Store, TARGET_WINDOW,
+    TTL_MS, authorize, authorize_pair, can_restart, g, host, record_key, refused, save,
+};
 
 fn siblings(
     client: &RamfluxClient,
@@ -32,6 +35,7 @@ pub(super) fn schedule(
     client: &RamfluxClient,
     store: &Store,
     local: &g::QualifiedDevice,
+    now: u64,
 ) -> Result<(), SdkError> {
     let peers = siblings(client, local)?;
     let ids = store.index_ids()?;
@@ -61,7 +65,10 @@ pub(super) fn schedule(
                 continue;
             }
             let packet = offer(&group, local, peer, 0)?;
-            if store.read::<Exchange>(RECORDS, &record_key(&packet)?)?.is_some() {
+            if store
+                .read::<Exchange>(RECORDS, &record_key(&packet)?)?
+                .is_some_and(|old| !can_restart(&old, now))
+            {
                 continue;
             }
             if jobs.len() >= 1000 {
@@ -163,7 +170,10 @@ fn start_one(
         return Ok(false);
     }
     let packet = offer(&group, local, target, now)?;
-    if store.read::<Exchange>(RECORDS, &record_key(&packet)?)?.is_some() {
+    if store
+        .read::<Exchange>(RECORDS, &record_key(&packet)?)?
+        .is_some_and(|old| !can_restart(&old, now))
+    {
         return Ok(true);
     }
     let active: Vec<[u8; 32]> = store.read(ACTIVE, b"all")?.unwrap_or_default();
@@ -183,6 +193,6 @@ fn start_one(
         return Ok(false);
     }
     authorize_pair(client, &packet)?;
-    save(store, &Exchange { packet, terminal: false, submitted: false, last_sent_ms: 0 })?;
+    save(store, &Exchange { packet, terminal: None, submitted: false, last_sent_ms: 0 })?;
     Ok(true)
 }
