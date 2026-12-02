@@ -256,7 +256,10 @@ pub(super) fn scan(
     now_ms: u64,
 ) -> Result<Vec<[u8; 32]>, SdkError> {
     let Ok(anchor) = client.own_account_anchor() else { return Ok(Vec::new()) };
-    let Ok(authority) = current(client, &anchor) else { return Ok(Vec::new()) };
+    let Ok(authority) = current(client, &anchor) else {
+        tracing::debug!("revocation scan: authority unknown");
+        return Ok(Vec::new());
+    };
     if authority.revoked_ids().is_empty() {
         return Ok(Vec::new());
     }
@@ -266,6 +269,7 @@ pub(super) fn scan(
     if pass.clean.is_some_and(|(e, count, at)| {
         e == epoch && count == ids.len() && now_ms.saturating_sub(at) < CLEAN_TTL_MS
     }) {
+        tracing::debug!("revocation scan: clean pass cached");
         return Ok(Vec::new());
     }
     let mut due = Vec::new();
@@ -294,11 +298,17 @@ pub(super) fn scan(
         }
     }
     store.write(SCAN, b"all", &pass)?;
+    tracing::debug!(due = due.len(), groups = ids.len(), "revocation scan");
     Ok(due)
 }
 
 /// Remove one revoked sibling leaf. `Ok(false)` means nothing was committed: not due, not ready
 /// or uncertain authority. Only a proven revocation of this device is an error here.
+fn gate(name: &'static str) -> bool {
+    tracing::debug!(gate = name, "revocation removal gate");
+    false
+}
+
 pub(super) async fn remove(
     client: &RamfluxClient,
     parts: &Parts<'_>,
@@ -307,7 +317,7 @@ pub(super) async fn remove(
 ) -> Result<bool, SdkError> {
     require_not_revoked(client)?;
     if parts.store.read::<bool>(DUE, &group.group_id)? != Some(true) {
-        return Ok(false);
+        return Ok(gate("not-due"));
     }
     let gap = if group.admin {
         ramflux_crypto::large_group::ADMIN_COMMIT_GAP_MS
@@ -315,18 +325,23 @@ pub(super) async fn remove(
         ramflux_crypto::large_group::MEMBER_COMMIT_GAP_MS
     };
     let retrying: Option<Retrying> = parts.store.read(RETRY, &group.group_id)?;
-    if group.applied_seq != group.log_seq
-        || parts.store.outbox(&group.group_id)?.is_some()
-        || now_ms.saturating_sub(group.last_commit_ms) < gap
-        || retrying.as_ref().is_some_and(|r| r.next_ms > now_ms)
-    {
-        return Ok(false);
+    if group.applied_seq != group.log_seq {
+        return Ok(gate("replay-behind"));
+    }
+    if parts.store.outbox(&group.group_id)?.is_some() {
+        return Ok(gate("outbox-pending"));
+    }
+    if now_ms.saturating_sub(group.last_commit_ms) < gap {
+        return Ok(gate("commit-gap"));
+    }
+    if retrying.as_ref().is_some_and(|r| r.next_ms > now_ms) {
+        return Ok(gate("backoff"));
     }
     if !removal_ready(client) {
-        return Ok(false);
+        return Ok(gate("device-not-ready"));
     }
-    let Ok(anchor) = client.own_account_anchor() else { return Ok(false) };
-    let Ok(authority) = current(client, &anchor) else { return Ok(false) };
+    let Ok(anchor) = client.own_account_anchor() else { return Ok(gate("no-anchor")) };
+    let Ok(authority) = current(client, &anchor) else { return Ok(gate("authority-unknown")) };
     let ours = display::our_p(&group.owner_seed);
     let roster = parts.store.roster(&group.group_id)?;
     if !roster
@@ -338,7 +353,7 @@ pub(super) async fn remove(
     let Some(target) = revoked_rows(parts.store, group, &authority)?.into_iter().next() else {
         parts.store.remove(DUE, &group.group_id)?;
         parts.store.remove(RETRY, &group.group_id)?;
-        return Ok(false);
+        return Ok(gate("no-revoked-row"));
     };
     let leaf =
         target.leaf.ok_or_else(|| host::fail("policy_rejected", "revoked group leaf index"))?;
