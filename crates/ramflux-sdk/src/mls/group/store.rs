@@ -418,6 +418,7 @@ impl Store {
             row.read_log_seq = row.read_log_seq.max(fresh.read_log_seq);
             super::presentation::warning_changes(self, &fresh, &row)?;
         }
+        row.read_log_seq = row.read_log_seq.min(row.log_seq);
         super::presentation::catch_up(self, &row)?;
         self.put_group(&row)
     }
@@ -444,6 +445,18 @@ impl Store {
 
     pub(crate) fn clear_outbox(&self, group: &[u8; 32]) -> Result<(), SdkError> {
         self.remove(OUTBOX, group)
+    }
+
+    /// Retiring a membership must not carry encrypted or delayed sends into its successor.
+    pub(crate) fn clear_membership_outbox(&self, group: &[u8; 32]) -> Result<(), SdkError> {
+        self.clear_outbox(group)?;
+        let mut rows = self.history(group)?;
+        for row in rows.iter_mut().filter(|row| row.is_me && row.log_seq.is_none()) {
+            "failed".clone_into(&mut row.state);
+            row.send = Some(serde_json::json!({"state":"failed","reason":"not_member"}));
+            row.attachments.clear();
+        }
+        self.put_history(group, &rows)
     }
 
     pub(crate) fn history(&self, group: &[u8; 32]) -> Result<Vec<HistoryRow>, SdkError> {

@@ -6,7 +6,7 @@
 use super::super::lifecycle::{DEVICE_JOBS, DeviceJob};
 use super::{
     ACTIVE, Exchange, MAX_ACTIVE, OFFER, RECORDS, RamfluxClient, SdkError, Store, TARGET_WINDOW,
-    TTL_MS, authorize, authorize_pair, can_restart, g, host, record_key, refused, save,
+    TTL_MS, authorize, authorize_pair, can_rebind, g, host, record_key, refused, save,
 };
 
 fn siblings(
@@ -67,7 +67,7 @@ pub(super) fn schedule(
             let packet = offer(&group, local, peer, 0)?;
             if store
                 .read::<Exchange>(RECORDS, &record_key(&packet)?)?
-                .is_some_and(|old| !can_restart(&old, now))
+                .is_some_and(|old| !can_rebind(&old, &packet, now))
             {
                 continue;
             }
@@ -172,7 +172,7 @@ fn start_one(
     let packet = offer(&group, local, target, now)?;
     if store
         .read::<Exchange>(RECORDS, &record_key(&packet)?)?
-        .is_some_and(|old| !can_restart(&old, now))
+        .is_some_and(|old| !can_rebind(&old, &packet, now))
     {
         return Ok(true);
     }

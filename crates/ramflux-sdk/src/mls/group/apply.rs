@@ -359,6 +359,8 @@ fn apply_one(
                     group.log_seq = group.log_seq.max(entry.seq);
                     note_head(&pending, group, entry)?;
                     pending.put_group_progress(group)?;
+                    // Self-removal erases the old epoch secrets. Owner rewind is
+                    // retained only by survivors; re-entry needs a fresh admission.
                     let staged = if !group.removed
                         && (matches!(
                             header.lifecycle,
@@ -1217,6 +1219,7 @@ fn project_received(
             if *removed {
                 group.join_sk = [0; 32];
                 parts.store.put_retired(&group.group_id, &[])?;
+                parts.store.clear_membership_outbox(&group.group_id)?;
                 super::ban::clear_projection_undo(parts.store, &group.group_id)?;
             }
         }

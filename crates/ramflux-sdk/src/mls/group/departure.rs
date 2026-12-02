@@ -69,6 +69,10 @@ pub(super) fn receive(
     source: &RootQualifiedDeviceRef,
     request: &g::OwnGroupRequest,
 ) -> Result<(), SdkError> {
+    client.require_native_operation(
+        source,
+        crate::client::identity_authority::NativeOperation::Sync,
+    )?;
     let local = client.owned_device_identity()?;
     let matches = |device: &g::QualifiedDevice,
                    identity: &RootQualifiedDeviceRef|
@@ -122,6 +126,7 @@ pub(super) fn receive(
         group.join_sk = [0; 32];
         let pending = store.staging();
         pending.put_retired(&id, &[])?;
+        pending.clear_membership_outbox(&id)?;
         super::ban::clear_projection_undo(&pending, &id)?;
         super::media::fence_unpublished(&pending, &id)?;
         pending.put_group_progress(&group)?;

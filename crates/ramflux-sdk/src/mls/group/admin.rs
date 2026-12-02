@@ -77,6 +77,7 @@ pub(crate) async fn leave(
     group.member = false;
     group.join_sk = [0; 32];
     pending.put_retired(group_id, &[])?;
+    pending.clear_membership_outbox(group_id)?;
     super::ban::clear_projection_undo(&pending, group_id)?;
     super::media::fence_unpublished(&pending, &group.group_id)?;
     group.log_seq = group.log_seq.max(receipt.log_seq);
@@ -378,8 +379,7 @@ pub(super) async fn remove_leaf(
         )
     };
     let rotated = super::rotation::prepare(parts, group, now_ms)?;
-    let mut header = blank_header(group, EnvKind::Commit, random_bytes()?);
-    header.bucket = (!group.admin).then_some(TokenBucket::Commit);
+    let mut header = commit::blank_commit_header(group, random_bytes()?);
     header.removed = vec![Removal { p: target, ground }];
     header.join_pk_new = Some(rotated);
     let aad = header.aad_bytes();

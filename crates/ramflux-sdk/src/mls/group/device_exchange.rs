@@ -229,10 +229,16 @@ fn terminal(store: &Store, record: &mut Exchange, state: TerminalState) -> Resul
     save(store, record)
 }
 
-// Expired attempts may resume under a new binding; completed tuple tombstones never reopen.
+// Same-key completed attempts remain terminal. A removal rotates the join key,
+// allowing a later membership to use a new binding for the same target device.
 // The old expiry remains the high-water mark until a strictly newer binding is stored.
 fn can_restart(record: &Exchange, now: u64) -> bool {
     record.terminal == Some(TerminalState::Expired) && record.packet.expires_at_ms < now
+}
+
+fn can_rebind(record: &Exchange, packet: &g::OwnGroupDeviceExchange, now: u64) -> bool {
+    can_restart(record, now)
+        || (record.terminal.is_some() && record.packet.join_pk != packet.join_pk)
 }
 
 pub(super) fn receive(
@@ -261,7 +267,7 @@ pub(super) fn receive(
     }
     if packet.phase == OFFER
         && packet.expires_at_ms > now
-        && can_restart(&record, now)
+        && can_rebind(&record, packet, now)
         && packet.expires_at_ms > record.packet.expires_at_ms
         && packet.exchange_id != record.packet.exchange_id
     {
@@ -323,14 +329,14 @@ fn accept_offer(
         if group.host_node_id != packet.host_node {
             return Err(refused("device exchange known group binding"));
         }
-        // Authenticated retries can arrive after an independent Welcome or a
-        // removal rotated the join key. A live membership needs no bootstrap;
-        // consuming that obsolete offer must not block unrelated own-device mail.
+        // A live membership needs no bootstrap. A departed membership can follow
+        // a fresh exchange; source proof and the nonce-bound Welcome still have
+        // to pass the ordinary current-membership admission checks.
         if group.member && !group.removed {
             state = Some(TerminalState::Joined);
-        } else if group.removed || group.dissolved_seq.is_some() || group.applied_seq > 0 {
+        } else if group.dissolved_seq.is_some() {
             state = Some(TerminalState::Expired);
-        } else if group.join_pk.as_slice() != packet.join_pk {
+        } else if group.applied_seq == 0 && group.join_pk.as_slice() != packet.join_pk {
             return Err(refused("device exchange known group binding"));
         }
     }

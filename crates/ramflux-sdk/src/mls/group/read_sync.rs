@@ -70,18 +70,20 @@ pub(super) fn receive(
     let db = client.account_db()?;
     let store = Store::with_owner(db.mls_kv(), db.local_account_id.clone());
     db.join_write(|| {
+        // One marker per locally known group; arbitrary ids cannot grow this map.
+        let Some(mut group) = store.group(&id)? else { return Ok(()) };
         let previous: u64 = store.read(POSITION, &id)?.unwrap_or(0);
         if packet.log_seq <= previous {
             return Ok(());
         }
         store.write(POSITION, &id, &packet.log_seq)?;
-        // A read may overtake the device's Welcome or catch-up. Keep its high-water
-        // mark so the next projection applies it without moving it backwards.
-        let Some(mut group) = store.group(&id)? else { return Ok(()) };
-        if commit::require_member(&group).is_err() || packet.log_seq <= group.read_log_seq {
+        // A read may overtake catch-up. Retain its high-water mark, but apply
+        // only the prefix this device has observed.
+        let applied = packet.log_seq.min(group.log_seq);
+        if commit::require_member(&group).is_err() || applied <= group.read_log_seq {
             return Ok(());
         }
-        group.read_log_seq = packet.log_seq;
+        group.read_log_seq = applied;
         store.put_group_progress(&group)?;
         let mut slot = None;
         let runtime = client.mls_runtime(&mut slot)?;
