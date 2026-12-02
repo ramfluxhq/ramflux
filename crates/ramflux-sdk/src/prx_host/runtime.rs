@@ -20,12 +20,6 @@ pub(crate) struct RuntimeView {
     pub pid: u32,
     pub owner_id: String,
     pub started_at: String,
-    /// Reported metadata only; managed workspace selection requires its own trust policy.
-    #[expect(
-        dead_code,
-        reason = "runtime metadata is not yet used for managed workspace selection"
-    )]
-    pub workspace_dir: Option<PathBuf>,
     pub fresh: bool,
     pub alive: bool,
 }
@@ -100,7 +94,6 @@ pub(crate) async fn inspect(dir: &Path) -> Result<Option<RuntimeView>, SdkError>
         pid: wire.pid,
         owner_id: wire.owner_id,
         started_at: wire.started_at,
-        workspace_dir: wire.workspace_dir.map(PathBuf::from),
         fresh,
         alive,
     }))

@@ -115,9 +115,7 @@ fn tool_body(body: &mut Value, params: &Value) -> Option<()> {
     if cancelled {
         body["state"] = json!("cancelled");
     }
-    if let Ok(id) = wire::field(params, "tool_call_id")
-        && id_ok(id)
-    {
+    if let Ok(id) = wire::field(params, "tool_call_id") {
         body["tool_call_id"] = json!(id);
     }
     if let Ok(tool) = wire::field(params, "tool_name")
