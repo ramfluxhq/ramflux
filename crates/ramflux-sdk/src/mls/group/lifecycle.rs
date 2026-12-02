@@ -174,7 +174,7 @@ pub(crate) async fn poll_account(
     notices: Vec<[u8; 32]>,
     foreground: bool,
 ) -> Result<(), SdkError> {
-    if let Err(error) = super::revocation::require_local(&account.client) {
+    if let Err(error) = super::revocation::require_not_revoked(&account.client) {
         session::close(
             &join::data_root(&account.client)?,
             &account.client.account_db()?.local_account_id,
@@ -318,7 +318,7 @@ impl GroupEngine<'_> {
     ) -> Result<(), SdkError> {
         let store = self.store_handle()?;
         let caught_up_before = caught_up_groups(&store)?;
-        ids.extend(super::revocation::scan(self.client, &store)?);
+        ids.extend(super::revocation::scan(self.client, &store, now_ms)?);
         self.poll_welcomes(&store, &mut ids, now_ms).await?;
         // Poll open groups for log growth, including ordinary role entries.
         let opened =

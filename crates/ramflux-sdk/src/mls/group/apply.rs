@@ -224,7 +224,7 @@ pub(crate) async fn maintain(
     if parts.store.outbox(&group.group_id)?.is_some() {
         return Ok(());
     }
-    if super::revocation::remove(client, parts, &mut group, now_ms).await? {
+    if super::revocation::turn(client, parts, &mut group, now_ms).await? {
         return Ok(());
     }
     super::rotation::publish(parts, &mut group, now_ms).await?;
@@ -871,8 +871,28 @@ async fn resubmit(
     {
         super::ban::ensure_upload(parts, group, &envelope.header, now_ms).await?;
     }
-    super::revocation::require_retry(client, parts.store, &envelope.header)?;
-    let receipt = commit::submit(parts, group, &out.bytes, bucket, now_ms).await?;
+    match super::revocation::retry_gate(client, parts.store, &envelope.header)? {
+        super::revocation::Retry::Go => {}
+        super::revocation::Retry::Wait
+            if !super::revocation::wait_expired(out.prepared_at_ms, now_ms) =>
+        {
+            return Ok(());
+        }
+        _ => {
+            commit::discard_quiet(parts, &group.group_id);
+            parts.store.clear_outbox(&group.group_id)?;
+            return Ok(());
+        }
+    }
+    let receipt = match commit::submit(parts, group, &out.bytes, bucket, now_ms).await {
+        Ok(receipt) => receipt,
+        Err(error) => {
+            if super::revocation::settle_refusal(parts, &group.group_id, &error)? {
+                return Ok(());
+            }
+            return Err(error);
+        }
+    };
     if envelope
         .header
         .removed

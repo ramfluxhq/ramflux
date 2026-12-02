@@ -190,19 +190,6 @@ impl RamfluxClient {
         adopt_directory: bool,
     ) -> Result<(), SdkError> {
         let verified = verify_native_authority(manifest, expected, now)?;
-        // A revoked branch cannot adopt a fresh install. Persist its verified denial first.
-        if self.born_v3_account.as_ref().is_some_and(|own| own.pairing_adoption_required())
-            && self.local_revoked_by(&verified)?
-        {
-            let outcome = self
-                .account_db()?
-                .write_transaction(|| self.write_observed_pins(manifest, expected, &verified))?;
-            self.finish_pair_retirement()?;
-            if matches!(outcome, PinOutcome::Fenced(_)) {
-                return Err(invalid("custody authority equivocation fenced"));
-            }
-            return Ok(());
-        }
         self.prepare_local_custody_floor(manifest, expected, &verified, now, adopt_directory)?;
         let db = self.account_db()?;
         // Persist a detected fence even though the caller receives a refusal.

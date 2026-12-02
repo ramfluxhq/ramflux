@@ -99,6 +99,8 @@ pub(crate) struct GroupEngine<'a> {
     runtime: &'a MlsRuntime,
     events: RefCell<Vec<GroupEvent>>,
     media_due: RefCell<std::collections::BTreeSet<[u8; 32]>>,
+    /// Set once this engine has seen no proven revocation of the local device.
+    unfenced: std::cell::Cell<bool>,
 }
 
 pub(crate) struct CreateResult {
@@ -135,11 +137,15 @@ impl<'a> GroupEngine<'a> {
             runtime,
             events: RefCell::new(Vec::new()),
             media_due: RefCell::new(std::collections::BTreeSet::new()),
+            unfenced: std::cell::Cell::new(false),
         }
     }
 
     fn store_handle(&self) -> Result<Store, SdkError> {
-        revocation::require_local(self.client)?;
+        if !self.unfenced.get() {
+            revocation::require_not_revoked(self.client)?;
+            self.unfenced.set(true);
+        }
         let db = self.client.account_db()?;
         Ok(Store::with_owner(db.mls_kv(), db.local_account_id.clone()))
     }
