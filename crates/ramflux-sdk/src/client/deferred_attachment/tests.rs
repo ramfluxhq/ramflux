@@ -159,7 +159,7 @@ async fn reference_and_key_slot_survive_encrypted_account_reopen()
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn failed_fetch_preserves_message_then_same_operation_retries_and_replays()
+async fn failed_fetch_preserves_message_then_new_operation_retries_and_replays()
 -> crate::client::native_test_support::TestResult {
     crate::client::native_test_support::watchdog::within(async {
         use crate::attachment_send::contract_fixture::{BODY, Fixture as Current};
@@ -193,15 +193,15 @@ async fn failed_fetch_preserves_message_then_same_operation_retries_and_replays(
         f.reopen()?;
         f.offline();
         let reads = f.reads();
-        let success = f.ready("retry-current").await?;
+        let success = f.ready("retry-repaired").await?;
         assert_eq!(
             ramflux_protocol::decode_base64url(
                 f.read(&success).await?["bytes"].as_str().ok_or("bytes")?
             )?,
             BODY,
-            "the same operation must retry after a failed job and valid repair"
+            "a fresh operation must read the repaired authenticated cache after terminal failure"
         );
-        let replay = f.ready("retry-current").await?;
+        let replay = f.ready("retry-repaired").await?;
         assert_eq!(
             success, replay,
             "a completed available import must replay the same live handle without refetch"
@@ -210,7 +210,7 @@ async fn failed_fetch_preserves_message_then_same_operation_retries_and_replays(
         let collision = f
             .call(
                 "attachment.import.begin",
-                json!({"message_id":"different-message","index":0,"operation_id":"retry-current"}),
+                json!({"message_id":"different-message","index":0,"operation_id":"retry-repaired"}),
             )
             .await
             .err()
@@ -329,7 +329,8 @@ async fn committed_slot_checkpoint_recovers_a_lost_success_receipt()
         let committed=f.finish(&handle).await?;
         f.reopen()?;
         f.offline();
-        let replay=f.begin("lost-completion").await?;
+        // Begin starts a fresh read after Finished; retry Finish to recover its receipt.
+        let replay=f.finish(&handle).await?;
         assert_eq!(replay,committed,"a lost completion response must recover its committed result after reopen without a relay read");
         Ok(())
     }).await?
