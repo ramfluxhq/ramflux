@@ -40,12 +40,7 @@ impl RamfluxClient {
     ) -> Result<(), SdkError> {
         let now = crate::custody::network_now()?;
         let Some(current) = self.current_custody_authority(device.root_commitment(), now)? else {
-            if self.custody_mode_observed(device.root_commitment())? {
-                return Err(SdkError::InboundPending(
-                    "native operation authority unavailable".into(),
-                ));
-            }
-            return Ok(());
+            return Err(SdkError::InboundPending("native operation authority unavailable".into()));
         };
         self.require_cached_root_authority(HeadUse::NewAuthorization, device)?;
         let entry = current
