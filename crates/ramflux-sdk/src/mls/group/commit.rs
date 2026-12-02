@@ -936,7 +936,7 @@ fn dummy_token(te: u32, mark: u8) -> Token {
     Token { te, input, tag: [0; 32] }
 }
 
-fn dummy_commits(te: u32) -> [Token; 4] {
+pub(super) fn dummy_commits(te: u32) -> [Token; 4] {
     [dummy_token(te, 1), dummy_token(te, 2), dummy_token(te, 3), dummy_token(te, 4)]
 }
 
