@@ -156,6 +156,23 @@ async fn tick_scope(
     evict_forgotten(&account.client, &doomed)
 }
 
+fn add_role(add: &DeviceAdd) -> Result<DeviceAdder, SdkError> {
+    match add.role.as_str() {
+        "approver" => Ok(DeviceAdder::Approver),
+        "sibling" => Ok(DeviceAdder::OwnSibling),
+        "peer" => Ok(DeviceAdder::PeerDevice),
+        _ => Err(SdkError::InboundRejected("invalid MLS device Add role".into())),
+    }
+}
+
+/// Who adds in the own-device group: a sibling uses the approver's short, jittered delay.
+fn self_group_adder(role: DeviceAdder) -> DeviceAdder {
+    match role {
+        DeviceAdder::OwnSibling => DeviceAdder::Approver,
+        other => other,
+    }
+}
+
 async fn drain_device_adds(
     account: &mut LocalBusAccountState,
     engine: &mut impl crate::gateway::access::GatewaySessionAccess,
@@ -165,13 +182,14 @@ async fn drain_device_adds(
     let mut due = Vec::new();
     for key in db.actor_state_keys(DEVICE_ADD_PREFIX)? {
         if let Some(row) = db.load_actor_state::<DeviceAdd>(&key)? {
-            let role = match row.role.as_str() {
-                "approver" => DeviceAdder::Approver,
-                "sibling" => DeviceAdder::OwnSibling,
-                "peer" => DeviceAdder::PeerDevice,
-                _ => return Err(SdkError::InboundRejected("invalid MLS device Add role".into())),
-            };
-            if lifecycle::add_due(role, row.missing_since, now, row.jitter) {
+            let role = add_role(&row)?;
+            // The own-device group is the one scope where a sibling does not wait out the long
+            // backup delay: a member of it adds a missing own device on the approver's schedule.
+            // Otherwise a device that created the group before its siblings connected, or that
+            // joined it after approving a sibling, leaves that sibling out for the whole delay.
+            if lifecycle::add_due(role, row.missing_since, now, row.jitter)
+                || lifecycle::add_due(self_group_adder(role), row.missing_since, now, row.jitter)
+            {
                 due.push((key, row));
             }
         }
@@ -185,6 +203,16 @@ async fn drain_device_adds(
             if !scope.anchors.contains(&add.anchor) {
                 continue;
             }
+            let role = add_role(&add)?;
+            let adder = if scope.kind == order::DmGroupKind::SelfGroup {
+                self_group_adder(role)
+            } else {
+                role
+            };
+            if !lifecycle::add_due(adder, add.missing_since, now, add.jitter) {
+                complete = false;
+                continue;
+            }
             // No Add before consent: the row stays queued until the friend link is accepted.
             if quiet::is_quiet(&account.client, row)? {
                 complete = false;
@@ -193,7 +221,7 @@ async fn drain_device_adds(
             match add_device_to_scope(&account.client, engine, &scope, &add, now).await {
                 Ok(done) => complete &= done,
                 Err(error) => {
-                    tracing::warn!(%error, "MLS device Add deferred");
+                    tracing::warn!(%error, kind = ?scope.kind, "MLS device Add deferred");
                     complete = false;
                 }
             }
