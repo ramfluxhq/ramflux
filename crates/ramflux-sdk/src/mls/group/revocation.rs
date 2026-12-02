@@ -24,6 +24,12 @@ fn current(client: &RamfluxClient, anchor: &str) -> Result<VerifiedRecord, SdkEr
 }
 
 pub(super) fn require_local(client: &RamfluxClient) -> Result<(), SdkError> {
+    if crate::custody::agent_creation::host_branch_marked(
+        client.account_index()?.root(),
+        &client.account_db()?.local_account_id,
+    ) {
+        return Err(host::fail("credential_rejected", "local group device is revoked"));
+    }
     client.require_native_pair_device_not_revoked()?;
     let own = client.owned_device_identity()?;
     let branch = client
