@@ -142,14 +142,18 @@ fn start_one(
     job: &DeviceJob,
     now: u64,
 ) -> Result<bool, SdkError> {
-    if job.replace {
-        return Ok(false);
-    }
     let Some(group) = store.group(&job.group_id)? else {
         return Ok(true);
     };
     if !group.member || group.removed || group.dissolved_seq.is_some() {
         return Ok(true);
+    }
+    if job.replace {
+        let present = store
+            .roster(&job.group_id)?
+            .iter()
+            .any(|row| row.anchor == local.account_anchor && row.devices.contains(&job.device_id));
+        return Ok(!present);
     }
     let Some(target) = peers.iter().find(|peer| peer.device_id == job.device_id) else {
         return Ok(true);

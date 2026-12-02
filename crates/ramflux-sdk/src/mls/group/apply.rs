@@ -175,6 +175,7 @@ async fn retry_entry(
 
 /// Commit-producing maintenance runs only after a separate replay has reached the head.
 pub(crate) async fn maintain(
+    client: &crate::RamfluxClient,
     parts: &Parts<'_>,
     group_id: &[u8; 32],
     now_ms: u64,
@@ -214,13 +215,16 @@ pub(crate) async fn maintain(
         parts.store.put_group_progress(&group)?;
         return Ok(());
     }
-    if let Err(error) = resubmit(parts, &mut group, now_ms).await
+    if let Err(error) = resubmit(client, parts, &mut group, now_ms).await
         && !soft(&error)
     {
         parts.store.put_group_merged(parts.mls, &group)?;
         return Err(error);
     }
     if parts.store.outbox(&group.group_id)?.is_some() {
+        return Ok(());
+    }
+    if super::revocation::remove(client, parts, &mut group, now_ms).await? {
         return Ok(());
     }
     super::rotation::publish(parts, &mut group, now_ms).await?;
@@ -236,7 +240,7 @@ pub(crate) async fn maintain(
     {
         return Err(error);
     }
-    if let Err(error) = commit::elect(parts, &mut group, now_ms).await
+    if let Err(error) = commit::elect(client, parts, &mut group, now_ms).await
         && !soft(&error)
     {
         parts.store.put_group_merged(parts.mls, &group)?;
@@ -838,7 +842,12 @@ async fn fetch_blob(
     Ok(bytes)
 }
 
-async fn resubmit(parts: &Parts<'_>, group: &mut GroupRow, now_ms: u64) -> Result<(), SdkError> {
+async fn resubmit(
+    client: &crate::RamfluxClient,
+    parts: &Parts<'_>,
+    group: &mut GroupRow,
+    now_ms: u64,
+) -> Result<(), SdkError> {
     let Some(out) = parts.store.outbox(&group.group_id)? else {
         return Ok(());
     };
@@ -862,6 +871,7 @@ async fn resubmit(parts: &Parts<'_>, group: &mut GroupRow, now_ms: u64) -> Resul
     {
         super::ban::ensure_upload(parts, group, &envelope.header, now_ms).await?;
     }
+    super::revocation::require_retry(client, parts.store, &envelope.header)?;
     let receipt = commit::submit(parts, group, &out.bytes, bucket, now_ms).await?;
     if envelope
         .header

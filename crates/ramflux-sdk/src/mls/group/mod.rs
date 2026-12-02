@@ -32,6 +32,7 @@ pub(crate) use own_control::{receive_own_control, validate_own_control};
 mod policy_snapshot;
 mod post;
 mod presentation;
+mod revocation;
 pub(super) mod roster;
 mod rotation;
 mod routes;
@@ -138,6 +139,7 @@ impl<'a> GroupEngine<'a> {
     }
 
     fn store_handle(&self) -> Result<Store, SdkError> {
+        revocation::require_local(self.client)?;
         let db = self.client.account_db()?;
         Ok(Store::with_owner(db.mls_kv(), db.local_account_id.clone()))
     }

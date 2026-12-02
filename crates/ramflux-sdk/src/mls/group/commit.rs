@@ -612,6 +612,7 @@ pub(crate) fn discard_quiet(parts: &Parts<'_>, group_id: &[u8; 32]) {
 }
 
 pub(crate) async fn admit(
+    client: &crate::RamfluxClient,
     parts: &Parts<'_>,
     group: &mut GroupRow,
     key_package: &[u8],
@@ -624,6 +625,7 @@ pub(crate) async fn admit(
     if parts.store.outbox(&group.group_id)?.is_some() {
         return Err(fail("queued", "pending group submission"));
     }
+    super::revocation::require_admission(client, opened, kind)?;
     super::ban_policy::admit(parts.store, group, opened)?;
     let added_p = opened.p;
     let admission =
@@ -666,6 +668,7 @@ pub(crate) async fn admit(
             .await?,
         )?)
     };
+    super::revocation::require_admission(client, opened, kind)?;
     let sealed = seal_commit(parts, group, added_p, key_package, secrets.as_ref(), request_nonce)?;
     if let Err(error) = put_welcome(parts, group, &sealed.welcome, now_ms).await {
         discard_quiet(parts, &group.group_id);
@@ -735,6 +738,7 @@ fn own_admit(
 }
 
 pub(crate) async fn elect(
+    client: &crate::RamfluxClient,
     parts: &Parts<'_>,
     group: &mut GroupRow,
     now_ms: u64,
@@ -787,6 +791,10 @@ pub(crate) async fn elect(
             tracing::warn!("invalid queued group admission rejected");
             continue;
         }
+        if let Err(error) = super::revocation::require_admission(client, &opened, row.kind) {
+            super::device_exchange::warn_failure(&error, 0, now_ms);
+            continue;
+        }
         // Every verified request uses the same note operation before admission policy branches.
         if let Err(error) =
             Box::pin(super::join_result::emit_inspection_note(parts, group, &row, &opened, now_ms))
@@ -810,6 +818,7 @@ pub(crate) async fn elect(
             continue;
         }
         admit(
+            client,
             parts,
             group,
             &row.key_package,
