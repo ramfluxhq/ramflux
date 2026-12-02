@@ -418,7 +418,8 @@ async fn hand_off_to_group_siblings(
         return Ok(());
     }
     let own = account.client.own_account_anchor()?;
-    let siblings = own_sibling_targets(account, send, &intent.conversation_id, peer_root).await?;
+    let siblings =
+        own_sibling_targets(account, send.sender, &intent.conversation_id, peer_root).await?;
     for device in siblings {
         let envelope = ramflux_crypto::blake3_256_base64url(
             "ramflux.conversation.envelope.v1",
@@ -446,9 +447,9 @@ async fn hand_off_to_group_siblings(
 }
 
 /// The sender's other active devices that are non-revoked members of this DM's MLS group.
-async fn own_sibling_targets(
+pub(super) async fn own_sibling_targets(
     account: &mut LocalBusAccountState,
-    send: &DirectSend<'_>,
+    sender: &str,
     conversation: &str,
     peer_root: &str,
 ) -> Result<Vec<crate::prekey::SdkDeviceManifestEntry>, SdkError> {
@@ -466,7 +467,7 @@ async fn own_sibling_targets(
     Ok(manifest
         .devices
         .into_iter()
-        .filter(|device| device.device_id != send.sender)
+        .filter(|device| device.device_id != sender)
         .filter(|device| {
             members.iter().any(|member| {
                 !member.revoked

@@ -25,10 +25,24 @@ struct AuthoredProjection<'a> {
 }
 
 impl RamfluxClient {
+    #[cfg(test)]
     pub(crate) async fn submit_conversation_event(
         &self,
         engine: &mut impl GatewaySessionAccess,
         event: ConversationEvent<'_>,
+    ) -> Result<GatewayInboxEntry, SdkError> {
+        self.submit_conversation_event_with_siblings(engine, event, Vec::new()).await
+    }
+
+    /// Like `submit_conversation_event`; `siblings` are messages addressed to the sender's other
+    /// DM-group member devices. Once the peer target accepted the event, each sibling gets the
+    /// identical sealed bytes BEFORE the local projection: an accepted Edit retires the payload
+    /// copies (including the original seal) that are owned by its target message.
+    pub(crate) async fn submit_conversation_event_with_siblings(
+        &self,
+        engine: &mut impl GatewaySessionAccess,
+        event: ConversationEvent<'_>,
+        siblings: Vec<GatewayDirectMessage>,
     ) -> Result<GatewayInboxEntry, SdkError> {
         let ConversationEvent { mut message, exact, wire, reconcile, recipients } = event;
         let (identity, content) = Self::decode_generated_inner(exact)?;
@@ -91,6 +105,13 @@ impl RamfluxClient {
             message.recipient_principal_commitment.as_deref(),
         )
         .await?;
+        for sibling in siblings {
+            let target = sibling.recipient_device_id.clone().unwrap_or_default();
+            match self.submit_conversation_event_to_group_sibling(engine, sibling, wire).await {
+                Ok(_) => tracing::debug!(%target, "event handed to group sibling"),
+                Err(error) => tracing::warn!(%error, %target, "event sibling handoff deferred"),
+            }
+        }
         self.account_db()?.write_transaction(|| {
             self.project_authored_conversation_event(AuthoredProjection {
                 message: &message,
@@ -107,6 +128,54 @@ impl RamfluxClient {
             Ok::<_, SdkError>(())
         })?;
         Ok(accepted)
+    }
+
+    /// Transport-only handoff of an already authored event to another member device of the same
+    /// DM group: the original seal bytes are reused (`own_copy` channel, never a reseal) and no
+    /// projection, authority gate or self-group step runs because nothing new is authored.
+    async fn submit_conversation_event_to_group_sibling(
+        &self,
+        engine: &mut impl GatewaySessionAccess,
+        mut message: GatewayDirectMessage,
+        wire: &[u8],
+    ) -> Result<GatewayInboxEntry, SdkError> {
+        self.require_native_pair_device_not_revoked()?;
+        let (identity, _) = Self::decode_generated_inner(wire)?;
+        let local = self.owned_device_identity()?;
+        if identity.conversation_id != message.conversation_id
+            || identity.author.as_ref().is_none_or(|author| {
+                author.account_anchor != local.root_commitment()
+                    || author.device_id != local.device_id()
+            })
+        {
+            return Err(invalid("sibling handoff differs from authenticated author"));
+        }
+        message.message_id = ramflux_protocol::encode_base64url(&identity.id);
+        let recipient = Self::qualified_recipient(&message)?;
+        let envelope = self.account_db()?.write_transaction(|| {
+            let mut sealed = self.seal_routed_with_route_in(
+                &message,
+                wire,
+                Route::direct(),
+                SealPair { local: &engine.config().device_id, remote: &recipient },
+                Some((g::outer::CANDIDATE_ENVELOPE_SCHEMA, 2)),
+            )?;
+            // The original seal owns the sender evidence; a handoff never replaces it.
+            sealed.authored_inner = None;
+            crate::dm::gateway_generated_envelope_from_sealed(
+                self,
+                &engine.sealing_config()?,
+                &mut message,
+                sealed,
+            )
+        })?;
+        crate::client::recipient_home::submit_addressed(
+            self,
+            engine,
+            envelope,
+            message.recipient_principal_commitment.as_deref(),
+        )
+        .await
     }
 
     fn stage_authored_conversation_reaction(
