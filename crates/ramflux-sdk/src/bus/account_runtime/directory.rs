@@ -5,7 +5,9 @@
 
 use super::AccountRuntime;
 use crate::bus::connection_manager::AccountWork;
-use crate::bus::couriers::directory::{BackfillKind, BackfillPlan, DirectoryWork, SafetyPlan};
+use crate::bus::couriers::directory::{
+    BackfillKind, BackfillPlan, BackfillPreparation, BackfillProgress, DirectoryWork, SafetyPlan,
+};
 use crate::{SdkError, time::now_unix_timestamp};
 
 impl AccountRuntime {
@@ -130,7 +132,7 @@ fn apply_backfill(
     requested: u64,
     plan: Box<BackfillPlan>,
     outcome: Result<crate::SdkDeviceManifestResponse, SdkError>,
-    reply: tokio::sync::oneshot::Sender<Result<(), SdkError>>,
+    reply: tokio::sync::oneshot::Sender<Result<BackfillProgress, SdkError>>,
 ) -> Result<(), SdkError> {
     if requested != generation || reply.is_closed() {
         return Ok(());
@@ -173,7 +175,7 @@ fn finish_own_backfill(
     requested: u64,
     plan: Box<BackfillPlan>,
     outcome: Result<crate::SdkDeviceManifestResponse, SdkError>,
-    reply: tokio::sync::oneshot::Sender<Result<(), SdkError>>,
+    reply: tokio::sync::oneshot::Sender<Result<BackfillProgress, SdkError>>,
 ) -> Result<(), SdkError> {
     let manifest = match outcome {
         Ok(manifest) => manifest,
@@ -212,8 +214,8 @@ fn finish_peer_backfill(
     account: &mut crate::bus::state::LocalBusAccountState,
     requested: u64,
     plan: Box<BackfillPlan>,
-    outcome: Result<crate::SdkDeviceManifestResponse, SdkError>,
-    reply: tokio::sync::oneshot::Sender<Result<(), SdkError>>,
+    mut outcome: Result<crate::SdkDeviceManifestResponse, SdkError>,
+    reply: tokio::sync::oneshot::Sender<Result<BackfillProgress, SdkError>>,
 ) -> Result<(), SdkError> {
     if let Ok(manifest) = &outcome {
         match account.client.accept_fetched_device_manifest(
@@ -229,6 +231,7 @@ fn finish_peer_backfill(
             }
             Err(error) => {
                 tracing::debug!(%error, "peer backfill refresh deferred; using verified local material");
+                outcome = Err(error);
             }
             Ok(_) => {}
         }
@@ -243,15 +246,17 @@ fn reply_staged(
     requested: u64,
     plan: Box<BackfillPlan>,
     outcome: Result<crate::SdkDeviceManifestResponse, SdkError>,
-    reply: tokio::sync::oneshot::Sender<Result<(), SdkError>>,
+    reply: tokio::sync::oneshot::Sender<Result<BackfillProgress, SdkError>>,
 ) -> Result<(), SdkError> {
-    match account.client.stage_contact_backfill_batch() {
+    match stage_backfill(account) {
         Err(error @ SdkError::WriterPause) => Err(stash_if_pause(
             DirectoryWork::ApplyBackfill { generation: requested, plan, outcome, reply },
             error,
         )),
         other => {
-            let _ = reply.send(other.map(|_| ()));
+            let _ = reply.send(other.map(|progress| {
+                if outcome.is_err() { BackfillProgress::Pending } else { progress }
+            }));
             Ok(())
         }
     }
@@ -340,7 +345,7 @@ fn apply_safety(
 
 fn prepare_backfill(
     account: &crate::bus::state::LocalBusAccountState,
-) -> Result<Option<BackfillPlan>, SdkError> {
+) -> Result<BackfillPreparation, SdkError> {
     let client = &account.client;
     let db = client.account_db()?;
     let now = now_unix_timestamp();
@@ -351,8 +356,9 @@ fn prepare_backfill(
     } else if let Some(root) = client.claim_contact_backfill_refresh(now)? {
         (BackfillKind::Peer, root)
     } else {
-        client.stage_contact_backfill_batch()?;
-        return Ok(None);
+        stage_backfill(account)?;
+        // A wake within the fetch throttle must still observe the directory once it expires.
+        return Ok(BackfillPreparation::Staged(BackfillProgress::Pending));
     };
     let checkpoint_key = match kind {
         BackfillKind::Own => "own-contact/last-refresh",
@@ -361,13 +367,24 @@ fn prepare_backfill(
     let checkpoint = db
         .load_actor_state::<serde_json::Value>(checkpoint_key)?
         .unwrap_or(serde_json::Value::Null);
-    Ok(Some(BackfillPlan {
+    Ok(BackfillPreparation::Fetch(Box::new(BackfillPlan {
         kind,
         root,
         config: account.gateway_config.clone(),
         checkpoint_key,
         checkpoint,
-    }))
+    })))
+}
+
+fn stage_backfill(
+    account: &crate::bus::state::LocalBusAccountState,
+) -> Result<BackfillProgress, SdkError> {
+    let staged = account.client.stage_contact_backfill_batch()?;
+    if staged == 0 && account.client.contact_backfill_complete()? {
+        Ok(BackfillProgress::Idle)
+    } else {
+        Ok(BackfillProgress::Pending)
+    }
 }
 
 fn prepare_safety(

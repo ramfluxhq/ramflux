@@ -179,6 +179,15 @@ impl RamfluxClient {
         self.stage_native_history_bootstrap()?;
         self.stage_contact_backfill_batch_at(crate::time::now_unix_timestamp())
     }
+    pub(crate) fn contact_backfill_complete(&self) -> Result<bool, SdkError> {
+        if self.own_contact_roster()?.is_none_or(|(_, active, _)| active < 2) {
+            return Ok(true);
+        }
+        Ok(self
+            .account_db()?
+            .load_actor_state::<Backfill>("own-contact/backfill")?
+            .is_some_and(|progress| progress.complete && !progress.has_parked))
+    }
     fn stage_contact_backfill_batch_at(&self, now: i64) -> Result<usize, SdkError> {
         let own = self.owned_device_identity()?;
         let Some((epoch, active, roster_tag)) = self.own_contact_roster()? else {

@@ -14,6 +14,15 @@ pub(crate) enum BackfillKind {
     Own,
     Peer,
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BackfillProgress {
+    Idle,
+    Pending,
+}
+pub(crate) enum BackfillPreparation {
+    Fetch(Box<BackfillPlan>),
+    Staged(BackfillProgress),
+}
 pub(crate) struct BackfillPlan {
     pub kind: BackfillKind,
     pub root: String,
@@ -31,13 +40,13 @@ pub(crate) enum DirectoryWork {
     HeadRefresh(super::head_refresh::Work),
     PrepareBackfill {
         generation: u64,
-        reply: oneshot::Sender<Result<Option<BackfillPlan>, SdkError>>,
+        reply: oneshot::Sender<Result<BackfillPreparation, SdkError>>,
     },
     ApplyBackfill {
         generation: u64,
         plan: Box<BackfillPlan>,
         outcome: Result<SdkDeviceManifestResponse, SdkError>,
-        reply: oneshot::Sender<Result<(), SdkError>>,
+        reply: oneshot::Sender<Result<BackfillProgress, SdkError>>,
     },
     PrepareSafety {
         generation: u64,
@@ -79,13 +88,22 @@ pub(crate) async fn backfill(context: SessionContext, writer: mpsc::Sender<Accou
         let pass = backfill_pass(context.generation, &writer);
         let result = tokio::select! {biased;_=cancel.changed()=>break,result=pass=>result};
         let failed = result.is_err();
+        let delay = if matches!(result, Ok(BackfillProgress::Idle)) {
+            // Independent positive jitter keeps idle accounts below one poll per minute.
+            let jitter = ramflux_crypto::random_32().map_or(0, |bytes| {
+                u64::from(bytes.first().copied().unwrap_or_default()) * 6_000 / 255
+            });
+            Duration::from_secs(60) + Duration::from_millis(jitter)
+        } else {
+            ATTEMPT
+        };
         if let Err(error) = result {
             tracing::debug!(%error,"own-contact backfill deferred");
         }
         tokio::select! {
             biased;
             _=cancel.changed()=>break,
-            ()=tokio::time::sleep(ATTEMPT)=>{},
+            ()=tokio::time::sleep(delay)=>{},
             ()=context.courier_wake("own-contact-backfill"),if !failed=>{},
         }
     }
@@ -93,7 +111,7 @@ pub(crate) async fn backfill(context: SessionContext, writer: mpsc::Sender<Accou
 async fn backfill_pass(
     generation: u64,
     writer: &mpsc::Sender<AccountWork>,
-) -> Result<(), SdkError> {
+) -> Result<BackfillProgress, SdkError> {
     let (reply, response) = oneshot::channel();
     writer
         .send(AccountWork::Directory(Box::new(DirectoryWork::PrepareBackfill {
@@ -102,15 +120,16 @@ async fn backfill_pass(
         })))
         .await
         .map_err(|_| stopped())?;
-    let Some(plan) = response.await.map_err(|_| stopped())?? else {
-        return Ok(());
+    let plan = match response.await.map_err(|_| stopped())?? {
+        BackfillPreparation::Fetch(plan) => plan,
+        BackfillPreparation::Staged(progress) => return Ok(progress),
     };
     let outcome = fetch(&plan.config, &plan.root).await;
     let (reply, response) = oneshot::channel();
     writer
         .send(AccountWork::Directory(Box::new(DirectoryWork::ApplyBackfill {
             generation,
-            plan: Box::new(plan),
+            plan,
             outcome,
             reply,
         })))
