@@ -417,12 +417,12 @@ impl GroupEngine<'_> {
             let parts =
                 Parts { mls: self.runtime.mls(), store, root: join::data_root(self.client)? };
             let mut events = Vec::new();
-            tracing::debug!(group_id = %host::b64(&id), "group maintenance turn");
+            tracing::debug!("group maintenance turn");
             let result =
                 super::apply::maintain(self.client, &parts, &id, now_ms, &mut events).await;
             self.events.borrow_mut().extend(events);
             if let Err(error) = result {
-                tracing::debug!(group_id = %host::b64(&id), %error, "group maintenance deferred");
+                tracing::debug!(%error, "group maintenance deferred");
             }
         }
         Ok(())

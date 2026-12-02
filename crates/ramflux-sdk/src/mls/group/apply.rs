@@ -883,6 +883,8 @@ async fn resubmit(
     {
         super::ban::ensure_upload(parts, group, &envelope.header, now_ms).await?;
     }
+    // `maintain` only reaches here with the host head equal to our applied state, so a queued
+    // commit that fails the gate is not in the log and can be discarded.
     match super::revocation::retry_gate(client, parts.store, &envelope.header)? {
         super::revocation::Retry::Go => {}
         super::revocation::Retry::Wait

@@ -183,15 +183,16 @@ fn in_scope(store: &Store, header: &EnvHeader) -> Result<bool, SdkError> {
 }
 
 /// A sibling-removal or own-device-join commit the host definitively refused can never succeed:
-/// discard its staged commit and outbox so the group's own posts are not held. Network and
-/// internal errors keep the outbox for the ordinary retry.
+/// discard its staged commit and outbox so the group's own posts are not held. Only the host's
+/// own refusal status decides: a timeout, an unreachable host or an unparsable reply may hide an
+/// accepted commit, so those keep the staged commit and the log resolves it on a later turn.
 pub(super) fn settle_refusal(
     parts: &Parts<'_>,
     group_id: &[u8; 32],
     error: &SdkError,
 ) -> Result<bool, SdkError> {
-    let SdkError::Mls { code, .. } = error else { return Ok(false) };
-    if matches!(*code, "internal" | "queued") {
+    let SdkError::Mls { detail, .. } = error else { return Ok(false) };
+    if !super::commit::definitive_refusal(detail) {
         return Ok(false);
     }
     let Some(out) = parts.store.outbox(group_id)? else { return Ok(false) };
@@ -372,6 +373,10 @@ pub(super) async fn turn(
     group: &mut GroupRow,
     now_ms: u64,
 ) -> Result<bool, SdkError> {
+    if require_not_revoked(client).is_err() {
+        // This device is itself revoked: it never removes anything and stays quiet.
+        return Ok(false);
+    }
     match remove(client, parts, group, now_ms).await {
         Ok(true) => Ok(true),
         Ok(false) => Ok(false),
