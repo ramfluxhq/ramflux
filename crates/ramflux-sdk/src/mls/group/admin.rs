@@ -379,6 +379,7 @@ pub(super) async fn remove_leaf(
     };
     let rotated = super::rotation::prepare(parts, group, now_ms)?;
     let mut header = blank_header(group, EnvKind::Commit, random_bytes()?);
+    header.bucket = (!group.admin).then_some(TokenBucket::Commit);
     header.removed = vec![Removal { p: target, ground }];
     header.join_pk_new = Some(rotated);
     let aad = header.aad_bytes();
