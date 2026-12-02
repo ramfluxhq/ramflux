@@ -285,7 +285,12 @@ message OwnGroupControl {
     OwnGroupReply reply = 2;
     // Private per-group KeyPackage exchange between current devices of one account.
     OwnGroupDeviceExchange device_exchange = 4;
+    OwnGroupReadThrough read_through = 5;
   }
+}
+message OwnGroupReadThrough {
+  bytes group_id = 1;
+  uint64 log_seq = 2;
 }
 enum OwnGroupDevicePhase {
   OWN_GROUP_DEVICE_PHASE_UNSPECIFIED = 0;

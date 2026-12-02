@@ -510,25 +510,9 @@ pub(crate) fn seal_commit(
     secrets: Option<&[TokenSecret; 4]>,
     request_nonce: [u8; 16],
 ) -> Result<SealedCommit, SdkError> {
-    let mut header = header_of(
-        group,
-        EnvKind::Commit,
-        random_bytes()?,
-        if group.admin {
-            EnvAuth::AdminSig([0; 64])
-        } else {
-            EnvAuth::CommitTokens(dummy_commits(group.te))
-        },
-        vec![added_p],
-        None,
-        None,
-        [[0u8; 16]; TAG_SLOTS],
-    );
+    let mut header = blank_commit_header(group, random_bytes()?);
+    header.added_p = vec![added_p];
     header.added_nonces = vec![request_nonce];
-    if group.admin {
-        // An admin-signed commit spends no token, so `EnvHeader::check` requires no bucket.
-        header.bucket = None;
-    }
     let admission = super::roster::admission(parts.store, &group.group_id, &added_p)?;
     let removed = if let Some((old, leaf, ground)) =
         super::roster::replacement(parts.store, group, &admission)?
@@ -943,6 +927,28 @@ fn dummy_token(te: u32, mark: u8) -> Token {
 
 pub(super) fn dummy_commits(te: u32) -> [Token; 4] {
     [dummy_token(te, 1), dummy_token(te, 2), dummy_token(te, 3), dummy_token(te, 4)]
+}
+
+pub(super) fn blank_commit_header(group: &GroupRow, post_id: [u8; 16]) -> EnvHeader {
+    let auth = if group.admin {
+        EnvAuth::AdminSig([0; 64])
+    } else {
+        EnvAuth::CommitTokens(dummy_commits(group.te))
+    };
+    let mut header = header_of(
+        group,
+        EnvKind::Commit,
+        post_id,
+        auth,
+        Vec::new(),
+        None,
+        None,
+        [[0; 16]; TAG_SLOTS],
+    );
+    // Policy preparation decodes this header before the final signature or
+    // tokens are bound. Keep the placeholder structurally valid at that point.
+    header.bucket = (!group.admin).then_some(TokenBucket::Commit);
+    header
 }
 
 fn header_of(
