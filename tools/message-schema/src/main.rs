@@ -167,21 +167,26 @@ fn generate(root: &Path, check: bool) -> Result<(), Box<dyn Error>> {
 // fields between its arms; its Message implementation lives in message/canonical.
 fn canonical_own_message_copy(source: &str) -> Result<String, Box<dyn Error>> {
     let mut ast = syn::parse_file(source)?;
-    let mut found = false;
+    let mut found = 0;
     for item in &mut ast.items {
         if let syn::Item::Struct(item) = item
-            && item.ident == "OwnMessageCopy"
+            && (item.ident == "OwnMessageCopy" || item.ident == "OwnGroupControl")
         {
             item.attrs.clear();
-            item.attrs.push(syn::parse_quote!(#[derive(Clone, PartialEq, Debug, Default)]));
+            if item.ident == "OwnGroupControl" {
+                item.attrs
+                    .push(syn::parse_quote!(#[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]));
+            } else {
+                item.attrs.push(syn::parse_quote!(#[derive(Clone, PartialEq, Debug, Default)]));
+            }
             for field in &mut item.fields {
                 field.attrs.retain(|attr| !attr.path().is_ident("prost"));
             }
-            found = true;
+            found += 1;
         }
     }
-    if !found {
-        return Err("OwnMessageCopy generator shape changed".into());
+    if found != 2 {
+        return Err("canonical own-message generator shape changed".into());
     }
     Ok(ast.into_token_stream().to_string())
 }

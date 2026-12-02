@@ -5,12 +5,9 @@
 #[allow(unused_imports)]
 use super::super::*;
 
-/// Account-private commands addressed to the designated group-owner device.
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
 pub struct OwnGroupControl {
-    #[prost(bytes = "vec", tag = "3")]
     pub delivery_nonce: ::prost::alloc::vec::Vec<u8>,
-    #[prost(oneof = "own_group_control::Packet", tags = "1, 2")]
     pub packet: ::core::option::Option<own_group_control::Packet>,
 }
 /// Nested message and enum types in `OwnGroupControl`.
@@ -21,6 +18,9 @@ pub mod own_group_control {
         Request(super::OwnGroupRequest),
         #[prost(message, tag = "2")]
         Reply(super::OwnGroupReply),
+        /// Private per-group KeyPackage exchange between current devices of one account.
+        #[prost(message, tag = "4")]
+        DeviceExchange(super::OwnGroupDeviceExchange),
     }
 }
 impl serde::Serialize for OwnGroupControl {
@@ -55,6 +55,9 @@ impl serde::Serialize for OwnGroupControl {
                 own_group_control::Packet::Reply(v) => {
                     struct_ser.serialize_field("reply", v)?;
                 }
+                own_group_control::Packet::DeviceExchange(v) => {
+                    struct_ser.serialize_field("deviceExchange", v)?;
+                }
             }
         }
         struct_ser.end()
@@ -66,12 +69,20 @@ impl<'de> serde::Deserialize<'de> for OwnGroupControl {
     where
         D: serde::Deserializer<'de>,
     {
-        const FIELDS: &[&str] = &["delivery_nonce", "deliveryNonce", "request", "reply"];
+        const FIELDS: &[&str] = &[
+            "delivery_nonce",
+            "deliveryNonce",
+            "request",
+            "reply",
+            "device_exchange",
+            "deviceExchange",
+        ];
         #[allow(clippy::enum_variant_names)]
         enum GeneratedField {
             DeliveryNonce,
             Request,
             Reply,
+            DeviceExchange,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -96,6 +107,9 @@ impl<'de> serde::Deserialize<'de> for OwnGroupControl {
                             "deliveryNonce" | "delivery_nonce" => Ok(GeneratedField::DeliveryNonce),
                             "request" => Ok(GeneratedField::Request),
                             "reply" => Ok(GeneratedField::Reply),
+                            "deviceExchange" | "device_exchange" => {
+                                Ok(GeneratedField::DeviceExchange)
+                            }
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -144,6 +158,14 @@ impl<'de> serde::Deserialize<'de> for OwnGroupControl {
                             packet__ = map_
                                 .next_value::<::std::option::Option<_>>()?
                                 .map(own_group_control::Packet::Reply);
+                        }
+                        GeneratedField::DeviceExchange => {
+                            if packet__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("deviceExchange"));
+                            }
+                            packet__ = map_
+                                .next_value::<::std::option::Option<_>>()?
+                                .map(own_group_control::Packet::DeviceExchange);
                         }
                     }
                 }

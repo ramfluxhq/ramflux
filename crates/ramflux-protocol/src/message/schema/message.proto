@@ -283,7 +283,29 @@ message OwnGroupControl {
   oneof packet {
     OwnGroupRequest request = 1;
     OwnGroupReply reply = 2;
+    // Private per-group KeyPackage exchange between current devices of one account.
+    OwnGroupDeviceExchange device_exchange = 4;
   }
+}
+enum OwnGroupDevicePhase {
+  OWN_GROUP_DEVICE_PHASE_UNSPECIFIED = 0;
+  OWN_GROUP_DEVICE_PHASE_OFFER = 1;
+  OWN_GROUP_DEVICE_PHASE_PREPARED = 2;
+  OWN_GROUP_DEVICE_PHASE_PROOF = 3;
+  OWN_GROUP_DEVICE_PHASE_SIGNED = 4;
+}
+message OwnGroupDeviceExchange {
+  bytes exchange_id = 1;
+  bytes group_id = 2;
+  string host_node = 3;
+  bytes join_pk = 4;
+  QualifiedDevice source = 5;
+  QualifiedDevice target = 6;
+  uint64 expires_at_ms = 7;
+  OwnGroupDevicePhase phase = 8;
+  bytes key_package = 9;
+  bytes roster = 10;
+  bytes join_request = 11;
 }
 message OwnGroupRequest {
   bytes group_id = 1;

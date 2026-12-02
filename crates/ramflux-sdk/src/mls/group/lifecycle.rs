@@ -50,6 +50,7 @@ fn schedule_device(
     }
     let store = Store::open(db.mls_kv());
     let mut jobs: Vec<DeviceJob> = store.read(DEVICE_JOBS, b"all")?.unwrap_or_default();
+    let mut backlog = 0usize;
     for id in store.index_ids()? {
         let Some(group) = store.group(&id)? else { continue };
         if !group.member || group.removed || group.dissolved_seq.is_some() {
@@ -60,12 +61,20 @@ fn schedule_device(
             job.replace |= replace;
         } else {
             if jobs.len() >= 1000 {
-                return Err(host::fail("rate_limited", "group device-add queue"));
+                if replace {
+                    return Err(host::fail("rate_limited", "group device replacement queue"));
+                }
+                backlog = backlog.saturating_add(1);
+                continue;
             }
             jobs.push(DeviceJob { group_id: id, device_id: device.to_owned(), replace });
         }
     }
-    store.write(DEVICE_JOBS, b"all", &jobs)
+    store.write(DEVICE_JOBS, b"all", &jobs)?;
+    if backlog > 0 {
+        tracing::warn!(backlog, "own-device group scheduling backlog");
+    }
+    Ok(())
 }
 
 static GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -170,6 +179,9 @@ pub(crate) async fn poll_account(
     let engine = GroupEngine::new(&account.client, runtime);
     let now = now_ms()?;
     engine.drain_owner_controls(now).await?;
+    if let Err(error) = engine.poll_device_exchanges(now).await {
+        super::device_exchange::warn_failure(&error, 0, now);
+    }
     let outcome = Box::pin(engine.poll(notices, foreground, now)).await;
     journal_events(&account.client, &engine.take_events())?;
     let media_due = std::mem::take(&mut *engine.media_due.borrow_mut());

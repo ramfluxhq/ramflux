@@ -865,3 +865,15 @@ AgentCreate	parent	7	7
 AgentMetadata	parent	9	7
 AgentRecord	parent	13	7
 AgentRecord	children	14	7
+OwnGroupControl	device_exchange	4	7
+OwnGroupDeviceExchange	exchange_id	1	7
+OwnGroupDeviceExchange	group_id	2	7
+OwnGroupDeviceExchange	host_node	3	7
+OwnGroupDeviceExchange	join_pk	4	7
+OwnGroupDeviceExchange	source	5	7
+OwnGroupDeviceExchange	target	6	7
+OwnGroupDeviceExchange	expires_at_ms	7	7
+OwnGroupDeviceExchange	phase	8	7
+OwnGroupDeviceExchange	key_package	9	7
+OwnGroupDeviceExchange	roster	10	7
+OwnGroupDeviceExchange	join_request	11	7

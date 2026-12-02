@@ -287,11 +287,16 @@ async fn resend(
     {
         return Ok(());
     }
+    let request =
+        ramflux_crypto::large_group::JoinRequest::decode(&row.submission).map_err(invalid)?;
+    // Own-device requests need the source leaf's fresh authorization and commit token.
+    // Only the durable device-exchange driver may submit or retry them.
+    if request.kind == ramflux_crypto::large_group::JoinKind::OwnDevice {
+        return Ok(());
+    }
     let mut pending = row.clone();
     pending.last_submit_ms = now;
     save(store, &pending)?;
-    let request =
-        ramflux_crypto::large_group::JoinRequest::decode(&row.submission).map_err(invalid)?;
     let root = join::data_root(client)?;
     let response = if request.kind.member_queue() {
         let Some(group) = store.group(&row.group_id)? else {
