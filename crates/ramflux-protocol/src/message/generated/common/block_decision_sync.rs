@@ -5,7 +5,7 @@
 #[allow(unused_imports)]
 use super::super::*;
 
-/// Block decisions replicated between the account's own devices (BLOCK-PERSIST-01).
+/// Block decisions replicated between the account's own devices (block-decision sync).
 /// Each decision is ordered by (counter, device_id): counter is a per-account Lamport value
 /// advanced to the maximum seen on apply; decided_at is informational only.
 #[derive(Clone, PartialEq, ::prost::Message)]

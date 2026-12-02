@@ -32,7 +32,7 @@ pub mod call_action {
         Failed(super::CallActionFailed),
         #[prost(message, tag = "11")]
         AnsweredElsewhere(super::CallActionAnsweredElsewhere),
-        /// Layer 6 (CALLS-VIDEO-V1).
+        /// Layer 6 (video calls).
         #[prost(message, tag = "14")]
         VideoTrack(super::CallActionVideoTrack),
         #[prost(message, tag = "15")]
