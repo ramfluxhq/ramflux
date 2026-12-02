@@ -196,6 +196,34 @@ impl RamfluxClient {
         Ok((id, entry))
     }
 
+    /// Hand the identical sealed DM bytes to another member device of the DM group.
+    pub(crate) async fn send_prepared_to_group_sibling(
+        &self,
+        engine: &mut impl GatewaySessionAccess,
+        mut message: GatewayDirectMessage,
+    ) -> Result<GatewayInboxEntry, SdkError> {
+        self.require_native_pair_device_not_revoked()?;
+        let prepared = self.prepared_for_group_sibling(&mut message)?;
+        let mut sealed = self.account_db()?.write_transaction(|| {
+            self.seal_routed_for_group_sibling(
+                &engine.config().device_id,
+                &message,
+                &prepared.wire,
+            )
+        })?;
+        // The original seal owns the sender evidence; a handoff never replaces it.
+        sealed.authored_inner = None;
+        let envelope =
+            gateway_envelope_from_sealed(self, &engine.sealing_config()?, &mut message, sealed, None)?;
+        crate::client::recipient_home::submit_addressed(
+            self,
+            engine,
+            envelope,
+            message.recipient_principal_commitment.as_deref(),
+        )
+        .await
+    }
+
     pub(crate) async fn send_plaintext_direct_message_without_franking(
         &self,
         engine: &mut impl GatewaySessionAccess,

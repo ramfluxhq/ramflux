@@ -330,6 +330,37 @@ impl RamfluxClient {
         })
     }
 
+    /// The operation the peer send already prepared, for a transport-only handoff to another
+    /// member device of the same DM group. Never allocates: a missing operation is refused.
+    pub(crate) fn prepared_for_group_sibling(
+        &self,
+        message: &mut GatewayDirectMessage,
+    ) -> Result<PreparedMessage, SdkError> {
+        let own = self.owned_device_identity()?;
+        if message.sender_id != own.device_id() {
+            return Err(refused("sender differs from the local device"));
+        }
+        let (operation, transport) = self.authored_operation_keys(message, &own)?;
+        let db = self.account_db()?;
+        let id = db
+            .load_actor_state::<String>(&operation)?
+            .ok_or_else(|| refused("sibling handoff needs the prepared operation"))?;
+        let mut prepared = db
+            .load_actor_state::<PreparedMessage>(&format!("message-send/prepared/{id}"))?
+            .ok_or_else(|| refused("operation content was retired"))?;
+        let (identity, content) = Self::decode_generated_inner(&prepared.exact)?;
+        if identity.conversation_id != message.conversation_id {
+            return Err(refused("sibling handoff conversation differs"));
+        }
+        message.message_id.clone_from(&id);
+        message.created_at = prepared.created_at;
+        message.ttl = prepared.ttl;
+        db.write_transaction(|| {
+            self.reuse_authored_transport(message, &mut prepared, &transport, &content)
+        })?;
+        Ok(prepared)
+    }
+
     fn persist_authored_prepared(
         &self,
         operation: &str,

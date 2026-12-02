@@ -400,7 +400,98 @@ async fn send_direct(
         let outcome = Box::pin(super::message::submit_conversation_message(account, body)).await;
         deliveries.push(delivery(&device.device_id, outcome));
     }
+    hand_off_to_group_siblings(account, intent, send, &root, &deliveries).await?;
     Ok(deliveries)
+}
+
+/// The identical sealed DM bytes also go to the sender's other devices that are active members
+/// of this DM group. This is a transport act of the one authored operation: the delivery state
+/// stays decided by the peer targets, a failed sibling is only logged and retried with the send.
+async fn hand_off_to_group_siblings(
+    account: &mut LocalBusAccountState,
+    intent: &Intent,
+    send: &DirectSend<'_>,
+    peer_root: &str,
+    deliveries: &[Value],
+) -> Result<(), SdkError> {
+    if !deliveries.iter().all(|row| row.get("state") == Some(&json!("submitted"))) {
+        return Ok(());
+    }
+    let own = account.client.own_account_anchor()?;
+    let siblings = own_sibling_targets(account, send, &intent.conversation_id, peer_root).await?;
+    for device in siblings {
+        let envelope = ramflux_crypto::blake3_256_base64url(
+            "ramflux.conversation.envelope.v1",
+            &ramflux_protocol::canonical_json_bytes(&(send.message, &own, &device.device_id))?,
+        );
+        let body: LocalBusMessageSubmitRequest = serde_json::from_value(json!({
+            "conversation_id":intent.conversation_id,"message_id":send.message,"envelope_id":envelope,
+            "source_principal_id":send.principal,"sender_id":send.sender,"recipient_device_id":device.device_id,
+            "recipient_principal_commitment":own,"target_delivery_id":device.target_delivery_id,
+            "content":send.content,
+            "encrypted_body_base64":"","created_at":now_unix_timestamp(),
+            "ttl":account.client.content_ttl()?}))?;
+        let message = body.into_gateway_message_with_body(Vec::new());
+        let mut engine = account.session_client().await?;
+        let result = account.client.send_prepared_to_group_sibling(&mut engine, message).await;
+        account.apply_session_metadata(engine);
+        match result {
+            Ok(_) => tracing::debug!(target = %device.device_id, "DM handed to group sibling"),
+            Err(error) => {
+                tracing::warn!(%error, target = %device.device_id, "DM sibling handoff deferred");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The sender's other active devices that are non-revoked members of this DM's MLS group.
+async fn own_sibling_targets(
+    account: &mut LocalBusAccountState,
+    send: &DirectSend<'_>,
+    conversation: &str,
+    peer_root: &str,
+) -> Result<Vec<crate::prekey::SdkDeviceManifestEntry>, SdkError> {
+    let own = account.client.own_account_anchor()?;
+    let engine = account.session_client().await?;
+    let manifest = account
+        .client
+        .cache_verified_device_manifest(engine.config(), &own, "conversation_own")
+        .await;
+    account.apply_session_metadata(engine);
+    let manifest = manifest?;
+    let Some(members) = dm_group_members(&account.client, conversation, peer_root)? else {
+        return Ok(Vec::new());
+    };
+    Ok(manifest
+        .devices
+        .into_iter()
+        .filter(|device| device.device_id != send.sender)
+        .filter(|device| {
+            members.iter().any(|member| {
+                !member.revoked
+                    && member.root_commitment.as_deref() == Some(own.as_str())
+                    && member.device_id.as_deref() == Some(device.device_id.as_str())
+            })
+        })
+        .collect())
+}
+
+fn dm_group_members(
+    client: &RamfluxClient,
+    conversation: &str,
+    peer_root: &str,
+) -> Result<Option<Vec<ramflux_mls::MemberSummary>>, SdkError> {
+    let runtime = crate::mls::MlsRuntime::open_for(client, &[peer_root])?;
+    let Some(state) =
+        crate::mls::order::ConvStore::new(runtime.mls().kv()).get(conversation.as_bytes())?
+    else {
+        return Ok(None);
+    };
+    if state.removed {
+        return Ok(None);
+    }
+    Ok(Some(runtime.mls().status(&state.group_id)?.members))
 }
 
 fn delivery(target: &str, result: Result<LocalBusDispatchResult, SdkError>) -> Value {

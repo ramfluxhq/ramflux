@@ -428,6 +428,24 @@ impl RamfluxClient {
         })
     }
 
+    /// Transport-only handoff of an already authored DM to another member device of the same
+    /// DM group: the original seal bytes are reused (`own_copy` channel), no authority gate or
+    /// self-group step runs because nothing new is authored.
+    pub(crate) fn seal_routed_for_group_sibling(
+        &self,
+        local_device: &str,
+        message: &GatewayDirectMessage,
+        body: &[u8],
+    ) -> Result<SealedRouted, SdkError> {
+        let recipient = Self::qualified_recipient(message)?;
+        self.seal_routed_with_route(
+            message,
+            body,
+            Route::direct(),
+            SealPair { local: local_device, remote: &recipient },
+        )
+    }
+
     pub(crate) async fn seal_routed_as(
         &self,
         engine: &mut impl GatewaySessionAccess,
