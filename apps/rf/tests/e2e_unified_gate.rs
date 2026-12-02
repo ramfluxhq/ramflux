@@ -283,7 +283,19 @@ fn unified_tampered_commitment_never_reaches_the_reader_after_restart() -> e2e::
     let (socket, root) = crash_daemon(bob_d)?;
     let envelope = unique("tampered-binding");
     let secret = "tampered binding must never appear";
-    dm_send(&alice_d, &alice, &bob, &conversation, &envelope, secret)?;
+    let submitted = dm_send(&alice_d, &alice, &bob, &conversation, &envelope, secret)?;
+    let sequence = submitted["inbox_seq"]
+        .as_u64()
+        .filter(|sequence| *sequence != 0)
+        .ok_or("test: tampered submit has no recipient inbox coordinate")?;
+    let settled = |value: &Value| {
+        let receive = &value["networking_snapshot"]["receive"];
+        value["networking"] == "live"
+            && receive["committed_cursor"].as_u64().is_some_and(|cursor| cursor >= sequence)
+            && receive["held_entries"].as_u64() == Some(0)
+            && receive["ack_intents_pending"].as_u64() == Some(0)
+            && receive["catch_ups_total"].as_u64().is_some_and(|passes| passes > 0)
+    };
     let marker = stack.root.join("binding-injection.marker");
     let marker_text = marker.to_str().ok_or("marker path")?;
     let env = [
@@ -293,16 +305,19 @@ fn unified_tampered_commitment_never_reaches_the_reader_after_restart() -> e2e::
     ];
     let bob_d = e2e::spawn_daemon_with_env(socket, root, &env)?;
     unlock_account_with_timeout(&bob_d, &bob, Duration::from_secs(10))?;
-    e2e::wait_json(&bob_d, &["account", "status", "--account", &bob.id], |_| marker.exists())?;
-    eprintln!("unified gate: first binding mutation observed");
+    e2e::wait_json(&bob_d, &["account", "status", "--account", &bob.id], |value| {
+        marker.exists() && settled(value)
+    })?;
+    eprintln!("unified gate: binding mutation rejected and durably settled");
     assert_tampered_absent(&bob_d, &bob, &conversation, &calibration, secret)?;
     let (socket, root) = crash_daemon(bob_d)?;
     std::fs::remove_file(&marker)?;
     let bob_d = e2e::spawn_daemon_with_env(socket, root, &env)?;
     unlock_account_with_timeout(&bob_d, &bob, Duration::from_secs(10))?;
-    // The bad entry must be retried from durable state, never converted into a visible row.
-    e2e::wait_json(&bob_d, &["account", "status", "--account", &bob.id], |_| marker.exists())?;
-    eprintln!("unified gate: binding mutation retried after restart");
+    // Invalid signed wire data is terminal. Its durable rejection must survive restart,
+    // without retrying the entry or converting it into a visible row.
+    e2e::wait_json(&bob_d, &["account", "status", "--account", &bob.id], settled)?;
+    assert!(!marker.exists(), "a durably rejected envelope must not be applied again on restart");
     assert_tampered_absent(&bob_d, &bob, &conversation, &calibration, secret)?;
     Ok(())
 }
