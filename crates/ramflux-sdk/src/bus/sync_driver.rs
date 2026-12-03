@@ -196,10 +196,6 @@ pub(crate) fn prepare_receive(
     account: &LocalBusAccountState,
     generation: u64,
 ) -> Result<super::connection_manager::ReceivePlan, SdkError> {
-    // History maintenance never blocks receiving.
-    if let Err(error) = account.client.maintain_generated_history() {
-        tracing::warn!(%error, "history maintenance failed; receiving continues");
-    }
     account.client.prune_surface_resync_state()?;
     let db = account.client.account_db()?;
     let target = account.target_delivery_id.as_str();

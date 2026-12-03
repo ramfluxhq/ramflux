@@ -431,11 +431,3 @@ CallVideoSelection	receive_enabled	7	CallVideoSelection.receive_enabled	bool
 CallActionVideoTrack	revision	1	CallActionVideoTrack.revision	uint64
 CallActionVideoTrack	enabled	2	CallActionVideoTrack.enabled	bool
 CallActionVideoTrack	max_rung	3	CallActionVideoTrack.max_rung	uint32
-HistoryPageAck	transfer_id	1	HistoryPageAck.transfer_id	bytes
-HistoryPageAck	page	2	HistoryPageAck.page	uint64
-HistoryPageAck	page_digest	3	HistoryPageAck.page_digest	bytes
-HistoryPageAck	item_count	4	HistoryPageAck.item_count	uint32
-HistoryPageAck	refused_items	5	HistoryPageAck.refused_items	uint32
-HistoryPageAck	refused	6	HistoryPageAck.refused	bool
-HistoryPageAck	refused_prefix_items	7	HistoryPageAck.refused_prefix_items	uint64
-HistoryPageAck	contiguous	8	HistoryPageAck.contiguous	bool
