@@ -233,7 +233,7 @@ impl RamfluxClient {
             .map_err(|_| refused("history page exact-item digest mismatch"))?;
         let key = format!("routed/history-transfer/{}", source.storage_key());
         let mut state = self.account_db()?.load_actor_state::<Transfer>(&key)?.unwrap_or_default();
-        state.advance(&page, crate::time::now_unix_timestamp(), entry.inbox_seq.unwrap_or(0))?;
+        state.advance(&page, crate::time::now_unix_timestamp(), entry.inbox_seq)?;
         Ok(page)
     }
 
@@ -261,7 +261,7 @@ impl RamfluxClient {
         let unready = std::cell::Cell::new(false);
         let outcome = db.write_transaction(|| {
             let mut state = db.load_actor_state::<Transfer>(&key)?.unwrap_or_default();
-            let seq = entry.inbox_seq.unwrap_or(0);
+            let seq = entry.inbox_seq;
             if !state.advance(&page, crate::time::now_unix_timestamp(), seq)? {
                 return Ok(());
             }
@@ -366,8 +366,8 @@ mod tests {
     }
 
     #[test]
-    fn history_retired_transfer_fences_evict_the_oldest_at_capacity_and_replacements_wait_for_quiet() -> Result<(), SdkError>
-    {
+    fn history_retired_transfer_fences_evict_the_oldest_at_capacity_and_replacements_wait_for_quiet()
+    -> Result<(), SdkError> {
         let first = g::HistoryPage {
             transfer_id: vec![1; 32],
             previous_page_digest: vec![0; 32],
@@ -440,10 +440,16 @@ mod tests {
             page_digest: vec![4; 32],
             ..second.clone()
         };
-        assert!(state.advance(&third, 186, 1_000)?, "delayed continuation retains the active chain");
+        assert!(
+            state.advance(&third, 186, 1_000)?,
+            "delayed continuation retains the active chain"
+        );
         first.transfer_id[0] ^= 1;
         assert!(state.advance(&first, 246, 1_000)?);
-        assert!(state.advance(&second, 247, 1_000).is_err(), "retired id cannot replace the new chain");
+        assert!(
+            state.advance(&second, 247, 1_000).is_err(),
+            "retired id cannot replace the new chain"
+        );
         Ok(())
     }
 }
