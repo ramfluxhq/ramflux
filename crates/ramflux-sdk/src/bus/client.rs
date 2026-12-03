@@ -664,7 +664,10 @@ mod stream_tests {
                     serde_json::json!({}),
                 )
             };
-            assert!(route_received(frame, &mut tx, &pending, &connected, &mut last));
+            assert!(
+                route_received(frame, &mut tx, &pending, &connected, &mut last),
+                "queued events must leave the reply reader running"
+            );
         }
         let frame = LocalBusFrame {
             kind: LocalBusFrameKind::Event,
@@ -677,7 +680,10 @@ mod stream_tests {
                 serde_json::json!({}),
             )
         };
-        assert!(route_received(frame, &mut tx, &pending, &connected, &mut last));
+        assert!(
+            route_received(frame, &mut tx, &pending, &connected, &mut last),
+            "event routing must leave the reply reader running"
+        );
         assert!(connected.load(Ordering::Acquire), "event lag must preserve the reply path");
         assert_eq!(rx.try_recv().map_err(|_| closed())?.seq, Some(10));
         assert_eq!(rx.try_recv().map_err(|_| closed())?.seq, Some(40));
@@ -716,7 +722,10 @@ mod transient_tests {
         frame.kind = LocalBusFrameKind::Event;
         frame.seq = Some(0);
         for _ in 0..4 {
-            assert!(route_received(frame.clone(), &mut tx, &pending, &connected, &mut last));
+            assert!(
+                route_received(frame.clone(), &mut tx, &pending, &connected, &mut last),
+                "transient overflow must leave the reply reader running"
+            );
         }
         assert_eq!(last, 40, "transient event changed the durable cursor");
         assert!(connected.load(Ordering::Acquire));
@@ -728,7 +737,10 @@ mod transient_tests {
         assert!(rx.try_recv().is_err());
         frame.method = "message.received".into();
         frame.seq = Some(90);
-        assert!(route_received(frame, &mut tx, &pending, &connected, &mut last));
+        assert!(
+            route_received(frame, &mut tx, &pending, &connected, &mut last),
+            "event routing must leave the reply reader running"
+        );
         assert_eq!(last, 90);
         assert_eq!(rx.try_recv().map_err(|_| closed())?.seq, Some(90));
         Ok(())
