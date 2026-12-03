@@ -528,6 +528,7 @@ impl Cx<'_> {
         if self.tx.get(LgTable::Pset, &key(gid, &[p]))?.is_none() {
             head.pset_count = head.pset_count.saturating_add(1);
             xor_into(&mut head.p_set_hash, p);
+            self.tomb_clear(gid, p)?;
         }
         Ok(self.tx.put(LgTable::Pset, &key(gid, &[p]), &row.encode())?)
     }

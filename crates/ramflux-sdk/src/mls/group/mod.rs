@@ -34,14 +34,15 @@ pub(crate) use own_control::{receive_own_control, validate_own_control};
 mod policy_snapshot;
 mod post;
 mod presentation;
-mod revocation;
 mod read_sync;
+mod revocation;
 pub(super) mod roster;
 mod rotation;
 mod routes;
 pub(crate) mod session;
 mod store;
 mod tokens;
+mod unconfirmed;
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -288,7 +289,7 @@ impl<'a> GroupEngine<'a> {
         let result = match apply::apply(&parts, group_id, now_ms).await {
             Ok(events) => {
                 if let Some(group) = store.group(group_id)?
-                    && group.dissolved_seq.is_some()
+                    && (group.dissolved_seq.is_some() || group.removed)
                 {
                     routes::cleanup_closed(&parts, &group).await;
                 }
