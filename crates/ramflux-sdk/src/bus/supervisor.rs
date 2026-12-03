@@ -701,6 +701,17 @@ impl Supervisor {
         if let Some(status) = self.locked_native_status(&request, &id).await? {
             return Ok(status);
         }
+        if actor.is_none()
+            && request.method == "account.sign_out"
+            && crate::custody::account_exists(&self.config.data_root, &id)?
+        {
+            crate::mls::group::mark_forget_open_grants(&self.config.data_root, &id);
+            self.clear_device_wrap(&id).await?;
+            self.announce_settled_session(&request.method, &id, false, true);
+            return Ok(reply(serde_json::json!({
+                "local_account_id": id, "locked": true, "signed_out": true,
+            })));
+        }
         let creating = opens_account(&request.method);
         let creating_pairing = super::pairing::creates_recipient(&self.config, &request)?;
         self.require_restore_ready(&id, creating)?;

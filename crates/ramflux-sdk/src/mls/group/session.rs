@@ -444,9 +444,7 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<GatewayClientFrame, SdkError>>,
 {
-    if take_forget_marker(root, store.session_owner()?) {
-        forget_all_grants(store)?;
-    }
+    super::grant_forget::apply(root, store)?;
     if let Some(grant) = store.open_grant(group)? {
         let same_leaf = store.group(group)?.is_some_and(|row| row.owner_p == grant.leaf);
         if same_leaf {
@@ -620,31 +618,6 @@ pub(super) async fn close_departed(root: &Path, store: &Store) -> Result<(), Sdk
         }
     }
     Ok(())
-}
-
-fn forget_marker_path(root: &Path, account: &str) -> Result<std::path::PathBuf, SdkError> {
-    crate::custody::valid_id(account)?;
-    Ok(root.join("group_open_forget").join(account))
-}
-
-/// Empty, owner-only marker file: "drop every group Open proof of this account at its next use".
-pub(super) fn write_forget_marker(root: &Path, account: &str) -> Result<(), SdkError> {
-    let path = forget_marker_path(root, account)?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(path)?;
-    Ok(())
-}
-
-/// Consumes the marker; true when it was there. Runs before any group session of the account
-/// opens, so no stale proof is ever presented after a sign-out.
-fn take_forget_marker(root: &Path, account: &str) -> bool {
-    forget_marker_path(root, account).is_ok_and(|path| std::fs::remove_file(path).is_ok())
 }
 
 /// Discard every local bearer proof of this account (device revocation, sign-out).

@@ -4,7 +4,7 @@
 //! Bounded, process-local continuations of anonymous member sessions. The lookup
 //! is a digest of the existing bearer proof, never a member or source identity.
 //!
-//! A grant ends at the first of: six hours after creation, fifteen minutes after its last
+//! A grant ends at the first of: 5.4 to six hours after creation, fifteen minutes after its last
 //! transport detached, or a re-attach after the group's token epoch moved: a detached grant never
 //! survives a roll (no grace, a missing status counts as moved). A session that stays attached
 //! is not closed by a roll. Caps per source, per group and in total evict the oldest detached
@@ -22,8 +22,16 @@ use tokio::time::Instant;
 
 use crate::group_direct::State;
 
-/// A session must obtain another blind grant at least every six hours.
-pub(crate) const GRANT_LIFETIME: Duration = Duration::from_hours(6);
+/// Jitter only shortens the six-hour privacy bound, by at most ten percent.
+const GRANT_LIFETIME: Duration = Duration::from_hours(6);
+
+fn grant_lifetime(key: &Key) -> Duration {
+    let spread = u64::from(u16::from_be_bytes([
+        key.first().copied().unwrap_or(0),
+        key.get(1).copied().unwrap_or(0),
+    ]));
+    GRANT_LIFETIME - Duration::from_secs(spread % (GRANT_LIFETIME.as_secs() / 10 + 1))
+}
 /// A grant whose transport is gone is dropped after this idle time.
 const DETACHED_IDLE: Duration = Duration::from_mins(15);
 const GRANTS_MAX: usize = 65_536;
@@ -240,7 +248,7 @@ impl Registry {
             token_te,
             state: AsyncMutex::new(None),
             attached: watch::channel(0).0,
-            expires: now + GRANT_LIFETIME,
+            expires: now + grant_lifetime(&key),
         });
         inner.entries.insert(key, Entry::Pending(Arc::downgrade(&grant)));
         grant

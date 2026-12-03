@@ -20,6 +20,7 @@ mod display;
 pub(crate) use device::debug_dispatch;
 mod election;
 mod events;
+mod grant_forget;
 mod host;
 mod inspection;
 mod join;
@@ -68,10 +69,12 @@ pub(crate) fn forget_open_grants(client: &RamfluxClient) -> Result<(), SdkError>
 /// small non-secret marker outside the account store records that they must be dropped. The next
 /// group open of that account consumes it. Best effort: sign-out never fails because of it.
 pub(crate) fn mark_forget_open_grants(root: &std::path::Path, account: &str) {
-    if let Err(error) = session::write_forget_marker(root, account) {
+    if let Err(error) = grant_forget::write(root, account) {
         tracing::debug!(%error, "group proof marker not written");
     }
 }
+
+pub(crate) use grant_forget::remove as remove_forget_open_grants;
 pub(crate) use json_out::MediaPolicy;
 pub(crate) use lifecycle::{Background, journal_events, load_event, poll_account};
 

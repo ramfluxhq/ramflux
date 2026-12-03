@@ -175,6 +175,14 @@ pub(crate) async fn poll_account(
     notices: Vec<[u8; 32]>,
     foreground: bool,
 ) -> Result<(), SdkError> {
+    super::pacing::background(poll_background(account, notices, foreground)).await
+}
+
+async fn poll_background(
+    account: &mut LocalBusAccountState,
+    notices: Vec<[u8; 32]>,
+    foreground: bool,
+) -> Result<(), SdkError> {
     if let Err(error) = super::revocation::require_not_revoked(&account.client) {
         let db = account.client.account_db()?;
         session::close(&join::data_root(&account.client)?, &db.local_account_id).await;
@@ -189,7 +197,7 @@ pub(crate) async fn poll_account(
     if let Err(error) = engine.poll_device_exchanges(now).await {
         super::device_exchange::warn_failure(&error, 0, now);
     }
-    let outcome = Box::pin(super::pacing::background(engine.poll(notices, foreground, now))).await;
+    let outcome = Box::pin(engine.poll(notices, foreground, now)).await;
     journal_events(&account.client, &engine.take_events())?;
     let media_due = std::mem::take(&mut *engine.media_due.borrow_mut());
     for group in media_due {
