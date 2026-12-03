@@ -83,6 +83,8 @@ pub(super) fn selected_authority(
     expected.networking_reason.clone_from(&current.networking_reason);
     expected.networking_node.clone_from(&current.networking_node);
     expected.capacity_retry_at = current.capacity_retry_at;
+    // Session evidence is written when the replacement goes live; it grants no authority.
+    expected.last_registration_hash.clone_from(&current.last_registration_hash);
     if snapshot(&expected)? != snapshot(&current)? {
         return Err(invalid());
     }

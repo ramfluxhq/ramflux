@@ -178,6 +178,7 @@ async fn case() -> Case {
         network_wait: Duration::from_secs(5),
         ..RuntimeTimeouts::held_for_test()
     };
+    let readiness_window = limits.network_wait * 2;
     let actor =
         Box::pin(NativeActor::start(client, config, b"native budget fixture".to_vec(), limits))
             .await?;
@@ -187,7 +188,8 @@ async fn case() -> Case {
     while connection.test_live_waiters() == 0 {
         tokio::task::yield_now().await;
     }
-    tokio::time::advance(Duration::from_secs(5)).await;
+    // The readiness window is two network waits: one attempt plus one bounded reconnect retry.
+    tokio::time::advance(readiness_window).await;
     let error = first.await?.err().ok_or("pre-admission contact request succeeded")?;
     assert_eq!(crate::bus::io::local_bus_error_code(&error), "NetworkingPending");
     assert!(matches!(

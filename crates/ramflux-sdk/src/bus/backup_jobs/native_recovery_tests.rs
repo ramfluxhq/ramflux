@@ -195,9 +195,7 @@ async fn native_fresh_restore_requires_phrase_recovery_and_exact_ack_before_live
                     vault.clone()
                 )
                 .await,
-                Err(SdkError::CustodyNetwork(
-                    CustodyRefusal::InvalidInput | CustodyRefusal::PersistenceUnavailable
-                ))
+                Err(SdkError::CustodyNetwork(CustodyRefusal::BindingRefused))
             ));
             let accepted_hash = ramflux_protocol::custody::object_hash(live.account().record())?;
             let accepted_anchor = live.account().record().body.account_anchor.clone();
