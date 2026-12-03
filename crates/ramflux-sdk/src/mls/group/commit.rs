@@ -142,12 +142,17 @@ pub(crate) async fn open_frame(
             );
         }
     }
-    store.put_group_progress(&row)?;
-    Ok(GatewayClientFrame::GroupOpen {
-        group_id: b64(&row.group_id),
+    let grant = super::store::OpenGrant {
+        leaf: row.owner_p,
         open_token: b64(&token.to_bytes()),
         nonce: b64(&nonce),
-    })
+    };
+    store.project(|pending| {
+        pending.put_group_progress(&row)?;
+        pending.put_open_grant(&row.group_id, &grant)
+    })?;
+    tracing::debug!(group_id = %b64(&row.group_id), open_spent = row.open_spent, "group open measurement counter");
+    Ok(grant.frame(&row.group_id))
 }
 
 #[allow(clippy::similar_names)]

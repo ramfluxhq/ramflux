@@ -18,6 +18,7 @@ const HISTORY: &str = "rf/lg/history";
 const PENDING: &str = "rf/lg/pending";
 const JOIN_SK: &str = "rf/lg/join_sk";
 const TOKENS: &str = "rf/lg/tokens";
+const OPEN_GRANT: &str = "rf/lg/open_grant";
 const PRIVACY_U: &str = "rf/lg/privacy_u";
 pub(crate) const INDEX: &str = "rf/lg/index";
 pub(crate) const ROSTER: &str = "rf/lg/roster";
@@ -253,6 +254,23 @@ pub(crate) struct LocalRoute {
 pub(crate) struct FanStamp {
     pub last_post_ms: u64,
     pub pending: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct OpenGrant {
+    pub leaf: [u8; 32],
+    pub open_token: String,
+    pub nonce: String,
+}
+
+impl OpenGrant {
+    pub(super) fn frame(&self, group: &[u8; 32]) -> crate::gateway::GatewayClientFrame {
+        crate::gateway::GatewayClientFrame::GroupOpen {
+            group_id: super::host::b64(group),
+            open_token: self.open_token.clone(),
+            nonce: self.nonce.clone(),
+        }
+    }
 }
 
 pub(crate) struct Store {
@@ -498,6 +516,22 @@ impl Store {
 
     pub(crate) fn put_wallet(&self, group: &[u8; 32], wallet: &Wallet) -> Result<(), SdkError> {
         self.write(TOKENS, group, wallet)
+    }
+
+    pub(super) fn open_grant(&self, group: &[u8; 32]) -> Result<Option<OpenGrant>, SdkError> {
+        self.read(OPEN_GRANT, group)
+    }
+
+    pub(super) fn put_open_grant(
+        &self,
+        group: &[u8; 32],
+        grant: &OpenGrant,
+    ) -> Result<(), SdkError> {
+        self.write(OPEN_GRANT, group, grant)
+    }
+
+    pub(super) fn forget_open_grant(&self, group: &[u8; 32]) -> Result<(), SdkError> {
+        self.remove(OPEN_GRANT, group)
     }
 
     pub(crate) fn privacy(&self, group: &[u8; 32]) -> Result<PrivacyU, SdkError> {

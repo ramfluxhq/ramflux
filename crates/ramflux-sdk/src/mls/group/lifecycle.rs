@@ -398,8 +398,10 @@ impl GroupEngine<'_> {
         // but only on groups whose replay cursor was already at the head before this turn.
         // A client that keeps issuing group commands makes every turn a foreground turn, so
         // gating on `!foreground` would starve admission while the UI is in use.
+        session::close_departed(&join::data_root(self.client)?, store).await?;
         self.maintain_caught_up(store, caught_up_before, now_ms).await?;
         super::leave::poll(self, store, now_ms).await?;
+        session::close_departed(&join::data_root(self.client)?, store).await?;
         Ok(())
     }
     async fn maintain_caught_up(

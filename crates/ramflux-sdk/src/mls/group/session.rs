@@ -32,6 +32,10 @@ async fn open(
     first: GatewayClientFrame,
     member: bool,
 ) -> Result<GroupSocket, SdkError> {
+    establish(connect(endpoint, data_root).await?, &first, member).await
+}
+
+async fn connect(endpoint: &str, data_root: &Path) -> Result<GroupSocket, SdkError> {
     let record = crate::node::fetch_client_record(endpoint).await?;
     let profile = crate::node::NodeProfile::from_record(record, 0);
     let quic = profile
@@ -64,17 +68,24 @@ async fn open(
     )
     .await
     .map_err(group_connect_error)?;
-    let mut stream: Box<dyn ramflux_transport::GatewaySessionTransport + Send> =
+    let stream: Box<dyn ramflux_transport::GatewaySessionTransport + Send> =
         Box::new(transport.open_bidi_stream().await?);
-    crate::gateway::engine::write_gateway_client_frame(&mut *stream, &first).await?;
+    Ok(GroupSocket { _transport: transport, stream, seq: 0, last_log_seq: None })
+}
+
+async fn establish(
+    mut socket: GroupSocket,
+    first: &GatewayClientFrame,
+    member: bool,
+) -> Result<GroupSocket, SdkError> {
+    crate::gateway::engine::write_gateway_client_frame(&mut *socket.stream, first).await?;
     let opened =
-        tokio::time::timeout(std::time::Duration::from_secs(60), read_opened(&mut *stream))
+        tokio::time::timeout(std::time::Duration::from_secs(60), read_opened(&mut *socket.stream))
             .await
             .map_err(|_| fail("host_unreachable", "group open timed out"))??;
     if opened != "ok" {
         return Err(fail(status_code(&opened), opened));
     }
-    let mut socket = GroupSocket { _transport: transport, stream, seq: 0, last_log_seq: None };
     if member {
         let reply = socket.call("subscribe", &[]).await?;
         if reply.status != "ok" {
@@ -283,8 +294,7 @@ where
     }
     let started = std::time::Instant::now();
     tracing::debug!("group session reopen begin");
-    let first = open_frame().await?;
-    let mut fresh = open(endpoint, data_root, first, true).await?;
+    let mut fresh = member_socket(endpoint, data_root, owner, &group_id, open_frame).await?;
     tracing::debug!(
         elapsed_ms = started.elapsed().as_millis(),
         "group session reopened and subscribed"
@@ -294,6 +304,38 @@ where
         *socket = Some(fresh);
     }
     result
+}
+
+/// A transport error retains the exact proof. Only an explicit host refusal of
+/// an already redeemed/retired proof permits one newly issued token.
+async fn member_socket<F, Fut>(
+    endpoint: &str,
+    root: &Path,
+    store: &Store,
+    group: &[u8; 32],
+    issue: F,
+) -> Result<GroupSocket, SdkError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<GatewayClientFrame, SdkError>>,
+{
+    if let Some(grant) = store.open_grant(group)? {
+        let same_leaf = store.group(group)?.is_some_and(|row| row.owner_p == grant.leaf);
+        if same_leaf {
+            match open(endpoint, root, grant.frame(group), true).await {
+                Ok(socket) => return Ok(socket),
+                Err(SdkError::Mls { detail, .. })
+                    if matches!(detail.as_str(), "token_spent" | "token_epoch_stale") => {}
+                Err(error) => return Err(error),
+            }
+        }
+        store.forget_open_grant(group)?;
+    }
+    // Do not debit the wallet before a failed connection. Once taken, the proof
+    // is durable and reused even if its acknowledgement or subscription is lost.
+    let socket = connect(endpoint, root).await?;
+    let first = issue().await?;
+    establish(socket, &first, true).await
 }
 
 pub(crate) async fn ident_call(
@@ -407,4 +449,24 @@ pub(crate) async fn close(root: &Path, account: &str) {
     for socket in sockets {
         socket.acquire().await.take();
     }
+}
+
+/// A departed leaf must close its transport and discard its local bearer proof.
+pub(super) async fn close_departed(root: &Path, store: &Store) -> Result<(), SdkError> {
+    let account = store.session_owner()?;
+    for (group, _) in account_slots(root, account).await {
+        if store
+            .group(&group)?
+            .is_some_and(|row| !row.member || row.removed || row.dissolved_seq.is_some())
+        {
+            let key = (root.to_path_buf(), account.to_owned(), group);
+            let slot = HELD.lock().await.remove(&key);
+            if let Some(slot) = slot {
+                slot.acquire().await.take();
+                tracing::debug!(group_id = %b64(&group), "group departed socket closed");
+            }
+            store.forget_open_grant(&group)?;
+        }
+    }
+    Ok(())
 }

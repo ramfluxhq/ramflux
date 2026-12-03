@@ -7,7 +7,7 @@
 //! authorisation of the DM frames (`mls_dm.rs`) is never called here.
 //!
 //! The gateway keeps only the session kind, the group, the 32 MiB upload reservation and a
-//! subscription in this task's memory, plus the per-source counters of `group_gate`. Calls to
+//! subscription in process-local memory, plus the per-source counters of `group_gate`. Calls to
 //! the router carry the kind, the group and the op body, nothing about the source. This module
 //! writes no log line and no trace event: no source key, address, session id or op can reach one.
 use std::time::Duration;
@@ -41,7 +41,7 @@ pub(crate) fn starts_direct_group(frame: &Client) -> bool {
     matches!(frame, Client::GroupOpen { .. } | Client::GroupIdent { .. })
 }
 
-struct State {
+pub(crate) struct State {
     kind: GroupDirectKind,
     group_id: String,
     uploads: UploadCap,
@@ -67,17 +67,18 @@ pub(crate) async fn run(
         }
     };
     drop(source);
-    let Some(mut state) = open(&mut *send, &context, first).await? else {
+    if matches!(first, Client::GroupOpen { .. }) {
+        return run_member(send, recv, context, first, guard).await;
+    }
+    let (status, state) = authorize(&context, first).await;
+    write_gateway_frame(&mut *send, &Server::GroupOpened { status }).await?;
+    let Some(mut state) = state else {
         return Ok(());
     };
     serve(&mut send, &mut recv, &context, &mut state, &guard).await
 }
 
-async fn open(
-    send: &mut (dyn ramflux_transport::GatewaySessionFrameSink + Send),
-    context: &GatewayQuicContext,
-    first: Client,
-) -> anyhow::Result<Option<State>> {
+async fn authorize(context: &GatewayQuicContext, first: Client) -> (String, Option<State>) {
     let (kind, group_id, status) = match first {
         Client::GroupOpen { group_id, open_token, nonce } => {
             let parts = (
@@ -103,11 +104,73 @@ async fn open(
             };
             (GroupDirectKind::Ident, group_id, status.to_owned())
         }
-        _ => return Ok(None),
+        _ => return ("bad_request".to_owned(), None),
     };
     let opened = status == "ok";
-    write_gateway_frame(send, &Server::GroupOpened { status }).await?;
-    Ok(opened.then_some(State { kind, group_id, uploads: UploadCap::default(), subscribed: None }))
+    (
+        status,
+        opened.then_some(State { kind, group_id, uploads: UploadCap::default(), subscribed: None }),
+    )
+}
+
+async fn run_member(
+    mut send: Sink,
+    mut recv: Source,
+    context: GatewayQuicContext,
+    first: Client,
+    guard: SourceGuard,
+) -> anyhow::Result<()> {
+    let Client::GroupOpen { group_id, nonce, open_token } = &first else {
+        return Ok(());
+    };
+    let decoded = (
+        ramflux_node_core::group_decode_b64::<32>(group_id),
+        ramflux_node_core::group_decode_b64::<32>(nonce),
+        ramflux_node_core::group_decode_b64::<68>(open_token),
+    );
+    let (Some(group), Some(nonce), Some(token)) = decoded else {
+        return opened(&mut send, "bad_request").await;
+    };
+    let grant = match context.hub.group_grants.get(&group, &nonce, &token) {
+        Ok(grant) => grant,
+        Err(status) => return opened(&mut send, status).await,
+    };
+    let (generation, mut closed) = match grant.attach() {
+        Ok(attached) => attached,
+        Err(status) => return opened(&mut send, status).await,
+    };
+    let Ok(mut state) = tokio::time::timeout(IDENT_WAIT, grant.state.lock()).await else {
+        return opened(&mut send, "busy").await;
+    };
+    if *closed.borrow() != generation {
+        return Ok(());
+    }
+    if state.is_none() {
+        let (status, authorized) = authorize(&context, first).await;
+        // Retain the grant BEFORE writing the acknowledgement: a lost reply is
+        // a continuation of this session, never another blind-token redemption.
+        *state = authorized;
+        if state.is_none() {
+            return opened(&mut send, &status).await;
+        }
+        context.hub.group_grants.confirm(&grant).map_err(anyhow::Error::msg)?;
+    }
+    opened(&mut send, "ok").await?;
+    let Some(state) = state.as_mut() else {
+        return Err(anyhow::anyhow!("group grant has no authorized state"));
+    };
+    let result = tokio::select! {
+        biased;
+        _ = closed.changed() => Ok(()),
+        () = tokio::time::sleep_until(grant.expires) => Ok(()),
+        result = serve(&mut send, &mut recv, &context, state, &guard) => result,
+    };
+    state.subscribed = None;
+    result
+}
+
+async fn opened(send: &mut Sink, status: &str) -> anyhow::Result<()> {
+    write_gateway_frame(&mut **send, &Server::GroupOpened { status: status.to_owned() }).await
 }
 
 async fn serve(
@@ -208,7 +271,9 @@ async fn upload(context: &GatewayQuicContext, state: &mut State, body: String) -
     };
     let op = "blob.put";
     if head.idx == 0 {
-        if !state.uploads.begin(head.blob_ref, head.total_bytes) {
+        if !state.uploads.holds_bytes(&head.blob_ref, head.total_bytes)
+            && !state.uploads.begin(head.blob_ref, head.total_bytes)
+        {
             return GroupHostReply::status("upload_cap");
         }
     } else if !state.uploads.holds(&head.blob_ref) {
