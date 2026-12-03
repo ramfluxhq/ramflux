@@ -157,8 +157,19 @@ async fn ice_config(
     }
     let restart = matches!(work, Work::Remote(_, _, _));
     let facts = writer.apply(|account| crate::client::call::ice::ice_account(account)).await?;
-    match crate::client::call::ice::ice_servers(context, &facts, restart).await {
-        Ok(list) => Ok(config_of(&list)),
+    let handle = writer.apply(|account| Ok(account.connection.clone())).await?;
+    tracing::info!(target: "rf_diag", kind = "voice_startup", stage = "ice_config_start");
+    let servers = crate::client::call::ice::ice_servers(context, &facts, restart).await;
+    tracing::info!(target: "rf_diag", kind = "voice_startup", stage = "ice_config_done");
+    match servers {
+        Ok(list) => {
+            let mut config = config_of(&list);
+            config.candidate_wake = handle.map(|handle| {
+                std::sync::Arc::new(move || handle.wake_courier("call-signaling"))
+                    as std::sync::Arc<dyn Fn() + Send + Sync>
+            });
+            Ok(config)
+        }
         Err(crate::client::call::ice::IceServersError::RelayUnavailable) => {
             Err(SdkError::LocalBus("relay_unavailable".into()))
         }
@@ -397,6 +408,7 @@ fn note_control_result(
         next.last_control_error.clone_from(&outcome.error);
     }
     if outcome.success && outcome.sent {
+        note_startup_delivery(account, plan);
         // Receiving Ringing or Answer may advance the caller while this submit
         // completes. Keep that state and any controls queued after this batch.
         next.pending.retain(|control| !plan.original.pending.contains(control));
@@ -420,6 +432,27 @@ fn note_control_result(
     }
     next.queue_requested_answer(now)?;
     install(account, next)
+}
+
+fn note_startup_delivery(account: &LocalBusAccountState, plan: &Plan) {
+    use ramflux_webrtc::StartupStage;
+    let id = &plan.original.row.call_id;
+    for control in &plan.original.pending {
+        let stage = match &control.body {
+            ramflux_protocol::CallAction::Ice { .. } => Some(StartupStage::CandidateSent),
+            ramflux_protocol::CallAction::Sdp { .. } => Some(StartupStage::DescriptionSent),
+            ramflux_protocol::CallAction::Answer { .. } => {
+                tracing::info!(target: "rf_diag", kind = "voice_startup", stage = "answer_delivered", session_id = id.as_str());
+                None
+            }
+            _ => None,
+        };
+        if let Some(stage) = stage
+            && let Ok(transport) = account.client.voice.transport(id)
+        {
+            transport.note_startup(stage);
+        }
+    }
 }
 
 fn current_control_result(
