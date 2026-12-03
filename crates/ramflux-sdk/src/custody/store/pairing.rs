@@ -191,7 +191,13 @@ fn write_verified_authority(
     ));
     let result = (|| {
         super::create_private_temp(&temp, &bytes)?;
-        fs::rename(&temp, dir.join("authority.json"))?;
+        super::record_trace::write(
+            "pairing_authority_install",
+            root,
+            &install.account_id,
+            &stored.record,
+            || fs::rename(&temp, dir.join("authority.json")),
+        )?;
         crate::platform::fs::sync_path(&dir)?;
         Ok::<_, SdkError>(())
     })();

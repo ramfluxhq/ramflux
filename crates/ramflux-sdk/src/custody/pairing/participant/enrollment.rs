@@ -109,6 +109,7 @@ impl LocalPairingParticipant {
         )?;
         let account = custody::load_account(&self.root, &self.account_id, custody::network_now()?)?;
         let common = &context.transcript.initiator.common;
+        crate::custody::record_trace::prepare(account.record(), &common.record_hash);
         if object_hash(account.record())? != common.record_hash {
             return Err(super::super::publication::head_changed("prepare_transcript_record"));
         }

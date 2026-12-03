@@ -15,6 +15,7 @@ mod secret_buffer;
 pub(crate) use secret_buffer::serialize_secret;
 pub(crate) mod home_authorization;
 mod store;
+pub(crate) use store::record_trace;
 mod vault;
 pub use ceremony::{CreateInput, CreationCeremony};
 pub use home_authorization::HomeAuthorizationRequest;
