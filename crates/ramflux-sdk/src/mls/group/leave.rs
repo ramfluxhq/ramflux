@@ -165,6 +165,10 @@ async fn complete(
     pending.clear_membership_outbox(group_id)?;
     super::ban::clear_projection_undo(&pending, group_id)?;
     super::media::fence_unpublished(&pending, &group.group_id)?;
+    super::settings::erase(
+        &Parts { mls: parts.mls, store: &pending, root: parts.root.clone() },
+        group_id,
+    )?;
     group.log_seq = group.log_seq.max(receipt.log_seq);
     pending.put_group_progress(&group)?;
     let retired = parts.mls.delete_group(group_id)?;

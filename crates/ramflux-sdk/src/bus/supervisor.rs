@@ -13,6 +13,8 @@ use tokio::sync::oneshot;
 /// Upper bound for the push-route clear that `account.remove_local` sends before erasing.
 const REMOVE_PUSH_CLEAR_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
+#[path = "supervisor_agent_group.rs"]
+mod agent_group;
 #[path = "supervisor_agent_host.rs"]
 mod agent_host;
 #[path = "supervisor_app_lifecycle.rs"]
@@ -617,6 +619,9 @@ impl Supervisor {
             return self.backup_request(request, connection).await;
         }
         match request.method.as_str() {
+            "agent.group.join" | "agent.group.leave" => {
+                return self.agent_group_change(request, connection).await;
+            }
             "account.list" => {
                 return self.account_list(request.account_id.as_deref()).await;
             }

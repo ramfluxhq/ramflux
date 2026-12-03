@@ -34,7 +34,10 @@ Tier is always 1000. `group_id` is 32 bytes, hex or base64url as the rest of the
 | `group.member.unban` | `{group_id, anchor}` | `{state: applied, log_seq}` or `{state: unchanged}` | `not_admin`, `policy_not_ready`, `group_dissolved` |
 | `group.bans.list` | `{group_id, cursor?, limit?}` | `{rows[{anchor, display, display_source, ai_flag, banned_at, by}], cursor?}` | `not_admin`, `policy_not_ready`, `group_dissolved` |
 | `group.role.set` | `{group_id, anchor, role: admin \| member}` | `{state: committed, log_seq, appended_at}` | `not_admin{required: owner}` for promotion, `not_admin{required: admin}` for demotion, `owner_protected`, `paced` |
-| `group.settings.set` | `{group_id, name?, approval?, push?}` | name/approval: `{state: applied, log_seq}`; push only: `{state: applied}` | `not_admin` (name/approval only), `paced`, `not_member` |
+| `group.avatar.set` | `{group_id, image: prepare_id}` | `{state: applied, log_seq, avatar: {avatar_id, updated_at}}` | `not_admin`, `avatar_too_large`, `avatar_invalid_image`, `settings_conflict`, prepare ownership/expiry errors |
+| `group.avatar.clear` | `{group_id}` | `{state: applied, log_seq, avatar: null}` | `not_admin`, `not_member`, `settings_conflict` |
+| `group.avatar.get` | `{group_id}` | `{avatar: {avatar_id, updated_at}, path}` or `{avatar: null, path: null}` | `not_member`, membership/policy gate errors |
+| `group.settings.set` | `{group_id, name?, approval?, push?}` | name/approval: `{state: applied, log_seq}`; push only: `{state: applied}` | `not_admin` (name/approval only), `settings_conflict`, `paced`, `not_member` |
 | `group.catch_up` | `{group_id, skip?: bool}` | `{state: running \| idle, done, total}` or `{state: rejoining}` | `not_member`, `rate_limited` |
 | `group.void` | `{group_id, log_seq}` | `{state: voided, epoch}` | `not_admin`, `void_not_head{head_log_seq}` |
 
@@ -49,6 +52,12 @@ Invite create: an admin or the owner; any other member gets `not_admin`. It is s
 `group.join` accepts the opaque link or `ramflux://group/join?l=` plus that link percent-encoded. Clients do not parse the opaque part. The prefix is the OS deep link.
 
 There is no `account.profile.set`. The local display name is the existing `profile.update`, or `username.mutate` with a profile change. After either succeeds, the SDK posts `state profile` into each group whose copy differs, at most once per group per 10 minutes.
+
+## Hosted agent membership
+
+The account holder calls `agent.group.join {agent_id, invite}` on the owner's local account; `agent_id` is the hosted agent's local account ID. The daemon checks the stored custodian, account/app locks and agent lifecycle, then runs the existing group join on that agent. Join requires a top-level stable `operation_id` and a future `deadline_ms` no more than 30 seconds ahead. Membership must be observed through the agent's group read/event paths.
+
+For this owner-only entry point, the inviter is the authenticated custodian handing the link to the host, not the creator of the link. `group_inviters: owner|contacts|open` admits that custodian. `allowlist` requires the custodian's public anchor in `allowed_humans`; an empty allowlist returns typed `group_invite_forbidden`. Non-custodians receive `owner_required`. `agent.group.leave {agent_id, group_id}` uses the same owner/account/lifecycle checks but ignores invitation policy; retired or unusable agents remain refused.
 
 ## 2. Info row
 
@@ -218,6 +227,10 @@ This contract does not add a new live Commit/Add validity exception.
 
 Declining an approved request before commit records a durable withdrawal before sending the existing private decline operation. A withdrawn request cannot be approved again or selected locally. If an admission has already won at the host, the immutable joined receipt wins and decline reports `request_decided` with `joined`; it does not remove a member. Otherwise the existing refusal wins and the remaining approved requests can be admitted in another batch. After a request reaches a verified terminal outcome, that exact host-signed receipt durably supersedes its deferred inspection note; no note is posted after terminal. Still-pending notes retain their per-request retry and BanEvidence verification.
 
+Admission fills according to the committing device's remaining daily Commit allowance: immediately at 75% or more, up to 60 seconds at 50–75%, and up to 300 seconds below 50%. The oldest locally ready request starts the window; an explicit approval starts readiness on the approving admin device. Polling, election slots and host communication add latency. A full 32-entry batch may proceed immediately. Each admission also budgets its State, Welcome, snapshot and any blob upload, keeping four Commit tokens for management. An unfunded device yields its election slots; an open group's funded members may commit in their own slots. Approval-group Invite commits still require an approving admin.
+
+Funding waits keep the existing pending response and durable approval; they do not refuse the request. Admission resumes after allowance replenishes if the request is still live and authorized. Optional private inspection notes have a uniform initial five-minute deferral and yield to a ready admission queue, so waiting does not consume that queue's admission funding. Their existing verification and terminal-receipt supersession rules remain in force.
+
 ### Post edits
 
 `group.message.edit {group_id, post_id, text, expected_revision}` edits a sent text post
@@ -290,3 +303,66 @@ Old builds ignore reaction frames and display no reactions or synthetic post.
 
 CLI: `rf group message react --account A --group-id G --post-id P --token TOKEN
 [--remove]`.
+
+### Group avatar and settings bootstrap
+
+The `group.info` response and each `group.list` row include `avatar: null` or
+`avatar: {avatar_id, updated_at}`. `avatar_id` is the unpadded base64url BLAKE3
+of the sanitized PNG; `updated_at` is the setting device's Unix time in milliseconds.
+`group.avatar.get` returns an account-local PNG path. Clients should reload that path
+on a settings event. A missing picture returns null fields.
+
+For `group.avatar.set`, first finish an account-owned `attachment.prepare.*` file
+prepare with `kind: "group"`, the same `group_id`, and MIME `image/png`. The method
+reads the accepted local prepare without uploading it as an attachment. Input and
+sanitized PNG output are each capped at **40960 bytes**; images must be static,
+square, and 64 through 512 pixels. The client downscales larger images. Errors use
+`avatar_too_large` for byte overflow and `avatar_invalid_image` for invalid PNGs.
+Only an admin can set or clear the picture. An ordinary member is refused locally
+before a network refresh or submission.
+
+The existing `group.event` with `kind: "settings"` includes `body.avatar` (including
+null on clear), `body.name`, `body.approval`, and `body.by`. Attribution normally uses
+the verified member display row. When the original signer has left before a new
+member joins, `by` may instead be `{pseudonym: "<base64url signing public key>"}`.
+Avatars are stored in encrypted admin settings State, never in a public profile or
+node blob. Policy snapshots carry the original host receipt, admin envelope signature,
+and plaintext commitment so a joiner or new device recovers the current name and
+picture without a rename. This also works when an ordinary member forwards the
+snapshot. Previously applied settings sequences never regress. As with roster
+snapshot delivery, a bootstrap requires an honest online member; a malicious
+snapshot sender can withhold settings that the joiner cannot decrypt in an older MLS
+epoch. A newer settings entry successfully applied from the retained log takes
+precedence over an older snapshot proof. A snapshot without settings preserves
+known name and approval. An omitted or stale bootstrap proof cannot establish
+which inaccessible pre-join revision was latest; there is no authenticated latest
+settings pointer on the host. An honest online member remains necessary for
+bootstrap completeness. A subsequent newer valid proof or live State replaces a
+stale bootstrap view without requiring intermediate revisions.
+
+Apply uses the highest valid host-log settings sequence, independently on every
+device. Senders read their local settings sequence, catch up before submission,
+and return `settings_conflict` if that sequence changed during catch-up. Clients
+can refresh and retry. A change accepted after this final check has a small race
+window: host-log ordering resolves it with last-writer-wins. Both callers can
+succeed; all devices converge to the last valid document. Complete documents carry
+no base sequence and no receiver-side conflict chain. Unusable settings or proof
+content, binding, signature, base64, count, or image is logged and dropped while
+replay advances; storage failures remain retryable errors.
+
+Names must be nonempty after trimming, at most 256 UTF-8 bytes, and contain no
+control characters. The original owner roster State carries additive name and
+approval fields. Its admission still runs through the regular roster installer;
+creation does not submit another State or spend another commit token.
+
+Cache writes use a private temporary file and atomic rename, and unchanged bytes
+are not rewritten. The cache contains the locally sanitized PNG. Its encoding can
+differ across SDK versions; `avatar_id` identifies the sender PNG in the signed
+document. Received input stays capped at40960 bytes; shared image decode/dimension
+and output-memory bounds remain, without a version-dependent40960-byte check on
+re-encoding. Leave, removal, dissolution and account erase purge stored settings
+and plaintext cache. Account lock/sign-out remove only the plaintext cache;
+encrypted settings and their proof stay inside the encrypted account store.
+Cache cleanup errors warn and do not abort lock, sign-out or erase. Account erase
+already removes account database/object/segment payloads and custody; it does not
+wipe the shared daemon data root.

@@ -56,6 +56,7 @@ pub(crate) async fn dispatch_account_bus_request(
                 }
             }
             crate::client::surface::card_session::drop_account(&account_id, reason);
+            crate::mls::group::erase_avatar_cache(&state.config.data_root, &account_id);
             local_bus_account_lock(state, &account_id).await?;
             let mut body = serde_json::json!({
                 "local_account_id": account_id,

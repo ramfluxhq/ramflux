@@ -5,7 +5,7 @@
 
 mod apply;
 mod dispatch;
-mod image;
+pub(crate) mod image;
 mod publish;
 mod state;
 

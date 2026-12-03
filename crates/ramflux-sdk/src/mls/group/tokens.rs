@@ -85,9 +85,18 @@ pub(super) fn can_spend(
     count: u32,
     now_ms: u64,
 ) -> Result<bool, SdkError> {
+    Ok(commit_balance(store, group, now_ms)?.1 >= count)
+}
+
+pub(super) fn commit_balance(
+    store: &Store,
+    group: &GroupRow,
+    now_ms: u64,
+) -> Result<(u32, u32), SdkError> {
     let mut wallet = store.wallet(&group.group_id)?;
     roll_day(&mut wallet, now_ms);
-    Ok(wallet.spent_commit.saturating_add(count) <= limit_of(TokenBucket::Commit, group, now_ms))
+    let limit = limit_of(TokenBucket::Commit, group, now_ms);
+    Ok((limit, limit.saturating_sub(wallet.spent_commit)))
 }
 
 pub(crate) async fn take(

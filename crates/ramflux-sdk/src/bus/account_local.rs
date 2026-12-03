@@ -152,6 +152,7 @@ pub(super) fn erase(
     vault: &dyn crate::custody::PrimaryVault,
     id: &str,
 ) -> Result<(), SdkError> {
+    crate::mls::group::erase_avatar_cache(root, id);
     delete_secrets(root, vault, id)?;
     forget_database(index, id)?;
     crate::mls::group::remove_forget_open_grants(root, id)?;

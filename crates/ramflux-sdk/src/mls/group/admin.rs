@@ -56,14 +56,8 @@ pub(crate) async fn set_named(
     if name.is_none() && approval.is_none() {
         return Err(fail("bad_request", "settings"));
     }
-    let body = json!({ "kind": "settings", "name": name, "approval": approval }).to_string();
-    let seq = admin_state(parts, &mut group, body.as_bytes(), now_ms).await?;
-    if let Some(name) = name {
-        group.name = name.to_owned();
-    }
-    if let Some(approval) = approval {
-        group.approval = approval;
-    }
+    let body = super::settings::document(parts.store, &group, name, approval, None)?;
+    let seq = admin_state(parts, &mut group, &body, now_ms).await?;
     group.log_seq = group.log_seq.max(seq);
     parts.store.put_group_merged(parts.mls, &group)?;
     Ok(seq)
@@ -156,7 +150,10 @@ pub(crate) async fn approve(
         &group,
         &join::parse_opened(&ready.entry.admission.raw)?,
     )?;
-    super::election::approve(parts.store, &group, &row, now_ms)?;
+    parts.store.project(|store| {
+        super::election::approve(store, &group, &row, now_ms)?;
+        super::fill::approved_at(store, &group, &ready, now_ms)
+    })?;
     Ok(0)
 }
 
@@ -367,7 +364,8 @@ pub(super) async fn admin_state_revoking(
     now_ms: u64,
 ) -> Result<u64, SdkError> {
     let plain = commit::padded(plaintext.to_vec())?;
-    let mut header = blank_header(group, EnvKind::State, random_bytes()?);
+    let id = super::settings::state_id(plaintext)?;
+    let mut header = blank_header(group, EnvKind::State, id);
     header.revoke_ban_ids = revoke_ban_ids;
     let aad = header.aad_bytes();
     let output = parts
