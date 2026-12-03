@@ -868,8 +868,26 @@ impl<K: MlsKv> Mls<K> {
         let group_id = protocol.group_id().to_vec();
         let op = self.begin()?;
         let mut loaded = Self::load(&op, &group_id)?;
+        let signer_pk = loaded
+            .group
+            .own_leaf_node()
+            .map(|leaf| leaf.signature_key().as_slice().to_vec())
+            .ok_or_else(|| MlsError::internal("own leaf is missing"))?;
         let received =
             op.gate(loaded.kind).process(&mut loaded.group, protocol, loaded.leaf_cap)?;
+        if loaded.kind == GroupKind::Group
+            && matches!(received, ReceivedMessage::Commit { removed: true, .. })
+        {
+            // The authenticated removal and retirement share the caller's transaction.
+            // Keeping an inactive OpenMLS group would retain old epoch secrets and
+            // prevent a subsequent Welcome from establishing a fresh membership.
+            loaded.group.delete(op.provider.storage()).map_err(MlsError::mls)?;
+            let storage = op.provider.mls_storage();
+            storage.rf_delete(RF_LABEL_GROUP_KIND, &group_id)?;
+            storage.rf_delete(RF_LABEL_GROUP_TIER, &group_id)?;
+            storage.rows().delete(undo::OWNER_UNDO_LABEL, group_id)?;
+            storage.leaf_sig_use_release(&signer_pk)?;
+        }
         op.finish(received)
     }
 
@@ -1037,6 +1055,7 @@ impl<K: MlsKv> Mls<K> {
         let storage = op.provider.mls_storage();
         storage.rf_delete(RF_LABEL_GROUP_KIND, group_id)?;
         storage.rf_delete(RF_LABEL_GROUP_TIER, group_id)?;
+        storage.rows().delete(undo::OWNER_UNDO_LABEL, group_id.to_vec())?;
         storage.leaf_sig_use_release(&signer_pk)?;
         op.finish(())
     }

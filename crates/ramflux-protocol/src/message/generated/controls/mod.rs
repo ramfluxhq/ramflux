@@ -173,6 +173,9 @@ pub use own_group_device_phase_types::*;
 #[path = "own_group_owner.rs"]
 mod own_group_owner_types;
 pub use own_group_owner_types::*;
+#[path = "own_group_read_through.rs"]
+mod own_group_read_through_types;
+pub use own_group_read_through_types::*;
 #[path = "own_group_reply.rs"]
 mod own_group_reply_types;
 pub use own_group_reply_types::*;

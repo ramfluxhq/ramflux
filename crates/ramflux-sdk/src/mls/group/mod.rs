@@ -11,6 +11,7 @@ mod ban_evidence;
 mod ban_policy;
 mod closure;
 mod commit;
+mod departure;
 mod device;
 mod device_exchange;
 mod display;
@@ -22,6 +23,7 @@ mod join_moderation;
 mod join_operation;
 mod join_result;
 mod json_out;
+mod leave;
 mod lifecycle;
 mod media;
 mod members;
@@ -32,6 +34,7 @@ pub(crate) use own_control::{receive_own_control, validate_own_control};
 mod policy_snapshot;
 mod post;
 mod presentation;
+mod read_sync;
 pub(super) mod roster;
 mod rotation;
 mod routes;
@@ -334,9 +337,15 @@ impl<'a> GroupEngine<'a> {
         let store = self.store_handle()?;
         let mut group = commit::load_group(&store, group_id)?;
         ownership::require_active(&group)?;
+        if log_seq > group.log_seq {
+            return Err(host::fail("bad_request", "read position exceeds group log"));
+        }
         if log_seq > group.read_log_seq {
             group.read_log_seq = log_seq;
-            store.put_group_merged(self.runtime.mls(), &group)?;
+            self.client.account_db()?.join_write(|| {
+                store.put_group_progress(&group)?;
+                read_sync::stage(self.client, group_id, log_seq)
+            })?;
         }
         let unread = group.log_seq.saturating_sub(group.read_log_seq);
         Ok(events::read_event(&group.group_id, group.read_log_seq, unread, 0))
