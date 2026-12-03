@@ -248,7 +248,14 @@ async fn flush_rows(
             &mentions,
             reply.as_deref(),
         )
-        .await?;
+        .await;
+        let state = match state {
+            Ok(state) => state,
+            Err(error) => {
+                tracing::debug!(group_id = %b64(&group.group_id), %error, "queued send deferred");
+                continue;
+            }
+        };
         let quota = super::tokens::quota_view(group, &parts.store.wallet(&group.group_id)?, now_ms);
         let (name, params) = super::json_out::state_value(&state, &quota);
         events.push(super::events::post_state_event(
@@ -382,7 +389,22 @@ async fn deliver(
     .await
     {
         Ok(bytes) => bytes,
-        Err(error) => return as_send(error),
+        Err(error) => {
+            if skip_history {
+                return as_send(error);
+            }
+            let failed = Failed { post_id: &post_id, kind_name, content, existing, now_ms };
+            return settle_failure(
+                parts,
+                group,
+                &failed,
+                attachments,
+                mentions,
+                reply_to,
+                error,
+                false,
+            );
+        }
     };
     commit::remember_outbox(parts.store, group, envelope.clone(), "post", now_ms)?;
     match commit::submit(parts, group, &envelope, "post", now_ms).await {
@@ -405,27 +427,88 @@ async fn deliver(
             Ok(SendState::Sent { log_seq: receipt.log_seq })
         }
         Err(error) => {
-            // The gateway's source gate refused before the host saw the envelope: the sealed
-            // submission stays in the outbox and maintenance resubmits the same bytes (same
-            // operation id) after the window, as for any other retryable failure.
-            if rate_limited(&error) && !super::pacing::is_gateway_refusal(&error) {
-                parts.store.clear_outbox(&group.group_id)?;
-            } else if !skip_history {
-                store_queued(
-                    parts,
-                    group,
-                    &post_id,
-                    kind_name,
-                    content,
-                    attachments,
-                    &error,
-                    mentions,
-                    reply_to,
-                )?;
+            // A retryable outcome (the gateway's source gate, an unreachable host, a stale token
+            // epoch) keeps the sealed submission in the outbox and the row queued; maintenance
+            // resubmits the same bytes. Any other refusal is final: the outbox goes and the row
+            // is removed (new send) or failed (queued send), so it is never sent later.
+            if skip_history {
+                if rate_limited(&error) && !super::pacing::is_gateway_refusal(&error) {
+                    parts.store.clear_outbox(&group.group_id)?;
+                }
+                return as_send(error);
             }
-            as_send(error)
+            let failed = Failed { post_id: &post_id, kind_name, content, existing, now_ms };
+            settle_failure(parts, group, &failed, attachments, mentions, reply_to, error, true)
         }
     }
+}
+
+struct Failed<'a> {
+    post_id: &'a [u8; 16],
+    kind_name: &'a str,
+    content: &'a [u8],
+    existing: bool,
+    now_ms: u64,
+}
+
+fn is_retryable(error: &SdkError) -> bool {
+    super::pacing::is_gateway_refusal(error)
+        || super::session::is_host_unreachable(error)
+        || matches!(error, SdkError::Mls { code: "internal" | "token_epoch_stale", .. })
+}
+
+fn error_code(error: &SdkError) -> &'static str {
+    match error {
+        SdkError::Mls { code, .. } => code,
+        _ => "internal",
+    }
+}
+
+/// The stored row and the reported state always agree: retryable keeps a queued row, a final
+/// refusal removes a new send's row or fails a queued row (the caller emits its `post_state`).
+fn settle_failure(
+    parts: &Parts<'_>,
+    group: &GroupRow,
+    failed: &Failed<'_>,
+    attachments: Vec<GroupFileRef>,
+    mentions: &[String],
+    reply_to: Option<&str>,
+    error: SdkError,
+    drop_outbox: bool,
+) -> Result<SendState, SdkError> {
+    if is_retryable(&error) {
+        let state = super::send_state_of(Err(error));
+        if let SendState::Queued { reason } = &state
+            && !failed.existing
+        {
+            store_queued(
+                parts,
+                group,
+                failed.post_id,
+                failed.kind_name,
+                failed.content,
+                attachments,
+                reason,
+                mentions,
+                reply_to,
+            )?;
+        }
+        return Ok(state);
+    }
+    if drop_outbox {
+        parts.store.clear_outbox(&group.group_id)?;
+    }
+    if failed.existing {
+        let code = error_code(&error);
+        super::media::fail_post(parts.store, &group.group_id, failed.post_id, code)?;
+        return Ok(SendState::Failed { reason: code.to_owned() });
+    }
+    let post = b64(failed.post_id);
+    let mut rows = parts.store.history(&group.group_id)?;
+    rows.retain(|row| !(row.post_id == post && row.log_seq.is_none()));
+    parts.store.put_history(&group.group_id, &rows)?;
+    settle_queue_mark(parts.store, &group.group_id, failed.now_ms)?;
+    as_send(error)
 }
 
 fn held_state(
@@ -589,7 +672,7 @@ fn store_queued(
     kind_name: &str,
     content: &[u8],
     attachments: Vec<GroupFileRef>,
-    error: &SdkError,
+    reason: &str,
     mentions: &[String],
     reply_to: Option<&str>,
 ) -> Result<(), SdkError> {
@@ -606,7 +689,7 @@ fn store_queued(
             author_anchor: super::mutation::own_anchor(parts, group)?,
             is_me: true,
             state: "pending".to_owned(),
-            send: Some(json!({ "state": "queued", "reason": error.to_string() })),
+            send: Some(json!({ "state": "queued", "reason": reason })),
             attachments,
             mentions: mentions.to_vec(),
             reply_to: reply_to.map(str::to_owned),

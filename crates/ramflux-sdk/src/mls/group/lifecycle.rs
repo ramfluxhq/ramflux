@@ -433,11 +433,9 @@ impl GroupEngine<'_> {
                     }
                 }
                 Err(error) => {
-                    // A read refused locally during the gateway backoff is not lost: the group
-                    // stays due and is read again as soon as the backoff ends.
-                    if super::pacing::is_gateway_refusal(&error) {
-                        store.write(READ_DUE, &id, &true)?;
-                    }
+                    // A failed read (gateway backoff, unreachable host, any other error) is not
+                    // lost: the group stays due and is read again on a later turn.
+                    store.write(READ_DUE, &id, &true)?;
                     tracing::debug!(group_id = %host::b64(&id), %error, "group replay deferred");
                 }
             }
