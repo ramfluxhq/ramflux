@@ -721,23 +721,18 @@ fn require_regular(path: &Path) -> e2e::Result<()> {
 fn assert_same_stores(before: &Persistence, after: &Persistence) -> e2e::Result<()> {
     let left = comparable(before);
     let right = comparable(after);
-    if let Some(diff) = nested_diff("client", &left.client, &right.client) {
-        return Err(diff.into());
-    }
-    if let Some(diff) = nested_diff("node", &left.node, &right.node) {
-        return Err(diff.into());
-    }
+    let mut diffs = nested_diff("client", &left.client, &right.client);
+    diffs.extend(nested_diff("node", &left.node, &right.node));
     if left.wal != right.wal {
         let source = if left.wal.len() > right.wal.len() { &left.wal } else { &right.wal };
-        return Err(format!(
+        diffs.push(format!(
             "router wal changed: before={} after={} sample={}",
             left.wal.len(),
             right.wal.len(),
             sample(source.first().map_or("", String::as_str))
-        )
-        .into());
+        ));
     }
-    Ok(())
+    if diffs.is_empty() { Ok(()) } else { Err(diffs.join("; ").into()) }
 }
 
 fn comparable(snapshot: &Persistence) -> Persistence {
@@ -806,7 +801,8 @@ fn field(line: &str, index: usize) -> &str {
     line.split('\t').nth(index).unwrap_or("")
 }
 
-fn nested_diff(label: &str, before: &AccountTables, after: &AccountTables) -> Option<String> {
+fn nested_diff(label: &str, before: &AccountTables, after: &AccountTables) -> Vec<String> {
+    let mut diffs = Vec::new();
     let mut names = before.keys().chain(after.keys()).collect::<Vec<_>>();
     names.sort();
     names.dedup();
@@ -823,7 +819,7 @@ fn nested_diff(label: &str, before: &AccountTables, after: &AccountTables) -> Op
             if before_rows != after_rows {
                 let extra = after_rows.iter().find(|row| !before_rows.contains(row));
                 let missing = before_rows.iter().find(|row| !after_rows.contains(row));
-                return Some(format!(
+                diffs.push(format!(
                     "{label}.{name}.{table} before={} after={} sample={}",
                     before_rows.len(),
                     after_rows.len(),
@@ -832,7 +828,7 @@ fn nested_diff(label: &str, before: &AccountTables, after: &AccountTables) -> Op
             }
         }
     }
-    None
+    diffs
 }
 
 fn sample(row: &str) -> String {
