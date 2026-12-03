@@ -17,6 +17,19 @@ pub(crate) fn discovery_origin(input: &str) -> Result<String, SdkError> {
 }
 
 pub(crate) async fn fetch_client_record(input: &str) -> Result<WellKnownClientRecord, SdkError> {
+    if crate::mls::group::transport_cause::active() {
+        return crate::mls::group::transport_cause::phase(
+            "discovery",
+            "discovery.http",
+            1,
+            fetch_client_record_once(input),
+        )
+        .await;
+    }
+    fetch_client_record_once(input).await
+}
+
+async fn fetch_client_record_once(input: &str) -> Result<WellKnownClientRecord, SdkError> {
     let mut url = reqwest::Url::parse(&record_origin(input)?)
         .map_err(|_| node_error("invalid discovery origin"))?;
     url.set_path("/.well-known/ramflux/client");
