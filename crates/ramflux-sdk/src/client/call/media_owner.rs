@@ -238,12 +238,12 @@ impl OwnedMedia {
     }
 
     /// Attach the negotiated peer connection and start the PCM pump.
-    pub(crate) fn attach_transport(&self, transport: VoiceTransport) {
+    pub(crate) fn attach_transport(&self, transport: &VoiceTransport) {
         let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
         if running.gate.retired {
             return;
         }
-        let changed = running.transport.as_ref().is_some_and(|old| !old.same_instance(&transport));
+        let changed = running.transport.as_ref().is_some_and(|old| !old.same_instance(transport));
         if changed {
             self.hold_replacement_locked(&mut running);
         }
@@ -514,7 +514,7 @@ impl RamfluxClient {
         let Ok(transport) = self.voice.transport(call_id) else { return };
         let Some(owned) = self.in_process_media.as_ref() else { return };
         if owned.receipt.call_id == call_id {
-            owned.attach_transport(transport);
+            owned.attach_transport(&transport);
         }
     }
 
