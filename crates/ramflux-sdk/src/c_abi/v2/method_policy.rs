@@ -87,6 +87,8 @@ policies! {
     "agent.turn.stop" => ("agent", false, false, false, false),
     "agent.create" => ("agent", false, false, false, true),
     "agent.creation.decide" => ("agent", false, false, false, true),
+    "agent.group.join" => ("agent", true, true, false, false),
+    "agent.group.leave" => ("agent", true, true, false, false),
     "agent.get" => ("agent", false, false, false, false),
     "agent.host.manage" => ("agent", false, false, false, false),
     "agent.list" => ("agent", false, false, false, false),
