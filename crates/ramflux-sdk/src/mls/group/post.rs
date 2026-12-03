@@ -110,7 +110,12 @@ pub(crate) async fn delete_post(
             super::media::mark_deleted(parts.store, group_id, post_id, receipt.log_seq)?;
             Ok(SendState::Sent { log_seq: receipt.log_seq })
         }
-        Err(error) => Ok(super::send_state_of(Err(error))),
+        Err(error) => {
+            if settle_refusal(parts.store, &group, &error, now_ms, &mut Vec::new())? {
+                return if rate_limited(&error) { as_send(error) } else { Err(error) };
+            }
+            Ok(retained_state(&error))
+        }
     }
 }
 
@@ -432,10 +437,13 @@ async fn deliver(
             // resubmits the same bytes. Any other refusal is final: the outbox goes and the row
             // is removed (new send) or failed (queued send), so it is never sent later.
             if skip_history {
-                if rate_limited(&error) && !super::pacing::is_gateway_refusal(&error) {
-                    parts.store.clear_outbox(&group.group_id)?;
+                if settle_refusal(parts.store, group, &error, now_ms, &mut Vec::new())? {
+                    return if rate_limited(&error) { as_send(error) } else { Err(error) };
                 }
-                return as_send(error);
+                // No definitive rejection: the host may have accepted these bytes. Tell the
+                // caller that ordered replay or a retry is still pending, rather than report
+                // an error for a mutation that can subsequently appear.
+                return Ok(retained_state(&error));
             }
             let failed = Failed { post_id: &post_id, kind_name, content, existing, now_ms };
             settle_failure(parts, group, &failed, attachments, mentions, reply_to, error, true)
@@ -451,10 +459,20 @@ struct Failed<'a> {
     now_ms: u64,
 }
 
+fn retained_state(error: &SdkError) -> SendState {
+    let reason = if super::pacing::is_gateway_refusal(error) {
+        "gateway_rate_limited"
+    } else {
+        super::queued_reason(error)
+    };
+    SendState::Queued { reason: reason.to_owned() }
+}
+
 fn is_retryable(error: &SdkError) -> bool {
     super::pacing::is_gateway_refusal(error)
         || super::session::is_host_unreachable(error)
-        || matches!(error, SdkError::Mls { code: "internal" | "token_epoch_stale", .. })
+        || matches!(error, SdkError::Mls { code: "internal" | "token_epoch_stale", detail }
+            if !commit::definitive_refusal(detail))
 }
 
 fn error_code(error: &SdkError) -> &'static str {
@@ -495,25 +513,84 @@ fn settle_failure(
         }
         return Ok(state);
     }
-    if drop_outbox {
-        parts.store.clear_outbox(&group.group_id)?;
+    parts.store.project(|pending| {
+        if drop_outbox {
+            pending.clear_outbox(&group.group_id)?;
+        }
+        if failed.existing && rate_limited(&error) {
+            // The queued row remains eligible for a fresh attempt after a quota/pacing refusal.
+            return Ok(());
+        }
+        if failed.existing {
+            super::media::fail_post(pending, &group.group_id, failed.post_id, error_code(&error))?;
+        } else {
+            let post = b64(failed.post_id);
+            let mut rows = pending.history(&group.group_id)?;
+            rows.retain(|row| !(row.post_id == post && row.log_seq.is_none()));
+            pending.put_history(&group.group_id, &rows)?;
+        }
+        settle_queue_mark(pending, &group.group_id, failed.now_ms)
+    })?;
+    if failed.existing && !rate_limited(&error) {
+        Ok(SendState::Failed { reason: error_code(&error).to_owned() })
+    } else {
+        as_send(error)
     }
-    if failed.existing && rate_limited(&error) {
-        // A spent post bucket or a host quota/pacing refusal is transient: the queued or delayed
-        // row stays and the next maintenance pass (bounded by the queue marker) tries again.
-        return as_send(error);
+}
+
+/// Retire only a refused post/tombstone, together with its pending local projection.
+/// Transport failures and gateway gates keep their bytes until ordered replay resolves them.
+pub(super) fn settle_refusal(
+    store: &Store,
+    group: &GroupRow,
+    error: &SdkError,
+    now_ms: u64,
+    events: &mut Vec<super::events::GroupEvent>,
+) -> Result<bool, SdkError> {
+    let SdkError::Mls { code, detail } = error else { return Ok(false) };
+    // submit rewrites host quota/paced into a bucket detail. A gateway's source refusal is
+    // separately tagged and must never be mistaken for either host response.
+    let refused = commit::definitive_refusal(detail)
+        || *code == "rate_limited"
+            && (detail == "post" || detail.starts_with("post:"));
+    if !refused {
+        return Ok(false);
     }
-    if failed.existing {
-        let code = error_code(&error);
-        super::media::fail_post(parts.store, &group.group_id, failed.post_id, code)?;
-        return Ok(SendState::Failed { reason: code.to_owned() });
+    let Some(out) = store.outbox(&group.group_id)? else { return Ok(false) };
+    if !matches!(out.kind.as_str(), "post" | "tombstone") {
+        return Ok(false);
     }
-    let post = b64(failed.post_id);
-    let mut rows = parts.store.history(&group.group_id)?;
-    rows.retain(|row| !(row.post_id == post && row.log_seq.is_none()));
-    parts.store.put_history(&group.group_id, &rows)?;
-    settle_queue_mark(parts.store, &group.group_id, failed.now_ms)?;
-    as_send(error)
+    let envelope = ramflux_crypto::large_group::Envelope::decode(&out.bytes)
+        .map_err(|error| fail("internal", error.to_string()))?;
+    let post = envelope.header.post_id;
+    let reason = if *code == "internal" { detail.as_str() } else { *code };
+    let event = store.project(|pending| {
+        pending.clear_outbox(&group.group_id)?;
+        if out.kind == "tombstone" {
+            return Ok(None);
+        }
+        let mutation = super::mutation::refuse_outbox(pending, &group.group_id, &post, reason)?;
+        let unsent = pending.history(&group.group_id)?.iter().any(|row| {
+            row.is_me && row.post_id == b64(&post) && row.log_seq.is_none()
+        });
+        if unsent {
+            super::media::fail_post(pending, &group.group_id, &post, reason)?;
+        }
+        settle_queue_mark(pending, &group.group_id, now_ms)?;
+        Ok(mutation.or_else(|| {
+            unsent.then(|| {
+                super::events::post_state_event(
+                    &group.group_id,
+                    &b64(&post),
+                    "failed",
+                    json!({"reason":reason}),
+                    None,
+                )
+            })
+        }))
+    })?;
+    events.extend(event);
+    Ok(true)
 }
 
 fn held_state(
