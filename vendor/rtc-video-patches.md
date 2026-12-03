@@ -37,8 +37,19 @@ Patch inventory:
    deadline without requiring another packet. Unknown SSRCs allocate nothing.
 6. Upstream unit-struct test constructors use the struct value directly for current
    Clippy compatibility; the existing VP9 counter loop uses an equivalent range.
-   Modulo arithmetic preserves the vendor MSRV for four upstream alignment checks.
-   Assertions and test behavior are unchanged. No tests added.
+   MSRV-compatible modulo arithmetic replaces upstream alignment checks in
+   `rtc-rtp/src/header.rs`, `rtc-rtp/src/packet/mod.rs` and the IVF writer tests.
+   The non-RFC 8285 header path rejects `extension_payload_len % 4 != 0`;
+   this corrects the earlier bitwise-negation precedence error that accepted
+   payload lengths congruent to 1 or 2 modulo 4. The test-only compatibility
+   edits preserve assertions and behavior. No tests added.
+7. Bounded H.264 reset clears only the occupied `filled` and `prepared` sequence
+   ranges, including wraparound. Empty resets return before either slot-array
+   walk, while still releasing private FU storage and clearing construction state.
+
+The vendored Rust files were also normalized with the repository's rustfmt
+configuration. Outside the semantic patches listed above, those differences
+from the released sources are formatting only.
 
 The budget is the target-specific fixed sequence-slot arrays plus 2 MiB dynamic.
 Before packet copying the builder charges actual compact payload lengths, prepared

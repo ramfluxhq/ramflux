@@ -422,12 +422,8 @@ impl<T: Depacketizer> SampleBuilder<T> {
     }
 
     fn reset_bounded(&mut self) {
-        for packet in &mut self.buffer {
-            *packet = None;
-        }
-        for sample in &mut self.prepared_samples {
-            *sample = None;
-        }
+        let filled = self.filled;
+        let prepared = self.prepared;
         self.depacketizer.reset();
         self.retained_payload_bytes = 0;
         self.last_sample_timestamp = None;
@@ -436,6 +432,25 @@ impl<T: Depacketizer> SampleBuilder<T> {
         self.prepared = SampleSequenceLocation::new();
         self.dropped_packets = 0;
         self.padding_packets = 0;
+
+        // Empty resets still release FU storage and clear the construction state.
+        if filled.empty() && prepared.empty() {
+            return;
+        }
+        let mut packet_sequence = filled.head;
+        while packet_sequence != filled.tail {
+            if let Some(slot) = self.buffer.get_mut(usize::from(packet_sequence)) {
+                *slot = None;
+            }
+            packet_sequence = packet_sequence.wrapping_add(1);
+        }
+        let mut sample_sequence = prepared.head;
+        while sample_sequence != prepared.tail {
+            if let Some(slot) = self.prepared_samples.get_mut(usize::from(sample_sequence)) {
+                *slot = None;
+            }
+            sample_sequence = sample_sequence.wrapping_add(1);
+        }
     }
 
     /// Compiles pushed RTP packets into media samples and then

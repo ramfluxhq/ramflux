@@ -350,7 +350,7 @@ impl Marshal for Header {
             // extension_payload_len computed once at the top of this function.
             if self.extension_profile != EXTENSION_PROFILE_ONE_BYTE
                 && self.extension_profile != EXTENSION_PROFILE_TWO_BYTE
-                && !extension_payload_len % 4 == 0
+                && extension_payload_len % 4 != 0
             {
                 //the payload must be in 32-bit words.
                 return Err(Error::HeaderExtensionPayloadNot32BitWords);
