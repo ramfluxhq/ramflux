@@ -146,6 +146,8 @@ async fn invoke(
         )?,
         "group.refresh" => Box::pin(engine.refresh_json(opt_gid(body)?, now_ms)).await?,
         "group.mark_read" => engine.mark_read_json(&gid(body)?, req_u64(body, "log_seq")?)?,
+        "group.message.edit" => engine.edit_json(&gid(body)?, body, now_ms).await?,
+        "group.message.react" => engine.react_json(&gid(body)?, body, now_ms).await?,
         "group.message.delete" => {
             engine.delete_json(&gid(body)?, req_str(body, "post_id")?, now_ms).await?
         }
@@ -297,6 +299,14 @@ fn error_body(code: &str, detail: &str) -> Value {
     let details = match code {
         "void_not_head" => u64_field(detail, "head_log_seq"),
         "paced" => u64_field(detail, "retry_at"),
+        "delayed_privacy" => {
+            let mut value = u64_field(detail, "send_after");
+            if let Some(fields) = value.as_object_mut() {
+                fields.insert("retryable".to_owned(), json!(true));
+            }
+            value
+        }
+        "queued" => json!({"detail":detail,"retryable":true}),
         "group_full" => u64_field(detail, "leaf_cap"),
         "tier_unavailable" => json!({ "allowed": [1000] }),
         "not_member" => json!({ "group_id": detail }),
