@@ -6,7 +6,7 @@
 use super::super::lifecycle::{DEVICE_JOBS, DeviceJob};
 use super::{
     ACTIVE, Exchange, MAX_ACTIVE, OFFER, RECORDS, RamfluxClient, SdkError, Store, TARGET_WINDOW,
-    TTL_MS, authorize, authorize_pair, can_restart, g, host, record_key, refused, save,
+    TTL_MS, authorize, authorize_pair, can_rebind, g, host, record_key, refused, save,
 };
 
 fn siblings(
@@ -54,6 +54,9 @@ pub(super) fn schedule(
         if !group.member || group.removed || group.dissolved_seq.is_some() {
             continue;
         }
+        if super::super::leave::pending(store, id)? {
+            continue;
+        }
         let roster = store.roster(id)?;
         for peer in peers.iter().filter(|peer| *peer != local) {
             if roster.iter().any(|row| {
@@ -67,7 +70,7 @@ pub(super) fn schedule(
             let packet = offer(&group, local, peer, 0)?;
             if store
                 .read::<Exchange>(RECORDS, &record_key(&packet)?)?
-                .is_some_and(|old| !can_restart(&old, now))
+                .is_some_and(|old| !can_rebind(&old, &packet, now))
             {
                 continue;
             }
@@ -142,14 +145,21 @@ fn start_one(
     job: &DeviceJob,
     now: u64,
 ) -> Result<bool, SdkError> {
-    if job.replace {
-        return Ok(false);
-    }
     let Some(group) = store.group(&job.group_id)? else {
         return Ok(true);
     };
     if !group.member || group.removed || group.dissolved_seq.is_some() {
         return Ok(true);
+    }
+    if super::super::leave::pending(store, &job.group_id)? {
+        return Ok(true);
+    }
+    if job.replace {
+        let present = store
+            .roster(&job.group_id)?
+            .iter()
+            .any(|row| row.anchor == local.account_anchor && row.devices.contains(&job.device_id));
+        return Ok(!present);
     }
     let Some(target) = peers.iter().find(|peer| peer.device_id == job.device_id) else {
         return Ok(true);
@@ -172,7 +182,7 @@ fn start_one(
     let packet = offer(&group, local, target, now)?;
     if store
         .read::<Exchange>(RECORDS, &record_key(&packet)?)?
-        .is_some_and(|old| !can_restart(&old, now))
+        .is_some_and(|old| !can_rebind(&old, &packet, now))
     {
         return Ok(true);
     }

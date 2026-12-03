@@ -39,6 +39,12 @@ struct Rejected {
     expires: u64,
 }
 
+pub(super) fn clear(store: &Store, id: &[u8; 32]) -> Result<(), SdkError> {
+    store.remove(APPROVALS, id)?;
+    store.remove(OUTCOMES, id)?;
+    store.remove("rf/lg/election-polled-at", id)
+}
+
 pub(super) fn reserve(group: &GroupRow) -> u32 {
     if group.admin { 5 } else { 9 }
 }
@@ -210,6 +216,7 @@ pub(super) fn ready_allowed(
 }
 
 pub(super) fn prepare(
+    client: &crate::RamfluxClient,
     parts: &Parts<'_>,
     group: &GroupRow,
     row: &QueuedJoin,
@@ -240,6 +247,7 @@ pub(super) fn prepare(
     {
         return Err(host::fail("policy_rejected", "KeyPackage pseudonym"));
     }
+    super::revocation::require_admission(client, &opened, row.kind)?;
     let package_ref = parts.mls.validate_add_package(&group.group_id, &row.key_package)?;
     Ok(Ready {
         entry: admission::Entry { admission: entry, nonce: row.request_nonce, package_ref },
@@ -298,9 +306,17 @@ fn reject(
     store.write(OUTCOMES, &group.group_id, &rejected)
 }
 
-pub(super) async fn run(parts: &Parts<'_>, group: &mut GroupRow, now: u64) -> Result<(), SdkError> {
+pub(super) async fn run(
+    client: &crate::RamfluxClient,
+    parts: &Parts<'_>,
+    group: &mut GroupRow,
+    now: u64,
+) -> Result<(), SdkError> {
     if admit::pending(parts.store, &group.group_id)? {
-        admit::resume(parts, group, now).await?;
+        admit::resume(client, parts, group, now).await?;
+        return Ok(());
+    }
+    if super::leave::pending(parts.store, &group.group_id)? {
         return Ok(());
     }
     let gap = if group.admin {
@@ -324,15 +340,16 @@ pub(super) async fn run(parts: &Parts<'_>, group: &mut GroupRow, now: u64) -> Re
     rejected.retain(|old| live.contains(&(old.p, old.nonce)));
     parts.store.write(OUTCOMES, &group.group_id, &rejected)?;
     live_approvals(parts.store, group, now)?;
-    let selected = select(parts, group, queued, &rejected, now)?;
+    let selected = select(client, parts, group, queued, &rejected, now)?;
     if !selected.is_empty() && tokens::can_spend(parts.store, group, reserve(group), now)? {
         admit::begin(parts.store, group, selected)?;
-        admit::resume(parts, group, now).await?;
+        admit::resume(client, parts, group, now).await?;
     }
     super::inspection::drain(parts, group, now).await
 }
 
 fn select(
+    client: &crate::RamfluxClient,
     parts: &Parts<'_>,
     group: &GroupRow,
     queued: Vec<QueuedJoin>,
@@ -355,7 +372,7 @@ fn select(
         {
             continue;
         }
-        let ready = match prepare(parts, group, &row, now) {
+        let ready = match prepare(client, parts, group, &row, now) {
             Ok(ready) => ready,
             Err(
                 error @ SdkError::Mls {

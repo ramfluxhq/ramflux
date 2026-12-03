@@ -175,6 +175,7 @@ async fn retry_entry(
 
 /// Commit-producing maintenance runs only after a separate replay has reached the head.
 pub(crate) async fn maintain(
+    client: &crate::RamfluxClient,
     parts: &Parts<'_>,
     group_id: &[u8; 32],
     now_ms: u64,
@@ -214,7 +215,7 @@ pub(crate) async fn maintain(
         parts.store.put_group_progress(&group)?;
         return Ok(());
     }
-    if let Err(error) = resubmit(parts, &mut group, now_ms).await
+    if let Err(error) = resubmit(client, parts, &mut group, now_ms).await
         && !soft(&error)
     {
         parts.store.put_group_merged(parts.mls, &group)?;
@@ -223,7 +224,13 @@ pub(crate) async fn maintain(
     if parts.store.outbox(&group.group_id)?.is_some() {
         return Ok(());
     }
+    if super::revocation::turn(client, parts, &mut group, now_ms).await? {
+        return Ok(());
+    }
     super::rotation::publish(parts, &mut group, now_ms).await?;
+    if super::leave::pending(parts.store, group_id)? {
+        return Ok(());
+    }
     if parts.store.read::<bool>("rf/lg/snapshot-due", group_id)?.unwrap_or(false) {
         super::roster::publish_snapshot(parts, &mut group, now_ms).await?;
     }
@@ -236,7 +243,7 @@ pub(crate) async fn maintain(
     {
         return Err(error);
     }
-    if let Err(error) = commit::elect(parts, &mut group, now_ms).await
+    if let Err(error) = commit::elect(client, parts, &mut group, now_ms).await
         && !soft(&error)
     {
         parts.store.put_group_merged(parts.mls, &group)?;
@@ -359,13 +366,16 @@ fn apply_one(
                     group.log_seq = group.log_seq.max(entry.seq);
                     note_head(&pending, group, entry)?;
                     pending.put_group_progress(group)?;
-                    let staged = if matches!(
-                        header.lifecycle,
-                        ramflux_crypto::large_group::Lifecycle::Transfer(_)
-                    ) || header
-                        .removed
-                        .iter()
-                        .any(|r| r.ground == ramflux_crypto::large_group::RemoveGround::Ban)
+                    // Self-removal erases the old epoch secrets. Owner rewind is
+                    // retained only by survivors; re-entry needs a fresh admission.
+                    let staged = if !group.removed
+                        && (matches!(
+                            header.lifecycle,
+                            ramflux_crypto::large_group::Lifecycle::Transfer(_)
+                        ) || header
+                            .removed
+                            .iter()
+                            .any(|r| r.ground == ramflux_crypto::large_group::RemoveGround::Ban))
                     {
                         staged
                             .with_owner_undo(&group.group_id, entry.seq, header.epoch, group.epoch)
@@ -863,8 +873,13 @@ async fn fetch_blob(
     Ok(bytes)
 }
 
-async fn resubmit(parts: &Parts<'_>, group: &mut GroupRow, now_ms: u64) -> Result<(), SdkError> {
-    if super::admit::resume(parts, group, now_ms).await? {
+async fn resubmit(
+    client: &crate::RamfluxClient,
+    parts: &Parts<'_>,
+    group: &mut GroupRow,
+    now_ms: u64,
+) -> Result<(), SdkError> {
+    if super::admit::resume(client, parts, group, now_ms).await? {
         return Ok(());
     }
     let Some(out) = parts.store.outbox(&group.group_id)? else {
@@ -890,7 +905,30 @@ async fn resubmit(parts: &Parts<'_>, group: &mut GroupRow, now_ms: u64) -> Resul
     {
         super::ban::ensure_upload(parts, group, &envelope.header, now_ms).await?;
     }
-    let receipt = commit::submit(parts, group, &out.bytes, bucket, now_ms).await?;
+    // `maintain` only reaches here with the host head equal to our applied state, so a queued
+    // commit that fails the gate is not in the log and can be discarded.
+    match super::revocation::retry_gate(client, parts.store, &envelope.header)? {
+        super::revocation::Retry::Go => {}
+        super::revocation::Retry::Wait
+            if !super::revocation::wait_expired(out.prepared_at_ms, now_ms) =>
+        {
+            return Ok(());
+        }
+        _ => {
+            commit::discard_quiet(parts, &group.group_id);
+            parts.store.clear_outbox(&group.group_id)?;
+            return Ok(());
+        }
+    }
+    let receipt = match commit::submit(parts, group, &out.bytes, bucket, now_ms).await {
+        Ok(receipt) => receipt,
+        Err(error) => {
+            if super::revocation::settle_refusal(parts, &group.group_id, &error)? {
+                return Ok(());
+            }
+            return Err(error);
+        }
+    };
     if envelope
         .header
         .removed
@@ -1253,6 +1291,12 @@ fn project_received(
                 super::media::fence_unpublished(parts.store, &group.group_id)?;
             }
             project_commit(parts, group, entry, now_ms)?;
+            if *removed {
+                group.join_sk = [0; 32];
+                parts.store.put_retired(&group.group_id, &[])?;
+                parts.store.clear_membership_outbox(&group.group_id)?;
+                super::ban::clear_projection_undo(parts.store, &group.group_id)?;
+            }
         }
         ramflux_mls::ReceivedMessage::Proposal { .. }
         | ramflux_mls::ReceivedMessage::Own { .. } => {

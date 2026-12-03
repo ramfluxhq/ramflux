@@ -246,6 +246,7 @@ async fn issue(
         return Err(fail("token_epoch_stale", "token epoch refreshed"));
     }
     if reply.status != "ok" {
+        tracing::debug!(group_id = %super::host::b64(&group.group_id), bucket = bucket_name(bucket), status = %reply.status, "group token issuance refused");
         let code = status_code(&reply.status);
         if code == "rate_limited" {
             return Err(limited(bucket, None));

@@ -114,6 +114,15 @@ fn complete(
     })
 }
 
+pub(super) fn clear(store: &Store, id: &[u8; 32]) -> Result<(), SdkError> {
+    let notes: Vec<Note> = store.read(QUEUE, id)?.unwrap_or_default();
+    for note in notes {
+        join_result::retire_inspection(store, id, &note_id(&note), true)?;
+    }
+    store.remove("rf/lg/join-note-attempts", id)?;
+    store.remove(QUEUE, id)
+}
+
 pub(super) async fn drain(parts: &Parts<'_>, group: &GroupRow, now: u64) -> Result<(), SdkError> {
     if (group.approval && !group.admin) || super::admit::pending(parts.store, &group.group_id)? {
         return Ok(());

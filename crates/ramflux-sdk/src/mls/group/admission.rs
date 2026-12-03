@@ -239,6 +239,14 @@ pub(super) fn install(store: &Store, group: &GroupRow, value: &Value) -> Result<
     })
 }
 
+pub(super) fn clear(store: &Store, id: &[u8; 32]) -> Result<(), SdkError> {
+    let slots: Vec<Slot> = store.read(INDEX, id)?.unwrap_or_default();
+    for slot in slots {
+        store.remove(BATCHES, &evidence_key(id, &slot.id))?;
+    }
+    store.remove(INDEX, id)
+}
+
 pub(super) fn covering(
     store: &Store,
     group: &GroupRow,

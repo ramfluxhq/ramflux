@@ -57,6 +57,14 @@ struct Work {
     local_failures: u8,
 }
 
+pub(super) fn clear(store: &Store, id: &[u8; 32]) -> Result<(), SdkError> {
+    store.remove(WORK, id)?;
+    store.remove(FAILED, id)?;
+    super::election::clear(store, id)?;
+    super::admission::clear(store, id)?;
+    super::inspection::clear(store, id)
+}
+
 pub(super) fn pending(store: &Store, id: &[u8; 32]) -> Result<bool, SdkError> {
     Ok(store.read::<Work>(WORK, id)?.is_some())
 }
@@ -173,6 +181,7 @@ pub(super) fn accepted(
 
 /// Resume exact persisted bytes. Ordered replay alone merges/finalizes the accepted Commit.
 pub(super) async fn resume(
+    client: &crate::RamfluxClient,
     parts: &Parts<'_>,
     group: &mut GroupRow,
     now: u64,
@@ -188,6 +197,7 @@ pub(super) async fn resume(
     // Only a definitive host result or ordered replay can discard it from this point onward.
     if work.commit.is_none() {
         if work.cancelled
+            || super::leave::pending(parts.store, &group.group_id)?
             || work.epoch != group.epoch
             || work.authority != group.authority_hash
             || work.bans != group.ban_set_hash
@@ -201,7 +211,7 @@ pub(super) async fn resume(
                 return Ok(false);
             }
         }
-        if !validate_work(parts, group, &work, now)? {
+        if !validate_work(client, parts, group, &work, now)? {
             abandon(parts, group)?;
             return Ok(false);
         }
@@ -224,7 +234,7 @@ pub(super) async fn resume(
                 store.write(WORK, &group.group_id, &work)
             })?;
         }
-        if !validate_work(parts, group, &work, now)? {
+        if !validate_work(client, parts, group, &work, now)? {
             abandon(parts, group)?;
             return Ok(false);
         }
@@ -243,13 +253,18 @@ pub(super) async fn resume(
             Ok(true)
         }
         Err(error) => {
-            if matches!(
-                &error,
-                SdkError::Mls {
-                    code: "stale" | "authority_conflict" | "commit_bad_adds" | "group_dissolved",
-                    ..
-                }
-            ) {
+            if super::revocation::settle_refusal(parts, &group.group_id, &error)?
+                || matches!(
+                    &error,
+                    SdkError::Mls {
+                        code: "stale"
+                            | "authority_conflict"
+                            | "commit_bad_adds"
+                            | "group_dissolved",
+                        ..
+                    }
+                )
+            {
                 abandon(parts, group)?;
             }
             Err(error)
@@ -258,6 +273,7 @@ pub(super) async fn resume(
 }
 
 fn validate_work(
+    client: &crate::RamfluxClient,
     parts: &Parts<'_>,
     group: &GroupRow,
     work: &Work,
@@ -266,14 +282,19 @@ fn validate_work(
     let mut valid = true;
     let current = crate::push_keyset::unix_millis_now().unwrap_or(now);
     for ready in &work.requests {
+        let opened = super::join::parse_opened(&ready.entry.admission.raw)?;
+        let kind = ramflux_crypto::large_group::JoinKind::from_code(ready.entry.admission.kind)
+            .map_err(|error| host::fail("bad_request", error.to_string()))?;
         let result = if ready.expires <= current {
             Err(host::fail("request_expired", "staged admission expired"))
         } else {
-            parts
-                .mls
-                .validate_add_package(&group.group_id, &ready.package)
-                .map(|_| ())
-                .map_err(SdkError::from)
+            super::revocation::require_admission(client, &opened, kind).and_then(|()| {
+                parts
+                    .mls
+                    .validate_add_package(&group.group_id, &ready.package)
+                    .map(|_| ())
+                    .map_err(SdkError::from)
+            })
         };
         if let Err(error) = result {
             if !matches!(
@@ -491,31 +512,16 @@ fn commit_header(
             super::join::parse_opened(&request.entry.admission.raw).map(|opened| opened.p)
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let auth = if group.admin {
-        EnvAuth::AdminSig([0; 64])
-    } else {
-        EnvAuth::CommitTokens(commit::dummy_commits(group.te))
-    };
-    let mut header = commit::header_of(
-        group,
-        EnvKind::Commit,
-        admission::commit_id(
-            &group.group_id,
-            group.epoch,
-            &group.authority_hash,
-            &group.ban_set_hash,
-            &work.requests.iter().map(|request| request.entry.clone()).collect::<Vec<_>>(),
-        )?,
-        auth,
-        added,
-        None,
-        None,
-        [[0; 16]; TAG_SLOTS],
-    );
+    let id = admission::commit_id(
+        &group.group_id,
+        group.epoch,
+        &group.authority_hash,
+        &group.ban_set_hash,
+        &work.requests.iter().map(|request| request.entry.clone()).collect::<Vec<_>>(),
+    )?;
+    let mut header = commit::blank_commit_header(group, id);
+    header.added_p = added;
     header.added_nonces = work.requests.iter().map(|request| request.entry.nonce).collect();
-    if group.admin {
-        header.bucket = None;
-    }
     let first =
         work.requests.first().ok_or_else(|| host::fail("internal", "empty admission batch"))?;
     let replacement = roster::replacement(parts.store, group, &first.entry.admission)?;

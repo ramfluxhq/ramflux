@@ -167,11 +167,19 @@ impl RamfluxClient {
         db.persist_actor_state(&state_key, &state)?;
         if !matches!(outcome, PinOutcome::Fenced(_)) {
             self.apply_custody_retirements(verified, &previous_devices)?;
-            crate::bus::dispatch::conversation_security::schedule_observed_devices(
-                self, verified, false,
-            )?;
+            if !self.local_revoked_by(verified)? {
+                crate::bus::dispatch::conversation_security::schedule_observed_devices(
+                    self, verified, false,
+                )?;
+            }
         }
         Ok(outcome)
+    }
+
+    fn local_revoked_by(&self, verified: &VerifiedRecord) -> Result<bool, SdkError> {
+        let Some(own) = &self.born_v3_account else { return Ok(false) };
+        Ok(own.record().body.account_anchor == verified.envelope().body.account_anchor
+            && verified.revoked_ids().contains(own.local_device_id()?))
     }
 
     fn record_custody_observation(

@@ -31,6 +31,13 @@ fn invalid(detail: impl Into<String>) -> SdkError {
 
 fn request_body(request: &g::OwnGroupRequest) -> Result<Value, SdkError> {
     match request.method.as_str() {
+        "group.leave" if request.role.is_empty() => {
+            host::b64_fixed::<32>(&request.target_anchor)?;
+            host::b64_fixed::<32>(&request.to_anchor)?;
+            Ok(
+                json!({"group_id":host::b64(&request.group_id),"source_p":request.target_anchor,"target_p":request.to_anchor}),
+            )
+        }
         "group.owner.transfer" if request.target_anchor.is_empty() && request.role.is_empty() => {
             Ok(json!({"group_id":host::b64(&request.group_id),"to":request.to_anchor}))
         }
@@ -108,6 +115,9 @@ pub(crate) fn validate_own_control(control: &g::OwnGroupControl) -> Result<(), S
             super::device_exchange::validate(packet)
         }
         Some(g::own_group_control::Packet::Request(request)) => bounded_request(request),
+        Some(g::own_group_control::Packet::ReadThrough(packet)) => {
+            super::read_sync::validate(packet)
+        }
         Some(g::own_group_control::Packet::Reply(reply)) => {
             bounded_request(
                 reply.request.as_ref().ok_or_else(|| invalid("own group reply request"))?,
@@ -139,7 +149,7 @@ fn local_device(client: &RamfluxClient) -> Result<g::QualifiedDevice, SdkError> 
     })
 }
 
-fn stage(
+pub(super) fn stage(
     client: &RamfluxClient,
     packet: g::OwnGroupControl,
     target: &g::QualifiedDevice,
@@ -174,6 +184,14 @@ pub(crate) fn receive_own_control(
     validate_own_control(control)?;
     if let Some(g::own_group_control::Packet::DeviceExchange(packet)) = control.packet.as_ref() {
         return super::device_exchange::receive(client, source, packet);
+    }
+    if let Some(g::own_group_control::Packet::ReadThrough(packet)) = control.packet.as_ref() {
+        return super::read_sync::receive(client, source, packet);
+    }
+    if let Some(g::own_group_control::Packet::Request(request)) = control.packet.as_ref()
+        && request.method == "group.leave"
+    {
+        return super::departure::receive(client, source, request);
     }
     receive_owner_control(client, source, control)
 }
@@ -272,9 +290,10 @@ fn receive_owner_control(
             store.write("rf/lg/own-outgoing-index", b"all", &pending)?;
             store.write(OUTGOING, &key, &outgoing)
         }
-        Some(g::own_group_control::Packet::DeviceExchange(_)) => {
-            Err(invalid("device exchange dispatch"))
-        }
+        Some(
+            g::own_group_control::Packet::DeviceExchange(_)
+            | g::own_group_control::Packet::ReadThrough(_),
+        ) => Err(invalid("device exchange dispatch")),
         None => Err(invalid("own group packet")),
     }
 }

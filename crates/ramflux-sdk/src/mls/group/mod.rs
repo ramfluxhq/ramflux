@@ -13,6 +13,7 @@ mod ban_evidence;
 mod ban_policy;
 mod closure;
 mod commit;
+mod departure;
 mod device;
 mod device_exchange;
 mod display;
@@ -26,6 +27,7 @@ mod join_moderation;
 mod join_operation;
 mod join_result;
 mod json_out;
+mod leave;
 mod lifecycle;
 mod media;
 mod members;
@@ -36,6 +38,8 @@ pub(crate) use own_control::{receive_own_control, validate_own_control};
 mod policy_snapshot;
 mod post;
 mod presentation;
+mod revocation;
+mod read_sync;
 pub(super) mod roster;
 mod rotation;
 mod routes;
@@ -102,6 +106,8 @@ pub(crate) struct GroupEngine<'a> {
     runtime: &'a MlsRuntime,
     events: RefCell<Vec<GroupEvent>>,
     media_due: RefCell<std::collections::BTreeSet<[u8; 32]>>,
+    /// Set once this engine has seen no proven revocation of the local device.
+    unfenced: std::cell::Cell<bool>,
 }
 
 pub(crate) struct CreateResult {
@@ -138,10 +144,15 @@ impl<'a> GroupEngine<'a> {
             runtime,
             events: RefCell::new(Vec::new()),
             media_due: RefCell::new(std::collections::BTreeSet::new()),
+            unfenced: std::cell::Cell::new(false),
         }
     }
 
     fn store_handle(&self) -> Result<Store, SdkError> {
+        if !self.unfenced.get() {
+            revocation::require_not_revoked(self.client)?;
+            self.unfenced.set(true);
+        }
         let db = self.client.account_db()?;
         Ok(Store::with_owner(db.mls_kv(), db.local_account_id.clone()))
     }
@@ -338,9 +349,15 @@ impl<'a> GroupEngine<'a> {
         let store = self.store_handle()?;
         let mut group = commit::load_group(&store, group_id)?;
         ownership::require_active(&group)?;
+        if log_seq > group.log_seq {
+            return Err(host::fail("bad_request", "read position exceeds group log"));
+        }
         if log_seq > group.read_log_seq {
             group.read_log_seq = log_seq;
-            store.put_group_merged(self.runtime.mls(), &group)?;
+            self.client.account_db()?.join_write(|| {
+                store.put_group_progress(&group)?;
+                read_sync::stage(self.client, group_id, log_seq)
+            })?;
         }
         let unread = group.log_seq.saturating_sub(group.read_log_seq);
         Ok(events::read_event(&group.group_id, group.read_log_seq, unread, 0))

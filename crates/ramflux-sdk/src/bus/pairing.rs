@@ -6,7 +6,7 @@ use super::state::LocalBusDaemonState;
 use crate::custody::pairing::{
     FreshPairingNative, HttpRelay, LocalPairingParticipant, NativePairingPublication,
     NativePairingQuery, PairingActor, PairingIdentity, install_actor_with_writer,
-    private_credential::provider_for_account, work_signal,
+    private_credential::provider_for_account, rebase_idle_actor, work_signal,
 };
 use crate::{
     GatewayCustodyConfig, GatewayQuicEndpointConfig, GatewaySessionConfig, LocalBusFrame, SdkError,
@@ -85,6 +85,16 @@ pub(super) async fn ensure_actor(
     request: &LocalBusFrame,
 ) -> Result<(), SdkError> {
     if work_signal(&state.config.data_root, account_id).is_some() {
+        // The installed actor kept the head of its last ceremony; a removal or another
+        // authority change since then must not leak into the next invitation's base.
+        if matches!(request.method.as_str(), "device.pair.begin" | "device.transfer.begin") {
+            let root = &state.config.data_root;
+            let now = crate::custody::network_now()?;
+            let current = crate::custody::load_account_after_install(root, account_id, now).await?;
+            let record = current.record();
+            let hash = object_hash(record)?;
+            rebase_idle_actor(root, account_id, hash, record.body.device_set_epoch).await?;
+        }
         return Ok(());
     }
     match request.method.as_str() {

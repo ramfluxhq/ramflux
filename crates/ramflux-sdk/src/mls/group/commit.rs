@@ -506,6 +506,13 @@ pub(crate) fn merge_own(
         Ok(staged) => {
             let merged = staged.commit_plain().map_err(kv_err)?;
             group.epoch = merged.epoch;
+            group.leaf_count = u32::try_from(merged.members.len())
+                .map_err(|_| fail("internal", "merged leaf count"))?;
+            if let Some(member) = merged.members.iter().find(|member| {
+                member.pseudonym_pk == Some(super::display::our_p(&group.owner_seed))
+            }) {
+                group.own_leaf = member.leaf;
+            }
             group.last_commit_ms = now_ms;
             crate::mls::epoch_event::emit(&group.group_id, parts.mls);
             Ok(())
@@ -522,11 +529,12 @@ pub(crate) fn discard_quiet(parts: &Parts<'_>, group_id: &[u8; 32]) {
 }
 
 pub(crate) async fn elect(
+    client: &crate::RamfluxClient,
     parts: &Parts<'_>,
     group: &mut GroupRow,
     now_ms: u64,
 ) -> Result<(), SdkError> {
-    super::election::run(parts, group, now_ms).await
+    super::election::run(client, parts, group, now_ms).await
 }
 
 pub(super) fn election_ready(
@@ -645,6 +653,28 @@ fn dummy_token(te: u32, mark: u8) -> Token {
 
 pub(super) fn dummy_commits(te: u32) -> [Token; 4] {
     [dummy_token(te, 1), dummy_token(te, 2), dummy_token(te, 3), dummy_token(te, 4)]
+}
+
+pub(super) fn blank_commit_header(group: &GroupRow, post_id: [u8; 16]) -> EnvHeader {
+    let auth = if group.admin {
+        EnvAuth::AdminSig([0; 64])
+    } else {
+        EnvAuth::CommitTokens(dummy_commits(group.te))
+    };
+    let mut header = header_of(
+        group,
+        EnvKind::Commit,
+        post_id,
+        auth,
+        Vec::new(),
+        None,
+        None,
+        [[0; 16]; TAG_SLOTS],
+    );
+    // Policy preparation decodes this header before the final signature or
+    // tokens are bound. Keep the placeholder structurally valid at that point.
+    header.bucket = (!group.admin).then_some(TokenBucket::Commit);
+    header
 }
 
 pub(super) fn header_of(
