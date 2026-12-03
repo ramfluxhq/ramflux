@@ -27,7 +27,7 @@ pub struct BridgeEngine {
     journal: Option<Arc<Journal>>,
     objects: Option<Arc<Objects>>,
     sender: Option<Value>,
-    facts: Option<(Value, Option<String>)>,
+    facts: Option<(Value, Option<String>, Option<u64>)>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
 impl BridgeEngine {
@@ -144,8 +144,8 @@ impl BridgeEngine {
         let conversation = input.conversation.conversation_id;
         let message = input.conversation.message_id;
         let idempotency = format!("rf:{}", id.strip_prefix("m.").ok_or(Error::State)?);
-        let (chat, reply_to) = facts.unwrap_or_else(|| (
-            json!({"conversation_id":conversation,"kind":"dm","member_count":2,"mentioned":input.mentioned}), None
+        let (chat, reply_to, _) = facts.unwrap_or_else(|| (
+            json!({"conversation_id":conversation,"kind":"dm","member_count":2,"mentioned":input.mentioned}), None, None
         ));
         let mut request = json!({
             "conversation_id":conversation,"message_id":message,"sender":sender,
@@ -322,11 +322,16 @@ impl EngineProvider for BridgeEngine {
     fn bridge_lifecycle(&self) -> bool {
         true
     }
-    fn set_inbound_facts(&mut self, chat: Value, reply_to: Option<String>) -> Result<()> {
+    fn set_inbound_facts(
+        &mut self,
+        chat: Value,
+        reply_to: Option<String>,
+        group_sequence: Option<u64>,
+    ) -> Result<()> {
         if !matches!(chat.get("kind").and_then(Value::as_str), Some("dm" | "group")) {
             return Err(Error::EngineRejected);
         }
-        self.facts = Some((chat, reply_to));
+        self.facts = Some((chat, reply_to, group_sequence));
         Ok(())
     }
     fn set_sender(&mut self, sender: Value) -> Result<()> {
@@ -413,6 +418,7 @@ impl EngineProvider for BridgeEngine {
             identity,
             &input,
             self.sender.as_ref(),
+            self.facts.as_ref().and_then(|(_, _, sequence)| *sequence),
             &id,
             &self.journal()?.files,
         )
@@ -421,6 +427,7 @@ impl EngineProvider for BridgeEngine {
             Ok(files) => files,
             Err(error) if attach::retryable(&error) || error.stops_host() => return Err(error),
             Err(Error::Unauthorized) => return Ok(Vec::new()),
+            Err(_) if input.chat_kind == "group" => return Ok(Vec::new()),
             Err(error) => {
                 return Ok(vec![EngineEvent::VisibleFailure {
                     conversation_id: input.conversation.conversation_id.into(),

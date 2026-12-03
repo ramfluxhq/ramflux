@@ -45,11 +45,12 @@ impl Supervisor {
             }
         }
         self.admit_app_access(&request)?;
-        request.account_id = Some(agent);
+        request.account_id = Some(agent.clone());
         request.method = if joining { "group.join" } else { "group.leave" }.into();
         request.sdk_api = "group".into();
         request.body = body;
         self.admit_app_access(&request)?;
+        self.refuse_unusable_agent(&agent)?;
         Box::pin(self.route_account(request, connection)).await
     }
 

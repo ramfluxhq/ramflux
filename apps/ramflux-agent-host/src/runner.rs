@@ -458,7 +458,7 @@ impl<E: EngineProvider> AgentHost<E> {
         let reply_author = participant::group_reply_author(bus, group_id, post, &anchor).await?;
         // The stored shape the bridge helpers read: reply target id and its author anchor.
         let message = json!({
-            "id": post_id, "text": text,
+            "id": post_id, "text": text, "log_seq": post["log_seq"],
             "content": {"message": {"reply_to": post["reply_to"].as_str().filter(|id| !id.is_empty()).map(|id| json!({"id": id, "author_anchor": reply_author}))}},
         });
         if self.engine.bridge_lifecycle()
@@ -589,7 +589,12 @@ impl<E: EngineProvider> AgentHost<E> {
             count,
             wire_mentioned,
         )?;
-        self.engine.set_inbound_facts(chat, crate::bridge::map_in::reply_message_id(message))
+        let sequence = if wire_kind == "group" { message["log_seq"].as_u64() } else { None };
+        self.engine.set_inbound_facts(
+            chat,
+            crate::bridge::map_in::reply_message_id(message),
+            sequence,
+        )
     }
 
     async fn set_bridge_sender(

@@ -1059,12 +1059,19 @@ pub(in crate::bridge) async fn admit(
     identity: &Checkpoint,
     engine_input: &crate::EngineInput<'_>,
     sender: Option<&Value>,
+    group_sequence: Option<u64>,
     turn: &str,
     queue: &Queue,
 ) -> Result<TurnFiles> {
     let input = &engine_input.conversation;
     let (message, origin) = if engine_input.chat_kind == "group" {
-        group_source::admit(bus, input, sender.ok_or(Error::Unauthorized)?).await?
+        group_source::admit(
+            bus,
+            input,
+            sender.ok_or(Error::Unauthorized)?,
+            group_sequence.ok_or(Error::Unauthorized)?,
+        )
+        .await?
     } else {
         (
             crate::message_input::read(bus, input.conversation_id, input.message_id)

@@ -589,6 +589,7 @@ pub trait EngineProvider {
         &mut self,
         _chat: serde_json::Value,
         _reply_to: Option<String>,
+        _group_sequence: Option<u64>,
     ) -> Result<()> {
         Ok(())
     }

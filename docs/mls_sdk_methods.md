@@ -50,6 +50,12 @@ Invite create: an admin or the owner; any other member gets `not_admin`. It is s
 
 There is no `account.profile.set`. The local display name is the existing `profile.update`, or `username.mutate` with a profile change. After either succeeds, the SDK posts `state profile` into each group whose copy differs, at most once per group per 10 minutes.
 
+## Hosted agent membership
+
+The account holder calls `agent.group.join {agent_id, invite}` on the owner's local account; `agent_id` is the hosted agent's local account ID. The daemon checks the stored custodian, account/app locks and agent lifecycle, then runs the existing group join on that agent. Join requires a top-level stable `operation_id` and a future `deadline_ms` no more than 30 seconds ahead. Membership must be observed through the agent's group read/event paths.
+
+For this owner-only entry point, the inviter is the authenticated custodian handing the link to the host, not the creator of the link. `group_inviters: owner|contacts|open` admits that custodian. `allowlist` requires the custodian's public anchor in `allowed_humans`; an empty allowlist returns typed `group_invite_forbidden`. Non-custodians receive `owner_required`. `agent.group.leave {agent_id, group_id}` uses the same owner/account/lifecycle checks but ignores invitation policy; retired or unusable agents remain refused.
+
 ## 2. Info row
 
 `{group_id, name, tier, members, leaves, agents, approval, my_role, host_node, push, catch_up{state: idle|running|rejoining, done, total}, privacy_delay: null | {send_after: ms|null}, quota{post, commit}, pending_requests, head_commit_log_seq, last_log_seq, last_activity_at, unread, unread_mentions, read_log_seq, last_post?, warnings[{code, params}]}`
