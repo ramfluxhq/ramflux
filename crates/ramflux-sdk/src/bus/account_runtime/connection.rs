@@ -241,7 +241,7 @@ impl AccountRuntime {
                 crate::client::call::signal_trace::envelope(
                     "actor_prepare_mls_entry",
                     &entry.envelope.envelope_id,
-                )
+                );
             }
             AccountWork::StageIntake { entry, .. } => crate::client::call::signal_trace::envelope(
                 "actor_intake_entry",
@@ -250,7 +250,7 @@ impl AccountRuntime {
             _ => {}
         }
         let _work_span = match stamp {
-            Some(stamp) => crate::client::call::signal_trace::Work::from_queue(stamp),
+            Some(stamp) => crate::client::call::signal_trace::Work::from_queue(&stamp),
             None => crate::client::call::signal_trace::Work::start(work.kind(), None),
         };
         if self.state.accounts.get(&self.id).is_some_and(|account| {

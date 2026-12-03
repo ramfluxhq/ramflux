@@ -224,7 +224,7 @@ impl WorkSender {
     pub(crate) async fn send(
         &self,
         work: AccountWork,
-    ) -> Result<(), tokio::sync::mpsc::error::SendError<AccountWork>> {
+    ) -> Result<(), Box<tokio::sync::mpsc::error::SendError<AccountWork>>> {
         let work = if let Some(stamp) = crate::client::call::signal_trace::Queued::new(
             self.label.unwrap_or_else(|| work.kind()),
         ) {
@@ -237,7 +237,7 @@ impl WorkSender {
                 AccountWork::Stamped { work, .. } => *work,
                 other => other,
             };
-            tokio::sync::mpsc::error::SendError(work)
+            Box::new(tokio::sync::mpsc::error::SendError(work))
         })
     }
 }

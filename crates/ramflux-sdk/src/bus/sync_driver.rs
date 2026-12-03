@@ -198,7 +198,8 @@ pub(crate) fn prepare_receive(
 ) -> Result<super::connection_manager::ReceivePlan, SdkError> {
     let _work = crate::client::call::signal_trace::Work::start("prepare_receive", None);
     {
-        let _work = crate::client::call::signal_trace::Work::start("receive_history_maintenance", None);
+        let _work =
+            crate::client::call::signal_trace::Work::start("receive_history_maintenance", None);
         // History maintenance never blocks receiving.
         if let Err(error) = account.client.maintain_generated_history() {
             tracing::warn!(%error, "history maintenance failed; receiving continues");

@@ -786,8 +786,10 @@ impl AccountRuntime {
         self.start_courier();
         // A read has no new outbox work. Waking every courier here turns status
         // polling into maintenance queued ahead of the call's next writer step.
-        let read_only = super::super::method_table::classify(&command.request.method)
-            .is_some_and(|method| method.class == super::super::method_table::MethodClass::LocalRead);
+        let read_only =
+            super::super::method_table::classify(&command.request.method).is_some_and(|method| {
+                method.class == super::super::method_table::MethodClass::LocalRead
+            });
         if !read_only {
             if let Some(courier) = &self.courier {
                 courier.signal();

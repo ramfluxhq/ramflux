@@ -171,7 +171,7 @@ impl Work {
     pub(crate) fn start(kind: &str, queued: Option<tokio::time::Instant>) -> Self {
         Self::begin(kind, queued, None)
     }
-    pub(crate) fn from_queue(queued: Queued) -> Self {
+    pub(crate) fn from_queue(queued: &Queued) -> Self {
         Self::begin(queued.kind, Some(queued.at), Some(queued.attempt))
     }
     fn begin(kind: &str, queued: Option<tokio::time::Instant>, attempt: Option<u64>) -> Self {
@@ -187,7 +187,9 @@ impl Work {
             && let Some(session) = session()
         {
             let kind = if kind.len() <= 128
-                && kind.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+                && kind
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
             {
                 kind
             } else {

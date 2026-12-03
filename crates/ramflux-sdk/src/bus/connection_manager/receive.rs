@@ -799,9 +799,9 @@ async fn flush_compat_acks(
     sequences: Vec<u64>,
     call_timeout: std::time::Duration,
 ) -> Result<(), SdkError> {
+    use crate::bus::push_receiver::compat::{LOOKUP_LIMIT, OwnedLookup};
     let _work_span =
         crate::client::call::signal_trace::Work::start("receive_flush_compat_acks", None);
-    use crate::bus::push_receiver::compat::{LOOKUP_LIMIT, OwnedLookup};
     let mut lookups = Vec::with_capacity(sequences.len());
     for &sequence in &sequences {
         let after = sequence.saturating_sub(1);
