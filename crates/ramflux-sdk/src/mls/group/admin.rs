@@ -126,6 +126,7 @@ pub(crate) async fn requests(
 }
 
 pub(crate) async fn approve(
+    client: &crate::RamfluxClient,
     parts: &Parts<'_>,
     group_id: &[u8; 32],
     request_id: &str,
@@ -146,6 +147,7 @@ pub(crate) async fn approve(
         return Err(fail("host_unusual", "key package"));
     }
     let seq = commit::admit(
+        client,
         parts,
         &mut group,
         &row.key_package,

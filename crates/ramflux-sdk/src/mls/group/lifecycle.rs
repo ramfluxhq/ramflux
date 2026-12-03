@@ -175,6 +175,14 @@ pub(crate) async fn poll_account(
     notices: Vec<[u8; 32]>,
     foreground: bool,
 ) -> Result<(), SdkError> {
+    if let Err(error) = super::revocation::require_not_revoked(&account.client) {
+        session::close(
+            &join::data_root(&account.client)?,
+            &account.client.account_db()?.local_account_id,
+        )
+        .await;
+        return Err(error);
+    }
     let mut slot = None;
     let runtime = account.client.mls_runtime(&mut slot)?;
     let engine = GroupEngine::new(&account.client, runtime);
@@ -311,6 +319,7 @@ impl GroupEngine<'_> {
     ) -> Result<(), SdkError> {
         let store = self.store_handle()?;
         let caught_up_before = caught_up_groups(&store)?;
+        ids.extend(super::revocation::scan(self.client, &store, now_ms)?);
         self.poll_welcomes(&store, &mut ids, now_ms).await?;
         // Poll open groups for log growth, including ordinary role entries.
         let opened =
@@ -376,12 +385,21 @@ impl GroupEngine<'_> {
                 tracing::debug!(%error, "group request snapshot deferred");
             }
         }
+        Box::pin(self.maintain_groups(&store, caught_up_before, now_ms)).await
+    }
+
+    async fn maintain_groups(
+        &self,
+        store: &Store,
+        caught_up_before: Vec<([u8; 32], u64)>,
+        now_ms: u64,
+    ) -> Result<(), SdkError> {
         // Admission is distinct from replay: it runs on any turn (timer, push or client-demanded),
         // but only on groups whose replay cursor was already at the head before this turn.
         // A client that keeps issuing group commands makes every turn a foreground turn, so
         // gating on `!foreground` would starve admission while the UI is in use.
-        self.maintain_caught_up(&store, caught_up_before, now_ms).await?;
-        super::leave::poll(self, &store, now_ms).await?;
+        self.maintain_caught_up(store, caught_up_before, now_ms).await?;
+        super::leave::poll(self, store, now_ms).await?;
         Ok(())
     }
     async fn maintain_caught_up(
@@ -409,11 +427,12 @@ impl GroupEngine<'_> {
             let parts =
                 Parts { mls: self.runtime.mls(), store, root: join::data_root(self.client)? };
             let mut events = Vec::new();
-            tracing::debug!(group_id = %host::b64(&id), "group maintenance turn");
-            let result = super::apply::maintain(&parts, &id, now_ms, &mut events).await;
+            tracing::debug!("group maintenance turn");
+            let result =
+                super::apply::maintain(self.client, &parts, &id, now_ms, &mut events).await;
             self.events.borrow_mut().extend(events);
             if let Err(error) = result {
-                tracing::debug!(group_id = %host::b64(&id), %error, "group maintenance deferred");
+                tracing::debug!(%error, "group maintenance deferred");
             }
         }
         Ok(())

@@ -40,8 +40,8 @@ mod workflow;
 #[cfg(test)]
 pub(crate) use registry::settle_actor_data_for_test;
 pub(crate) use registry::{
-    PairingEventSubscription, install_actor_with_writer, pairing_event_stream, service_frontend,
-    take_installed_recipient, work_signal,
+    PairingEventSubscription, install_actor_with_writer, pairing_event_stream, rebase_idle_actor,
+    service_frontend, take_installed_recipient, work_signal,
 };
 pub use registry::{install_actor, remove_actor, remove_actor_and_drain};
 
@@ -277,6 +277,14 @@ impl PairingActor {
     #[must_use]
     pub fn frames_seen(&self) -> u64 {
         self.ceremony.as_ref().map_or(0, |c| c.frames_seen)
+    }
+
+    /// Adopt a newer verified head as the base of the next ceremony. A live ceremony is untouched.
+    pub(super) fn rebase_idle(&mut self, base_record_hash: String, base_epoch: u64) {
+        if self.ceremony.as_ref().is_none_or(|c| terminal(&c.phase)) {
+            self.identity.base_record_hash = base_record_hash;
+            self.identity.base_epoch = base_epoch;
+        }
     }
 
     /// Primary begin: Prepare Issue/Create then Apply. One-shot recipient token in the result.

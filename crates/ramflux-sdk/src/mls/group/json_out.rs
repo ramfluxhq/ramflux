@@ -196,7 +196,7 @@ impl GroupEngine<'_> {
     ) -> Result<u64, SdkError> {
         self.require_current(group_id, now_ms).await?;
         open_parts!(self, store, parts);
-        admin::approve(&parts, group_id, request_id, now_ms).await
+        admin::approve(self.client, &parts, group_id, request_id, now_ms).await
     }
 
     async fn require_current(&self, group_id: &[u8; 32], now_ms: u64) -> Result<(), SdkError> {
