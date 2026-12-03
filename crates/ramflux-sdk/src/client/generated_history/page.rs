@@ -312,7 +312,7 @@ impl RamfluxClient {
         Ok(page)
     }
 
-    /// Whether a not-ready hold reached its age bound (first_seen of the retained row) or is
+    /// Whether a not-ready hold reached its age bound (`first_seen` of the retained row) or is
     /// about to reach the envelope's own expiry.
     fn history_hold_aged(&self, entry: &GatewayInboxEntry) -> Result<bool, SdkError> {
         let now = crate::time::now_unix_timestamp();
