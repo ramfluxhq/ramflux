@@ -325,11 +325,13 @@ impl GroupEngine<'_> {
     ) -> Result<(), SdkError> {
         let store = self.store_handle()?;
         let caught_up_before = caught_up_groups(&store)?;
-        ids.extend(super::revocation::scan(self.client, &store, now_ms)?);
+        let scanned = super::revocation::scan(self.client, &store, now_ms)?;
+        ids.extend(scanned.iter().copied());
         self.poll_welcomes(&store, &mut ids, now_ms).await?;
-        // Poll open groups for log growth, including ordinary role entries.
-        let opened =
-            session::held_groups(&join::data_root(self.client)?, store.session_owner()?).await;
+        // A turn reads only groups that were notified, are behind, have local work waiting, or
+        // belong to the current sweep slice (`sweep.rs`). It never reads every held group.
+        let mut maintain: Vec<[u8; 32]> = scanned;
+        let mut active = Vec::new();
         for id in store.index_ids()? {
             let Some(group) = store.group(&id)? else { continue };
             if group.removed {
@@ -343,20 +345,36 @@ impl GroupEngine<'_> {
             if !group.member || group.removed || group.dissolved_seq.is_some() {
                 continue;
             }
-            if foreground || group.applied_seq < group.log_seq || opened.contains(&id) {
+            active.push(id);
+            let work = local_work(&store, &id, now_ms)?;
+            if work {
+                maintain.push(id);
+            }
+            if work || group.applied_seq < group.log_seq {
                 ids.push(id);
             }
         }
+        active.sort_unstable();
+        let slice = super::sweep::next_slice(
+            &join::data_root(self.client)?,
+            store.session_owner()?,
+            &active,
+            std::time::Instant::now(),
+        );
+        ids.extend(slice.iter().copied());
+        maintain.extend(slice.iter().copied());
+        maintain.sort_unstable();
+        maintain.dedup();
         ids.sort_unstable();
         ids.dedup();
         tracing::debug!(
             foreground,
             ids = ids.len(),
-            opened = opened.len(),
+            swept = slice.len(),
             caught_up = caught_up_before.len(),
             "group poll turn"
         );
-        for id in ids {
+        for id in ids.clone() {
             match self.apply(&id, now_ms).await {
                 Ok(events) => self.events.borrow_mut().extend(events),
                 Err(SdkError::Mls { code: "pruned", .. }) => {
@@ -382,8 +400,8 @@ impl GroupEngine<'_> {
                 }
             }
         }
-        for id in store.index_ids()? {
-            let Some(group) = store.group(&id)? else { continue };
+        for id in &ids {
+            let Some(group) = store.group(id)? else { continue };
             if !group.member || group.removed || group.dissolved_seq.is_some() {
                 continue;
             }
@@ -393,12 +411,16 @@ impl GroupEngine<'_> {
                 root: join::data_root(self.client)?,
             };
             if let Err(error) = self.poll_requests(&parts, &group, now_ms).await {
-                let mut view = store.view(&id)?;
+                let mut view = store.view(id)?;
                 view.pending = None;
-                store.put_view(&id, &view)?;
+                store.put_view(id, &view)?;
                 tracing::debug!(%error, "group request snapshot deferred");
             }
         }
+        let caught_up_before: Vec<_> = caught_up_before
+            .into_iter()
+            .filter(|(id, _)| maintain.binary_search(id).is_ok())
+            .collect();
         Box::pin(self.maintain_groups(&store, caught_up_before, now_ms)).await
     }
 
@@ -453,6 +475,17 @@ impl GroupEngine<'_> {
         }
         Ok(())
     }
+}
+
+/// Work this device owes the host for a group: a retained submission, a queued or delayed post,
+/// a leave or admission in flight, or a snapshot due. Such a group is read and maintained on every
+/// turn (its operations stay behind the gateway backoff), not only when the sweep reaches it.
+fn local_work(store: &Store, id: &[u8; 32], now_ms: u64) -> Result<bool, SdkError> {
+    Ok(store.outbox(id)?.is_some()
+        || super::leave::pending(store, id)?
+        || super::admit::work_pending(store, id)?
+        || store.read::<bool>("rf/lg/snapshot-due", id)?.unwrap_or(false)
+        || super::post::queued_due(store, id, now_ms)?)
 }
 
 fn caught_up_groups(store: &Store) -> Result<Vec<([u8; 32], u64)>, SdkError> {

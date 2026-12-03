@@ -317,7 +317,10 @@ async fn deliver(
             Ok(SendState::Sent { log_seq: receipt.log_seq })
         }
         Err(error) => {
-            if rate_limited(&error) {
+            // The gateway's source gate refused before the host saw the envelope: the sealed
+            // submission stays in the outbox and maintenance resubmits the same bytes (same
+            // operation id) after the window, as for any other retryable failure.
+            if rate_limited(&error) && !super::pacing::is_gateway_refusal(&error) {
                 parts.store.clear_outbox(&group.group_id)?;
             } else if !skip_history {
                 store_queued(
@@ -596,6 +599,15 @@ fn mark_deleted(
         super::media::mark_deleted(parts.store, group_id, post_id, seq)?;
     }
     parts.store.put_history(group_id, &rows)
+}
+
+/// True when a post of this group waits to be sent: queued, or delayed and now due.
+pub(super) fn queued_due(
+    store: &Store,
+    group_id: &[u8; 32],
+    now_ms: u64,
+) -> Result<bool, SdkError> {
+    Ok(store.history(group_id)?.iter().any(|row| delayed_due(row, now_ms)))
 }
 
 fn delayed_due(row: &HistoryRow, now_ms: u64) -> bool {

@@ -227,6 +227,7 @@ pub(crate) async fn maintain(
         parts.store.put_group_progress(&group)?;
         return Ok(());
     }
+    let had_outbox = parts.store.outbox(&group.group_id)?.is_some();
     if let Err(error) = resubmit(client, parts, &mut group, now_ms).await
         && !soft(&error)
     {
@@ -246,7 +247,11 @@ pub(crate) async fn maintain(
     if parts.store.read::<bool>("rf/lg/snapshot-due", group_id)?.unwrap_or(false) {
         super::roster::publish_snapshot(parts, &mut group, now_ms).await?;
     }
-    post::flush_delayed(parts, &group, now_ms, events).await?;
+    // A submission resent this turn is not yet in the replayed log: resending its queued row now
+    // would seal a second envelope. The next turn replays the log first.
+    if !had_outbox {
+        post::flush_delayed(parts, &group, now_ms, events).await?;
+    }
     if parts.store.outbox(&group.group_id)?.is_some() {
         return Ok(());
     }

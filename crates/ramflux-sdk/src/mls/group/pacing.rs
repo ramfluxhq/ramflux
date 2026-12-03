@@ -99,6 +99,26 @@ pub(super) fn note_gateway_refusal(key: &ReissueKey, error: &SdkError) {
     {
         return;
     }
+    start_backoff(key);
+}
+
+/// The gateway answered a cached-socket operation with a `rate_limited` status: its per-source
+/// gate is spent, so background operations of this group stay quiet for 30 to 60 s. An explicit
+/// user action still tries (`check_gateway_backoff` only applies to background work).
+pub(super) fn note_gateway_status(key: &ReissueKey, status: &str) {
+    if status == "rate_limited" {
+        start_backoff(key);
+    }
+}
+
+/// True when `error` is the gateway's own refusal (its source gate, or the local backoff that
+/// follows one), not a host quota or a wallet limit.
+pub(super) fn is_gateway_refusal(error: &SdkError) -> bool {
+    matches!(error, SdkError::Mls { code: "rate_limited", detail }
+        if detail == "rate_limited" || detail.starts_with("gateway:"))
+}
+
+fn start_backoff(key: &ReissueKey) {
     let mut table = GATEWAY_BACKOFF.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if table.len() < BACKOFF_TABLE_MAX || table.contains_key(key) {
         table.insert(key.clone(), Instant::now() + backoff_for(&key.2));

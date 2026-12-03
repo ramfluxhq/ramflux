@@ -25,8 +25,8 @@ mod settings;
 pub(crate) use device::debug_dispatch;
 mod election;
 mod events;
-mod grant_forget;
 mod fill;
+mod grant_forget;
 mod host;
 mod inspection;
 mod join;
@@ -55,6 +55,7 @@ mod rotation;
 mod routes;
 pub(crate) mod session;
 mod store;
+mod sweep;
 mod tokens;
 mod unconfirmed;
 
@@ -412,6 +413,11 @@ impl<'a> GroupEngine<'a> {
 }
 
 pub(crate) fn rate_limited_state(detail: &str) -> SendState {
+    // The gateway's own source gate is neither a wallet bucket nor a daily quota: the submission
+    // stays retained and is retried after the window, so it is reported as queued.
+    if detail == "rate_limited" || detail.starts_with("gateway:") {
+        return SendState::Queued { reason: "gateway_rate_limited".to_owned() };
+    }
     let mut parts = detail.split(':');
     let bucket = match parts.next() {
         Some("commit") => "commit",

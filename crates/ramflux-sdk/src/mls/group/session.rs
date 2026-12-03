@@ -395,6 +395,10 @@ where
             })
         })
         .clone();
+    let paced_key = (data_root.to_path_buf(), owner.session_owner()?.to_owned(), group_id);
+    // A background caller stays quiet for 30 to 60 s after the gateway's source gate refused this
+    // group (cached-socket operations included); an explicit user operation is never held back.
+    super::pacing::check_gateway_backoff(&paced_key)?;
     let mut socket = slot.acquire().await;
     let generation = NETWORK_GEN.load(std::sync::atomic::Ordering::SeqCst);
     if slot.net_gen.swap(generation, std::sync::atomic::Ordering::SeqCst) != generation {
@@ -405,6 +409,7 @@ where
         let started = std::time::Instant::now();
         tracing::debug!(op, "group cached exchange begin");
         if let Ok(reply) = live.call(op, body).await {
+            super::pacing::note_gateway_status(&paced_key, &reply.status);
             return Ok(reply);
         }
         tracing::debug!(
@@ -415,7 +420,6 @@ where
         *socket = None;
     }
     let started = std::time::Instant::now();
-    let paced_key = (data_root.to_path_buf(), owner.session_owner()?.to_owned(), group_id);
     super::pacing::check_gateway_backoff(&paced_key)?;
     super::pacing::before_open(&slot.interrupt).await?;
     tracing::debug!("group session reopen begin");
@@ -425,6 +429,9 @@ where
         "group session reopened and subscribed"
     );
     let result = fresh.call(op, body).await;
+    if let Ok(reply) = &result {
+        super::pacing::note_gateway_status(&paced_key, &reply.status);
+    }
     if result.is_ok() {
         *socket = Some(fresh);
     }
