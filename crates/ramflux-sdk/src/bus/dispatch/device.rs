@@ -13,13 +13,8 @@ pub(crate) async fn dispatch_device_bus_request(
     match request.method.as_str() {
         "device.list" => dispatch_device_list(request, state),
         "device.sync.status" => {
-            if request.body.as_object().is_none_or(|body| !body.is_empty()) {
-                return Err(SdkError::LocalBus(
-                    "device.sync.status expects an empty object".into(),
-                ));
-            }
             let account = local_bus_account(state, request_account_id(request)?)?;
-            Ok(local_bus_ok(account.client.generated_history_status()?))
+            Ok(local_bus_ok(history_sync_status(&account.client, request)?))
         }
         "device.rename" => {
             let body: LocalBusDeviceRenameRequest = serde_json::from_value(request.body.clone())?;
@@ -63,6 +58,16 @@ pub(crate) async fn dispatch_device_bus_request(
         | "device.pair.status" => dispatch_device_pair(request, state).await,
         other => Err(SdkError::LocalBus(format!("unsupported local bus method: {other}"))),
     }
+}
+
+pub(crate) fn history_sync_status(
+    client: &RamfluxClient,
+    request: &LocalBusFrame,
+) -> Result<serde_json::Value, SdkError> {
+    if request.body.as_object().is_none_or(|body| !body.is_empty()) {
+        return Err(SdkError::LocalBus("device.sync.status expects an empty object".into()));
+    }
+    client.generated_history_status()
 }
 
 /// Checkpoint holding this device's push route; restored into the gateway config at startup.
