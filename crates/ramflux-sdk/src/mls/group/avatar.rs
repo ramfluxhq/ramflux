@@ -27,7 +27,8 @@ impl GroupEngine<'_> {
         let parts =
             Parts { mls: self.runtime.mls(), store: &store, root: join::data_root(self.client)? };
         admin::set_named(&parts, id, Some(&group.name), Some(group.approval), now_ms).await?;
-        self.events.borrow_mut().extend(self.apply(id, now_ms).await?);
+        let events = self.apply(id, now_ms).await?;
+        self.events.borrow_mut().extend(events);
         Ok(())
     }
 
@@ -61,7 +62,8 @@ impl GroupEngine<'_> {
         let seq = admin::admin_state(&parts, &mut group, &body, now_ms).await?;
         group.log_seq = group.log_seq.max(seq);
         store.put_group_merged(parts.mls, &group)?;
-        self.events.borrow_mut().extend(self.apply(id, now_ms).await?);
+        let events = self.apply(id, now_ms).await?;
+        self.events.borrow_mut().extend(events);
         Ok(json!({"state":"applied","log_seq":seq,"avatar":settings::avatar_view(&store,id)?}))
     }
 
