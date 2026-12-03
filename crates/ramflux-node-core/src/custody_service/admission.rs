@@ -95,7 +95,7 @@ impl CustodyService {
             Ok(challenge) => challenge,
             Err(refusal) => return Ok(refusal.into_frame()),
         };
-        tracing::debug!(device_tag, action = action_name, "custody challenge issued");
+        tracing::info!(device_tag, action = action_name, "custody challenge issued");
         Ok(CustodyServerFrame::Challenge { challenge })
     }
     pub(super) fn prove(
