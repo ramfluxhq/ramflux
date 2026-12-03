@@ -19,6 +19,8 @@ struct Transfer {
     retired: Vec<Retired>,
     #[serde(default)]
     refusals: VecDeque<ItemRefusal>,
+    #[serde(default)]
+    first_seq: u64,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -29,8 +31,8 @@ struct ItemRefusal {
     code: crate::error::GeneratedRefusalCode,
 }
 
-// The wire TTL is u32 seconds. Keep every retired id for that entire maximum
-// lifetime; refuse a replacement at capacity instead of weakening its replay fence.
+// Retired ids fence replay for the wire TTL (u32 seconds). At capacity the oldest id is
+// evicted; the inbox-sequence ordering in `advance` keeps an evicted id from returning.
 const RETIRED_CAPACITY: usize = 256;
 #[derive(Clone, Deserialize, Serialize)]
 struct Retired {
@@ -45,24 +47,60 @@ fn refused(reason: &str) -> SdkError {
     }
 }
 
+// A page whose predecessor has not been accepted yet is held (InboundPending) only while it
+// is within this many pages of the next expected one. Each held page is a retained inbox row
+// (at most 1 MiB, at most 64 rows for the whole account), so the held bytes per source stay
+// below 16 MiB. Beyond the window, or after the inbox retry bound, the page is refused.
+const HOLD_WINDOW: u64 = 16;
+// A same-source replacement of the active transfer waits for this much quiet time. It stays
+// below the sender's 120 s restart idle, and the retry backoff (2, 4, 8, 16 s) covers it.
+const QUIET_SECS: i64 = 30;
+// Not-ready deliveries of one page before its unready items are recorded as refusals. The
+// inbox policy retries a trusted source with backoff 2, 4, 8, 16, 32, 64, 64 s and dead-letters
+// the entry on the ninth failure (about 254 s). The eighth failure, about 190 s after the
+// first, is the last one that can still act: it covers the 150 s pairing window of the end-to-end
+// flow with margin and leaves the successors of the page their own retries. A longer wait would
+// need the inbox policy itself, or a wake on contact arrival (its redrive only knows the
+// manifest and message_target classes, so there is no small hook).
+const UNREADY_LIMIT: u32 = 8;
+
+fn not_ready(reason: &str) -> SdkError {
+    SdkError::InboundPending(reason.into())
+}
+
 impl Transfer {
     // Only a newly accepted page refreshes the inactivity deadline. Retransmits cannot
     // hold the source's single transfer open forever or switch its active transfer id.
-    fn advance(&mut self, page: &g::HistoryPage, now: i64) -> Result<bool, SdkError> {
+    // `seq` is the gateway inbox sequence of the carrying entry (0 = unknown); it is the only
+    // ordering an authenticated transfer carries, because transfer ids are random.
+    fn advance(&mut self, page: &g::HistoryPage, now: i64, seq: u64) -> Result<bool, SdkError> {
         self.retired.retain(|row| row.until > now);
         if self.retired.iter().any(|row| row.id == page.transfer_id) {
             return Err(refused("retired history transfer"));
         }
+        let fresh_start = page.page == 0 && page.previous_page_digest == [0; 32];
         if !self.id.is_empty() && self.id != page.transfer_id {
-            // The state is keyed by the authenticated source, so another source can never reach
-            // this branch. The same source re-staging from page zero cleanly replaces its own
-            // chain at once (items already imported stay, re-sent ones settle as replays); a
-            // different id that is not a fresh chain start is still interleaving.
-            if page.page != 0 || page.previous_page_digest != [0; 32] {
-                return Err(refused("interleaved history transfer"));
+            // The state is keyed by the authenticated source, so another source never
+            // reaches this branch.
+            if !fresh_start {
+                // Its page zero (or an earlier page) is still in flight behind the active chain.
+                return if page.page <= HOLD_WINDOW {
+                    Err(not_ready("history page awaits its transfer start"))
+                } else {
+                    Err(refused("interleaved history transfer"))
+                };
             }
+            if seq != 0 && self.first_seq != 0 && seq < self.first_seq {
+                return Err(refused("older history transfer"));
+            }
+            if now.saturating_sub(self.accepted_at) < QUIET_SECS {
+                return Err(not_ready("history transfer replacement waits for quiet"));
+            }
+            // Oldest-first eviction cannot reopen a still-deliverable id: any envelope of an
+            // evicted transfer carries a smaller inbox sequence than the active chain start,
+            // which the check above refuses.
             if self.retired.len() >= RETIRED_CAPACITY {
-                return Err(refused("history retired-transfer capacity"));
+                self.retired.remove(0);
             }
             self.retired.push(Retired {
                 id: self.id.clone(),
@@ -72,14 +110,16 @@ impl Transfer {
             self.pages.clear();
         }
         if self.id.is_empty() {
-            if page.page != 0 || page.previous_page_digest != [0; 32] {
-                return Err(refused("history transfer must start at page zero"));
+            if !fresh_start {
+                return if page.page != 0 && page.page <= HOLD_WINDOW {
+                    Err(not_ready("history page awaits its transfer start"))
+                } else {
+                    Err(refused("history transfer must start at page zero"))
+                };
             }
             self.id.clone_from(&page.transfer_id);
+            self.first_seq = seq;
         } else {
-            if self.id != page.transfer_id {
-                return Err(refused("interleaved history transfer"));
-            }
             if let Some(digest) = self.pages.get(&page.page) {
                 return if digest == &page.page_digest {
                     Ok(false)
@@ -87,9 +127,12 @@ impl Transfer {
                     Err(SdkError::ReplayMismatch)
                 };
             }
-            if self.last_page.checked_add(1) != Some(page.page)
-                || self.last_digest != page.previous_page_digest
-            {
+            let expected = self.last_page.saturating_add(1);
+            if page.page > expected && page.page - expected < HOLD_WINDOW {
+                // The predecessor is not accepted yet; a genuine mismatch is judged when it is.
+                return Err(not_ready("history page awaits its predecessor"));
+            }
+            if page.page != expected || self.last_digest != page.previous_page_digest {
                 return Err(refused("history page chain gap or mismatch"));
             }
         }
@@ -176,6 +219,7 @@ impl RamfluxClient {
     pub(crate) fn authorize_generated_history_page(
         &self,
         source: &ramflux_crypto::RootQualifiedDeviceRef,
+        entry: &GatewayInboxEntry,
         exact_control: &[u8],
     ) -> Result<g::HistoryPage, SdkError> {
         let local = self.owned_device_identity()?;
@@ -189,7 +233,7 @@ impl RamfluxClient {
             .map_err(|_| refused("history page exact-item digest mismatch"))?;
         let key = format!("routed/history-transfer/{}", source.storage_key());
         let mut state = self.account_db()?.load_actor_state::<Transfer>(&key)?.unwrap_or_default();
-        state.advance(&page, crate::time::now_unix_timestamp())?;
+        state.advance(&page, crate::time::now_unix_timestamp(), entry.inbox_seq.unwrap_or(0))?;
         Ok(page)
     }
 
@@ -200,11 +244,25 @@ impl RamfluxClient {
     ) -> Result<(), SdkError> {
         let source = self.authenticated_device_identity(HeadUse::NewAuthorization, entry)?;
         let db = self.account_db()?;
-        db.write_transaction(|| {
-            let page = self.authorize_generated_history_page(&source, exact_control)?;
-            let key = format!("routed/history-transfer/{}", source.storage_key());
+        let page = self.authorize_generated_history_page(&source, entry, exact_control)?;
+        let key = format!("routed/history-transfer/{}", source.storage_key());
+        // The not-ready counter lives outside the page transaction, which a pending item rolls
+        // back. Rows only exist for a page that is still waiting and are removed when it lands.
+        let tries_key = format!(
+            "routed/history-unready/{}/{}/{}",
+            source.storage_key(),
+            ramflux_protocol::encode_base64url(&page.transfer_id),
+            page.page
+        );
+        let tries = db.load_actor_state::<u32>(&tries_key)?.unwrap_or(0);
+        // At the bound the unready items become recorded refusals and the page advances, so one
+        // permanently unready item never costs the page (or, through the chain, its successors).
+        let give_up = tries.saturating_add(1) >= UNREADY_LIMIT;
+        let unready = std::cell::Cell::new(false);
+        let outcome = db.write_transaction(|| {
             let mut state = db.load_actor_state::<Transfer>(&key)?.unwrap_or_default();
-            if !state.advance(&page, crate::time::now_unix_timestamp())? {
+            let seq = entry.inbox_seq.unwrap_or(0);
+            if !state.advance(&page, crate::time::now_unix_timestamp(), seq)? {
                 return Ok(());
             }
             for (index, item) in page.items.iter().enumerate() {
@@ -214,6 +272,17 @@ impl RamfluxClient {
                     db.write_transaction(|| self.import_history_page_item(entry, &source, item));
                 let code = match imported {
                     Ok(()) => continue,
+                    Err(SdkError::InboundPending(reason)) if give_up => {
+                        tracing::warn!(
+                            transfer = %short(&page.transfer_id), page = page.page, item = index,
+                            tries, %reason, "own history item still not ready at the bound; recorded as refused"
+                        );
+                        crate::error::GeneratedRefusalCode::OriginCommitmentMismatch
+                    }
+                    Err(error @ SdkError::InboundPending(_)) => {
+                        unready.set(true);
+                        return Err(error);
+                    }
                     Err(error) => {
                         let code = item_refusal(error)?;
                         tracing::warn!(
@@ -237,9 +306,20 @@ impl RamfluxClient {
                 transfer = %short(&page.transfer_id), page = page.page, items = page.items.len(),
                 "own history page accepted"
             );
+            db.remove_actor_state(&tries_key)?;
             db.persist_actor_state(&key, &state)?;
             Ok(())
-        })
+        });
+        if let Err(error) = &outcome
+            && unready.get()
+        {
+            tracing::debug!(
+                transfer = %short(&page.transfer_id), page = page.page, tries = tries + 1,
+                %error, "own history page not ready; the inbound retry applies"
+            );
+            db.write_transaction(|| db.persist_actor_state(&tries_key, &tries.saturating_add(1)))?;
+        }
+        outcome
     }
 }
 
@@ -286,7 +366,7 @@ mod tests {
     }
 
     #[test]
-    fn history_retired_transfer_fences_refuse_at_capacity_without_eviction() -> Result<(), SdkError>
+    fn history_retired_transfer_fences_evict_the_oldest_at_capacity_and_replacements_wait_for_quiet() -> Result<(), SdkError>
     {
         let first = g::HistoryPage {
             transfer_id: vec![1; 32],
@@ -295,20 +375,27 @@ mod tests {
             ..Default::default()
         };
         let mut state = Transfer::default();
-        assert!(state.advance(&first, 100)?);
+        assert!(state.advance(&first, 100, 1_000)?);
         state.retired = (0..RETIRED_CAPACITY)
             .map(|index| Retired { id: index.to_be_bytes().to_vec(), until: 1_000 })
             .collect();
         let replacement = g::HistoryPage { transfer_id: vec![3; 32], ..first.clone() };
-        assert!(state.advance(&replacement, 160).is_err());
-        assert_eq!(state.id, first.transfer_id);
-        assert_eq!(state.retired.len(), RETIRED_CAPACITY);
-        assert!(state.advance(&replacement, 1_000)?);
         assert!(
-            state.advance(&first, 1_060).is_err(),
+            matches!(state.advance(&replacement, 120, 1_000), Err(SdkError::InboundPending(_))),
+            "a replacement inside the quiet window is retried, not refused"
+        );
+        assert_eq!(state.id, first.transfer_id);
+        assert!(
+            matches!(state.advance(&replacement, 160, 999), Err(SdkError::GeneratedRefused { .. })),
+            "an older transfer cannot displace the active one"
+        );
+        assert!(state.advance(&replacement, 160, 1_000)?);
+        assert_eq!(state.retired.len(), RETIRED_CAPACITY);
+        assert!(state.retired.iter().all(|row| row.id != 0usize.to_be_bytes().to_vec()));
+        assert!(
+            state.advance(&first, 1_060, 1_000).is_err(),
             "a retired id never replaces the current chain"
         );
-        assert_eq!(state.retired.len(), 1);
         Ok(())
     }
 
@@ -322,11 +409,11 @@ mod tests {
             page_digest: vec![2; 32],
             ..Default::default()
         };
-        assert!(state.advance(&first, 100)?);
-        assert!(!state.advance(&first, 120)?);
+        assert!(state.advance(&first, 100, 1_000)?);
+        assert!(!state.advance(&first, 120, 1_000)?);
         assert_eq!(state.accepted_at, 100);
         first.page_digest[0] ^= 1;
-        assert!(matches!(state.advance(&first, 121), Err(SdkError::ReplayMismatch)));
+        assert!(matches!(state.advance(&first, 121, 1_000), Err(SdkError::ReplayMismatch)));
         first.page_digest[0] ^= 1;
         let mut second = g::HistoryPage {
             page: 1,
@@ -335,28 +422,28 @@ mod tests {
             ..first.clone()
         };
         second.transfer_id[0] ^= 1;
-        assert!(state.advance(&second, 122).is_err());
+        assert!(state.advance(&second, 122, 1_000).is_err());
         second.transfer_id[0] ^= 1;
         second.page = 2;
-        assert!(state.advance(&second, 123).is_err());
+        assert!(state.advance(&second, 123, 1_000).is_err());
         second.page = 1;
         second.previous_page_digest[0] ^= 1;
-        assert!(state.advance(&second, 124).is_err());
+        assert!(state.advance(&second, 124, 1_000).is_err());
         second.previous_page_digest[0] ^= 1;
-        assert!(state.advance(&second, 125)?);
-        assert!(!state.advance(&first, 130)?, "an earlier exact replay settles");
+        assert!(state.advance(&second, 125, 1_000)?);
+        assert!(!state.advance(&first, 130, 1_000)?, "an earlier exact replay settles");
         assert_eq!(state.accepted_at, 125);
-        assert!(!state.advance(&second, 185)?, "idle exact replay still settles");
+        assert!(!state.advance(&second, 185, 1_000)?, "idle exact replay still settles");
         let third = g::HistoryPage {
             page: 2,
             previous_page_digest: second.page_digest.clone(),
             page_digest: vec![4; 32],
             ..second.clone()
         };
-        assert!(state.advance(&third, 186)?, "delayed continuation retains the active chain");
+        assert!(state.advance(&third, 186, 1_000)?, "delayed continuation retains the active chain");
         first.transfer_id[0] ^= 1;
-        assert!(state.advance(&first, 246)?);
-        assert!(state.advance(&second, 247).is_err(), "retired id cannot replace the new chain");
+        assert!(state.advance(&first, 246, 1_000)?);
+        assert!(state.advance(&second, 247, 1_000).is_err(), "retired id cannot replace the new chain");
         Ok(())
     }
 }

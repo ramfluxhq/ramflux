@@ -770,7 +770,7 @@ impl RamfluxClient {
             self.authorize_generated_pair_control(opened, entry)?;
         }
         if matches!(control.payload.as_ref(), Some(g::control::Payload::OwnHistory(_))) {
-            self.authorize_generated_history_page(&source, scanned.body)?;
+            self.authorize_generated_history_page(&source, entry, scanned.body)?;
         }
         match control.payload.as_ref() {
             Some(g::control::Payload::RecoveryControl(recovery)) => {
