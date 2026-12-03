@@ -243,6 +243,31 @@ pub(crate) fn note_network_change() {
     NETWORK_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Background turns do not reconnect for a group whose Open bucket just refused issuance.
+const EXHAUSTED_BACKOFF: std::time::Duration = std::time::Duration::from_secs(60);
+static EXHAUSTED: std::sync::Mutex<std::collections::BTreeMap<ReissueKey, std::time::Instant>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn wait_if_exhausted(key: &ReissueKey) -> Result<(), SdkError> {
+    let mut table = EXHAUSTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = std::time::Instant::now();
+    table.retain(|_, at| now.saturating_duration_since(*at) < EXHAUSTED_BACKOFF);
+    match table.get(key) {
+        Some(at) => {
+            let wait = EXHAUSTED_BACKOFF.saturating_sub(now.saturating_duration_since(*at));
+            Err(fail("rate_limited", format!("open:{}", wait.as_secs().max(1))))
+        }
+        None => Ok(()),
+    }
+}
+
+fn note_exhausted(key: ReissueKey) {
+    let mut table = EXHAUSTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if table.len() < REISSUE_TABLE_MAX {
+        table.insert(key, std::time::Instant::now());
+    }
+}
+
 /// One fresh issuance after a rejection per window; a refusal keeps the stored proof.
 fn allow_reissue(key: &ReissueKey) -> Result<(), SdkError> {
     let mut table = REISSUED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -382,8 +407,19 @@ where
     }
     // Do not debit the wallet before a failed connection. Once taken, the proof
     // is durable and reused even if its acknowledgement or subscription is lost.
+    let exhausted = (root.to_path_buf(), store.session_owner()?.to_owned(), *group);
+    wait_if_exhausted(&exhausted)?;
     let socket = connect(endpoint, root).await?;
-    let first = issue().await?;
+    let first = match issue().await {
+        Ok(first) => first,
+        Err(error) => {
+            if matches!(&error, SdkError::Mls { code: "rate_limited", detail } if detail.starts_with("open"))
+            {
+                note_exhausted(exhausted);
+            }
+            return Err(error);
+        }
+    };
     establish(socket, &first, true).await
 }
 
