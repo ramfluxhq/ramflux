@@ -521,15 +521,26 @@ impl AccountRuntime {
     async fn prepare_receive_turn(
         &mut self,
     ) -> Result<(Option<tokio::time::Instant>, Option<tokio::time::Instant>), SdkError> {
+        let _work = crate::client::call::signal_trace::Work::start("prepare_receive_turn", None);
         if let Some(account) = self.state.accounts.get(&self.id) {
+            let _work =
+                crate::client::call::signal_trace::Work::start("prepare_media_reconcile", None);
             super::media::reconcile(account);
         }
-        self.refresh_transient_host().await;
+        {
+            let _work =
+                crate::client::call::signal_trace::Work::start("prepare_transient_host", None);
+            self.refresh_transient_host().await;
+        }
         self.publish_transient_updates();
         self.publish_cleared_updates();
         let transient = self.transient_deadline();
         let username = self.username.deadline();
-        Box::pin(self.refresh_pairing_reader_generation()).await?;
+        {
+            let _work =
+                crate::client::call::signal_trace::Work::start("prepare_pairing_readers", None);
+            Box::pin(self.refresh_pairing_reader_generation()).await?;
+        }
         Ok((transient, username))
     }
 
@@ -751,17 +762,25 @@ impl AccountRuntime {
     }
 
     async fn sync(&mut self) -> Result<bool, SdkError> {
-        let prx_activity = match self.state.accounts.get(&self.id) {
-            Some(account) => crate::prx_owner::resume_history_erases(
-                self.state.config.prx_client().as_deref(),
-                &account.client,
-                &self.state.config.data_root,
-            )
-            .await
-            .unwrap_or(false),
-            None => false,
+        let prx_activity = {
+            let _work =
+                crate::client::call::signal_trace::Work::start("maintenance_prx_erase", None);
+            match self.state.accounts.get(&self.id) {
+                Some(account) => crate::prx_owner::resume_history_erases(
+                    self.state.config.prx_client().as_deref(),
+                    &account.client,
+                    &self.state.config.data_root,
+                )
+                .await
+                .unwrap_or(false),
+                None => false,
+            }
         };
-        let lease_activity = Box::pin(self.maintain_branch_lease()).await?;
+        let lease_activity = {
+            let _work =
+                crate::client::call::signal_trace::Work::start("maintenance_branch_lease", None);
+            Box::pin(self.maintain_branch_lease()).await?
+        };
         let deadline = tokio::time::Instant::now() + self.timeouts.sync;
         tokio::time::timeout_at(deadline, self.sync_pass())
             .await
@@ -770,18 +789,35 @@ impl AccountRuntime {
     }
 
     async fn sync_pass(&mut self) -> Result<bool, SdkError> {
+        let _work = crate::client::call::signal_trace::Work::start("sync_pass", None);
         self.refresh_networking_expiry().await;
         self.service_waiting_commands().await?;
-        self.maintain_pairing_own_sync().await;
+        {
+            let _work = crate::client::call::signal_trace::Work::start("maintenance_pairing", None);
+            self.maintain_pairing_own_sync().await;
+        }
         self.service_waiting_commands().await?;
         self.maintain_agent_record_broadcast();
-        self.maintain_agent_owner_contact().await;
+        {
+            let _work =
+                crate::client::call::signal_trace::Work::start("maintenance_agent_contact", None);
+            self.maintain_agent_owner_contact().await;
+        }
         self.service_waiting_commands().await?;
-        let activity = self.record_local_maintenance().await?;
+        let activity = {
+            let _work = crate::client::call::signal_trace::Work::start("maintenance_local", None);
+            self.record_local_maintenance().await?
+        };
         if let Some(account) = self.state.accounts.get(&self.id)
             && let Ok(pin) = crate::attachment_send::authority(&account.client)
         {
-            crate::attachment_send::hooks::sweep(account, &pin).await;
+            {
+                let _work = crate::client::call::signal_trace::Work::start(
+                    "maintenance_attachment_sweep",
+                    None,
+                );
+                crate::attachment_send::hooks::sweep(account, &pin).await;
+            }
         }
         // The local pass may have adopted the new primary. A rebind staged before that
         // adoption stays unqueued; this tick sends it, and later ticks retry until it is.

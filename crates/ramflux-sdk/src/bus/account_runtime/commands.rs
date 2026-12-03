@@ -285,6 +285,10 @@ impl AccountRuntime {
     pub(super) async fn apply(&mut self, command: AccountCommand) -> Result<bool, SdkError> {
         #[cfg(test)]
         let direct_component = command.admission.is_none() && command.private.is_none();
+        let _work = crate::client::call::signal_trace::Work::start(
+            &command.request.method,
+            command.admission.as_ref().map(|admission| admission.admitted_at),
+        );
         let method = command.request.method.clone();
         let started = tokio::time::Instant::now();
         tracing::debug!(

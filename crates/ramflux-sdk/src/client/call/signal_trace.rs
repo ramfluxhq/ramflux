@@ -162,3 +162,50 @@ pub(crate) fn capable_reply(frame: &crate::gateway::session_push::CapableServerF
         _ => {}
     }
 }
+
+/// Account work spans share the opt-in event budget with control timings.
+pub(crate) struct Work {
+    _timing: Wait,
+}
+impl Work {
+    pub(crate) fn start(kind: &str, queued: Option<tokio::time::Instant>) -> Self {
+        let start = enabled().then(Instant::now);
+        let timing = Wait {
+            stage: "account_work",
+            attempt: if start.is_some() { ATTEMPT.fetch_add(1, Ordering::Relaxed) } else { 0 },
+            start,
+        };
+        if start.is_some()
+            && let Some(session) = session()
+        {
+            let kind = if kind.len() <= 128
+                && kind.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_'))
+            {
+                kind
+            } else {
+                "unclassified_command"
+            };
+            let mut fields = serde_json::Map::from_iter([
+                ("kind".to_owned(), json!("voice_signal")),
+                ("stage".to_owned(), json!("account_work")),
+                ("variant".to_owned(), json!("running")),
+                ("method".to_owned(), json!(kind)),
+                ("attempt".to_owned(), json!(timing.attempt)),
+            ]);
+            if let Some(queued) = queued {
+                fields.insert(
+                    "delay_ms".to_owned(),
+                    json!(u64::try_from(queued.elapsed().as_millis()).unwrap_or(u64::MAX)),
+                );
+            }
+            session.record(
+                "I",
+                "voice.signal",
+                "account_work",
+                serde_json::Value::Object(fields),
+                None,
+            );
+        }
+        Self { _timing: timing }
+    }
+}

@@ -196,15 +196,25 @@ pub(crate) fn prepare_receive(
     account: &LocalBusAccountState,
     generation: u64,
 ) -> Result<super::connection_manager::ReceivePlan, SdkError> {
-    account.client.prune_surface_resync_state()?;
+    let _work = crate::client::call::signal_trace::Work::start("prepare_receive", None);
+    {
+        let _work = crate::client::call::signal_trace::Work::start("receive_prune_history", None);
+        account.client.prune_surface_resync_state()?;
+    }
     let db = account.client.account_db()?;
     let target = account.target_delivery_id.as_str();
     let now = now_unix_timestamp();
     let turn = expire_receive_holds(db, target, generation, now)?;
-    redrive_if_state_changed(&account.client)?;
+    {
+        let _work = crate::client::call::signal_trace::Work::start("receive_redrive", None);
+        redrive_if_state_changed(&account.client)?;
+    }
     let cursor = account.client.gateway_receive_cursor(&account.target_delivery_id)?;
     let mut entries = Vec::new();
-    let mut keys = append_pending_entries(account, &mut entries, now)?;
+    let mut keys = {
+        let _work = crate::client::call::signal_trace::Work::start("receive_pending_entries", None);
+        append_pending_entries(account, &mut entries, now)?
+    };
     let retries = entries
         .into_iter()
         .map(|entry| {
@@ -854,6 +864,7 @@ fn append_pending_entries(
 
 /// Bounded local housekeeping is available even while admission is pending.
 pub(crate) fn maintain_local(account: &mut LocalBusAccountState) -> Result<usize, SdkError> {
+    let _work = crate::client::call::signal_trace::Work::start("maintain_local", None);
     wake_due_inbox_retries(account)?;
     account.client.account_db()?.expire_backup_pairs(now_unix_timestamp())?;
     if let Err(error) = account.client.account_db().and_then(|db| {

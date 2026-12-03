@@ -247,14 +247,34 @@ impl AccountRuntime {
         if matches!(&work, AccountWork::Courier(_)) {
             tokio::spawn(async {}).await.map_err(|_| SdkError::NetworkingPending)?;
         }
-        let _timing = crate::client::call::signal_trace::Wait::new(match &work {
-            AccountWork::GroupPoll { .. } => "actor_group_poll",
-            AccountWork::ApplyPage { .. } => "actor_receive",
-            AccountWork::Courier(_) => "actor_courier",
-            AccountWork::PrepareMlsReceive { .. } => "actor_mls_receive",
-            AccountWork::AckResults { .. } => "actor_ack_results",
-            _ => "actor_other",
-        });
+        let _work = crate::client::call::signal_trace::Work::start(
+            match &work {
+                AccountWork::GroupPoll { .. } => "GroupPoll",
+                AccountWork::Fatal { .. } => "Fatal",
+                AccountWork::Courier(_) => "Courier",
+                AccountWork::EnsureDm { .. } => "EnsureDm",
+                AccountWork::PrepareMlsReceive { .. } => "PrepareMlsReceive",
+                AccountWork::Contacts(_) => "Contacts",
+                AccountWork::OwnCopy(_) => "OwnCopy",
+                AccountWork::Receipts(_) => "Receipts",
+                AccountWork::Directory(_) => "Directory",
+                AccountWork::PrepareReceiveEpoch { .. } => "PrepareReceiveEpoch",
+                AccountWork::ResetReceiveEpoch { .. } => "ResetReceiveEpoch",
+                AccountWork::PrepareReceive { .. } => "PrepareReceive",
+                AccountWork::ApplyPage { .. } => "ApplyPage",
+                AccountWork::SettleRetained { .. } => "SettleRetained",
+                AccountWork::AckPermit { .. } => "AckPermit",
+                AccountWork::AckResults { .. } => "AckResults",
+                AccountWork::AckFlush { .. } => "AckFlush",
+                AccountWork::ReceiveObservation { .. } => "ReceiveObservation",
+                AccountWork::StageIntake { .. } => "StageIntake",
+                AccountWork::Metadata { .. } => "Metadata",
+                AccountWork::Prepare { .. } => "Prepare",
+                AccountWork::Connected { .. } => "Connected",
+                AccountWork::Failed { .. } => "Failed",
+            },
+            None,
+        );
         let result = self.apply_connection_work_inner(work).await;
         if let Some(account) = self.state.accounts.get(&self.id) {
             super::super::media::reconcile(account);
