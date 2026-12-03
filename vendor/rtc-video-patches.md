@@ -6,10 +6,10 @@ MIT/Apache-2.0 licences. Original crates.io archive checksums from Cargo.lock:
 - rtc-rtp: `2a640f266927139a899a3a93b5cf4aa3626594ee2e5d26202b60930bb42cb445`
 - rtc-media: `a76840ad2aff52efeb16a613db26c16981841a6cf50907bff950884f00f9d9a9`
 
-Both are explicit workspace members so all-target checks include their existing
-dev dependencies and upstream tests. Their original package resolver declarations
-are removed in favor of the workspace resolver. No runtime dependency is added.
-Cargo.lock records the resulting upstream dev-dependency graph.
+Both are path dependencies excluded from the workspace, like the other vendored
+crates: their upstream dev dependencies and benches are not part of the product
+graph or Cargo.lock. Their original package resolver declarations are removed.
+No runtime dependency is added.
 
 Patch inventory:
 
