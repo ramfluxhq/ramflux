@@ -922,7 +922,9 @@ async fn resubmit(
     let Some(out) = parts.store.outbox(&group.group_id)? else {
         return Ok(());
     };
-    if super::media::reconcile_outbox(parts.store, group, &out)? {
+    if super::media::reconcile_outbox(parts.store, group, &out)?
+        || post::reconcile_text_outbox(parts.store, group, &out)?
+    {
         return Ok(());
     }
     let envelope = ramflux_crypto::large_group::Envelope::decode(&out.bytes)

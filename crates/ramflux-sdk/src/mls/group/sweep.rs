@@ -20,16 +20,21 @@ const SWEEP_SLICES: usize = 8;
 /// Small accounts sweep at least this many groups per slice.
 const SWEEP_MIN: usize = 4;
 const TABLE_MAX: usize = 1024;
+/// An explicit full read (refresh without an id, first turn after start or unlock) runs at most
+/// once per account in this time, and covers at most `FULL_MAX` groups; the rest follow by rotation.
+const FULL_INTERVAL: Duration = Duration::from_secs(30);
+const FULL_MAX: usize = 200;
 
 struct Sweep {
     at: Option<Instant>,
+    full_at: Option<Instant>,
     cursor: Option<[u8; 32]>,
 }
 
 static SWEEPS: Mutex<BTreeMap<(std::path::PathBuf, String), Sweep>> = Mutex::new(BTreeMap::new());
 
 /// Groups per slice for an account holding `groups` active groups.
-fn slice_len(groups: usize) -> usize {
+pub(super) fn slice_len(groups: usize) -> usize {
     groups.div_ceil(SWEEP_SLICES).max(SWEEP_MIN).min(groups)
 }
 
@@ -48,7 +53,7 @@ pub(super) fn next_slice(
     if table.len() >= TABLE_MAX && !table.contains_key(&key) {
         table.clear();
     }
-    let sweep = table.entry(key).or_insert(Sweep { at: None, cursor: None });
+    let sweep = table.entry(key).or_insert(Sweep { at: None, full_at: None, cursor: None });
     if sweep.at.is_some_and(|at| now.saturating_duration_since(at) < SWEEP_INTERVAL) {
         return Vec::new();
     }
@@ -57,6 +62,36 @@ pub(super) fn next_slice(
     let slice: Vec<[u8; 32]> =
         active.iter().cycle().skip(start).take(len).copied().collect::<Vec<_>>();
     sweep.cursor = slice.last().copied();
+    sweep.at = Some(now);
+    slice
+}
+
+/// The groups of an explicit full read: all of `active` up to `FULL_MAX` from the rotation cursor,
+/// or empty when the last full read of this account was under `FULL_INTERVAL` ago. It also counts
+/// as the regular slice, so the rotation is not charged twice.
+pub(super) fn full_read(
+    root: &Path,
+    account: &str,
+    active: &[[u8; 32]],
+    now: Instant,
+) -> Vec<[u8; 32]> {
+    if active.is_empty() {
+        return Vec::new();
+    }
+    let mut table = SWEEPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let key = (root.to_path_buf(), account.to_owned());
+    if table.len() >= TABLE_MAX && !table.contains_key(&key) {
+        table.clear();
+    }
+    let sweep = table.entry(key).or_insert(Sweep { at: None, full_at: None, cursor: None });
+    if sweep.full_at.is_some_and(|at| now.saturating_duration_since(at) < FULL_INTERVAL) {
+        return Vec::new();
+    }
+    let start = sweep.cursor.map_or(0, |last| active.partition_point(|id| *id <= last));
+    let slice: Vec<[u8; 32]> =
+        active.iter().cycle().skip(start).take(FULL_MAX.min(active.len())).copied().collect();
+    sweep.cursor = slice.last().copied();
+    sweep.full_at = Some(now);
     sweep.at = Some(now);
     slice
 }

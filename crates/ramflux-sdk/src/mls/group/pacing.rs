@@ -22,6 +22,8 @@ const HORIZON_MAX: Duration = Duration::from_secs(30);
 const GATEWAY_BACKOFF_MIN: u64 = 30;
 const GATEWAY_BACKOFF_SPAN: u64 = 31;
 const BACKOFF_TABLE_MAX: usize = 4096;
+/// The gateway's per-source operation window, the earliest a refused operation can succeed.
+pub(super) const GATE_WINDOW_S: u64 = 60;
 
 tokio::task_local! {
     static BACKGROUND: ();

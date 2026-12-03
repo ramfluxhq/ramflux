@@ -12,6 +12,7 @@ use crate::bus::connection_manager::AccountWork;
 use crate::bus::state::LocalBusAccountState;
 use crate::{RamfluxClient, SdkError};
 
+const READ_DUE: &str = "rf/lg/read-due";
 pub(super) const DEVICE_JOBS: &str = "rf/lg/device-jobs";
 const POLL_SECONDS: u64 = 10;
 pub(super) const PENDING_POLL_MS: u64 = POLL_SECONDS * 1000;
@@ -143,7 +144,9 @@ async fn background(
     mut cancel: watch::Receiver<bool>,
     sender: mpsc::Sender<AccountWork>,
 ) {
-    let mut foreground = false;
+    // The first turn after start or unlock reads every group once, so notices missed while the
+    // account was suspended are recovered and the group sockets are subscribed again.
+    let mut foreground = true;
     let mut notices = Vec::new();
     loop {
         let buffered = tokio::select! { biased; _ = cancel.changed() => break, result = session::notices(&root, &account) => result };
@@ -332,6 +335,7 @@ impl GroupEngine<'_> {
         // belong to the current sweep slice (`sweep.rs`). It never reads every held group.
         let mut maintain: Vec<[u8; 32]> = scanned;
         let mut active = Vec::new();
+        let mut due = Vec::new();
         for id in store.index_ids()? {
             let Some(group) = store.group(&id)? else { continue };
             if group.removed {
@@ -346,7 +350,10 @@ impl GroupEngine<'_> {
                 continue;
             }
             active.push(id);
-            let work = local_work(&store, &id, now_ms)?;
+            if store.read::<bool>(READ_DUE, &id)?.unwrap_or(false) {
+                due.push(id);
+            }
+            let work = local_work(&store, &id, now_ms)? || due.last() == Some(&id);
             if work {
                 maintain.push(id);
             }
@@ -355,13 +362,21 @@ impl GroupEngine<'_> {
             }
         }
         active.sort_unstable();
-        let slice = super::sweep::next_slice(
-            &join::data_root(self.client)?,
-            store.session_owner()?,
-            &active,
-            std::time::Instant::now(),
-        );
+        let root = join::data_root(self.client)?;
+        let now = std::time::Instant::now();
+        let mut full = Vec::new();
+        if foreground {
+            full = super::sweep::full_read(&root, store.session_owner()?, &active, now);
+        }
+        // A full read only reads; maintenance (status, election, admission) stays on the slice.
+        let slice = if full.is_empty() {
+            super::sweep::next_slice(&root, store.session_owner()?, &active, now)
+        } else {
+            full.iter().copied().take(super::sweep::slice_len(active.len())).collect()
+        };
+        ids.extend(full.iter().copied());
         ids.extend(slice.iter().copied());
+        due.sort_unstable();
         maintain.extend(slice.iter().copied());
         maintain.sort_unstable();
         maintain.dedup();
@@ -376,7 +391,12 @@ impl GroupEngine<'_> {
         );
         for id in ids.clone() {
             match self.apply(&id, now_ms).await {
-                Ok(events) => self.events.borrow_mut().extend(events),
+                Ok(events) => {
+                    if due.binary_search(&id).is_ok() {
+                        store.remove(READ_DUE, &id)?;
+                    }
+                    self.events.borrow_mut().extend(events);
+                }
                 Err(SdkError::Mls { code: "pruned", .. }) => {
                     match self.rejoin(&id, now_ms).await? {
                         JoinOutcome::Pending { .. } => {
@@ -396,6 +416,11 @@ impl GroupEngine<'_> {
                     }
                 }
                 Err(error) => {
+                    // A read refused locally during the gateway backoff is not lost: the group
+                    // stays due and is read again as soon as the backoff ends.
+                    if super::pacing::is_gateway_refusal(&error) {
+                        store.write(READ_DUE, &id, &true)?;
+                    }
                     tracing::debug!(group_id = %host::b64(&id), %error, "group replay deferred");
                 }
             }
@@ -485,7 +510,11 @@ fn local_work(store: &Store, id: &[u8; 32], now_ms: u64) -> Result<bool, SdkErro
         || super::leave::pending(store, id)?
         || super::admit::work_pending(store, id)?
         || store.read::<bool>("rf/lg/snapshot-due", id)?.unwrap_or(false)
-        || super::post::queued_due(store, id, now_ms)?)
+        || super::post::queued_due(store, id, now_ms)?
+        || super::election::hot(store, id)?
+        || store
+            .read::<Vec<[u8; 32]>>("rf/lg/leaves", id)?
+            .is_some_and(|leaves| !leaves.is_empty()))
 }
 
 fn caught_up_groups(store: &Store) -> Result<Vec<([u8; 32], u64)>, SdkError> {

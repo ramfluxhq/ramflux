@@ -411,6 +411,12 @@ pub(crate) async fn submit(
                 pending.commit_projection()?;
             }
         }
+        // The gateway's own per-source gate answers the literal status `rate_limited`; host quota
+        // and pacing refusals use `quota` and `paced`. Classify it here, before the bucket
+        // rewrite below, so a send is kept queued and no wallet bucket is blamed.
+        if reply.status == "rate_limited" {
+            return Err(fail("rate_limited", format!("gateway:{}", super::pacing::GATE_WINDOW_S)));
+        }
         let code = status_code(&reply.status);
         if code == "rate_limited" {
             let retry = reply.retry_at_ms.map(|at| at.saturating_sub(now_ms).div_ceil(1000));
