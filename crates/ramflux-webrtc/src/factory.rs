@@ -196,12 +196,16 @@ impl PeerConnectionEventHandler for Handler {
 ///
 /// # Errors
 /// The runtime, the media engine, or the peer connection failed to start.
-pub async fn build(config: &TransportConfig) -> Result<Built, Error> {
+pub(crate) async fn build(
+    config: &TransportConfig,
+    stats: Arc<crate::stats::Stats>,
+) -> Result<Built, Error> {
     let runtime = shared_runtime()?;
     let video_feedback = Arc::new(AtomicBool::new(false));
     let (media, registry, target_bits) =
-        configured_media(config.video, Arc::clone(&video_feedback))?;
+        configured_media(config.video, Arc::clone(&video_feedback), stats)?;
     let codec = opus_codec();
+
     let policy =
         if config.relay_only { RTCIceTransportPolicy::Relay } else { RTCIceTransportPolicy::All };
     let servers = config.ice_servers.clone();
@@ -237,6 +241,7 @@ pub async fn build(config: &TransportConfig) -> Result<Built, Error> {
             .with_interceptor_registry(registry)
             .with_handler(handler)
             .with_runtime(Arc::clone(&runtime))
+            .with_dedicated_reactor_pool_size(crate::media_task::REACTOR_THREADS)
             .with_udp_addrs(binds)
             .build(),
     )
@@ -316,6 +321,7 @@ async fn build_video(
 fn configured_media(
     video: bool,
     feedback_active: Arc<AtomicBool>,
+    stats: Arc<crate::stats::Stats>,
 ) -> Result<(MediaEngine, Registry, Arc<AtomicU64>), Error> {
     let mut media = MediaEngine::default();
     let codec = opus_codec();
@@ -331,7 +337,13 @@ fn configured_media(
         SharedGcc { inner: Gcc::new(initial, min, max), target: Arc::clone(&target_bits) };
     let registry =
         configure_congestion_control(registry, estimator, CongestionFeedback::Twcc, &mut media)?;
-    let registry = registry.with(Slot::JitterBuffer, JitterBufferBuilder::new().build());
+    let registry = registry.with(
+        Slot::JitterBuffer,
+        crate::jitter_accounting::JitterAccounting {
+            inner: JitterBufferBuilder::new().build(),
+            stats,
+        },
+    );
     let registry = if video {
         registry.with(Slot::Pacer, crate::video::pacing::MediaPacer::new()).with(
             Slot::from(100_000),
@@ -357,7 +369,7 @@ fn opus_codec() -> RTCRtpCodecParameters {
     }
 }
 
-fn shared_runtime() -> Result<Arc<dyn Runtime>, Error> {
+pub(crate) fn shared_runtime() -> Result<Arc<dyn Runtime>, Error> {
     if let Some(existing) = RUNTIME.get() {
         return Ok(Arc::clone(existing));
     }

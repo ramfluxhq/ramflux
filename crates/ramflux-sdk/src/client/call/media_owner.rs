@@ -94,7 +94,7 @@ struct Running {
 
 struct Pump {
     cancel: watch::Sender<bool>,
-    task: tokio::task::JoinHandle<()>,
+    task: ramflux_webrtc::MediaTask,
 }
 
 fn audio_busy() -> SdkError {
@@ -290,10 +290,13 @@ impl OwnedMedia {
         if slot.is_some() {
             return;
         }
-        let Ok(handle) = tokio::runtime::Handle::try_current() else { return };
         let (cancel, watch_rx) = watch::channel(false);
         let token = self.token;
-        let task = handle.spawn(async move { pump(token, transport, watch_rx).await });
+        let Ok(task) =
+            ramflux_webrtc::spawn_media(async move { pump(token, transport, watch_rx).await })
+        else {
+            return;
+        };
         *slot = Some(Pump { cancel, task });
     }
 
@@ -397,26 +400,51 @@ impl OwnedMedia {
     }
 }
 
-async fn pump(token: u64, transport: VoiceTransport, mut cancel: watch::Receiver<bool>) {
+async fn pump(token: u64, transport: VoiceTransport, cancel: watch::Receiver<bool>) {
+    // Both directions live on the bounded media reactor, away from account storage work.
+    tokio::join!(
+        pump_capture(token, &transport, cancel.clone()),
+        pump_render(token, &transport, cancel)
+    );
+}
+
+async fn pump_capture(token: u64, transport: &VoiceTransport, mut cancel: watch::Receiver<bool>) {
+    // Preserve the callback bridge's existing atomic-only capture sampling cadence.
     let mut tick = tokio::time::interval(Duration::from_millis(5));
     loop {
         if *cancel.borrow() {
             break;
         }
         tokio::select! {
+            biased;
             _ = cancel.changed() => break,
             _ = tick.tick() => {}
         }
         if pcm_bridge::is_open(token) {
             while let Some(frame) = pcm_bridge::pop_capture(token) {
-                let _ = transport.push_pcm(&frame).await;
+                let started = Instant::now();
+                let result = transport.push_pcm(&frame).await;
+                pcm_bridge::note_tx(token, started.elapsed(), result.is_err());
             }
-            while let Ok(Some(frame)) = transport.take_pcm() {
-                let _ = pcm_bridge::push_render(token, &frame);
-            }
-        } else {
-            while let Ok(Some(_)) = transport.take_pcm() {}
         }
+    }
+}
+
+async fn pump_render(token: u64, transport: &VoiceTransport, mut cancel: watch::Receiver<bool>) {
+    loop {
+        if *cancel.borrow() {
+            break;
+        }
+        let frame = tokio::select! {
+            biased;
+            _ = cancel.changed() => break,
+            frame = transport.next_pcm() => match frame { Ok(frame) => frame, Err(_) => break },
+        };
+        let started = Instant::now();
+        if pcm_bridge::is_open(token) {
+            let _ = pcm_bridge::push_render(token, &frame);
+        }
+        pcm_bridge::note_rx(token, started.elapsed());
     }
 }
 
@@ -515,6 +543,14 @@ impl RamfluxClient {
         if owned.receipt.call_id == call_id {
             owned.attach_transport(transport);
         }
+    }
+
+    pub(crate) fn voice_pcm_diagnostics(&self, call_id: &str) -> serde_json::Value {
+        self.in_process_media
+            .as_ref()
+            .filter(|owned| owned.receipt.call_id == call_id)
+            .and_then(|owned| pcm_bridge::diagnostics(owned.token))
+            .unwrap_or(serde_json::Value::Null)
     }
 
     /// Current in-process voice status for one call.
