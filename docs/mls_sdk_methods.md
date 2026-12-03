@@ -222,6 +222,10 @@ This contract does not add a new live Commit/Add validity exception.
 
 Declining an approved request before commit records a durable withdrawal before sending the existing private decline operation. A withdrawn request cannot be approved again or selected locally. If an admission has already won at the host, the immutable joined receipt wins and decline reports `request_decided` with `joined`; it does not remove a member. Otherwise the existing refusal wins and the remaining approved requests can be admitted in another batch. After a request reaches a verified terminal outcome, that exact host-signed receipt durably supersedes its deferred inspection note; no note is posted after terminal. Still-pending notes retain their per-request retry and BanEvidence verification.
 
+Admission fills according to the committing device's remaining daily Commit allowance: immediately at 75% or more, up to 60 seconds at 50–75%, and up to 300 seconds below 50%. The oldest locally ready request starts the window; an explicit approval starts readiness on the approving admin device. Polling, election slots and host communication add latency. A full 32-entry batch may proceed immediately. Each admission also budgets its State, Welcome, snapshot and any blob upload, keeping four Commit tokens for management. An unfunded device yields its election slots; an open group's funded members may commit in their own slots. Approval-group Invite commits still require an approving admin.
+
+Funding waits keep the existing pending response and durable approval; they do not refuse the request. Admission resumes after allowance replenishes if the request is still live and authorized. Optional private inspection notes have a uniform initial five-minute deferral and yield to a ready admission queue, so waiting does not consume that queue's admission funding. Their existing verification and terminal-receipt supersession rules remain in force.
+
 ### Post edits
 
 `group.message.edit {group_id, post_id, text, expected_revision}` edits a sent text post
