@@ -694,6 +694,7 @@ pub(crate) async fn welcome_poll(
         .ok_or_else(|| fail("bad_request", "Welcome lacks own leaf"))?;
     group.token_root_pk = genesis.token_root_pk;
     group.approval = genesis.approval;
+    super::settings::restore(store, &mut group)?;
     group.created_at_ms = genesis.created_at;
     group.join_pk = replacement_join_key.unwrap_or(genesis.join_pk_0);
     group.join_sk = [0; 32];

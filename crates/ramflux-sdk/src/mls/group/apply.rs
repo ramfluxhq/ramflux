@@ -1052,6 +1052,13 @@ fn apply_state(
     {
         return Err(fail("too_large", "admission State exceeds 1 MiB"));
     }
+    if entry.envelope.header.revoke_ban_ids.is_empty()
+        && matches!(entry.envelope.header.auth, ramflux_crypto::large_group::EnvAuth::AdminSig(_))
+        && entry.envelope.header.post_id == super::settings::document_id(bytes)?
+    {
+        require_state_admin(parts, group, sender_leaf)?;
+        return super::settings::receive(parts, group, bytes, entry);
+    }
     let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
         if !entry.envelope.header.revoke_ban_ids.is_empty() {
             return Err(fail("policy_rejected", "malformed unban plaintext"));
@@ -1281,6 +1288,7 @@ fn project_received(
             if *removed {
                 group.removed = true;
                 group.member = false;
+                super::settings::erase(parts, &group.group_id)?;
                 super::media::fence_unpublished(parts.store, &group.group_id)?;
             }
             project_commit(parts, group, entry, now_ms)?;

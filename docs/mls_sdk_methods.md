@@ -33,10 +33,10 @@ Tier is always 1000. `group_id` is 32 bytes, hex or base64url as the rest of the
 | `group.member.ban` | `{group_id, anchor}` | `{state: committed, log_seq}` | `not_admin`, `owner_protected`, `member_not_found`, `too_many_devices{max:100}`, `ban_capacity`, `policy_not_ready`, `group_dissolved` |
 | `group.member.unban` | `{group_id, anchor}` | `{state: applied, log_seq}` or `{state: unchanged}` | `not_admin`, `policy_not_ready`, `group_dissolved` |
 | `group.role.set` | `{group_id, anchor, role: admin \| member}` | `{state: committed, log_seq, appended_at}` | `not_admin{required: owner}` for promotion, `not_admin{required: admin}` for demotion, `owner_protected`, `paced` |
-| `group.avatar.set` | `{group_id, image: prepare_id}` | `{state: applied, log_seq, avatar: {avatar_id, updated_at}}` | `not_admin`, `avatar_too_large`, `avatar_invalid_image`, prepare ownership/expiry errors |
-| `group.avatar.clear` | `{group_id}` | `{state: applied, log_seq, avatar: null}` | `not_admin`, `not_member` |
+| `group.avatar.set` | `{group_id, image: prepare_id}` | `{state: applied, log_seq, avatar: {avatar_id, updated_at}}` | `not_admin`, `avatar_too_large`, `avatar_invalid_image`, `settings_conflict`, `settings_unavailable`, prepare ownership/expiry errors |
+| `group.avatar.clear` | `{group_id}` | `{state: applied, log_seq, avatar: null}` | `not_admin`, `not_member`, `settings_conflict`, `settings_unavailable` |
 | `group.avatar.get` | `{group_id}` | `{avatar: {avatar_id, updated_at}, path}` or `{avatar: null, path: null}` | `not_member`, membership/policy gate errors |
-| `group.settings.set` | `{group_id, name?, approval?, push?}` | name/approval: `{state: applied, log_seq}`; push only: `{state: applied}` | `not_admin` (name/approval only), `paced`, `not_member` |
+| `group.settings.set` | `{group_id, name?, approval?, push?}` | name/approval: `{state: applied, log_seq}`; push only: `{state: applied}` | `not_admin` (name/approval only), `settings_conflict`, `settings_unavailable`, `paced`, `not_member` |
 | `group.catch_up` | `{group_id, skip?: bool}` | `{state: running \| idle, done, total}` or `{state: rejoining}` | `not_member`, `rate_limited` |
 | `group.void` | `{group_id, log_seq}` | `{state: voided, epoch}` | `not_admin`, `void_not_head{head_log_seq}` |
 
@@ -241,4 +241,30 @@ and plaintext commitment so a joiner or new device recovers the current name and
 picture without a rename. This also works when an ordinary member forwards the
 snapshot. Previously applied settings sequences never regress. As with roster
 snapshot delivery, a bootstrap requires an honest online member; a malicious
-snapshot sender can withhold later settings until normal log replay reconciles them.
+snapshot sender can withhold settings that the joiner cannot decrypt in an older MLS
+epoch. A newer settings entry successfully applied from the retained log takes
+precedence over an older snapshot proof. Before its first settings base arrives,
+a joiner retains up to 16 valid settings documents and replays them in log order
+after the snapshot, including compare-and-set conflict checks. A snapshot without settings preserves
+known name and approval. An omitted or stale bootstrap proof cannot establish
+which inaccessible pre-join revision was latest; there is no authenticated latest
+settings pointer on the host. A standalone receipt also cannot prove that its
+base won a historical concurrent race. Bootstrap still relies on an honest online
+member for completeness and that historical outcome.
+
+Every complete settings document carries its `base_seq`. Live apply installs it
+only when that sequence matches the installed settings sequence; otherwise it
+records a drop and advances the cursor. The sender receives `settings_conflict`
+and can call `group.refresh`, read the current settings, and retry. Signed but
+unusable documents are recorded and skipped without replacing the current settings.
+Names must be nonempty after trimming, at most 256 UTF-8 bytes, and contain no
+control characters. Initial settings share the owner seed State; creating a group
+does not submit a second settings State or spend another commit token.
+
+Cache writes use a private temporary file and atomic rename, and unchanged bytes
+are not rewritten. Leave, removal and dissolution erase local settings and image
+cache. Account lock/sign-out removes the stored image and its bootstrap proof,
+retaining the sequence fence. After unlock the image is unavailable until an
+authenticated snapshot or later settings entry restores it; mutations return
+`settings_unavailable` in the meantime. Account removal erases its database,
+custody directory, and image cache; it does not wipe the shared daemon data root.

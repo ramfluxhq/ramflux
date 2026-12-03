@@ -5,7 +5,11 @@
 
 mod admin;
 mod avatar;
+mod avatar_cache;
 pub(crate) use avatar::size_error as avatar_size_error;
+pub(crate) use avatar_cache::{
+    erase_account_cache as erase_avatar_cache, erase_account_images as erase_avatar_images,
+};
 mod admission;
 mod admit;
 mod apply;
@@ -331,6 +335,14 @@ impl<'a> GroupEngine<'a> {
         if inaccessible {
             crate::attachment_send::fence_group(group_id);
             media::fence_unpublished(&store, group_id)?;
+            settings::erase(
+                &Parts {
+                    mls: self.runtime.mls(),
+                    store: &store,
+                    root: join::data_root(self.client)?,
+                },
+                group_id,
+            )?;
             crate::attachment_send::group_journal::fence_group(self.client, group_id)?;
         } else if result.is_ok() && media::has_pending(&store, group_id)? {
             self.media_due.borrow_mut().insert(*group_id);

@@ -65,9 +65,12 @@ impl GroupEngine<'_> {
         approval: bool,
         now_ms: u64,
     ) -> Result<Value, SdkError> {
+        if name.trim().is_empty() || name.len() > 256 || name.chars().any(char::is_control) {
+            return Err(fail("bad_request", "invalid group name"));
+        }
         let created = self.create(name, approval, now_ms).await?;
         seed_owner(self, &created.group_id, now_ms).await?;
-        self.initialize_settings(&created.group_id, now_ms).await?;
+        self.push_events(self.apply(&created.group_id, now_ms).await?);
         let invite =
             self.invite_put(&created.group_id, 100, 7 * 24 * 60 * 60 * 1000, now_ms).await?;
         Ok(json!({
@@ -760,6 +763,7 @@ impl GroupEngine<'_> {
         if name.is_some() || approval.is_some() {
             let seq = admin::set_named(&parts, group_id, name, approval, now_ms).await?;
             self.push_events(self.apply(group_id, now_ms).await?);
+            super::settings::confirmed(&store, group_id, seq)?;
             return Ok(json!({ "state": "applied", "log_seq": seq }));
         }
         Ok(json!({ "state": "applied" }))
@@ -817,7 +821,7 @@ async fn seed_owner(
     };
     let parts =
         Parts { mls: engine.runtime.mls(), store: &store, root: join::data_root(engine.client)? };
-    let body = super::roster::state(&admission)?;
+    let body = super::settings::seed_document(&store, &group, &super::roster::state(&admission)?)?;
     let seq = super::admin::admin_state(&parts, &mut group, &body, now_ms).await?;
     super::roster::remember(&store, group_id, &admission)?;
     super::roster::activate(&store, group_id, &[opened.p])?;
