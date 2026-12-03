@@ -237,8 +237,8 @@ PLI or local restart; submit SPS/PPS+IDR to acknowledge it through
 `keyframe_ack_revision`. Requests are coalesced to at most one per second per transport; nonzero request
 IDs are process-wide monotonic across transport replacement. Exhaustion closes
 video. Zero on an inactive/replacement transport means no request yet.
-Video RTP uses a separate library pacer with the GCC estimate less 64 kb/s;
-voice reserves 64 kb/s and dequeues first, so it cannot sit behind a video IDR
+Video RTP uses a separate library pacer with the GCC estimate less 96 kb/s;
+voice reserves 96 kb/s (64 kb/s Opus plus encrypted/RTP/RTCP overhead) and dequeues first, so it cannot sit behind a video IDR
 FIFO. Each video AU is metered conservatively before queueing, with a 73 KB
 burst and two jobs; the writer seals off the account actor and has a 100 ms
 admission-to-write deadline. RTP departure/network delay still needs real-run

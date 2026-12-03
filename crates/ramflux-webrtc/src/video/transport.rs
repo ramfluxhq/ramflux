@@ -258,7 +258,8 @@ impl VideoTransport {
     }
 
     fn target_bps(&self, max_rung: u32) -> u32 {
-        let available = crate::factory::load_bps(&self.target).saturating_sub(64_000);
+        let available = crate::factory::load_bps(&self.target)
+            .saturating_sub(u64::from(super::pacing::VOICE_BPS));
         if available < 192_000 {
             return 0;
         }

@@ -325,7 +325,7 @@ fn configured_media(
     }
     let registry = register_default_interceptors(Registry::new(), &mut media)?;
     let (initial, min, max) =
-        if video { (514_000.0, GCC_MIN, 1_564_000.0) } else { (GCC_INITIAL, GCC_MIN, GCC_MAX) };
+        if video { (546_000.0, GCC_MIN, 1_596_000.0) } else { (GCC_INITIAL, GCC_MIN, GCC_MAX) };
     let target_bits = Arc::new(AtomicU64::new(f64::to_bits(initial)));
     let estimator =
         SharedGcc { inner: Gcc::new(initial, min, max), target: Arc::clone(&target_bits) };

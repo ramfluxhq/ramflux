@@ -10,7 +10,9 @@ use rtc::sansio::Protocol;
 use rtc::shared::error::Error;
 use std::time::Instant;
 
-const VOICE_BPS: f64 = 64_000.0;
+// 64 kb/s maximum Opus + 21.2 kb/s worst SFrame/RTP/TWCC overhead at 50 fps,
+// plus RTCP/burst margin. The combined GCC estimate is not the voice encoder budget.
+pub(crate) const VOICE_BPS: u32 = 96_000;
 
 pub(crate) struct MediaPacer {
     voice: PacerInterceptor,
@@ -30,7 +32,7 @@ impl MediaPacer {
         video.pacer_mut().set_target_bitrate(450_000.0);
         Self {
             voice: PacerBuilder::new()
-                .with_target_bitrate(VOICE_BPS)
+                .with_target_bitrate(f64::from(VOICE_BPS))
                 .with_burst_bits(16_000.0)
                 .with_queue_limit(32)
                 .build(),
@@ -51,11 +53,13 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for MediaPacer {
         if let Some(Attribute::TargetBitrateChanged { bits_per_second }) =
             message.message.get(&Attribute::TargetBitrateChanged { bits_per_second: 0.0 })
         {
-            self.video.pacer_mut().set_target_bitrate((*bits_per_second - VOICE_BPS).max(0.0));
+            self.video
+                .pacer_mut()
+                .set_target_bitrate((*bits_per_second - f64::from(VOICE_BPS)).max(0.0));
         }
         self.voice.handle_read(message)?;
         // The library observes the shared estimate; restore the explicit voice reservation.
-        self.voice.pacer_mut().set_target_bitrate(VOICE_BPS);
+        self.voice.pacer_mut().set_target_bitrate(f64::from(VOICE_BPS));
         Ok(())
     }
     fn poll_read(&mut self) -> Option<TaggedPacket> {
