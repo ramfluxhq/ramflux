@@ -362,7 +362,7 @@ fn apply_one(
         | EnvKind::Post
         | EnvKind::State
         | EnvKind::Tombstone => {
-            if matches!(header.kind, EnvKind::State | EnvKind::Tombstone) {
+            if matches!(header.kind, EnvKind::State | EnvKind::Tombstone | EnvKind::Post) {
                 super::roster::cache_tree(parts, &group.group_id)?;
             }
             if header.kind == EnvKind::Commit {
@@ -440,6 +440,7 @@ fn apply_own(
         }
         group.applied_seq = entry.seq;
         group.log_seq = group.log_seq.max(entry.seq);
+        super::mutation::apply_own(&projected, group, entry)?;
         note_sent(&projected, group, header.post_id, header.kind, entry.seq, entry.appended_at_ms)?;
         note_head(&pending, group, entry)?;
         pending.put_group_progress(group)?;
@@ -451,6 +452,7 @@ fn apply_own(
             let pending = parts.store.staging();
             let projected = Parts { mls: parts.mls, store: &pending, root: parts.root.clone() };
             pending.clear_outbox(&group.group_id)?;
+            super::mutation::apply_own(&projected, group, entry)?;
             note_sent(
                 &projected,
                 group,
@@ -772,6 +774,16 @@ fn record_application(
     let Some(frame) = parse_frame(plaintext) else {
         return Ok(());
     };
+    if frame.kind == "edit" {
+        return super::mutation::receive(
+            parts,
+            group,
+            entry,
+            frame.kind,
+            frame.content,
+            sender_leaf,
+        );
+    }
     if frame.kind == "application" {
         return apply_profile_post(parts, group, frame.content, sender_leaf);
     }
@@ -984,6 +996,7 @@ fn parse_frame(bytes: &[u8]) -> Option<ReceivedFrame<'_>> {
         2 => "card",
         3 => "attachment",
         4 => "application",
+        5 => "edit",
         _ => return None,
     };
     let content = dec.var(64 * 1024).ok()?;
@@ -1210,12 +1223,15 @@ fn store_received(
         kind: frame.kind.to_owned(),
         body: body.clone(),
         author_p,
+        author_anchor: author.map(|row| row.anchor.clone()).unwrap_or_default(),
         is_me,
         state: "sent".to_owned(),
         send: Some(json!({ "state": "sent" })),
         attachments,
         mentions: frame.mentions.clone(),
         reply_to: frame.reply_to.clone(),
+        revision: 1,
+        edited_at: None,
     };
     if let Some(existing) = rows.iter_mut().find(|row| row.post_id == stored.post_id) {
         *existing = stored;
@@ -1240,6 +1256,8 @@ fn store_received(
             "reply_to": frame.reply_to,
             "mentions": frame.mentions,
             "state": "visible",
+            "revision": 1,
+            "edited_at": Value::Null,
         }),
     ));
     Ok(())

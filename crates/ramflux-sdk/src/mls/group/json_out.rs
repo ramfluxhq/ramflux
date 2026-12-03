@@ -45,7 +45,7 @@ impl GroupEngine<'_> {
         self.events.borrow_mut().drain(..).collect()
     }
 
-    fn push_events(&self, events: Vec<GroupEvent>) {
+    pub(super) fn push_events(&self, events: Vec<GroupEvent>) {
         self.events.borrow_mut().extend(events);
     }
 
@@ -1191,6 +1191,8 @@ fn history_value(
         "attachments": row.attachments.iter().map(attachment_value).collect::<Vec<_>>(),
         "state": history_state(&row.state),
         "send": row.send,
+        "revision": row.revision,
+        "edited_at": row.edited_at,
     })
 }
 

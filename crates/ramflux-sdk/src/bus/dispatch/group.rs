@@ -143,6 +143,7 @@ async fn invoke(
         )?,
         "group.refresh" => Box::pin(engine.refresh_json(opt_gid(body)?, now_ms)).await?,
         "group.mark_read" => engine.mark_read_json(&gid(body)?, req_u64(body, "log_seq")?)?,
+        "group.message.edit" => engine.edit_json(&gid(body)?, body, now_ms).await?,
         "group.message.delete" => {
             engine.delete_json(&gid(body)?, req_str(body, "post_id")?, now_ms).await?
         }

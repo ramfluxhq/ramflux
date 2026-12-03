@@ -93,6 +93,8 @@ pub(crate) struct HistoryRow {
     pub kind: String,
     pub body: String,
     pub author_p: String,
+    #[serde(default)]
+    pub author_anchor: String,
     pub is_me: bool,
     pub state: String,
     pub send: Option<Value>,
@@ -100,6 +102,13 @@ pub(crate) struct HistoryRow {
     pub mentions: Vec<String>,
     #[serde(default)]
     pub reply_to: Option<String>,
+    #[serde(default = "initial_revision")]
+    pub revision: u64,
+    pub edited_at: Option<u64>,
+}
+
+fn initial_revision() -> u64 {
+    1
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

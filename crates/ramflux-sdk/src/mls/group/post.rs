@@ -98,7 +98,7 @@ pub(crate) async fn delete_post(
     match commit::submit(parts, &group, &envelope, "post", now_ms).await {
         Ok(receipt) => {
             parts.store.clear_outbox(group_id)?;
-            mark_deleted(parts, group_id, post_id, receipt.log_seq)?;
+            // Ordered replay projects the tombstone after any earlier accepted edits.
             Ok(SendState::Sent { log_seq: receipt.log_seq })
         }
         Err(error) => Ok(super::send_state_of(Err(error))),
@@ -175,6 +175,35 @@ pub(crate) async fn flush_delayed(
     Ok(())
 }
 
+pub(super) async fn submit_mutation(
+    parts: &Parts<'_>,
+    group: &GroupRow,
+    post_id: [u8; 16],
+    kind: u8,
+    content: &[u8],
+    now_ms: u64,
+) -> Result<SendState, SdkError> {
+    // Validate the entire encoded frame before spending a token or creating an outbox.
+    commit::padded(framed(kind, content, &[], &[], None)?)?;
+    deliver(
+        parts,
+        group,
+        kind,
+        "mutation",
+        post_id,
+        content,
+        &[],
+        Vec::new(),
+        None,
+        now_ms,
+        false,
+        plain_tags(&post_id)?,
+        &[],
+        None,
+    )
+    .await
+}
+
 async fn deliver(
     parts: &Parts<'_>,
     group: &GroupRow,
@@ -191,7 +220,7 @@ async fn deliver(
     mentions: &[String],
     reply_to: Option<&str>,
 ) -> Result<SendState, SdkError> {
-    let skip_history = kind_code == KIND_APP && is_profile(content);
+    let skip_history = kind_code >= 5 || kind_code == KIND_APP && is_profile(content);
     if let Some(held) = held_state(parts, group, existing, now_ms)? {
         if !existing && !skip_history {
             store_pending(
@@ -404,12 +433,19 @@ fn store_pending(
             kind: kind_name.to_owned(),
             body: history_body(parts, group, post_id, kind_name, content)?,
             author_p: b64(&super::display::our_p(&group.owner_seed)),
+            author_anchor: super::mutation::member_anchor(
+                parts.store,
+                group,
+                &b64(&super::display::our_p(&group.owner_seed)),
+            )?,
             is_me: true,
             state: "pending".to_owned(),
             send: Some(json!({ "state": "delayed_privacy", "send_after": send_after })),
             attachments,
             mentions: mentions.to_vec(),
             reply_to: reply_to.map(str::to_owned),
+            revision: 1,
+            edited_at: None,
         },
     )
 }
@@ -435,12 +471,19 @@ fn store_queued(
             kind: kind_name.to_owned(),
             body: history_body(parts, group, post_id, kind_name, content)?,
             author_p: b64(&super::display::our_p(&group.owner_seed)),
+            author_anchor: super::mutation::member_anchor(
+                parts.store,
+                group,
+                &b64(&super::display::our_p(&group.owner_seed)),
+            )?,
             is_me: true,
             state: "pending".to_owned(),
             send: Some(json!({ "state": "queued", "reason": error.to_string() })),
             attachments,
             mentions: mentions.to_vec(),
             reply_to: reply_to.map(str::to_owned),
+            revision: 1,
+            edited_at: None,
         },
     )
 }
@@ -467,12 +510,19 @@ fn store_sent(
             kind: kind_name.to_owned(),
             body: history_body(parts, group, post_id, kind_name, content)?,
             author_p: b64(&super::display::our_p(&group.owner_seed)),
+            author_anchor: super::mutation::member_anchor(
+                parts.store,
+                group,
+                &b64(&super::display::our_p(&group.owner_seed)),
+            )?,
             is_me: true,
             state: "sent".to_owned(),
             send: Some(json!({ "state": "sent" })),
             attachments,
             mentions: mentions.to_vec(),
             reply_to: reply_to.map(str::to_owned),
+            revision: 1,
+            edited_at: None,
         },
     )
 }

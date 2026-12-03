@@ -325,6 +325,7 @@ methods! {
         "group.member.remove",
         "group.member.unban",
         "group.message.delete",
+        "group.message.edit",
         "group.refresh",
         "group.requests.approve",
         "group.requests.list",

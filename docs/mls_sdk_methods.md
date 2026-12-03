@@ -210,3 +210,26 @@ This contract does not add a new live Commit/Add validity exception.
 `group.requests.approve` records a durable, idempotent approval for the exact request nonce and hash. It returns `{"state":"pending","log_seq":0}` while admission is queued; `committed` carries the real log sequence only once that commit has been applied on the approving device. Repeating approval does not create another admission. Approved pending requests disappear from `group.requests.list`, which remains the desk of requests awaiting a decision. The approving device receives the existing `group.event` membership change when the batch commits.
 
 Declining an approved request before commit records a durable withdrawal before sending the existing private decline operation. A withdrawn request cannot be approved again or selected locally. If an admission has already won at the host, the immutable joined receipt wins and decline reports `request_decided` with `joined`; it does not remove a member. Otherwise the existing refusal wins and the remaining approved requests can be admitted in another batch. After a request reaches a verified terminal outcome, that exact host-signed receipt durably supersedes its deferred inspection note; no note is posted after terminal. Still-pending notes retain their per-request retry and BanEvidence verification.
+
+### Post edits
+
+`group.message.edit {group_id, post_id, text, expected_revision}` edits a sent text post
+owned by the authenticated member (including their paired devices). Original posts
+have revision 1. `expected_revision` is the revision read from `group.history`;
+success returns `{post_id, state:"edited", revision, edited_at, log_seq}`. Stale bases
+return the same typed `edit_conflict` as DM edits. Deleted, unknown, unsent and
+non-text posts are refused. Text is UTF-8, at most 65,491 bytes (the remainder of the
+64 KiB encrypted post frame). An edit spends one post token.
+
+Edits are ordinary encrypted posts with typed application content. All devices apply
+edits in host-log order, only from the target author and at exactly the next revision.
+Unknown/deleted targets and invalid or unauthorized edits are dropped and recorded;
+there is no pending-target queue. History rows expose `revision` and nullable
+`edited_at` (host append time in milliseconds). The group event stream emits
+`{kind:"post_edited", group_id, body:{post_id,text,revision,edited_at,log_seq}}`.
+Old builds ignore edit frames and keep displaying the original post. No host or
+protobuf change is required. An accepted edit whose ordered projection is still
+pending returns a queued result/refusal; refresh/history gives the eventual state.
+
+CLI: `rf group message edit --account A --group-id G --post-id P --text TEXT
+--expected-revision R`.

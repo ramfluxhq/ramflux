@@ -211,6 +211,7 @@ pub(crate) struct GroupMessage {
 #[derive(Subcommand)]
 pub(crate) enum MessageAction {
     Delete(MessageDelete),
+    Edit(MessageEdit),
 }
 
 #[derive(Args)]
@@ -219,6 +220,16 @@ pub(crate) struct MessageDelete {
     pub(crate) group: GroupScoped,
     #[arg(long, allow_hyphen_values = true)]
     pub(crate) post_id: String,
+}
+
+#[derive(Args)]
+pub(crate) struct MessageEdit {
+    #[command(flatten)]
+    pub(crate) target: MessageDelete,
+    #[arg(long)]
+    pub(crate) text: String,
+    #[arg(long)]
+    pub(crate) expected_revision: u64,
 }
 
 #[derive(Args)]
