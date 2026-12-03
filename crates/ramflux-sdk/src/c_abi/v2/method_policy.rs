@@ -215,6 +215,7 @@ policies! {
     "grant.request" => ("grant", true, true, false, false),
     "grant.revoke" => ("grant", true, true, false, false),
     "grant.revoke_standing_approval" => ("grant", true, true, false, false),
+    "group.bans.list" => ("group", false, true, false, false),
     "group.catch_up" => ("group", true, true, false, false),
     "group.create" => ("group", true, true, false, false),
     "group.history" => ("group", false, true, false, false),
