@@ -107,8 +107,12 @@ impl NetworkMonitor {
     /// advances the generation, so a subscriber probes again.
     pub fn on_network_changed(&self, kind: NetworkChangeKind) {
         self.state.reports.send_modify(|snapshot| {
+            let moved = kind.network().is_some_and(|next| snapshot.kind.network() != Some(next));
             snapshot.generation = snapshot.generation.saturating_add(1);
             snapshot.kind = kind;
+            if moved {
+                crate::mls::group::session::note_network_change();
+            }
         });
     }
 

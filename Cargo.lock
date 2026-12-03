@@ -4568,6 +4568,7 @@ dependencies = [
  "rquickjs",
  "rquickjs-core",
  "rquickjs-sys",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -5631,8 +5632,6 @@ dependencies = [
 [[package]]
 name = "rtc-media"
 version = "0.21.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a76840ad2aff52efeb16a613db26c16981841a6cf50907bff950884f00f9d9a9"
 dependencies = [
  "byteorder",
  "bytes",
@@ -5655,8 +5654,6 @@ dependencies = [
 [[package]]
 name = "rtc-rtp"
 version = "0.21.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2a640f266927139a899a3a93b5cf4aa3626594ee2e5d26202b60930bb42cb445"
 dependencies = [
  "bytes",
  "memchr",

@@ -8,6 +8,7 @@ use super::{
     parse_relay_transfer_options, resolve_node_addr, set_owner_only_dir_permissions,
     set_owner_only_file_permissions,
 };
+use std::io::{Read as _, Write as _};
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NodePinSource {
@@ -107,8 +108,38 @@ impl NodeProfile {
         let parent = path.parent().ok_or_else(|| node_error("missing CA parent"))?;
         std::fs::create_dir_all(parent)?;
         set_owner_only_dir_permissions(parent)?;
-        std::fs::write(&path, &self.ca_cert_pem)?;
-        set_owner_only_file_permissions(&path)?;
+        match crate::platform::fs::open_read_only_no_follow(&path) {
+            Ok(file) => {
+                let limit = u64::try_from(self.ca_cert_pem.len())
+                    .map_err(|_| node_error("node CA exceeds file size limit"))?
+                    .saturating_add(1);
+                let mut cached = Vec::new();
+                file.take(limit).read_to_end(&mut cached)?;
+                if cached == self.ca_cert_pem.as_bytes() {
+                    set_owner_only_file_permissions(&path)?;
+                    return Ok(path);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let temporary = parent.join(format!(
+            ".node-ca-{}.tmp",
+            ramflux_protocol::encode_base64url(ramflux_crypto::random_32()?)
+        ));
+        let mut file = crate::platform::fs::create_new_owner_only(&temporary)?;
+        let result = (|| -> Result<(), SdkError> {
+            file.write_all(self.ca_cert_pem.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&temporary, &path)?;
+            crate::platform::fs::sync_path(parent)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+        }
+        result?;
         Ok(path)
     }
 

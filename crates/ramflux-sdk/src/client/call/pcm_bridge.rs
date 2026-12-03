@@ -139,12 +139,30 @@ struct Slot {
     token: AtomicU64,
     client: AtomicU64,
     generation: AtomicU64,
-    /// Callbacks currently inside the bridge; drain waits for zero.
+    /// Callbacks and worker frame copies inside the bridge; drain waits for zero.
     guards: AtomicUsize,
     /// Fence epoch: bumped once per generation change, after in-flight callbacks drain.
     epoch: AtomicU64,
     /// Generation whose epoch fence has completed; activation requires it.
     fenced: AtomicU64,
+    /// Captured frames removed by the pump.
+    capture_popped: AtomicU64,
+    /// Capture frames discarded at the generation fence.
+    capture_stale: AtomicU64,
+    /// Decoded frames accepted by the render ring.
+    render_in: AtomicU64,
+    /// Frames served by the render callback.
+    render_served: AtomicU64,
+    /// Render frames discarded at the generation fence.
+    render_stale: AtomicU64,
+    /// Pump transmit failures.
+    tx_errors: AtomicU64,
+    /// Cumulative pump transmit duration in microseconds.
+    tx_wait_us: AtomicU64,
+    /// Longest pump transmit duration in microseconds.
+    tx_wait_max_us: AtomicU64,
+    /// Cumulative pump receive-drain duration in microseconds.
+    rx_drain_us: AtomicU64,
     captured: AtomicU64,
     capture_drops: AtomicU64,
     render_underruns: AtomicU64,
@@ -170,6 +188,15 @@ static SLOT: Slot = Slot {
     epoch: AtomicU64::new(1),
     fenced: AtomicU64::new(0),
     guards: AtomicUsize::new(0),
+    capture_popped: AtomicU64::new(0),
+    capture_stale: AtomicU64::new(0),
+    render_in: AtomicU64::new(0),
+    render_served: AtomicU64::new(0),
+    render_stale: AtomicU64::new(0),
+    tx_errors: AtomicU64::new(0),
+    tx_wait_us: AtomicU64::new(0),
+    tx_wait_max_us: AtomicU64::new(0),
+    rx_drain_us: AtomicU64::new(0),
     captured: AtomicU64::new(0),
     capture_drops: AtomicU64::new(0),
     render_underruns: AtomicU64::new(0),
@@ -202,10 +229,8 @@ static CONTROL: Mutex<()> = Mutex::new(());
 pub(crate) const DRAIN_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Proof that one callback is inside the bridge. Dropping it releases the guard.
-#[cfg(feature = "c-abi")]
 struct Guard;
 
-#[cfg(feature = "c-abi")]
 impl Drop for Guard {
     fn drop(&mut self) {
         SLOT.guards.fetch_sub(1, Ordering::SeqCst);
@@ -295,8 +320,13 @@ pub(crate) fn render_frame(
     // Frames queued before the last generation fence are stale too: skip them, bounded.
     for _ in 0..=RENDER_FRAMES {
         match SLOT.render.pop(render_storage(), out) {
-            Some(tag) if tag == epoch => return Ok(()),
-            Some(_) => {}
+            Some(tag) if tag == epoch => {
+                SLOT.render_served.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
+            Some(_) => {
+                SLOT.render_stale.fetch_add(1, Ordering::Relaxed);
+            }
             None => break,
         }
     }
@@ -318,6 +348,15 @@ pub(crate) fn publish(token: u64, generation: u64) -> Result<(), crate::SdkError
     SLOT.capture.reset(capture_storage());
     SLOT.render.reset(render_storage());
     // Counters are per session: a new token starts from zero, never from the last call's totals.
+    SLOT.capture_popped.store(0, Ordering::SeqCst);
+    SLOT.capture_stale.store(0, Ordering::SeqCst);
+    SLOT.render_in.store(0, Ordering::SeqCst);
+    SLOT.render_served.store(0, Ordering::SeqCst);
+    SLOT.render_stale.store(0, Ordering::SeqCst);
+    SLOT.tx_errors.store(0, Ordering::SeqCst);
+    SLOT.tx_wait_us.store(0, Ordering::SeqCst);
+    SLOT.tx_wait_max_us.store(0, Ordering::SeqCst);
+    SLOT.rx_drain_us.store(0, Ordering::SeqCst);
     SLOT.captured.store(0, Ordering::SeqCst);
     SLOT.capture_drops.store(0, Ordering::SeqCst);
     SLOT.render_underruns.store(0, Ordering::SeqCst);
@@ -379,23 +418,40 @@ pub(crate) fn drain(token: u64, deadline: Duration) -> bool {
     true
 }
 
-/// One captured frame for the voice pump. `None` when the ring is empty or the epoch is stale.
-pub(crate) fn pop_capture(token: u64) -> Option<[i16; FRAME]> {
-    if !SLOT.published.load(Ordering::SeqCst) || SLOT.token.load(Ordering::SeqCst) != token {
+/// Count worker frame copies as well as callbacks before any reset or epoch fence.
+fn worker_guard(token: u64) -> Option<Guard> {
+    SLOT.guards.fetch_add(1, Ordering::SeqCst);
+    let guard = Guard;
+    if token == 0
+        || !SLOT.published.load(Ordering::SeqCst)
+        || SLOT.token.load(Ordering::SeqCst) != token
+        || !SLOT.open.load(Ordering::SeqCst)
+    {
         return None;
     }
+    Some(guard)
+}
+
+/// One captured frame for the voice pump. `None` when the ring is empty or the epoch is stale.
+pub(crate) fn pop_capture(token: u64) -> Option<[i16; FRAME]> {
+    let _guard = worker_guard(token)?;
     let mut frame = [0_i16; FRAME];
     let tag = SLOT.capture.pop(capture_storage(), &mut frame)?;
-    if tag == SLOT.epoch.load(Ordering::SeqCst) { Some(frame) } else { None }
+    SLOT.capture_popped.fetch_add(1, Ordering::Relaxed);
+    if tag == SLOT.epoch.load(Ordering::SeqCst) {
+        Some(frame)
+    } else {
+        SLOT.capture_stale.fetch_add(1, Ordering::Relaxed);
+        None
+    }
 }
 
 /// Queue one decoded frame for the render callback. Drops it when the ring is full.
 pub(crate) fn push_render(token: u64, frame: &[i16]) -> bool {
-    if !SLOT.published.load(Ordering::SeqCst) || SLOT.token.load(Ordering::SeqCst) != token {
-        return false;
-    }
+    let Some(_guard) = worker_guard(token) else { return false };
     let epoch = SLOT.epoch.load(Ordering::SeqCst);
     if SLOT.render.push(render_storage(), epoch, frame) {
+        SLOT.render_in.fetch_add(1, Ordering::Relaxed);
         true
     } else {
         SLOT.render_drops.fetch_add(1, Ordering::Relaxed);
@@ -476,4 +532,58 @@ pub(crate) fn counters(token: u64) -> Option<(u64, u64, u64)> {
         SLOT.capture_drops.load(Ordering::SeqCst),
         SLOT.render_underruns.load(Ordering::SeqCst),
     ))
+}
+
+/// Record pump work without exposing frame contents or changing callback admission.
+pub(crate) fn note_tx(token: u64, elapsed: Duration, failed: bool) {
+    let Some(_guard) = worker_guard(token) else { return };
+    let micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+    SLOT.tx_wait_us.fetch_add(micros, Ordering::Relaxed);
+    SLOT.tx_wait_max_us.fetch_max(micros, Ordering::Relaxed);
+    if failed {
+        SLOT.tx_errors.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn note_rx(token: u64, elapsed: Duration) {
+    let Some(_guard) = worker_guard(token) else { return };
+    let micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+    SLOT.rx_drain_us.fetch_add(micros, Ordering::Relaxed);
+}
+
+/// Per-session accounting, sampled independently of the real-time callbacks.
+pub(crate) fn diagnostics(token: u64) -> Option<serde_json::Value> {
+    let _control = control();
+    if token == 0 || SLOT.token.load(Ordering::SeqCst) != token {
+        return None;
+    }
+    Some(serde_json::json!({
+        "captured": SLOT.captured.load(Ordering::Relaxed),
+        "capture_drops": SLOT.capture_drops.load(Ordering::Relaxed),
+        "capture_popped": SLOT.capture_popped.load(Ordering::Relaxed),
+        "capture_stale": SLOT.capture_stale.load(Ordering::Relaxed),
+        "render_in": SLOT.render_in.load(Ordering::Relaxed),
+        "render_served": SLOT.render_served.load(Ordering::Relaxed),
+        "render_stale": SLOT.render_stale.load(Ordering::Relaxed),
+        "tx_errors": SLOT.tx_errors.load(Ordering::Relaxed),
+        "tx_wait_us": SLOT.tx_wait_us.load(Ordering::Relaxed),
+        "tx_wait_max_us": SLOT.tx_wait_max_us.load(Ordering::Relaxed),
+        "rx_drain_us": SLOT.rx_drain_us.load(Ordering::Relaxed),
+        "render_underruns": SLOT.render_underruns.load(Ordering::Relaxed),
+        "render_drops": SLOT.render_drops.load(Ordering::Relaxed),
+        "render_discards": render_discards(),
+        "capture_pending": SLOT.capture.tail.load(Ordering::Acquire).wrapping_sub(SLOT.capture.head.load(Ordering::Acquire)),
+        "render_pending": SLOT.render.tail.load(Ordering::Acquire).wrapping_sub(SLOT.render.head.load(Ordering::Acquire)),
+    }))
+}
+
+fn render_discards() -> u64 {
+    #[cfg(feature = "c-abi")]
+    {
+        SLOT.render_discards.load(Ordering::Relaxed)
+    }
+    #[cfg(not(feature = "c-abi"))]
+    {
+        0
+    }
 }

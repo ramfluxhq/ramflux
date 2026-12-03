@@ -227,7 +227,8 @@ pub(crate) async fn maintain(
         parts.store.put_group_progress(&group)?;
         return Ok(());
     }
-    if let Err(error) = resubmit(client, parts, &mut group, now_ms).await
+    let had_outbox = parts.store.outbox(&group.group_id)?.is_some();
+    if let Err(error) = resubmit(client, parts, &mut group, now_ms, events).await
         && !soft(&error)
     {
         parts.store.put_group_merged(parts.mls, &group)?;
@@ -246,7 +247,11 @@ pub(crate) async fn maintain(
     if parts.store.read::<bool>("rf/lg/snapshot-due", group_id)?.unwrap_or(false) {
         super::roster::publish_snapshot(parts, &mut group, now_ms).await?;
     }
-    post::flush_delayed(parts, &group, now_ms, events).await?;
+    // A submission resent this turn is not yet in the replayed log: resending its queued row now
+    // would seal a second envelope. The next turn replays the log first.
+    if !had_outbox {
+        post::flush_delayed(parts, &group, now_ms, events).await?;
+    }
     if parts.store.outbox(&group.group_id)?.is_some() {
         return Ok(());
     }
@@ -910,6 +915,7 @@ async fn resubmit(
     parts: &Parts<'_>,
     group: &mut GroupRow,
     now_ms: u64,
+    events: &mut Vec<GroupEvent>,
 ) -> Result<(), SdkError> {
     if super::admit::resume(client, parts, group, now_ms).await? {
         return Ok(());
@@ -917,7 +923,9 @@ async fn resubmit(
     let Some(out) = parts.store.outbox(&group.group_id)? else {
         return Ok(());
     };
-    if super::media::reconcile_outbox(parts.store, group, &out)? {
+    if super::media::reconcile_outbox(parts.store, group, &out)?
+        || post::reconcile_text_outbox(parts.store, group, &out, now_ms, events)?
+    {
         return Ok(());
     }
     let envelope = ramflux_crypto::large_group::Envelope::decode(&out.bytes)
@@ -1064,7 +1072,7 @@ fn apply_state(
     bytes: &[u8],
     sender_leaf: u32,
     entry: &ramflux_crypto::large_group::LogView,
-    _events: &mut Vec<GroupEvent>,
+    events: &mut Vec<GroupEvent>,
 ) -> Result<(), SdkError> {
     let now_ms = entry.appended_at_ms;
     let log_seq = entry.seq;
@@ -1119,6 +1127,8 @@ fn apply_state(
             }
         }
         Some("snapshot") => {
+            // A fresh joiner holds an empty verified roster until this first snapshot.
+            let was_empty = parts.store.roster(&group.group_id)?.is_empty();
             super::roster::apply_snapshot(
                 parts,
                 group,
@@ -1128,6 +1138,10 @@ fn apply_state(
             )?;
             parts.store.write("rf/lg/snapshot-seq", &group.group_id, &log_seq)?;
             parts.store.remove("rf/lg/snapshot-due", &group.group_id)?;
+            if was_empty {
+                // Existing settings event: clients reload info, members and owner.
+                events.push(events::settings_event(&group.group_id, None, None, None));
+            }
         }
         Some("join_key") => super::rotation::receive(parts, group, &value, now_ms)?,
         _ => {}

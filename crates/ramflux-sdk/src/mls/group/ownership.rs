@@ -46,6 +46,7 @@ pub(super) fn retryable(code: &str) -> bool {
             | "stale"
             | "authority_conflict"
             | "owner_device_unavailable"
+            | "not_ready"
     )
 }
 

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use rtc::media::Sample;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
 use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
 use webrtc::rtp_transceiver::RtpSender;
@@ -64,6 +64,7 @@ pub struct RemoteReader {
     pub crypto: Arc<Mutex<FrameCrypto>>,
     pub decoder: Arc<Mutex<Decoder>>,
     pub pcm: mpsc::Sender<PcmFrame>,
+    pub pcm_ready: Arc<Notify>,
     pub stats: Arc<Stats>,
     pub cancel: watch::Receiver<bool>,
     pub key_updates: watch::Receiver<u64>,
@@ -89,6 +90,7 @@ pub async fn read_remote(mut reader: RemoteReader) {
                 event = track.poll() => match event {
                     None => current = None,
                     Some(TrackRemoteEvent::OnRtpPacket(packet)) => {
+                        Stats::add(&reader.stats.jitter_out);
                         note_gap(packet.header.sequence_number, &mut last_seq, &reader);
                         let opened = open_after_epoch(&packet.payload, &mut reader).await;
                         if !cancel_is_set(&reader.cancel) {
@@ -181,16 +183,19 @@ fn deliver(opened: Opened, reader: &RemoteReader) {
             Stats::add(&reader.stats.authenticated);
             Stats::add(&reader.stats.decrypted);
             let Ok(mut decoder) = reader.decoder.lock() else {
+                Stats::add(&reader.stats.decoder_unavailable);
                 return;
             };
             let Ok(frame) = decoder.decode(&opus) else {
-                Stats::add(&reader.stats.auth_failed);
+                Stats::add(&reader.stats.decode_failed);
                 return;
             };
             drop(decoder);
             Stats::add(&reader.stats.decoded);
             if reader.pcm.try_send(frame).is_err() {
                 Stats::add(&reader.stats.overflow);
+            } else {
+                reader.pcm_ready.notify_one();
             }
         }
     }

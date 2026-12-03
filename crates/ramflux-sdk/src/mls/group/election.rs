@@ -18,6 +18,12 @@ use crate::SdkError;
 
 const APPROVALS: &str = "rf/lg/admission-approvals";
 const OUTCOMES: &str = "rf/lg/admission-outcomes";
+const HOT: &str = "rf/lg/election-hot";
+
+/// True while the last host poll showed joins waiting for this device's election turn.
+pub(super) fn hot(store: &Store, id: &[u8; 32]) -> Result<bool, SdkError> {
+    Ok(store.read::<bool>(HOT, id)?.unwrap_or(false))
+}
 
 #[derive(Serialize, Deserialize)]
 struct Approval {
@@ -43,6 +49,7 @@ pub(super) fn clear(store: &Store, id: &[u8; 32]) -> Result<(), SdkError> {
     fill::clear(store, id)?;
     store.remove(APPROVALS, id)?;
     store.remove(OUTCOMES, id)?;
+    store.remove(HOT, id)?;
     store.remove("rf/lg/election-polled-at", id)
 }
 
@@ -335,6 +342,12 @@ pub(super) async fn run(
     }
     parts.store.write("rf/lg/election-polled-at", &group.group_id, &now)?;
     let mut queued = commit::fetch_pending(parts, group).await?;
+    // Pending joins keep this group on the poll every turn, not only when the sweep reaches it.
+    if queued.is_empty() {
+        parts.store.remove(HOT, &group.group_id)?;
+    } else {
+        parts.store.write(HOT, &group.group_id, &true)?;
+    }
     queued.sort_by_key(|row| (row.requested_at, row.p, row.request_nonce));
     let live: Vec<_> = queued.iter().map(|row| (row.p, row.request_nonce)).collect();
     let mut rejected: Vec<Rejected> =

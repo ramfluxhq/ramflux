@@ -10,6 +10,17 @@ the feature when they build the SDK. Without the feature every method fails with
 All methods are local-bus requests with `account_id` set. Bodies reject unknown fields and are
 at most 16 KiB (open: 4 KiB). Examples show bodies only.
 
+On Linux, Android, Apple and supported BSD hosts, interpreter evaluations and
+offline compilation charge thread CPU time: 50 ms per evaluation, with the
+interpreter sharing 100 ms CPU across a rolling wall-clock second and at most
+128 admissions. Both paths also check a 1 s wall-clock ceiling at engine
+interrupts and completion; this is a cooperative fence, not OS preemption of a
+blocked native call. Clock-read failures exhaust the allowance. Windows, wasm
+and other targets without this thread-clock API retain the 50 ms/100 ms wall
+limits. Excluding descheduling avoids charging other processes' work; the
+minimum supported phone performance and legitimate-card CPU cost on slow phones
+remain open pending device measurements.
+
 ## Methods
 
 | Method | Body | Success `result` |
