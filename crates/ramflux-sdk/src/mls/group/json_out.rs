@@ -89,7 +89,15 @@ impl GroupEngine<'_> {
         let (groups, next) = members::list_groups(&parts, cursor, limit)?;
         let mut rows = Vec::new();
         for item in &groups {
-            rows.push(info_value(self, &parts, &item.row, item.activity, now_ms)?);
+            // One unreadable row never removes the others from the list.
+            match info_value(self, &parts, &item.row, item.activity, now_ms, true) {
+                Ok(row) => rows.push(row),
+                Err(error) => tracing::warn!(
+                    group_id = %b64(&item.row.group_id),
+                    %error,
+                    "group.list skipped a row that cannot be presented"
+                ),
+            }
         }
         Ok(json!({ "groups": rows, "cursor": next }))
     }
@@ -102,7 +110,7 @@ impl GroupEngine<'_> {
             super::commit::require_member(&group)?;
         }
         let activity = activity_of(&parts, &group)?;
-        let mut info = info_value(self, &parts, &group, activity, now_ms)?;
+        let mut info = info_value(self, &parts, &group, activity, now_ms, false)?;
         if let Some(state) = state {
             info.as_object_mut()
                 .ok_or_else(|| fail("internal", "group info"))?
@@ -944,6 +952,7 @@ fn info_value(
     group: &GroupRow,
     activity: u64,
     now_ms: u64,
+    lenient: bool,
 ) -> Result<Value, SdkError> {
     let roster = parts.store.roster(&group.group_id)?;
     let wallet = parts.store.wallet(&group.group_id)?;
@@ -995,11 +1004,21 @@ fn info_value(
         "last_post": last_post(engine, group, &roster)?,
         "warnings": warning_rows(&group.warnings),
     });
-    super::closure::owner_fields(
-        parts.store,
-        group,
-        value.as_object_mut().ok_or_else(|| fail("internal", "group info object"))?,
-    )?;
+    let object = value.as_object_mut().ok_or_else(|| fail("internal", "group info object"))?;
+    // A fresh joiner has no verified roster until its first snapshot: show no owner, never an
+    // unverified one. A non-empty roster without the owner still refuses `info`; `list` degrades.
+    let mut ready = !roster.is_empty() || group.dissolved_seq.is_some();
+    if ready && let Err(error) = super::closure::owner_fields(parts.store, group, object) {
+        if !lenient {
+            return Err(error);
+        }
+        tracing::warn!(group_id = %b64(&group.group_id), %error, "group row owner not verifiable");
+        ready = false;
+    }
+    if !ready {
+        object.insert("owner".to_owned(), Value::Null);
+    }
+    object.insert("roster_ready".to_owned(), json!(ready));
     Ok(value)
 }
 
