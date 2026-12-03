@@ -32,10 +32,26 @@ async fn open(
     first: GatewayClientFrame,
     member: bool,
 ) -> Result<GroupSocket, SdkError> {
-    establish(connect(endpoint, data_root).await?, &first, member).await
+    super::transport_cause::phase(
+        "open",
+        "session.open",
+        1,
+        establish(connect(endpoint, data_root).await?, &first, member),
+    )
+    .await
 }
 
 async fn connect(endpoint: &str, data_root: &Path) -> Result<GroupSocket, SdkError> {
+    super::transport_cause::phase(
+        "connect",
+        "session.connect",
+        1,
+        connect_once(endpoint, data_root),
+    )
+    .await
+}
+
+async fn connect_once(endpoint: &str, data_root: &Path) -> Result<GroupSocket, SdkError> {
     let record = crate::node::fetch_client_record(endpoint).await?;
     let profile = crate::node::NodeProfile::from_record(record, 0);
     let quic = profile
@@ -125,9 +141,12 @@ async fn read_opened(
 
 impl GroupSocket {
     async fn call(&mut self, op: &str, body: &[u8]) -> Result<GroupHostReply, SdkError> {
-        tokio::time::timeout(std::time::Duration::from_secs(60), self.exchange(op, body))
-            .await
-            .map_err(|_| fail("host_unreachable", "group operation timed out"))?
+        super::transport_cause::phase(op, "session.exchange", 1, async {
+            tokio::time::timeout(std::time::Duration::from_secs(60), self.exchange(op, body))
+                .await
+                .map_err(|_| fail("host_unreachable", "group operation timed out"))?
+        })
+        .await
     }
     async fn exchange(&mut self, op: &str, body: &[u8]) -> Result<GroupHostReply, SdkError> {
         self.seq = self

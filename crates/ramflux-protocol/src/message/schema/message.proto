@@ -236,6 +236,7 @@ enum ControlOperation {
   CONTROL_OWN_DEVICE_LABEL = 20;
   CONTROL_AVATAR = 21;
   CONTROL_OWN_GROUP = 22;
+  CONTROL_OWN_HISTORY_ACK = 23;
 }
 message Control {
   ControlOperation operation = 1;
@@ -266,6 +267,7 @@ message Control {
     AvatarAuthor avatar = 36;
     // Account-private commands addressed to the designated group-owner device.
     OwnGroupControl own_group = 37;
+    HistoryPageAck own_history_ack = 38;
   }
 }
 // Canonical signed AuthorRecord JSON, at most 8192 bytes. No image bytes.
@@ -592,6 +594,18 @@ message HistoryPage {
   bytes previous_page_digest = 3;
   repeated HistoryItem items = 4;
   bytes page_digest = 5;
+}
+// Sent only after page import or durable refusal commits on an admitted own device.
+message HistoryPageAck {
+  bytes transfer_id = 1;
+  uint64 page = 2;
+  bytes page_digest = 3;
+  uint32 item_count = 4;
+  uint32 refused_items = 5;
+  bool refused = 6;
+  // A committed chain prefix covers earlier pages even if an individual ACK was lost.
+  uint64 refused_prefix_items = 7;
+  bool contiguous = 8;
 }
 message JsonNull {}
 message JsonArray { repeated JsonValue values = 1; }

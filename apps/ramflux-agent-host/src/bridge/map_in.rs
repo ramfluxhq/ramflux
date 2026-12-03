@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Span Brain
 
-//! Group projection and bridge lifecycle frames. PRX answers every group message it is given.
+//! Group addressing projection and bridge lifecycle frames.
 use crate::{Error, Result};
 use serde_json::{Value, json};
 
@@ -10,7 +10,7 @@ const CONTROL_DOMAIN: &str = "ramflux.agent.bridge.control.v1";
 const MAX_ID: usize = 1024;
 const MAX_TITLE_CHARS: usize = 256;
 
-/// Forward a group message only when this agent is mentioned or is the replied-to author.
+/// Classify a group message as addressed when mentioned or replying to this agent.
 #[must_use]
 pub(crate) fn group_forward(
     mentioned: bool,

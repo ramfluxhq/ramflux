@@ -2,7 +2,6 @@
 // Copyright (c) 2026 Span Brain
 //! Sequential bounded event application with write-ahead output and durable cursor recovery.
 use crate::checkpoint::Pending;
-use crate::loop_guard::{AuthorKind, Verdict};
 use crate::{
     AgentBus, Checkpoint, CheckpointStore, Config, ConversationInput, EngineEvent, EngineInput,
     EngineProvider, Error, InboundDisposition, Intent, Result, participant,
@@ -16,22 +15,16 @@ const DEFERRED_EVENT_CAP: usize = 32;
 pub struct AgentHost<E> {
     pub(crate) config: Config,
     /// Human account that owns this agent, when `account.status` names a different custodian.
-    owner_account: Option<String>,
+    pub(crate) owner_account: Option<String>,
     pub(crate) engine: E,
     pub(crate) store: std::sync::Arc<CheckpointStore>,
     pub(crate) state: Checkpoint,
     pub(crate) held_owner: Vec<crate::runner_retry::HeldOwner>,
     /// Events that arrived while a submit retry still owns an earlier bus sequence.
     deferred_events: VecDeque<LocalBusFrame>,
-    loop_guard: crate::loop_guard::LoopGuard,
+    pub(crate) loop_guard: crate::loop_guard::LoopGuard,
     /// This account's roster anchor in MLS groups; stable for the account, read once.
-    group_anchor: Option<String>,
-}
-struct GroupInbound<'a> {
-    conversation_id: &'a str,
-    message_id: &'a str,
-    own_anchor: &'a str,
-    now_ms: u64,
+    pub(crate) group_anchor: Option<String>,
 }
 struct IntentDelivery<'a> {
     conversation_id: &'a str,
@@ -364,201 +357,7 @@ impl<E: EngineProvider> AgentHost<E> {
         self.handle_engine_events(bus, events, seq, now_ms).await
     }
 
-    /// `group.event`: a text post from another member becomes an inbound turn; any other
-    /// membership or state change re-checks whether this agent is still in its groups.
-    async fn group_event(
-        &mut self,
-        bus: &mut impl AgentBus,
-        event: &LocalBusFrame,
-        seq: u64,
-        now_ms: u64,
-    ) -> Result<()> {
-        match event.body["kind"].as_str() {
-            Some("post") => self.group_post(bus, event, seq, now_ms).await,
-            Some("read" | "post_state") => Ok(()),
-            _ => {
-                self.group_departure(bus, event, seq, now_ms).await?;
-                self.cancel_removed_conversations(bus, seq, now_ms).await
-            }
-        }
-    }
-
-    /// Membership can end before this group has ever started a bridge turn.
-    async fn group_departure(
-        &mut self,
-        bus: &mut impl AgentBus,
-        event: &LocalBusFrame,
-        seq: u64,
-        now_ms: u64,
-    ) -> Result<()> {
-        let own_departure = event.body["kind"] == "dissolved"
-            || event.body["kind"] == "membership"
-                && event.body["body"]["changes"].as_array().is_some_and(|changes| {
-                    changes.iter().any(|change| {
-                        change["is_me"] == true
-                            && matches!(
-                                change["change"].as_str(),
-                                Some("removed" | "banned" | "device_removed" | "left")
-                            )
-                    })
-                });
-        if !own_departure || !self.engine.bridge_lifecycle() {
-            return Ok(());
-        }
-        let group = participant::field(&event.body, "group_id")?;
-        if participant::conversation(bus, &self.state, group).await?.is_none() {
-            self.engine.bridge_control(group, "agent_revoked", now_ms, seq).await?;
-            self.engine.cancel(group).await?;
-            self.state.approvals.remove(group);
-            self.save_state()?;
-        }
-        Ok(())
-    }
-
-    async fn group_post(
-        &mut self,
-        bus: &mut impl AgentBus,
-        event: &LocalBusFrame,
-        seq: u64,
-        now_ms: u64,
-    ) -> Result<()> {
-        let post = &event.body["post"];
-        if post["kind"] != "text" || post["author"]["is_me"] == true {
-            return Ok(());
-        }
-        let group_id = participant::field(&event.body, "group_id")?;
-        let post_id = participant::field(post, "post_id")?;
-        let text = post["body"]
-            .as_str()
-            .filter(|text| !text.is_empty())
-            .ok_or(Error::MalformedField("text"))?;
-        if text.len() > crate::config::MAX_TEXT_BYTES {
-            return Ok(());
-        }
-        let author = participant::field(&post["author"], "anchor")?;
-        participant::identity(bus, &mut self.state, &self.config.account_id).await?;
-        let Some(conversation) = participant::conversation(bus, &self.state, group_id).await?
-        else {
-            return Ok(());
-        };
-        if let (Some(window), Some(sent)) =
-            (self.engine.dedup_window_ms(), post["appended_at"].as_u64())
-            && now_ms.saturating_sub(sent) > window
-        {
-            eprintln!("agent host skipped a message older than the PRX dedup window");
-            return Ok(());
-        }
-        if self.engine.inbound_disposition(group_id, post_id) == InboundDisposition::Settled
-            || self.engine.dm_text_only() && !self.engine.bridge_lifecycle()
-        {
-            return Ok(());
-        }
-        let anchor = self.group_self_anchor(bus, group_id).await?;
-        let mentioned = participant::group_mentions(post, &anchor);
-        let reply_author = participant::group_reply_author(bus, group_id, post, &anchor).await?;
-        // The stored shape the bridge helpers read: reply target id and its author anchor.
-        let message = json!({
-            "id": post_id, "text": text, "log_seq": post["log_seq"],
-            "content": {"message": {"reply_to": post["reply_to"].as_str().filter(|id| !id.is_empty()).map(|id| json!({"id": id, "author_anchor": reply_author}))}},
-        });
-        if self.engine.bridge_lifecycle()
-            && !crate::bridge::map_in::group_forward(mentioned, reply_author.as_deref(), &anchor)
-        {
-            // Not for this agent, but a human message still ends agent chains.
-            if participant::group_author_kind(post) == AuthorKind::Human {
-                self.loop_guard.human_message(group_id);
-            }
-            return Ok(());
-        }
-        let inbound = GroupInbound {
-            conversation_id: group_id,
-            message_id: post_id,
-            own_anchor: &anchor,
-            now_ms,
-        };
-        if !self.group_loop_admit(post, author, &inbound) {
-            return Ok(());
-        }
-        if self.engine.is_bridge() {
-            self.engine.set_sender(participant::group_post_sender(post)?)?;
-        }
-        self.set_bridge_facts(bus, group_id, &conversation, &message, mentioned).await?;
-        let sender_display_name = participant::group_display_name(post);
-        let events = self
-            .engine
-            .submit_with_bus(
-                bus,
-                &self.state,
-                EngineInput {
-                    conversation: ConversationInput {
-                        conversation_id: group_id,
-                        message_id: post_id,
-                        text,
-                    },
-                    sender_display_name: &sender_display_name,
-                    chat_kind: "group",
-                    mentioned,
-                },
-                now_ms,
-            )
-            .await?;
-        self.engine.bind_submission_seq(group_id, post_id, seq);
-        self.save_state()?;
-        self.handle_engine_events(bus, events, seq, now_ms).await
-    }
-
-    async fn group_self_anchor(
-        &mut self,
-        bus: &mut impl AgentBus,
-        group_id: &str,
-    ) -> Result<String> {
-        if let Some(anchor) = &self.group_anchor {
-            return Ok(anchor.clone());
-        }
-        let anchor = participant::group_self_anchor(bus, group_id).await?;
-        self.group_anchor = Some(anchor.clone());
-        Ok(anchor)
-    }
-
-    /// Agent-to-agent loop guard for a group post that would be forwarded. Blocked posts stay in
-    /// the group; they are only not forwarded to the engine.
-    fn group_loop_admit(
-        &mut self,
-        post: &serde_json::Value,
-        author: &str,
-        inbound: &GroupInbound<'_>,
-    ) -> bool {
-        match participant::group_author_kind(post) {
-            AuthorKind::Human => {
-                self.loop_guard.human_message(inbound.conversation_id);
-                true
-            }
-            AuthorKind::Agent => {
-                let admission = self.loop_guard.admit(
-                    inbound.conversation_id,
-                    inbound.own_anchor,
-                    author,
-                    inbound.message_id,
-                    inbound.now_ms,
-                );
-                if admission.verdict == Verdict::Forward {
-                    return true;
-                }
-                eprintln!(
-                    "agent host loop_guard blocked a group forward: reason={} conversation={} own_anchor={} peer_anchor={} hops={} window={}",
-                    admission.verdict.reason(),
-                    inbound.conversation_id,
-                    inbound.own_anchor,
-                    author,
-                    admission.hops,
-                    admission.window,
-                );
-                false
-            }
-        }
-    }
-
-    async fn set_bridge_facts(
+    pub(crate) async fn set_bridge_facts(
         &mut self,
         bus: &mut impl AgentBus,
         conversation_id: &str,
@@ -594,6 +393,7 @@ impl<E: EngineProvider> AgentHost<E> {
             chat,
             crate::bridge::map_in::reply_message_id(message),
             sequence,
+            None,
         )
     }
 
@@ -908,7 +708,7 @@ impl<E: EngineProvider> AgentHost<E> {
         Ok(())
     }
 
-    async fn cancel_removed_conversations(
+    pub(crate) async fn cancel_removed_conversations(
         &mut self,
         bus: &mut impl AgentBus,
         seq: u64,

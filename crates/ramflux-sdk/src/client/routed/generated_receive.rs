@@ -333,6 +333,8 @@ impl RamfluxClient {
             let scanned = validation::scan_inner(bytes)
                 .map_err(|_| invalid("history Control Inner missing"))?;
             self.receive_generated_history_page(entry, scanned.body)?;
+        } else if let Some(g::control::Payload::OwnHistoryAck(ack)) = control.payload.as_ref() {
+            self.receive_generated_history_ack(entry, ack)?;
         } else if let Some(g::control::Payload::OwnMessageCopy(copy)) = control.payload.as_ref() {
             self.receive_generated_own_message_copy(opened, entry, copy)?;
         } else if let Some(g::control::Payload::OwnContactSync(contact)) = control.payload.as_ref()
@@ -756,7 +758,7 @@ impl RamfluxClient {
             });
         }
 
-        if matches!(control.operation, 6 | 7 | 13 | 14 | 15 | 17 | 20) {
+        if matches!(control.operation, 6 | 7 | 13 | 14 | 15 | 17 | 20 | 23) {
             if source.root_commitment() != self.own_account_anchor()? {
                 return Err(SdkError::InboundRejected("own control requires same root".into()));
             }
@@ -771,6 +773,9 @@ impl RamfluxClient {
         }
         if matches!(control.payload.as_ref(), Some(g::control::Payload::OwnHistory(_))) {
             self.authorize_generated_history_page(&source, entry, scanned.body)?;
+        }
+        if matches!(control.payload.as_ref(), Some(g::control::Payload::OwnHistoryAck(_))) {
+            self.authorize_history_ack_source(&source)?;
         }
         match control.payload.as_ref() {
             Some(g::control::Payload::RecoveryControl(recovery)) => {

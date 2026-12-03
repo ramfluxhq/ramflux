@@ -339,7 +339,6 @@ crates/ramflux-sdk/src/mls/group/store.rs | read | 1 | D | admitted-before-persi
 crates/ramflux-sdk/src/mls/order.rs | decode_establish_row | 1 | D | admitted-before-persist: the establish row is written by this module before submit from a typed EstablishRow; not an ingress decoder
 crates/ramflux-sdk/src/mls/order.rs | get | 1 | D | admitted-before-persist: the conversation row is written by this module through put from a typed ConvState; not an ingress decoder
 crates/ramflux-sdk/src/node/discovery.rs | fetch_builtin_key_rotation | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure; strict=parse_i_json
-crates/ramflux-sdk/src/node/discovery.rs | fetch_client_record | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/node/probe.rs | app_challenge | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/node/store.rs | load | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/offline_retention.rs | decode_config | 1 | E | excluded=decode is not an ingress admission; no signed envelope is admitted here
@@ -431,3 +430,4 @@ crates/ramflux-sdk/src/mls/group/apply.rs | apply_state | 2 | E | excluded=MLS-a
 crates/ramflux-sdk/src/mls/group/admission.rs | covering | 1 | D | admitted-before-persist: exact keyed admission evidence was independently verified by install before encrypted account storage
 crates/ramflux-sdk/src/mls/group/admit.rs | resume | 1 | D | admitted-before-persist: self-generated bounded roster State is encoded by admission::encode before this local decode
 crates/ramflux-sdk/src/mls/group/settings.rs | parse | 1 | E | excluded=bounded decrypted MLS settings document, checked against the accepted admin envelope and host receipt before projection; Value outside Envelope/Ack/Nack containment closure
+crates/ramflux-sdk/src/node/discovery.rs | fetch_client_record_once | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure

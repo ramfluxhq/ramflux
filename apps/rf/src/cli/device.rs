@@ -21,6 +21,8 @@ pub(crate) enum DeviceAction {
     Refresh(DeviceRefresh),
     List(AccountSelector),
     Sync(DeviceSyncCommand),
+    /// Read durable own-device history progress and incomplete counts.
+    SyncStatus(AccountSelector),
     /// Node-local push policy of this device: class and mute (CENTRAL K9).
     PushPolicy(DevicePushPolicy),
     /// "User active now" (CENTRAL K10).
