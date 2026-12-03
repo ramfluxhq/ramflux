@@ -625,15 +625,20 @@ async fn seed_durable_edit(
         first.client.owned_device_identity()?.storage_key().to_owned(),
         second.client.owned_device_identity()?.storage_key().to_owned(),
     ];
+    // One original owns one signed header: every device receives it with the same issue time,
+    // even when sealing straddles a clock second.
+    let created_at = crate::time::now_unix_timestamp();
     for peer in [first, second] {
         let mut wire = engine(source, peer, false)?;
+        let mut sealed_message = message(source, peer)?;
+        sealed_message.created_at = created_at;
         let entry = source
             .client
             .submit_conversation_event(
                 &mut wire,
                 ConversationEvent {
                     reconcile: None,
-                    message: message(source, peer)?,
+                    message: sealed_message,
                     exact: &original,
                     wire: &original,
                     recipients: &recipients,
