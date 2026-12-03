@@ -44,7 +44,7 @@ Tier is always 1000. `group_id` is 32 bytes, hex or base64url as the rest of the
 
 `devices` on a member row is `string[]`; the count is the array length. `mentions` is at most 50 anchors; an anchor outside the roster is dropped. `push` is `mentions_replies` (default) | `all` | `none`. Any member may set this device-only preference without a commit. `name` and `approval` require an admin and do commit.
 
-Invite create: any member. A member spends one commit token. An admin or the owner signs on an ident session and spends none. List and revoke show only invites this account created. `uses_left` on a stored invite is null. Records are device-local.
+Invite create: an admin or the owner; any other member gets `not_admin`. It is signed on an ident session and spends no commit token. List and revoke show only invites this account created. `uses_left` on a stored invite is null. Records are device-local.
 
 `group.join` accepts the opaque link or `ramflux://group/join?l=` plus that link percent-encoded. Clients do not parse the opaque part. The prefix is the OS deep link.
 
