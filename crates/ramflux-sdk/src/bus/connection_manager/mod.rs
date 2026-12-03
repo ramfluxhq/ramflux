@@ -18,7 +18,9 @@ mod metadata_child;
     allow(unused_imports, reason = "W0 on main and bus tests import this path")
 )]
 pub(crate) use account_work::ReceiveTurn;
-pub(crate) use account_work::{AccountWork, AckFlushReply, AckFlushResults, CompatAckPlan, WorkSender};
+pub(crate) use account_work::{
+    AccountWork, AckFlushReply, AckFlushResults, CompatAckPlan, WorkSender,
+};
 mod client;
 pub(crate) use client::SessionClient;
 pub(crate) mod session_host;

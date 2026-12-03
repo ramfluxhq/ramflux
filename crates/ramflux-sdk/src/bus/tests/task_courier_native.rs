@@ -81,7 +81,8 @@ fn sender_runtime(
 ) -> AccountRuntime {
     let (_lifecycle_sender, lifecycle) = mpsc::channel(4);
     let (_preempt_sender, preempt) = watch::channel(0);
-    let (connection_sender, connection_work) = crate::bus::connection_manager::WorkSender::channel(2);
+    let (connection_sender, connection_work) =
+        crate::bus::connection_manager::WorkSender::channel(2);
     let (head_completion_sender, head_rx) = crate::bus::connection_manager::WorkSender::channel(1);
     AccountRuntime {
         attachment_sends: crate::bus::account_runtime::attachment_sends::AttachmentSends::default(),

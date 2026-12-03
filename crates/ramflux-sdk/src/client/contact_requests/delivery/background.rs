@@ -108,7 +108,10 @@ impl ContactWork {
         }
     }
 }
-pub(crate) async fn run(context: SessionContext, writer: crate::bus::connection_manager::WorkSender) {
+pub(crate) async fn run(
+    context: SessionContext,
+    writer: crate::bus::connection_manager::WorkSender,
+) {
     let mut cancel = context.cancel.clone();
     loop {
         let result =
@@ -125,7 +128,10 @@ pub(crate) async fn run(context: SessionContext, writer: crate::bus::connection_
         tokio::select! {biased;_=cancel.changed()=>break,()=tokio::time::sleep(delay)=>{},()=context.courier_wake("contact-control"),if !failed=>{}}
     }
 }
-async fn send(writer: &crate::bus::connection_manager::WorkSender, work: ContactWork) -> Result<(), SdkError> {
+async fn send(
+    writer: &crate::bus::connection_manager::WorkSender,
+    work: ContactWork,
+) -> Result<(), SdkError> {
     writer.send(AccountWork::Contacts(Box::new(work))).await.map_err(|_| stopped())
 }
 fn stopped() -> SdkError {

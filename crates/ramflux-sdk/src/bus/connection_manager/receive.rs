@@ -17,7 +17,7 @@ use crate::gateway::push_point::BatchReply;
 use crate::gateway::session_push::{AckOutcome, AckResult};
 use ramflux_storage::{ReceiveAckOutcome, ReceiveAckResult};
 use tokio::{
-    sync::{oneshot},
+    sync::oneshot,
     time::{Instant, timeout},
 };
 
@@ -283,7 +283,8 @@ async fn wait_engine_idle(
     handle: &ConnectionHandle,
     stop: &mut tokio::sync::watch::Receiver<bool>,
 ) -> bool {
-    let _work_span = crate::client::call::signal_trace::Work::start("receive_wait_engine_idle", None);
+    let _work_span =
+        crate::client::call::signal_trace::Work::start("receive_wait_engine_idle", None);
     let _timing = crate::client::call::signal_trace::Wait::new("receive_engine_idle");
     loop {
         let idle = handle.shared.receive_idle.notified();
@@ -325,7 +326,8 @@ async fn run_one_anchored(
     trigger: ReceiveTrigger,
     stop: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Option<(bool, bool)> {
-    let _work_span = crate::client::call::signal_trace::Work::start("receive_run_one_anchored", None);
+    let _work_span =
+        crate::client::call::signal_trace::Work::start("receive_run_one_anchored", None);
     handle.receive_observations().catch_up();
     tracing::trace!(?trigger, generation, "account receive pass");
     #[cfg(test)]
@@ -797,7 +799,8 @@ async fn flush_compat_acks(
     sequences: Vec<u64>,
     call_timeout: std::time::Duration,
 ) -> Result<(), SdkError> {
-    let _work_span = crate::client::call::signal_trace::Work::start("receive_flush_compat_acks", None);
+    let _work_span =
+        crate::client::call::signal_trace::Work::start("receive_flush_compat_acks", None);
     use crate::bus::push_receiver::compat::{LOOKUP_LIMIT, OwnedLookup};
     let mut lookups = Vec::with_capacity(sequences.len());
     for &sequence in &sequences {
@@ -861,7 +864,8 @@ async fn send_legacy_ack(
     sequence: u64,
     call_timeout: std::time::Duration,
 ) -> Result<(), SdkError> {
-    let _work_span = crate::client::call::signal_trace::Work::start("receive_send_legacy_ack", None);
+    let _work_span =
+        crate::client::call::signal_trace::Work::start("receive_send_legacy_ack", None);
     let receiver = handle
         .metadata()
         .and_then(|meta| meta.config.source_identity)
@@ -883,7 +887,8 @@ async fn apply_ack_results_flush(
     sequences: Vec<u64>,
     results: Vec<ramflux_storage::ReceiveAckResult>,
 ) -> Result<(), SdkError> {
-    let _work_span = crate::client::call::signal_trace::Work::start("receive_apply_ack_results_flush", None);
+    let _work_span =
+        crate::client::call::signal_trace::Work::start("receive_apply_ack_results_flush", None);
     for result in &results {
         if matches!(result.outcome, ReceiveAckOutcome::Acked | ReceiveAckOutcome::AlreadySettled) {
             handle.receive_observations().acked(&incarnation, result.sequence);

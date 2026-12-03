@@ -6,7 +6,7 @@
 use crate::SdkError;
 use crate::bus::connection_manager::AccountWork;
 use crate::prelude::LocalBusAccountState;
-use tokio::sync::{oneshot};
+use tokio::sync::oneshot;
 
 type LocalStep = Box<dyn FnOnce(&mut LocalBusAccountState) + Send>;
 pub(crate) struct Checkpoint {
@@ -27,7 +27,10 @@ pub(crate) struct Writer {
     source_reads: bool,
 }
 impl Writer {
-    pub(crate) fn new(sender: impl Into<crate::bus::connection_manager::WorkSender>, generation: u64) -> Self {
+    pub(crate) fn new(
+        sender: impl Into<crate::bus::connection_manager::WorkSender>,
+        generation: u64,
+    ) -> Self {
         Self {
             sender: sender.into(),
             generation,

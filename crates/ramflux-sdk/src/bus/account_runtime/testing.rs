@@ -164,8 +164,10 @@ impl AccountSessionHarness {
                 let _ = batch.accepted.send(());
             }
         });
-        let (connection_sender, connection_work) = crate::bus::connection_manager::WorkSender::channel(2);
-        let (head_completion_sender, head_rx) = crate::bus::connection_manager::WorkSender::channel(1);
+        let (connection_sender, connection_work) =
+            crate::bus::connection_manager::WorkSender::channel(2);
+        let (head_completion_sender, head_rx) =
+            crate::bus::connection_manager::WorkSender::channel(1);
         let mut runtime = AccountRuntime {
             attachment_sends: super::attachment_sends::AttachmentSends::default(),
             timeouts,

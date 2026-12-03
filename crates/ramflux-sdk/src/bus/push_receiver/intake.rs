@@ -17,7 +17,10 @@ use std::collections::BTreeMap;
 use tokio::sync::{oneshot, watch};
 
 /// Wait until Live (the worker replaces the hub in `announce_live`), then subscribe.
-pub(crate) async fn run(handle: ConnectionHandle, work: crate::bus::connection_manager::WorkSender) {
+pub(crate) async fn run(
+    handle: ConnectionHandle,
+    work: crate::bus::connection_manager::WorkSender,
+) {
     let mut stop = handle.stopping();
     while wait_live(&handle, &mut stop).await {
         Box::pin(run_session(&handle, &work, &mut stop)).await;

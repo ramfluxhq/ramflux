@@ -5,7 +5,7 @@
 
 use super::writer::Writer;
 use crate::SdkError;
-use crate::bus::connection_manager::{SessionContext};
+use crate::bus::connection_manager::SessionContext;
 use std::{future::Future, time::Duration};
 
 pub(crate) async fn run<F, R>(

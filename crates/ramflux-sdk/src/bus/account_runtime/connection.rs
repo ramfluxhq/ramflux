@@ -72,7 +72,8 @@ impl AccountRuntime {
         work: AccountWork,
     ) -> Result<(), SdkError> {
         #[cfg(test)]
-        let outcome = matches!(work.peek(), AccountWork::Connected { .. } | AccountWork::Failed { .. });
+        let outcome =
+            matches!(work.peek(), AccountWork::Connected { .. } | AccountWork::Failed { .. });
         let result = self.apply_connection_work(work).await;
         #[cfg(test)]
         if outcome && let Some(gate) = &self.state.config.test_network_command_gate {
@@ -232,9 +233,20 @@ impl AccountRuntime {
     ) -> Result<(), SdkError> {
         let (work, stamp) = work.take_stamp();
         match &work {
-            AccountWork::ApplyPage { entry, .. } => crate::client::call::signal_trace::envelope("actor_receive_entry", &entry.entry.envelope.envelope_id),
-            AccountWork::PrepareMlsReceive { entry, .. } => crate::client::call::signal_trace::envelope("actor_prepare_mls_entry", &entry.envelope.envelope_id),
-            AccountWork::StageIntake { entry, .. } => crate::client::call::signal_trace::envelope("actor_intake_entry", &entry.envelope.envelope_id),
+            AccountWork::ApplyPage { entry, .. } => crate::client::call::signal_trace::envelope(
+                "actor_receive_entry",
+                &entry.entry.envelope.envelope_id,
+            ),
+            AccountWork::PrepareMlsReceive { entry, .. } => {
+                crate::client::call::signal_trace::envelope(
+                    "actor_prepare_mls_entry",
+                    &entry.envelope.envelope_id,
+                )
+            }
+            AccountWork::StageIntake { entry, .. } => crate::client::call::signal_trace::envelope(
+                "actor_intake_entry",
+                &entry.envelope.envelope_id,
+            ),
             _ => {}
         }
         let _work_span = match stamp {

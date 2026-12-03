@@ -7,7 +7,10 @@ use super::subscriptions::SessionEvent;
 use super::{AccountWork, SessionContext};
 use crate::gateway::frame_dispatch::FrameKind;
 
-pub(super) async fn run(mut context: SessionContext, work: crate::bus::connection_manager::WorkSender) {
+pub(super) async fn run(
+    mut context: SessionContext,
+    work: crate::bus::connection_manager::WorkSender,
+) {
     let mut subscription = context.subscribe([
         FrameKind::PushRouteRegistered,
         FrameKind::PushRouteRefused,

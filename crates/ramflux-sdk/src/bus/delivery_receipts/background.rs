@@ -5,8 +5,8 @@
 
 use super::{
     ATTEMPTS, Duration, GATEWAY_RETRY_AT, GatewayDirectMessage, LIFETIME, LocalBusAccountState,
-    PREFIX, SCAN, SCAN_CURSOR, SdkError, Work, discard, finish, finish_with,
-    now_unix_timestamp, postpone, receipt_message,
+    PREFIX, SCAN, SCAN_CURSOR, SdkError, Work, discard, finish, finish_with, now_unix_timestamp,
+    postpone, receipt_message,
 };
 use crate::bus::connection_manager::{AccountWork, SessionContext};
 use crate::client::routed::{SendMaterial, SendMaterialRequest};
@@ -54,7 +54,10 @@ impl ReceiptWork {
     }
 }
 
-pub(crate) async fn run(context: SessionContext, writer: crate::bus::connection_manager::WorkSender) {
+pub(crate) async fn run(
+    context: SessionContext,
+    writer: crate::bus::connection_manager::WorkSender,
+) {
     let mut cancel = context.cancel.clone();
     loop {
         let result = tokio::select! {

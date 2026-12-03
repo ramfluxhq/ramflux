@@ -9,7 +9,7 @@ use super::{
 };
 use crate::bus::dispatch::task_transport::prepared::Draft;
 use crate::bus::{
-    connection_manager::{SessionContext},
+    connection_manager::SessionContext,
     couriers::{federation, writer::Writer},
     dispatch::{task_approval, task_approval_transport, task_transport},
 };

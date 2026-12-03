@@ -11,7 +11,7 @@ use std::{
     sync::{Arc, Weak},
     time::{Duration, Instant},
 };
-use tokio::sync::{oneshot};
+use tokio::sync::oneshot;
 
 pub(crate) mod inbound;
 
@@ -613,7 +613,10 @@ fn foreign_fetch_status(
     Ok(())
 }
 
-async fn send(writer: &crate::bus::connection_manager::WorkSender, work: Work) -> Result<(), SdkError> {
+async fn send(
+    writer: &crate::bus::connection_manager::WorkSender,
+    work: Work,
+) -> Result<(), SdkError> {
     writer
         .send(AccountWork::Directory(Box::new(super::directory::DirectoryWork::HeadRefresh(work))))
         .await

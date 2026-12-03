@@ -15,7 +15,7 @@ use crate::client::{
 use crate::prelude::{LocalBusAccountState, now_unix_timestamp};
 use crate::{SdkDeviceManifestResponse, SdkError};
 use ramflux_protocol::Envelope;
-use tokio::sync::{oneshot};
+use tokio::sync::oneshot;
 use zeroize::Zeroize;
 
 pub(crate) struct Plan {
@@ -74,7 +74,10 @@ impl OwnCopyWork {
         }
     }
 }
-pub(crate) async fn run(context: SessionContext, writer: crate::bus::connection_manager::WorkSender) {
+pub(crate) async fn run(
+    context: SessionContext,
+    writer: crate::bus::connection_manager::WorkSender,
+) {
     let mut cancel = context.cancel.clone();
     loop {
         let result = tokio::select! {biased; _=cancel.changed()=>break, result=pass(&context,&writer)=>result};
@@ -182,7 +185,10 @@ async fn deliver_plan(
     response.await.map_err(|_| stopped())??;
     Ok(true)
 }
-async fn send(writer: &crate::bus::connection_manager::WorkSender, work: OwnCopyWork) -> Result<(), SdkError> {
+async fn send(
+    writer: &crate::bus::connection_manager::WorkSender,
+    work: OwnCopyWork,
+) -> Result<(), SdkError> {
     writer.send(AccountWork::OwnCopy(Box::new(work))).await.map_err(|_| stopped())
 }
 fn stopped() -> SdkError {

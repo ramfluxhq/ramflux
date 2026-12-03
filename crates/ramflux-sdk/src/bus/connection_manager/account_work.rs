@@ -201,7 +201,6 @@ pub(crate) enum AccountWork {
     },
 }
 
-
 /// Stamps the existing bounded mailbox without changing its capacity or send semantics.
 #[derive(Clone)]
 pub(crate) struct WorkSender {
@@ -222,22 +221,38 @@ impl WorkSender {
         self.label = Some(label);
         self
     }
-    pub(crate) async fn send(&self, work: AccountWork) -> Result<(), tokio::sync::mpsc::error::SendError<AccountWork>> {
-        let work = if let Some(stamp) = crate::client::call::signal_trace::Queued::new(self.label.unwrap_or_else(|| work.kind())) {
+    pub(crate) async fn send(
+        &self,
+        work: AccountWork,
+    ) -> Result<(), tokio::sync::mpsc::error::SendError<AccountWork>> {
+        let work = if let Some(stamp) = crate::client::call::signal_trace::Queued::new(
+            self.label.unwrap_or_else(|| work.kind()),
+        ) {
             AccountWork::Stamped { stamp, work: Box::new(work) }
-        } else { work };
+        } else {
+            work
+        };
         self.sender.send(work).await.map_err(|error| {
-            let work = match error.0 { AccountWork::Stamped { work, .. } => *work, other => other };
+            let work = match error.0 {
+                AccountWork::Stamped { work, .. } => *work,
+                other => other,
+            };
             tokio::sync::mpsc::error::SendError(work)
         })
     }
 }
 impl AccountWork {
     pub(crate) fn peek(&self) -> &Self {
-        match self { Self::Stamped { work, .. } => work, other => other }
+        match self {
+            Self::Stamped { work, .. } => work,
+            other => other,
+        }
     }
     pub(crate) fn take_stamp(self) -> (Self, Option<crate::client::call::signal_trace::Queued>) {
-        match self { Self::Stamped { stamp, work } => (*work, Some(stamp)), other => (other, None) }
+        match self {
+            Self::Stamped { stamp, work } => (*work, Some(stamp)),
+            other => (other, None),
+        }
     }
     pub(crate) fn kind(&self) -> &'static str {
         match self.peek() {
@@ -251,10 +266,18 @@ impl AccountWork {
             Self::Receipts(_) => "Receipts",
             Self::Directory(work) => match work.as_ref() {
                 crate::bus::couriers::directory::DirectoryWork::HeadRefresh(_) => "Directory_head",
-                crate::bus::couriers::directory::DirectoryWork::PrepareBackfill { .. } => "Directory_prepare_backfill",
-                crate::bus::couriers::directory::DirectoryWork::ApplyBackfill { .. } => "Directory_apply_backfill",
-                crate::bus::couriers::directory::DirectoryWork::PrepareSafety { .. } => "Directory_prepare_safety",
-                crate::bus::couriers::directory::DirectoryWork::ApplySafety { .. } => "Directory_apply_safety",
+                crate::bus::couriers::directory::DirectoryWork::PrepareBackfill { .. } => {
+                    "Directory_prepare_backfill"
+                }
+                crate::bus::couriers::directory::DirectoryWork::ApplyBackfill { .. } => {
+                    "Directory_apply_backfill"
+                }
+                crate::bus::couriers::directory::DirectoryWork::PrepareSafety { .. } => {
+                    "Directory_prepare_safety"
+                }
+                crate::bus::couriers::directory::DirectoryWork::ApplySafety { .. } => {
+                    "Directory_apply_safety"
+                }
             },
             Self::PrepareReceiveEpoch { .. } => "PrepareReceiveEpoch",
             Self::ResetReceiveEpoch { .. } => "ResetReceiveEpoch",

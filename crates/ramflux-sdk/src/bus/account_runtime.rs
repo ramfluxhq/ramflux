@@ -170,8 +170,10 @@ pub(super) async fn run_async(bootstrap: Bootstrap) -> Result<(), SdkError> {
         attended_accounts: BTreeSet::new(),
         subscribers: BTreeMap::new(),
     };
-    let (connection_sender, connection_work) = crate::bus::connection_manager::WorkSender::channel(CONNECTION_WORK_QUEUE);
-    let (head_completion_sender, head_rx) = crate::bus::connection_manager::WorkSender::channel(HEAD_COMPLETION_QUEUE);
+    let (connection_sender, connection_work) =
+        crate::bus::connection_manager::WorkSender::channel(CONNECTION_WORK_QUEUE);
+    let (head_completion_sender, head_rx) =
+        crate::bus::connection_manager::WorkSender::channel(HEAD_COMPLETION_QUEUE);
     let mut account = AccountRuntime {
         timeouts,
         id: account_id,

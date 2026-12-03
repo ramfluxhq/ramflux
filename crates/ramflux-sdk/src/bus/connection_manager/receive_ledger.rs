@@ -16,7 +16,7 @@ use crate::bus::push_receiver::apply_w1;
 use crate::gateway::push_point::PointReply;
 use crate::gateway::push_resume::{PageReply, ResumePage};
 use ramflux_storage::{ACK_FLUSH_COUNT, StorageError};
-use tokio::{time::Instant};
+use tokio::time::Instant;
 
 pub(super) struct LedgerCatchUp {
     pub active: bool,

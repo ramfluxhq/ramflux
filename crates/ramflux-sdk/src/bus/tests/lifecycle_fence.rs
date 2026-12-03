@@ -77,7 +77,8 @@ pub(super) fn runtime_for(
             let _ = batch.accepted.send(());
         }
     });
-    let (connection_sender, connection_work) = crate::bus::connection_manager::WorkSender::channel(8);
+    let (connection_sender, connection_work) =
+        crate::bus::connection_manager::WorkSender::channel(8);
     let (head_completion_sender, head_rx) = crate::bus::connection_manager::WorkSender::channel(1);
     let (lifecycle_sender, lifecycle) = mpsc::channel(4);
     let (preempt_sender, preempt) = watch::channel(0_u64);

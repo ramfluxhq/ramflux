@@ -82,7 +82,10 @@ pub(crate) fn take_paused() -> Option<DirectoryWork> {
         .flatten()
 }
 
-pub(crate) async fn backfill(context: SessionContext, writer: crate::bus::connection_manager::WorkSender) {
+pub(crate) async fn backfill(
+    context: SessionContext,
+    writer: crate::bus::connection_manager::WorkSender,
+) {
     let mut cancel = context.cancel.clone();
     loop {
         let pass = backfill_pass(context.generation, &writer);
