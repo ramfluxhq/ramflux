@@ -28,10 +28,11 @@ Tier is always 1000. `group_id` is 32 bytes, hex or base64url as the rest of the
 | `group.refresh` | `{group_id?}` | `{groups[{group_id, last_log_seq, new_posts}]}` | `host_unreachable`, `not_member` |
 | `group.mark_read` | `{group_id, log_seq}` | `{read_log_seq, unread, unread_mentions}` | `not_member` |
 | `group.message.delete` | `{group_id, post_id}` | `{post_id, state: deleted, log_seq}` or `{post_id, state: queued \| delayed_privacy, params}` | `message_not_found`, `not_author`, `rate_limited` |
-| `group.leave` | `{group_id}` | `{state: left}` | `owner_protected`, `not_member` |
+| `group.leave` | `{group_id}` | `{state: left}` | `owner_must_transfer`, `not_member` |
 | `group.member.remove` | `{group_id, anchor}` | `{state: committed, log_seq}` | `not_admin`, `owner_protected`, `paced`, `rate_limited` |
 | `group.member.ban` | `{group_id, anchor}` | `{state: committed, log_seq}` | `not_admin`, `owner_protected`, `member_not_found`, `too_many_devices{max:100}`, `ban_capacity`, `policy_not_ready`, `group_dissolved` |
 | `group.member.unban` | `{group_id, anchor}` | `{state: applied, log_seq}` or `{state: unchanged}` | `not_admin`, `policy_not_ready`, `group_dissolved` |
+| `group.bans.list` | `{group_id, cursor?, limit?}` | `{rows[{anchor, display, display_source, ai_flag, banned_at, by}], cursor?}` | `not_admin`, `policy_not_ready`, `group_dissolved` |
 | `group.role.set` | `{group_id, anchor, role: admin \| member}` | `{state: committed, log_seq, appended_at}` | `not_admin{required: owner}` for promotion, `not_admin{required: admin}` for demotion, `owner_protected`, `paced` |
 | `group.avatar.set` | `{group_id, image: prepare_id}` | `{state: applied, log_seq, avatar: {avatar_id, updated_at}}` | `not_admin`, `avatar_too_large`, `avatar_invalid_image`, `settings_conflict`, `settings_unavailable`, prepare ownership/expiry errors |
 | `group.avatar.clear` | `{group_id}` | `{state: applied, log_seq, avatar: null}` | `not_admin`, `not_member`, `settings_conflict`, `settings_unavailable` |
@@ -46,7 +47,7 @@ Tier is always 1000. `group_id` is 32 bytes, hex or base64url as the rest of the
 
 `devices` on a member row is `string[]`; the count is the array length. `mentions` is at most 50 anchors; an anchor outside the roster is dropped. `push` is `mentions_replies` (default) | `all` | `none`. Any member may set this device-only preference without a commit. `name` and `approval` require an admin and do commit.
 
-Invite create: any member. A member spends one commit token. An admin or the owner signs on an ident session and spends none. List and revoke show only invites this account created. `uses_left` on a stored invite is null. Records are device-local.
+Invite create: an admin or the owner; any other member gets `not_admin`. It is signed on an ident session and spends no commit token. List and revoke show only invites this account created. `uses_left` on a stored invite is null. Records are device-local.
 
 `group.join` accepts the opaque link or `ramflux://group/join?l=` plus that link percent-encoded. Clients do not parse the opaque part. The prefix is the OS deep link.
 
@@ -81,7 +82,7 @@ Common: `log_seq`, `appended_at`, `kind`.
 | `settings` | `name?, approval?, by` — no `push` |
 | `void` | `voided_log_seq, epoch, by` |
 
-C1 exception: `role_changed` is emitted only as a `group.event` membership event on the ordered account journal, with the full change row and Author `by`. The admin chain has no group-log entry, so this event has no group `log_seq` or `appended_at` and is not stored in `group.history`. Use the account journal's `seq` for ordering, replay, and duplicate suppression. Persisted role-change service rows require a later host admin-log protocol extension.
+`role_changed` is persisted in `group.history` as a `membership` service row with the Admin log entry's `log_seq` and `appended_at`, the change row `{change: role_changed, anchor, display, display_source, ai_flag, is_me, role: admin|member|owner}` and Author `by`, and is also emitted as a `group.event` membership event. An owner transfer is one row with two changes: the previous owner becomes `admin`, the new owner `owner`, and `by` is the previous owner.
 
 A ban removes all current leaves of one verified anchor in a single ordinary MLS commit, with a maximum of100 devices. The committer cannot remove its own leaf; a non-owner administrator must ask another administrator to ban its own anchor. Its authenticated Ban ground produces one `banned` change for that anchor before roster pruning, including on the removed device. The encrypted policy binds retained host receipts to original credential chains; fresh pseudonyms do not bypass admission. A complete policy snapshot is required before admission or sending. Unban revokes every active opaque identifier for the anchor in an ordered admin State entry and produces `unbanned`; it does not add a member or erase history. The host stores only pseudonyms and random identifiers, never the anchor.
 
@@ -144,9 +145,13 @@ A group business refusal keeps `frame.error.code` and uses one body, `{reason_co
 
 `not_member{group_id}` · `not_admin{required: admin|owner}` · `banned{}` · `owner_protected` · `member_not_found` · `too_many_devices{max:100}` · `ban_capacity` · `policy_not_ready` · `tier_unavailable{allowed}` · `group_full{leaf_cap}` · `paced{retry_at}` · `rate_limited{bucket, retry_after_s?}` · `rejoin_needed{reason}` · `too_large{max_bytes}` · `attachment_too_large{max_bytes}` · `too_many_attachments{max}` · `host_unreachable{retry_after_s?}` · `unknown_invite{}` · `request_not_found` · `message_not_found` · `not_author` · `void_not_head{head_log_seq}`. `group.invite.revoke` has no `not_admin`. `paced.retry_at` and `rate_limited.retry_after_s` are omitted when the host reply or the call has no real time. A missing numeric field is omitted rather than sent as 0. `not_admin.required` is `owner` for promotion and `admin` for demotion and the other admin checks. It is not the host status word.
 
-Promotion to `admin` requires the owner. Demotion to `member` still allows an admin. The owner cannot leave, transfer, or dissolve the group (`owner_protected`). A member leaving is not the owner dissolving the group. The GUI disables the owner actions.
+Promotion to `admin` requires the owner. Demotion to `member` still allows an admin. The owner cannot leave the group (`group.leave` returns `owner_must_transfer`); the owner can transfer ownership with `group.owner.transfer` and dissolve the group with `group.dissolve`. `owner_protected` is returned only when an admin action (remove, ban, role change) targets the owner. A member leaving is not the owner dissolving the group.
 
 `contact.trust` fires only when a username resolve sees the same name on a new anchor. Recovery and pairing do not fire it. `contact.verify` still requires the expected CAS. There is no safety-number advanced fallback that drops that input. Native capabilities: `conversation.security` is `conversation`, `contact.trust.accept_change` is `contact`, and `contact.verify` stays `contact.verify.cas`.
+
+`group.bans.list` is admin-only and served from local state only (the encrypted ban index, the roster and the `banned` history rows); it makes no host call. Rows are the active bans, newest first (stable order: ban log sequence descending, then anchor); `cursor` is the anchor of the last row of the page and `limit` is 1..=200 (default 50). An unbanned anchor does not appear. `banned_at` is the `appended_at` of the `banned` membership row at the ban's log sequence; it is `null` when that row is not stored on this device (the row is outside the 30-day service-row retention, below the device's log floor, or this device never applied that entry). `display`, `display_source` and `ai_flag` come from the viewer's contact name, else from that `banned` row; without the row they are `null`, `null` and `false`. `by` is the banning admin in the member shape used by history authors (`anchor, display, display_source, ai_flag, is_me`); if that pseudonym is no longer on the roster it is the same placeholder history uses for an unresolved author (`anchor: ""`, `display: null`).
+
+MLS groups are not in `conversation.directory`, `conversation.list` or `surface.list`. A client builds its chat list by merging `group.list` rows with the direct-message conversation list. Group pushes are content-free wakes (a route hint only, no account, roster or text): on a wake call `group.refresh` and read `last_post.snippet`. `conversation.disappearing.*` and `conversation.mute` do not apply to groups; the per-group device-local control is `group.settings.set{push}`.
 
 ## Group lifecycle integration
 

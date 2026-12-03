@@ -303,6 +303,7 @@ methods! {
     ];
     LocalRead(Always) => Actor: [
         "group.avatar.get",
+        "group.bans.list",
         "group.history",
         "group.info",
         "group.invite.list",

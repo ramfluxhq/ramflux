@@ -192,6 +192,66 @@ impl GroupEngine<'_> {
         Ok(json!({ "requests": kept, "cursor": next }))
     }
 
+    /// Admin-only list of active bans, served from local state (ban index, roster, history).
+    pub(crate) fn bans_json(
+        &self,
+        group_id: &[u8; 32],
+        cursor: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<Value, SdkError> {
+        let store = self.store_handle()?;
+        let group = super::commit::load_group(&store, group_id)?;
+        super::ownership::require_active(&group)?;
+        admin::require_admin(&group)?;
+        let limit = members::page_limit(limit)?;
+        let listed = super::ban_policy::listing(&store, group_id)?;
+        let start = cursor
+            .filter(|text| !text.is_empty())
+            .and_then(|text| listed.iter().position(|row| row.anchor == text))
+            .map_or(0, |index| index.saturating_add(1));
+        let end = start.saturating_add(limit).min(listed.len());
+        let roster = store.roster(group_id)?;
+        let services = store.services(group_id)?;
+        let mine = display::our_p(&group.owner_seed);
+        let mine_b64 = b64(&mine);
+        let mut rows = Vec::new();
+        for ban in listed.get(start..end).unwrap_or(&[]) {
+            let change = services
+                .iter()
+                .filter(|row| row.log_seq == ban.ban_log_seq && row.kind == "membership")
+                .find_map(|row| {
+                    let found = row.body.get("changes")?.as_array()?.iter().find(|item| {
+                        item.get("change").and_then(Value::as_str) == Some("banned")
+                            && item.get("anchor").and_then(Value::as_str)
+                                == Some(ban.anchor.as_str())
+                    })?;
+                    Some((row.appended_at, found.clone()))
+                });
+            let stored_name =
+                change.as_ref().and_then(|(_, item)| item.get("display")).and_then(Value::as_str);
+            let contact = contact_name(self.client, &ban.anchor);
+            let resolved = resolve_display(contact.as_deref(), stored_name, false);
+            rows.push(json!({
+                "anchor": ban.anchor,
+                "display": resolved.display,
+                "display_source": resolved.display_source,
+                "ai_flag": change
+                    .as_ref()
+                    .and_then(|(_, item)| item.get("ai_flag"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                "banned_at": change.as_ref().map(|(at, _)| *at),
+                "by": author_value(self, &roster, &ban.banned_by_p, ban.banned_by_p == mine_b64, mine),
+            }));
+        }
+        let next = if end < listed.len() {
+            listed.get(end.saturating_sub(1)).map(|row| row.anchor.clone())
+        } else {
+            None
+        };
+        Ok(json!({ "rows": rows, "cursor": next }))
+    }
+
     pub(crate) async fn approve(
         &self,
         group_id: &[u8; 32],

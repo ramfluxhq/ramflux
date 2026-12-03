@@ -140,6 +140,9 @@ async fn invoke(
                 .requests_json(&gid(body)?, opt_str(body, "cursor"), opt_u32(body, "limit"), now_ms)
                 .await?
         }
+        "group.bans.list" => {
+            engine.bans_json(&gid(body)?, opt_str(body, "cursor"), opt_u32(body, "limit"))?
+        }
         "group.requests.approve" => {
             let seq = engine.approve(&gid(body)?, req_id(body)?, now_ms).await?;
             json!({ "state": if seq == 0 { "pending" } else { "committed" }, "log_seq": seq })
