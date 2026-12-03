@@ -89,14 +89,19 @@ impl GroupEngine<'_> {
         let (groups, next) = members::list_groups(&parts, cursor, limit)?;
         let mut rows = Vec::new();
         for item in &groups {
-            // One unreadable row never removes the others from the list.
+            // A typed refusal about this group's verified state degrades its row; storage,
+            // internal and integrity errors still fail the whole list.
             match info_value(self, &parts, &item.row, item.activity, now_ms, true) {
                 Ok(row) => rows.push(row),
-                Err(error) => tracing::warn!(
-                    group_id = %b64(&item.row.group_id),
-                    %error,
-                    "group.list skipped a row that cannot be presented"
-                ),
+                Err(error) if degradable(&error) => {
+                    tracing::warn!(
+                        group_id = %b64(&item.row.group_id),
+                        %error,
+                        "group.list degraded a row whose verified state is not presentable"
+                    );
+                    rows.push(minimal_row(&item.row));
+                }
+                Err(error) => return Err(error),
             }
         }
         Ok(json!({ "groups": rows, "cursor": next }))
@@ -946,6 +951,21 @@ fn percent_encode(text: &str) -> String {
     out
 }
 
+/// Typed per-group refusals about the verified roster/owner (`policy_rejected`, `not_ready`).
+fn degradable(error: &SdkError) -> bool {
+    matches!(error, SdkError::Mls { code: "policy_rejected" | "not_ready", .. })
+}
+
+fn minimal_row(group: &GroupRow) -> Value {
+    json!({
+        "group_id": b64(&group.group_id),
+        "name": group.name,
+        "state": if group.dissolved_seq.is_some() { "dissolved" } else { "active" },
+        "owner": Value::Null,
+        "roster_ready": false,
+    })
+}
+
 fn info_value(
     engine: &GroupEngine<'_>,
     parts: &Parts<'_>,
@@ -1009,7 +1029,7 @@ fn info_value(
     // unverified one. A non-empty roster without the owner still refuses `info`; `list` degrades.
     let mut ready = !roster.is_empty() || group.dissolved_seq.is_some();
     if ready && let Err(error) = super::closure::owner_fields(parts.store, group, object) {
-        if !lenient {
+        if !lenient || !degradable(&error) {
             return Err(error);
         }
         tracing::warn!(group_id = %b64(&group.group_id), %error, "group row owner not verifiable");
