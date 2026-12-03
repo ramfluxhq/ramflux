@@ -176,6 +176,9 @@ makes the VM inactive; hosts must cancel requests. Resume drops a failed VM,
 clears old callbacks/sheets, retains consumed submits and drafts, and rebuilds
 with a fresh token identity using the same cumulative execution budget.
 
+Clock selection, the wall ceiling and the open phone-performance question are
+documented in [card sessions](../../docs/card_session.md).
+
 The offline `card-pack` tool signs the linted `library/form.js` from a 32-byte
 Ed25519 seed (`SigningKey::from_bytes`) plus release metadata. The seed is an
 operator file and is never committed. The SDK bundles the ABI 5 development
