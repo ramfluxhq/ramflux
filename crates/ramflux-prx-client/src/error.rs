@@ -274,8 +274,8 @@ struct CodedBody {
     code: String,
     // Present by contract; display text only, never parsed for meaning.
     message: String,
-    #[serde(default, deserialize_with = "present")]
-    field: Option<String>,
+    #[serde(default)]
+    field: Value,
     #[serde(default, deserialize_with = "present")]
     current_revision: Option<ConfigRevision>,
     #[serde(default, deserialize_with = "present")]
@@ -338,7 +338,7 @@ pub(crate) fn decode_api_error(status: u16, body: &[u8]) -> PrxError {
             current_incarnation: top.error.current_incarnation,
             detail: Some(Box::new(ApiDetail {
                 message: display_text(&top.error.message),
-                field: top.error.field.as_deref().map(display_text),
+                field: top.error.field.as_str().map(display_text),
             })),
         },
         Err(error) => error,
