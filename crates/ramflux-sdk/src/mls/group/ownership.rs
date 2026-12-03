@@ -525,9 +525,7 @@ fn prepare(
             let target = transfer_target(client, parts, group, required_text(attempt.body, "to")?)?;
             prepare_transfer(parts, group, &attempt.key, operation, &target, attempt.now_ms)
         }
-        "group.dissolve" => {
-            prepare_dissolve(parts, group, &attempt.key, operation, attempt.now_ms)
-        }
+        "group.dissolve" => prepare_dissolve(parts, group, &attempt.key, operation, attempt.now_ms),
         _ => Err(host::fail("bad_request", "authority method")),
     }
 }
