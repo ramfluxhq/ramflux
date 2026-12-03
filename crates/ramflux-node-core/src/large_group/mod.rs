@@ -21,6 +21,7 @@ pub mod retention;
 pub mod roll;
 pub mod route;
 pub mod rows;
+mod tomb;
 pub mod wakes;
 
 mod join_decision;

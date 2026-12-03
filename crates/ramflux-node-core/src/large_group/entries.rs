@@ -414,9 +414,13 @@ impl Cx<'_> {
         }
         let mut admin_removal = false;
         for removal in &header.removed {
-            self.pset_remove(gid, head, &removal.p)?;
+            let was_leaf = self.pset_remove(gid, head, &removal.p)?.is_some();
             self.set_role(gid, &removal.p, ROLE_MEMBER)?;
-            admin_removal |= matches!(removal.ground, RemoveGround::Admin | RemoveGround::Ban);
+            let forced = matches!(removal.ground, RemoveGround::Admin | RemoveGround::Ban);
+            if was_leaf && forced {
+                self.tomb_record(gid, &removal.p, head.log_seq)?;
+            }
+            admin_removal |= forced;
         }
         Ok(admin_removal)
     }

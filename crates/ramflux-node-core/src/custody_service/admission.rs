@@ -73,6 +73,13 @@ impl CustodyService {
             return Err(CustodyRefusal::BindingRefused);
         } // Mesh is never the client-facing hop.
         let holder = holder(peer, &connection_id)?;
+        let device_tag = object_hash(&device_ref).map_err(invalid)?;
+        let action_name = match &action {
+            CustodyProofAction::Publish { .. } => "publish",
+            CustodyProofAction::Register { .. } => "register",
+            CustodyProofAction::OpenSession => "open_session",
+            _ => "other",
+        };
         let challenge = match self.leases().issue(
             crate::custody_sessions::ChallengeIntent {
                 device: device_ref,
@@ -88,6 +95,7 @@ impl CustodyService {
             Ok(challenge) => challenge,
             Err(refusal) => return Ok(refusal.into_frame()),
         };
+        tracing::info!(device_tag, action = action_name, "custody challenge issued");
         Ok(CustodyServerFrame::Challenge { challenge })
     }
     pub(super) fn prove(

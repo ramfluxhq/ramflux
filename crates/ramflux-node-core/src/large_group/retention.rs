@@ -73,6 +73,7 @@ impl Cx<'_> {
         self.sweep_blobs(gid)?;
         self.sweep_routes(gid, &mut head)?;
         self.sweep_spent(gid, &head)?;
+        self.sweep_tombs(gid, head.floor_seq)?;
         self.put_head(gid, &head)
     }
 

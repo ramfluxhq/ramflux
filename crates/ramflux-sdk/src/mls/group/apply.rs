@@ -34,7 +34,19 @@ pub(crate) async fn apply(
     }
     let mut events = Vec::new();
     for _ in 0..8 {
-        let page = read_page(parts, &mut group, now_ms).await?;
+        let page = match read_page(parts, &mut group, now_ms).await {
+            Ok(page) => {
+                super::unconfirmed::served(parts.store, &mut group)?;
+                page
+            }
+            Err(error) => {
+                if super::unconfirmed::is_refusal(&error) {
+                    super::unconfirmed::refused(parts.store, &mut group, now_ms)?;
+                    parts.store.put_group_progress(&group)?;
+                }
+                return Err(error);
+            }
+        };
         if page.entries.first().is_none_or(|entry| entry.seq > group.applied_seq.saturating_add(1))
             && page.closure.is_some()
         {

@@ -196,7 +196,16 @@ impl LargeGroupHost {
             let leaf = cx.pset(&gid, &req.p)?.filter(|row| {
                 !row.leaving || (bucket == TokenBucket::Open && head.dissolved_seq != 0)
             });
-            let leaf = leaf.ok_or(LgRefusal::Unauthorized)?;
+            // A removed pseudonym (tombstone) may read the log (the host cannot cap a read at
+            // the removal: later entries are ciphertext to it, headers are cleartext): `open`
+            // tokens only, within a small lifetime budget, never `post` or `commit`.
+            let tomb = match (&leaf, bucket) {
+                (None, TokenBucket::Open) => cx.tomb(&gid, &req.p)?,
+                _ => None,
+            };
+            if leaf.is_none() && tomb.is_none() {
+                return Err(LgRefusal::Unauthorized);
+            }
             if bucket != TokenBucket::Open {
                 head.require_active()?;
             }
@@ -220,9 +229,16 @@ impl LargeGroupHost {
             row.batches.retain(|(at, _)| cx.now.saturating_sub(*at) < DAY_MS);
             row.free.retain(|at| cx.now.saturating_sub(*at) < DAY_MS);
             let quota = bucket.quota(cx.host.config.open_per_day);
-            let first_day = cx.now.saturating_sub(leaf.joined_ms) < DAY_MS;
+            let first_day =
+                leaf.as_ref().is_some_and(|l| cx.now.saturating_sub(l.joined_ms) < DAY_MS);
             let day = if first_day { quota.first_day } else { quota.per_day };
-            if bucket.free_refill()
+            if let Some(tomb) = tomb {
+                if !paid_batch_fits(day, row.paid_tokens(), count) {
+                    return Err(LgRefusal::Quota);
+                }
+                cx.tomb_charge(&gid, &req.p, tomb, count)?;
+                row.batches.push((cx.now, count));
+            } else if bucket.free_refill()
                 && row.last_free_te < head.te
                 && row.free.len() < FREE_BATCHES_PER_DAY
                 && count <= day.min(batch_max)

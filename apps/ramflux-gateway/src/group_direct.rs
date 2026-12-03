@@ -33,6 +33,11 @@ const IDENT_WAIT: Duration = Duration::from_secs(10);
 const NOTICE_WRITE_WAIT: Duration = Duration::from_secs(5);
 /// Longest echoed request id.
 const REQUEST_ID_MAX: usize = 64;
+/// Routes one member session may register: a device keeps one route per group and replaces it
+/// (delete on an ident session, register on a member session) about once a week, so a second
+/// registration is the most an honest session ever sends. Anything beyond it would only fill the
+/// group's shared route table.
+const ROUTES_PER_SESSION: u8 = 2;
 /// Largest frame (the transport's complete-frame bound).
 const FRAME_MAX: usize = ramflux_protocol::message::outer::MAX_COMPLETE_FRAME_BYTES;
 
@@ -45,6 +50,7 @@ struct State {
     kind: GroupDirectKind,
     group_id: String,
     uploads: UploadCap,
+    routes: u8,
     subscribed: Option<crate::group_watch::Subscription>,
 }
 
@@ -107,7 +113,13 @@ async fn open(
     };
     let opened = status == "ok";
     write_gateway_frame(send, &Server::GroupOpened { status }).await?;
-    Ok(opened.then_some(State { kind, group_id, uploads: UploadCap::default(), subscribed: None }))
+    Ok(opened.then_some(State {
+        kind,
+        group_id,
+        uploads: UploadCap::default(),
+        routes: 0,
+        subscribed: None,
+    }))
 }
 
 async fn serve(
@@ -195,6 +207,16 @@ async fn answer(
             reply
         }
         "blob.put" => upload(context, state, body).await,
+        "route.register" => {
+            if state.routes >= ROUTES_PER_SESSION {
+                return GroupHostReply::status("limit");
+            }
+            let reply = call(&context.router, state.kind, &state.group_id, op, body).await;
+            if reply.status == "ok" {
+                state.routes = state.routes.saturating_add(1);
+            }
+            reply
+        }
         _ => call(&context.router, state.kind, &state.group_id, op, body).await,
     }
 }
