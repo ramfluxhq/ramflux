@@ -93,6 +93,7 @@ pub(crate) struct HistoryRow {
     pub kind: String,
     pub body: String,
     pub author_p: String,
+    pub author_anchor: String,
     pub is_me: bool,
     pub state: String,
     pub send: Option<Value>,
@@ -100,6 +101,10 @@ pub(crate) struct HistoryRow {
     pub mentions: Vec<String>,
     #[serde(default)]
     pub reply_to: Option<String>,
+    pub revision: u64,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub edited_at: Option<u64>,
+    pub reactions: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -450,6 +455,7 @@ impl Store {
     /// Retiring a membership must not carry encrypted or delayed sends into its successor.
     pub(crate) fn clear_membership_outbox(&self, group: &[u8; 32]) -> Result<(), SdkError> {
         self.clear_outbox(group)?;
+        super::mutation_privacy::clear(self, group)?;
         super::admit::clear(self, group)?;
         self.remove(super::leave::INTENT, group)?;
         let mut rows = self.history(group)?;
@@ -463,6 +469,21 @@ impl Store {
 
     pub(crate) fn history(&self, group: &[u8; 32]) -> Result<Vec<HistoryRow>, SdkError> {
         Ok(self.read(HISTORY, group)?.unwrap_or_default())
+    }
+
+    /// Presentation-only tombstones never alter canonical ordered replay state.
+    pub(super) fn visible_history(&self, group: &[u8; 32]) -> Result<Vec<HistoryRow>, SdkError> {
+        let mut rows = self.history(group)?;
+        for row in &mut rows {
+            if super::media::deleted_seq(self, group, &row.post_id)?.is_some() {
+                "deleted".clone_into(&mut row.state);
+                row.body.clear();
+                row.attachments.clear();
+                row.reactions.clear();
+                row.send = None;
+            }
+        }
+        Ok(rows)
     }
 
     pub(crate) fn put_history(
