@@ -195,7 +195,7 @@ fn current(account: &LocalBusAccountState, plan: &Plan) -> Result<bool, SdkError
         .client
         .voice_calls
         .get(&plan.original.row.call_id)
-        .is_some_and(|live| live.same_signaling(&plan.original))
+        .is_some_and(|live| live.same_outbound_signaling(&plan.original))
         && account
             .client
             .account_db()?

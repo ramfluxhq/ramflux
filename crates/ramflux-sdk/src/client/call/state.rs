@@ -427,12 +427,16 @@ impl LiveCall {
         self.answer(now)
     }
 
-    /// Signaling equality ignores a remembered answer so an in-flight resolution is still installed.
-    pub(crate) fn same_signaling(&self, other: &Self) -> bool {
+    /// Outbound preparation keeps its authority, target, generation and pending-control fences.
+    /// Receiving verified SDP/ICE only advances `seen`; it must not cancel an unchanged send.
+    /// The actual replay cursors remain owned by receive and are never restored from this snapshot.
+    pub(crate) fn same_outbound_signaling(&self, other: &Self) -> bool {
         let mut left = self.clone();
         let mut right = other.clone();
         left.held_answer = HeldAnswer::None;
         right.held_answer = HeldAnswer::None;
+        left.seen.clear();
+        right.seen.clear();
         left == right
     }
 
