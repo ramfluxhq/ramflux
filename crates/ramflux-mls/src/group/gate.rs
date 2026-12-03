@@ -246,8 +246,18 @@ impl<K: MlsKv> Gate<'_, '_, K> {
 
         // (g) commit rights and roster.
         let committer_identity = self.describe_at(group, committer)?;
-        for identity in &added {
-            self.commit_policy.may_add(ctx, &committer_identity, identity)?;
+        for (identity, proposal) in added.iter().zip(staged.add_proposals()) {
+            let reference = proposal
+                .add_proposal()
+                .key_package()
+                .hash_ref(self.provider.crypto())
+                .map_err(MlsError::mls)?;
+            self.commit_policy.may_add_package(
+                ctx,
+                &committer_identity,
+                identity,
+                reference.as_slice(),
+            )?;
             if self.kind == GroupKind::Group {
                 self.roster.accept_member(ctx, identity)?;
             }
@@ -404,7 +414,9 @@ impl<K: MlsKv> Gate<'_, '_, K> {
                 CommitCtx { group_id: &group_id, epoch: group.epoch().as_u64(), meta: meta.aad };
             for key_package in key_packages {
                 let added = self.check_key_package(key_package, true)?;
-                self.commit_policy.may_add(&ctx, &own, &added)?;
+                let reference =
+                    key_package.hash_ref(self.provider.crypto()).map_err(MlsError::mls)?;
+                self.commit_policy.may_add_package(&ctx, &own, &added, reference.as_slice())?;
             }
         }
         group.set_aad(meta.aad.to_vec());

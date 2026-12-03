@@ -19,7 +19,7 @@ Tier is always 1000. `group_id` is 32 bytes, hex or base64url as the rest of the
 | `group.join.pending` | `{}` | `{requests[{request_id, group_id, host_node, reason, requested_at, expires_at}]}` | — |
 | `group.join.cancel` | `{request_id}` | `{state: pending\|cancelled, request_id}` · `{state: joined, group_id}` · `{state: refused, group_id, reason, params}` | `request_not_found`, `operation_conflict`, `host_unreachable` |
 | `group.requests.list` | `{group_id, cursor?, limit?}` | `{requests[{request_id, anchor, display, display_source, ai_flag, requested_at, expires_at}], cursor?}` | `not_admin` |
-| `group.requests.approve` | `{group_id, request_id}` | `{state: committed, log_seq}` | `not_admin`, `request_not_found`, `group_full{leaf_cap}`, `paced{retry_at}`, `rate_limited` |
+| `group.requests.approve` | `{group_id, request_id}` | `{state: pending, log_seq: 0}` or `{state: committed, log_seq}` after local application | `not_admin`, `request_not_found`, `request_decided`, `group_full{leaf_cap}`, `paced{retry_at}`, `rate_limited` |
 | `group.requests.decline` | `{group_id, request_id}` | `{state: declined, delivery: stored, expires_at}` | `not_admin`, `request_not_found`, `request_decided{state}`, `authority_conflict`, `host_unreachable`, `group_dissolved` |
 | `group.send` | `{group_id, text?, media?:MediaRef[], prepares?:[{prepare_id}], card_json?, reply_to?, mentions?}` | `{post_id, state, params}` | `not_member`, `too_large{max_bytes}`, `attachment_too_large{max_bytes: 4294967296}`, `too_many_attachments{max: 16}`, `rejoin_needed{reason}`, `rate_limited`, shared attachment refusals |
 | `attachment.prepare.begin` | group variant `{operation_id, kind:"group", group_id, file_name, mime, path?}` | existing prepare handle, generation and 512-KiB chunk contract | current membership, authority, local-path and shared attachment checks |
@@ -204,3 +204,9 @@ Closure recovery verifies the host head and entry binding, genesis-rooted final
 authority and owner signature. A missed ban prefix keeps existing private evidence
 but is marked incomplete; all dissolved mutation/media gates remain closed.
 This contract does not add a new live Commit/Add validity exception.
+
+### Queued group approvals
+
+`group.requests.approve` records a durable, idempotent approval for the exact request nonce and hash. It returns `{"state":"pending","log_seq":0}` while admission is queued; `committed` carries the real log sequence only once that commit has been applied on the approving device. Repeating approval does not create another admission. Approved pending requests disappear from `group.requests.list`, which remains the desk of requests awaiting a decision. The approving device receives the existing `group.event` membership change when the batch commits.
+
+Declining an approved request before commit records a durable withdrawal before sending the existing private decline operation. A withdrawn request cannot be approved again or selected locally. If an admission has already won at the host, the immutable joined receipt wins and decline reports `request_decided` with `joined`; it does not remove a member. Otherwise the existing refusal wins and the remaining approved requests can be admitted in another batch. After a request reaches a verified terminal outcome, that exact host-signed receipt durably supersedes its deferred inspection note; no note is posted after terminal. Still-pending notes retain their per-request retry and BanEvidence verification.

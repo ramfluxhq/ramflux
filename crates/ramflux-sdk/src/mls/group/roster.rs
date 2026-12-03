@@ -6,7 +6,7 @@
 use ramflux_crypto::large_group::{EnvHeader, Envelope, JoinKind, RemoveGround, join_proof_verify};
 use ramflux_mls::{CommitCtx, CommitPolicy, MemberIdentity, MlsError, RosterPolicy, WelcomeCtx};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::{
     Parts, commit, host, join,
@@ -43,11 +43,12 @@ pub(super) fn raw(entry: &join::OpenedRoster) -> Vec<u8> {
     )
 }
 
-pub(super) fn state(entry: &Admission) -> Vec<u8> {
-    json!({ "kind": "roster", "join_kind": entry.kind,
-        "join_pk_id": host::b64(&entry.join_pk_id), "roster": host::b64(&entry.raw) })
-    .to_string()
-    .into_bytes()
+pub(super) fn state(entry: &Admission) -> Result<Vec<u8>, SdkError> {
+    super::admission::encode(&[super::admission::Entry {
+        admission: entry.clone(),
+        nonce: [0; 16],
+        package_ref: Vec::new(),
+    }])
 }
 
 pub(super) fn remember(
@@ -216,24 +217,7 @@ pub(super) fn replacement(
 }
 
 pub(super) fn apply_state(store: &Store, group: &GroupRow, value: &Value) -> Result<(), SdkError> {
-    let field = |key: &str| {
-        value
-            .get(key)
-            .and_then(Value::as_str)
-            .ok_or_else(|| host::fail("bad_request", "roster state field"))
-    };
-    let kind = value
-        .get("join_kind")
-        .and_then(Value::as_u64)
-        .and_then(|v| u8::try_from(v).ok())
-        .ok_or_else(|| host::fail("bad_request", "join kind"))?;
-    let entry = Admission {
-        kind,
-        join_pk_id: host::b64_fixed(field("join_pk_id")?)?,
-        raw: host::b64_bytes(field("roster")?)?,
-    };
-    verify(store, group, &entry)?;
-    remember(store, &group.group_id, &entry)
+    super::admission::install(store, group, value)
 }
 
 pub(super) fn prepare(store: &Store, header: &EnvHeader) -> Result<(), SdkError> {
@@ -290,6 +274,13 @@ pub(super) async fn publish_snapshot(
     }
     let body = snapshot_body(parts.store, group)?;
     let seq = commit::publish_state(parts, group, &body, now_ms).await?;
+    tracing::debug!(
+        log_seq = seq,
+        commit_tokens_after_snapshot = parts.store.wallet(&group.group_id)?.spent_commit,
+        group_id = %host::b64(&group.group_id),
+        wallet_p = %host::b64(&super::display::our_p(&group.owner_seed)),
+        "group policy snapshot published"
+    );
     parts.store.write("rf/lg/snapshot-seq", &group.group_id, &seq)?;
     parts.store.remove("rf/lg/snapshot-due", &group.group_id)
 }
@@ -418,16 +409,41 @@ pub(super) fn verify_admin_chain(
     Ok(authority.roles.into_keys().collect())
 }
 
+fn bound_entry(
+    store: &Store,
+    group: &GroupRow,
+    header: &EnvHeader,
+    p: &[u8; 32],
+    entries: &[super::admission::Entry],
+) -> Result<Admission, SdkError> {
+    if !header.added_p.contains(p) {
+        return admission(store, &group.group_id, p);
+    }
+    entries
+        .iter()
+        .find(|entry| join::parse_opened(&entry.admission.raw).is_ok_and(|row| row.p == *p))
+        .map(|entry| entry.admission.clone())
+        .ok_or_else(|| host::fail("policy_rejected", "Add lacks its batch entry"))
+}
+
+type PolicyContext = (Store, GroupRow, EnvHeader, std::sync::Arc<Vec<super::admission::Entry>>);
+
+struct EvidenceCache {
+    key: [u8; 32],
+    entries: std::sync::Arc<Vec<super::admission::Entry>>,
+}
+
 pub(crate) struct GroupPolicy {
     kv: ramflux_storage::MlsKvStore,
+    evidence: std::sync::Mutex<Option<EvidenceCache>>,
 }
 
 impl GroupPolicy {
     pub(crate) fn new(kv: ramflux_storage::MlsKvStore) -> Self {
-        Self { kv }
+        Self { kv, evidence: std::sync::Mutex::new(None) }
     }
 
-    fn context(&self, ctx: &CommitCtx<'_>) -> Result<(Store, GroupRow, EnvHeader), MlsError> {
+    fn context(&self, ctx: &CommitCtx<'_>) -> Result<PolicyContext, MlsError> {
         let id: [u8; 32] = ctx.group_id.try_into().map_err(|_| denied("group id"))?;
         let store = Store::open(self.kv.clone());
         let group = store
@@ -442,7 +458,25 @@ impl GroupPolicy {
         if envelope.header.aad_bytes() != ctx.meta || envelope.header.epoch != ctx.epoch {
             return Err(denied("commit AAD does not match its envelope"));
         }
-        Ok((store, group, envelope.header))
+        let mut hash = blake3::Hasher::new();
+        hash.update(&bytes)
+            .update(&group.epoch.to_be_bytes())
+            .update(&group.authority_hash)
+            .update(&group.ban_set_hash);
+        let key = *hash.finalize().as_bytes();
+        let mut cache =
+            self.evidence.lock().map_err(|_| denied("admission evidence cache poisoned"))?;
+        let entries = if let Some(hit) = cache.as_ref().filter(|hit| hit.key == key) {
+            std::sync::Arc::clone(&hit.entries)
+        } else {
+            let entries = std::sync::Arc::new(
+                super::admission::covering(&store, &group, &envelope.header)
+                    .map_err(|error| sdk(&error))?,
+            );
+            *cache = Some(EvidenceCache { key, entries: std::sync::Arc::clone(&entries) });
+            entries
+        };
+        Ok((store, group, envelope.header, entries))
     }
 }
 
@@ -460,6 +494,29 @@ fn pseudonym(identity: &MemberIdentity) -> Result<[u8; 32], MlsError> {
 }
 
 impl CommitPolicy for GroupPolicy {
+    fn may_add_package(
+        &self,
+        ctx: &CommitCtx<'_>,
+        committer: &MemberIdentity,
+        added: &MemberIdentity,
+        package_ref: &[u8],
+    ) -> Result<(), MlsError> {
+        self.may_add(ctx, committer, added)?;
+        if !matches!(added, MemberIdentity::Pseudonym { .. }) {
+            return Ok(());
+        }
+        let (_, _, _, entries) = self.context(ctx)?;
+        let p = pseudonym(added)?;
+        if entries.iter().any(|entry| {
+            entry.package_ref == package_ref
+                && join::parse_opened(&entry.admission.raw).is_ok_and(|row| row.p == p)
+        }) {
+            Ok(())
+        } else {
+            Err(denied("Add KeyPackage differs from its batch entry"))
+        }
+    }
+
     fn may_add(
         &self,
         ctx: &CommitCtx<'_>,
@@ -469,12 +526,13 @@ impl CommitPolicy for GroupPolicy {
         if !matches!(added, MemberIdentity::Pseudonym { .. }) {
             return Ok(());
         }
-        let (store, group, header) = self.context(ctx)?;
+        let (store, group, header, entries) = self.context(ctx)?;
         let p = pseudonym(added)?;
         if !header.added_p.contains(&p) {
             return Err(denied("unlisted Add"));
         }
-        let entry = admission(&store, &group.group_id, &p).map_err(|error| sdk(&error))?;
+        let entry =
+            bound_entry(&store, &group, &header, &p, &entries).map_err(|error| sdk(&error))?;
         let opened = verify(&store, &group, &entry).map_err(|error| sdk(&error))?;
         super::ban_policy::admit(&store, &group, &opened).map_err(|error| sdk(&error))?;
         if entry.kind == JoinKind::Invite.code() && group.approval {
@@ -502,7 +560,7 @@ impl CommitPolicy for GroupPolicy {
         if !matches!(removed, MemberIdentity::Pseudonym { .. }) {
             return Ok(());
         }
-        let (store, group, header) = self.context(ctx)?;
+        let (store, group, header, entries) = self.context(ctx)?;
         let target = pseudonym(removed)?;
         let author = pseudonym(committer)?;
         if target == group.owner_p {
@@ -543,8 +601,8 @@ impl CommitPolicy for GroupPolicy {
             }
             RemoveGround::Rejoin => {
                 for p in &header.added_p {
-                    let entry =
-                        admission(&store, &group.group_id, p).map_err(|error| sdk(&error))?;
+                    let entry = bound_entry(&store, &group, &header, p, &entries)
+                        .map_err(|error| sdk(&error))?;
                     let opened = verify(&store, &group, &entry).map_err(|error| sdk(&error))?;
                     if entry.kind == JoinKind::Rejoin.code()
                         && source(&store, &group, &opened).map_err(|error| sdk(&error))? == target
@@ -568,8 +626,8 @@ impl CommitPolicy for GroupPolicy {
         if !matches!(committer, MemberIdentity::Pseudonym { .. }) {
             return Ok(());
         }
-        let (store, group, header) = self.context(ctx)?;
-        let mut actual_adds = added.iter().map(pseudonym).collect::<Result<Vec<_>, _>>()?;
+        let (store, group, header, entries) = self.context(ctx)?;
+        let actual_adds = added.iter().map(pseudonym).collect::<Result<Vec<_>, _>>()?;
         let mut actual_removes = removed.iter().map(pseudonym).collect::<Result<Vec<_>, _>>()?;
         if header.authority_hash != group.authority_hash {
             return Err(denied("commit authority prefix"));
@@ -604,17 +662,17 @@ impl CommitPolicy for GroupPolicy {
             let rows = store.roster(&group.group_id).map_err(|e| sdk(&e))?;
             super::ban_policy::verify_batch(&group, &rows, &header).map_err(|e| sdk(&e))?;
         }
-        let mut expected_adds = header.added_p;
+        let expected_adds = &header.added_p;
         let mut expected_removes: Vec<_> = header.removed.iter().map(|row| row.p).collect();
-        actual_adds.sort_unstable();
         actual_removes.sort_unstable();
-        expected_adds.sort_unstable();
         expected_removes.sort_unstable();
-        if actual_adds != expected_adds || actual_removes != expected_removes {
+        if actual_adds.as_slice() != expected_adds.as_slice() || actual_removes != expected_removes
+        {
             return Err(denied("header delta"));
         }
         for p in &actual_adds {
-            let entry = admission(&store, &group.group_id, p).map_err(|error| sdk(&error))?;
+            let entry =
+                bound_entry(&store, &group, &header, p, &entries).map_err(|error| sdk(&error))?;
             if entry.kind == JoinKind::Rejoin.code() {
                 let opened = verify(&store, &group, &entry).map_err(|error| sdk(&error))?;
                 if !actual_removes
@@ -633,9 +691,9 @@ impl RosterPolicy for GroupPolicy {
         if !matches!(member, MemberIdentity::Pseudonym { .. }) {
             return Ok(());
         }
-        let (store, group, _) = self.context(ctx)?;
-        let entry =
-            admission(&store, &group.group_id, &pseudonym(member)?).map_err(|error| sdk(&error))?;
+        let (store, group, header, entries) = self.context(ctx)?;
+        let entry = bound_entry(&store, &group, &header, &pseudonym(member)?, &entries)
+            .map_err(|error| sdk(&error))?;
         let opened = verify(&store, &group, &entry).map_err(|error| sdk(&error))?;
         super::ban_policy::admit(&store, &group, &opened).map_err(|error| sdk(&error))?;
         Ok(())

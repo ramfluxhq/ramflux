@@ -85,7 +85,7 @@ impl GroupEngine<'_> {
             self.events.borrow_mut().extend(events);
             let current = commit::load_group(&store, group_id)?;
             prepare(&current, &mut operation)?;
-            store.write(OPERATIONS, &key, &operation)?;
+            save_prepared(&store, &key, &current, &operation, now)?;
         }
         let current =
             crate::push_keyset::unix_millis_now().ok_or_else(|| invalid("decline clock"))?;
@@ -122,6 +122,13 @@ impl GroupEngine<'_> {
         let receipt =
             JoinOutcomeReceipt::decode(&session::reply_bytes(&response)?).map_err(invalid)?;
         verify(&group, &operation, &receipt)?;
+        super::election::retire(
+            &store,
+            &group,
+            operation.target.p,
+            operation.target.nonce,
+            operation.target.request_hash,
+        )?;
         match &receipt.decision {
             JoinDecision::Refused { .. } if receipt.decision_id == operation.decision_id => {}
             other => return Err(host::fail("request_decided", state(other))),
@@ -132,6 +139,29 @@ impl GroupEngine<'_> {
         Ok(result)
     }
 }
+fn save_prepared(
+    store: &super::store::Store,
+    key: &[u8; 32],
+    group: &GroupRow,
+    operation: &Operation,
+    now: u64,
+) -> Result<(), SdkError> {
+    store.project(|pending| {
+        super::election::withdraw(
+            pending,
+            group,
+            super::election::Withdrawal {
+                p: operation.target.p,
+                nonce: operation.target.nonce,
+                request_hash: operation.target.request_hash,
+                expires: operation.target.expires_at,
+            },
+            now,
+        )?;
+        pending.write(OPERATIONS, key, operation)
+    })
+}
+
 fn prepare(group: &GroupRow, operation: &mut Operation) -> Result<(), SdkError> {
     super::ownership::require_active(group)?;
     super::admin::require_admin(group)?;

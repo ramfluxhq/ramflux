@@ -4,6 +4,8 @@
 //! SDK group engine. Decisions take the caller's `now_ms` and do not read a clock.
 
 mod admin;
+mod admission;
+mod admit;
 mod apply;
 mod authority;
 mod ban;
@@ -16,8 +18,10 @@ mod device;
 mod device_exchange;
 mod display;
 pub(crate) use device::debug_dispatch;
+mod election;
 mod events;
 mod host;
+mod inspection;
 mod join;
 mod join_moderation;
 mod join_operation;
@@ -42,6 +46,7 @@ mod routes;
 pub(crate) mod session;
 mod store;
 mod tokens;
+mod unconfirmed;
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -288,7 +293,7 @@ impl<'a> GroupEngine<'a> {
         let result = match apply::apply(&parts, group_id, now_ms).await {
             Ok(events) => {
                 if let Some(group) = store.group(group_id)?
-                    && group.dissolved_seq.is_some()
+                    && (group.dissolved_seq.is_some() || group.removed)
                 {
                     routes::cleanup_closed(&parts, &group).await;
                 }

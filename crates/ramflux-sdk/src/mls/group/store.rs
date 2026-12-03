@@ -468,6 +468,7 @@ impl Store {
     /// Retiring a membership must not carry encrypted or delayed sends into its successor.
     pub(crate) fn clear_membership_outbox(&self, group: &[u8; 32]) -> Result<(), SdkError> {
         self.clear_outbox(group)?;
+        super::admit::clear(self, group)?;
         self.remove(super::leave::INTENT, group)?;
         let mut rows = self.history(group)?;
         for row in rows.iter_mut().filter(|row| row.is_me && row.log_seq.is_none()) {

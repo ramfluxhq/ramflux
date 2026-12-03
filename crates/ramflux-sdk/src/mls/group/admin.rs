@@ -17,7 +17,7 @@ use super::Parts;
 use super::commit;
 use super::display::our_p;
 use super::host::{b64, fail, random_bytes};
-use super::join::{self, parse_opened, roster_checks};
+use super::join::{self, parse_opened};
 use super::session::{ident_call, reply_bytes};
 use super::store::{GroupRow, RosterEntry};
 use crate::SdkError;
@@ -110,6 +110,11 @@ pub(crate) async fn requests(
     let queued = commit::fetch_pending(parts, &group).await?;
     let mut out = Vec::new();
     for row in queued {
+        if super::election::approved(parts.store, &group, &row)?
+            || super::election::withdrawn(parts.store, &group, &row)?
+        {
+            continue;
+        }
         let id = b64(&row.p);
         let opened = open_row(parts, &group, &row, now_ms)?;
         let anchor = join::credential_anchor(&opened.credential)?;
@@ -132,34 +137,27 @@ pub(crate) async fn approve(
     request_id: &str,
     now_ms: u64,
 ) -> Result<u64, SdkError> {
-    let mut group = commit::load_group(parts.store, group_id)?;
+    let group = commit::load_group(parts.store, group_id)?;
     super::ownership::require_active(&group)?;
     require_admin(&group)?;
-    let row = commit::fetch_request(parts, &group, request_id).await?;
-    let opened = open_row(parts, &group, &row, now_ms)?;
-    if opened.p != row.p {
-        return Err(fail("host_unusual", "roster p"));
+    let row = commit::fetch_request_receipt(parts, &group, request_id).await?;
+    if let Some(receipt) = &row.outcome {
+        if let ramflux_crypto::large_group::join_decision::JoinDecision::Joined {
+            commit_seq, ..
+        } = receipt.decision
+        {
+            return Ok(if group.applied_seq >= commit_seq { commit_seq } else { 0 });
+        }
+        return Err(fail("request_decided", "terminal"));
     }
-    roster_checks(&group.group_id, &opened, &row.join_pk_id)?;
-    super::ban_policy::admit(parts.store, &group, &opened)?;
-    let added = ramflux_mls::key_package_signature_key(&row.key_package).map_err(SdkError::from)?;
-    if added != opened.p {
-        return Err(fail("host_unusual", "key package"));
-    }
-    let seq = commit::admit(
-        client,
-        parts,
-        &mut group,
-        &row.key_package,
-        &opened,
-        row.kind,
-        row.join_pk_id,
-        now_ms,
-        row.request_nonce,
-    )
-    .await?;
-    remember_opened(parts, group_id, &opened)?;
-    Ok(seq)
+    let ready = super::election::prepare(client, parts, &group, &row, now_ms)?;
+    super::ban_policy::admit(
+        parts.store,
+        &group,
+        &join::parse_opened(&ready.entry.admission.raw)?,
+    )?;
+    super::election::approve(parts.store, &group, &row, now_ms)?;
+    Ok(0)
 }
 
 fn own_removal(
@@ -296,42 +294,35 @@ pub(super) async fn remove_leaf(
     if parts.store.outbox(&group.group_id)?.is_some() {
         return Err(fail("queued", "pending group submission"));
     }
-    let secrets = if group.admin {
-        None
-    } else {
-        Some(
-            super::tokens::take(
-                parts.store,
-                group,
-                &parts.root,
-                TokenBucket::Commit,
-                4,
-                now_ms,
-                &group.owner_seed,
-            )
-            .await?,
+    if !group.admin {
+        super::tokens::reserve(
+            parts.store,
+            group,
+            &parts.root,
+            TokenBucket::Commit,
+            4,
+            now_ms,
+            &group.owner_seed,
         )
-    };
+        .await?;
+    }
     let rotated = super::rotation::prepare(parts, group, now_ms)?;
     let mut header = commit::blank_commit_header(group, random_bytes()?);
     header.removed = vec![Removal { p: target, ground }];
     header.join_pk_new = Some(rotated);
     let aad = header.aad_bytes();
     super::roster::prepare(parts.store, &header)?;
-    let output = parts
-        .mls
-        .remove_with(&group.group_id, leaf, CommitMeta { aad: &aad })
-        .map_err(SdkError::from)?
-        .commit_plain()
-        .map_err(super::host::kv_err)?;
+    let staged = parts.mls.remove_with(&group.group_id, leaf, CommitMeta { aad: &aad })?;
+    let output = staged.output();
+    let pending = parts.store.staging();
     if output.epoch != group.epoch {
-        commit::discard_quiet(parts, &group.group_id);
         return Err(fail("internal", "commit epoch"));
     }
     header.auth = if group.admin {
         EnvAuth::AdminSig(sign_envelope(&group.owner_seed, &header, &output.message))
     } else {
-        let secrets = secrets.ok_or_else(|| fail("internal", "removal tokens"))?;
+        let secrets =
+            super::tokens::consume_reserved(&pending, group, TokenBucket::Commit, 4, now_ms)?;
         let hash = header.bind_hash(&output.message);
         let tokens: Vec<_> = secrets.iter().map(|secret| secret.bind(&hash)).collect();
         EnvAuth::CommitTokens(
@@ -339,11 +330,11 @@ pub(super) async fn remove_leaf(
         )
     };
     if let Err(error) = header.check() {
-        commit::discard_quiet(parts, &group.group_id);
         return Err(fail("internal", error.to_string()));
     }
-    let bytes = Envelope { header, payload: output.message }.encode();
-    commit::remember_outbox(parts.store, group, bytes.clone(), "commit", now_ms)?;
+    let bytes = Envelope { header, payload: output.message.clone() }.encode();
+    commit::remember_outbox(&pending, group, bytes.clone(), "commit", now_ms)?;
+    pending.commit_staged(parts.mls, &group.group_id, staged)?;
     let receipt = commit::submit(parts, group, &bytes, "commit", now_ms).await?;
     let seq = receipt.log_seq;
     commit::merge_own(parts, group, now_ms)?;
@@ -429,14 +420,6 @@ fn open_row(
     let retired = parts.store.retired(&group.group_id)?;
     let plain = commit::open_with_keys(group, &retired, &row.sealed, now_ms)?;
     parse_opened(&plain)
-}
-
-fn remember_opened(
-    parts: &Parts<'_>,
-    group_id: &[u8; 32],
-    opened: &join::OpenedRoster,
-) -> Result<(), SdkError> {
-    join::remember_roster(parts.store, group_id, opened)
 }
 
 fn drop_roster(parts: &Parts<'_>, group_id: &[u8; 32], p: &[u8; 32]) -> Result<(), SdkError> {

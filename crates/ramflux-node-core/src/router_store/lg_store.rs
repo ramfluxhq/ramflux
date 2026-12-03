@@ -22,6 +22,7 @@ const ROUTE: Tbl = TableDefinition::new("lg_route_v1");
 const ADMIN: Tbl = TableDefinition::new("lg_admin_v1");
 const WELCOME: Tbl = TableDefinition::new("lg_welcome_v1");
 const BAN: Tbl = TableDefinition::new("lg_ban_v1");
+const TOMB: Tbl = TableDefinition::new("lg_tomb_v1");
 
 /// The tables of the group host.
 #[derive(Clone, Copy, Debug)]
@@ -50,10 +51,12 @@ pub(crate) enum LgTable {
     Admin,
     /// Stored Welcomes.
     Welcome,
+    /// Removal tombstones of admin-removed and banned pseudonyms.
+    Tomb,
 }
 
 impl LgTable {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::Ban,
         Self::Head,
         Self::Log,
@@ -66,6 +69,7 @@ impl LgTable {
         Self::Route,
         Self::Admin,
         Self::Welcome,
+        Self::Tomb,
     ];
 
     const fn def(self) -> Tbl {
@@ -82,6 +86,7 @@ impl LgTable {
             Self::Route => ROUTE,
             Self::Admin => ADMIN,
             Self::Welcome => WELCOME,
+            Self::Tomb => TOMB,
         }
     }
 }

@@ -129,7 +129,7 @@ async fn invoke(
         }
         "group.requests.approve" => {
             let seq = engine.approve(&gid(body)?, req_id(body)?, now_ms).await?;
-            json!({ "state": "committed", "log_seq": seq })
+            json!({ "state": if seq == 0 { "pending" } else { "committed" }, "log_seq": seq })
         }
         "group.requests.decline" | "group.join.cancel" => {
             private_join(engine, request, now_ms).await?

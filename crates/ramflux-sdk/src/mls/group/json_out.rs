@@ -194,12 +194,21 @@ impl GroupEngine<'_> {
         request_id: &str,
         now_ms: u64,
     ) -> Result<u64, SdkError> {
-        self.require_current(group_id, now_ms).await?;
+        self.require_current_policy(group_id, now_ms, true).await?;
         open_parts!(self, store, parts);
         admin::approve(self.client, &parts, group_id, request_id, now_ms).await
     }
 
     async fn require_current(&self, group_id: &[u8; 32], now_ms: u64) -> Result<(), SdkError> {
+        self.require_current_policy(group_id, now_ms, false).await
+    }
+
+    async fn require_current_policy(
+        &self,
+        group_id: &[u8; 32],
+        now_ms: u64,
+        approval_only: bool,
+    ) -> Result<(), SdkError> {
         self.push_events(self.apply(group_id, now_ms).await?);
         let store = self.store_handle()?;
         let group = super::commit::load_group(&store, group_id)?;
@@ -209,6 +218,9 @@ impl GroupEngine<'_> {
         }
         if store.pending()?.iter().any(|row| &row.group_id == group_id) {
             return Err(fail("rejoin_needed", "rejoining"));
+        }
+        if approval_only {
+            return super::ban_policy::require_ready(&store, group_id);
         }
         if store.outbox(group_id)?.is_some() {
             return Err(fail("queued", "pending group submission"));
@@ -799,7 +811,7 @@ async fn seed_owner(
     };
     let parts =
         Parts { mls: engine.runtime.mls(), store: &store, root: join::data_root(engine.client)? };
-    let body = super::roster::state(&admission);
+    let body = super::roster::state(&admission)?;
     let seq = super::admin::admin_state(&parts, &mut group, &body, now_ms).await?;
     super::roster::remember(&store, group_id, &admission)?;
     super::roster::activate(&store, group_id, &[opened.p])?;

@@ -34,7 +34,19 @@ pub(crate) async fn apply(
     }
     let mut events = Vec::new();
     for _ in 0..8 {
-        let page = read_page(parts, &mut group, now_ms).await?;
+        let page = match read_page(parts, &mut group, now_ms).await {
+            Ok(page) => {
+                super::unconfirmed::served(parts.store, &mut group)?;
+                page
+            }
+            Err(error) => {
+                if super::unconfirmed::is_refusal(&error) {
+                    super::unconfirmed::refused(parts.store, &mut group, now_ms)?;
+                    parts.store.put_group_progress(&group)?;
+                }
+                return Err(error);
+            }
+        };
         if page.entries.first().is_none_or(|entry| entry.seq > group.applied_seq.saturating_add(1))
             && page.closure.is_some()
         {
@@ -460,6 +472,14 @@ fn apply_own(
                 group.epoch = staged.output().epoch;
                 group.last_commit_ms = now_ms;
                 project_commit(&projected, group, entry, now_ms)?;
+                commit::assign_from_members(
+                    &pending,
+                    &group.group_id,
+                    &header.added_p,
+                    &staged.output().members,
+                )?;
+                group.leaf_count = u32::try_from(staged.output().members.len())
+                    .map_err(|_| fail("internal", "merged leaf count"))?;
                 note_head(&pending, group, entry)?;
                 pending.put_group_progress(group)?;
                 let staged = if matches!(
@@ -527,6 +547,7 @@ fn project_own_state(
     if let Some(plaintext) = parts.store.read::<Vec<u8>>("rf/lg/own-state", &key)? {
         super::roster::cache_tree(parts, &group.group_id)?;
         apply_state(parts, group, &plaintext, group.own_leaf, entry, events)?;
+        super::admit::accepted(parts.store, &entry.envelope.header, entry.seq)?;
         parts.store.remove("rf/lg/own-state", &key)?;
     } else if !entry.envelope.header.revoke_ban_ids.is_empty() {
         return Err(fail("policy_rejected", "missing own unban plaintext"));
@@ -541,6 +562,7 @@ fn project_commit(
     now_ms: u64,
 ) -> Result<(), SdkError> {
     let header = &entry.envelope.header;
+    super::admit::accepted(parts.store, header, entry.seq)?;
     let mut key = group.group_id.to_vec();
     key.extend_from_slice(&entry.seq.to_be_bytes());
     let before = parts
@@ -569,6 +591,9 @@ fn project_commit(
     roster.retain(|row| !header.removed.iter().any(|removal| removal.p == row.p));
     parts.store.put_roster(&group.group_id, &roster)?;
     super::roster::prune(parts.store, &group.group_id, &header.removed)?;
+    for entry in super::admission::covering(parts.store, group, header)? {
+        super::roster::remember(parts.store, &group.group_id, &entry.admission)?;
+    }
     super::roster::activate(parts.store, &group.group_id, &header.added_p)?;
     super::authority::transfer(parts, group, entry)?;
     presentation::commit_membership(parts.store, group, entry, &before)?;
@@ -866,6 +891,9 @@ async fn resubmit(
     group: &mut GroupRow,
     now_ms: u64,
 ) -> Result<(), SdkError> {
+    if super::admit::resume(client, parts, group, now_ms).await? {
+        return Ok(());
+    }
     let Some(out) = parts.store.outbox(&group.group_id)? else {
         return Ok(());
     };
@@ -995,6 +1023,19 @@ fn read_frame_tail(dec: &mut LgReader<'_>) -> (Vec<String>, Option<String>) {
     (mentions, reply_to)
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StateTag {
+    Roster,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(serde::Deserialize)]
+struct StateKind {
+    kind: Option<StateTag>,
+}
+
 fn apply_state(
     parts: &Parts<'_>,
     group: &mut GroupRow,
@@ -1005,6 +1046,12 @@ fn apply_state(
 ) -> Result<(), SdkError> {
     let now_ms = entry.appended_at_ms;
     let log_seq = entry.seq;
+    if bytes.len() > super::admission::MAX_BYTES
+        && serde_json::from_slice::<StateKind>(bytes)
+            .is_ok_and(|state| matches!(state.kind, Some(StateTag::Roster)))
+    {
+        return Err(fail("too_large", "admission State exceeds 1 MiB"));
+    }
     let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
         if !entry.envelope.header.revoke_ban_ids.is_empty() {
             return Err(fail("policy_rejected", "malformed unban plaintext"));
@@ -1054,7 +1101,12 @@ fn apply_state(
             )?;
         }
         Some("unban") => super::ban::apply_unban(parts, group, entry, sender_leaf, &value)?,
-        Some("roster") => super::roster::apply_state(parts.store, group, &value)?,
+        Some("roster") => {
+            if bytes.len() > super::admission::MAX_BYTES {
+                return Err(fail("too_large", "admission State exceeds 1 MiB"));
+            }
+            super::roster::apply_state(parts.store, group, &value)?;
+        }
         Some("snapshot") => {
             super::roster::apply_snapshot(
                 parts,
