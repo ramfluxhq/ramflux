@@ -7,6 +7,7 @@ mod components;
 #[cfg(any(test, feature = "compiler"))]
 mod engine_compiler;
 mod error;
+mod evaluation_clock;
 #[cfg(all(feature = "c-abi", not(target_arch = "wasm32")))]
 mod ffi;
 mod host_view;
