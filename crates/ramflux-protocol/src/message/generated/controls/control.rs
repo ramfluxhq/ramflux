@@ -11,7 +11,7 @@ pub struct Control {
     pub operation: i32,
     #[prost(
         oneof = "control::Payload",
-        tags = "16, 17, 18, 21, 22, 23, 24, 25, 26, 27, 28, 30, 31, 32, 33, 34, 35, 36, 37, 38"
+        tags = "16, 17, 18, 21, 22, 23, 24, 25, 26, 27, 28, 30, 31, 32, 33, 34, 35, 36, 37"
     )]
     pub payload: ::core::option::Option<control::Payload>,
 }
@@ -60,8 +60,6 @@ pub mod control {
         /// Account-private commands addressed to the designated group-owner device.
         #[prost(message, tag = "37")]
         OwnGroup(super::OwnGroupControl),
-        #[prost(message, tag = "38")]
-        OwnHistoryAck(super::HistoryPageAck),
     }
 }
 impl serde::Serialize for Control {
@@ -142,9 +140,6 @@ impl serde::Serialize for Control {
                 control::Payload::OwnGroup(v) => {
                     struct_ser.serialize_field("ownGroup", v)?;
                 }
-                control::Payload::OwnHistoryAck(v) => {
-                    struct_ser.serialize_field("ownHistoryAck", v)?;
-                }
             }
         }
         struct_ser.end()
@@ -192,8 +187,6 @@ impl<'de> serde::Deserialize<'de> for Control {
             "avatar",
             "own_group",
             "ownGroup",
-            "own_history_ack",
-            "ownHistoryAck",
         ];
         #[allow(clippy::enum_variant_names)]
         enum GeneratedField {
@@ -217,7 +210,6 @@ impl<'de> serde::Deserialize<'de> for Control {
             OwnDeviceLabel,
             Avatar,
             OwnGroup,
-            OwnHistoryAck,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -273,9 +265,6 @@ impl<'de> serde::Deserialize<'de> for Control {
                             }
                             "avatar" => Ok(GeneratedField::Avatar),
                             "ownGroup" | "own_group" => Ok(GeneratedField::OwnGroup),
-                            "ownHistoryAck" | "own_history_ack" => {
-                                Ok(GeneratedField::OwnHistoryAck)
-                            }
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -466,14 +455,6 @@ impl<'de> serde::Deserialize<'de> for Control {
                             payload__ = map_
                                 .next_value::<::std::option::Option<_>>()?
                                 .map(control::Payload::OwnGroup);
-                        }
-                        GeneratedField::OwnHistoryAck => {
-                            if payload__.is_some() {
-                                return Err(serde::de::Error::duplicate_field("ownHistoryAck"));
-                            }
-                            payload__ = map_
-                                .next_value::<::std::option::Option<_>>()?
-                                .map(control::Payload::OwnHistoryAck);
                         }
                     }
                 }

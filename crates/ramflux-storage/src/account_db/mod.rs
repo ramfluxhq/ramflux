@@ -73,7 +73,6 @@ pub mod mcp;
 mod message_edit_retirement;
 pub(crate) mod message_footprint;
 pub mod messages;
-pub use messages::HistoryMessagePosition;
 pub mod object;
 mod object_payload;
 pub mod object_retention;
