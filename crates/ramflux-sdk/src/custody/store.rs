@@ -50,6 +50,8 @@ pub(super) struct StoredAuthority {
     local_device_id: String,
     state: CreationState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_registration_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     networking_reason: Option<crate::AccountNetworkingReason>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     networking_node: Option<String>,
@@ -1554,6 +1556,7 @@ fn networking_pending(
         local_account_id: input.local_account_id.clone(),
         local_device_id: input.device_id.clone(),
         state: CreationState::NetworkingPending,
+        last_registration_hash: None,
         networking_reason: None,
         networking_node: None,
         capacity_retry_at: None,
@@ -1737,6 +1740,13 @@ impl BornAccount {
         }
         Ok((reference, credentials))
     }
+    /// Evidence of a successful session, never a reusable authentication grant.
+    pub(super) fn last_registration_hash(&self) -> Option<&str> {
+        self.stored.last_registration_hash.as_deref()
+    }
+    pub(super) fn confirm_registration(&mut self, fingerprint: String) {
+        self.stored.last_registration_hash = Some(fingerprint);
+    }
     pub(super) fn mark_live(&mut self, root: &Path) -> Result<(), SdkError> {
         if self.branch_pending() {
             return Err(SdkError::NetworkingPending);
@@ -1752,6 +1762,7 @@ impl BornAccount {
         if current.record() != self.record() {
             return Err(invalid());
         }
+        current.stored.last_registration_hash.clone_from(&self.stored.last_registration_hash);
         current.stored.state = CreationState::Live;
         current.stored.networking_reason = None;
         current.stored.capacity_retry_at = None;

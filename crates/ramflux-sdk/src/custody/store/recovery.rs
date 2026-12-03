@@ -486,6 +486,7 @@ pub(crate) fn pending_restore(
             local_account_id: id.into(),
             local_device_id: device,
             state: CreationState::NetworkingPending,
+            last_registration_hash: None,
             networking_reason: None,
             networking_node: None,
             capacity_retry_at: None,

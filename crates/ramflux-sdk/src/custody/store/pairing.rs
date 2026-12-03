@@ -148,6 +148,7 @@ fn write_verified_authority(
             local_account_id: install.account_id.clone(),
             local_device_id: install.recipient_ref.device_id.clone(),
             state: CreationState::NetworkingPending,
+            last_registration_hash: None,
             networking_reason: None,
             networking_node: None,
             capacity_retry_at: None,
