@@ -17,7 +17,27 @@ pub(crate) async fn dispatch(
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let account_id = request_account_id(request)?.to_owned();
     let now_ms = unix_millis_now().ok_or_else(|| invalid("clock"))?;
-    let body = Box::pin(drive(request, state, &account_id, now_ms)).await.map_err(bus_error)?;
+    let started = std::time::Instant::now();
+    let command_end = super::super::command_admission::current_deadline();
+    let request_end = request.deadline_ms.and_then(|end| {
+        tokio::time::Instant::now()
+            .checked_add(std::time::Duration::from_millis(end.saturating_sub(now_ms)))
+    });
+    let deadline = match (command_end, request_end) {
+        (Some(command), Some(request)) => Some(command.min(request)),
+        (command, request) => command.or(request),
+    };
+    let body = crate::mls::group::transport_cause::scope(&request.method, deadline, async {
+        Box::pin(drive(request, state, &account_id, now_ms)).await.map_err(|error| {
+            crate::mls::group::transport_cause::before_normalization(
+                &request.method,
+                started,
+                &error,
+            );
+            bus_error(error)
+        })
+    })
+    .await?;
     Ok(local_bus_ok(body))
 }
 
