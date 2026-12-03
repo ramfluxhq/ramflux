@@ -14,7 +14,9 @@ mod crypto;
 mod error;
 mod factory;
 mod ice;
+mod jitter_accounting;
 mod kid;
+mod media_task;
 mod stats;
 mod tracks;
 
@@ -28,6 +30,7 @@ pub use error::Error;
 pub use factory::TransportConfig;
 pub use ice::LocalCandidate;
 pub use kid::{KidError, Stream, encode_for_epoch};
+pub use media_task::{MediaTask, spawn_media};
 pub use stats::Counters;
 pub use tracks::{pcm_from_bytes, pcm_to_bytes};
 

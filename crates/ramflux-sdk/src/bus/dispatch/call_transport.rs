@@ -39,7 +39,7 @@ pub(super) async fn dispatch(
         "call.transport.push_pcm" => push_pcm(account, &key, &request.body).await?,
         "call.transport.push_frame" => push_frame(account, &key, &request.body).await?,
         "call.transport.take_pcm" => take_pcm(account, &key)?,
-        "call.transport.status" => status(account, &key)?,
+        "call.transport.status" => status(account, &key).await?,
         "call.transport.close" => close(account, &call_id).await?,
         _ => return Err(invalid("unknown transport method")),
     };
@@ -84,9 +84,13 @@ fn take_pcm(account: &LocalBusAccountState, key: &SessionKey) -> Result<Value, S
     Ok(value)
 }
 
-fn status(account: &LocalBusAccountState, key: &SessionKey) -> Result<Value, SdkError> {
+async fn status(account: &LocalBusAccountState, key: &SessionKey) -> Result<Value, SdkError> {
     require_live(account, &key.call_id)?;
-    status_of(&lookup(account, &key.call_id)?, &key.call_id)
+    let transport = lookup(account, &key.call_id)?;
+    transport.refresh_meters().await.map_err(transport_error)?;
+    let mut value = status_of(&transport, &key.call_id)?;
+    value["pcm"] = account.client.voice_pcm_diagnostics(&key.call_id);
+    Ok(value)
 }
 
 async fn close(account: &LocalBusAccountState, call_id: &str) -> Result<Value, SdkError> {
@@ -113,10 +117,17 @@ fn status_of(transport: &VoiceTransport, call_id: &str) -> Result<Value, SdkErro
     Ok(json!({
         "call_id": call_id,
         "connection": status.connection,
+        "pcm_queued": status.pcm_queued,
         "gathering": status.gathering,
         "epoch": status.counters.epoch,
         "send_kid": status.counters.send_kid,
         "target_bitrate_bps": status.counters.target_bitrate_bps,
+        "rtp_before_jitter": status.counters.rtp_before_jitter,
+        "encoded": status.counters.encoded,
+        "sealed": status.counters.sealed,
+        "jitter_out": status.counters.jitter_out,
+        "decode_failed": status.counters.decode_failed,
+        "decoder_unavailable": status.counters.decoder_unavailable,
         "sent": status.counters.sent,
         "authenticated": status.counters.authenticated,
         "decrypted": status.counters.decrypted,
@@ -124,6 +135,7 @@ fn status_of(transport: &VoiceTransport, call_id: &str) -> Result<Value, SdkErro
         "ice": status.ice,
         "ice_rtt_ms": status.counters.ice_rtt_ms,
         "packets_lost": status.counters.packets_lost,
+        "rtp_received": status.counters.rtp_received,
         "auth_failed": status.counters.auth_failed,
         "replay_rejected": status.counters.replay_rejected,
         "unknown_kid": status.counters.unknown_kid,

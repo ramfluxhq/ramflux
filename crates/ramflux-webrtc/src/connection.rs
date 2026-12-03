@@ -10,7 +10,7 @@ use std::time::Duration;
 use rtc::peer_connection::sdp::{RTCSdpType, RTCSessionDescription};
 use rtc::peer_connection::transport::RTCIceCandidateInit;
 use rtc::statistics::report::RTCStatsReportEntry;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use webrtc::peer_connection::{PeerConnection, StatsSelector};
 
 use crate::audio::{Decoder, Encoder, PcmFrame, encoder_bitrate};
@@ -54,6 +54,8 @@ pub struct TransportStatus {
     pub gathering: String,
     /// ICE connection state. Not a candidate address.
     pub ice: String,
+    /// Decoded frames still waiting for the PCM consumer.
+    pub pcm_queued: usize,
     /// Frame counters, including the last ICE RTT and loss sample.
     pub counters: Counters,
 }
@@ -77,14 +79,16 @@ struct Inner {
     candidates: Mutex<mpsc::Receiver<LocalCandidate>>,
     rtt_ms: AtomicU64,
     lost: AtomicU64,
+    rtp_received: AtomicU64,
     muted: AtomicBool,
     mute_reset: AtomicBool,
     target_bits: Arc<std::sync::atomic::AtomicU64>,
     stats: Arc<Stats>,
     pcm: Mutex<mpsc::Receiver<PcmFrame>>,
+    pcm_ready: Arc<Notify>,
     last_frame: Mutex<Vec<u8>>,
     cancel: watch::Sender<bool>,
-    reader: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    reader: Mutex<Option<crate::MediaTask>>,
     role: Role,
     send_kid: AtomicU64,
     epoch: AtomicU64,
@@ -156,10 +160,12 @@ impl VoiceTransport {
             let source = if self.inner.muted.load(Ordering::SeqCst) { &silence } else { frame };
             encoder.encode(source)?
         };
+        Stats::add(&self.inner.stats.encoded);
         let sealed = {
             let mut crypto = lock(&self.inner.crypto)?;
             crypto.seal(&opus)?
         };
+        Stats::add(&self.inner.stats.sealed);
         self.send_frame(&sealed).await?;
         Ok(self.counters())
     }
@@ -191,6 +197,22 @@ impl VoiceTransport {
         }
     }
 
+    /// Wait for decoded PCM without polling or holding a lock across an await.
+    ///
+    /// # Errors
+    /// The receive queue is poisoned or the media authority was retired.
+    pub async fn next_pcm(&self) -> Result<PcmFrame, Error> {
+        loop {
+            let ready = self.inner.pcm_ready.notified();
+            tokio::pin!(ready);
+            ready.as_mut().enable();
+            if let Some(frame) = self.take_pcm()? {
+                return Ok(frame);
+            }
+            ready.await;
+        }
+    }
+
     /// Counters and connection names.
     ///
     /// # Errors
@@ -200,6 +222,7 @@ impl VoiceTransport {
             connection: lock(&self.inner.connection)?.clone(),
             gathering: lock(&self.inner.gathering)?.clone(),
             ice: lock(&self.inner.ice)?.clone(),
+            pcm_queued: lock(&self.inner.pcm)?.len(),
             counters: self.counters(),
         })
     }
@@ -333,6 +356,7 @@ impl VoiceTransport {
     /// Frames already submitted to the peer connection cannot be recalled.
     pub fn retire_media(&self) {
         self.inner.cancel.send_replace(true);
+        self.inner.pcm_ready.notify_waiters();
         let reader = self.inner.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(handle) = reader.as_ref() {
             handle.abort();
@@ -356,6 +380,7 @@ impl VoiceTransport {
         let meters = meters_of(&report);
         self.inner.rtt_ms.store(meters.ice_rtt_ms, Ordering::Relaxed);
         self.inner.lost.store(meters.packets_lost, Ordering::Relaxed);
+        self.inner.rtp_received.store(meters.rtp_received, Ordering::Relaxed);
         Ok(())
     }
 
@@ -376,9 +401,9 @@ impl VoiceTransport {
         self.retire_media();
         let close = self.inner.peer.close().await;
         let handle = self.inner.reader.lock().ok().and_then(|mut slot| slot.take());
-        if let Some(handle) = handle {
+        if let Some(mut handle) = handle {
             handle.abort();
-            let _ = tokio::time::timeout(CLOSE_WAIT, handle).await;
+            let _ = tokio::time::timeout(CLOSE_WAIT, handle.stopped()).await;
         }
         close.map_err(Error::from)
     }
@@ -391,23 +416,25 @@ impl VoiceTransport {
         let crypto = FrameCrypto::install(material)?;
         let send_kid = crypto.send_kid();
         let epoch = crypto.epoch();
-        let built = Box::pin(build(config)).await?;
+        let stats = Arc::new(Stats::new());
+        let built = Box::pin(build(config, Arc::clone(&stats))).await?;
         let (pcm_tx, pcm_rx) = mpsc::channel(PCM_QUEUE);
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let (key_updates, key_rx) = watch::channel(epoch);
-        let stats = Arc::new(Stats::new());
         let decoder = Arc::new(Mutex::new(Decoder::new()?));
         let crypto = Arc::new(Mutex::new(crypto));
-        let reader = tokio::spawn(tracks::read_remote(RemoteReader {
+        let pcm_ready = Arc::new(Notify::new());
+        let reader = crate::spawn_media(tracks::read_remote(RemoteReader {
             tracks: built.remote_rx,
             crypto: Arc::clone(&crypto),
             decoder,
             pcm: pcm_tx,
+            pcm_ready: Arc::clone(&pcm_ready),
             stats: Arc::clone(&stats),
             cancel: cancel_rx,
             key_updates: key_rx,
             waited_epoch: None,
-        }));
+        }))?;
         let encoder = Encoder::new()?;
         Ok(Self {
             inner: Arc::new(Inner {
@@ -425,6 +452,7 @@ impl VoiceTransport {
                 target_bits: built.target_bits,
                 stats,
                 pcm: Mutex::new(pcm_rx),
+                pcm_ready,
                 last_frame: Mutex::new(Vec::new()),
                 cancel: cancel_tx,
                 reader: Mutex::new(Some(reader)),
@@ -434,6 +462,7 @@ impl VoiceTransport {
                 key_updates,
                 rtt_ms: AtomicU64::new(0),
                 lost: AtomicU64::new(0),
+                rtp_received: AtomicU64::new(0),
                 muted: AtomicBool::new(false),
                 mute_reset: AtomicBool::new(true),
             }),
@@ -448,6 +477,7 @@ impl VoiceTransport {
             Meters {
                 ice_rtt_ms: self.inner.rtt_ms.load(Ordering::Relaxed),
                 packets_lost: self.inner.lost.load(Ordering::Relaxed),
+                rtp_received: self.inner.rtp_received.load(Ordering::Relaxed),
             },
         )
     }
@@ -523,6 +553,7 @@ impl Drop for VoiceTransport {
 fn meters_of(report: &rtc::statistics::report::RTCStatsReport) -> Meters {
     let mut rtt_ms = 0_u64;
     let mut lost = 0_u64;
+    let mut received = 0_u64;
     for entry in report.iter() {
         match entry {
             RTCStatsReportEntry::IceCandidatePair(pair) if pair.nominated => {
@@ -539,6 +570,8 @@ fn meters_of(report: &rtc::statistics::report::RTCStatsReport) -> Meters {
                 }
             }
             RTCStatsReportEntry::InboundRtp(inbound) => {
+                received =
+                    received.saturating_add(inbound.received_rtp_stream_stats.packets_received);
                 let packets = inbound.received_rtp_stream_stats.packets_lost;
                 if packets > 0 {
                     lost = lost.saturating_add(u64::try_from(packets).unwrap_or(0));
@@ -547,7 +580,7 @@ fn meters_of(report: &rtc::statistics::report::RTCStatsReport) -> Meters {
             _ => {}
         }
     }
-    Meters { ice_rtt_ms: rtt_ms, packets_lost: lost }
+    Meters { ice_rtt_ms: rtt_ms, packets_lost: lost, rtp_received: received }
 }
 
 fn expected_type(kind: DescriptionKind) -> RTCSdpType {
