@@ -498,6 +498,11 @@ fn settle_failure(
     if drop_outbox {
         parts.store.clear_outbox(&group.group_id)?;
     }
+    if failed.existing && rate_limited(&error) {
+        // A spent post bucket or a host quota/pacing refusal is transient: the queued or delayed
+        // row stays and the next maintenance pass (bounded by the queue marker) tries again.
+        return as_send(error);
+    }
     if failed.existing {
         let code = error_code(&error);
         super::media::fail_post(parts.store, &group.group_id, failed.post_id, code)?;

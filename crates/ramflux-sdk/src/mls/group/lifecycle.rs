@@ -13,6 +13,17 @@ use crate::bus::state::LocalBusAccountState;
 use crate::{RamfluxClient, SdkError};
 
 const READ_DUE: &str = "rf/lg/read-due";
+/// A failed read is retried at most this many times, one per `READ_RETRY_MS`; after that the group
+/// is left to the sweep.
+const READ_TRIES: u32 = 3;
+const READ_RETRY_MS: u64 = 30_000;
+
+/// Retry marker of a group whose notified read failed with a retryable error.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy)]
+struct ReadDue {
+    tries: u32,
+    next_at: u64,
+}
 pub(super) const DEVICE_JOBS: &str = "rf/lg/device-jobs";
 const POLL_SECONDS: u64 = 10;
 pub(super) const PENDING_POLL_MS: u64 = POLL_SECONDS * 1000;
@@ -350,7 +361,7 @@ impl GroupEngine<'_> {
                 continue;
             }
             active.push(id);
-            if store.read::<bool>(READ_DUE, &id)?.unwrap_or(false) {
+            if store.read::<ReadDue>(READ_DUE, &id)?.is_some_and(|mark| now_ms >= mark.next_at) {
                 due.push(id);
             }
             let work = local_work(&store, &id, now_ms)? || due.last() == Some(&id);
@@ -433,9 +444,21 @@ impl GroupEngine<'_> {
                     }
                 }
                 Err(error) => {
-                    // A failed read (gateway backoff, unreachable host, any other error) is not
-                    // lost: the group stays due and is read again on a later turn.
-                    store.write(READ_DUE, &id, &true)?;
+                    // A retryable failure (gateway backoff, unreachable host) keeps the group due:
+                    // one retry per 30 s, three at most, then the sweep reaches it. A terminal error
+                    // (not a member, removed, dissolved, unsupported) clears the marker.
+                    let retryable = super::pacing::is_gateway_refusal(&error)
+                        || super::session::is_host_unreachable(&error);
+                    let tries = store.read::<ReadDue>(READ_DUE, &id)?.map_or(0, |mark| mark.tries);
+                    if retryable && tries.saturating_add(1) < READ_TRIES {
+                        let mark = ReadDue {
+                            tries: tries.saturating_add(1),
+                            next_at: now_ms.saturating_add(READ_RETRY_MS),
+                        };
+                        store.write(READ_DUE, &id, &mark)?;
+                    } else {
+                        store.remove(READ_DUE, &id)?;
+                    }
                     tracing::debug!(group_id = %host::b64(&id), %error, "group replay deferred");
                 }
             }
