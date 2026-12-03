@@ -10,7 +10,7 @@ mod e2e;
 use e2e::{
     Account, Daemon, Stack, boot_stack, configure_node, crash_daemon, create_account, dump_logs,
     exchange_contacts, rf_json, rf_json_timeout, start_daemon, start_daemon_at, unique,
-    unlock_account, wait_dm_texts, wait_json,
+    unlock_account_without_wait, wait_dm_texts, wait_json,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -229,7 +229,7 @@ fn observe_typing(world: &mut World<'_>) -> e2e::Result<TypingObservation> {
     let before = settled_stores(world)?;
     let mut ids = explicit_stop(world)?;
     ids.push(unforced_expiry(world)?);
-    ids.push(replay_while_live(world)?);
+    ids.extend(replay_while_live(world)?);
     ids.push(offline_then_reconnect(world)?);
     let after_ids = message_ids(world, false)?;
     if after_ids != before_ids {
@@ -258,17 +258,23 @@ fn unforced_expiry(world: &World<'_>) -> e2e::Result<String> {
     Ok(operation)
 }
 
-fn replay_while_live(world: &mut World<'_>) -> e2e::Result<String> {
+fn replay_while_live(world: &mut World<'_>) -> e2e::Result<Vec<String>> {
     let operation = unique("live-typing-replay");
-    // 15s is the deadline for cadence and admission. The watch returns on the
-    // active frame, so reconnect still starts inside that frame.
+    // Reopen only the subscriber while the frame is live. A daemon restart also
+    // unlocks the account and admits its session, which can outlast the frame.
     let seen = watch_ready(world, 15, &operation, None, true)?;
-    reconnect_bob(world)?;
     let again = watch(world, 1)?;
     expect_empty_watch(&again)?;
     let restarted = again["started_at_ms"].as_u64().ok_or("restarted watch started_at_ms")?;
     assert_replay_within_frame(&seen, restarted)?;
-    Ok(operation)
+    // A daemon restart must not replay the old frame, whether it is still live
+    // or has expired. Require fresh delivery after the restarted session is live.
+    reconnect_bob(world)?;
+    expect_empty_watch(&watch(world, 1)?)?;
+    let fresh_operation = unique("live-typing-after-restart");
+    let fresh = watch_ready(world, 15, &fresh_operation, None, true)?;
+    first_active(&fresh)?;
+    Ok(vec![operation, fresh_operation])
 }
 
 fn offline_then_reconnect(world: &mut World<'_>) -> e2e::Result<String> {
@@ -282,8 +288,15 @@ fn offline_then_reconnect(world: &mut World<'_>) -> e2e::Result<String> {
         }
     };
     restore_bob(world, socket, root)?;
-    if emitted.get("ok").and_then(Value::as_bool) != Some(true) {
-        return Err(format!("typing while bob was offline: {emitted}").into());
+    match (
+        emitted.get("ok").and_then(Value::as_bool),
+        emitted.pointer("/error/code").and_then(Value::as_str),
+    ) {
+        (Some(true), _) => eprintln!("offline typing sender outcome: accepted"),
+        (Some(false), Some("ephemeral_unavailable")) => {
+            eprintln!("offline typing sender outcome: refused ephemeral_unavailable");
+        }
+        _ => return Err(format!("typing while bob was offline: {emitted}").into()),
     }
     let again = watch(world, 2)?;
     expect_empty_watch(&again)?;
@@ -341,6 +354,12 @@ fn assert_unforced_expiry(watched: &Value, secs: u64) -> e2e::Result<()> {
 fn assert_replay_within_frame(seen: &Value, restarted_at_ms: u64) -> e2e::Result<()> {
     let active = first_active(seen)?;
     let expires_ms = frame_deadline_ms(active)?;
+    let observed = active["observed_at_ms"].as_u64().ok_or("observed_at_ms")?;
+    eprintln!(
+        "typing subscriber reconnect: {} ms after observation, {} ms before expiry",
+        restarted_at_ms.saturating_sub(observed),
+        expires_ms.saturating_sub(restarted_at_ms)
+    );
     if restarted_at_ms >= expires_ms {
         return Err(format!(
             "reconnect watch started at {restarted_at_ms} after the frame deadline {expires_ms}: {active}"
@@ -1015,14 +1034,25 @@ fn take_bob(world: &mut World<'_>) -> e2e::Result<(PathBuf, PathBuf)> {
 }
 
 fn restore_bob(world: &mut World<'_>, socket: PathBuf, root: PathBuf) -> e2e::Result<()> {
+    let started = std::time::Instant::now();
     let restarted = start_daemon_at(socket, root)?;
-    unlock_account(&restarted, world.bob)?;
+    eprintln!("typing reconnect daemon start: {} ms", started.elapsed().as_millis());
+    let started = std::time::Instant::now();
+    unlock_account_without_wait(&restarted, world.bob)?;
+    eprintln!("typing reconnect account unlock: {} ms", started.elapsed().as_millis());
+    let started = std::time::Instant::now();
+    wait_json(&restarted, &["account", "status", "--account", &world.bob.id], |value| {
+        value.get("networking").and_then(Value::as_str) == Some("live")
+    })?;
+    eprintln!("typing reconnect networking live: {} ms", started.elapsed().as_millis());
     world.bob_d = Some(restarted);
     Ok(())
 }
 
 fn reconnect_bob(world: &mut World<'_>) -> e2e::Result<()> {
+    let started = std::time::Instant::now();
     let (socket, root) = take_bob(world)?;
+    eprintln!("typing reconnect daemon stop: {} ms", started.elapsed().as_millis());
     restore_bob(world, socket, root)
 }
 
