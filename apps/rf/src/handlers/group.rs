@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Span Brain
 
-//! `rf group` prints the bus JSON unchanged.
+//! `rf group` preserves bus outcomes and adds local recovery guidance.
 
 use std::path::PathBuf;
 
@@ -48,12 +48,107 @@ pub(crate) async fn handle(socket: PathBuf, command: GroupCommand) -> Result<(),
             frame.deadline_ms = Some(now_ms().saturating_add(KEYED_DEADLINE_MS));
         }
         frame.operation_id = Some(operation);
-        bus.request_frame_structured(frame).await?
+        bus.request_frame_structured(frame).await
     } else {
-        bus.request(Some(account), "group", method, body).await?
+        bus.request(Some(account), "group", method, body).await
     };
+    let mut response = response.inspect_err(explain_refusal)?;
+    if let Some(guidance) = outcome_guidance(method, &response)
+        && let Some(output) = response.as_object_mut()
+    {
+        output.insert("guidance".into(), guidance);
+    }
     super::print_json(&response)?;
     Ok(())
+}
+
+fn guidance(state: &str, next: &str, message: &str) -> Value {
+    json!({"state":state,"next":next,"message":message})
+}
+
+fn outcome_guidance(method: &str, response: &Value) -> Option<Value> {
+    let state = response.get("state").and_then(Value::as_str);
+    match state {
+        Some("pending") if method == "group.join" => Some(guidance(
+            "joining",
+            "group.join.pending",
+            "Joining. If approval is required, a group administrator must approve this request; wait for Joined before sending.",
+        )),
+        Some("joined") if method == "group.join" => Some(guidance(
+            "joined",
+            "group.info",
+            "Joined with this device. A fresh invitation does not restore your former role, owner authority or pre-join history.",
+        )),
+        Some("refused") => {
+            response.get("reason").and_then(Value::as_str).and_then(refusal_guidance)
+        }
+        _ if method == "group.list"
+            && response.get("groups").and_then(Value::as_array).is_some_and(Vec::is_empty) =>
+        {
+            Some(guidance(
+                "no_local_groups",
+                "group.join",
+                "No groups on this device. After account recovery, ask a group administrator for a fresh invitation. Group keys are not included in content backups.",
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn refusal_guidance(code: &str) -> Option<Value> {
+    let (state, next, message) = match code {
+        "NetworkingPending" | "networking_pending" => (
+            "authorization_or_connection_pending",
+            "account.status",
+            "Check account status. After a fresh content restore, explicitly recover account authority; otherwise wait for networking to connect. Recovery revokes all old active devices.",
+        ),
+        "not_member" => (
+            "invitation_required",
+            "group.join",
+            "This device has no active group membership. Ask a group administrator for a fresh invitation; account recovery does not restore group keys.",
+        ),
+        "not_owner" | "owner_device_unavailable" => (
+            "owner_authority_required",
+            "group.info",
+            "This action needs the designated owner's authority. Other administrators cannot take ownership. If that authority is lost, create a replacement group with the members' consent.",
+        ),
+        "owner_protected" => (
+            "owner_protected",
+            "group.owner.transfer",
+            "The designated owner cannot be removed. Transfer ownership from its authorized device first. If owner authority is lost, recreate the group with the members' consent.",
+        ),
+        "banned" => (
+            "banned",
+            "group.member.unban",
+            "A group administrator must unban this account before a fresh invitation can work.",
+        ),
+        "group_full" | "leaf_cap" => (
+            "group_full",
+            "group.members",
+            "A group administrator must free capacity before this device can join.",
+        ),
+        "invite_expired" | "invite_invalid" | "link_invalid" => (
+            "invitation_invalid",
+            "group.invite.create",
+            "Ask a group administrator for a fresh invitation.",
+        ),
+        _ => return None,
+    };
+    Some(guidance(state, next, message))
+}
+
+fn explain_refusal(error: &ramflux_sdk::SdkError) {
+    let code = match error {
+        ramflux_sdk::SdkError::LocalBusRefused { code, .. } => code.as_str(),
+        ramflux_sdk::SdkError::Mls { code, .. } => code,
+        ramflux_sdk::SdkError::NetworkingPending => "NetworkingPending",
+        _ => return,
+    };
+    if let Some(value) = refusal_guidance(code)
+        && let Some(message) = value.get("message").and_then(Value::as_str)
+    {
+        eprintln!("Group guidance: {message}");
+    }
 }
 
 /// Deadline of a keyed group command from the moment the CLI builds the frame; the daemon accepts at most 30 s.
