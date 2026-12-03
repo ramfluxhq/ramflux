@@ -392,20 +392,22 @@ impl VoiceHub {
         group_id: &[u8],
         keying: &CallKeying,
     ) -> Result<(), SdkError> {
-        let tuple = UsedSend {
-            call_id: call_id.to_owned(),
-            group_id: group_id.to_vec(),
-            epoch: keying.epoch,
-            leaf: keying.own_leaf,
-            stream: 0,
-        };
-        if guard.used.contains(&tuple) {
+        // Reserve both move-only senders atomically on the one shared H1 owner.
+        let tuples =
+            [ramflux_webrtc::Stream::Audio, ramflux_webrtc::Stream::Video].map(|stream| UsedSend {
+                call_id: call_id.to_owned(),
+                group_id: group_id.to_vec(),
+                epoch: keying.epoch,
+                leaf: keying.own_leaf,
+                stream: stream as u8,
+            });
+        if tuples.iter().any(|tuple| guard.used.contains(tuple)) {
             return Err(refused("key_used"));
         }
-        if guard.used.len() >= USED_CAP {
+        if guard.used.len().saturating_add(tuples.len()) > USED_CAP {
             return Err(refused("rate_limited"));
         }
-        let _ = guard.used.insert(tuple);
+        guard.used.extend(tuples);
         Ok(())
     }
 
