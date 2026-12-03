@@ -54,6 +54,7 @@ fn turn() -> Turn {
         ordinal: 1,
         conversation: "dm".into(),
         message: "input".into(),
+        group_post: None,
         request: json!({"conversation_id":"dm","message_id":"input","turn_id":"m.input"}),
         accepted: true,
         forwarded: true,
