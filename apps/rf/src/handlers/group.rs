@@ -154,11 +154,7 @@ fn body_of(action: GroupAction) -> Result<(String, &'static str, Value), RfError
         GroupAction::MarkRead(GroupMarkRead { group, log_seq }) => {
             scoped(group, "group.mark_read", json!({ "log_seq": log_seq }))
         }
-        GroupAction::Message(message) => match message.action {
-            MessageAction::Delete(delete) => {
-                scoped(delete.group, "group.message.delete", json!({ "post_id": delete.post_id }))
-            }
-        },
+        GroupAction::Message(message) => message_body(message.action),
         other => admin_body(other)?,
     })
 }
@@ -235,5 +231,23 @@ fn invite_body(action: InviteAction) -> (String, &'static str, Value) {
             scoped(group, "group.invite.revoke", json!({ "invite_id": invite_id }))
         }
         InviteAction::List(group) => scoped(group, "group.invite.list", json!({})),
+    }
+}
+
+fn message_body(action: MessageAction) -> (String, &'static str, Value) {
+    match action {
+        MessageAction::React(react) => scoped(
+            react.target.group,
+            "group.message.react",
+            json!({"post_id":react.target.post_id,"token":react.token,"remove":react.remove}),
+        ),
+        MessageAction::Edit(edit) => scoped(
+            edit.target.group,
+            "group.message.edit",
+            json!({"post_id":edit.target.post_id,"text":edit.text,"expected_revision":edit.expected_revision}),
+        ),
+        MessageAction::Delete(delete) => {
+            scoped(delete.group, "group.message.delete", json!({ "post_id": delete.post_id }))
+        }
     }
 }
