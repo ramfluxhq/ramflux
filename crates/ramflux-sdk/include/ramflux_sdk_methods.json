@@ -1268,7 +1268,7 @@
       "key_export": false,
       "message_descriptor_blake3": "e5dde8245513c44f75a1e14e01d32cefaf8002738aea8e2543cb371fc2a3ed5c",
       "name": "contact.verify",
-      "product_pin": "b758e8437a916f654e941d996e01817cce959699",
+      "product_pin": "61ce6524a3d49096333701a21e670f4ad1e1a53f",
       "request_type": "ramflux.message.v1.ContactSafetyVerifyRequest",
       "response_type": "ramflux.message.v1.ContactSafetyVerifyResult",
       "secret_input": true,
