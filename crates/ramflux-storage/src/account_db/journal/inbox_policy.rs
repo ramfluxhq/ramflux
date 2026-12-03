@@ -147,42 +147,57 @@ impl AccountDb {
         }
         Ok(())
     }
-    /// First-seen time of a held entry's policy row, if one exists.
+    /// First-seen time of a held entry. Looks the policy row up under the staged work admission
+    /// key of this inbox sequence first, then under the computed key.
     /// # Errors
     /// Returns SQLite errors.
-    pub fn inbox_policy_first_seen(&self, key: &str) -> Result<Option<i64>, StorageError> {
-        Ok(self
-            .connection
-            .query_row(
-                "SELECT first_seen FROM runtime_inbox_policy WHERE envelope_key=?1",
-                params![key],
-                |r| r.get(0),
-            )
-            .optional()?)
+    pub fn inbox_hold_first_seen(
+        &self,
+        computed_key: &str,
+        sequence: u64,
+    ) -> Result<Option<i64>, StorageError> {
+        let staged: Option<String> = if self.receive_ledger_present()? {
+            self.connection
+                .query_row(
+                    "SELECT admission_key FROM gateway_receive_work WHERE inbox_seq=?1 LIMIT 1",
+                    params![sequence.to_be_bytes().as_slice()],
+                    |r| r.get(0),
+                )
+                .optional()?
+        } else {
+            None
+        };
+        for key in staged.iter().map(String::as_str).chain([computed_key]) {
+            let first: Option<i64> = self
+                .connection
+                .query_row(
+                    "SELECT first_seen FROM runtime_inbox_policy WHERE envelope_key=?1",
+                    params![key],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if first.is_some() {
+                return Ok(first);
+            }
+        }
+        Ok(None)
     }
-    /// Extends the hold of one trusted (authenticated, related) source's entry to
-    /// `min(envelope wire expiry, first_seen + max_age_secs)`. Used only for a typed not-ready
-    /// prerequisite, so the page is dropped by age, never earlier by the generic 600 s window
-    /// and never later than the cap. Row counts and the per-source and account-wide row caps
-    /// are unchanged. Returns whether the expiry moved; an expiry already at the target is left
-    /// alone.
+    /// Raises a trusted (authenticated, related) source's hold to the envelope's own wire
+    /// expiry. Used only for a typed not-ready prerequisite; the caller's age check is the
+    /// bound that settles the page visibly, so the policy never expires it silently first.
+    /// Idempotent: an expiry already at or past the target is left alone. Row counts and the
+    /// per-source and account-wide row caps are unchanged.
     /// # Errors
     /// Returns SQLite errors.
     pub fn extend_trusted_inbox_hold(
         &self,
         key: &str,
-        entry: &[u8],
-        max_age_secs: i64,
+        wire_expiry: i64,
     ) -> Result<bool, StorageError> {
-        let value: serde_json::Value = serde_json::from_slice(entry).unwrap_or_default();
-        let wire_expiry = value["envelope"]["created_at"]
-            .as_i64()
-            .zip(value["envelope"]["ttl"].as_i64())
-            .map_or(i64::MAX, |(created, ttl)| created.saturating_add(ttl));
         let moved = self.connection.execute(
-            "UPDATE runtime_inbox_policy SET expires_at=min(?2,first_seen+?3) \
-             WHERE envelope_key=?1 AND trusted=1 AND expires_at<min(?2,first_seen+?3)",
-            params![key, wire_expiry, max_age_secs],
+            "UPDATE runtime_inbox_policy SET expires_at=?2 \
+             WHERE envelope_key=?1 AND trusted=1 AND expires_at<?2",
+            params![key, wire_expiry],
         )?;
         Ok(moved > 0)
     }

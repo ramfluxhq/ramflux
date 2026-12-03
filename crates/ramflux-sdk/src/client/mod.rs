@@ -49,9 +49,7 @@ mod generated_delete_fence;
 mod generated_edit_retirement;
 mod generated_fields;
 mod generated_history;
-pub(crate) use generated_history::{
-    HISTORY_HOLD_STORAGE_CAP_SECS, is_history_not_ready as generated_history_not_ready,
-};
+pub(crate) use generated_history::is_history_not_ready as generated_history_not_ready;
 mod generated_identity;
 mod generated_pending_edit;
 mod generated_receipts;
