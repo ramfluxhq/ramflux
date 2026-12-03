@@ -91,9 +91,7 @@ impl RamfluxClient {
         let unestablished = thread.as_ref().is_some_and(|row| row["participant_roots"].is_null())
             || (thread.is_none() && author.account_anchor == own);
         if unestablished {
-            return Err(SdkError::InboundPending(
-                "history peer conversation not established yet".into(),
-            ));
+            return Err(super::page::history_not_ready("peer conversation not established yet"));
         }
         // A genuine original outgoing envelope has the local root as its author.
         // Its peer scope must already be established by native contact bootstrap;

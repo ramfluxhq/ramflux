@@ -49,23 +49,25 @@ fn refused(reason: &str) -> SdkError {
 
 // A page whose predecessor has not been accepted yet is held (InboundPending) only while it
 // is within this many pages of the next expected one. Each held page is a retained inbox row
-// (at most 1 MiB, at most 64 rows for the whole account), so the held bytes per source stay
-// below 16 MiB. Beyond the window, or after the inbox retry bound, the page is refused.
-const HOLD_WINDOW: u64 = 16;
+// (at most 1 MiB); the inbox policy admits at most 8 other rows per trusted source and 64
+// retry rows per account, so the window matches that cap and the held bytes per source stay
+// below 9 MiB. A page beyond the window is refused; the sender has no acknowledgement
+// channel, so a very long history behind a long-unready first page cannot all be held.
+const HOLD_WINDOW: u64 = 8;
 // A same-source replacement of the active transfer waits for this much quiet time. It stays
-// below the sender's 120 s restart idle, and the retry backoff (2, 4, 8, 16 s) covers it.
+// below the sender's 120 s restart idle; the held page is retried on every receive pass.
 const QUIET_SECS: i64 = 30;
-// Not-ready deliveries of one page before its unready items are recorded as refusals. The
-// inbox policy retries a trusted source with backoff 2, 4, 8, 16, 32, 64, 64 s and dead-letters
-// the entry on the ninth failure (about 254 s). The eighth failure, about 190 s after the
-// first, is the last one that can still act: it covers the 150 s pairing window of the end-to-end
-// flow with margin and leaves the successors of the page their own retries. A longer wait would
-// need the inbox policy itself, or a wake on contact arrival (its redrive only knows the
-// manifest and message_target classes, so there is no small hook).
-const UNREADY_LIMIT: u32 = 8;
 
-fn not_ready(reason: &str) -> SdkError {
-    SdkError::InboundPending(reason.into())
+/// Reason prefix of the typed "prerequisite not here yet" error for history pages. The receive
+/// path keys its longer hold (bounded by the transfer's own expiry) on this prefix only.
+pub(crate) const HISTORY_NOT_READY: &str = "history not ready: ";
+
+pub(crate) fn history_not_ready(reason: &str) -> SdkError {
+    SdkError::InboundPending(format!("{HISTORY_NOT_READY}{reason}"))
+}
+
+pub(crate) fn is_history_not_ready(error: &SdkError) -> bool {
+    matches!(error, SdkError::InboundPending(reason) if reason.starts_with(HISTORY_NOT_READY))
 }
 
 impl Transfer {
@@ -85,7 +87,7 @@ impl Transfer {
             if !fresh_start {
                 // Its page zero (or an earlier page) is still in flight behind the active chain.
                 return if page.page <= HOLD_WINDOW {
-                    Err(not_ready("history page awaits its transfer start"))
+                    Err(history_not_ready("page awaits its transfer start"))
                 } else {
                     Err(refused("interleaved history transfer"))
                 };
@@ -94,7 +96,7 @@ impl Transfer {
                 return Err(refused("older history transfer"));
             }
             if now.saturating_sub(self.accepted_at) < QUIET_SECS {
-                return Err(not_ready("history transfer replacement waits for quiet"));
+                return Err(history_not_ready("transfer replacement waits for quiet"));
             }
             // Oldest-first eviction cannot reopen a still-deliverable id: any envelope of an
             // evicted transfer carries a smaller inbox sequence than the active chain start,
@@ -112,7 +114,7 @@ impl Transfer {
         if self.id.is_empty() {
             if !fresh_start {
                 return if page.page != 0 && page.page <= HOLD_WINDOW {
-                    Err(not_ready("history page awaits its transfer start"))
+                    Err(history_not_ready("page awaits its transfer start"))
                 } else {
                     Err(refused("history transfer must start at page zero"))
                 };
@@ -130,7 +132,7 @@ impl Transfer {
             let expected = self.last_page.saturating_add(1);
             if page.page > expected && page.page - expected < HOLD_WINDOW {
                 // The predecessor is not accepted yet; a genuine mismatch is judged when it is.
-                return Err(not_ready("history page awaits its predecessor"));
+                return Err(history_not_ready("page awaits its predecessor"));
             }
             if page.page != expected || self.last_digest != page.previous_page_digest {
                 return Err(refused("history page chain gap or mismatch"));
@@ -244,25 +246,11 @@ impl RamfluxClient {
     ) -> Result<(), SdkError> {
         let source = self.authenticated_device_identity(HeadUse::NewAuthorization, entry)?;
         let db = self.account_db()?;
-        let page = self.authorize_generated_history_page(&source, entry, exact_control)?;
-        let key = format!("routed/history-transfer/{}", source.storage_key());
-        // The not-ready counter lives outside the page transaction, which a pending item rolls
-        // back. Rows only exist for a page that is still waiting and are removed when it lands.
-        let tries_key = format!(
-            "routed/history-unready/{}/{}/{}",
-            source.storage_key(),
-            ramflux_protocol::encode_base64url(&page.transfer_id),
-            page.page
-        );
-        let tries = db.load_actor_state::<u32>(&tries_key)?.unwrap_or(0);
-        // At the bound the unready items become recorded refusals and the page advances, so one
-        // permanently unready item never costs the page (or, through the chain, its successors).
-        let give_up = tries.saturating_add(1) >= UNREADY_LIMIT;
-        let unready = std::cell::Cell::new(false);
-        let outcome = db.write_transaction(|| {
+        db.write_transaction(|| {
+            let page = self.authorize_generated_history_page(&source, entry, exact_control)?;
+            let key = format!("routed/history-transfer/{}", source.storage_key());
             let mut state = db.load_actor_state::<Transfer>(&key)?.unwrap_or_default();
-            let seq = entry.inbox_seq;
-            if !state.advance(&page, crate::time::now_unix_timestamp(), seq)? {
+            if !state.advance(&page, crate::time::now_unix_timestamp(), entry.inbox_seq)? {
                 return Ok(());
             }
             for (index, item) in page.items.iter().enumerate() {
@@ -272,18 +260,9 @@ impl RamfluxClient {
                     db.write_transaction(|| self.import_history_page_item(entry, &source, item));
                 let code = match imported {
                     Ok(()) => continue,
-                    Err(SdkError::InboundPending(reason)) if give_up => {
-                        tracing::warn!(
-                            transfer = %short(&page.transfer_id), page = page.page, item = index,
-                            tries, %reason, "own history item still not ready at the bound; recorded as refused"
-                        );
-                        crate::error::GeneratedRefusalCode::OriginCommitmentMismatch
-                    }
-                    Err(error @ SdkError::InboundPending(_)) => {
-                        unready.set(true);
-                        return Err(error);
-                    }
                     Err(error) => {
+                        // A not-ready item ends here with the typed error: the page is not
+                        // advanced and waits for its prerequisite (see HISTORY_NOT_READY).
                         let code = item_refusal(error)?;
                         tracing::warn!(
                             transfer = %short(&page.transfer_id), page = page.page, item = index,
@@ -306,20 +285,9 @@ impl RamfluxClient {
                 transfer = %short(&page.transfer_id), page = page.page, items = page.items.len(),
                 "own history page accepted"
             );
-            db.remove_actor_state(&tries_key)?;
             db.persist_actor_state(&key, &state)?;
             Ok(())
-        });
-        if let Err(error) = &outcome
-            && unready.get()
-        {
-            tracing::debug!(
-                transfer = %short(&page.transfer_id), page = page.page, tries = tries + 1,
-                %error, "own history page not ready; the inbound retry applies"
-            );
-            db.write_transaction(|| db.persist_actor_state(&tries_key, &tries.saturating_add(1)))?;
-        }
-        outcome
+        })
     }
 }
 

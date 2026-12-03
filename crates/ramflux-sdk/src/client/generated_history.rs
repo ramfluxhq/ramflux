@@ -12,6 +12,7 @@ pub(crate) mod delivery;
 mod import;
 mod ordinary;
 mod page;
+pub(crate) use page::is_history_not_ready;
 mod pending;
 pub(crate) mod producer;
 #[cfg(test)]

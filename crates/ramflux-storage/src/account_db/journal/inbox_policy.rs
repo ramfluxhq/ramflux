@@ -147,6 +147,31 @@ impl AccountDb {
         }
         Ok(())
     }
+    /// Extends the hold of one trusted (authenticated, related) source's entry to the envelope's
+    /// own wire expiry. Used only for a typed not-ready prerequisite, so the page is dropped by
+    /// age at the transfer's expiry, never earlier by the generic 600 s window. Counts and the
+    /// per-source and account-wide row caps are unchanged.
+    /// # Errors
+    /// Returns SQLite errors.
+    pub fn extend_trusted_inbox_hold_to_wire_expiry(
+        &self,
+        key: &str,
+        entry: &[u8],
+    ) -> Result<(), StorageError> {
+        let value: serde_json::Value = serde_json::from_slice(entry).unwrap_or_default();
+        let Some(wire_expiry) = value["envelope"]["created_at"]
+            .as_i64()
+            .zip(value["envelope"]["ttl"].as_i64())
+            .map(|(created, ttl)| created.saturating_add(ttl))
+        else {
+            return Ok(());
+        };
+        self.connection.execute(
+            "UPDATE runtime_inbox_policy SET expires_at=max(expires_at,?2) WHERE envelope_key=?1 AND trusted=1",
+            params![key, wire_expiry],
+        )?;
+        Ok(())
+    }
     /// Selectively wakes work affected by actual manifest changes. Each entry can be woken
     /// at most once per minute, without extending its first-seen lifetime or attempt budget.
     /// # Errors
