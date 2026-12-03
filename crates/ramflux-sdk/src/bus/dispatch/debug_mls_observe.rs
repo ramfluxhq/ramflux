@@ -58,7 +58,7 @@ pub(super) async fn dispatch(
 ) -> Result<Value, SdkError> {
     let mut value = match text(body, "action")? {
         "capabilities" => Ok(
-            json!({"actions":["scope","inventory","key_packages","daily","snapshot","inbox_drain","recovery_barrier"]}),
+            json!({"actions":["scope","inventory","key_packages","daily","snapshot","inbox_drain","recovery_barrier","network_changed"]}),
         ),
         "inbox_drain" => {
             let gate = account.client.inbox_drain.get();
@@ -75,6 +75,11 @@ pub(super) async fn dispatch(
                 std::path::PathBuf::from(text(body, "socket_path")?),
             )?;
             Ok(json!({"armed":true}))
+        }
+        "network_changed" => {
+            let key = crate::NetworkKey::from_host_label(text(body, "label")?.as_bytes());
+            crate::NetworkMonitor::new().on_network_changed(crate::NetworkChangeKind::Changed(key));
+            Ok(json!({"reported":true}))
         }
         "inventory" => inventory(&account.client),
         "key_packages" => key_packages(account).await,

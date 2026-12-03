@@ -1307,11 +1307,22 @@ fn history_value(
         "reply_to": row.reply_to,
         "attachments": row.attachments.iter().map(attachment_value).collect::<Vec<_>>(),
         "state": history_state(&row.state),
-        "send": row.send,
+        "send": row.send.as_ref().map(send_value),
         "revision": row.revision,
         "edited_at": row.edited_at,
         "reactions": super::mutation::reaction_summary(row, mine_anchor),
     })
+}
+
+/// A queued row exposes only the documented queue reasons, whatever raw reason was stored.
+fn send_value(send: &Value) -> Value {
+    let mut out = send.clone();
+    if out.get("state").and_then(Value::as_str) == Some("queued")
+        && let Some(reason) = out.get("reason").and_then(Value::as_str)
+    {
+        out["reason"] = json!(queue_reason(reason));
+    }
+    out
 }
 
 fn history_state(state: &str) -> &str {

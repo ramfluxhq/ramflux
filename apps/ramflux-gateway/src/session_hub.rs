@@ -38,6 +38,7 @@ pub(crate) struct GatewayHubEntry {
 #[derive(Default)]
 pub(crate) struct GatewaySessionHub {
     pub(crate) group_watches: crate::group_watch::Registry,
+    pub(crate) group_grants: crate::group_grants::Registry,
     #[cfg(test)]
     pub(crate) pre_auth_changed: tokio::sync::Notify,
     #[cfg(test)]
