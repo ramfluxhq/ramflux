@@ -176,7 +176,7 @@ impl GroupEngine<'_> {
         let (kind, content) = encode(mutation)?;
         let parts =
             Parts { mls: self.runtime.mls(), store: &store, root: join::data_root(self.client)? };
-        post::require_mutation_ready(&parts, group, now_ms)?;
+        post::require_mutation_ready(&parts, group, kind, &content, now_ms)?;
         let key = pending_key(group_id, &mutation.post_id);
         store.write(PENDING, &key, mutation)?;
         let sent =

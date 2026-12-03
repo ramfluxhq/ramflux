@@ -190,12 +190,19 @@ pub(super) fn mutation_hold_refusal(held: SendState) -> SdkError {
 pub(super) fn require_mutation_ready(
     parts: &Parts<'_>,
     group: &GroupRow,
+    kind: u8,
+    content: &[u8],
     now_ms: u64,
 ) -> Result<(), SdkError> {
-    match held_state(parts, group, false, now_ms)? {
-        Some(held) => Err(mutation_hold_refusal(held)),
-        None => Ok(()),
+    require_mutation_caught_up(parts, group)?;
+    super::mutation_privacy::authorize(parts, group, kind, content, now_ms, false)
+}
+
+fn require_mutation_caught_up(parts: &Parts<'_>, group: &GroupRow) -> Result<(), SdkError> {
+    if group.applied_seq < group.log_seq || parts.store.outbox(&group.group_id)?.is_some() {
+        return Err(fail("queued", "catch_up"));
     }
+    Ok(())
 }
 
 pub(super) async fn submit_mutation(
@@ -206,7 +213,7 @@ pub(super) async fn submit_mutation(
     content: &[u8],
     now_ms: u64,
 ) -> Result<SendState, SdkError> {
-    require_mutation_ready(parts, group, now_ms)?;
+    require_mutation_ready(parts, group, kind, content, now_ms)?;
     // Validate the entire encoded frame before spending a token or creating an outbox.
     commit::padded(framed(kind, content, &[], &[], None)?)?;
     deliver(
@@ -245,10 +252,14 @@ async fn deliver(
     reply_to: Option<&str>,
 ) -> Result<SendState, SdkError> {
     let skip_history = kind_code >= 5 || kind_code == KIND_APP && is_profile(content);
-    if let Some(held) = held_state(parts, group, existing, now_ms)? {
-        if kind_code >= 5 {
-            return Err(mutation_hold_refusal(held));
-        }
+    let held = if kind_code >= 5 {
+        require_mutation_caught_up(parts, group)?;
+        super::mutation_privacy::authorize(parts, group, kind_code, content, now_ms, true)?;
+        None
+    } else {
+        held_state(parts, group, existing, now_ms)?
+    };
+    if let Some(held) = held {
         if !existing && !skip_history {
             store_pending(
                 parts,

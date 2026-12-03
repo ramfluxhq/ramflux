@@ -239,7 +239,20 @@ gives the eventual state. Before submission, privacy holds return a `delayed_pri
 error with `{send_after,retryable:true}` details, and catch-up holds return a `queued`
 error with `{detail:"catch_up",retryable:true}` details. These refusals store no
 mutation and spend no post token; retry explicitly after the hold clears. Privacy
-holds are never bypassed. An accepted delete returns success even if immediate
+holds are never bypassed. A privacy refusal stores only an eligibility receipt bound
+to this group and the exact encoded mutation digest (including kind, target and
+revision/content), never queued mutation content. The same request retried at or
+after its deadline can claim that receipt once, before taking a post token. A newer
+Roll can extend the common privacy floor; a retry never redraws U or shortens an
+existing deadline, including when the group later drops below 50 leaves. Different
+mutations require independent holds. Each group has at
+most eight live receipts; a ninth returns `queued` with detail
+`privacy_hold_capacity`. Receipts expire ten minutes after their first request
+(lazily purged on access, never renewed by retry) and are cleared on local
+leave/removal. Expired or consumed receipts require a new full hold. Nothing is
+auto-sent from these receipts; callers retry explicitly.
+
+An accepted delete returns success even if immediate
 ordered replay fails: the local read projection hides it using its accepted
 tombstone position, while canonical history still replays earlier edits in order.
 

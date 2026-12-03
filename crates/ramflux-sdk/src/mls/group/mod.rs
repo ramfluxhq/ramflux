@@ -32,6 +32,7 @@ mod lifecycle;
 mod media;
 mod members;
 mod mutation;
+mod mutation_privacy;
 pub(crate) use media::{NativePost, PendingMedia};
 mod own_control;
 mod ownership;

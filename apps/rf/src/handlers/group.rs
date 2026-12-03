@@ -162,7 +162,6 @@ fn body_of(action: GroupAction) -> Result<(String, &'static str, Value), RfError
 /// Membership and control subcommands (everything after the read and send commands).
 fn admin_body(action: GroupAction) -> Result<(String, &'static str, Value), RfError> {
     Ok(match action {
-
         GroupAction::Leave(scope) => scoped(scope, "group.leave", json!({})),
         GroupAction::Member(member) => match member.action {
             MemberAction::Remove(row) => {
