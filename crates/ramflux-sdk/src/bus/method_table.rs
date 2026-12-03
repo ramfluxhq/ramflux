@@ -302,6 +302,7 @@ methods! {
         "node.probe",
     ];
     LocalRead(Always) => Actor: [
+        "group.bans.list",
         "group.history",
         "group.info",
         "group.invite.list",

@@ -218,7 +218,7 @@ pub(crate) const SITES: &[WriterSite] = &[
         class: WriterClass::ProductionLegacy,
         executor: "non-receive gateway-resume checkpoint",
         hook: "none (not receive-cursor)",
-        count: 4,
+        count: 2,
     },
     WriterSite {
         file: "src/bus/contact_backpressure.rs",

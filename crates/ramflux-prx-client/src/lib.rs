@@ -61,7 +61,7 @@ pub use delete::{
     Forgotten, MessageDeleted, ReplyDeleted,
 };
 pub use erase::{EraseHistory, HistoryErased, HistoryForgotten, HistoryScope};
-pub use error::{ApiCode, NotReadyReason, PrxError, limit_or_rate};
+pub use error::{ApiCode, ApiDetail, NotReadyReason, PrxError, limit_or_rate};
 pub use history::{HistoryRow, RowBody};
 pub use job::{JobState, JobStatus};
 pub use message::{
