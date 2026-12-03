@@ -308,7 +308,7 @@ fn percent_decode(text: &str) -> Result<String, SdkError> {
     String::from_utf8(out).map_err(|_| invalid("link"))
 }
 
-fn bus_error(error: SdkError) -> SdkError {
+pub(crate) fn bus_error(error: SdkError) -> SdkError {
     match error {
         SdkError::Mls { code, detail } => refused_mls(code, &detail),
         other if crate::mls::group::session::is_host_unreachable(&other) => {

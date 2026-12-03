@@ -27,8 +27,15 @@ pub struct BridgeEngine {
     journal: Option<Arc<Journal>>,
     objects: Option<Arc<Objects>>,
     sender: Option<Value>,
-    facts: Option<(Value, Option<String>, Option<u64>)>,
+    facts: Option<InboundFacts>,
+    context_attachments: Vec<Value>,
     task: Option<tokio::task::JoinHandle<()>>,
+}
+struct InboundFacts {
+    chat: Value,
+    reply_to: Option<String>,
+    group_sequence: Option<u64>,
+    group_post: Option<String>,
 }
 impl BridgeEngine {
     /// Conversion service for the authenticated attachment dispatch adapter.
@@ -58,6 +65,7 @@ impl BridgeEngine {
             objects: None,
             sender: None,
             facts: None,
+            context_attachments: Vec::new(),
             task: None,
         })
     }
@@ -124,7 +132,9 @@ impl BridgeEngine {
         input: &EngineInput<'_>,
         now_ms: u64,
         files: Option<attach::TurnFiles>,
+        refusal_note: Option<&str>,
     ) -> Result<Vec<EngineEvent>> {
+        let context_attachments = std::mem::take(&mut self.context_attachments);
         if self.task.is_none() {
             return Err(Error::Config);
         }
@@ -144,9 +154,10 @@ impl BridgeEngine {
         let conversation = input.conversation.conversation_id;
         let message = input.conversation.message_id;
         let idempotency = format!("rf:{}", id.strip_prefix("m.").ok_or(Error::State)?);
-        let (chat, reply_to, _) = facts.unwrap_or_else(|| (
-            json!({"conversation_id":conversation,"kind":"dm","member_count":2,"mentioned":input.mentioned}), None, None
-        ));
+        let InboundFacts { chat, reply_to, group_post, .. } = facts.unwrap_or_else(|| InboundFacts {
+            chat: json!({"conversation_id":conversation,"kind":"dm","member_count":2,"mentioned":input.mentioned}),
+            reply_to: None, group_sequence: None, group_post: None,
+        });
         let mut request = json!({
             "conversation_id":conversation,"message_id":message,"sender":sender,
             "chat":chat,"text":input.conversation.text,"timestamp_ms":timestamp,"turn_id":id,
@@ -155,8 +166,14 @@ impl BridgeEngine {
         if let Some(reply_to) = reply_to {
             request["reply_to"] = json!(reply_to);
         }
+        if let Some(note) = refusal_note {
+            request["text"] = json!(format!("{}\n\n{note}", input.conversation.text));
+        }
         if let Some(files) = &files {
             request["attachments"] = json!(files.wire());
+        } else if input.chat_kind == "group" && !input.mentioned && !context_attachments.is_empty()
+        {
+            request["attachments"] = json!(context_attachments);
         }
         let request = wire::neutralize(request);
         let key = State::key(conversation, &id);
@@ -177,6 +194,9 @@ impl BridgeEngine {
                 };
             }
             state.next_input = state.next_input.checked_add(1).ok_or(Error::Storage)?;
+            if input.chat_kind == "group" && !input.mentioned {
+                state.bound_context(request.to_string().len())?;
+            }
             if let Some(files) = files {
                 state.files.insert(key.clone(), files);
             }
@@ -187,6 +207,7 @@ impl BridgeEngine {
                     ordinal: state.next_input,
                     conversation: conversation.into(),
                     message: message.into(),
+                    group_post,
                     request,
                     accepted: false,
                     forwarded: false,
@@ -327,11 +348,24 @@ impl EngineProvider for BridgeEngine {
         chat: Value,
         reply_to: Option<String>,
         group_sequence: Option<u64>,
+        group_post: Option<String>,
     ) -> Result<()> {
         if !matches!(chat.get("kind").and_then(Value::as_str), Some("dm" | "group")) {
             return Err(Error::EngineRejected);
         }
-        self.facts = Some((chat, reply_to, group_sequence));
+        self.facts = Some(InboundFacts { chat, reply_to, group_sequence, group_post });
+        self.context_attachments.clear();
+        Ok(())
+    }
+    fn set_context_attachments(&mut self, files: &[Value]) -> Result<()> {
+        self.context_attachments = attach::context_metadata(files)?;
+        Ok(())
+    }
+    fn drop_unsent_group_context(&mut self, group: &str, post: &str) -> Result<()> {
+        let count = self.journal()?.update(|state| state.drop_unsent_group_context(group, post))?;
+        if count > 0 {
+            eprintln!("agent bridge context dropped count={count} reason=deleted_source");
+        }
         Ok(())
     }
     fn set_sender(&mut self, sender: Value) -> Result<()> {
@@ -413,13 +447,17 @@ impl EngineProvider for BridgeEngine {
         if state.turns.contains_key(&key) || state.retired.contains_key(&key) {
             return Ok(Vec::new());
         }
+        if input.chat_kind == "group" && !input.mentioned {
+            // Runner already read the visible current group row. Context has no file authority.
+            return self.stage_input(&input, now_ms, None, None);
+        }
         let files = match attach::admit(
             bus,
             identity,
             &input,
             attach::SourceContext {
                 sender: self.sender.as_ref(),
-                group_sequence: self.facts.as_ref().and_then(|(_, _, sequence)| *sequence),
+                group_sequence: self.facts.as_ref().and_then(|facts| facts.group_sequence),
             },
             &id,
             &self.journal()?.files,
@@ -428,8 +466,19 @@ impl EngineProvider for BridgeEngine {
         {
             Ok(files) => files,
             Err(error) if attach::retryable(&error) || error.stops_host() => return Err(error),
+            Err(_) if input.chat_kind == "group" => {
+                let note = attach::refused_group_text(
+                    bus,
+                    &input,
+                    attach::SourceContext {
+                        sender: self.sender.as_ref(),
+                        group_sequence: self.facts.as_ref().and_then(|facts| facts.group_sequence),
+                    },
+                )
+                .await?;
+                return self.stage_input(&input, now_ms, None, Some(&note));
+            }
             Err(Error::Unauthorized) => return Ok(Vec::new()),
-            Err(_) if input.chat_kind == "group" => return Ok(Vec::new()),
             Err(error) => {
                 return Ok(vec![EngineEvent::VisibleFailure {
                     conversation_id: input.conversation.conversation_id.into(),
@@ -438,7 +487,7 @@ impl EngineProvider for BridgeEngine {
                 }]);
             }
         };
-        self.stage_input(&input, now_ms, Some(files))
+        self.stage_input(&input, now_ms, Some(files), None)
     }
     async fn poll_with_bus(
         &mut self,
@@ -457,7 +506,7 @@ impl EngineProvider for BridgeEngine {
         std::future::ready(if self.task.is_none() {
             Err(Error::Config)
         } else {
-            self.stage_input(&input, now_ms, None)
+            self.stage_input(&input, now_ms, None, None)
         })
     }
     fn poll(&mut self, now_ms: u64) -> impl std::future::Future<Output = Result<Vec<EngineEvent>>> {
@@ -537,6 +586,23 @@ impl EngineProvider for BridgeEngine {
             let key = map_in::delete_key(&self.account, conversation_id, message_id)?;
             let params =
                 map_in::delete_params(conversation_id, message_id, deleted_by, now_ms, &key)?;
+            self.journal()?.update(|state| {
+                let keys = state
+                    .turns
+                    .iter()
+                    .filter(|(_, turn)| {
+                        turn.conversation == conversation_id && turn.message == message_id
+                    })
+                    .map(|(key, _)| key.clone())
+                    .collect::<Vec<_>>();
+                for key in keys {
+                    if let Some(files) = state.files.get_mut(&key) {
+                        files.abort();
+                    }
+                    state.cancel_one(&key)?;
+                }
+                Ok(())
+            })?;
             self.queue_lifecycle("inbound.message_deleted", params, key, true, "")
         })())
     }

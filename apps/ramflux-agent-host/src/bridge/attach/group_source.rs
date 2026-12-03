@@ -3,10 +3,54 @@
 
 //! Exact, bounded MLS post reads for bridge admission and retained source authority.
 
-use super::SourceKind;
+use super::{Source, SourceKind};
 use crate::{AgentBus, Error, Result, participant};
 use serde_json::{Value, json};
 use sha2::Digest as _;
+
+const MAX_FILES: usize = 16;
+
+pub(in crate::bridge) fn context_metadata(files: &[Value]) -> Result<Vec<Value>> {
+    if files.len() > MAX_FILES {
+        return Err(Error::Limit);
+    }
+    files
+        .iter()
+        .map(|file| {
+            let name = participant::field(file, "name")?;
+            let mime = participant::field(file, "mime")?;
+            let size = file["size"].as_u64().ok_or(Error::State)?;
+            if name.len() > super::NAME_BYTES
+                || mime.len() > 255
+                || name.chars().chain(mime.chars()).any(char::is_control)
+            {
+                return Err(Error::Limit);
+            }
+            Ok(json!({"name":name,"mime":mime,"size":size}))
+        })
+        .collect()
+}
+
+pub(super) fn source(file: &Value, index: usize) -> Result<Source> {
+    if file["state"] != "available" {
+        return Err(Error::Unauthorized);
+    }
+    // The public reference is an alias derived from group/post/index, never a bundle key.
+    let object_id = participant::field(file, "attachment_id")?;
+    let name = participant::field(file, "name")?;
+    let mime = participant::field(file, "mime")?;
+    if object_id.len() > 1024 {
+        return Err(Error::Limit);
+    }
+    super::validate_metadata(name, mime)?;
+    Ok(Source {
+        object_id: object_id.into(),
+        name: name.into(),
+        mime: mime.into(),
+        size: file["size"].as_u64().ok_or(Error::State)?,
+        index: u64::try_from(index).map_err(|_| Error::Limit)?,
+    })
+}
 
 pub(super) async fn admit(
     bus: &mut impl AgentBus,
@@ -77,10 +121,10 @@ fn rows(page: &Value) -> Result<&Vec<Value>> {
 }
 
 fn fingerprint(post: &Value) -> Result<[u8; 32]> {
-    if post["kind"] != "text"
+    if !matches!(post["kind"].as_str(), Some("text" | "attachment"))
         || post["state"] != "visible"
         || post["author"]["is_me"] != false
-        || post["attachments"].as_array().is_none_or(|files| !files.is_empty())
+        || post["attachments"].as_array().is_none_or(|files| files.len() > MAX_FILES)
         || post["body"].as_str().is_none_or(|text| text.len() > crate::config::MAX_TEXT_BYTES)
     {
         return Err(Error::Unauthorized);
@@ -89,7 +133,7 @@ fn fingerprint(post: &Value) -> Result<[u8; 32]> {
     let bytes = ramflux_protocol::canonical_json_bytes(&json!({
         "post_id":post["post_id"],"log_seq":post["log_seq"],"kind":post["kind"],
         "author":post["author"]["anchor"],"ai_flag":post["author"]["ai_flag"],
-        "body":post["body"],"attachments":post["attachments"],
+        "body":post["body"],"revision":post["revision"],"attachments":post["attachments"],
         "mentions":post["mentions"],"reply_to":post["reply_to"],
     }))
     .map_err(|_| Error::State)?;

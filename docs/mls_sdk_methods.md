@@ -135,6 +135,7 @@ Bus envelope `{seq, at, group_id, kind, …}`. Dedupe `(group_id, log_seq)` for 
 |---|---|
 | `post` | `post: {history row}`; the row's type is `post.kind` |
 | `post_state` | envelope `post_id, state, params`, and `log_seq` only when `sent` |
+| `mutation_refused` | `body: {post_id, operation_id, reason}`; a retained edit/reaction definitively refused by the host |
 | `post_deleted` | envelope `post_id, post_log_seq, log_seq` |
 | `membership` | `body: {changes[], by?}` |
 | `settings` | `body: {name?, approval?, by}` |
@@ -249,6 +250,13 @@ Unknown/deleted targets and invalid or unauthorized edits are dropped and record
 there is no pending-target queue. History rows expose `revision` and nullable
 `edited_at` (host append time in milliseconds). The group event stream emits
 `{kind:"post_edited", group_id, body:{post_id,text,revision,edited_at,log_seq}}`.
+Definitively refused edits/reactions discard their sealed outbox and pending mutation
+atomically. They cannot be applied by a later retry. An uncertain submission returns
+`queued`; a definitive refusal during maintenance emits
+`{kind:"mutation_refused", group_id, body:{post_id,operation_id,reason}}`.
+Refused retained posts become `failed` with a `post_state` event; unrelated queued
+posts remain eligible to send. Gateway gates and uncertain transport outcomes retain
+their original sealed bytes.
 Old builds ignore edit frames and keep displaying the original post. No host or
 protobuf change is required. An accepted edit whose ordered projection is still
 pending remains in the durable outbox or reports a retryable refusal; refresh/history

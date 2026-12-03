@@ -180,6 +180,15 @@ async fn prepare_incoming(
         return Ok(true);
     };
     let params = frame.params.as_ref().ok_or(Error::EngineRejected)?;
+    if (super::unsolicited::handles(method)
+        || matches!(method, "approval.request" | "approval.resolved"))
+        && journal.snapshot()?.context_scope(params)?
+    {
+        // Even a peer frame racing the receipt cannot turn context into activity or output.
+        write(writer, &wire::answer(&frame.id, Some(-32602))).await?;
+        diagnostics.answered(&frame.id);
+        return Ok(false);
+    }
     let late = (method.starts_with("reply.")
         || matches!(method, "tool.event" | "attachment.refused"))
         && journal.snapshot()?.closed(params).unwrap_or(false);
@@ -314,34 +323,44 @@ async fn send_input(
     let retry = state.peer_features.contains("bridge_admission_dedupe_v1");
     let next = state
         .turns
-        .into_iter()
+        .iter()
         .filter(|(id, turn)| {
             !turn.accepted
+                && !state.lifecycle.iter().any(|row| {
+                    !row.accepted
+                        && row.deletes
+                        && row.params["conversation_id"] == turn.conversation
+                })
                 && (!turn.forwarded || retry)
                 && !turn.is_terminal()
                 && !pending
                     .values()
-                    .any(|item| matches!(&item.kind, PendingKind::Input(known) if known == id))
+                    .any(|item| matches!(&item.kind, PendingKind::Input(known) if known == *id))
         })
         .min_by_key(|(_, turn)| turn.ordinal);
     if let Some((id, turn)) = next {
-        if !attach::input_ready(journal, &id, &turn.request)? {
+        if !attach::input_ready(journal, id, &turn.request)? {
             return Ok(());
         }
-        journal.update(|state| {
-            state.turns.get_mut(&id).ok_or(Error::State)?.forwarded = true;
-            Ok(())
+        let claimed = journal.update(|state| {
+            let Some(turn) = state.turns.get_mut(id) else { return Ok(false) };
+            turn.forwarded = true;
+            Ok(true)
         })?;
+        if !claimed {
+            // A tombstone or backlog eviction may retire the snapshot before this reservation.
+            return Ok(());
+        }
         request(
             writer,
             number,
             pending,
             "inbound.message",
-            turn.request,
+            turn.request.clone(),
             PendingKind::Input(id.clone()),
         )
         .await?;
-        diagnostics.forwarded(id);
+        diagnostics.forwarded(id.clone());
     }
     Ok(())
 }
@@ -379,6 +398,10 @@ async fn send_outbound(
 }
 fn reject_input(journal: &Journal, id: &str) -> Result<()> {
     journal.update(|state| {
+        if state.turns.get(id).is_some_and(super::outbox::Turn::context_input) {
+            eprintln!("agent bridge context refused count=1");
+            return state.retire_context(id);
+        }
         if let Some(turn) = state.turns.get_mut(id) {
             turn.finish("invalid_input")?;
         }
@@ -542,16 +565,7 @@ async fn response(
             if body.get("ok") != Some(&Value::Bool(true)) {
                 return Err(Error::EngineRejected);
             }
-            journal.update(|state| {
-                if let Some(input) = state.turns.get_mut(&turn) {
-                    input.accepted = true;
-                    if body.get("deleted") == Some(&Value::Bool(true)) {
-                        input.finish("done")?;
-                        input.text.clear();
-                    }
-                }
-                Ok(())
-            })?;
+            journal.update(|state| state.accept_input(&turn, &body))?;
         }
         PendingKind::Relay(key) => {
             let stopped = match body.get("ok") {

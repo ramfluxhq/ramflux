@@ -5,6 +5,7 @@
 
 #[path = "attach/group_source.rs"]
 mod group_source;
+pub(in crate::bridge) use group_source::context_metadata;
 #[path = "attach/objects.rs"]
 mod objects;
 pub(in crate::bridge) use objects::Objects;
@@ -291,12 +292,19 @@ async fn prepare_reply(
     let mut input = objects.claim(&reply.object_name, reply.size)?;
     let result = async {
         let operation = scope.operation(&reply.key, "prepare")?;
-        let recipient = participant::conversation(bus, scope.identity, scope.conversation).await?.ok_or(Error::Unauthorized)?;
+        let recipient = participant::conversation(bus, scope.identity, scope.conversation)
+            .await?
+            .ok_or(Error::Unauthorized)?;
+        let group = recipient.get("group_id").and_then(Value::as_str);
         let mut body = json!({"operation_id":operation,"file_name":reply.name,"mime":reply.mime});
         let fields = body.as_object_mut().ok_or(Error::State)?;
-        if let Some(group) = recipient.get("group_id").and_then(Value::as_str) {
-            fields.insert("kind".into(), json!("group")); fields.insert("group_id".into(), json!(group));
-        } else { fields.insert("kind".into(), json!("dm")); fields.insert("peer".into(), json!(scope.conversation)); }
+        if let Some(group) = group {
+            fields.insert("kind".into(), json!("group"));
+            fields.insert("group_id".into(), json!(group));
+        } else {
+            fields.insert("kind".into(), json!("dm"));
+            fields.insert("peer".into(), json!(scope.conversation));
+        }
         let view = bus.request("attachment.prepare.begin", body, Some(&operation)).await?;
         let prepare_id = text(&view, "prepare_id")?.to_owned();
         let generation = view.get("generation").and_then(Value::as_u64).ok_or(Error::State)?;
@@ -304,19 +312,41 @@ async fn prepare_reply(
         let converted = async {
             on_begin(&handle)?;
             fill_prepare(bus, scope, reply, &view, &prepare_id, &mut input.file).await
-        }.await;
+        }
+        .await;
         if converted.as_ref().is_err_and(|error| !retryable(error)) {
             let _ = cancel_preparing(bus, scope, &handle).await;
         }
         converted?;
-        Ok(Prepared { operation: scope.operation(&reply.key, "send")?,
-            body: json!({"conversation_id":scope.conversation,"text":"","prepares":[{"prepare_id":prepare_id}]}),
-            prepare_id, generation, binding: Binding::new(scope) })
-    }.await;
+        Ok(Prepared {
+            operation: scope.operation(&reply.key, "send")?,
+            body: prepared_body(scope, group, &prepare_id)?,
+            prepare_id,
+            generation,
+            binding: Binding::new(scope),
+        })
+    }
+    .await;
     if result.as_ref().is_err_and(|error| !retryable(error)) {
         let _ = objects.remove_pending(&reply.object_name);
     }
     result
+}
+
+fn prepared_body(scope: &Scope<'_>, group: Option<&str>, prepare_id: &str) -> Result<Value> {
+    let mut body = json!({"text":"","prepares":[{"prepare_id":prepare_id}]});
+    if let Some(group) = group {
+        if group != scope.conversation {
+            return Err(Error::Unauthorized);
+        }
+        body["group_id"] = json!(group);
+        if matches!(scope.origin, SourceKind::GroupPost { .. }) {
+            body["reply_to"] = json!(scope.message);
+        }
+    } else {
+        body["conversation_id"] = json!(scope.conversation);
+    }
+    Ok(body)
 }
 
 async fn fill_prepare(
@@ -504,15 +534,26 @@ impl Service {
     ) -> Result<Value> {
         self.authorize(scope)?;
         prepared.binding.check(scope)?;
-        if prepared.body.get("conversation_id").and_then(Value::as_str) != Some(scope.conversation)
-        {
+        let group = prepared.body.get("group_id").and_then(Value::as_str);
+        let conversation = prepared.body.get("conversation_id").and_then(Value::as_str);
+        let method = match (group, conversation) {
+            (Some(id), None) if id == scope.conversation => "group.send",
+            (None, Some(id)) if id == scope.conversation => "conversation.send",
+            _ => return Err(Error::Unauthorized),
+        };
+        if matches!(scope.origin, SourceKind::GroupPost { .. }) && group.is_none() {
             return Err(Error::Unauthorized);
         }
         scope.revalidate(bus).await?;
-        let result = bus
-            .request("conversation.send", prepared.body.clone(), Some(&prepared.operation))
-            .await?;
-        if result.get("delivery_state").and_then(Value::as_str) != Some("submitted") {
+        let result = bus.request(method, prepared.body.clone(), Some(&prepared.operation)).await?;
+        if group.is_some() {
+            text(&result, "post_id")?;
+            match result["state"].as_str() {
+                Some("sent") if result["params"]["log_seq"].as_u64().is_some() => {}
+                Some("queued" | "uploading" | "delayed_privacy" | "rate_limited") => {}
+                _ => return Err(Error::EngineRejected),
+            }
+        } else if result.get("delivery_state").and_then(Value::as_str) != Some("submitted") {
             return Err(Error::EngineRejected);
         }
         Ok(result)
@@ -587,7 +628,12 @@ impl Service {
     ) -> Result<Vec<Source>> {
         self.authorize(scope)?;
         let message = scope.read_current(bus).await?;
-        let Some(media) = message.pointer("/content/message/media") else {
+        let group_post = matches!(scope.origin, SourceKind::GroupPost { .. });
+        let Some(media) = (if group_post {
+            message.get("attachments")
+        } else {
+            message.pointer("/content/message/media")
+        }) else {
             return Ok(Vec::new());
         };
         let media = media.as_array().ok_or(Error::EngineRejected)?;
@@ -596,7 +642,11 @@ impl Service {
         }
         let mut sources: Vec<Source> = Vec::new();
         for (index, item) in media.iter().enumerate() {
-            let source = Source::from_media(item, index)?;
+            let source = if group_post {
+                group_source::source(item, index)?
+            } else {
+                Source::from_media(item, index)?
+            };
             if sources.iter().any(|prior| prior.object_id == source.object_id) {
                 return Err(Error::EngineRejected);
             }
@@ -801,15 +851,13 @@ async fn read_source<H: PlaintextSha256>(
     scope.revalidate(bus).await?;
     let key = format!("{}:{}", source.index, source.object_id);
     let operation = scope.operation(&key, "import")?;
-    let view = bus
-        .request(
-            "attachment.import.begin",
-            json!({
-                "message_id":scope.message,"index":source.index,"operation_id":operation,
-            }),
-            Some(&operation),
-        )
-        .await?;
+    let body = if matches!(scope.origin, SourceKind::GroupPost { .. }) {
+        json!({"group_id":scope.conversation,"post_id":scope.message,
+            "index":source.index,"operation_id":operation})
+    } else {
+        json!({"message_id":scope.message,"index":source.index,"operation_id":operation})
+    };
+    let view = bus.request("attachment.import.begin", body, Some(&operation)).await?;
     let import_id = text(&view, "import_id")?.to_owned();
     let result = async {
         if view.get("plaintext_length").and_then(Value::as_u64) != Some(source.size) {
@@ -1059,6 +1107,28 @@ pub(in crate::bridge) struct SourceContext<'a> {
     pub group_sequence: Option<u64>,
 }
 
+pub(in crate::bridge) async fn refused_group_text(
+    bus: &mut impl AgentBus,
+    input: &crate::EngineInput<'_>,
+    source: SourceContext<'_>,
+) -> Result<String> {
+    // A conversion refusal never authorizes a stale, deleted or foreign post.
+    let (post, _) = group_source::admit(
+        bus,
+        &input.conversation,
+        source.sender.ok_or(Error::Unauthorized)?,
+        source.group_sequence.ok_or(Error::Unauthorized)?,
+    )
+    .await?;
+    let files = post["attachments"].as_array().ok_or(Error::State)?;
+    if files.is_empty() {
+        return Err(Error::EngineRejected);
+    }
+    let metadata = context_metadata(files)?;
+    let metadata = serde_json::to_string(&metadata).map_err(|_| Error::State)?;
+    Ok(format!("Attachment unavailable; file access was refused. Files: {metadata}"))
+}
+
 pub(in crate::bridge) async fn admit(
     bus: &mut impl AgentBus,
     identity: &Checkpoint,
@@ -1086,20 +1156,14 @@ pub(in crate::bridge) async fn admit(
     };
     if message
         .pointer("/content/message/media")
+        .or_else(|| message.get("attachments"))
         .and_then(Value::as_array)
         .is_some_and(|media| !media.is_empty())
     {
         queue.require_peer()?;
     }
-    let (revision, policy) = if matches!(origin, SourceKind::GroupPost { .. }) {
-        // Group files remain refused; their authority and output transport differ from DM.
-        (0, Policy { file_bytes: 0, message_bytes: 0, files: 0 })
-    } else {
-        (
-            message.get("revision").and_then(Value::as_u64).ok_or(Error::State)?,
-            sdk_policy(bus, input.conversation_id).await?,
-        )
-    };
+    let revision = message.get("revision").and_then(Value::as_u64).ok_or(Error::State)?;
+    let policy = sdk_policy(bus, input.conversation_id).await?;
     let identity = Checkpoint {
         account_id: identity.account_id.clone(),
         principal_id: identity.principal_id.clone(),
@@ -1469,6 +1533,12 @@ async fn settle(bus: &mut impl AgentBus, journal: &super::super::outbox::Journal
             } else {
                 Err(Error::Unauthorized)
             };
+            if result.as_ref().is_ok_and(|value| {
+                prepared.body.get("group_id").is_some() && value["state"] != "sent"
+            }) {
+                // The SDK owns queued publication; retry this exact operation without settling.
+                break;
+            }
             if let Err(error) = result {
                 if retryable(&error) {
                     return Err(error);

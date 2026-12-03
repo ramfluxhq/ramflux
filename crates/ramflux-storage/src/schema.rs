@@ -191,6 +191,8 @@ const ACCOUNT_MIGRATIONS: &[AccountMigration] = &[
             );
             CREATE INDEX IF NOT EXISTS idx_direct_message_conversation
                 ON direct_message_projection(conversation_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_direct_message_history
+                ON direct_message_projection(conversation_id, created_at, message_id, deleted);
             CREATE TABLE IF NOT EXISTS conversation_disappearing_policy (
                 conversation_id TEXT PRIMARY KEY,
                 timer_seconds INTEGER NOT NULL,
