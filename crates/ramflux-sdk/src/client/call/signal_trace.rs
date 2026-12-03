@@ -105,3 +105,60 @@ impl Drop for Wait {
         self.point("done");
     }
 }
+
+/// The durable target/sequence joins page delivery and batch acknowledgements to an envelope.
+pub(crate) fn delivery(stage: &'static str, target: &str, sequence: u64, id: Option<&str>) {
+    let Some(session) = session() else {
+        return;
+    };
+    let Ok(target) =
+        ramflux_crypto::diagnostic_short_hash(session.key(), "delivery", target.as_bytes())
+    else {
+        return;
+    };
+    let mut fields = serde_json::Map::from_iter([
+        ("kind".to_owned(), json!("voice_signal")),
+        ("stage".to_owned(), json!(stage)),
+        ("session_id".to_owned(), json!(target)),
+        ("request_counter".to_owned(), json!(sequence)),
+    ]);
+    if let Some(id) = id
+        && let Ok(id) =
+            ramflux_crypto::diagnostic_short_hash(session.key(), "envelope", id.as_bytes())
+    {
+        fields.insert("envelope_id".to_owned(), json!(id));
+    }
+    session.record("I", "voice.signal", stage, serde_json::Value::Object(fields), None);
+}
+pub(crate) fn inbox(entry: &crate::GatewayInboxEntry) {
+    delivery(
+        "inbox_received",
+        &entry.target_delivery_id,
+        entry.inbox_seq,
+        Some(&entry.envelope.envelope_id),
+    );
+}
+pub(crate) fn legacy_frame(frame: &crate::gateway::GatewayServerFrame) {
+    use crate::gateway::GatewayServerFrame;
+    match frame {
+        GatewayServerFrame::Deliver { entry } => inbox(entry),
+        GatewayServerFrame::Resume { entries } => {
+            for entry in entries {
+                inbox(entry);
+            }
+        }
+        _ => {}
+    }
+}
+pub(crate) fn capable_reply(frame: &crate::gateway::session_push::CapableServerFrame) {
+    use crate::gateway::session_push::CapableServerFrame;
+    match frame {
+        CapableServerFrame::ResumePage { entries, .. } => {
+            for record in entries {
+                inbox(&record.entry);
+            }
+        }
+        CapableServerFrame::Entry { record, .. } => inbox(&record.entry),
+        _ => {}
+    }
+}

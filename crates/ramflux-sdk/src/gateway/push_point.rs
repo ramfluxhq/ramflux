@@ -158,6 +158,14 @@ impl GatewaySessionEngine {
         let id = self.incarnation_of("ack_batch")?;
         let frame = CapableClientFrame::ack_batch(&id, seqs.clone())
             .map_err(|error| client_error("ack_batch", error))?;
+        for sequence in &seqs {
+            crate::client::call::signal_trace::delivery(
+                "ack_submitted",
+                &self.config.target_delivery_id,
+                *sequence,
+                None,
+            );
+        }
         self.write_capable_frame(&frame).await?;
         let reply = match self.read_point_reply("ack batch", Wait::AckBatch).await? {
             Ok(reply) => reply,
@@ -174,6 +182,20 @@ impl GatewaySessionEngine {
             || results.iter().zip(&seqs).any(|(result, seq)| result.inbox_seq != *seq)
         {
             return Err(self.retire("ack_batch results do not match the requested sequences"));
+        }
+        for result in &results {
+            if matches!(
+                result.outcome,
+                super::session_push::AckOutcome::Acked
+                    | super::session_push::AckOutcome::AlreadySettled
+            ) {
+                crate::client::call::signal_trace::delivery(
+                    "acked",
+                    &self.config.target_delivery_id,
+                    result.inbox_seq,
+                    None,
+                );
+            }
         }
         Ok(BatchReply::Done { cursor, results })
     }

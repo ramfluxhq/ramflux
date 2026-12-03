@@ -379,6 +379,9 @@ impl GatewaySessionEngine {
             self.note_complete_frame();
             // `None` means a capable event was carried; keep waiting for the caller's frame.
             if let Some(step) = self.route_bytes(&bytes, true, wait)? {
+                if let Step::ResumePage(reply) | Step::Reply(reply) = &step {
+                    crate::client::call::signal_trace::capable_reply(reply);
+                }
                 return Ok(step);
             }
         }
@@ -395,12 +398,7 @@ impl GatewaySessionEngine {
         use super::session_push::{CapableServerFrame, RouteError, Routed, route};
         match route(bytes, &self.mode) {
             Ok(Routed::Direct(frame)) => {
-                if let GatewayServerFrame::Deliver { entry } = &*frame {
-                    crate::client::call::signal_trace::envelope(
-                        "inbox_received",
-                        &entry.envelope.envelope_id,
-                    );
-                }
+                crate::client::call::signal_trace::legacy_frame(&frame);
                 if let GatewayServerFrame::Ephemeral { expires_at_ms, .. } = &*frame {
                     if !self.ephemeral_negotiated {
                         return Err(self.retire("ephemeral on unsupported session"));
@@ -491,10 +489,7 @@ impl GatewaySessionEngine {
     /// Buffers a deliver and publishes the event; nothing is dropped silently.
     fn accept_capable(&mut self, event: CapableEvent) {
         if let CapableEvent::Deliver { entry, incarnation_id, retain_until } = &event {
-            crate::client::call::signal_trace::envelope(
-                "inbox_received",
-                &entry.envelope.envelope_id,
-            );
+            crate::client::call::signal_trace::inbox(entry);
             let meta =
                 PushMeta { incarnation_id: incarnation_id.clone(), retain_until: *retain_until };
             self.buffer_capable_delivery(entry.clone(), meta);
