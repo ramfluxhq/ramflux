@@ -100,6 +100,7 @@ pub struct KeyState {
 }
 
 pub(crate) struct FrameCrypto {
+    pub(crate) video: crate::video::VideoState,
     send: EncryptionKey,
     send_kid: u64,
     epoch: u64,
@@ -120,6 +121,7 @@ impl FrameCrypto {
         let derived = derive(material)?;
         let tolerance = Tolerance::try_new(REPLAY_TOLERANCE).map_err(Error::from)?;
         Ok(Self {
+            video: crate::video::VideoState::new(material)?,
             send: derived.send,
             send_kid: derived.send_kid,
             epoch: derived.epoch,
@@ -151,6 +153,7 @@ impl FrameCrypto {
             std::mem::replace(&mut self.replay, ReplayAttackProtectionStore::new(tolerance));
         self.prior =
             Some(Prior { keys: std::mem::take(&mut self.receive), replay, until, leaf_map: None });
+        self.video.install_epoch(material);
         self.send = derived.send;
         self.send_kid = derived.send_kid;
         self.epoch = derived.epoch;

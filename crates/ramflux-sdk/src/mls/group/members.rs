@@ -33,6 +33,9 @@ pub(crate) fn members(
     require_member(&group)?;
     let limit = page_limit(limit)?;
     let mut rows = parts.store.roster(group_id)?;
+    if rows.is_empty() && group.dissolved_seq.is_none() {
+        return Err(super::presentation::not_ready());
+    }
     rows.sort_by(|left, right| left.anchor.cmp(&right.anchor).then(left.p.cmp(&right.p)));
     let start = cursor_index(cursor, &rows)?;
     let end = start.saturating_add(limit).min(rows.len());

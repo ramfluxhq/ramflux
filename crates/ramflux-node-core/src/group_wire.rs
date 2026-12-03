@@ -245,6 +245,12 @@ impl UploadCap {
     pub fn holds(&self, blob_ref: &[u8; 32]) -> bool {
         self.pending.contains_key(blob_ref)
     }
+
+    /// Whether this session already reserved this exact upload size.
+    #[must_use]
+    pub fn holds_bytes(&self, blob_ref: &[u8; 32], total_bytes: u64) -> bool {
+        self.pending.get(blob_ref) == Some(&total_bytes)
+    }
 }
 
 #[cfg(test)]

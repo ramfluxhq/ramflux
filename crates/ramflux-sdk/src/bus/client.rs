@@ -20,6 +20,8 @@ type Pending =
 pub type HostKeyProvider =
     Arc<dyn Fn(&str) -> Option<zeroize::Zeroizing<String>> + Send + Sync + 'static>;
 
+type EventReceiver = Arc<Mutex<mpsc::Receiver<LocalBusFrame>>>;
+
 type HostKeySlot = Arc<PendingMutex<Option<HostKeyProvider>>>;
 
 #[derive(Clone)]
@@ -38,7 +40,7 @@ struct ClientConnection {
     pending: Pending,
     next: AtomicU64,
     connected: Arc<AtomicBool>,
-    events: Mutex<mpsc::Receiver<LocalBusFrame>>,
+    events: Mutex<watch::Receiver<EventReceiver>>,
     prompts: Arc<Prompts>,
     reader: tokio::task::JoinHandle<()>,
     writer: tokio::task::JoinHandle<()>,
@@ -84,6 +86,7 @@ impl LocalBusClient {
         let (mut reader, writer) = stream.into_split();
         let (outbound, outbound_rx) = mpsc::channel::<OutboundFrame>(64);
         let (events, event_rx) = mpsc::channel(64);
+        let (event_updates, event_rx) = watch::channel(Arc::new(Mutex::new(event_rx)));
         let pending: Pending = Arc::new(PendingMutex::new(BTreeMap::new()));
         let connected = Arc::new(AtomicBool::new(true));
         let reader_connected = Arc::clone(&connected);
@@ -95,6 +98,7 @@ impl LocalBusClient {
         let reader_outbound = outbound.clone();
         let reader_task = tokio::spawn(async move {
             let mut last_seq = 0;
+            let mut events = Some(events);
             loop {
                 let frame = match read_local_bus_frame(&mut reader).await {
                     Ok(frame) => frame,
@@ -120,9 +124,12 @@ impl LocalBusClient {
                     answer_host_key_prompt(prompt, &reader_host_key, &reader_outbound);
                     continue;
                 }
+                if renew_event_stream(&frame, &reader_pending, &event_updates, &mut events) {
+                    last_seq = 0;
+                }
                 if !route_received(
                     frame,
-                    &events,
+                    &mut events,
                     &reader_pending,
                     &reader_connected,
                     &mut last_seq,
@@ -320,14 +327,32 @@ impl LocalBusClient {
     }
 
     /// # Errors
-    /// Returns an error when the connection or bounded event stream closes.
+    /// Returns an error when the connection or bounded event stream closes. Event lag ends
+    /// only this stream: queued events are followed by `stream.lagged`, then an error. Pending
+    /// requests remain live. Resubscribe from the applied cursor to open a fresh event stream.
     pub async fn next_event(&mut self) -> Result<LocalBusFrame, SdkError> {
-        let event = self.inner.events.lock().await.recv().await.ok_or_else(closed)?;
-        local_bus_trace(
-            "BUS-CLIENT-NEXT-EVENT-QUEUED",
-            format!("method={} request_id={}", event.method, event.request_id),
-        );
-        Ok(event)
+        let mut updates = self.inner.events.lock().await;
+        loop {
+            let receiver = Arc::clone(&updates.borrow_and_update());
+            let mut receiver = receiver.lock().await;
+            let event = tokio::select! {
+                biased;
+                changed = updates.changed() => {
+                    if changed.is_ok() {
+                        continue;
+                    }
+                    receiver.recv().await.ok_or_else(closed)?
+                }
+                event = receiver.recv() => event.ok_or_else(|| {
+                    SdkError::LocalBus("local bus event stream closed; resume from applied cursor".into())
+                })?,
+            };
+            local_bus_trace(
+                "BUS-CLIENT-NEXT-EVENT-QUEUED",
+                format!("method={} request_id={}", event.method, event.request_id),
+            );
+            return Ok(event);
+        }
     }
 }
 
@@ -500,9 +525,30 @@ async fn write_private_reply<W: tokio::io::AsyncWrite + Unpin>(
     Ok(())
 }
 
+/// Install replay's bounded queue before resolving its acknowledgement. Only an explicit,
+/// accepted subscription replaces a lagged stream; ordinary requests cannot hide event loss.
+fn renew_event_stream(
+    frame: &LocalBusFrame,
+    pending: &Pending,
+    updates: &watch::Sender<EventReceiver>,
+    events: &mut Option<mpsc::Sender<LocalBusFrame>>,
+) -> bool {
+    if events.is_some()
+        || frame.kind != LocalBusFrameKind::Response
+        || !matches!(frame.method.as_str(), "bus.subscribe" | "subscription.open")
+        || !pending.lock().is_ok_and(|pending| pending.contains_key(&frame.request_id))
+    {
+        return false;
+    }
+    let (sender, receiver) = mpsc::channel(64);
+    updates.send_replace(Arc::new(Mutex::new(receiver)));
+    *events = Some(sender);
+    true
+}
+
 fn route_received(
     frame: LocalBusFrame,
-    events: &mpsc::Sender<LocalBusFrame>,
+    events: &mut Option<mpsc::Sender<LocalBusFrame>>,
     reader_pending: &Pending,
     reader_connected: &AtomicBool,
     last_seq: &mut u64,
@@ -516,14 +562,23 @@ fn route_received(
         return false;
     }
     if frame.kind == LocalBusFrameKind::Event {
-        if super::events::is_transient(&frame) && !events.is_closed() {
+        let Some(sender) = events.as_ref() else {
+            // The terminal notice already told the consumer to replay from its applied cursor.
+            return true;
+        };
+        if super::events::is_transient(&frame) && !sender.is_closed() {
             // A transient drop never disconnects a durable subscription or changes its cursor.
-            if events.capacity() > 1 {
-                let _ = events.try_send(frame);
+            if sender.capacity() > 1 {
+                let _ = sender.try_send(frame);
             }
             return true;
         }
-        if events.capacity() <= 1 {
+        if frame.method == "stream.lagged" {
+            let _ = sender.try_send(frame);
+            *events = None;
+            return true;
+        }
+        if sender.capacity() <= 1 {
             let request = LocalBusFrame::request(
                 "client-lagged",
                 frame.account_id.clone(),
@@ -531,19 +586,16 @@ fn route_received(
                 "bus.subscribe",
                 serde_json::json!({}),
             );
-            super::subscription::lagged(&events.clone().into(), &request, *last_seq);
-            reader_connected.store(false, Ordering::Release);
-            fail_pending(
-                reader_pending,
-                "local bus event queue overflow; resume from applied cursor",
-            );
-            return false;
+            super::subscription::lagged(&sender.clone().into(), &request, *last_seq);
+            // Dropping only the event sender drains the final notice and ends next_event;
+            // the socket reader must continue to deliver accepted request replies.
+            *events = None;
+            return true;
         }
         let seq = frame.seq;
-        if events.try_send(frame).is_err() {
-            reader_connected.store(false, Ordering::Release);
-            fail_pending(reader_pending, "local bus event queue overflow");
-            return false;
+        if sender.try_send(frame).is_err() {
+            *events = None;
+            return true;
         }
         if let Some(seq) = seq {
             *last_seq = seq;
@@ -596,6 +648,7 @@ mod stream_tests {
     fn local_overflow_reports_actual_delivered_sequence_for_filtered_topics() -> Result<(), SdkError>
     {
         let (tx, mut rx) = mpsc::channel(3);
+        let mut tx = Some(tx);
         let pending = Arc::new(PendingMutex::new(BTreeMap::new()));
         let connected = AtomicBool::new(true);
         let mut last = 0;
@@ -611,7 +664,10 @@ mod stream_tests {
                     serde_json::json!({}),
                 )
             };
-            assert!(route_received(frame, &tx, &pending, &connected, &mut last));
+            assert!(
+                route_received(frame, &mut tx, &pending, &connected, &mut last),
+                "queued events must leave the reply reader running"
+            );
         }
         let frame = LocalBusFrame {
             kind: LocalBusFrameKind::Event,
@@ -624,7 +680,11 @@ mod stream_tests {
                 serde_json::json!({}),
             )
         };
-        assert!(!route_received(frame, &tx, &pending, &connected, &mut last));
+        assert!(
+            route_received(frame, &mut tx, &pending, &connected, &mut last),
+            "event routing must leave the reply reader running"
+        );
+        assert!(connected.load(Ordering::Acquire), "event lag must preserve the reply path");
         assert_eq!(rx.try_recv().map_err(|_| closed())?.seq, Some(10));
         assert_eq!(rx.try_recv().map_err(|_| closed())?.seq, Some(40));
         let lagged = rx.try_recv().map_err(|_| closed())?;
@@ -648,6 +708,7 @@ mod transient_tests {
     #[test]
     fn transient_events_never_advance_cursor_or_disconnect_on_overflow() -> Result<(), SdkError> {
         let (tx, mut rx) = mpsc::channel(3);
+        let mut tx = Some(tx);
         let pending = Arc::new(PendingMutex::new(BTreeMap::new()));
         let connected = AtomicBool::new(true);
         let mut last = 40;
@@ -661,7 +722,10 @@ mod transient_tests {
         frame.kind = LocalBusFrameKind::Event;
         frame.seq = Some(0);
         for _ in 0..4 {
-            assert!(route_received(frame.clone(), &tx, &pending, &connected, &mut last));
+            assert!(
+                route_received(frame.clone(), &mut tx, &pending, &connected, &mut last),
+                "transient overflow must leave the reply reader running"
+            );
         }
         assert_eq!(last, 40, "transient event changed the durable cursor");
         assert!(connected.load(Ordering::Acquire));
@@ -673,7 +737,10 @@ mod transient_tests {
         assert!(rx.try_recv().is_err());
         frame.method = "message.received".into();
         frame.seq = Some(90);
-        assert!(route_received(frame, &tx, &pending, &connected, &mut last));
+        assert!(
+            route_received(frame, &mut tx, &pending, &connected, &mut last),
+            "event routing must leave the reply reader running"
+        );
         assert_eq!(last, 90);
         assert_eq!(rx.try_recv().map_err(|_| closed())?.seq, Some(90));
         Ok(())

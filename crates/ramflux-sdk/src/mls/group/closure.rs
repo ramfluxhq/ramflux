@@ -73,7 +73,21 @@ pub(super) fn owner_fields(
     object: &mut Map<String, Value>,
 ) -> Result<(), SdkError> {
     if group.dissolved_seq.is_none() {
-        let owner = presentation::subject(store, group, &group.owner_p)?;
+        // A group whose genesis is not applied yet has no verified roster. One such group must
+        // not fail the listing of every other group: it is shown without an owner, and nothing
+        // unverified is accepted in its place.
+        let owner = match presentation::subject(store, group, &group.owner_p) {
+            Ok(owner) => owner,
+            Err(SdkError::Mls { code: "policy_rejected", .. }) => {
+                tracing::warn!(
+                    group_id = %host::b64(&group.group_id),
+                    "group owner is not on the verified roster yet; shown without owner"
+                );
+                object.insert("owner".to_owned(), Value::Null);
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
         object.insert("owner".to_owned(), ownership::owner_json(&owner)?);
         return Ok(());
     }

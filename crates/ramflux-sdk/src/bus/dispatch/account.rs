@@ -42,6 +42,19 @@ pub(crate) async fn dispatch_account_bus_request(
         "account.lock" | "account.sign_out" => {
             let account_id = request_account_id(request)?.to_owned();
             let reason = if request.method == "account.sign_out" { "sign_out" } else { "lock" };
+            if request.method == "account.sign_out" {
+                // Cleanup never fails the sign-out: an open account wipes its group proofs, a
+                // locked one (or a failed wipe) leaves a marker that the next group open consumes.
+                let wiped = local_bus_account_mut(state, &account_id)
+                    .and_then(|account| crate::mls::group::forget_open_grants(&account.client))
+                    .is_ok();
+                if !wiped {
+                    crate::mls::group::mark_forget_open_grants(
+                        &state.config.data_root,
+                        &account_id,
+                    );
+                }
+            }
             crate::client::surface::card_session::drop_account(&account_id, reason);
             crate::mls::group::erase_avatar_cache(&state.config.data_root, &account_id);
             local_bus_account_lock(state, &account_id).await?;

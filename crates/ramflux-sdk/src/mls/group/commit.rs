@@ -137,12 +137,17 @@ pub(crate) async fn open_frame(
             );
         }
     }
-    store.put_group_progress(&row)?;
-    Ok(GatewayClientFrame::GroupOpen {
-        group_id: b64(&row.group_id),
+    let grant = super::store::OpenGrant {
+        leaf: row.owner_p,
         open_token: b64(&token.to_bytes()),
         nonce: b64(&nonce),
-    })
+    };
+    store.project(|pending| {
+        pending.put_group_progress(&row)?;
+        pending.put_open_grant(&row.group_id, &grant)
+    })?;
+    tracing::debug!(group_id = %b64(&row.group_id), open_spent = row.open_spent, "group open measurement counter");
+    Ok(grant.frame(&row.group_id))
 }
 
 #[allow(clippy::similar_names)]
@@ -405,6 +410,12 @@ pub(crate) async fn submit(
             } else {
                 pending.commit_projection()?;
             }
+        }
+        // The gateway's own per-source gate answers the literal status `rate_limited`; host quota
+        // and pacing refusals use `quota` and `paced`. Classify it here, before the bucket
+        // rewrite below, so a send is kept queued and no wallet bucket is blamed.
+        if reply.status == "rate_limited" {
+            return Err(fail("rate_limited", format!("gateway:{}", super::pacing::GATE_WINDOW_S)));
         }
         let code = status_code(&reply.status);
         if code == "rate_limited" {
