@@ -53,6 +53,7 @@ pub(super) fn retryable(code: &str) -> bool {
 pub(super) fn error_code(code: &str) -> &'static str {
     match code {
         "not_admin" => "not_admin",
+        "credential_rejected" => "credential_rejected",
         "owner_protected" => "owner_protected",
         "rate_limited" => "rate_limited",
         "paced" => "paced",
@@ -121,9 +122,23 @@ fn transfer_target(
                 && row.devices.first().is_some_and(|id| id == device)
         })
         .ok_or_else(|| host::fail("member_not_found", "handover device is not a group member"))?;
+    // A transfer to the current owner cannot grant authority. Preserve the no-op
+    // even when custody head freshness would block a new authorization.
+    if target.p == group.owner_p {
+        return Ok(target);
+    }
     if target.ai_flag != 0 || target.leaf.is_none() || leaving.contains(&target.p) {
         return Err(host::fail("policy_rejected", "handover requires an active non-agent leaf"));
     }
+    validate_handover_authority(client, anchor, device)?;
+    Ok(target)
+}
+
+fn validate_handover_authority(
+    client: &crate::RamfluxClient,
+    anchor: &str,
+    device: &str,
+) -> Result<(), SdkError> {
     let now = crate::custody::network_now()?;
     // Retryable while the own authority record is missing or its head is not fresh: the
     // demand below asks the head-refresh courier to fetch it, and the same operation id retries.
@@ -151,19 +166,21 @@ fn transfer_target(
         .iter()
         .find(|row| row.device_id == device)
         .ok_or_else(|| host::fail("credential_rejected", "handover device is not enrolled"))?;
-    let certificate = authority.authorize(
-        &ramflux_protocol::custody::DeviceRef {
-            account_anchor: anchor.to_owned(),
-            device_id: device.to_owned(),
-            device_epoch: enrolled.device_epoch,
-        },
-        "group",
-        now,
-    )?;
+    let certificate = authority
+        .authorize(
+            &ramflux_protocol::custody::DeviceRef {
+                account_anchor: anchor.to_owned(),
+                device_id: device.to_owned(),
+                device_epoch: enrolled.device_epoch,
+            },
+            "group",
+            now,
+        )
+        .map_err(|_| host::fail("credential_rejected", "handover device lacks group authority"))?;
     if certificate.principal_kind != ramflux_protocol::PrincipalKind::Human {
         return Err(host::fail("policy_rejected", "handover requires a human device"));
     }
-    Ok(target)
+    Ok(())
 }
 
 /// The requesting sibling of a forwarded owner command must be a currently authorized,
@@ -492,6 +509,7 @@ impl GroupEngine<'_> {
         mut operation: Operation,
         attempt: &Attempt<'_>,
     ) -> Result<Value, SdkError> {
+        revalidate_handover(self.client, parts, group, &mut operation, attempt)?;
         let store = parts.store;
         let group_id = group.group_id;
         let key = attempt.key;
@@ -558,6 +576,54 @@ impl GroupEngine<'_> {
         }
         Ok(result)
     }
+}
+
+fn revalidate_handover(
+    client: &crate::RamfluxClient,
+    parts: &Parts<'_>,
+    group: &GroupRow,
+    operation: &mut Operation,
+    attempt: &Attempt<'_>,
+) -> Result<(), SdkError> {
+    match validate_prepared_handover(client, parts, group, operation, attempt) {
+        Err(SdkError::Mls {
+            code:
+                code @ ("credential_rejected"
+                | "policy_rejected"
+                | "member_not_found"
+                | "member_leaving"),
+            detail,
+        }) => Err(settle_refusal(parts, operation, &attempt.key, code, detail)?),
+        result => result,
+    }
+}
+
+fn validate_prepared_handover(
+    client: &crate::RamfluxClient,
+    parts: &Parts<'_>,
+    group: &GroupRow,
+    operation: &Operation,
+    attempt: &Attempt<'_>,
+) -> Result<(), SdkError> {
+    if operation.method != "group.owner.transfer" {
+        return Ok(());
+    }
+    let to = required_text(attempt.body, "to")?;
+    let Some((anchor, device)) = to.split_once('/') else {
+        return Ok(());
+    };
+    let target = transfer_target(client, parts, group, to)?;
+    // Resubmission must authorize the exact leaf in the already-signed transfer,
+    // not a replacement roster leaf for the same device.
+    let envelope = Envelope::decode(&operation.envelope)
+        .map_err(|error| host::fail("internal", error.to_string()))?;
+    let Lifecycle::Transfer(record) = envelope.header.lifecycle else {
+        return Err(host::fail("internal", "prepared handover lifecycle"));
+    };
+    if target.p != record.body.new_owner_p {
+        return Err(host::fail("credential_rejected", "prepared handover target leaf changed"));
+    }
+    validate_handover_authority(client, anchor, device)
 }
 
 fn required_text<'a>(body: &'a Value, name: &str) -> Result<&'a str, SdkError> {
@@ -757,8 +823,6 @@ fn record_refusal(
     response: &crate::gateway::GroupHostReply,
 ) -> Result<SdkError, SdkError> {
     // A refusal is definitive: no host write occurred. Transport errors above stay pending.
-    let pending = parts.store.staging();
-    let group_id = operation.group_id;
     let method = operation.method.as_str();
     let body = attempt.body;
     let now_ms = attempt.now_ms;
@@ -786,12 +850,24 @@ fn record_refusal(
         .to_owned(),
         _ => response.status.clone(),
     };
+    settle_refusal(parts, operation, &key, code, detail)
+}
+
+fn settle_refusal(
+    parts: &Parts<'_>,
+    operation: &mut Operation,
+    key: &[u8; 32],
+    code: &'static str,
+    detail: String,
+) -> Result<SdkError, SdkError> {
+    let pending = parts.store.staging();
+    let group_id = operation.group_id;
     operation.failure = Some(code.to_owned());
     operation.failure_detail.clone_from(&detail);
-    save(&pending, &key, operation)?;
+    save(&pending, key, operation)?;
     pending.remove(IN_FLIGHT, &group_id)?;
     pending.clear_outbox(&group_id)?;
-    if method == "group.owner.transfer" {
+    if operation.method == "group.owner.transfer" {
         match parts.mls.discard_own(&group_id) {
             Ok(staged) => {
                 pending.commit_staged(parts.mls, &group_id, staged)?;

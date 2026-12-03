@@ -567,6 +567,12 @@ impl GroupEngine<'_> {
                     "owner_device_unavailable",
                     "owner command expired before execution",
                 ))
+            } else if !existed && let Err(error) = executing_requester(self.client, &request) {
+                match error {
+                    SdkError::InboundPending(_) => continue,
+                    error @ SdkError::Mls { code: "credential_rejected", .. } => Err(error),
+                    error => return Err(error),
+                }
             } else {
                 self.authority_command(
                     &request.method,
@@ -673,6 +679,17 @@ fn project_authority_change(
     Ok(json!({"state":"committed","log_seq":reply.log_seq,"epoch":reply.epoch,
             "owner":{"anchor":owner.anchor,"device_id":owner.device_id},
             "previous_owner":{"anchor":previous.anchor,"device_id":previous.device_id}}))
+}
+
+fn executing_requester(
+    client: &RamfluxClient,
+    request: &g::OwnGroupRequest,
+) -> Result<(), SdkError> {
+    let initiator = request.initiating_device.as_ref().ok_or_else(|| invalid("initiator"))?;
+    ownership::require_group_sibling(client, initiator).map_err(|error| match error {
+        SdkError::InboundRejected(detail) => host::fail("credential_rejected", detail),
+        error => error,
+    })
 }
 
 fn owner_reply(
