@@ -194,6 +194,8 @@ frame's `track_revision`; received metadata names `peer_revision`. A stale
 revision is refused. `enabled` expresses the host's explicit consent: the host
 must stop capture before background, lock or camera permission loss, and call
 set_video(false). The SDK also fences media on loss of call/account authority.
+Start capture only for an active, negotiated call with `local_enabled` and
+`peer_receive_enabled`, while foreground and camera permission is granted.
 
 Negotiate ABI 2.2 for this contract. The existing `ramflux_v2_video_submit`,
 `ramflux_v2_video_take` and `ramflux_v2_video_status` signatures and structs stay.

@@ -218,7 +218,7 @@ impl LiveCall {
                 answered_at: None,
                 ended_at: None,
                 media_generation: 0,
-                video: Default::default(),
+                video: ramflux_protocol::CallVideoState::default(),
             },
             caller: origin,
             callee: target,
@@ -400,7 +400,9 @@ impl LiveCall {
         }
         let continue_action = matches!(
             body,
-            CallAction::Sdp { .. } | CallAction::Ice { .. } | CallAction::Restart { .. }
+            CallAction::Sdp { .. }
+                | CallAction::Ice { .. }
+                | CallAction::Restart { .. }
                 | CallAction::VideoTrack { .. }
         );
         !(continue_action && (!self.media_held || self.gateway_answered))
@@ -648,12 +650,15 @@ impl LiveCall {
             return Err(invalid("video track from a device that is not selected"));
         }
         self.video.admit(*revision, *enabled, *max_rung)?;
-        if self.local == self.caller && self.video.is_negotiated()
-            && self.video.state.local_revision == 0 {
+        if self.local == self.caller
+            && self.video.is_negotiated()
+            && self.video.state.local_revision == 0
+        {
             self.queue_video_track(now)?;
         }
         self.row.video = self.video.state.clone();
-        self.row.seq = self.row.seq.checked_add(1).ok_or_else(|| invalid("row sequence exhausted"))?;
+        self.row.seq =
+            self.row.seq.checked_add(1).ok_or_else(|| invalid("row sequence exhausted"))?;
         Ok(())
     }
     pub fn end(&mut self, reject: bool, now: i64) -> Result<(), SdkError> {
