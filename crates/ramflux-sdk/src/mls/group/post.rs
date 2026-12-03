@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use super::commit::{self, require_member};
 use super::host::{b64, b64_fixed, fail, put_var, random_bytes};
-use super::store::{GroupFileRef, GroupRow, HistoryRow, PrivacyU};
+use super::store::{GroupFileRef, GroupRow, HistoryRow, PrivacyU, Store};
 use super::tokens::take;
 use super::{Parts, SendState};
 use crate::SdkError;
