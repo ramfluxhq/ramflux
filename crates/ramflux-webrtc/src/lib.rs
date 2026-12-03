@@ -17,6 +17,7 @@ mod ice;
 mod kid;
 mod stats;
 mod tracks;
+pub mod video;
 
 pub use connection::{
     DescriptionKind, MAX_SDP, SessionDescription, TransportStatus, VoiceTransport,
