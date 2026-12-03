@@ -229,7 +229,14 @@ there is no pending-target queue. History rows expose `revision` and nullable
 `{kind:"post_edited", group_id, body:{post_id,text,revision,edited_at,log_seq}}`.
 Old builds ignore edit frames and keep displaying the original post. No host or
 protobuf change is required. An accepted edit whose ordered projection is still
-pending returns a queued result/refusal; refresh/history gives the eventual state.
+pending remains in the durable outbox or reports a retryable refusal; refresh/history
+gives the eventual state. Before submission, privacy holds return a `delayed_privacy`
+error with `{send_after,retryable:true}` details, and catch-up holds return a `queued`
+error with `{detail:"catch_up",retryable:true}` details. These refusals store no
+mutation and spend no post token; retry explicitly after the hold clears. Privacy
+holds are never bypassed. An accepted delete returns success even if immediate
+ordered replay fails: the local read projection hides it using its accepted
+tombstone position, while canonical history still replays earlier edits in order.
 
 CLI: `rf group message edit --account A --group-id G --post-id P --text TEXT
 --expected-revision R`.
@@ -241,7 +248,10 @@ it when `remove:true`. Validation is shared with DM: exactly one grapheme and at
 64 UTF-8 bytes. Reactions apply to any sent, non-deleted post. The authenticated
 member's account anchor identifies the actor, so paired devices share one reaction
 per token. Repeated adds and removals have set semantics; every transmitted operation
-spends a post token. Unknown/deleted targets are dropped on receipt and recorded.
+spends a post token. A no-op add or remove returns `{post_id,state:"reacted",token,
+remove,changed:false,reactions}` without a log sequence, transmission or token spend.
+The edit refusal rules also apply to reactions. Unknown/deleted targets are dropped
+on receipt and recorded.
 
 There are at most 32 distinct tokens and 256 member-token pairs per post. A new add at
 capacity is refused (`reaction_capacity` locally; `mutation_refused` with that reason

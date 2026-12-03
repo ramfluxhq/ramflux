@@ -98,7 +98,9 @@ pub(crate) async fn delete_post(
     match commit::submit(parts, &group, &envelope, "post", now_ms).await {
         Ok(receipt) => {
             parts.store.clear_outbox(group_id)?;
-            // Ordered replay projects the tombstone after any earlier accepted edits.
+            // Hide the accepted deletion without changing canonical history: earlier edits
+            // still replay before the tombstone and preserve identical revision metadata.
+            super::media::mark_deleted(parts.store, group_id, post_id, receipt.log_seq)?;
             Ok(SendState::Sent { log_seq: receipt.log_seq })
         }
         Err(error) => Ok(super::send_state_of(Err(error))),
@@ -175,6 +177,27 @@ pub(crate) async fn flush_delayed(
     Ok(())
 }
 
+pub(super) fn mutation_hold_refusal(held: SendState) -> SdkError {
+    match held {
+        SendState::DelayedPrivacy { send_after, .. } => {
+            fail("delayed_privacy", send_after.to_string())
+        }
+        SendState::Queued { reason } => fail("queued", reason),
+        _ => fail("queued", "catch_up"),
+    }
+}
+
+pub(super) fn require_mutation_ready(
+    parts: &Parts<'_>,
+    group: &GroupRow,
+    now_ms: u64,
+) -> Result<(), SdkError> {
+    match held_state(parts, group, false, now_ms)? {
+        Some(held) => Err(mutation_hold_refusal(held)),
+        None => Ok(()),
+    }
+}
+
 pub(super) async fn submit_mutation(
     parts: &Parts<'_>,
     group: &GroupRow,
@@ -183,6 +206,7 @@ pub(super) async fn submit_mutation(
     content: &[u8],
     now_ms: u64,
 ) -> Result<SendState, SdkError> {
+    require_mutation_ready(parts, group, now_ms)?;
     // Validate the entire encoded frame before spending a token or creating an outbox.
     commit::padded(framed(kind, content, &[], &[], None)?)?;
     deliver(
@@ -222,6 +246,9 @@ async fn deliver(
 ) -> Result<SendState, SdkError> {
     let skip_history = kind_code >= 5 || kind_code == KIND_APP && is_profile(content);
     if let Some(held) = held_state(parts, group, existing, now_ms)? {
+        if kind_code >= 5 {
+            return Err(mutation_hold_refusal(held));
+        }
         if !existing && !skip_history {
             store_pending(
                 parts,
@@ -433,11 +460,7 @@ fn store_pending(
             kind: kind_name.to_owned(),
             body: history_body(parts, group, post_id, kind_name, content)?,
             author_p: b64(&super::display::our_p(&group.owner_seed)),
-            author_anchor: super::mutation::member_anchor(
-                parts.store,
-                group,
-                &b64(&super::display::our_p(&group.owner_seed)),
-            )?,
+            author_anchor: super::mutation::own_anchor(parts, group)?,
             is_me: true,
             state: "pending".to_owned(),
             send: Some(json!({ "state": "delayed_privacy", "send_after": send_after })),
@@ -472,11 +495,7 @@ fn store_queued(
             kind: kind_name.to_owned(),
             body: history_body(parts, group, post_id, kind_name, content)?,
             author_p: b64(&super::display::our_p(&group.owner_seed)),
-            author_anchor: super::mutation::member_anchor(
-                parts.store,
-                group,
-                &b64(&super::display::our_p(&group.owner_seed)),
-            )?,
+            author_anchor: super::mutation::own_anchor(parts, group)?,
             is_me: true,
             state: "pending".to_owned(),
             send: Some(json!({ "state": "queued", "reason": error.to_string() })),
@@ -512,11 +531,7 @@ fn store_sent(
             kind: kind_name.to_owned(),
             body: history_body(parts, group, post_id, kind_name, content)?,
             author_p: b64(&super::display::our_p(&group.owner_seed)),
-            author_anchor: super::mutation::member_anchor(
-                parts.store,
-                group,
-                &b64(&super::display::our_p(&group.owner_seed)),
-            )?,
+            author_anchor: super::mutation::own_anchor(parts, group)?,
             is_me: true,
             state: "sent".to_owned(),
             send: Some(json!({ "state": "sent" })),

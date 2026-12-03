@@ -93,7 +93,6 @@ pub(crate) struct HistoryRow {
     pub kind: String,
     pub body: String,
     pub author_p: String,
-    #[serde(default)]
     pub author_anchor: String,
     pub is_me: bool,
     pub state: String,
@@ -102,15 +101,10 @@ pub(crate) struct HistoryRow {
     pub mentions: Vec<String>,
     #[serde(default)]
     pub reply_to: Option<String>,
-    #[serde(default = "initial_revision")]
     pub revision: u64,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub edited_at: Option<u64>,
-    #[serde(default)]
     pub reactions: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
-}
-
-fn initial_revision() -> u64 {
-    1
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -474,6 +468,21 @@ impl Store {
 
     pub(crate) fn history(&self, group: &[u8; 32]) -> Result<Vec<HistoryRow>, SdkError> {
         Ok(self.read(HISTORY, group)?.unwrap_or_default())
+    }
+
+    /// Presentation-only tombstones never alter canonical ordered replay state.
+    pub(super) fn visible_history(&self, group: &[u8; 32]) -> Result<Vec<HistoryRow>, SdkError> {
+        let mut rows = self.history(group)?;
+        for row in &mut rows {
+            if super::media::deleted_seq(self, group, &row.post_id)?.is_some() {
+                "deleted".clone_into(&mut row.state);
+                row.body.clear();
+                row.attachments.clear();
+                row.reactions.clear();
+                row.send = None;
+            }
+        }
+        Ok(rows)
     }
 
     pub(crate) fn put_history(

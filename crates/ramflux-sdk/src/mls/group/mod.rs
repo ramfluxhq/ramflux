@@ -271,7 +271,10 @@ impl<'a> GroupEngine<'a> {
             Parts { mls: self.runtime.mls(), store: &store, root: join::data_root(self.client)? };
         let state = post::delete_post(&parts, group_id, post_id, now_ms).await?;
         if matches!(state, SendState::Sent { log_seq } if log_seq != 0) {
-            self.push_events(self.apply(group_id, now_ms).await?);
+            match self.apply(group_id, now_ms).await {
+                Ok(events) => self.push_events(events),
+                Err(error) => tracing::warn!(%error, "accepted group delete replay deferred"),
+            }
         }
         Ok(state)
     }

@@ -772,6 +772,9 @@ fn record_application(
     if header.kind != EnvKind::Post {
         return Ok(());
     }
+    if !accept_post_identity(parts, group, entry, sender_leaf, &b64(&header.post_id))? {
+        return Ok(());
+    }
     let Some(frame) = parse_frame(plaintext) else {
         return Ok(());
     };
@@ -804,6 +807,9 @@ fn note_sent(
     let Some(row) = rows.iter_mut().find(|row| row.post_id == id) else {
         return Ok(());
     };
+    if kind == EnvKind::Post && row.log_seq.is_some_and(|sequence| sequence != log_seq) {
+        return super::mutation::reject(parts, group, log_seq, "duplicate_post_id");
+    }
     if kind == EnvKind::Tombstone {
         row.state = "deleted".into();
         row.body.clear();
@@ -1187,6 +1193,33 @@ fn apply_profile_post(
     parts.store.put_roster(&group.group_id, &rows)
 }
 
+fn accept_post_identity(
+    parts: &Parts<'_>,
+    group: &GroupRow,
+    entry: &ramflux_crypto::large_group::LogView,
+    sender_leaf: u32,
+    post_id: &str,
+) -> Result<bool, SdkError> {
+    let rows = parts.store.history(&group.group_id)?;
+    let Some(row) = rows.iter().find(|row| row.post_id == post_id) else {
+        return Ok(true);
+    };
+    if row.log_seq == Some(entry.seq) {
+        return Ok(false);
+    }
+    if row.log_seq.is_none() && row.is_me {
+        let roster = parts.store.roster(&group.group_id)?;
+        if roster
+            .iter()
+            .any(|sender| sender.leaf == Some(sender_leaf) && b64(&sender.p) == row.author_p)
+        {
+            return Ok(true);
+        }
+    }
+    super::mutation::reject(parts, group, entry.seq, "duplicate_post_id")?;
+    Ok(false)
+}
+
 fn store_received(
     parts: &Parts<'_>,
     group: &GroupRow,
@@ -1195,12 +1228,12 @@ fn store_received(
     sender_leaf: u32,
     events: &mut Vec<GroupEvent>,
 ) -> Result<(), SdkError> {
+    let post_id = b64(&entry.envelope.header.post_id);
     let roster = parts.store.roster(&group.group_id)?;
     let author = roster.iter().find(|row| row.leaf == Some(sender_leaf));
     let mine = display::our_p(&group.owner_seed);
     let is_me = author.is_some_and(|row| row.p == mine);
     let author_p = author.map(|row| b64(&row.p)).unwrap_or_default();
-    let post_id = b64(&entry.envelope.header.post_id);
     let (body, attachments) = if frame.kind == "attachment" {
         (String::new(), {
             if !frame.refs.is_empty() {

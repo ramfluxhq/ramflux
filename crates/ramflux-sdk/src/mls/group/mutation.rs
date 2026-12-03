@@ -16,6 +16,12 @@ use crate::SdkError;
 const PENDING: &str = "rf/lg/post-mutation";
 const RESULT: &str = "rf/lg/post-mutation-result";
 const REJECTED: &str = "rf/lg/post-mutation-rejected";
+
+fn pending_key(group: &[u8; 32], post: &[u8; 16]) -> Vec<u8> {
+    let mut key = group.to_vec();
+    key.extend_from_slice(post);
+    key
+}
 const EDIT: u8 = 5;
 const REACTION: u8 = 6;
 const MAX_TOKENS: usize = 32;
@@ -139,6 +145,16 @@ impl GroupEngine<'_> {
             .ok_or_else(|| fail("message_not_found", target))?;
         eligible(&row, false).map_err(|reason| fail(reason, target))?;
         let actor = member_anchor(&store, &group, &b64(&display::our_p(&group.owner_seed)))?;
+        if actor.is_empty() {
+            return Err(fail("policy_rejected", "own member anchor unavailable"));
+        }
+        let existed = row.reactions.get(token).is_some_and(|members| members.contains(&actor));
+        if existed != remove {
+            return Ok(
+                json!({"post_id":target,"state":"reacted","token":token,"remove":remove,"changed":false,
+                "reactions":reaction_summary(&row,&actor)}),
+            );
+        }
         react_row(&mut row, &actor, token, remove).map_err(|reason| fail(reason, target))?;
         let mutation = Mutation {
             post_id: random_bytes()?,
@@ -160,11 +176,23 @@ impl GroupEngine<'_> {
         let (kind, content) = encode(mutation)?;
         let parts =
             Parts { mls: self.runtime.mls(), store: &store, root: join::data_root(self.client)? };
-        store.write(PENDING, group_id, mutation)?;
+        post::require_mutation_ready(&parts, group, now_ms)?;
+        let key = pending_key(group_id, &mutation.post_id);
+        store.write(PENDING, &key, mutation)?;
         let sent =
             post::submit_mutation(&parts, group, mutation.post_id, kind, &content, now_ms).await;
-        if store.outbox(group_id)?.is_none() && !matches!(sent, Ok(SendState::Sent { .. })) {
-            store.remove(PENDING, group_id)?;
+        let has_outbox = store.outbox(group_id)?.is_some();
+        let sent = match sent {
+            Ok(state @ (SendState::Queued { .. } | SendState::DelayedPrivacy { .. }))
+                if !has_outbox =>
+            {
+                Err(post::mutation_hold_refusal(state))
+            }
+            other => other,
+        };
+        let held = matches!(&sent, Err(SdkError::Mls { code: "queued" | "delayed_privacy", .. }));
+        if held || !has_outbox && !matches!(sent, Ok(SendState::Sent { .. })) {
+            store.remove(PENDING, &key)?;
         }
         let sent = sent?;
         let SendState::Sent { log_seq } = sent else {
@@ -205,6 +233,14 @@ impl GroupEngine<'_> {
             }
         })
     }
+}
+
+pub(super) fn own_anchor(parts: &Parts<'_>, group: &GroupRow) -> Result<String, SdkError> {
+    let anchor = member_anchor(parts.store, group, &b64(&display::our_p(&group.owner_seed)))?;
+    if anchor.is_empty() {
+        return Err(fail("policy_rejected", "own member anchor unavailable"));
+    }
+    Ok(anchor)
 }
 
 pub(super) fn member_anchor(
@@ -330,7 +366,7 @@ pub(super) fn apply_own(
     }
     let Some(mutation) = parts
         .store
-        .read::<Mutation>(PENDING, &group.group_id)?
+        .read::<Mutation>(PENDING, &pending_key(&group.group_id, &entry.envelope.header.post_id))?
         .filter(|mutation| mutation.post_id == entry.envelope.header.post_id)
     else {
         return Ok(());
@@ -344,7 +380,7 @@ pub(super) fn apply_own(
         &group.group_id,
         &Outcome { post_id: mutation.post_id, reason: reason.map(str::to_owned) },
     )?;
-    parts.store.remove(PENDING, &group.group_id)
+    parts.store.remove(PENDING, &pending_key(&group.group_id, &entry.envelope.header.post_id))
 }
 
 fn project(
@@ -464,7 +500,12 @@ fn mutation_event(
     }
 }
 
-fn reject(parts: &Parts<'_>, group: &GroupRow, seq: u64, reason: &str) -> Result<(), SdkError> {
+pub(super) fn reject(
+    parts: &Parts<'_>,
+    group: &GroupRow,
+    seq: u64,
+    reason: &str,
+) -> Result<(), SdkError> {
     let mut record: Rejection = parts.store.read(REJECTED, &group.group_id)?.unwrap_or_default();
     record.count = record.count.saturating_add(1);
     record.log_seq = seq;

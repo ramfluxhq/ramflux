@@ -82,7 +82,7 @@ pub(crate) fn list_groups(
 fn activity_of(parts: &Parts<'_>, group: &GroupRow) -> Result<u64, SdkError> {
     let hist = parts
         .store
-        .history(&group.group_id)?
+        .visible_history(&group.group_id)?
         .into_iter()
         .filter_map(|row| row.appended_at)
         .max()
@@ -149,7 +149,7 @@ pub(crate) fn history_page(
     }
     let mut rows = parts
         .store
-        .history(group_id)?
+        .visible_history(group_id)?
         .into_iter()
         .map(Box::new)
         .map(TimelineRow::Post)
@@ -165,7 +165,7 @@ pub(crate) fn history_page(
     if before.is_none() && !departed {
         pending = parts
             .store
-            .history(group_id)?
+            .visible_history(group_id)?
             .into_iter()
             .filter(|row| row.log_seq.is_none() && row.state == "pending")
             .map(Box::new)

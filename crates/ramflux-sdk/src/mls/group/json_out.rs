@@ -267,7 +267,7 @@ impl GroupEngine<'_> {
         }
         let accepted = match post_id {
             Some(id) => store
-                .history(group_id)?
+                .visible_history(group_id)?
                 .iter()
                 .find(|row| row.post_id == id && row.is_me)
                 .and_then(|row| row.log_seq),
@@ -647,7 +647,7 @@ impl GroupEngine<'_> {
         if let Some(seq) = super::media::deleted_seq(&store, group_id, post_id)? {
             return Ok(json!({"post_id":post_id,"state":"deleted","log_seq":seq}));
         }
-        let rows = store.history(group_id)?;
+        let rows = store.visible_history(group_id)?;
         match rows.iter().find(|row| row.post_id == post_id) {
             None => return Err(fail("message_not_found", post_id)),
             Some(row) if !row.is_me && !super::commit::load_group(&store, group_id)?.admin => {
@@ -677,7 +677,7 @@ impl GroupEngine<'_> {
         self.media_group_gate(group)?;
         let store = self.store_handle()?;
         let current = super::commit::load_group(&store, group)?;
-        let rows = store.history(group)?;
+        let rows = store.visible_history(group)?;
         match rows.iter().find(|row| row.post_id == post) {
             Some(row) if row.is_me || current.admin => Ok(()),
             Some(_) => Err(fail("not_author", post)),
@@ -971,7 +971,7 @@ fn warning_rows(raw: &[super::presentation::WarningRow]) -> Vec<Value> {
 fn activity_of(parts: &Parts<'_>, group: &GroupRow) -> Result<u64, SdkError> {
     let hist = parts
         .store
-        .history(&group.group_id)?
+        .visible_history(&group.group_id)?
         .into_iter()
         .filter_map(|row| row.appended_at)
         .max()
@@ -1249,7 +1249,7 @@ fn last_post(
     group: &GroupRow,
     roster: &[RosterEntry],
 ) -> Result<Option<Value>, SdkError> {
-    let mut rows = engine.store_handle()?.history(&group.group_id)?;
+    let mut rows = engine.store_handle()?.visible_history(&group.group_id)?;
     rows.retain(|row| row.kind == "text" && row.log_seq.is_some());
     rows.sort_by_key(|left| std::cmp::Reverse(left.log_seq));
     let Some(row) = rows.first() else {
@@ -1274,7 +1274,7 @@ pub(super) fn unread_counts(
     let mine = display::our_p(&group.owner_seed);
     let material = join::local_material(engine.client).ok();
     let anchor = material.as_ref().map_or("", |item| item.anchor.as_str());
-    let history = parts.store.history(&group.group_id)?;
+    let history = parts.store.visible_history(&group.group_id)?;
     let mine_posts: Vec<&str> =
         history.iter().filter(|row| row.is_me).map(|row| row.post_id.as_str()).collect();
     let mut unread = 0u64;
