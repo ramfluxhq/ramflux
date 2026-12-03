@@ -43,6 +43,11 @@ pub(crate) async fn dispatch_account_bus_request(
             let account_id = request_account_id(request)?.to_owned();
             let reason = if request.method == "account.sign_out" { "sign_out" } else { "lock" };
             crate::client::surface::card_session::drop_account(&account_id, reason);
+            if request.method == "account.sign_out"
+                && let Ok(account) = local_bus_account_mut(state, &account_id)
+            {
+                crate::mls::group::forget_open_grants(&account.client)?;
+            }
             local_bus_account_lock(state, &account_id).await?;
             let mut body = serde_json::json!({
                 "local_account_id": account_id,

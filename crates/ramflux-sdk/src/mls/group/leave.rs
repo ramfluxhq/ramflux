@@ -146,6 +146,7 @@ async fn complete(
             Some(now_ms),
         ));
     }
+    parts.store.forget_open_grant(group_id)?;
     let receipt = commit::parse_receipt(&reply_bytes(&reply)?)?;
     let pending = parts.store.staging();
     let subject = super::presentation::subject(&pending, &group, &p)?;

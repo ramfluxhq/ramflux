@@ -176,11 +176,9 @@ pub(crate) async fn poll_account(
     foreground: bool,
 ) -> Result<(), SdkError> {
     if let Err(error) = super::revocation::require_not_revoked(&account.client) {
-        session::close(
-            &join::data_root(&account.client)?,
-            &account.client.account_db()?.local_account_id,
-        )
-        .await;
+        let db = account.client.account_db()?;
+        session::close(&join::data_root(&account.client)?, &db.local_account_id).await;
+        session::forget_all_grants(&Store::with_owner(db.mls_kv(), db.local_account_id.clone()))?;
         return Err(error);
     }
     let mut slot = None;

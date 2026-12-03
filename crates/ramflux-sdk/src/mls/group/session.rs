@@ -223,6 +223,40 @@ type PoolKey = (std::path::PathBuf, String, [u8; 32]);
 struct HeldSocket {
     socket: tokio::sync::Mutex<Option<GroupSocket>>,
     interrupt: tokio::sync::Notify,
+    /// Host network generation this slot last acted on.
+    net_gen: std::sync::atomic::AtomicU64,
+}
+
+/// Advances when the host reports a different default network (`NetworkMonitor`).
+static NETWORK_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Minimum time between two fresh Open issuances for one group that follow a gateway rejection.
+const REISSUE_AFTER_REJECTION: std::time::Duration = std::time::Duration::from_secs(180);
+const REISSUE_TABLE_MAX: usize = 4096;
+type ReissueKey = (std::path::PathBuf, String, [u8; 32]);
+static REISSUED: std::sync::Mutex<std::collections::BTreeMap<ReissueKey, std::time::Instant>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The host reported another network: every held group proof is dropped at its next use, so the
+/// new path carries a fresh, unlinkable Open token (one Open per group per switch).
+pub(crate) fn note_network_change() {
+    NETWORK_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// One fresh issuance after a rejection per window; a refusal keeps the stored proof.
+fn allow_reissue(key: &ReissueKey) -> Result<(), SdkError> {
+    let mut table = REISSUED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = std::time::Instant::now();
+    table.retain(|_, at| now.saturating_duration_since(*at) < REISSUE_AFTER_REJECTION);
+    if let Some(at) = table.get(key) {
+        let wait = REISSUE_AFTER_REJECTION.saturating_sub(now.saturating_duration_since(*at));
+        return Err(fail("rate_limited", format!("open:{}", wait.as_secs().max(1))));
+    }
+    if table.len() >= REISSUE_TABLE_MAX {
+        return Err(fail("rate_limited", "open"));
+    }
+    table.insert(key.clone(), now);
+    Ok(())
 }
 
 impl HeldSocket {
@@ -275,10 +309,18 @@ where
             Arc::new(HeldSocket {
                 socket: tokio::sync::Mutex::new(None),
                 interrupt: tokio::sync::Notify::new(),
+                net_gen: std::sync::atomic::AtomicU64::new(
+                    NETWORK_GEN.load(std::sync::atomic::Ordering::SeqCst),
+                ),
             })
         })
         .clone();
     let mut socket = slot.acquire().await;
+    let generation = NETWORK_GEN.load(std::sync::atomic::Ordering::SeqCst);
+    if slot.net_gen.swap(generation, std::sync::atomic::Ordering::SeqCst) != generation {
+        *socket = None;
+        owner.forget_open_grant(&group_id)?;
+    }
     if let Some(live) = socket.as_mut() {
         let started = std::time::Instant::now();
         tracing::debug!(op, "group cached exchange begin");
@@ -325,7 +367,14 @@ where
             match open(endpoint, root, grant.frame(group), true).await {
                 Ok(socket) => return Ok(socket),
                 Err(SdkError::Mls { detail, .. })
-                    if matches!(detail.as_str(), "token_spent" | "token_epoch_stale") => {}
+                    if matches!(detail.as_str(), "token_spent" | "token_epoch_stale") =>
+                {
+                    allow_reissue(&(
+                        root.to_path_buf(),
+                        store.session_owner()?.to_owned(),
+                        *group,
+                    ))?;
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -467,6 +516,14 @@ pub(super) async fn close_departed(root: &Path, store: &Store) -> Result<(), Sdk
             }
             store.forget_open_grant(&group)?;
         }
+    }
+    Ok(())
+}
+
+/// Discard every local bearer proof of this account (device revocation, sign-out).
+pub(crate) fn forget_all_grants(store: &Store) -> Result<(), SdkError> {
+    for group in store.index_ids()? {
+        store.forget_open_grant(&group)?;
     }
     Ok(())
 }

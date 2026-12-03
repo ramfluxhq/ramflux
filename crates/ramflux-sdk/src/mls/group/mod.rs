@@ -56,6 +56,12 @@ use serde_json::Value;
 
 pub(crate) use self::events::GroupEvent;
 pub(crate) use join::data_root;
+
+/// Sign-out: this account keeps no bearer proof of any group socket.
+pub(crate) fn forget_open_grants(client: &RamfluxClient) -> Result<(), SdkError> {
+    let db = client.account_db()?;
+    session::forget_all_grants(&Store::with_owner(db.mls_kv(), db.local_account_id.clone()))
+}
 pub(crate) use json_out::MediaPolicy;
 pub(crate) use lifecycle::{Background, journal_events, load_event, poll_account};
 

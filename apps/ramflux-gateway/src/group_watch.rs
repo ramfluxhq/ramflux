@@ -79,6 +79,22 @@ impl Subscription {
         }
     }
 
+    /// Token epoch of the latest `status` reply (`epoch u64, log_seq u64, te u32, ...`).
+    pub(crate) fn current_te(&self) -> Option<u32> {
+        let latest = self.latest.borrow();
+        let reply = latest.as_ref()?;
+        if reply.status != "ok" {
+            return None;
+        }
+        let bytes = super::group_direct::reply_bytes(reply)?;
+        Some(u32::from_be_bytes(bytes.get(16..20)?.try_into().ok()?))
+    }
+
+    /// Wait for the next status change.
+    pub(crate) async fn changed(&mut self) -> bool {
+        self.latest.changed().await.is_ok()
+    }
+
     pub(crate) async fn notice(&mut self) -> anyhow::Result<u64> {
         loop {
             self.latest.changed().await.map_err(|_| anyhow::anyhow!("group watcher closed"))?;

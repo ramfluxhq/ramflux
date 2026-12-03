@@ -19,6 +19,7 @@ use ramflux_node_core::{
 use ramflux_transport::TransportError;
 
 use crate::group_gate::{SourceGuard, gate, now_ms};
+use crate::group_grants::{Grant, TeVerdict};
 use crate::session::write_gateway_frame;
 use crate::state::GatewayQuicContext;
 
@@ -27,6 +28,8 @@ type Source = Box<dyn ramflux_transport::GatewaySessionFrameSource + Send>;
 
 /// A member session with no frame for this long is closed.
 const MEMBER_IDLE: Duration = Duration::from_secs(300);
+/// Longest wait for the group's first status when a retained grant re-attaches.
+const EPOCH_WAIT: Duration = Duration::from_secs(3);
 /// An ident session must send its one op within this time.
 const IDENT_WAIT: Duration = Duration::from_secs(10);
 /// A stalled notice writer cannot retain a subscription indefinitely.
@@ -72,10 +75,10 @@ pub(crate) async fn run(
                 .await;
         }
     };
-    drop(source);
     if matches!(first, Client::GroupOpen { .. }) {
-        return run_member(send, recv, context, first, guard).await;
+        return run_member(send, recv, context, first, guard, source).await;
     }
+    drop(source);
     let (status, state) = authorize(&context, first).await;
     write_gateway_frame(&mut *send, &Server::GroupOpened { status }).await?;
     let Some(mut state) = state else {
@@ -131,6 +134,7 @@ async fn run_member(
     context: GatewayQuicContext,
     first: Client,
     guard: SourceGuard,
+    source: String,
 ) -> anyhow::Result<()> {
     let Client::GroupOpen { group_id, nonce, open_token } = &first else {
         return Ok(());
@@ -143,7 +147,7 @@ async fn run_member(
     let (Some(group), Some(nonce), Some(token)) = decoded else {
         return opened(&mut send, "bad_request").await;
     };
-    let grant = match context.hub.group_grants.get(&group, &nonce, &token) {
+    let grant = match context.hub.group_grants.get(&source, &group, &nonce, &token) {
         Ok(grant) => grant,
         Err(status) => return opened(&mut send, status).await,
     };
@@ -157,28 +161,83 @@ async fn run_member(
     if *closed.borrow() != generation {
         return Ok(());
     }
+    let mut epoch = match context.hub.group_watches.subscribe(&context.router, group_id) {
+        Ok(epoch) => epoch,
+        Err(status) => {
+            context.hub.group_grants.detach(&grant, generation);
+            return opened(&mut send, status).await;
+        }
+    };
+    if state.is_some() {
+        // A retained grant must still be valid for the group's present token epoch.
+        let _ = tokio::time::timeout(EPOCH_WAIT, epoch.initial()).await;
+        if matches!(
+            grant.te_verdict(epoch.current_te(), tokio::time::Instant::now()),
+            TeVerdict::Gone
+        ) {
+            context.hub.group_grants.remove(&grant);
+            return opened(&mut send, "token_epoch_stale").await;
+        }
+    }
     if state.is_none() {
         let (status, authorized) = authorize(&context, first).await;
         // Retain the grant BEFORE writing the acknowledgement: a lost reply is
         // a continuation of this session, never another blind-token redemption.
         *state = authorized;
         if state.is_none() {
+            context.hub.group_grants.detach(&grant, generation);
             return opened(&mut send, &status).await;
         }
         context.hub.group_grants.confirm(&grant).map_err(anyhow::Error::msg)?;
     }
-    opened(&mut send, "ok").await?;
+    if let Err(error) = opened(&mut send, "ok").await {
+        context.hub.group_grants.detach(&grant, generation);
+        return Err(error);
+    }
     let Some(state) = state.as_mut() else {
+        context.hub.group_grants.detach(&grant, generation);
         return Err(anyhow::anyhow!("group grant has no authorized state"));
     };
+    let mut ended = false;
     let result = tokio::select! {
         biased;
         _ = closed.changed() => Ok(()),
         () = tokio::time::sleep_until(grant.expires) => Ok(()),
+        () = epoch_passed(&mut epoch, &grant) => {
+            ended = true;
+            Ok(())
+        }
         result = serve(&mut send, &mut recv, &context, state, &guard) => result,
     };
     state.subscribed = None;
+    // A reservation belongs to the transport that made it.
+    state.uploads = UploadCap::default();
+    if ended {
+        context.hub.group_grants.remove(&grant);
+    } else {
+        context.hub.group_grants.detach(&grant, generation);
+    }
     result
+}
+
+/// Resolves when the group's token epoch has moved past the grant's token (grace spent).
+async fn epoch_passed(epoch: &mut crate::group_watch::Subscription, grant: &Grant) {
+    loop {
+        match grant.te_verdict(epoch.current_te(), tokio::time::Instant::now()) {
+            TeVerdict::Gone => return,
+            TeVerdict::Until(deadline) => {
+                tokio::select! {
+                    () = tokio::time::sleep_until(deadline) => {}
+                    alive = epoch.changed() => if !alive { std::future::pending::<()>().await },
+                }
+            }
+            TeVerdict::Valid => {
+                if !epoch.changed().await {
+                    std::future::pending::<()>().await;
+                }
+            }
+        }
+    }
 }
 
 async fn opened(send: &mut Sink, status: &str) -> anyhow::Result<()> {
@@ -319,7 +378,7 @@ async fn notice(
     }
 }
 
-fn reply_bytes(reply: &GroupHostReply) -> Option<Vec<u8>> {
+pub(crate) fn reply_bytes(reply: &GroupHostReply) -> Option<Vec<u8>> {
     ramflux_protocol::decode_base64url(&reply.body).ok()
 }
 
