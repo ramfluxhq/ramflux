@@ -564,7 +564,9 @@ fn defer_routed_pending(
         let wire_expiry = entry.envelope.created_at.saturating_add(i64::from(entry.envelope.ttl));
         let db = account.client.account_db()?;
         db.write_transaction(|| {
-            db.extend_trusted_inbox_hold(&key, wire_expiry).map_err(SdkError::from)
+            db.extend_trusted_inbox_hold(&key, wire_expiry)?;
+            account.client.note_generated_history_pending(entry, db.has_inbox_retry(&key)?)?;
+            Ok::<(), SdkError>(())
         })?;
     }
     // Leftover persist-without-cover re-opens W1. Skip only while the first

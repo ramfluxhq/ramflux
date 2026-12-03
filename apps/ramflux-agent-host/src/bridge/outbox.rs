@@ -42,6 +42,8 @@ pub(super) struct Turn {
     pub ordinal: u64,
     pub conversation: String,
     pub message: String,
+    /// Native group source, including when `message` is a synthetic edit identity.
+    pub group_post: Option<String>,
     pub request: Value,
     pub accepted: bool,
     pub forwarded: bool,
@@ -52,6 +54,10 @@ pub(super) struct Turn {
     pub saw_final: bool,
 }
 impl Turn {
+    pub(super) fn context_input(&self) -> bool {
+        self.request.pointer("/chat/kind").and_then(Value::as_str) == Some("group")
+            && self.request.pointer("/chat/mentioned").and_then(Value::as_bool) == Some(false)
+    }
     pub(super) fn unsolicited(&self) -> bool {
         self.request.get("_host_unsolicited").and_then(Value::as_bool) == Some(true)
     }
@@ -247,6 +253,11 @@ impl State {
                 || turn.text.len() > crate::config::MAX_TEXT_BYTES
                 || turn.conversation.is_empty()
                 || turn.message.is_empty()
+                || (turn.context_input()
+                    && turn
+                        .group_post
+                        .as_deref()
+                        .is_none_or(|post| post.is_empty() || post.len() > 1024))
                 || turn.ordinal > state.next_input
                 || turn.outputs.iter().any(|reply| {
                     reply.text.len() > crate::config::MAX_TEXT_BYTES
@@ -291,6 +302,9 @@ impl State {
         let outputs = turns
             .into_iter()
             .filter_map(|(id, turn)| {
+                if turn.context_input() {
+                    return None;
+                }
                 if self.approvals.blocks_output(
                     &turn.conversation,
                     &turn.message,
@@ -348,7 +362,7 @@ impl State {
         events.extend(outputs);
         events
     }
-    fn complete(&mut self, conversation: &str, message: &str) {
+    pub(super) fn complete(&mut self, conversation: &str, message: &str) {
         let Some(id) = self
             .turns
             .iter()
@@ -381,7 +395,9 @@ impl State {
         Ok(())
     }
     pub(super) fn cancel_one(&mut self, id: &str) -> Result<()> {
-        if let Some(turn) = self.turns.get(id).filter(|turn| !turn.is_terminal()) {
+        if let Some(turn) =
+            self.turns.get(id).filter(|turn| !turn.is_terminal() && !turn.context_input())
+        {
             let params = serde_json::json!({
                 "conversation_id": turn.conversation, "turn_id": turn.id,
                 "state": "failed", "error": {"code":"cancelled"}

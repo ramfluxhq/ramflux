@@ -88,6 +88,19 @@ impl AgentBus for RfdBus {
             if error.code == "resync_required" {
                 return Err(Error::Resync);
             }
+            if method.starts_with("attachment.prepare.")
+                && matches!(error.code.as_str(), "queued" | "catch_up_running")
+            {
+                return Err(Error::Bus);
+            }
+            if matches!(method, "group.refresh" | "group.members")
+                && (error.code == "catch_up_running"
+                    || (error.code == "policy_rejected"
+                        && error.details.as_deref().and_then(|body| body["detail"].as_str())
+                            == Some("service subject missing from verified roster")))
+            {
+                return Err(Error::Bus);
+            }
             if method.starts_with("surface.")
                 && let Ok(reason) = serde_json::from_value(serde_json::json!(error.code))
             {

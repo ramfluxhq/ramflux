@@ -206,9 +206,7 @@ pub(crate) async fn group_self_anchor(bus: &mut impl AgentBus, group_id: &str) -
     Err(Error::IdentityLost)
 }
 
-/// Anchor of the author a group post replies to; this account's own anchor when it wrote the
-/// target. Looks only at the one `group.history` page before the post, so an older target is
-/// treated as no reply.
+/// Resolve a reply through at most ten 200-row pages, respecting the visible history floor.
 pub(crate) async fn group_reply_author(
     bus: &mut impl AgentBus,
     group_id: &str,
@@ -218,20 +216,15 @@ pub(crate) async fn group_reply_author(
     let Some(target) = post["reply_to"].as_str().filter(|id| !id.is_empty()) else {
         return Ok(None);
     };
-    let Some(log_seq) = post["log_seq"].as_u64() else { return Ok(None) };
-    let page = bus
-        .request(
-            "group.history",
-            json!({"group_id":group_id,"before_log_seq":log_seq,"limit":200}),
-            None,
-        )
-        .await?;
-    let posts = page["posts"].as_array().ok_or(Error::State)?;
-    let Some(row) = posts.iter().find(|row| row["post_id"] == target) else { return Ok(None) };
+    let Some(row) =
+        crate::group_history::find(bus, group_id, target, post["log_seq"].as_u64()).await?
+    else {
+        return Ok(None);
+    };
     if row["author"]["is_me"] == true {
         return Ok(Some(own_anchor.to_owned()));
     }
-    Ok(row["author"]["anchor"].as_str().filter(|a| !a.is_empty()).map(str::to_owned))
+    Ok(row["author"]["anchor"].as_str().filter(|id| !id.is_empty()).map(str::to_owned))
 }
 
 /// Bridge sender of a group post. The MLS post author carries a roster anchor and the AI flag

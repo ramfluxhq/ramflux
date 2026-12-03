@@ -57,6 +57,7 @@ pub(crate) mod session;
 mod store;
 mod sweep;
 mod tokens;
+pub(crate) mod transport_cause;
 mod unconfirmed;
 
 use std::cell::RefCell;

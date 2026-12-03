@@ -243,6 +243,28 @@ pub(super) fn own_anchor(parts: &Parts<'_>, group: &GroupRow) -> Result<String, 
     Ok(anchor)
 }
 
+/// Called inside the same projection that retires the refused sealed outbox.
+pub(super) fn refuse_outbox(
+    store: &Store,
+    group_id: &[u8; 32],
+    post_id: &[u8; 16],
+    reason: &str,
+) -> Result<Option<super::events::GroupEvent>, SdkError> {
+    let key = pending_key(group_id, post_id);
+    let Some(mutation) = store.read::<Mutation>(PENDING, &key)? else { return Ok(None) };
+    store.remove(PENDING, &key)?;
+    store.write(
+        RESULT,
+        group_id,
+        &Outcome { post_id: *post_id, reason: Some(reason.to_owned()) },
+    )?;
+    Ok(Some(body_event(
+        "mutation_refused",
+        group_id,
+        json!({"post_id":mutation.target,"operation_id":b64(post_id),"reason":reason}),
+    )))
+}
+
 pub(super) fn member_anchor(
     store: &Store,
     group: &GroupRow,

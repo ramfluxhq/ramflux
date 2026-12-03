@@ -435,7 +435,7 @@ async fn authorize_group_prepare(
     let engine = crate::mls::group::GroupEngine::new(&account.client, runtime);
     let admitted = engine.require_media_member(&id, now_ms).await;
     crate::mls::group::journal_events(&account.client, &engine.take_events())?;
-    admitted.map(|_| ())
+    admitted.map(|_| ()).map_err(crate::bus::dispatch::group::bus_error)
 }
 
 fn progress(row: &Row) -> Value {

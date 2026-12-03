@@ -2,8 +2,8 @@
 // Copyright (c) 2026 Span Brain
 
 //! Enrollment history over the generation-1 own-device history path. The job is finished when the
-//! gateway has durably accepted every history page for the target's inbox (the transfer row is
-//! done); an explicit target acknowledgement is a post-Demo-B design follow-up.
+//! receiver has acknowledged every durably applied or refused history page. Refusal counts
+//! remain visible through the history progress API and events.
 use crate::{GatewaySessionAccess, RamfluxClient, SdkError};
 use ramflux_storage::PairingOwnSyncJob;
 /// Whether the durable history transfer for an enrolled device has finished.
@@ -11,7 +11,8 @@ use ramflux_storage::PairingOwnSyncJob;
 pub(crate) enum PairingHistoryProgress {
     /// Pages remain; the transfer is durable and resumes after a restart.
     Pending,
-    /// The gateway durably accepted every page for the target.
+    /// The receiver durably settled every page for the target. Pages may still have been
+    /// refused or skipped: consumers read `history_incomplete` before calling it complete.
     Complete,
 }
 impl RamfluxClient {
@@ -91,7 +92,15 @@ impl RamfluxClient {
         self.stage_block_decisions_to(&target, crate::time::now_unix_timestamp())?;
         match self.generated_history_transfer_done(&target)? {
             Some(true) => Ok(PairingHistoryProgress::Complete),
-            Some(false) => Ok(PairingHistoryProgress::Pending),
+            Some(false) => match self.generated_history_transfer_failure(&target)? {
+                // A failed transfer never settles by polling: end the job visibly. The user
+                // restarts it with `device sync export`.
+                Some(reason) => Err(SdkError::GeneratedRefused {
+                    code: crate::error::GeneratedRefusalCode::Content,
+                    reason: format!("history transfer failed: {reason}"),
+                }),
+                None => Ok(PairingHistoryProgress::Pending),
+            },
             None => match self.stage_generated_history_transfer(&target) {
                 Ok(_) => Ok(PairingHistoryProgress::Pending),
                 // The sibling is not sync-admitted or its prekey is not published yet.
