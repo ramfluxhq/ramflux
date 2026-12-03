@@ -81,10 +81,7 @@ impl<E: EngineProvider> AgentHost<E> {
         {
             return Ok(());
         }
-        let text = post["body"]
-            .as_str()
-            .filter(|text| !text.is_empty())
-            .ok_or(Error::MalformedField("text"))?;
+        let text = post["body"].as_str().ok_or(Error::MalformedField("text"))?;
         if text.len() > crate::config::MAX_TEXT_BYTES {
             return Ok(());
         }
