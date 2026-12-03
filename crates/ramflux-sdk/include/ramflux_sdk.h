@@ -157,6 +157,59 @@ typedef int32_t RamfluxV2Status;
 #endif // __STDC_VERSION__ >= 202311L
 #endif // __cplusplus
 
+/*
+ Numeric native video admission results. Existing generic ABI codes retain their meanings.
+ */
+enum RamfluxV2VideoResult
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : int32_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+  /*
+   Operation admitted; take may report an empty queue.
+   */
+  RAMFLUX_V2_VIDEO_RESULT_ADMITTED = 0,
+  /*
+   Bounded send queue full; request an IDR next.
+   */
+  RAMFLUX_V2_VIDEO_RESULT_DROPPED = 32,
+  /*
+   A prediction frame requires parameter sets and an IDR first.
+   */
+  RAMFLUX_V2_VIDEO_RESULT_KEYFRAME_NEEDED = 33,
+  /*
+   Frame is closer than 25 ms to the last admitted input.
+   */
+  RAMFLUX_V2_VIDEO_RESULT_TOO_FAST = 34,
+  /*
+   Invalid AVCC, metadata, revision, or non-increasing identity/PTS.
+   */
+  RAMFLUX_V2_VIDEO_RESULT_INVALID_FRAME = 35,
+  /*
+   The owner has not enabled the requested video direction.
+   */
+  RAMFLUX_V2_VIDEO_RESULT_NOT_ENABLED = 36,
+  /*
+   The media handle has been retired or superseded.
+   */
+  RAMFLUX_V2_VIDEO_RESULT_HANDLE_CLOSED = 37,
+  /*
+   A short control transition is in progress; no frame was queued.
+   */
+  RAMFLUX_V2_VIDEO_RESULT_BUSY = 38,
+  /*
+   The AU exceeds the currently available media budget; request an IDR next.
+   */
+  RAMFLUX_V2_VIDEO_RESULT_BANDWIDTH_LIMITED = 39,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum RamfluxV2VideoResult RamfluxV2VideoResult;
+#else
+typedef int32_t RamfluxV2VideoResult;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
+
 struct RamfluxClient {
   uint8_t _private[0];
 };
@@ -584,7 +637,7 @@ int32_t ramflux_v2_client_resume(uint64_t handle);
 /*
  Copy one AVCC access unit into the live in-process engine.
  An IDR acknowledges the peer's current keyframe request.
- Returns 0, or 1 for a bad buffer, 12 when the account cannot use the engine.
+ Returns 0 on admission, 1 for a bad buffer, or a numeric `RamfluxV2VideoResult` refusal.
  */
 int32_t ramflux_v2_video_submit(uint64_t client,
                                 const uint8_t *account,

@@ -8,11 +8,14 @@ use super::media_gate::{GateReason, GateSnapshot, MediaStats};
 use super::pcm_bridge::{self, DRAIN_DEADLINE};
 use crate::bus::protocol::MediaOwnership;
 use crate::{SdkError, client::RamfluxClient};
-use ramflux_media::video::access_unit::{self, AccessUnit, MAX_AU_BYTES};
+use ramflux_media::video::access_unit::AccessUnit;
 use ramflux_webrtc::VoiceTransport;
+use ramflux_webrtc::video::{
+    EncoderStatus, FrameRefusal, VideoDirection, VideoFrame, VideoMetadata,
+};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
@@ -23,16 +26,6 @@ impl Drop for Reservation {
     fn drop(&mut self) {
         AUDIO_RESERVED.store(false, Ordering::Release);
     }
-}
-
-/// What [`RamfluxClient::take_in_process_video`] removed, or why it removed nothing.
-pub(crate) enum TakeOutcome {
-    /// No complete access unit is waiting.
-    Empty,
-    /// The next unit is larger than the caller's buffer. It stays queued.
-    TooLarge,
-    /// One complete access unit.
-    Unit(AccessUnit),
 }
 
 /// Non-secret result of opening the in-process session.
@@ -66,7 +59,7 @@ pub(crate) struct OwnedMedia {
     pub receipt: InProcessMediaReceipt,
     token: u64,
     binding: Binding,
-    running: Mutex<Running>,
+    running: Arc<Mutex<Running>>,
     journal: Mutex<Option<JournalMark>>,
     pump: Mutex<Option<Pump>>,
 }
@@ -90,6 +83,7 @@ struct Running {
     last: InProcessMediaStatus,
     transport: Option<VoiceTransport>,
     replacement_audio: Option<bool>,
+    video_direction: VideoDirection,
 }
 
 struct Pump {
@@ -177,17 +171,22 @@ impl OwnedMedia {
                 callee: call.callee.clone(),
                 generation: call.gateway_generation.clone(),
             },
-            running: Mutex::new(Running {
+            running: Arc::new(Mutex::new(Running {
                 gate,
                 host: HostAudio::default(),
                 last: status,
                 transport: None,
                 replacement_audio: None,
-            }),
+                video_direction: VideoDirection::default(),
+            })),
             journal: Mutex::new(None),
             pump: Mutex::new(None),
             receipt,
         })
+    }
+
+    pub(crate) fn video_handle(&self) -> NativeVideoHandle {
+        NativeVideoHandle { running: Arc::clone(&self.running) }
     }
 
     pub(crate) fn update_host(&self, change: impl FnOnce(&mut HostAudio)) {
@@ -270,6 +269,10 @@ impl OwnedMedia {
         }
         running.gate.audio_active = false;
         running.gate.reason = Some(GateReason::ResyncRequired);
+        running.video_direction = VideoDirection::default();
+        if let Some(transport) = &running.transport {
+            let _ = transport.configure_video(VideoDirection::default());
+        }
     }
 
     pub(crate) fn rotate_io(&self) {
@@ -313,6 +316,7 @@ impl OwnedMedia {
         if let Some(transport) = &running.transport {
             let _ = transport.configure_video(ramflux_webrtc::video::VideoDirection::default());
         }
+        running.video_direction = VideoDirection::default();
         running.transport = None;
         running.replacement_audio = None;
         running.gate.reason = Some(reason);
@@ -351,52 +355,6 @@ impl OwnedMedia {
         let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
         Self::refresh_stats(&mut running);
         running.last.clone()
-    }
-
-    fn submit_video(&self, au: &AccessUnit) -> Result<(), SdkError> {
-        let transport = self.video_transport()?;
-        let frame = ramflux_webrtc::video::VideoFrame {
-            metadata: ramflux_webrtc::video::VideoMetadata {
-                frame_id: au.frame_id,
-                pts_us: au.pts_us,
-                track_revision: au.track_revision,
-                config_revision: au.config_revision,
-                rotation: u16::from(au.rotation),
-                flags: u16::from(au.idr) | (u16::from(au.config) << 1),
-            },
-            avcc: zeroize::Zeroizing::new(au.data.clone()),
-        };
-        transport.submit_video(frame).map_err(super::voice_link::map_error)
-    }
-
-    fn video_transport(&self) -> Result<VoiceTransport, SdkError> {
-        let running = self.running.lock().map_err(|_| unavailable())?;
-        if running.gate.retired
-            || !matches!(running.gate.reason, None | Some(GateReason::AudioInactive))
-        {
-            return Err(unavailable());
-        }
-        running.transport.clone().ok_or_else(unavailable)
-    }
-
-    fn take_video(&self, capacity: usize) -> Result<TakeOutcome, SdkError> {
-        match self.video_transport()?.take_video(capacity) {
-            Ok(None) => Ok(TakeOutcome::Empty),
-            Err(ramflux_webrtc::Error::Rejected("video buffer too small")) => {
-                Ok(TakeOutcome::TooLarge)
-            }
-            Err(error) => Err(super::voice_link::map_error(error)),
-            Ok(Some(frame)) => Ok(TakeOutcome::Unit(AccessUnit {
-                frame_id: frame.metadata.frame_id,
-                pts_us: frame.metadata.pts_us,
-                idr: frame.metadata.flags & 1 != 0,
-                config: frame.metadata.flags & 2 != 0,
-                rotation: u8::try_from(frame.metadata.rotation).map_err(|_| unavailable())?,
-                track_revision: frame.metadata.track_revision,
-                config_revision: frame.metadata.config_revision,
-                data: frame.avcc.to_vec(),
-            })),
-        }
     }
 }
 
@@ -559,54 +517,6 @@ impl RamfluxClient {
     /// The call has no owned session, or the media gate cannot be read.
     pub fn in_process_media_status(&self, call_id: &str) -> Result<InProcessMediaStatus, SdkError> {
         self.reconcile_in_process_media()?;
-        let owned = self
-            .in_process_media
-            .as_ref()
-            .filter(|owned| owned.receipt.call_id == call_id)
-            .ok_or_else(unavailable)?;
-        Ok(owned.snapshot())
-    }
-
-    /// Send a bounded encoded AU through the call's authenticated video track.
-    ///
-    /// # Errors
-    /// The unit fails AVCC checks, or the call has no owned session.
-    pub fn submit_in_process_video(
-        &mut self,
-        call_id: &str,
-        au: &AccessUnit,
-    ) -> Result<InProcessMediaStatus, SdkError> {
-        if au.rotation >= 4 || au.data.len() > MAX_AU_BYTES {
-            return Err(SdkError::LocalBus("voice call: video frame refused".into()));
-        }
-        access_unit::validate_avcc(&au.data)
-            .map_err(|_| SdkError::LocalBus("voice call: video frame refused".into()))?;
-        let owned = self
-            .in_process_media
-            .as_ref()
-            .filter(|owned| owned.receipt.call_id == call_id)
-            .ok_or_else(unavailable)?;
-        owned.submit_video(au)?;
-        Ok(owned.snapshot())
-    }
-
-    pub(crate) fn take_in_process_video(
-        &mut self,
-        call_id: &str,
-        capacity: usize,
-    ) -> Result<TakeOutcome, SdkError> {
-        let owned = self
-            .in_process_media
-            .as_ref()
-            .filter(|owned| owned.receipt.call_id == call_id)
-            .ok_or_else(unavailable)?;
-        owned.take_video(capacity)
-    }
-
-    pub(crate) fn cached_video_status(
-        &self,
-        call_id: &str,
-    ) -> Result<InProcessMediaStatus, SdkError> {
         let owned = self
             .in_process_media
             .as_ref()
@@ -811,14 +721,14 @@ impl RamfluxClient {
             running.last.receipt.resolution_generation.clone_from(generation);
         }
         owned.sync_pcm(&running);
-        Self::sync_video(&running, call, reason.is_none());
+        Self::sync_video(&mut running, call, reason.is_none());
     }
 
-    fn sync_video(running: &Running, call: &super::state::LiveCall, authorized: bool) {
+    fn sync_video(running: &mut Running, call: &super::state::LiveCall, authorized: bool) {
         if let Some(transport) = &running.transport {
             let allowed = authorized && !running.gate.retired;
             let video = &call.row.video;
-            let _ = transport.configure_video(ramflux_webrtc::video::VideoDirection {
+            let direction = VideoDirection {
                 send_enabled: allowed
                     && video.negotiated.is_enabled()
                     && video.local_enabled.is_enabled()
@@ -830,7 +740,9 @@ impl RamfluxClient {
                 local_revision: video.local_revision,
                 peer_revision: video.peer_revision,
                 max_rung: video.max_rung,
-            });
+            };
+            running.video_direction = direction;
+            let _ = transport.configure_video(direction);
         }
     }
 
@@ -845,5 +757,70 @@ impl RamfluxClient {
         if installed && let Some(active) = running.replacement_audio.take() {
             running.gate.audio_active = active;
         }
+    }
+}
+
+/// A client-owned view of the owner's actual gate and existing two-frame queues.
+#[derive(Clone)]
+pub(crate) struct NativeVideoHandle {
+    running: Arc<Mutex<Running>>,
+}
+
+impl NativeVideoHandle {
+    fn gate(&self) -> Result<MutexGuard<'_, Running>, FrameRefusal> {
+        let state = self.running.try_lock().map_err(|_| FrameRefusal::Busy)?;
+        if state.gate.retired {
+            return Err(FrameRefusal::HandleClosed);
+        }
+        if !matches!(state.gate.reason, None | Some(GateReason::AudioInactive)) {
+            return Err(FrameRefusal::NotEnabled);
+        }
+        Ok(state)
+    }
+
+    pub(crate) fn submit(&self, unit: AccessUnit) -> Result<(), FrameRefusal> {
+        let state = self.gate()?;
+        if !state.video_direction.send_enabled {
+            return Err(FrameRefusal::NotEnabled);
+        }
+        let transport = state.transport.as_ref().ok_or(FrameRefusal::NotEnabled)?;
+        let frame = VideoFrame {
+            metadata: VideoMetadata {
+                frame_id: unit.frame_id,
+                pts_us: unit.pts_us,
+                track_revision: unit.track_revision,
+                config_revision: unit.config_revision,
+                rotation: u16::from(unit.rotation),
+                flags: u16::from(unit.idr) | (u16::from(unit.config) << 1),
+            },
+            avcc: zeroize::Zeroizing::new(unit.data),
+        };
+        transport.submit_video(frame).map_err(|error| FrameRefusal::from_error(&error))
+    }
+
+    pub(crate) fn take(&self, capacity: usize) -> Result<Option<VideoFrame>, FrameRefusal> {
+        let state = self.gate()?;
+        if !state.video_direction.receive_enabled {
+            return Err(FrameRefusal::NotEnabled);
+        }
+        state
+            .transport
+            .as_ref()
+            .ok_or(FrameRefusal::NotEnabled)?
+            .take_video(capacity)
+            .map_err(|error| FrameRefusal::from_error(&error))
+    }
+
+    pub(crate) fn status(&self) -> Result<EncoderStatus, FrameRefusal> {
+        let state = self.gate()?;
+        if !state.video_direction.send_enabled && !state.video_direction.receive_enabled {
+            return Err(FrameRefusal::NotEnabled);
+        }
+        state
+            .transport
+            .as_ref()
+            .ok_or(FrameRefusal::NotEnabled)?
+            .video_status()
+            .map_err(|error| FrameRefusal::from_error(&error))
     }
 }

@@ -213,10 +213,9 @@ fn audio_route(account: &mut LocalBusAccountState, body: &RouteBody) -> Result<V
 
 fn close(account: &mut LocalBusAccountState, token: u64) -> Result<Value, SdkError> {
     let call_id = owned_by_token(account, token)?.receipt.call_id.clone();
-    let drained = match apply(account, MediaCommand::Close { call_id: call_id.clone() })? {
-        MediaResult::Status(status) => status.drained,
-        MediaResult::Taken(_) => return Err(invalid("media reply mismatch")),
-    };
+    let MediaResult::Status(status) =
+        apply(account, MediaCommand::Close { call_id: call_id.clone() })?;
+    let drained = status.drained;
     finish(account, token, &call_id)?;
     if !drained {
         return Err(invalid("media drain pending"));

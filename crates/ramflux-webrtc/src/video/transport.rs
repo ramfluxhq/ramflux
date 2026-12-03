@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Span Brain
 
 //! Encoded video on the existing RTC payloader/packetizer and raw local track.
-use super::{VideoFoundation, VideoFrame};
+use super::{FrameRefusal, VideoFoundation, VideoFrame};
 use crate::Error;
 use bytes::Bytes;
 use rtc::rtp::{self, packetizer::Packetizer};
@@ -22,7 +22,8 @@ use webrtc::media_stream::track_remote::TrackRemote;
 use webrtc::rtp_transceiver::RtpSender;
 
 const FRAME_MIN_US: u64 = 25_000;
-const FRAME_MAX_US: u64 = 80_000;
+// Three nominal 15 fps intervals without input request decoder recovery, never off/on.
+const KEYFRAME_GAP_US: u64 = 200_000;
 static KEYFRAME_REQUEST: AtomicU32 = AtomicU32::new(0);
 const JOB_LIFETIME: Duration = Duration::from_millis(100);
 const VIDEO_PAYLOAD: u8 = 102;
@@ -55,7 +56,6 @@ pub struct EncoderStatus {
 pub(super) struct Controls {
     pub direction: VideoDirection,
     last_input: Option<(u64, u64)>,
-    starting: bool,
     need_idr: bool,
     request: u32,
     ack: u32,
@@ -114,7 +114,6 @@ impl VideoTransport {
         let controls = Arc::new(Mutex::new(Controls {
             direction: VideoDirection::default(),
             last_input: None,
-            starting: true,
             need_idr: true,
             request: 0,
             ack: 0,
@@ -166,12 +165,6 @@ impl VideoTransport {
             if !direction.receive_enabled {
                 self.foundation.release_receiver()?;
             }
-            if direction.send_enabled
-                && (!state.direction.send_enabled
-                    || direction.local_revision != state.direction.local_revision)
-            {
-                state.starting = true;
-            }
             if sender_changed && direction.send_enabled {
                 state.request_idr();
             }
@@ -183,71 +176,77 @@ impl VideoTransport {
     }
 
     pub(crate) fn submit(&self, frame: VideoFrame) -> Result<(), Error> {
-        let mut state = lock(&self.controls)?;
+        super::profile::normalize(&frame).map_err(|_| FrameRefusal::InvalidFrame.error())?;
+        let mut state = self.controls.try_lock().map_err(|_| FrameRefusal::Busy.error())?;
         let direction = state.direction;
-        if state.closed
-            || !direction.send_enabled
-            || frame.metadata.track_revision != direction.local_revision
-        {
-            return Err(rejected());
+        if state.closed {
+            return Err(FrameRefusal::HandleClosed.error());
         }
-        let idr = frame.metadata.flags & 3 == 3;
+        if !direction.send_enabled {
+            return Err(FrameRefusal::NotEnabled.error());
+        }
+        if frame.metadata.track_revision != direction.local_revision {
+            return Err(FrameRefusal::InvalidFrame.error());
+        }
         check_cadence(&mut state, &frame)?;
-        state.last_input = Some((frame.metadata.frame_id, frame.metadata.pts_us));
+        let idr = frame.metadata.flags & 3 == 3;
         if state.need_idr && !idr {
-            return Err(Error::rejected("video needs SPS/PPS and IDR"));
+            return Err(FrameRefusal::KeyframeNeeded.error());
         }
-        let permit = self.jobs.try_reserve().map_err(|_| {
+        let permit = self.jobs.try_reserve().map_err(|error| {
             state.request_idr();
-            rejected()
+            match error {
+                mpsc::error::TrySendError::Full(()) => FrameRefusal::Dropped.error(),
+                mpsc::error::TrySendError::Closed(()) => FrameRefusal::HandleClosed.error(),
+            }
         })?;
         let target = self.target_bps(direction.max_rung);
-        if target == 0 {
-            state.request_idr();
-            return Err(Error::rejected("video held for voice bandwidth"));
-        }
         credit(&mut state, target);
-        // Conservative EBSP/metadata upper bound: admission never needs AEAD or a sealed copy.
         let length = frame.avcc.len().saturating_mul(3) / 2 + 512;
-        let charge = u64::try_from(length).map_err(|_| rejected())?;
-        if charge > state.tokens {
+        let charge = u64::try_from(length).map_err(|_| FrameRefusal::InvalidFrame.error())?;
+        if target == 0 || charge > state.tokens {
             state.request_idr();
-            return Err(Error::rejected("video encoder exceeds target bitrate"));
+            return Err(FrameRefusal::BandwidthLimited.error());
         }
+        let generation = self.foundation.generation()?;
         state.tokens -= charge;
+        let input = (frame.metadata.frame_id, frame.metadata.pts_us);
         let job = Job {
             revision: direction.local_revision,
             pts_us: frame.metadata.pts_us,
             idr,
             request: state.request,
             admitted: Instant::now(),
-            generation: self.foundation.generation()?,
+            generation,
             reserved_bytes: charge,
             frame,
         };
         permit.send(job);
+        state.last_input = Some(input);
         if idr {
             state.need_idr = false;
-            state.starting = false;
         }
         Ok(())
     }
 
     pub(crate) fn take(&self, capacity: usize) -> Result<Option<VideoFrame>, Error> {
-        let state = lock(&self.controls)?;
-        if state.closed || !state.direction.receive_enabled {
-            return Ok(None);
+        let state = self.controls.try_lock().map_err(|_| FrameRefusal::Busy.error())?;
+        if state.closed {
+            return Err(FrameRefusal::HandleClosed.error());
+        }
+        if !state.direction.receive_enabled {
+            return Err(FrameRefusal::NotEnabled.error());
         }
         self.foundation.take_for_revision(capacity, state.direction.peer_revision)
     }
 
     pub(crate) fn status(&self) -> Result<EncoderStatus, Error> {
-        let state = lock(&self.controls)?;
+        let state = self.controls.try_lock().map_err(|_| FrameRefusal::Busy.error())?;
+        if state.closed {
+            return Err(FrameRefusal::HandleClosed.error());
+        }
         Ok(EncoderStatus {
-            target_bps: if state.direction.send_enabled
-                && !state.closed
-                && self.foundation.status()?.available
-            {
+            target_bps: if state.direction.send_enabled && self.foundation.try_available()? {
                 self.target_bps(state.direction.max_rung)
             } else {
                 0
@@ -293,15 +292,20 @@ impl Drop for VideoTransport {
 
 fn check_cadence(state: &mut Controls, frame: &VideoFrame) -> Result<(), Error> {
     if let Some((previous_id, previous_pts)) = state.last_input {
-        let delta = frame.metadata.pts_us.checked_sub(previous_pts).ok_or_else(rejected)?;
-        if frame.metadata.frame_id <= previous_id || delta < FRAME_MIN_US {
-            return Err(rejected());
+        let delta = frame
+            .metadata
+            .pts_us
+            .checked_sub(previous_pts)
+            .ok_or_else(|| FrameRefusal::InvalidFrame.error())?;
+        if frame.metadata.frame_id <= previous_id || delta == 0 {
+            return Err(FrameRefusal::InvalidFrame.error());
         }
-        if delta > FRAME_MAX_US && !state.starting {
+        if delta < FRAME_MIN_US {
             state.request_idr();
-            return Err(Error::rejected(
-                "video cadence exceeds 80 ms; restart the video track after a pause",
-            ));
+            return Err(FrameRefusal::TooFast.error());
+        }
+        if delta >= KEYFRAME_GAP_US {
+            state.request_idr();
         }
     }
     Ok(())

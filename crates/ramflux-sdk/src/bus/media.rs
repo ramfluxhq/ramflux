@@ -6,8 +6,9 @@
 use super::actor::{AccountActor, PrivateCommand};
 use crate::SdkError;
 use crate::client::call::InProcessMediaStatus;
-use crate::client::call::media_owner::TakeOutcome;
+use crate::client::call::media_owner::NativeVideoHandle;
 use ramflux_media::video::access_unit::AccessUnit;
+use ramflux_webrtc::video::{EncoderStatus, FrameRefusal, VideoFrame};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
@@ -15,16 +16,12 @@ use tokio::sync::oneshot;
 pub(crate) enum MediaCommand {
     Open { call_id: String, expected_seq: u64 },
     Status { call_id: String },
-    VideoStatus { call_id: String },
     AudioActive { call_id: String, active: bool },
     Close { call_id: String },
-    SubmitVideo { call_id: String, au: Box<AccessUnit> },
-    TakeVideo { call_id: String, capacity: usize },
 }
 
 pub(crate) enum MediaResult {
     Status(Box<InProcessMediaStatus>),
-    Taken(TakeOutcome),
 }
 
 /// Trusted host-side control of the engine in this process; adapters see PCM only.
@@ -32,6 +29,7 @@ pub(crate) enum MediaResult {
 #[derive(Clone, Default)]
 pub struct InProcessMediaControl {
     actors: Arc<Mutex<BTreeMap<String, AccountActor>>>,
+    video: Arc<Mutex<BTreeMap<String, (String, NativeVideoHandle)>>>,
 }
 
 impl InProcessMediaControl {
@@ -69,18 +67,6 @@ impl InProcessMediaControl {
         self.status_request(account, MediaCommand::Status { call_id: call_id.to_owned() }).await
     }
 
-    /// Cached authority snapshot for high frequency native video polling.
-    /// # Errors
-    /// Returns the owning writer's typed refusal.
-    pub async fn video_status(
-        &self,
-        account: &str,
-        call_id: &str,
-    ) -> Result<InProcessMediaStatus, SdkError> {
-        self.status_request(account, MediaCommand::VideoStatus { call_id: call_id.to_owned() })
-            .await
-    }
-
     /// Report audio readiness. A host report cannot open an SDK authority gate.
     /// # Errors
     /// Returns the owning writer's typed refusal.
@@ -108,47 +94,46 @@ impl InProcessMediaControl {
         self.status_request(account, MediaCommand::Close { call_id: call_id.to_owned() }).await
     }
 
-    /// Copy one encoded access unit onto the live in-process video track.
-    ///
-    /// # Errors
-    /// Returns the owning writer's typed refusal. A unit that is not queued is refused.
-    pub async fn submit_video(
-        &self,
-        account: &str,
-        call_id: &str,
-        au: AccessUnit,
-    ) -> Result<InProcessMediaStatus, SdkError> {
-        self.status_request(
-            account,
-            MediaCommand::SubmitVideo { call_id: call_id.to_owned(), au: Box::new(au) },
-        )
-        .await
+    pub(crate) fn publish_video(&self, account: &str, call: &str, handle: NativeVideoHandle) {
+        self.video
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(account.to_owned(), (call.to_owned(), handle));
     }
 
-    /// Copy one complete access unit out when it fits in `capacity`.
-    /// `Ok(None)` means the queue is empty. A unit larger than `capacity` stays queued.
-    ///
-    /// # Errors
-    /// Returns the owning writer's typed refusal, including a unit that does not fit.
-    pub async fn take_video(
+    fn video_handle(&self, account: &str, call: &str) -> Result<NativeVideoHandle, FrameRefusal> {
+        let slots = self.video.try_lock().map_err(|_| FrameRefusal::Busy)?;
+        let (id, handle) = slots.get(account).ok_or(FrameRefusal::NotEnabled)?;
+        if id != call {
+            return Err(FrameRefusal::HandleClosed);
+        }
+        Ok(handle.clone())
+    }
+
+    pub(crate) fn submit_video(
         &self,
         account: &str,
-        call_id: &str,
+        call: &str,
+        unit: AccessUnit,
+    ) -> Result<(), FrameRefusal> {
+        self.video_handle(account, call)?.submit(unit)
+    }
+
+    pub(crate) fn take_video(
+        &self,
+        account: &str,
+        call: &str,
         capacity: usize,
-    ) -> Result<Option<AccessUnit>, SdkError> {
-        match self
-            .request(account, MediaCommand::TakeVideo { call_id: call_id.to_owned(), capacity })
-            .await?
-        {
-            MediaResult::Taken(TakeOutcome::Empty) => Ok(None),
-            MediaResult::Taken(TakeOutcome::Unit(unit)) => Ok(Some(unit)),
-            MediaResult::Taken(TakeOutcome::TooLarge) => {
-                Err(SdkError::LocalBus("voice call: video frame does not fit".into()))
-            }
-            MediaResult::Status(_) => {
-                Err(SdkError::LocalBus("voice call: media reply mismatch".into()))
-            }
-        }
+    ) -> Result<Option<VideoFrame>, FrameRefusal> {
+        self.video_handle(account, call)?.take(capacity)
+    }
+
+    pub(crate) fn video_status(
+        &self,
+        account: &str,
+        call: &str,
+    ) -> Result<EncoderStatus, FrameRefusal> {
+        self.video_handle(account, call)?.status()
     }
 
     async fn status_request(
@@ -156,12 +141,8 @@ impl InProcessMediaControl {
         account: &str,
         command: MediaCommand,
     ) -> Result<InProcessMediaStatus, SdkError> {
-        match self.request(account, command).await? {
-            MediaResult::Status(status) => Ok(*status),
-            MediaResult::Taken(_) => {
-                Err(SdkError::LocalBus("voice call: media reply mismatch".into()))
-            }
-        }
+        let MediaResult::Status(status) = self.request(account, command).await?;
+        Ok(*status)
     }
 
     async fn request(&self, account: &str, command: MediaCommand) -> Result<MediaResult, SdkError> {
@@ -185,21 +166,22 @@ pub(super) fn apply(
     account: &mut super::state::LocalBusAccountState,
     command: MediaCommand,
 ) -> Result<MediaResult, SdkError> {
-    if !matches!(
-        command,
-        MediaCommand::SubmitVideo { .. }
-            | MediaCommand::TakeVideo { .. }
-            | MediaCommand::VideoStatus { .. }
-    ) {
-        reconcile(account);
-    }
+    reconcile(account);
     let client = &mut account.client;
     match command {
-        MediaCommand::Open { call_id, expected_seq } => client
-            .start_in_process_media(&call_id, expected_seq)
-            .map(|status| MediaResult::Status(Box::new(status))),
-        MediaCommand::VideoStatus { call_id } => {
-            client.cached_video_status(&call_id).map(|status| MediaResult::Status(Box::new(status)))
+        MediaCommand::Open { call_id, expected_seq } => {
+            let id = client.active_account()?;
+            let status = client.start_in_process_media(&call_id, expected_seq)?;
+            if let Some(control) = account
+                .native_setup
+                .as_ref()
+                .and_then(super::protocol::LocalBusConfig::media_control)
+                && let Some(id) = id
+                && let Some(owned) = client.in_process_media.as_ref()
+            {
+                control.publish_video(&id, &call_id, owned.video_handle());
+            }
+            Ok(MediaResult::Status(Box::new(status)))
         }
         MediaCommand::Status { call_id } => client
             .in_process_media_status(&call_id)
@@ -210,12 +192,6 @@ pub(super) fn apply(
         MediaCommand::Close { call_id } => client
             .close_in_process_media(&call_id)
             .map(|status| MediaResult::Status(Box::new(status))),
-        MediaCommand::SubmitVideo { call_id, au } => client
-            .submit_in_process_video(&call_id, &au)
-            .map(|status| MediaResult::Status(Box::new(status))),
-        MediaCommand::TakeVideo { call_id, capacity } => {
-            client.take_in_process_video(&call_id, capacity).map(MediaResult::Taken)
-        }
     }
 }
 

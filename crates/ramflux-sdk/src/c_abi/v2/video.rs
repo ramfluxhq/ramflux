@@ -8,6 +8,7 @@ use super::super::{CAbiError, RamfluxErrorCode};
 use super::exports;
 use crate::bus::media::InProcessMediaControl;
 use ramflux_media::video::access_unit::{self, AccessUnit, MAX_AU_BYTES};
+use ramflux_webrtc::video::{FrameRefusal, VideoFrame};
 
 /// IDR (key) access unit.
 pub const RAMFLUX_V2_VIDEO_FLAG_IDR: u16 = 1;
@@ -52,20 +53,45 @@ fn invalid(message: &str) -> CAbiError {
     CAbiError::new(RamfluxErrorCode::InvalidArgument, message)
 }
 
-fn drive<T: Send>(future: impl std::future::Future<Output = T> + Send) -> Result<T, CAbiError> {
-    static RUNTIME: std::sync::OnceLock<Result<tokio::runtime::Runtime, std::io::Error>> =
-        std::sync::OnceLock::new();
-    let runtime = RUNTIME.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_time()
-            .thread_name("ramflux-video-abi")
-            .build()
-    });
-    let runtime = runtime
-        .as_ref()
-        .map_err(|_| CAbiError::new(RamfluxErrorCode::Internal, "video runtime"))?;
-    Ok(runtime.block_on(future))
+/// Numeric native video admission results. Existing generic ABI codes retain their meanings.
+#[repr(i32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RamfluxV2VideoResult {
+    /// Operation admitted; take may report an empty queue.
+    Admitted = 0,
+    /// Bounded send queue full; request an IDR next.
+    Dropped = 32,
+    /// A prediction frame requires parameter sets and an IDR first.
+    KeyframeNeeded = 33,
+    /// Frame is closer than 25 ms to the last admitted input.
+    TooFast = 34,
+    /// Invalid AVCC, metadata, revision, or non-increasing identity/PTS.
+    InvalidFrame = 35,
+    /// The owner has not enabled the requested video direction.
+    NotEnabled = 36,
+    /// The media handle has been retired or superseded.
+    HandleClosed = 37,
+    /// A short control transition is in progress; no frame was queued.
+    Busy = 38,
+    /// The AU exceeds the currently available media budget; request an IDR next.
+    BandwidthLimited = 39,
+}
+
+fn refused(reason: FrameRefusal) -> CAbiError {
+    let status = match reason {
+        FrameRefusal::Dropped => RamfluxV2VideoResult::Dropped,
+        FrameRefusal::KeyframeNeeded => RamfluxV2VideoResult::KeyframeNeeded,
+        FrameRefusal::TooFast => RamfluxV2VideoResult::TooFast,
+        FrameRefusal::InvalidFrame => RamfluxV2VideoResult::InvalidFrame,
+        FrameRefusal::NotEnabled => RamfluxV2VideoResult::NotEnabled,
+        FrameRefusal::HandleClosed => RamfluxV2VideoResult::HandleClosed,
+        FrameRefusal::Busy => RamfluxV2VideoResult::Busy,
+        FrameRefusal::BandwidthLimited => RamfluxV2VideoResult::BandwidthLimited,
+        FrameRefusal::BufferTooSmall => return invalid("access unit"),
+    };
+    let mut error = invalid("video admission");
+    error.status = Some(status as i32);
+    error
 }
 
 fn readable<T>(ptr: *const T) -> bool {
@@ -78,7 +104,7 @@ fn writable<T>(ptr: *mut T) -> bool {
 
 fn control(handle: u64) -> Result<InProcessMediaControl, CAbiError> {
     let client = exports::client(handle)?;
-    client.media.clone().ok_or_else(|| invalid("media"))
+    client.media.clone().ok_or_else(|| refused(FrameRefusal::NotEnabled))
 }
 
 fn text(ptr: *const u8, len: usize) -> Result<String, CAbiError> {
@@ -105,7 +131,7 @@ fn read_frame(frame: *const RamfluxV2VideoFrame) -> Result<RamfluxV2VideoFrame, 
         return Err(invalid("frame"));
     }
     if frame.rotation > 3 || frame.flags & !KNOWN_FLAGS != 0 || frame.reserved != 0 {
-        return Err(invalid("frame"));
+        return Err(refused(FrameRefusal::InvalidFrame));
     }
     Ok(frame)
 }
@@ -185,22 +211,22 @@ fn unit_from_frame(frame: RamfluxV2VideoFrame, data: Vec<u8>) -> Result<AccessUn
     })
 }
 
-fn frame_from_unit(unit: &AccessUnit) -> RamfluxV2VideoFrame {
+fn frame_from_unit(unit: &VideoFrame) -> RamfluxV2VideoFrame {
     let mut flags = 0;
-    if unit.idr {
+    if unit.metadata.flags & 1 != 0 {
         flags |= RAMFLUX_V2_VIDEO_FLAG_IDR;
     }
-    if unit.config {
+    if unit.metadata.flags & 2 != 0 {
         flags |= RAMFLUX_V2_VIDEO_FLAG_CONFIG;
     }
     RamfluxV2VideoFrame {
         struct_size: u32::try_from(std::mem::size_of::<RamfluxV2VideoFrame>()).unwrap_or(0),
         version: RAMFLUX_V2_VIDEO_FRAME_VERSION,
-        frame_id: unit.frame_id,
-        pts_us: unit.pts_us,
-        track_revision: unit.track_revision,
-        config_revision: unit.config_revision,
-        rotation: u16::from(unit.rotation),
+        frame_id: unit.metadata.frame_id,
+        pts_us: unit.metadata.pts_us,
+        track_revision: unit.metadata.track_revision,
+        config_revision: unit.metadata.config_revision,
+        rotation: unit.metadata.rotation,
         flags,
         reserved: 0,
     }
@@ -208,7 +234,7 @@ fn frame_from_unit(unit: &AccessUnit) -> RamfluxV2VideoFrame {
 
 /// Copy one AVCC access unit into the live in-process engine.
 /// An IDR acknowledges the peer's current keyframe request.
-/// Returns 0, or 1 for a bad buffer, 12 when the account cannot use the engine.
+/// Returns 0 on admission, 1 for a bad buffer, or a numeric `RamfluxV2VideoResult` refusal.
 #[allow(
     clippy::too_many_arguments,
     reason = "the C frame export copies one access unit across separate host buffers"
@@ -231,10 +257,9 @@ pub extern "C" fn ramflux_v2_video_submit(
         let frame = read_frame(frame)?;
         let data = copy_in(au, au_len)?;
         let unit = unit_from_frame(frame, data)?;
-        access_unit::validate_avcc(&unit.data).map_err(|_| invalid("access unit"))?;
+        access_unit::validate_avcc(&unit.data).map_err(|_| refused(FrameRefusal::InvalidFrame))?;
         let media = control(client)?;
-        drive(media.submit_video(&account, &call_id, unit))?
-            .map_err(|error| super::super::map_sdk_error(&error))?;
+        media.submit_video(&account, &call_id, unit).map_err(refused)?;
         Ok(())
     })
 }
@@ -276,14 +301,13 @@ pub extern "C" fn ramflux_v2_video_take(
             return Err(invalid("access unit"));
         }
         let media = control(client)?;
-        let taken = drive(media.take_video(&account, &call_id, capacity))?
-            .map_err(|error| super::super::map_sdk_error(&error))?;
+        let taken = media.take_video(&account, &call_id, capacity).map_err(refused)?;
         match taken {
             None => Ok(()),
             Some(unit) => {
-                copy_out(au, capacity, &unit.data)?;
+                copy_out(au, capacity, &unit.avcc)?;
                 write_frame(frame, frame_from_unit(&unit))?;
-                write_usize(written, unit.data.len())
+                write_usize(written, unit.avcc.len())
             }
         }
     })
@@ -307,16 +331,15 @@ pub extern "C" fn ramflux_v2_video_status(
             return Err(invalid("status"));
         }
         let media = control(client)?;
-        let status = drive(media.video_status(&account, &call_id))?
-            .map_err(|error| super::super::map_sdk_error(&error))?;
+        let status = media.video_status(&account, &call_id).map_err(refused)?;
         write_status(
             out,
             RamfluxV2VideoStatus {
                 struct_size: u32::try_from(std::mem::size_of::<RamfluxV2VideoStatus>())
                     .unwrap_or(0),
-                video_target_bps: status.stats.video_target_bps,
-                keyframe_request_revision: status.stats.keyframe_request_revision,
-                keyframe_ack_revision: status.stats.keyframe_ack_revision,
+                video_target_bps: status.target_bps,
+                keyframe_request_revision: status.request_revision,
+                keyframe_ack_revision: status.ack_revision,
             },
         )
     })

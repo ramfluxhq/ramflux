@@ -241,9 +241,9 @@ impl VideoFoundation {
     /// # Errors
     /// Poisoned or closed video owner.
     pub(crate) fn generation(&self) -> Result<u64, Error> {
-        let state = self.shared.lock().map_err(|_| profile::reject())?;
+        let state = self.shared.try_lock().map_err(|_| super::FrameRefusal::Busy.error())?;
         if state.closed {
-            return Err(profile::reject());
+            return Err(super::FrameRefusal::HandleClosed.error());
         }
         Ok(state.generation)
     }
@@ -338,7 +338,7 @@ impl VideoFoundation {
         capacity: usize,
         revision: Option<u32>,
     ) -> Result<Option<VideoFrame>, Error> {
-        let mut guard = self.shared.lock().map_err(|_| profile::reject())?;
+        let mut guard = self.shared.try_lock().map_err(|_| super::FrameRefusal::Busy.error())?;
         guard.service(Instant::now());
         if let Some(revision) = revision {
             while guard
@@ -405,6 +405,11 @@ impl VideoFoundation {
     #[must_use]
     pub const fn fixed_slot_bytes() -> usize {
         BoundedH264::slot_bytes()
+    }
+
+    pub(super) fn try_available(&self) -> Result<bool, Error> {
+        let state = self.shared.try_lock().map_err(|_| super::FrameRefusal::Busy.error())?;
+        Ok(!state.closed)
     }
 
     /// Reads counters and key exhaustion without exposing material.
