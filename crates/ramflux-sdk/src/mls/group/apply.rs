@@ -612,7 +612,7 @@ fn project_commit(
     Ok(())
 }
 
-fn service_event(
+pub(super) fn service_event(
     parts: &Parts<'_>,
     group: &GroupRow,
     entry: &ramflux_crypto::large_group::LogView,
@@ -1079,26 +1079,7 @@ fn apply_state(
         }
         Some("settings") => {
             require_state_admin(parts, group, sender_leaf)?;
-            let name = value.get("name").and_then(Value::as_str);
-            let approval = value.get("approval").and_then(Value::as_bool);
-            if let Some(name) = name {
-                name.clone_into(&mut group.name);
-            }
-            if let Some(approval) = approval {
-                group.approval = approval;
-            }
-            let roster = parts.store.roster(&group.group_id)?;
-            let author = roster
-                .iter()
-                .find(|row| row.leaf == Some(sender_leaf))
-                .ok_or_else(|| fail("policy_rejected", "settings service author"))?;
-            let by = presentation::member(author, group);
-            service_event(
-                parts,
-                group,
-                entry,
-                events::settings_event(&group.group_id, name, approval, Some(&by)),
-            )?;
+            super::settings::receive(parts, group, bytes, entry)?;
         }
         Some("unban") => super::ban::apply_unban(parts, group, entry, sender_leaf, &value)?,
         Some("roster") => {

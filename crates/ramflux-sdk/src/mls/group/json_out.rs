@@ -67,6 +67,7 @@ impl GroupEngine<'_> {
     ) -> Result<Value, SdkError> {
         let created = self.create(name, approval, now_ms).await?;
         seed_owner(self, &created.group_id, now_ms).await?;
+        self.initialize_settings(&created.group_id, now_ms).await?;
         let invite =
             self.invite_put(&created.group_id, 100, 7 * 24 * 60 * 60 * 1000, now_ms).await?;
         Ok(json!({
@@ -199,7 +200,11 @@ impl GroupEngine<'_> {
         admin::approve(self.client, &parts, group_id, request_id, now_ms).await
     }
 
-    async fn require_current(&self, group_id: &[u8; 32], now_ms: u64) -> Result<(), SdkError> {
+    pub(super) async fn require_current(
+        &self,
+        group_id: &[u8; 32],
+        now_ms: u64,
+    ) -> Result<(), SdkError> {
         self.require_current_policy(group_id, now_ms, false).await
     }
 
@@ -754,6 +759,7 @@ impl GroupEngine<'_> {
         }
         if name.is_some() || approval.is_some() {
             let seq = admin::set_named(&parts, group_id, name, approval, now_ms).await?;
+            self.push_events(self.apply(group_id, now_ms).await?);
             return Ok(json!({ "state": "applied", "log_seq": seq }));
         }
         Ok(json!({ "state": "applied" }))
@@ -896,6 +902,7 @@ fn info_value(
         "state": if group.dissolved_seq.is_some() { "dissolved" } else { "active" },
         "dissolved_at_log_seq": group.dissolved_seq,
         "name": group.name,
+        "avatar": if group.member && !group.removed { super::settings::avatar_view(parts.store, &group.group_id)? } else { Value::Null },
         "tier": 1000,
         "members": roster.len(),
         "leaves": group.leaf_count,

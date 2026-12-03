@@ -370,7 +370,8 @@ pub(super) fn apply_snapshot(
         ));
     }
     group.join_pk = public;
-    super::rotation::receive(parts, group, value, now_ms)
+    super::rotation::receive(parts, group, value, now_ms)?;
+    super::settings::receive_snapshot(parts, group, value)
 }
 
 fn snapshot_admins(group: &GroupRow, value: &Value) -> Result<Vec<[u8; 32]>, SdkError> {

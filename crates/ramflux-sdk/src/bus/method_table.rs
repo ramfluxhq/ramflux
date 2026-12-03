@@ -302,6 +302,7 @@ methods! {
         "node.probe",
     ];
     LocalRead(Always) => Actor: [
+        "group.avatar.get",
         "group.history",
         "group.info",
         "group.invite.list",
@@ -313,6 +314,8 @@ methods! {
         "group.mark_read",
     ];
     NeedsNetwork(Always) => Actor: [
+        "group.avatar.set",
+        "group.avatar.clear",
         "group.catch_up",
         "group.create",
         "group.invite.create",

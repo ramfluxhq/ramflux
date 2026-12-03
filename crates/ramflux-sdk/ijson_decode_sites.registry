@@ -430,3 +430,4 @@ crates/ramflux-sdk/src/bus/dispatch/conversation_send.rs | hand_off_to_group_sib
 crates/ramflux-sdk/src/mls/group/apply.rs | apply_state | 2 | E | excluded=MLS-authenticated State plaintext; borrowed kind precheck bounds admission bytes before allocating the full Value
 crates/ramflux-sdk/src/mls/group/admission.rs | covering | 1 | D | admitted-before-persist: exact keyed admission evidence was independently verified by install before encrypted account storage
 crates/ramflux-sdk/src/mls/group/admit.rs | resume | 1 | D | admitted-before-persist: self-generated bounded roster State is encoded by admission::encode before this local decode
+crates/ramflux-sdk/src/mls/group/settings.rs | parse | 1 | E | excluded=bounded decrypted MLS settings document, checked against the accepted admin envelope and host receipt before projection; Value outside Envelope/Ack/Nack containment closure

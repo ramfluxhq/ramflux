@@ -4,6 +4,8 @@
 //! SDK group engine. Decisions take the caller's `now_ms` and do not read a clock.
 
 mod admin;
+mod avatar;
+pub(crate) use avatar::size_error as avatar_size_error;
 mod admission;
 mod admit;
 mod apply;
@@ -17,6 +19,7 @@ mod departure;
 mod device;
 mod device_exchange;
 mod display;
+mod settings;
 pub(crate) use device::debug_dispatch;
 mod election;
 mod events;

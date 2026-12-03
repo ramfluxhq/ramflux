@@ -33,6 +33,9 @@ Tier is always 1000. `group_id` is 32 bytes, hex or base64url as the rest of the
 | `group.member.ban` | `{group_id, anchor}` | `{state: committed, log_seq}` | `not_admin`, `owner_protected`, `member_not_found`, `too_many_devices{max:100}`, `ban_capacity`, `policy_not_ready`, `group_dissolved` |
 | `group.member.unban` | `{group_id, anchor}` | `{state: applied, log_seq}` or `{state: unchanged}` | `not_admin`, `policy_not_ready`, `group_dissolved` |
 | `group.role.set` | `{group_id, anchor, role: admin \| member}` | `{state: committed, log_seq, appended_at}` | `not_admin{required: owner}` for promotion, `not_admin{required: admin}` for demotion, `owner_protected`, `paced` |
+| `group.avatar.set` | `{group_id, image: prepare_id}` | `{state: applied, log_seq, avatar: {avatar_id, updated_at}}` | `not_admin`, `avatar_too_large`, `avatar_invalid_image`, prepare ownership/expiry errors |
+| `group.avatar.clear` | `{group_id}` | `{state: applied, log_seq, avatar: null}` | `not_admin`, `not_member` |
+| `group.avatar.get` | `{group_id}` | `{avatar: {avatar_id, updated_at}, path}` or `{avatar: null, path: null}` | `not_member`, membership/policy gate errors |
 | `group.settings.set` | `{group_id, name?, approval?, push?}` | name/approval: `{state: applied, log_seq}`; push only: `{state: applied}` | `not_admin` (name/approval only), `paced`, `not_member` |
 | `group.catch_up` | `{group_id, skip?: bool}` | `{state: running \| idle, done, total}` or `{state: rejoining}` | `not_member`, `rate_limited` |
 | `group.void` | `{group_id, log_seq}` | `{state: voided, epoch}` | `not_admin`, `void_not_head{head_log_seq}` |
@@ -210,3 +213,32 @@ This contract does not add a new live Commit/Add validity exception.
 `group.requests.approve` records a durable, idempotent approval for the exact request nonce and hash. It returns `{"state":"pending","log_seq":0}` while admission is queued; `committed` carries the real log sequence only once that commit has been applied on the approving device. Repeating approval does not create another admission. Approved pending requests disappear from `group.requests.list`, which remains the desk of requests awaiting a decision. The approving device receives the existing `group.event` membership change when the batch commits.
 
 Declining an approved request before commit records a durable withdrawal before sending the existing private decline operation. A withdrawn request cannot be approved again or selected locally. If an admission has already won at the host, the immutable joined receipt wins and decline reports `request_decided` with `joined`; it does not remove a member. Otherwise the existing refusal wins and the remaining approved requests can be admitted in another batch. After a request reaches a verified terminal outcome, that exact host-signed receipt durably supersedes its deferred inspection note; no note is posted after terminal. Still-pending notes retain their per-request retry and BanEvidence verification.
+
+### Group avatar and settings bootstrap
+
+The `group.info` response and each `group.list` row include `avatar: null` or
+`avatar: {avatar_id, updated_at}`. `avatar_id` is the unpadded base64url BLAKE3
+of the sanitized PNG; `updated_at` is the setting device's Unix time in milliseconds.
+`group.avatar.get` returns an account-local PNG path. Clients should reload that path
+on a settings event. A missing picture returns null fields.
+
+For `group.avatar.set`, first finish an account-owned `attachment.prepare.*` file
+prepare with `kind: "group"`, the same `group_id`, and MIME `image/png`. The method
+reads the accepted local prepare without uploading it as an attachment. Input and
+sanitized PNG output are each capped at **40960 bytes**; images must be static,
+square, and 64 through 512 pixels. The client downscales larger images. Errors use
+`avatar_too_large` for byte overflow and `avatar_invalid_image` for invalid PNGs.
+Only an admin can set or clear the picture. An ordinary member is refused locally
+before a network refresh or submission.
+
+The existing `group.event` with `kind: "settings"` includes `body.avatar` (including
+null on clear), `body.name`, `body.approval`, and `body.by`. Attribution normally uses
+the verified member display row. When the original signer has left before a new
+member joins, `by` may instead be `{pseudonym: "<base64url signing public key>"}`.
+Avatars are stored in encrypted admin settings State, never in a public profile or
+node blob. Policy snapshots carry the original host receipt, admin envelope signature,
+and plaintext commitment so a joiner or new device recovers the current name and
+picture without a rename. This also works when an ordinary member forwards the
+snapshot. Previously applied settings sequences never regress. As with roster
+snapshot delivery, a bootstrap requires an honest online member; a malicious
+snapshot sender can withhold later settings until normal log replay reconciles them.
