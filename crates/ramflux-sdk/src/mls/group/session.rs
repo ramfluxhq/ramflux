@@ -232,10 +232,41 @@ static NETWORK_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 
 /// Minimum time between two fresh Open issuances for one group that follow a gateway rejection.
 const REISSUE_AFTER_REJECTION: std::time::Duration = std::time::Duration::from_secs(180);
+const REISSUE_HOUR: std::time::Duration = std::time::Duration::from_secs(3600);
+/// Most reissues of one group per hour, extra included.
+const REISSUE_HOUR_MAX: usize = 20;
+/// A rejection wave: this many groups of one account (or all of them, if it has fewer) rejected
+/// within `WAVE_WINDOW`. A gateway restart rejects every retained proof at once.
+const WAVE_GROUPS: usize = 3;
+const WAVE_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
 const REISSUE_TABLE_MAX: usize = 4096;
-type ReissueKey = (std::path::PathBuf, String, [u8; 32]);
-static REISSUED: std::sync::Mutex<std::collections::BTreeMap<ReissueKey, std::time::Instant>> =
+pub(super) type ReissueKey = (std::path::PathBuf, String, [u8; 32]);
+
+#[derive(Default)]
+struct Reissues {
+    /// Issuances within the last hour, oldest first.
+    at: Vec<std::time::Instant>,
+    /// The extra issuance a rejection wave allowed inside a window, at most one per hour.
+    extra: Option<std::time::Instant>,
+}
+
+static REISSUED: std::sync::Mutex<std::collections::BTreeMap<ReissueKey, Reissues>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
+static REJECTED: std::sync::Mutex<std::collections::BTreeMap<ReissueKey, std::time::Instant>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Records a gateway rejection of a retained proof and tells whether it is part of a wave.
+fn note_rejection(key: &ReissueKey, groups: usize) -> bool {
+    let mut table = REJECTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = std::time::Instant::now();
+    table.retain(|_, at| now.saturating_duration_since(*at) < WAVE_WINDOW);
+    if table.len() < REISSUE_TABLE_MAX || table.contains_key(key) {
+        table.insert(key.clone(), now);
+    }
+    let same =
+        table.keys().filter(|(root, account, _)| *root == key.0 && *account == key.1).count();
+    same >= WAVE_GROUPS.min(groups).max(1)
+}
 
 /// The host reported another network: every held group proof is dropped at its next use, so the
 /// new path carries a fresh, unlinkable Open token (one Open per group per switch).
@@ -268,19 +299,43 @@ fn note_exhausted(key: ReissueKey) {
     }
 }
 
-/// One fresh issuance after a rejection per window; a refusal keeps the stored proof.
-fn allow_reissue(key: &ReissueKey) -> Result<(), SdkError> {
+/// One fresh issuance after a rejection per 3 minutes, at most 20 per hour; plus one extra per
+/// hour when the rejection is part of a wave (a gateway restart), so that a second restart or an
+/// eviction right after the first does not leave a legitimate send refused for 3 minutes. A
+/// refusal keeps the stored proof.
+fn allow_reissue(key: &ReissueKey, wave: bool) -> Result<(), SdkError> {
     let mut table = REISSUED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let now = std::time::Instant::now();
-    table.retain(|_, at| now.saturating_duration_since(*at) < REISSUE_AFTER_REJECTION);
-    if let Some(at) = table.get(key) {
-        let wait = REISSUE_AFTER_REJECTION.saturating_sub(now.saturating_duration_since(*at));
-        return Err(fail("rate_limited", format!("open:{}", wait.as_secs().max(1))));
+    let refuse =
+        |wait: std::time::Duration| fail("rate_limited", format!("open:{}", wait.as_secs().max(1)));
+    if table.len() >= REISSUE_TABLE_MAX && !table.contains_key(key) {
+        table.retain(|_, held| {
+            held.at.last().is_some_and(|at| now.saturating_duration_since(*at) < REISSUE_HOUR)
+        });
+        if table.len() >= REISSUE_TABLE_MAX {
+            return Err(fail("rate_limited", "open"));
+        }
     }
-    if table.len() >= REISSUE_TABLE_MAX {
-        return Err(fail("rate_limited", "open"));
+    let held = table.entry(key.clone()).or_default();
+    held.at.retain(|at| now.saturating_duration_since(*at) < REISSUE_HOUR);
+    if held.extra.is_some_and(|at| now.saturating_duration_since(at) >= REISSUE_HOUR) {
+        held.extra = None;
     }
-    table.insert(key.clone(), now);
+    if held.at.len() >= REISSUE_HOUR_MAX {
+        let oldest = held.at.first().copied().unwrap_or(now);
+        return Err(refuse(REISSUE_HOUR.saturating_sub(now.saturating_duration_since(oldest))));
+    }
+    if let Some(last) = held.at.last().copied() {
+        let since = now.saturating_duration_since(last);
+        if since < REISSUE_AFTER_REJECTION {
+            if wave && held.extra.is_none() {
+                held.extra = Some(now);
+            } else {
+                return Err(refuse(REISSUE_AFTER_REJECTION.saturating_sub(since)));
+            }
+        }
+    }
+    held.at.push(now);
     Ok(())
 }
 
@@ -360,6 +415,9 @@ where
         *socket = None;
     }
     let started = std::time::Instant::now();
+    let paced_key = (data_root.to_path_buf(), owner.session_owner()?.to_owned(), group_id);
+    super::pacing::check_gateway_backoff(&paced_key)?;
+    super::pacing::before_open(&slot.interrupt).await?;
     tracing::debug!("group session reopen begin");
     let mut fresh = member_socket(endpoint, data_root, owner, &group_id, open_frame).await?;
     tracing::debug!(
@@ -386,21 +444,25 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<GatewayClientFrame, SdkError>>,
 {
+    if take_forget_marker(root, store.session_owner()?) {
+        forget_all_grants(store)?;
+    }
     if let Some(grant) = store.open_grant(group)? {
         let same_leaf = store.group(group)?.is_some_and(|row| row.owner_p == grant.leaf);
         if same_leaf {
+            let key = (root.to_path_buf(), store.session_owner()?.to_owned(), *group);
             match open(endpoint, root, grant.frame(group), true).await {
                 Ok(socket) => return Ok(socket),
                 Err(SdkError::Mls { detail, .. })
                     if matches!(detail.as_str(), "token_spent" | "token_epoch_stale") =>
                 {
-                    allow_reissue(&(
-                        root.to_path_buf(),
-                        store.session_owner()?.to_owned(),
-                        *group,
-                    ))?;
+                    let wave = note_rejection(&key, store.index_ids()?.len());
+                    allow_reissue(&key, wave)?;
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    super::pacing::note_gateway_refusal(&key, &error);
+                    return Err(error);
+                }
             }
         }
         store.forget_open_grant(group)?;
@@ -420,7 +482,11 @@ where
             return Err(error);
         }
     };
-    establish(socket, &first, true).await
+    let result = establish(socket, &first, true).await;
+    if let Err(error) = &result {
+        super::pacing::note_gateway_refusal(&exhausted, error);
+    }
+    result
 }
 
 pub(crate) async fn ident_call(
@@ -554,6 +620,31 @@ pub(super) async fn close_departed(root: &Path, store: &Store) -> Result<(), Sdk
         }
     }
     Ok(())
+}
+
+fn forget_marker_path(root: &Path, account: &str) -> Result<std::path::PathBuf, SdkError> {
+    crate::custody::valid_id(account)?;
+    Ok(root.join("group_open_forget").join(account))
+}
+
+/// Empty, owner-only marker file: "drop every group Open proof of this account at its next use".
+pub(super) fn write_forget_marker(root: &Path, account: &str) -> Result<(), SdkError> {
+    let path = forget_marker_path(root, account)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)?;
+    Ok(())
+}
+
+/// Consumes the marker; true when it was there. Runs before any group session of the account
+/// opens, so no stale proof is ever presented after a sign-out.
+fn take_forget_marker(root: &Path, account: &str) -> bool {
+    forget_marker_path(root, account).is_ok_and(|path| std::fs::remove_file(path).is_ok())
 }
 
 /// Discard every local bearer proof of this account (device revocation, sign-out).

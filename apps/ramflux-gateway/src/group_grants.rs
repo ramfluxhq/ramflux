@@ -5,9 +5,12 @@
 //! is a digest of the existing bearer proof, never a member or source identity.
 //!
 //! A grant ends at the first of: six hours after creation, fifteen minutes after its last
-//! transport detached, or the group's token epoch moving past the accepted token's epoch (with
-//! the host's ten minute grace). Caps per source, per group and in total evict the oldest
-//! detached grant; only when every grant of the scope is attached is a new one refused.
+//! transport detached, or a re-attach after the group's token epoch moved: a detached grant never
+//! survives a roll (no grace, a missing status counts as moved). A session that stays attached
+//! is not closed by a roll. Caps per source, per group and in total evict the oldest detached
+//! grant, and only after the host has accepted the presented token (`confirm`): an unverified
+//! presentation never displaces another holder. When every grant of a scope is attached the
+//! new, already verified grant is kept anyway; the overshoot is bounded by the live sessions.
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -23,8 +26,6 @@ use crate::group_direct::State;
 pub(crate) const GRANT_LIFETIME: Duration = Duration::from_hours(6);
 /// A grant whose transport is gone is dropped after this idle time.
 const DETACHED_IDLE: Duration = Duration::from_mins(15);
-/// The host accepts a token one epoch behind for this long after the roll.
-const TE_GRACE: Duration = Duration::from_mins(10);
 const GRANTS_MAX: usize = 65_536;
 const PER_SOURCE_MAX: usize = 256;
 const PER_GROUP_MAX: usize = 4_096;
@@ -49,8 +50,8 @@ impl Entry {
 /// What the group's current token epoch means for a grant.
 pub(crate) enum TeVerdict {
     Valid,
-    /// Valid until this time, then gone.
-    Until(Instant),
+    /// The host's status is not available.
+    Unknown,
     Gone,
 }
 
@@ -59,7 +60,6 @@ pub(crate) struct Grant {
     group: Key,
     source: String,
     token_te: u32,
-    stale_since: Mutex<Option<Instant>>,
     pub(crate) state: AsyncMutex<Option<State>>,
     pub(crate) attached: watch::Sender<u64>,
     pub(crate) expires: Instant,
@@ -78,21 +78,14 @@ impl Grant {
         generation.map(|value| (value, self.attached.subscribe())).ok_or("limit")
     }
 
-    /// Judge the group's current epoch against the accepted token's. The first time the epoch
-    /// is seen one ahead starts the grace, kept across detaches.
-    pub(crate) fn te_verdict(&self, current: Option<u32>, now: Instant) -> TeVerdict {
-        let Some(current) = current else {
-            return TeVerdict::Valid;
-        };
-        if current <= self.token_te {
-            return TeVerdict::Valid;
+    /// Judge the group's current epoch against the accepted token's at re-attach: any other
+    /// epoch ends the grant, a missing status proves nothing.
+    pub(crate) fn te_verdict(&self, current: Option<u32>) -> TeVerdict {
+        match current {
+            None => TeVerdict::Unknown,
+            Some(current) if current == self.token_te => TeVerdict::Valid,
+            Some(_) => TeVerdict::Gone,
         }
-        if current != self.token_te.saturating_add(1) {
-            return TeVerdict::Gone;
-        }
-        let mut since = self.stale_since.lock().unwrap_or_else(PoisonError::into_inner);
-        let deadline = *since.get_or_insert(now) + TE_GRACE;
-        if now >= deadline { TeVerdict::Gone } else { TeVerdict::Until(deadline) }
     }
 }
 
@@ -148,23 +141,33 @@ impl Inner {
             .map(|(_, key)| key)
     }
 
-    /// Make room for one more granted entry of this source and group.
-    fn make_room(&mut self, source: &str, group: &Key) -> Result<(), &'static str> {
-        if self.by_source.get(source).map_or(0, Vec::len) >= PER_SOURCE_MAX {
-            let victim =
-                self.by_source.get(source).and_then(|keys| self.oldest_of(keys)).ok_or("busy")?;
+    /// Evict the oldest detached grants so that one more granted entry of this source and group
+    /// fits. Best effort: a scope whose grants are all attached is left over its cap (bounded
+    /// by the live sessions), because the caller's token is already spent.
+    fn make_room(&mut self, source: &str, group: &Key) {
+        if self.by_source.get(source).map_or(0, Vec::len) >= PER_SOURCE_MAX
+            && let Some(victim) = self.by_source.get(source).and_then(|keys| self.oldest_of(keys))
+        {
             self.remove(&victim);
         }
-        if self.by_group.get(group).map_or(0, Vec::len) >= PER_GROUP_MAX {
-            let victim =
-                self.by_group.get(group).and_then(|keys| self.oldest_of(keys)).ok_or("busy")?;
+        if self.by_group.get(group).map_or(0, Vec::len) >= PER_GROUP_MAX
+            && let Some(victim) = self.by_group.get(group).and_then(|keys| self.oldest_of(keys))
+        {
             self.remove(&victim);
         }
-        if self.granted >= GRANTS_MAX {
-            let victim = self.detached.values().next().copied().ok_or("busy")?;
+        if self.granted >= GRANTS_MAX
+            && let Some(victim) = self.detached.values().next().copied()
+        {
             self.remove(&victim);
         }
-        Ok(())
+    }
+
+    /// Whether `grant` is the one registered under its key.
+    fn holds(&self, grant: &Arc<Grant>) -> bool {
+        self.entries
+            .get(&grant.key)
+            .and_then(Entry::grant)
+            .is_some_and(|held| Arc::ptr_eq(&held, grant))
     }
 
     fn sweep(&mut self, now: Instant) {
@@ -208,7 +211,7 @@ impl Registry {
         group: &[u8; 32],
         nonce: &[u8; 32],
         token: &[u8; 68],
-    ) -> Result<Arc<Grant>, &'static str> {
+    ) -> Arc<Grant> {
         self.start_sweep();
         let mut hash = Sha256::new();
         hash.update(b"ramflux.group.grant");
@@ -225,56 +228,57 @@ impl Registry {
                 .is_some_and(|(since, _)| now.saturating_duration_since(*since) >= DETACHED_IDLE);
             if grant.expires > now && !idle {
                 inner.undetach(&key);
-                return Ok(grant);
+                return grant;
             }
             inner.remove(&key);
         }
-        inner.make_room(source, group)?;
         let token_te = u32::from_be_bytes([token[0], token[1], token[2], token[3]]);
         let grant = Arc::new(Grant {
             key,
             group: *group,
             source: source.to_owned(),
             token_te,
-            stale_since: Mutex::new(None),
             state: AsyncMutex::new(None),
             attached: watch::channel(0).0,
             expires: now + GRANT_LIFETIME,
         });
         inner.entries.insert(key, Entry::Pending(Arc::downgrade(&grant)));
-        Ok(grant)
+        grant
     }
 
-    pub(crate) fn confirm(&self, grant: &Arc<Grant>) -> Result<(), &'static str> {
+    /// The host accepted the presented token: register the grant, evicting detached grants of
+    /// its scopes if they are over their caps. Never refuses, the token is spent. If the entry
+    /// was lost meanwhile (evicted, or taken by a second presenter of the same proof whose own
+    /// open the host must have refused) this verified grant takes it.
+    pub(crate) fn confirm(&self, grant: &Arc<Grant>) {
         let mut inner = lock(&self.inner);
-        let same = inner
-            .entries
-            .get(&grant.key)
-            .and_then(Entry::grant)
-            .is_some_and(|held| Arc::ptr_eq(&held, grant));
-        if !same {
-            return Err("internal");
+        if inner.holds(grant) && matches!(inner.entries.get(&grant.key), Some(Entry::Granted(_))) {
+            return;
         }
-        if matches!(inner.entries.get(&grant.key), Some(Entry::Granted(_))) {
-            return Ok(());
+        if !inner.holds(grant) {
+            inner.remove(&grant.key);
         }
+        inner.make_room(&grant.source, &grant.group);
         inner.entries.insert(grant.key, Entry::Granted(Arc::clone(grant)));
         inner.granted += 1;
         inner.by_source.entry(grant.source.clone()).or_default().push(grant.key);
         inner.by_group.entry(grant.group).or_default().push(grant.key);
-        Ok(())
     }
 
     /// The transport of this grant is gone; it keeps its session state for a short while.
     pub(crate) fn detach(&self, grant: &Arc<Grant>, generation: u64) {
         let mut inner = lock(&self.inner);
-        let held = matches!(inner.entries.get(&grant.key), Some(Entry::Granted(held)) if Arc::ptr_eq(held, grant));
-        if !held {
-            inner.remove(&grant.key);
+        if !inner.holds(grant) {
+            // Another presenter owns this key now; it is not ours to remove.
             return;
         }
         // Another transport may have attached meanwhile; only the newest one detaches.
         if *grant.attached.borrow() != generation {
+            return;
+        }
+        if !matches!(inner.entries.get(&grant.key), Some(Entry::Granted(_))) {
+            // Never confirmed by the host.
+            inner.remove(&grant.key);
             return;
         }
         inner.undetach(&grant.key);
@@ -287,12 +291,7 @@ impl Registry {
     /// End this grant for good (its epoch moved on).
     pub(crate) fn remove(&self, grant: &Arc<Grant>) {
         let mut inner = lock(&self.inner);
-        let same = inner
-            .entries
-            .get(&grant.key)
-            .and_then(Entry::grant)
-            .is_some_and(|held| Arc::ptr_eq(&held, grant));
-        if same {
+        if inner.holds(grant) {
             inner.remove(&grant.key);
         }
     }

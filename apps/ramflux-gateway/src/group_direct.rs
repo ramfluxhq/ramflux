@@ -10,6 +10,7 @@
 //! subscription in process-local memory, plus the per-source counters of `group_gate`. Calls to
 //! the router carry the kind, the group and the op body, nothing about the source. This module
 //! writes no log line and no trace event: no source key, address, session id or op can reach one.
+use std::sync::Arc;
 use std::time::Duration;
 
 use ramflux_node_core::{
@@ -147,13 +148,17 @@ async fn run_member(
     let (Some(group), Some(nonce), Some(token)) = decoded else {
         return opened(&mut send, "bad_request").await;
     };
-    let grant = match context.hub.group_grants.get(&source, &group, &nonce, &token) {
-        Ok(grant) => grant,
-        Err(status) => return opened(&mut send, status).await,
-    };
+    let grant = context.hub.group_grants.get(&source, &group, &nonce, &token);
     let (generation, mut closed) = match grant.attach() {
         Ok(attached) => attached,
         Err(status) => return opened(&mut send, status).await,
+    };
+    // From here on the grant is released however this future ends, also when it is cancelled.
+    let mut hold = GrantHold {
+        hub: Arc::clone(&context.hub),
+        grant: Arc::clone(&grant),
+        generation,
+        end: false,
     };
     let Ok(mut state) = tokio::time::timeout(IDENT_WAIT, grant.state.lock()).await else {
         return opened(&mut send, "busy").await;
@@ -163,79 +168,62 @@ async fn run_member(
     }
     let mut epoch = match context.hub.group_watches.subscribe(&context.router, group_id) {
         Ok(epoch) => epoch,
-        Err(status) => {
-            context.hub.group_grants.detach(&grant, generation);
-            return opened(&mut send, status).await;
-        }
+        Err(status) => return opened(&mut send, status).await,
     };
-    if state.is_some() {
-        // A retained grant must still be valid for the group's present token epoch.
+    if let Some(state) = state.as_mut() {
+        // A reservation belongs to the transport that made it, also one that was cancelled.
+        state.uploads = UploadCap::default();
+        state.subscribed = None;
+        // A detached grant never survives a roll: it re-attaches only while the group's token
+        // epoch is the token's, and only if the host's status could be read (a missing status
+        // is a fresh Open, never access). A session that stays attached is not touched by a
+        // roll, exactly as before grants existed.
         let _ = tokio::time::timeout(EPOCH_WAIT, epoch.initial()).await;
-        if matches!(
-            grant.te_verdict(epoch.current_te(), tokio::time::Instant::now()),
-            TeVerdict::Gone
-        ) {
-            context.hub.group_grants.remove(&grant);
+        if !matches!(grant.te_verdict(epoch.current_te()), TeVerdict::Valid) {
+            hold.end = true;
             return opened(&mut send, "token_epoch_stale").await;
         }
-    }
-    if state.is_none() {
+    } else {
         let (status, authorized) = authorize(&context, first).await;
         // Retain the grant BEFORE writing the acknowledgement: a lost reply is
         // a continuation of this session, never another blind-token redemption.
         *state = authorized;
         if state.is_none() {
-            context.hub.group_grants.detach(&grant, generation);
             return opened(&mut send, &status).await;
         }
-        context.hub.group_grants.confirm(&grant).map_err(anyhow::Error::msg)?;
+        context.hub.group_grants.confirm(&grant);
     }
-    if let Err(error) = opened(&mut send, "ok").await {
-        context.hub.group_grants.detach(&grant, generation);
-        return Err(error);
-    }
+    drop(epoch);
+    opened(&mut send, "ok").await?;
     let Some(state) = state.as_mut() else {
-        context.hub.group_grants.detach(&grant, generation);
         return Err(anyhow::anyhow!("group grant has no authorized state"));
     };
-    let mut ended = false;
     let result = tokio::select! {
         biased;
         _ = closed.changed() => Ok(()),
         () = tokio::time::sleep_until(grant.expires) => Ok(()),
-        () = epoch_passed(&mut epoch, &grant) => {
-            ended = true;
-            Ok(())
-        }
         result = serve(&mut send, &mut recv, &context, state, &guard) => result,
     };
     state.subscribed = None;
-    // A reservation belongs to the transport that made it.
     state.uploads = UploadCap::default();
-    if ended {
-        context.hub.group_grants.remove(&grant);
-    } else {
-        context.hub.group_grants.detach(&grant, generation);
-    }
     result
 }
 
-/// Resolves when the group's token epoch has moved past the grant's token (grace spent).
-async fn epoch_passed(epoch: &mut crate::group_watch::Subscription, grant: &Grant) {
-    loop {
-        match grant.te_verdict(epoch.current_te(), tokio::time::Instant::now()) {
-            TeVerdict::Gone => return,
-            TeVerdict::Until(deadline) => {
-                tokio::select! {
-                    () = tokio::time::sleep_until(deadline) => {}
-                    alive = epoch.changed() => if !alive { std::future::pending::<()>().await },
-                }
-            }
-            TeVerdict::Valid => {
-                if !epoch.changed().await {
-                    std::future::pending::<()>().await;
-                }
-            }
+/// Releases a member grant when its session ends: removed when it re-attached past its epoch,
+/// otherwise detached for a short continuation. Runs on cancellation too.
+struct GrantHold {
+    hub: Arc<crate::state::GatewaySessionHub>,
+    grant: Arc<Grant>,
+    generation: u64,
+    end: bool,
+}
+
+impl Drop for GrantHold {
+    fn drop(&mut self) {
+        if self.end {
+            self.hub.group_grants.remove(&self.grant);
+        } else {
+            self.hub.group_grants.detach(&self.grant, self.generation);
         }
     }
 }

@@ -189,7 +189,7 @@ pub(crate) async fn poll_account(
     if let Err(error) = engine.poll_device_exchanges(now).await {
         super::device_exchange::warn_failure(&error, 0, now);
     }
-    let outcome = Box::pin(engine.poll(notices, foreground, now)).await;
+    let outcome = Box::pin(super::pacing::background(engine.poll(notices, foreground, now))).await;
     journal_events(&account.client, &engine.take_events())?;
     let media_due = std::mem::take(&mut *engine.media_due.borrow_mut());
     for group in media_due {
