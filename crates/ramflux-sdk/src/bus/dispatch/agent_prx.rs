@@ -52,8 +52,16 @@ pub(super) fn map_prx(error: &PrxError) -> SdkError {
             "agent_tools_invalid",
             json!({"field": "tools", "cause": "every tool must be one of the tools of agent.catalog"}),
         ),
-        PrxError::Api { code: ApiCode::FieldInvalid, .. } => {
-            refused("field_invalid", "field_invalid")
+        PrxError::Api { code: ApiCode::FieldInvalid, detail, .. } => {
+            let mut details =
+                serde_json::Map::from_iter([("cause".to_owned(), json!("field_invalid"))]);
+            if let Some(detail) = detail {
+                details.insert("message".to_owned(), json!(detail.message));
+                if let Some(field) = &detail.field {
+                    details.insert("field".to_owned(), json!(field));
+                }
+            }
+            refused_with("field_invalid", Value::Object(details))
         }
         PrxError::Api { code: ApiCode::AgentInvalid, .. } => {
             refused("agent_invalid", "agent_invalid")
