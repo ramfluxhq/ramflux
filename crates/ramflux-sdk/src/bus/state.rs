@@ -671,10 +671,9 @@ impl LocalBusAccountState {
             return;
         }
         let checkpoint = crate::bus::dispatch::device::PUSH_ROUTE_CHECKPOINT;
-        match self.checkpoint_if_changed(
-            checkpoint,
-            crate::bus::dispatch::device::EMPTY_PUSH_ROUTE_BOOK,
-        ) {
+        match self
+            .checkpoint_if_changed(checkpoint, crate::bus::dispatch::device::EMPTY_PUSH_ROUTE_BOOK)
+        {
             Ok(()) => self.gateway_config.push_route_clear_pending = false,
             Err(error) => tracing::warn!(%error, "push route clear confirmation not persisted"),
         }
