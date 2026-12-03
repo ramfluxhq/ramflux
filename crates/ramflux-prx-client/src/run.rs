@@ -168,6 +168,7 @@ impl PrxClient {
                 current_revision: None,
                 revision: None,
                 current_incarnation: None,
+                detail: None,
             });
         }
         let raw = Transport::check_status(raw)?;

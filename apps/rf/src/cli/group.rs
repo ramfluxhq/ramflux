@@ -29,6 +29,10 @@ pub(crate) enum GroupAction {
     Message(GroupMessage),
     Leave(GroupScoped),
     Member(GroupMember),
+    Owner(GroupOwner),
+    /// Dissolve the group (owner only).
+    Dissolve(GroupDissolve),
+    Bans(GroupBans),
     Role(GroupRole),
     Settings(GroupSettings),
     #[command(name = "catch_up")]
@@ -127,6 +131,17 @@ pub(crate) struct GroupJoin {
 pub(crate) enum JoinPending {
     #[command(name = "pending")]
     Pending,
+    /// Cancel a pending join request: `rf group join --account A cancel --request-id R`.
+    Cancel(JoinCancel),
+}
+
+#[derive(Args)]
+pub(crate) struct JoinCancel {
+    #[arg(long, allow_hyphen_values = true)]
+    pub(crate) request_id: String,
+    /// Retry identity; a fresh one is generated when omitted.
+    #[arg(long, allow_hyphen_values = true)]
+    pub(crate) operation_id: Option<String>,
 }
 
 #[derive(Args)]
@@ -231,6 +246,50 @@ pub(crate) struct GroupMember {
 pub(crate) enum MemberAction {
     Remove(MemberAnchor),
     Ban(MemberAnchor),
+    Unban(MemberAnchor),
+}
+
+#[derive(Args)]
+pub(crate) struct GroupOwner {
+    #[command(subcommand)]
+    pub(crate) action: OwnerAction,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum OwnerAction {
+    Transfer(OwnerTransfer),
+}
+
+#[derive(Args)]
+pub(crate) struct OwnerTransfer {
+    #[command(flatten)]
+    pub(crate) group: GroupScoped,
+    /// Account anchor of the new owner (an active member).
+    #[arg(long, allow_hyphen_values = true)]
+    pub(crate) to: String,
+    /// Retry identity; a fresh one is generated when omitted.
+    #[arg(long, allow_hyphen_values = true)]
+    pub(crate) operation_id: Option<String>,
+}
+
+#[derive(Args)]
+pub(crate) struct GroupDissolve {
+    #[command(flatten)]
+    pub(crate) group: GroupScoped,
+    /// Retry identity; a fresh one is generated when omitted.
+    #[arg(long, allow_hyphen_values = true)]
+    pub(crate) operation_id: Option<String>,
+}
+
+#[derive(Args)]
+pub(crate) struct GroupBans {
+    #[command(subcommand)]
+    pub(crate) action: BansAction,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum BansAction {
+    List(GroupPage),
 }
 
 #[derive(Args)]
