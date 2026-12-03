@@ -21,6 +21,8 @@ pub enum TransportError {
     Io(#[from] std::io::Error),
     #[error("TLS error: {0}")]
     Tls(String),
+    #[error("local TLS configuration: {file_class} file contains no certificates")]
+    EmptyCertificateFile { file_class: &'static str },
     #[error("HTTP error: {0}")]
     Http(String),
     #[error("HTTP {status}: {body}")]
@@ -56,10 +58,11 @@ impl From<reqwest::Error> for TransportError {
     }
 }
 impl TransportError {
-    /// Reports a TLS failure even when an HTTP caller retained the original source chain.
+    /// Reports a TLS setup or handshake failure, including an HTTP caller's source chain.
     #[must_use]
     pub fn is_tls_failure(&self) -> bool {
-        matches!(self, Self::Tls(_)) || matches!(self, Self::HttpClient(error) if tls_source(error))
+        matches!(self, Self::Tls(_) | Self::EmptyCertificateFile { .. })
+            || matches!(self, Self::HttpClient(error) if tls_source(error))
     }
 }
 pub(crate) fn tls_source(error: &(dyn std::error::Error + 'static)) -> bool {
