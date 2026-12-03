@@ -19,17 +19,13 @@ fn benchmark_from(g: &mut BenchmarkGroup<WallTime>) {
 
     g.bench_function("Buffer/Interleaved to Deinterleaved", |b| {
         b.iter(|| {
-            black_box(Buffer::<Sample, Interleaved>::from(
-                deinterleaved_buffer.as_ref(),
-            ));
+            black_box(Buffer::<Sample, Interleaved>::from(deinterleaved_buffer.as_ref()));
         })
     });
 
     g.bench_function("Buffer/Deinterleaved to Interleaved", |b| {
         b.iter(|| {
-            black_box(Buffer::<Sample, Deinterleaved>::from(
-                interleaved_buffer.as_ref(),
-            ));
+            black_box(Buffer::<Sample, Deinterleaved>::from(interleaved_buffer.as_ref()));
         })
     });
 }

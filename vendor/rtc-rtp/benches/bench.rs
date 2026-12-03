@@ -13,14 +13,8 @@ fn benchmark_packet(c: &mut Criterion) {
             csrc: vec![1, 2],
             extension_profile: EXTENSION_PROFILE_TWO_BYTE,
             extensions: vec![
-                Extension {
-                    id: 1,
-                    payload: Bytes::from_static(&[3, 4]),
-                },
-                Extension {
-                    id: 2,
-                    payload: Bytes::from_static(&[5, 6]),
-                },
+                Extension { id: 1, payload: Bytes::from_static(&[3, 4]) },
+                Extension { id: 2, payload: Bytes::from_static(&[5, 6]) },
             ],
             ..Default::default()
         },
