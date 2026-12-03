@@ -177,6 +177,9 @@ impl BridgeEngine {
                 };
             }
             state.next_input = state.next_input.checked_add(1).ok_or(Error::Storage)?;
+            if input.chat_kind == "group" && !input.mentioned {
+                state.bound_context(request.to_string().len())?;
+            }
             if let Some(files) = files {
                 state.files.insert(key.clone(), files);
             }
@@ -413,6 +416,10 @@ impl EngineProvider for BridgeEngine {
         if state.turns.contains_key(&key) || state.retired.contains_key(&key) {
             return Ok(Vec::new());
         }
+        if input.chat_kind == "group" && !input.mentioned {
+            // Runner already read the visible current group row. Context has no file authority.
+            return self.stage_input(&input, now_ms, None);
+        }
         let files = match attach::admit(
             bus,
             identity,
@@ -537,6 +544,23 @@ impl EngineProvider for BridgeEngine {
             let key = map_in::delete_key(&self.account, conversation_id, message_id)?;
             let params =
                 map_in::delete_params(conversation_id, message_id, deleted_by, now_ms, &key)?;
+            self.journal()?.update(|state| {
+                let keys = state
+                    .turns
+                    .iter()
+                    .filter(|(_, turn)| {
+                        turn.conversation == conversation_id && turn.message == message_id
+                    })
+                    .map(|(key, _)| key.clone())
+                    .collect::<Vec<_>>();
+                for key in keys {
+                    if let Some(files) = state.files.get_mut(&key) {
+                        files.abort();
+                    }
+                    state.cancel_one(&key)?;
+                }
+                Ok(())
+            })?;
             self.queue_lifecycle("inbound.message_deleted", params, key, true, "")
         })())
     }

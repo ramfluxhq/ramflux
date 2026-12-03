@@ -52,6 +52,10 @@ pub(super) struct Turn {
     pub saw_final: bool,
 }
 impl Turn {
+    pub(super) fn context_input(&self) -> bool {
+        self.request.pointer("/chat/kind").and_then(Value::as_str) == Some("group")
+            && self.request.pointer("/chat/mentioned").and_then(Value::as_bool) == Some(false)
+    }
     pub(super) fn unsolicited(&self) -> bool {
         self.request.get("_host_unsolicited").and_then(Value::as_bool) == Some(true)
     }
@@ -291,6 +295,9 @@ impl State {
         let outputs = turns
             .into_iter()
             .filter_map(|(id, turn)| {
+                if turn.context_input() {
+                    return None;
+                }
                 if self.approvals.blocks_output(
                     &turn.conversation,
                     &turn.message,
@@ -348,7 +355,7 @@ impl State {
         events.extend(outputs);
         events
     }
-    fn complete(&mut self, conversation: &str, message: &str) {
+    pub(super) fn complete(&mut self, conversation: &str, message: &str) {
         let Some(id) = self
             .turns
             .iter()
@@ -381,7 +388,9 @@ impl State {
         Ok(())
     }
     pub(super) fn cancel_one(&mut self, id: &str) -> Result<()> {
-        if let Some(turn) = self.turns.get(id).filter(|turn| !turn.is_terminal()) {
+        if let Some(turn) =
+            self.turns.get(id).filter(|turn| !turn.is_terminal() && !turn.context_input())
+        {
             let params = serde_json::json!({
                 "conversation_id": turn.conversation, "turn_id": turn.id,
                 "state": "failed", "error": {"code":"cancelled"}
