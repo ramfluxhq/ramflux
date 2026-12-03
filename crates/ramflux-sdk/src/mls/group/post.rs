@@ -114,7 +114,7 @@ pub(crate) async fn delete_post(
             if settle_refusal(parts.store, &group, &error, now_ms, &mut Vec::new())? {
                 return if rate_limited(&error) { as_send(error) } else { Err(error) };
             }
-            Ok(retained_state(&error))
+            Ok(super::send_state_of(Err(error)))
         }
     }
 }
@@ -440,6 +440,10 @@ async fn deliver(
                 if settle_refusal(parts.store, group, &error, now_ms, &mut Vec::new())? {
                     return if rate_limited(&error) { as_send(error) } else { Err(error) };
                 }
+                if rate_limited(&error) && !super::pacing::is_gateway_refusal(&error) {
+                    parts.store.clear_outbox(&group.group_id)?;
+                    return as_send(error);
+                }
                 // No definitive rejection: the host may have accepted these bytes. Tell the
                 // caller that ordered replay or a retry is still pending, rather than report
                 // an error for a mutation that can subsequently appear.
@@ -471,8 +475,7 @@ fn retained_state(error: &SdkError) -> SendState {
 fn is_retryable(error: &SdkError) -> bool {
     super::pacing::is_gateway_refusal(error)
         || super::session::is_host_unreachable(error)
-        || matches!(error, SdkError::Mls { code: "internal" | "token_epoch_stale", detail }
-            if !commit::definitive_refusal(detail))
+        || matches!(error, SdkError::Mls { code: "internal" | "token_epoch_stale", .. })
 }
 
 fn error_code(error: &SdkError) -> &'static str {
@@ -548,12 +551,8 @@ pub(super) fn settle_refusal(
     events: &mut Vec<super::events::GroupEvent>,
 ) -> Result<bool, SdkError> {
     let SdkError::Mls { code, detail } = error else { return Ok(false) };
-    // submit rewrites host quota/paced into a bucket detail. A gateway's source refusal is
-    // separately tagged and must never be mistaken for either host response.
-    let refused = commit::definitive_refusal(detail)
-        || *code == "rate_limited"
-            && (detail == "post" || detail.starts_with("post:"));
-    if !refused {
+    // A stale token epoch and every rate limit stay retryable, exactly as in `is_retryable`.
+    if !commit::definitive_refusal(detail) || detail == "token_epoch_stale" {
         return Ok(false);
     }
     let Some(out) = store.outbox(&group.group_id)? else { return Ok(false) };
@@ -570,9 +569,10 @@ pub(super) fn settle_refusal(
             return Ok(None);
         }
         let mutation = super::mutation::refuse_outbox(pending, &group.group_id, &post, reason)?;
-        let unsent = pending.history(&group.group_id)?.iter().any(|row| {
-            row.is_me && row.post_id == b64(&post) && row.log_seq.is_none()
-        });
+        let unsent = pending
+            .history(&group.group_id)?
+            .iter()
+            .any(|row| row.is_me && row.post_id == b64(&post) && row.log_seq.is_none());
         if unsent {
             super::media::fail_post(pending, &group.group_id, &post, reason)?;
         }
