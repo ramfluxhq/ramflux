@@ -2,13 +2,16 @@
 // Copyright (c) 2026 Span Brain
 
 //! Encoded video on the existing RTC payloader/packetizer and raw local track.
-use super::{SealedVideo, VideoFoundation, VideoFrame};
+use super::{VideoFoundation, VideoFrame};
 use crate::Error;
 use bytes::Bytes;
 use rtc::rtp::{self, packetizer::Packetizer};
 use rtc::rtp_transceiver::rtp_sender::{RTCPFeedback, RTCRtpCodec, RTCRtpCodecParameters};
 use std::{
-    sync::{Arc, Mutex, MutexGuard, atomic::AtomicU64},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, watch};
@@ -18,8 +21,9 @@ use webrtc::media_stream::track_local::{
 use webrtc::media_stream::track_remote::TrackRemote;
 use webrtc::rtp_transceiver::RtpSender;
 
-const FRAME_MIN_US: u64 = 33_333;
-const FRAME_MAX_US: u64 = 66_667;
+const FRAME_MIN_US: u64 = 25_000;
+const FRAME_MAX_US: u64 = 80_000;
+static KEYFRAME_REQUEST: AtomicU32 = AtomicU32::new(0);
 const JOB_LIFETIME: Duration = Duration::from_millis(100);
 const VIDEO_PAYLOAD: u8 = 102;
 
@@ -27,6 +31,7 @@ pub(crate) struct VideoTrack {
     pub local: Arc<TrackLocalStaticRTP>,
     pub sender: Arc<dyn RtpSender>,
     pub ssrc: u32,
+    pub feedback_active: Arc<AtomicBool>,
 }
 
 /// Signed directional state, installed by the account owner, never supplied with a frame.
@@ -64,14 +69,23 @@ impl Controls {
     pub(super) fn request_idr(&mut self) {
         self.need_idr = true;
         if self.requested_at.is_none_or(|last| last.elapsed() >= Duration::from_secs(1)) {
-            self.request = self.request.saturating_add(1);
-            self.requested_at = Some(Instant::now());
+            if let Ok(previous) =
+                KEYFRAME_REQUEST
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| value.checked_add(1))
+            {
+                self.request = previous + 1;
+                self.requested_at = Some(Instant::now());
+            } else {
+                self.closed = true;
+            }
         }
     }
 }
 
 struct Job {
-    sealed: SealedVideo,
+    frame: VideoFrame,
+    generation: u64,
+    reserved_bytes: u64,
     revision: u32,
     pts_us: u64,
     idr: bool,
@@ -83,6 +97,7 @@ pub(crate) struct VideoTransport {
     pub(super) controls: Arc<Mutex<Controls>>,
     pub(super) foundation: VideoFoundation,
     target: Arc<AtomicU64>,
+    feedback_active: Arc<AtomicBool>,
     jobs: mpsc::Sender<Job>,
     cancel: watch::Sender<bool>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -95,6 +110,7 @@ impl VideoTransport {
         foundation: VideoFoundation,
         target: Arc<AtomicU64>,
     ) -> Self {
+        let feedback_active = Arc::clone(&track.feedback_active);
         let controls = Arc::new(Mutex::new(Controls {
             direction: VideoDirection::default(),
             last_input: None,
@@ -125,7 +141,15 @@ impl VideoTransport {
             controls.clone(),
             cancelled,
         ));
-        Self { controls, foundation, target, jobs, cancel, tasks: vec![writer, feedback, reader] }
+        Self {
+            controls,
+            foundation,
+            target,
+            feedback_active,
+            jobs,
+            cancel,
+            tasks: vec![writer, feedback, reader],
+        }
     }
 
     pub(crate) fn configure(&self, direction: VideoDirection) -> Result<(), Error> {
@@ -134,7 +158,11 @@ impl VideoTransport {
             return Err(rejected());
         }
         if state.direction != direction {
-            self.foundation.reset_track()?;
+            let sender_changed = direction.send_enabled != state.direction.send_enabled
+                || direction.local_revision != state.direction.local_revision;
+            if sender_changed {
+                self.foundation.fence_sender()?;
+            }
             if !direction.receive_enabled {
                 self.foundation.release_receiver()?;
             }
@@ -144,15 +172,17 @@ impl VideoTransport {
             {
                 state.starting = true;
             }
-            if direction.send_enabled {
+            if sender_changed && direction.send_enabled {
                 state.request_idr();
             }
+            self.feedback_active
+                .store(direction.send_enabled || direction.receive_enabled, Ordering::Relaxed);
             state.direction = direction;
         }
         Ok(())
     }
 
-    pub(crate) fn submit(&self, frame: &VideoFrame) -> Result<(), Error> {
+    pub(crate) fn submit(&self, frame: VideoFrame) -> Result<(), Error> {
         let mut state = lock(&self.controls)?;
         let direction = state.direction;
         if state.closed
@@ -162,7 +192,7 @@ impl VideoTransport {
             return Err(rejected());
         }
         let idr = frame.metadata.flags & 3 == 3;
-        check_cadence(&mut state, frame)?;
+        check_cadence(&mut state, &frame)?;
         state.last_input = Some((frame.metadata.frame_id, frame.metadata.pts_us));
         if state.need_idr && !idr {
             return Err(Error::rejected("video needs SPS/PPS and IDR"));
@@ -177,8 +207,8 @@ impl VideoTransport {
             return Err(Error::rejected("video held for voice bandwidth"));
         }
         credit(&mut state, target);
-        let sealed = self.foundation.seal(frame).inspect_err(|_| state.request_idr())?;
-        let length = self.foundation.submit(&sealed, <[u8]>::len)?;
+        // Conservative EBSP/metadata upper bound: admission never needs AEAD or a sealed copy.
+        let length = frame.avcc.len().saturating_mul(3) / 2 + 512;
         let charge = u64::try_from(length).map_err(|_| rejected())?;
         if charge > state.tokens {
             state.request_idr();
@@ -191,9 +221,10 @@ impl VideoTransport {
             idr,
             request: state.request,
             admitted: Instant::now(),
-            sealed,
+            generation: self.foundation.generation()?,
+            reserved_bytes: charge,
+            frame,
         };
-        self.foundation.submit(&job.sealed, |_| ())?;
         permit.send(job);
         if idr {
             state.need_idr = false;
@@ -241,6 +272,7 @@ impl VideoTransport {
     }
 
     pub(crate) fn close(&self) {
+        self.feedback_active.store(false, Ordering::Relaxed);
         self.cancel.send_replace(true);
         if let Ok(mut state) = self.controls.lock() {
             state.closed = true;
@@ -267,7 +299,7 @@ fn check_cadence(state: &mut Controls, frame: &VideoFrame) -> Result<(), Error> 
         if delta > FRAME_MAX_US && !state.starting {
             state.request_idr();
             return Err(Error::rejected(
-                "video requires 15 to 30 fps; restart the video track after a pause",
+                "video cadence exceeds 80 ms; restart the video track after a pause",
             ));
         }
     }
@@ -358,6 +390,17 @@ async fn write_job(
     controls: &Mutex<Controls>,
     foundation: &VideoFoundation,
 ) -> Result<(), Error> {
+    // This worker owns the bounded plaintext. Never seal under Controls or on the account actor.
+    let sealed = foundation.seal_at(&job.frame, job.generation)?;
+    let data = foundation.submit(&sealed, Bytes::copy_from_slice)?;
+    // Return conservative escape headroom promptly. Steady-state metering charges
+    // actual wire bytes, so the reservation itself cannot force a P-frame/IDR loop.
+    let actual = u64::try_from(data.len()).map_err(|_| rejected())?;
+    {
+        let mut state = lock(controls)?;
+        state.tokens =
+            state.tokens.saturating_add(job.reserved_bytes.saturating_sub(actual)).min(73_000);
+    }
     let parameters = sender.get_parameters().await?;
     let codec = parameters
         .rtp_parameters
@@ -368,7 +411,6 @@ async fn write_job(
                 && codec.rtp_codec.sdp_fmtp_line.contains("42e01f")
         })
         .ok_or_else(rejected)?;
-    let data = foundation.submit(&job.sealed, Bytes::copy_from_slice)?;
     let mut packets = packetizer.packetize(Instant::now(), &data, 0)?;
     if packets.is_empty() || packets.len() > 128 {
         return Err(rejected());
@@ -388,7 +430,7 @@ async fn write_job(
             {
                 return Err(rejected());
             }
-            foundation.submit(&job.sealed, |_| ())?;
+            foundation.submit(&sealed, |_| ())?;
         }
         // The write future owns one already-admitted packet; epoch changes fence the next one.
         local.write_rtp(packet).await?;

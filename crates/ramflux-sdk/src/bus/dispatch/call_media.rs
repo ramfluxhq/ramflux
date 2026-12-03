@@ -63,10 +63,13 @@ fn set_video(account: &mut LocalBusAccountState, body: &VideoBody) -> Result<Val
         .get(&body.call_id)
         .cloned()
         .ok_or_else(|| invalid("call not live"))?;
-    if next.row.state != "active" || next.media_held {
+    if next.row.state != "active" || (body.enabled && next.media_held) {
         return Err(invalid("video requires an answered call"));
     }
-    account.client.current_call_media_authority(&next)?;
+    // Closing the local camera never needs a fresh grant or an unheld transport.
+    if body.enabled {
+        account.client.current_call_media_authority(&next)?;
+    }
     next.set_video(body.enabled, crate::time::now_unix_timestamp())?;
     account.client.account_db()?.write_transaction(|| account.client.persist_live_call(&next))?;
     let row = serde_json::to_value(&next.row)?;

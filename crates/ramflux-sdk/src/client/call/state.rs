@@ -460,7 +460,7 @@ impl LiveCall {
         Ok(())
     }
 
-    /// Initial local camera consent follows the explicit video invite/answer.
+    /// Initial callee camera consent follows the explicit local video answer.
     fn queue_video_track(&mut self, now: i64) -> Result<(), SdkError> {
         self.set_video(true, now)?;
         Ok(())
@@ -582,11 +582,8 @@ impl LiveCall {
                 if self.row.state == "outgoing_ringing" {
                     self.negotiate_video(video_selection.as_ref());
                 }
-                let selected = self.apply_answer(c, now)?;
-                if selected && self.video.is_negotiated() {
-                    self.queue_video_track(now)?;
-                }
-                return Ok(selected);
+                // A peer answer changes peer consent only. Capture requires a local action.
+                return self.apply_answer(c, now);
             }
             CallAction::AnsweredElsewhere if self.local == self.callee => {
                 self.finish("answered_elsewhere", c.created_at)?;
@@ -629,7 +626,7 @@ impl LiveCall {
             CallAction::VideoTrack { .. }
                 if matches!(self.row.state.as_str(), "connecting" | "active") =>
             {
-                self.admit_video_control(c, now)?;
+                self.admit_video_control(c)?;
             }
             CallAction::Sdp { .. } | CallAction::Ice { .. } => {}
             CallAction::Restart { generation } => {
@@ -641,7 +638,7 @@ impl LiveCall {
         Ok(false)
     }
 
-    fn admit_video_control(&mut self, control: &CallControl, now: i64) -> Result<(), SdkError> {
+    fn admit_video_control(&mut self, control: &CallControl) -> Result<(), SdkError> {
         let CallAction::VideoTrack { revision, enabled, max_rung } = &control.body else {
             return Err(invalid("video track control required"));
         };
@@ -650,12 +647,6 @@ impl LiveCall {
             return Err(invalid("video track from a device that is not selected"));
         }
         self.video.admit(*revision, *enabled, *max_rung)?;
-        if self.local == self.caller
-            && self.video.is_negotiated()
-            && self.video.state.local_revision == 0
-        {
-            self.queue_video_track(now)?;
-        }
         self.row.video = self.video.state.clone();
         self.row.seq =
             self.row.seq.checked_add(1).ok_or_else(|| invalid("row sequence exhausted"))?;

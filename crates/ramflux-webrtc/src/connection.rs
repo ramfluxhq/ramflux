@@ -118,10 +118,10 @@ impl VoiceTransport {
             .configure(direction)
     }
 
-    /// Copies/seals one encoded AU into a bounded asynchronous sender, never the audio mutex.
+    /// Moves one encoded AU into a bounded asynchronous sender; its worker seals it.
     /// # Errors
     /// Consent, metadata, queue, bitrate or profile admission failed.
-    pub fn submit_video(&self, frame: &crate::video::VideoFrame) -> Result<(), Error> {
+    pub fn submit_video(&self, frame: crate::video::VideoFrame) -> Result<(), Error> {
         self.ensure_media_active()?;
         self.inner.video.as_ref().ok_or_else(|| Error::rejected("video not offered"))?.submit(frame)
     }

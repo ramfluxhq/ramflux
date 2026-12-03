@@ -377,7 +377,11 @@ impl VoiceHub {
         if let Some(material) = pending.take() {
             // No video track was published with the initial setup material. Do not
             // carry its receive keys into a newer roster that arrived during startup.
-            let _ = transport.video_foundation().retire_leaves(&startup.material.member_leaves);
+            let video = transport.video_foundation();
+            if video.retire_leaves(&startup.material.member_leaves).is_err() {
+                video.close();
+                tracing::warn!("video retirement failed; video keys erased");
+            }
             transport.install_material(&material).map_err(super::map_error)?;
             session.bumps = session.bumps.saturating_add(1);
         } else if session.epoch != startup.material.epoch {
@@ -461,7 +465,11 @@ impl VoiceHub {
         match &mut session.state {
             State::Starting { pending } => *pending = Some(material),
             State::Active(transport) => {
-                let _ = transport.video_foundation().retire_leaves(&retired);
+                let video = transport.video_foundation();
+                if video.retire_leaves(&retired).is_err() {
+                    video.close();
+                    tracing::warn!("video retirement failed; video keys erased");
+                }
                 transport.install_material(&material).map_err(super::map_error)?;
                 session.bumps = session.bumps.saturating_add(1);
             }

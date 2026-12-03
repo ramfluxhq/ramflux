@@ -363,7 +363,7 @@ impl OwnedMedia {
             },
             avcc: zeroize::Zeroizing::new(au.data.clone()),
         };
-        transport.submit_video(&frame).map_err(super::voice_link::map_error)
+        transport.submit_video(frame).map_err(super::voice_link::map_error)
     }
 
     fn video_transport(&self) -> Result<VoiceTransport, SdkError> {
@@ -540,7 +540,6 @@ impl RamfluxClient {
         call_id: &str,
         au: &AccessUnit,
     ) -> Result<InProcessMediaStatus, SdkError> {
-        self.reconcile_in_process_media()?;
         if au.rotation >= 4 || au.data.len() > MAX_AU_BYTES {
             return Err(SdkError::LocalBus("voice call: video frame refused".into()));
         }
@@ -560,13 +559,24 @@ impl RamfluxClient {
         call_id: &str,
         capacity: usize,
     ) -> Result<TakeOutcome, SdkError> {
-        self.reconcile_in_process_media()?;
         let owned = self
             .in_process_media
             .as_ref()
             .filter(|owned| owned.receipt.call_id == call_id)
             .ok_or_else(unavailable)?;
         owned.take_video(capacity)
+    }
+
+    pub(crate) fn cached_video_status(
+        &self,
+        call_id: &str,
+    ) -> Result<InProcessMediaStatus, SdkError> {
+        let owned = self
+            .in_process_media
+            .as_ref()
+            .filter(|owned| owned.receipt.call_id == call_id)
+            .ok_or_else(unavailable)?;
+        Ok(owned.snapshot())
     }
 
     /// Open or close the PCM bridge for one owned call.

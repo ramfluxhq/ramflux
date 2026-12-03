@@ -177,7 +177,8 @@ journaled within that tick and a pending stats row is published after its window
 Video uses the same signed call and WebRTC peer connection as voice. The host
 captures, encodes, decodes and renders; the SDK transports encoded H.264 only.
 Invite with `call.invite {conversation_id, video:true}` and answer with
-`call.answer {call_id, video:true}` to enable both directions. Omitting video
+`call.answer {call_id, video:true}` to accept video, then explicitly enable the
+caller camera with set_video(true). Omitting video
 answers with voice. A compatible video invitation can be accepted later with
 `call.media.set_video {call_id, enabled:true}`. This in-process-only method
 returns the public call row and journals `call.changed`. `enabled:false` stops
@@ -188,12 +189,22 @@ start a new video call. Unsupported video profiles settle as voice.
 The call row has `video` with `offered`, `negotiated`, `local_enabled`,
 `peer_enabled`, `local_receive_enabled`, `peer_receive_enabled`, `local_revision`,
 `peer_revision` and `max_rung`. The receive fields report consent. Revisions are
-monotonic per direction, start at 1 and permit at most 32 local/peer state
-changes. They are JSON integers. Submit the current `local_revision` as the
+monotonic per direction and start at 1. Enables use revisions 1–31; revision 32
+is reserved for the final disable. On an active call, disable needs neither a
+fresh authority grant nor an unheld transport. Disable always succeeds locally and is
+accepted from the selected authenticated peer even at/above the budget (its
+revision is clamped to u32 and never decreases). Repeated disable is idempotent.
+They are JSON integers. Submit the current `local_revision` as the
 frame's `track_revision`; received metadata names `peer_revision`. A stale
-revision is refused. `enabled` expresses the host's explicit consent: the host
+enable revision is refused. `enabled` expresses the host's explicit consent: the host
 must stop capture before background, lock or camera permission loss, and call
 set_video(false). The SDK also fences media on loss of call/account authority.
+Remote Answer and VideoTrack controls update only peer consent/state; they
+never enable the local camera. Only a local answer accepting video or a local
+set_video(true) enables capture. A video invite offers receive consent; the
+caller explicitly calls set_video(true) after the call becomes active, including
+when accepting video after a voice-only answer. A late peer enable cannot
+restore a local camera that was turned off.
 Start capture only for an active, negotiated call with `local_enabled` and
 `peer_receive_enabled`, while foreground and camera permission is granted.
 
@@ -203,8 +214,11 @@ Submit/take four-byte-length AVCC access units, at most 48,000 bytes and 64 NALs
 SPS/PPS are at most 1,024 bytes. Use H.264 Constrained Baseline `42e01f`, packet
 format 2, at **15–30 fps** (640x480/15 fps acceptance target, 1280x720/30 ceiling).
 Lower rates cannot satisfy the 100 ms reassembly deadline with the library's
-next-timestamp lookahead. Consecutive input timestamps must be 33,333–66,667 us
-apart. A pause drops its final AU: use set_video(false), then set_video(true)
+next-timestamp lookahead. Consecutive input timestamps may be 25,000–80,000 us
+apart: this includes nominal 15–30 fps with capture-clock jitter. The 80 ms
+upper bound leaves 20 ms of the 100 ms first-packet reassembly window for
+packetization, network and scheduling; it is not a guarantee on a delayed
+network. Sustained capture should still target 15–30 fps. A pause drops its final AU: use set_video(false), then set_video(true)
 and a new SPS/PPS+IDR to restart the cadence. IDR alone cannot bypass the floor.
 Use strictly increasing frame IDs and presentation timestamps on the call's
 microsecond clock. Frame IDs, timestamps and configuration revisions belong
@@ -220,7 +234,19 @@ is the encoder's adaptation input. The target is zero when bandwidth cannot
 cover voice plus the minimum video rung, or when video keys have been fenced;
 retain voice and pause video. `keyframe_request_revision` advances for a peer
 PLI or local restart; submit SPS/PPS+IDR to acknowledge it through
-`keyframe_ack_revision`. Requests are coalesced to at most one per second.
+`keyframe_ack_revision`. Requests are coalesced to at most one per second per transport; nonzero request
+IDs are process-wide monotonic across transport replacement. Exhaustion closes
+video. Zero on an inactive/replacement transport means no request yet.
+Video RTP uses a separate library pacer with the GCC estimate less 64 kb/s;
+voice reserves 64 kb/s and dequeues first, so it cannot sit behind a video IDR
+FIFO. Each video AU is metered conservatively before queueing, with a 73 KB
+burst and two jobs; the writer seals off the account actor and has a 100 ms
+admission-to-write deadline. RTP departure/network delay still needs real-run
+measurement. Submit, take and native video status use cached SDK authority:
+events and the existing 125 ms media tick refresh it, and epoch/track/close
+fences invalidate queued work. They perform no per-frame DB read or journal
+flush. Already-receive-admitted, ahead-of-track authenticated AUs remain in the bounded receive queue
+until signalling catches up; a peer toggle does not reset the local sender.
 take returns only authenticated remote AUs; an undersized output buffer retains
 the head AU. There is no local submit/take echo. Camera/rendering interoperability,
 delivery rate and voice performance require a real call verification.

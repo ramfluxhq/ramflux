@@ -15,6 +15,7 @@ use tokio::sync::oneshot;
 pub(crate) enum MediaCommand {
     Open { call_id: String, expected_seq: u64 },
     Status { call_id: String },
+    VideoStatus { call_id: String },
     AudioActive { call_id: String, active: bool },
     Close { call_id: String },
     SubmitVideo { call_id: String, au: Box<AccessUnit> },
@@ -66,6 +67,18 @@ impl InProcessMediaControl {
         call_id: &str,
     ) -> Result<InProcessMediaStatus, SdkError> {
         self.status_request(account, MediaCommand::Status { call_id: call_id.to_owned() }).await
+    }
+
+    /// Cached authority snapshot for high frequency native video polling.
+    /// # Errors
+    /// Returns the owning writer's typed refusal.
+    pub async fn video_status(
+        &self,
+        account: &str,
+        call_id: &str,
+    ) -> Result<InProcessMediaStatus, SdkError> {
+        self.status_request(account, MediaCommand::VideoStatus { call_id: call_id.to_owned() })
+            .await
     }
 
     /// Report audio readiness. A host report cannot open an SDK authority gate.
@@ -172,12 +185,22 @@ pub(super) fn apply(
     account: &mut super::state::LocalBusAccountState,
     command: MediaCommand,
 ) -> Result<MediaResult, SdkError> {
-    reconcile(account);
+    if !matches!(
+        command,
+        MediaCommand::SubmitVideo { .. }
+            | MediaCommand::TakeVideo { .. }
+            | MediaCommand::VideoStatus { .. }
+    ) {
+        reconcile(account);
+    }
     let client = &mut account.client;
     match command {
         MediaCommand::Open { call_id, expected_seq } => client
             .start_in_process_media(&call_id, expected_seq)
             .map(|status| MediaResult::Status(Box::new(status))),
+        MediaCommand::VideoStatus { call_id } => {
+            client.cached_video_status(&call_id).map(|status| MediaResult::Status(Box::new(status)))
+        }
         MediaCommand::Status { call_id } => client
             .in_process_media_status(&call_id)
             .map(|status| MediaResult::Status(Box::new(status))),

@@ -6,6 +6,7 @@
 mod crypto;
 pub(crate) mod feedback;
 mod owner;
+pub(crate) mod pacing;
 mod profile;
 mod receive;
 pub(crate) mod transport;

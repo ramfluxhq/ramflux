@@ -307,7 +307,7 @@ pub extern "C" fn ramflux_v2_video_status(
             return Err(invalid("status"));
         }
         let media = control(client)?;
-        let status = drive(media.status(&account, &call_id))?
+        let status = drive(media.video_status(&account, &call_id))?
             .map_err(|error| super::super::map_sdk_error(&error))?;
         write_status(
             out,

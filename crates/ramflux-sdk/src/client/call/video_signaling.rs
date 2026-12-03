@@ -116,21 +116,20 @@ impl VideoTrackPeer {
     pub(crate) fn is_capable(&self) -> bool {
         self.capable
     }
-    pub(crate) fn is_negotiated(&self) -> bool {
-        self.state.negotiated.is_enabled()
-    }
 
     pub(crate) fn local(&mut self, enabled: bool) -> Result<Option<CallAction>, SdkError> {
-        if !self.capable {
+        if enabled && !self.capable {
             return Err(invalid("video not offered or incompatible"));
         }
         if self.state.local_revision != 0 && self.state.local_enabled.is_enabled() == enabled {
             return Ok(None);
         }
-        if self.state.local_revision >= MAX_VIDEO_STATE_CHANGES {
+        // Revision 32 is reserved for the final off. Off remains idempotently available.
+        if enabled && self.state.local_revision >= MAX_VIDEO_STATE_CHANGES - 1 {
             return Err(invalid("video state change budget"));
         }
-        self.state.local_revision += 1;
+        self.state.local_revision =
+            self.state.local_revision.saturating_add(1).min(MAX_VIDEO_STATE_CHANGES);
         self.state.local_enabled = enabled.into();
         if enabled {
             self.consent.local = true;
@@ -150,16 +149,17 @@ impl VideoTrackPeer {
         enabled: bool,
         max_rung: u32,
     ) -> Result<(), SdkError> {
-        if !self.capable || max_rung > self.state.max_rung {
+        if enabled && (!self.capable || max_rung > self.state.max_rung) {
             return Err(invalid("video not offered or unsupported rung"));
         }
-        if revision <= u64::from(self.state.peer_revision)
-            || revision > u64::from(MAX_VIDEO_STATE_CHANGES)
+        if enabled
+            && (revision <= u64::from(self.state.peer_revision)
+                || revision >= u64::from(MAX_VIDEO_STATE_CHANGES))
         {
             return Err(invalid("video track revision or budget"));
         }
         self.state.peer_revision =
-            u32::try_from(revision).map_err(|_| invalid("video revision"))?;
+            self.state.peer_revision.max(u32::try_from(revision).unwrap_or(u32::MAX));
         self.state.peer_enabled = enabled.into();
         if enabled {
             self.consent.peer = true;

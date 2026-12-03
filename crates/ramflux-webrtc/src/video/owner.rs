@@ -237,6 +237,50 @@ impl VideoFoundation {
         Ok(SealedVideo { bytes, generation: state.generation, owner: Arc::downgrade(&self.shared) })
     }
 
+    /// Snapshot the sender fence before queueing unsealed work.
+    /// # Errors
+    /// Poisoned or closed video owner.
+    pub(crate) fn generation(&self) -> Result<u64, Error> {
+        let state = self.shared.lock().map_err(|_| profile::reject())?;
+        if state.closed {
+            return Err(profile::reject());
+        }
+        Ok(state.generation)
+    }
+
+    /// Seal outside the account actor, only if the admission fence is still current.
+    /// # Errors
+    /// Retired generation, invalid profile or encryption failure.
+    pub(crate) fn seal_at(
+        &self,
+        frame: &VideoFrame,
+        generation: u64,
+    ) -> Result<SealedVideo, Error> {
+        let mut state = self.shared.lock().map_err(|_| profile::reject())?;
+        if state.closed || state.generation != generation {
+            return Err(profile::reject());
+        }
+        let bytes = state.crypto.as_mut().ok_or_else(profile::reject)?.seal(frame)?;
+        Ok(SealedVideo { bytes, generation, owner: Arc::downgrade(&self.shared) })
+    }
+
+    /// Fence local sender work without discarding independent peer receive state.
+    /// # Errors
+    /// Poisoned/closed owner or generation exhaustion.
+    pub(crate) fn fence_sender(&self) -> Result<(), Error> {
+        let mut state = self.shared.lock().map_err(|_| profile::reject())?;
+        if state.closed {
+            return Err(profile::reject());
+        }
+        state.generation = state.generation.checked_add(1).ok_or_else(profile::reject)?;
+        Ok(())
+    }
+
+    /// Erase all video material after an authority/retirement failure. Voice remains independent.
+    pub fn close(&self) {
+        self.shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner).close();
+    }
+
     /// Checks the generation immediately before synchronous packet submission/retransmission.
     /// The epoch/close lock stays held for the submission; the closure must not await/reenter.
     /// # Errors
@@ -296,11 +340,19 @@ impl VideoFoundation {
     ) -> Result<Option<VideoFrame>, Error> {
         let mut guard = self.shared.lock().map_err(|_| profile::reject())?;
         guard.service(Instant::now());
-        if revision.is_some_and(|revision| {
-            guard.completed.front().is_some_and(|frame| frame.metadata.track_revision != revision)
-        }) {
-            guard.loss();
-            return Ok(None);
+        if let Some(revision) = revision {
+            while guard
+                .completed
+                .front()
+                .is_some_and(|frame| frame.metadata.track_revision < revision)
+            {
+                guard.completed.pop_front();
+            }
+            // Signalling can arrive after authenticated media. Keep the bounded future AU.
+            if guard.completed.front().is_some_and(|frame| frame.metadata.track_revision > revision)
+            {
+                return Ok(None);
+            }
         }
         if guard.completed.front().is_some_and(|frame| frame.avcc.len() > capacity) {
             return Err(Error::rejected("video buffer too small"));

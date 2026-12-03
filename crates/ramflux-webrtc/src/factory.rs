@@ -4,7 +4,7 @@
 //! Peer connection factory. Defaults omit GCC, the pacer and the TWCC sender, so
 //! this module installs them explicitly and publishes the GCC target.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -198,7 +198,9 @@ impl PeerConnectionEventHandler for Handler {
 /// The runtime, the media engine, or the peer connection failed to start.
 pub async fn build(config: &TransportConfig) -> Result<Built, Error> {
     let runtime = shared_runtime()?;
-    let (media, registry, target_bits) = configured_media(config.video)?;
+    let video_feedback = Arc::new(AtomicBool::new(false));
+    let (media, registry, target_bits) =
+        configured_media(config.video, Arc::clone(&video_feedback))?;
     let codec = opus_codec();
     let policy =
         if config.relay_only { RTCIceTransportPolicy::Relay } else { RTCIceTransportPolicy::All };
@@ -259,7 +261,7 @@ pub async fn build(config: &TransportConfig) -> Result<Built, Error> {
         ),
     )?);
     let sender = peer.add_track(Arc::clone(&local) as Arc<dyn TrackLocal>).await?;
-    let video = build_video(&peer, config.video).await?;
+    let video = build_video(&peer, config.video, video_feedback).await?;
     Ok(Built {
         peer,
         local,
@@ -280,6 +282,7 @@ pub async fn build(config: &TransportConfig) -> Result<Built, Error> {
 async fn build_video(
     peer: &Arc<dyn PeerConnection>,
     enabled: bool,
+    feedback_active: Arc<AtomicBool>,
 ) -> Result<Option<crate::video::transport::VideoTrack>, Error> {
     let video = if enabled {
         let video_ssrc = fresh_ssrc()?;
@@ -302,6 +305,7 @@ async fn build_video(
             local: track,
             sender: video_sender,
             ssrc: video_ssrc,
+            feedback_active,
         })
     } else {
         None
@@ -309,7 +313,10 @@ async fn build_video(
     Ok(video)
 }
 
-fn configured_media(video: bool) -> Result<(MediaEngine, Registry, Arc<AtomicU64>), Error> {
+fn configured_media(
+    video: bool,
+    feedback_active: Arc<AtomicBool>,
+) -> Result<(MediaEngine, Registry, Arc<AtomicU64>), Error> {
     let mut media = MediaEngine::default();
     let codec = opus_codec();
     media.register_codec(codec.clone(), RtpCodecKind::Audio)?;
@@ -325,8 +332,14 @@ fn configured_media(video: bool) -> Result<(MediaEngine, Registry, Arc<AtomicU64
     let registry =
         configure_congestion_control(registry, estimator, CongestionFeedback::Twcc, &mut media)?;
     let registry = registry.with(Slot::JitterBuffer, JitterBufferBuilder::new().build());
-    let registry =
-        registry.with(Slot::from(100_000), crate::video::feedback::KeyframeFeedback::default());
+    let registry = if video {
+        registry.with(Slot::Pacer, crate::video::pacing::MediaPacer::new()).with(
+            Slot::from(100_000),
+            crate::video::feedback::KeyframeFeedback::new(feedback_active),
+        )
+    } else {
+        registry
+    };
     Ok((media, registry, target_bits))
 }
 
