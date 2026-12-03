@@ -124,9 +124,25 @@ fn transfer_target(
         return Err(host::fail("policy_rejected", "handover requires an active non-agent leaf"));
     }
     let now = crate::custody::network_now()?;
-    let authority = client.current_custody_authority(anchor, now)?.ok_or_else(|| {
-        host::fail("credential_rejected", "handover device authority unavailable")
-    })?;
+    // Retryable while the own authority record is missing or its head is not fresh: the
+    // demand below asks the head-refresh courier to fetch it, and the same operation id retries.
+    let authority = client
+        .current_custody_authority(anchor, now)?
+        .ok_or_else(|| host::fail("stale", "handover device authority unavailable"))?;
+    if let Err(error) = client.require_fresh_custody_head(
+        crate::client::identity_authority::HeadUse::NewAuthorization,
+        anchor,
+        authority.envelope(),
+    ) {
+        if !matches!(error, SdkError::FreshHeadRequired { .. }) {
+            return Err(error);
+        }
+        client.manifest_demand.request_throttled(anchor);
+        return Err(host::fail("stale", "handover device authority head is not fresh"));
+    }
+    if authority.revoked_ids().contains(device) {
+        return Err(host::fail("credential_rejected", "handover device is revoked"));
+    }
     let enrolled = authority
         .envelope()
         .body
@@ -147,6 +163,41 @@ fn transfer_target(
         return Err(host::fail("policy_rejected", "handover requires a human device"));
     }
     Ok(target)
+}
+
+/// The requesting sibling of a forwarded owner command must be a currently authorized,
+/// non-revoked human device with the group capability. A proven revocation or a non-human
+/// device is a deterministic receive refusal (dead-lettered, cursor advances); unknown or
+/// not-yet-visible authority defers the receipt as pending and is retried.
+pub(super) fn require_group_sibling(
+    client: &crate::RamfluxClient,
+    requester: &ramflux_protocol::message::QualifiedDevice,
+) -> Result<(), SdkError> {
+    let (anchor, device) = (requester.account_anchor.as_str(), requester.device_id.as_str());
+    let now = crate::custody::network_now()?;
+    let authority = client.current_custody_authority(anchor, now)?.ok_or_else(|| {
+        SdkError::InboundPending("own group requester authority unavailable".into())
+    })?;
+    if authority.revoked_ids().contains(device) {
+        return Err(SdkError::InboundRejected("own group requester is revoked".into()));
+    }
+    let certificate = authority
+        .authorize(
+            &ramflux_protocol::custody::DeviceRef {
+                account_anchor: anchor.to_owned(),
+                device_id: device.to_owned(),
+                device_epoch: requester.device_epoch,
+            },
+            "group",
+            now,
+        )
+        .map_err(|_| {
+            SdkError::InboundPending("own group requester authority not yet established".into())
+        })?;
+    if certificate.principal_kind != ramflux_protocol::PrincipalKind::Human {
+        return Err(SdkError::InboundRejected("own group requester must be a human device".into()));
+    }
+    Ok(())
 }
 
 fn select(parts: &Parts<'_>, group: &GroupRow, anchor: &str) -> Result<RosterEntry, SdkError> {

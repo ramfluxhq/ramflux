@@ -140,7 +140,7 @@ For an online handover to another of your own devices, use `--to ANCHOR/DEVICE_I
 Using your own anchor alone selects the requesting device. The current owner device must be
 online to execute the transfer; retry a queued request with the same operation ID. Check the
 returned owner device, then remove the old device. Removing or recovering an account device
-does not itself transfer group ownership.
+does not itself transfer group ownership, and revoking the owner's device before the handover leaves the group without an owner able to act.
 
 `group bans list` is admin-only and reads local state. `group member unban` needs no
 operation id.

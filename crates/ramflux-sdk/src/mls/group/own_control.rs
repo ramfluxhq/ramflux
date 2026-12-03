@@ -227,6 +227,7 @@ fn receive_owner_control(
                 || store.read::<g::OwnGroupReply>(DECISIONS, &key)?.is_some();
             if !replay {
                 ownership::require_active(&group)?;
+                ownership::require_group_sibling(client, initiator)?;
             }
             let owner = super::presentation::subject(&store, &group, &group.owner_p)?;
             if !replay
