@@ -196,6 +196,7 @@ pub(crate) fn prepare_receive(
     account: &LocalBusAccountState,
     generation: u64,
 ) -> Result<super::connection_manager::ReceivePlan, SdkError> {
+    account.client.maintain_generated_history()?;
     account.client.prune_surface_resync_state()?;
     let db = account.client.account_db()?;
     let target = account.target_delivery_id.as_str();

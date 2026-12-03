@@ -2,8 +2,8 @@
 // Copyright (c) 2026 Span Brain
 
 //! Enrollment history over the generation-1 own-device history path. The job is finished when the
-//! gateway has durably accepted every history page for the target's inbox (the transfer row is
-//! done); an explicit target acknowledgement is a post-Demo-B design follow-up.
+//! receiver has acknowledged every durably applied or refused history page. Refusal counts
+//! remain visible through the history progress API and events.
 use crate::{GatewaySessionAccess, RamfluxClient, SdkError};
 use ramflux_storage::PairingOwnSyncJob;
 /// Whether the durable history transfer for an enrolled device has finished.
@@ -11,7 +11,7 @@ use ramflux_storage::PairingOwnSyncJob;
 pub(crate) enum PairingHistoryProgress {
     /// Pages remain; the transfer is durable and resumes after a restart.
     Pending,
-    /// The gateway durably accepted every page for the target.
+    /// The receiver durably settled every page for the target.
     Complete,
 }
 impl RamfluxClient {
