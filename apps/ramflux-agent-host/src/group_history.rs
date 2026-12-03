@@ -80,9 +80,11 @@ pub(crate) async fn find(
     Ok(None)
 }
 
-/// PRX's exact reset matcher has not arrived. The dispatch explicitly requires this placeholder.
-pub(crate) const fn is_reset(_text: &str) -> bool {
-    false
+/// Match the reset command using the peer's whitespace and mention rules.
+pub(crate) fn is_reset(text: &str) -> bool {
+    let mut segments = text.split_whitespace().filter(|segment| !segment.starts_with('@'));
+    segments.next().is_some_and(|segment| segment.eq_ignore_ascii_case("/new"))
+        && segments.next().is_none()
 }
 
 pub(crate) async fn reset_allowed(
