@@ -53,7 +53,7 @@ pub(super) fn observe(
             envelope: entry.envelope.envelope_id.clone(),
             source: source.clone(),
             pending: Pending { ack, first_seen, expires_at },
-        })
+        });
     });
 }
 
@@ -71,6 +71,8 @@ pub(super) fn ack_for(
         refused_items: u32::try_from(refused_items)
             .map_err(|_| refused("history refusal count overflow"))?,
         refused: refused_page,
+        refused_prefix_items: 0,
+        contiguous: false,
     })
 }
 
@@ -111,16 +113,43 @@ impl RamfluxClient {
         )
     }
 
-    pub(super) fn record_history_receipt(state: &mut Transfer, ack: &g::HistoryPageAck) {
+    pub(super) fn begin_history_progress(state: &mut Transfer, transfer: &[u8]) {
+        if state.progress_id != transfer {
+            state.progress_id = transfer.to_vec();
+            state.received_pages = 0;
+            state.received_items = 0;
+            state.refused_pages = 0;
+            state.refused_items = 0;
+        }
+    }
+
+    pub(super) fn record_history_receipt(state: &mut Transfer, ack: &mut g::HistoryPageAck) {
+        ack.contiguous = !ack.refused && state.id == ack.transfer_id && state.last_page == ack.page;
+        if ack.contiguous {
+            state.prefix_refused_items =
+                state.prefix_refused_items.saturating_add(u64::from(ack.refused_items));
+            ack.refused_prefix_items = state.prefix_refused_items;
+        }
+        if ack.refused {
+            Self::record_history_item_refusal(
+                state,
+                &ack.transfer_id,
+                ack.page,
+                usize::MAX,
+                crate::error::GeneratedRefusalCode::Content,
+            );
+        }
         state.pending.retain(|pending| {
             pending.ack.transfer_id != ack.transfer_id || pending.ack.page != ack.page
         });
-        state.received_pages = state.received_pages.saturating_add(1);
-        state.received_items = state
-            .received_items
-            .saturating_add(u64::from(ack.item_count.saturating_sub(ack.refused_items)));
-        state.refused_items = state.refused_items.saturating_add(u64::from(ack.refused_items));
-        state.refused_pages = state.refused_pages.saturating_add(u64::from(ack.refused));
+        if state.progress_id == ack.transfer_id {
+            state.received_pages = state.received_pages.saturating_add(1);
+            state.received_items = state
+                .received_items
+                .saturating_add(u64::from(ack.item_count.saturating_sub(ack.refused_items)));
+            state.refused_items = state.refused_items.saturating_add(u64::from(ack.refused_items));
+            state.refused_pages = state.refused_pages.saturating_add(u64::from(ack.refused));
+        }
         state.receipts.insert(ack.page, ack.clone());
         while state.receipts.len() > RETIRED_CAPACITY {
             state.receipts.pop_first();
@@ -162,19 +191,28 @@ impl RamfluxClient {
             {
                 return Ok(());
             }
+            Self::begin_history_progress(&mut state, &ack.transfer_id);
             if !retained || state.pending.len() >= WINDOW {
                 let mut ack = ack.clone();
                 ack.refused = true;
                 ack.refused_items = ack.item_count;
-                Self::record_history_receipt(&mut state, &ack);
+                Self::record_history_receipt(&mut state, &mut ack);
                 self.stage_history_ack(&source, &ack)?;
             } else {
                 let mut pending = observed.pending;
-                if state.started_at == 0 {
-                    state.started_at = pending.first_seen;
-                }
+                let start = if state.id == pending.ack.transfer_id {
+                    state.started_at
+                } else {
+                    state
+                        .pending
+                        .iter()
+                        .filter(|old| old.ack.transfer_id == pending.ack.transfer_id)
+                        .map(|old| old.first_seen)
+                        .min()
+                        .unwrap_or(pending.first_seen)
+                };
                 pending.expires_at =
-                    pending.expires_at.min(state.started_at.saturating_add(TRANSFER_LIFETIME));
+                    pending.expires_at.min(start.saturating_add(TRANSFER_LIFETIME));
                 state.pending.push(pending);
             }
             db.persist_actor_state(&key, &state)?;
@@ -201,13 +239,12 @@ impl RamfluxClient {
                     let mut ack = pending.ack.clone();
                     ack.refused = true;
                     ack.refused_items = ack.item_count;
-                    Self::record_history_receipt(&mut state, &ack);
+                    Self::record_history_receipt(&mut state, &mut ack);
                     if let Some(source) = &source {
-                        match self.stage_history_ack(source, &ack) {
-                            Ok(()) => (),
-                            Err(SdkError::Storage(error)) => return Err(SdkError::Storage(error)),
-                            // An expired/revoked source cannot send. The durable refusal still stands.
-                            Err(_) => (),
+                        // An expired/revoked source cannot send; its durable refusal still stands.
+                        if let Err(SdkError::Storage(error)) = self.stage_history_ack(source, &ack)
+                        {
+                            return Err(SdkError::Storage(error));
                         }
                     }
                 }

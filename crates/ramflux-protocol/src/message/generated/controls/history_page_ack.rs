@@ -20,6 +20,11 @@ pub struct HistoryPageAck {
     pub refused_items: u32,
     #[prost(bool, tag = "6")]
     pub refused: bool,
+    /// A committed chain prefix covers earlier pages even if an individual ACK was lost.
+    #[prost(uint64, tag = "7")]
+    pub refused_prefix_items: u64,
+    #[prost(bool, tag = "8")]
+    pub contiguous: bool,
 }
 impl serde::Serialize for HistoryPageAck {
     #[allow(deprecated)]
@@ -45,6 +50,12 @@ impl serde::Serialize for HistoryPageAck {
             len += 1;
         }
         if self.refused {
+            len += 1;
+        }
+        if self.refused_prefix_items != 0 {
+            len += 1;
+        }
+        if self.contiguous {
             len += 1;
         }
         let mut struct_ser =
@@ -79,6 +90,17 @@ impl serde::Serialize for HistoryPageAck {
         if self.refused {
             struct_ser.serialize_field("refused", &self.refused)?;
         }
+        if self.refused_prefix_items != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field(
+                "refusedPrefixItems",
+                ToString::to_string(&self.refused_prefix_items).as_str(),
+            )?;
+        }
+        if self.contiguous {
+            struct_ser.serialize_field("contiguous", &self.contiguous)?;
+        }
         struct_ser.end()
     }
 }
@@ -99,6 +121,9 @@ impl<'de> serde::Deserialize<'de> for HistoryPageAck {
             "refused_items",
             "refusedItems",
             "refused",
+            "refused_prefix_items",
+            "refusedPrefixItems",
+            "contiguous",
         ];
         #[allow(clippy::enum_variant_names)]
         enum GeneratedField {
@@ -108,6 +133,8 @@ impl<'de> serde::Deserialize<'de> for HistoryPageAck {
             ItemCount,
             RefusedItems,
             Refused,
+            RefusedPrefixItems,
+            Contiguous,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -135,6 +162,10 @@ impl<'de> serde::Deserialize<'de> for HistoryPageAck {
                             "itemCount" | "item_count" => Ok(GeneratedField::ItemCount),
                             "refusedItems" | "refused_items" => Ok(GeneratedField::RefusedItems),
                             "refused" => Ok(GeneratedField::Refused),
+                            "refusedPrefixItems" | "refused_prefix_items" => {
+                                Ok(GeneratedField::RefusedPrefixItems)
+                            }
+                            "contiguous" => Ok(GeneratedField::Contiguous),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -158,6 +189,8 @@ impl<'de> serde::Deserialize<'de> for HistoryPageAck {
                 let mut item_count__ = None;
                 let mut refused_items__ = None;
                 let mut refused__ = None;
+                let mut refused_prefix_items__ = None;
+                let mut contiguous__ = None;
                 let mut seen_fields__ = std::collections::HashSet::new();
                 while let Some(k) = map_.next_key()? {
                     if !seen_fields__.insert(std::mem::discriminant(&k)) {
@@ -210,6 +243,22 @@ impl<'de> serde::Deserialize<'de> for HistoryPageAck {
                             }
                             refused__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::RefusedPrefixItems => {
+                            if refused_prefix_items__.is_some() {
+                                return Err(serde::de::Error::duplicate_field(
+                                    "refusedPrefixItems",
+                                ));
+                            }
+                            refused_prefix_items__ = Some(
+                                map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0,
+                            );
+                        }
+                        GeneratedField::Contiguous => {
+                            if contiguous__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("contiguous"));
+                            }
+                            contiguous__ = Some(map_.next_value()?);
+                        }
                     }
                 }
                 Ok(HistoryPageAck {
@@ -219,6 +268,8 @@ impl<'de> serde::Deserialize<'de> for HistoryPageAck {
                     item_count: item_count__.unwrap_or_default(),
                     refused_items: refused_items__.unwrap_or_default(),
                     refused: refused__.unwrap_or_default(),
+                    refused_prefix_items: refused_prefix_items__.unwrap_or_default(),
+                    contiguous: contiguous__.unwrap_or_default(),
                 })
             }
         }

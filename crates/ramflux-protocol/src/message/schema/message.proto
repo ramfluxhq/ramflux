@@ -603,6 +603,9 @@ message HistoryPageAck {
   uint32 item_count = 4;
   uint32 refused_items = 5;
   bool refused = 6;
+  // A committed chain prefix covers earlier pages even if an individual ACK was lost.
+  uint64 refused_prefix_items = 7;
+  bool contiguous = 8;
 }
 message JsonNull {}
 message JsonArray { repeated JsonValue values = 1; }

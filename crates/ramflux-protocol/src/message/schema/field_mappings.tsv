@@ -437,3 +437,5 @@ HistoryPageAck	page_digest	3	HistoryPageAck.page_digest	bytes
 HistoryPageAck	item_count	4	HistoryPageAck.item_count	uint32
 HistoryPageAck	refused_items	5	HistoryPageAck.refused_items	uint32
 HistoryPageAck	refused	6	HistoryPageAck.refused	bool
+HistoryPageAck	refused_prefix_items	7	HistoryPageAck.refused_prefix_items	uint64
+HistoryPageAck	contiguous	8	HistoryPageAck.contiguous	bool

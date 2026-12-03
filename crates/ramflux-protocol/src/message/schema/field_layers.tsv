@@ -887,3 +887,5 @@ HistoryPageAck	page_digest	3	7
 HistoryPageAck	item_count	4	7
 HistoryPageAck	refused_items	5	7
 HistoryPageAck	refused	6	7
+HistoryPageAck	refused_prefix_items	7	7
+HistoryPageAck	contiguous	8	7

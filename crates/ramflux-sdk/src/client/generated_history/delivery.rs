@@ -174,6 +174,7 @@ impl RamfluxClient {
                 sealed,
             )?;
             let page = page_key(&row.target);
+            db.retire_history_page_container(&page)?;
             db.persist_actor_state(
                 &page,
                 &Cached {

@@ -109,6 +109,8 @@ fn samples() -> Result<Vec<Control>, SdkError> {
                 item_count: 1,
                 refused_items: 0,
                 refused: false,
+                refused_prefix_items: 0,
+                contiguous: true,
             },
         ))?,
         home_migration()?,

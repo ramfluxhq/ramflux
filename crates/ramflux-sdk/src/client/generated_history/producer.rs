@@ -71,6 +71,7 @@ pub(crate) struct Outgoing {
     pub(crate) scan_done: bool,
     pub(crate) acknowledged_pages: u64,
     pub(crate) refused_items: u64,
+    pub(crate) prefix_refused_items: u64,
     pub(crate) refused_pages: u64,
     pub(crate) failure: Option<String>,
 }
@@ -129,6 +130,7 @@ impl Outgoing {
             scan_done: false,
             acknowledged_pages: 0,
             refused_items: 0,
+            prefix_refused_items: 0,
             refused_pages: 0,
             failure: None,
         })
@@ -186,17 +188,16 @@ impl RamfluxClient {
                     continue;
                 }
                 let marker = format!(
-                    "history-out/bootstrap/{}/{}/{}/{}",
+                    "history-out/bootstrap/{}/{}",
                     local.storage_key(),
-                    local_epoch,
-                    target.storage_key(),
-                    entry.device_epoch
+                    target.storage_key()
                 );
-                if db.load_actor_state::<bool>(&marker)?.unwrap_or(false) {
+                let epochs = (local_epoch, entry.device_epoch);
+                if db.load_actor_state::<(u64, u64)>(&marker)? == Some(epochs) {
                     continue;
                 }
                 self.stage_generated_history_transfer(&target)?;
-                db.persist_actor_state(&marker, &true)?;
+                db.persist_actor_state(&marker, &epochs)?;
             }
             Ok(())
         })
@@ -254,13 +255,13 @@ impl RamfluxClient {
         let db = self.account_db()?;
         let key = transfer_key(target);
         db.write_transaction(|| {
-            if db
-                .load_actor_state::<Outgoing>(&key)?
-                .is_some_and(|row| !row.done && row.failure.is_none())
-            {
-                return Ok(false);
+            if let Some(mut previous) = db.load_actor_state::<Outgoing>(&key)? {
+                if !previous.done && previous.failure.is_none() && previous.target_epoch == epoch {
+                    return Ok(false);
+                }
+                self.fail_history_transfer(&key, &mut previous, "replaced")?;
             }
-            db.remove_actor_state(&page_key(target.storage_key()))?;
+            db.retire_history_page_container(&page_key(target.storage_key()))?;
             if !db.actor_state_exists(&key)? && db.actor_state_usage(TRANSFER)?.0 >= MAX_TARGETS {
                 return Err(refused("history target row capacity reached"));
             }
@@ -323,8 +324,8 @@ impl RamfluxClient {
 
     /// Build the next page strictly after `cursor`. Pages are homogeneous per conversation,
     /// hold at most 32 items and stay inside the exact-item byte budget. Rows without
-    /// exportable first-hand evidence (legacy, deleted, retired, oversized) are skipped and
-    /// counted, never forwarded as attested content.
+    /// exportable first-hand evidence (retired, missing or oversized) are skipped and
+    /// counted. Deliberately erased rows only advance the cursor.
     /// # Errors
     /// Returns storage errors and digest/encoding failures; evidence failures only skip a row.
     pub(crate) fn build_generated_history_page(
@@ -356,7 +357,12 @@ impl RamfluxClient {
             {
                 break;
             }
-            let item = if deleted { None } else { self.exportable_history_item(&position)? };
+            if deleted {
+                // Deliberate erasure is not an incomplete-history failure.
+                after = Some(position);
+                continue;
+            }
+            let item = self.exportable_history_item(&position)?;
             let Some(item) = item else {
                 skipped += 1;
                 after = Some(position);

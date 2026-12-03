@@ -26,12 +26,9 @@ impl RamfluxClient {
         key: &str,
         row: &mut Outgoing,
     ) -> Result<Option<RootQualifiedDeviceRef>, SdkError> {
-        let target = match self.device_identity(&row.target) {
-            Ok(target) => target,
-            Err(_) => {
-                self.fail_history_transfer(key, row, "target_removed")?;
-                return Ok(None);
-            }
+        let Ok(target) = self.device_identity(&row.target) else {
+            self.fail_history_transfer(key, row, "target_removed")?;
+            return Ok(None);
         };
         match self.history_target_epoch(&target) {
             Ok(Some(epoch)) if epoch == row.target_epoch => Ok(Some(target)),
@@ -130,7 +127,7 @@ impl RamfluxClient {
         for owner in &flight.owners {
             db.bind_message_container_reference(owner, &key)?;
         }
-        db.remove_actor_state(&current)?;
+        db.retire_history_page_container(&current)?;
         row.next_page =
             flight.page.checked_add(1).ok_or_else(|| refused("history page overflow"))?;
         row.last_digest.clone_from(&flight.digest);
@@ -155,9 +152,9 @@ impl RamfluxClient {
     ) -> Result<(), SdkError> {
         let db = self.account_db()?;
         db.write_transaction(|| {
-            db.remove_actor_state(&page_key(&row.target))?;
+            db.retire_history_page_container(&page_key(&row.target))?;
             for pending in &row.awaiting {
-                db.remove_actor_state(&waiting_key(&row.target, pending.flight.page))?;
+                db.retire_history_page_container(&waiting_key(&row.target, pending.flight.page))?;
             }
             row.failure = Some(reason.into());
             // Keep only content-free counts after retirement; no owner identifiers/cursors remain.
@@ -206,30 +203,74 @@ impl RamfluxClient {
             {
                 return self.fail_history_transfer(&key, &mut row, "deadline");
             }
-            if let Some(flight) = row.in_flight.as_ref().filter(|flight| flight.page == ack.page) {
-                match_ack(flight, ack)?;
-                self.history_page_submitted(&mut row)?;
-            }
-            let Some(index) =
-                row.awaiting.iter().position(|pending| pending.flight.page == ack.page)
-            else {
-                return Ok(());
-            };
-            let Some(pending) = row.awaiting.get(index) else { return Ok(()) };
-            match_ack(&pending.flight, ack)?;
-            row.awaiting.remove(index);
-            db.remove_actor_state(&waiting_key(&row.target, ack.page))?;
-            row.acknowledged_pages = row.acknowledged_pages.saturating_add(1);
-            row.exported = row
-                .exported
-                .saturating_add(u64::from(ack.item_count.saturating_sub(ack.refused_items)));
-            row.refused_items = row.refused_items.saturating_add(u64::from(ack.refused_items));
-            row.refused_pages = row.refused_pages.saturating_add(u64::from(ack.refused));
-            row.done = row.scan_done && row.awaiting.is_empty() && row.in_flight.is_none();
-            row.next_at = crate::time::now_unix_timestamp();
+            self.settle_history_ack(&mut row, ack)?;
             db.persist_actor_state(&key, &row)?;
             Ok(())
         })
+    }
+
+    fn settle_history_ack(
+        &self,
+        row: &mut Outgoing,
+        ack: &g::HistoryPageAck,
+    ) -> Result<(), SdkError> {
+        if let Some(flight) = row.in_flight.as_ref().filter(|flight| flight.page == ack.page) {
+            match_ack(flight, ack)?;
+            self.history_page_submitted(row)?;
+        }
+        let Some(pending) = row.awaiting.iter().find(|pending| pending.flight.page == ack.page)
+        else {
+            return Ok(());
+        };
+        match_ack(&pending.flight, ack)?;
+        let covered = row
+            .awaiting
+            .iter()
+            .filter(|pending| {
+                if ack.contiguous {
+                    pending.flight.page <= ack.page
+                } else {
+                    pending.flight.page == ack.page
+                }
+            })
+            .map(|pending| pending.flight.clone())
+            .collect::<Vec<_>>();
+        let items = covered
+            .iter()
+            .map(|flight| u64::try_from(flight.owners.len()).unwrap_or(u64::MAX))
+            .sum::<u64>();
+        let refused_items = if ack.contiguous {
+            ack.refused_prefix_items
+                .checked_sub(row.prefix_refused_items)
+                .ok_or_else(|| refused("history ACK refusal prefix regressed"))?
+        } else {
+            u64::from(ack.refused_items)
+        };
+        if refused_items > items {
+            return Err(refused("history ACK refusal prefix exceeds the retained window"));
+        }
+        let db = self.account_db()?;
+        for flight in &covered {
+            db.retire_history_page_container(&waiting_key(&row.target, flight.page))?;
+        }
+        row.awaiting.retain(|pending| {
+            if ack.contiguous {
+                pending.flight.page > ack.page
+            } else {
+                pending.flight.page != ack.page
+            }
+        });
+        row.acknowledged_pages =
+            row.acknowledged_pages.saturating_add(u64::try_from(covered.len()).unwrap_or(u64::MAX));
+        row.exported = row.exported.saturating_add(items.saturating_sub(refused_items));
+        row.refused_items = row.refused_items.saturating_add(refused_items);
+        row.refused_pages = row.refused_pages.saturating_add(u64::from(ack.refused));
+        if ack.contiguous {
+            row.prefix_refused_items = ack.refused_prefix_items;
+        }
+        row.done = row.scan_done && row.awaiting.is_empty() && row.in_flight.is_none();
+        row.next_at = crate::time::now_unix_timestamp();
+        Ok(())
     }
 
     pub(crate) fn authorize_history_ack_source(
@@ -254,6 +295,8 @@ impl RamfluxClient {
             }
             if now >= row.started_at.saturating_add(TRANSFER_LIFETIME) {
                 self.fail_history_transfer(&key, &mut row, "deadline")?;
+            } else {
+                self.live_history_target(&key, &mut row)?;
             }
         }
         self.expire_received_history(now)
@@ -265,7 +308,11 @@ pub(crate) fn validate_ack(ack: &g::HistoryPageAck) -> Result<(), SdkError> {
         || ack.page_digest.len() != 32
         || ack.item_count > 32
         || ack.refused_items > ack.item_count
-        || (ack.refused && ack.refused_items != ack.item_count)
+        || (ack.refused && (ack.contiguous || ack.refused_items != ack.item_count))
+        || (!ack.refused && !ack.contiguous)
+        || (ack.contiguous
+            && (ack.refused_prefix_items < u64::from(ack.refused_items)
+                || ack.refused_prefix_items > ack.page.saturating_add(1).saturating_mul(32)))
     {
         return Err(refused("invalid history ACK"));
     }

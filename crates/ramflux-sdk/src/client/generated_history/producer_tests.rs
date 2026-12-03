@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Span Brain
 
 //! Producer and courier-plan rows for outgoing own-root history.
-use super::producer::{Cursor, MAX_PAGE_ITEMS};
+use super::producer::MAX_PAGE_ITEMS;
 use super::*;
 use crate::client::native_test_support::{Fixture, TestResult};
 

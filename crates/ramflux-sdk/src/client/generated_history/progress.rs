@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 impl RamfluxClient {
     /// Read persisted own-device history progress and incomplete counts.
     /// # Errors
-    /// Returns account-lock, authority and storage errors.
+    /// Returns account-lock and storage errors.
     pub fn generated_history_status(&self) -> Result<Value, SdkError> {
         let db = self.account_db()?;
         let mut transfers = Vec::new();
@@ -45,8 +45,9 @@ impl RamfluxClient {
                 "direction":"outgoing", "device":target,
                 "transfer_id":ramflux_protocol::encode_base64url(&row.transfer_id),
                 "state":if row.failure.is_some() {"incomplete"} else if row.done {"complete"} else {"transferring"},
-                "acknowledged_pages":row.acknowledged_pages,"accepted_items":row.exported,
+                "accepted_pages":row.acknowledged_pages.saturating_sub(row.refused_pages),"acknowledged_pages":row.acknowledged_pages,"accepted_items":row.exported,
                 "submitted_pages":row.next_page,"pending_pages":row.awaiting.len() + usize::from(row.in_flight.is_some()),
+                "pending_items":row.awaiting.iter().map(|p| u64::try_from(p.flight.owners.len()).unwrap_or(u64::MAX)).sum::<u64>().saturating_add(row.in_flight.as_ref().map_or(0, |flight| u64::try_from(flight.owners.len()).unwrap_or(u64::MAX))),
                 "refused_pages":row.refused_pages,"refused_items":row.refused_items,"skipped_items":row.skipped,
                 "history_incomplete":incomplete,"incomplete_count":row.refused_items.saturating_add(row.skipped),
                 "failure":row.failure,"unknown_tail":row.failure.is_some() && !row.scan_done,
@@ -57,12 +58,12 @@ impl RamfluxClient {
             let Some(row) = db.load_actor_state::<Transfer>(key)? else { return Ok(None) };
             return Ok(Some(json!({
                 "direction":"incoming", "device":source,
-                "transfer_id":ramflux_protocol::encode_base64url(&row.id),
-                "state":if row.pending.is_empty() {"applied"} else {"waiting"},
-                "received_pages":row.received_pages,"accepted_items":row.received_items,
-                "pending_pages":row.pending.len(),"refused_pages":row.refused_pages,"refused_items":row.refused_items,
+                "transfer_id":ramflux_protocol::encode_base64url(&row.progress_id),
+                "state":if row.refused_items > 0 || row.refused_pages > 0 {"incomplete"} else if row.pending.iter().any(|p| p.ack.transfer_id == row.progress_id) {"waiting"} else {"applied"},
+                "accepted_pages":row.received_pages.saturating_sub(row.refused_pages),"received_pages":row.received_pages,"accepted_items":row.received_items,
+                "pending_pages":row.pending.iter().filter(|p| p.ack.transfer_id == row.progress_id).count(),"pending_items":row.pending.iter().filter(|p| p.ack.transfer_id == row.progress_id).map(|p| u64::from(p.ack.item_count)).sum::<u64>(),"refused_pages":row.refused_pages,"refused_items":row.refused_items,
                 "history_incomplete":row.refused_items > 0 || row.refused_pages > 0,
-                "incomplete_count":row.refused_items,"cumulative":true,
+                "incomplete_count":row.refused_items,
             })));
         }
         Ok(None)

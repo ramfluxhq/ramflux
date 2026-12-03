@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, VecDeque};
 #[derive(Clone, Default, Deserialize, Serialize)]
 pub(super) struct Transfer {
     pub(super) id: Vec<u8>,
+    pub(super) progress_id: Vec<u8>,
     pub(super) last_page: u64,
     pub(super) last_digest: Vec<u8>,
     pub(super) accepted_at: i64,
@@ -27,6 +28,7 @@ pub(super) struct Transfer {
     pub(super) received_pages: u64,
     pub(super) received_items: u64,
     pub(super) refused_items: u64,
+    pub(super) prefix_refused_items: u64,
     pub(super) refused_pages: u64,
     pub(super) broken: Option<u64>,
 }
@@ -133,11 +135,12 @@ impl Transfer {
                 id: self.id.clone(),
                 until: now.saturating_add(i64::from(u32::MAX)),
             });
-            self.started_at = now;
+            self.started_at = 0;
             self.id.clear();
             self.pages.clear();
             self.receipts.clear();
             self.broken = None;
+            self.prefix_refused_items = 0;
         }
         if self.id.is_empty() {
             if !fresh_start {
@@ -149,9 +152,13 @@ impl Transfer {
                     Err(refused(BEYOND_WINDOW))
                 };
             }
-            if self.started_at == 0 {
-                self.started_at = now;
-            }
+            self.started_at = self
+                .pending
+                .iter()
+                .filter(|pending| pending.ack.transfer_id == page.transfer_id)
+                .map(|pending| pending.first_seen)
+                .min()
+                .unwrap_or(now);
             self.id.clone_from(&page.transfer_id);
             self.first_seq = seq;
         } else {
@@ -342,6 +349,7 @@ impl RamfluxClient {
                 if ack.page_digest != page.page_digest { return Err(SdkError::ReplayMismatch); }
                 return self.stage_history_ack(&source, ack);
             }
+            Self::begin_history_progress(&mut state, &page.transfer_id);
             let chain_broken = state.id == page.transfer_id && state.broken.is_some_and(|broken| page.page > broken);
             let refused_page = match state.advance(&page, crate::time::now_unix_timestamp(), entry.inbox_seq) {
                 _ if chain_broken => true,
@@ -366,13 +374,11 @@ impl RamfluxClient {
                         Err(error) => item_refusal(error)?,
                     };
                     refused_items = refused_items.saturating_add(1);
-                    Self::record_history_item_refusal(&mut state, &page, index, code);
+                    Self::record_history_item_refusal(&mut state, &page.transfer_id, page.page, index, code);
                 }
-            } else {
-                Self::record_history_item_refusal(&mut state, &page, usize::MAX, crate::error::GeneratedRefusalCode::Content);
             }
-            let ack = super::receiver_state::ack_for(&page, refused_items, refused_page)?;
-            Self::record_history_receipt(&mut state, &ack);
+            let mut ack = super::receiver_state::ack_for(&page, refused_items, refused_page)?;
+            Self::record_history_receipt(&mut state, &mut ack);
             db.persist_actor_state(&key, &state)?;
             self.stage_history_ack(&source, &ack)?;
             tracing::debug!(transfer = %short(&page.transfer_id), page = page.page, items = page.items.len(), refused_items, "own history page durably settled");
@@ -380,22 +386,18 @@ impl RamfluxClient {
         })
     }
 
-    fn record_history_item_refusal(
+    pub(super) fn record_history_item_refusal(
         state: &mut Transfer,
-        page: &g::HistoryPage,
+        transfer: &[u8],
+        page: u64,
         item: usize,
         code: crate::error::GeneratedRefusalCode,
     ) {
-        tracing::warn!(transfer = %short(&page.transfer_id), page = page.page, item, ?code, "own history refusal recorded");
+        tracing::warn!(transfer = %short(transfer), page, item, ?code, "own history refusal recorded");
         if state.refusals.len() >= RETIRED_CAPACITY {
             state.refusals.pop_front();
         }
-        state.refusals.push_back(ItemRefusal {
-            transfer: page.transfer_id.clone(),
-            page: page.page,
-            item,
-            code,
-        });
+        state.refusals.push_back(ItemRefusal { transfer: transfer.to_vec(), page, item, code });
     }
 }
 

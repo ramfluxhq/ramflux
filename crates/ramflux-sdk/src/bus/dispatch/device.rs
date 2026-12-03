@@ -12,6 +12,15 @@ pub(crate) async fn dispatch_device_bus_request(
 ) -> Result<LocalBusDispatchResult, SdkError> {
     match request.method.as_str() {
         "device.list" => dispatch_device_list(request, state),
+        "device.sync.status" => {
+            if request.body.as_object().is_none_or(|body| !body.is_empty()) {
+                return Err(SdkError::LocalBus(
+                    "device.sync.status expects an empty object".into(),
+                ));
+            }
+            let account = local_bus_account(state, request_account_id(request)?)?;
+            Ok(local_bus_ok(account.client.generated_history_status()?))
+        }
         "device.rename" => {
             let body: LocalBusDeviceRenameRequest = serde_json::from_value(request.body.clone())?;
             dispatch_device_rename(request, state, &body)
