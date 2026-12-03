@@ -79,6 +79,7 @@ async fn admit_inner(journal: &Journal, params: &Value, reason: &mut &'static st
         state.turns.insert(key, Turn {
             id: turn.into(), ordinal: state.next_input, conversation: conversation.into(),
             message: message.clone(),
+            group_post: None,
             request: json!({"conversation_id":conversation,"turn_id":turn,"message_id":message,"_host_unsolicited":true}),
             accepted: true,
             forwarded: true, text: String::new(), outputs: VecDeque::new(), next_output: 0,

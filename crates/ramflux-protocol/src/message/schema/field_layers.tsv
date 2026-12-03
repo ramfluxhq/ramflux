@@ -880,3 +880,12 @@ OwnGroupDeviceExchange	phase	8	7
 OwnGroupDeviceExchange	key_package	9	7
 OwnGroupDeviceExchange	roster	10	7
 OwnGroupDeviceExchange	join_request	11	7
+Control	own_history_ack	38	7
+HistoryPageAck	transfer_id	1	7
+HistoryPageAck	page	2	7
+HistoryPageAck	page_digest	3	7
+HistoryPageAck	item_count	4	7
+HistoryPageAck	refused_items	5	7
+HistoryPageAck	refused	6	7
+HistoryPageAck	refused_prefix_items	7	7
+HistoryPageAck	contiguous	8	7

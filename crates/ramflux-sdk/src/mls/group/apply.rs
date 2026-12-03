@@ -963,7 +963,9 @@ async fn resubmit(
     let receipt = match commit::submit(parts, group, &out.bytes, bucket, now_ms).await {
         Ok(receipt) => receipt,
         Err(error) => {
-            if super::revocation::settle_refusal(parts, &group.group_id, &error)? {
+            if post::settle_refusal(parts.store, group, &error, now_ms, events)?
+                || super::revocation::settle_refusal(parts, &group.group_id, &error)?
+            {
                 return Ok(());
             }
             return Err(error);
