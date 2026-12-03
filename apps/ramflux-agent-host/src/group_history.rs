@@ -107,7 +107,7 @@ pub(crate) async fn reset_allowed(
                 None,
             )
             .await?;
-        let rows = page["rows"].as_array().ok_or(Error::Bus)?;
+        let rows = page["rows"].as_array().ok_or(Error::State)?;
         if rows.len() > PAGE_SIZE {
             return Err(Error::Limit);
         }
@@ -121,21 +121,21 @@ pub(crate) async fn reset_allowed(
         }
         participant::field(&json!({"cursor":next}), "cursor")?;
         if next == cursor {
-            return Err(Error::Bus);
+            return Err(Error::State);
         }
         cursor = next;
     }
-    let role = found.ok_or(Error::Bus)?;
+    let Some(role) = found else { return Ok(false) };
     if matches!(role.as_str(), "owner" | "admin") {
         return Ok(true);
     }
     let Some(owner) = owner else { return Ok(false) };
     let accounts = bus.request("account.list", json!({}), None).await?;
-    let rows = accounts["account_details"].as_array().ok_or(Error::Bus)?;
+    let rows = accounts["account_details"].as_array().ok_or(Error::State)?;
     if rows.len() > 4096 {
         return Err(Error::Limit);
     }
-    let row = rows.iter().find(|row| row["id"] == owner).ok_or(Error::Bus)?;
+    let Some(row) = rows.iter().find(|row| row["id"] == owner) else { return Ok(false) };
     Ok(participant::field(row, "account_anchor")? == author)
 }
 

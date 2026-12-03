@@ -342,10 +342,15 @@ async fn send_input(
         if !attach::input_ready(journal, id, &turn.request)? {
             return Ok(());
         }
-        journal.update(|state| {
-            state.turns.get_mut(id).ok_or(Error::State)?.forwarded = true;
-            Ok(())
+        let claimed = journal.update(|state| {
+            let Some(turn) = state.turns.get_mut(id) else { return Ok(false) };
+            turn.forwarded = true;
+            Ok(true)
         })?;
+        if !claimed {
+            // A tombstone or backlog eviction may retire the snapshot before this reservation.
+            return Ok(());
+        }
         request(
             writer,
             number,

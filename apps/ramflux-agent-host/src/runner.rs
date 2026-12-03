@@ -393,6 +393,7 @@ impl<E: EngineProvider> AgentHost<E> {
             chat,
             crate::bridge::map_in::reply_message_id(message),
             sequence,
+            None,
         )
     }
 

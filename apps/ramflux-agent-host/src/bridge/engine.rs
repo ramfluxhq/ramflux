@@ -27,9 +27,15 @@ pub struct BridgeEngine {
     journal: Option<Arc<Journal>>,
     objects: Option<Arc<Objects>>,
     sender: Option<Value>,
-    facts: Option<(Value, Option<String>, Option<u64>)>,
+    facts: Option<InboundFacts>,
     context_attachments: Vec<Value>,
     task: Option<tokio::task::JoinHandle<()>>,
+}
+struct InboundFacts {
+    chat: Value,
+    reply_to: Option<String>,
+    group_sequence: Option<u64>,
+    group_post: Option<String>,
 }
 impl BridgeEngine {
     /// Conversion service for the authenticated attachment dispatch adapter.
@@ -147,9 +153,10 @@ impl BridgeEngine {
         let conversation = input.conversation.conversation_id;
         let message = input.conversation.message_id;
         let idempotency = format!("rf:{}", id.strip_prefix("m.").ok_or(Error::State)?);
-        let (chat, reply_to, _) = facts.unwrap_or_else(|| (
-            json!({"conversation_id":conversation,"kind":"dm","member_count":2,"mentioned":input.mentioned}), None, None
-        ));
+        let InboundFacts { chat, reply_to, group_post, .. } = facts.unwrap_or_else(|| InboundFacts {
+            chat: json!({"conversation_id":conversation,"kind":"dm","member_count":2,"mentioned":input.mentioned}),
+            reply_to: None, group_sequence: None, group_post: None,
+        });
         let mut request = json!({
             "conversation_id":conversation,"message_id":message,"sender":sender,
             "chat":chat,"text":input.conversation.text,"timestamp_ms":timestamp,"turn_id":id,
@@ -196,6 +203,7 @@ impl BridgeEngine {
                     ordinal: state.next_input,
                     conversation: conversation.into(),
                     message: message.into(),
+                    group_post,
                     request,
                     accepted: false,
                     forwarded: false,
@@ -336,16 +344,24 @@ impl EngineProvider for BridgeEngine {
         chat: Value,
         reply_to: Option<String>,
         group_sequence: Option<u64>,
+        group_post: Option<String>,
     ) -> Result<()> {
         if !matches!(chat.get("kind").and_then(Value::as_str), Some("dm" | "group")) {
             return Err(Error::EngineRejected);
         }
-        self.facts = Some((chat, reply_to, group_sequence));
+        self.facts = Some(InboundFacts { chat, reply_to, group_sequence, group_post });
         self.context_attachments.clear();
         Ok(())
     }
     fn set_context_attachments(&mut self, files: &[Value]) -> Result<()> {
         self.context_attachments = attach::context_metadata(files)?;
+        Ok(())
+    }
+    fn drop_unsent_group_context(&mut self, group: &str, post: &str) -> Result<()> {
+        let count = self.journal()?.update(|state| state.drop_unsent_group_context(group, post))?;
+        if count > 0 {
+            eprintln!("agent bridge context dropped count={count} reason=deleted_source");
+        }
         Ok(())
     }
     fn set_sender(&mut self, sender: Value) -> Result<()> {
@@ -437,7 +453,7 @@ impl EngineProvider for BridgeEngine {
             &input,
             attach::SourceContext {
                 sender: self.sender.as_ref(),
-                group_sequence: self.facts.as_ref().and_then(|(_, _, sequence)| *sequence),
+                group_sequence: self.facts.as_ref().and_then(|facts| facts.group_sequence),
             },
             &id,
             &self.journal()?.files,

@@ -590,6 +590,7 @@ pub trait EngineProvider {
         _chat: serde_json::Value,
         _reply_to: Option<String>,
         _group_sequence: Option<u64>,
+        _group_post: Option<String>,
     ) -> Result<()> {
         Ok(())
     }
@@ -598,6 +599,13 @@ pub trait EngineProvider {
     /// # Errors
     /// Rejects metadata that cannot be represented within the bridge bounds.
     fn set_context_attachments(&mut self, _files: &[serde_json::Value]) -> Result<()> {
+        Ok(())
+    }
+    /// Discard context not yet forwarded for an authenticated group tombstone.
+    ///
+    /// # Errors
+    /// Returns a durable queue failure. No remote deletion is emitted.
+    fn drop_unsent_group_context(&mut self, _group: &str, _post: &str) -> Result<()> {
         Ok(())
     }
     /// Queue `inbound.message_deleted`. The default engine has no bridge socket.

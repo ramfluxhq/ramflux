@@ -4,7 +4,8 @@
 //! Visible group inputs, context revisions and membership revocation.
 use crate::loop_guard::{AuthorKind, Verdict};
 use crate::{
-    AgentBus, AgentHost, ConversationInput, EngineInput, EngineProvider, Error, Result, participant,
+    AgentBus, AgentHost, ConversationInput, EngineInput, EngineProvider, Error, InboundDisposition,
+    Result, participant,
 };
 use ramflux_sdk::LocalBusFrame;
 use serde_json::Value;
@@ -55,8 +56,7 @@ impl<E: EngineProvider> AgentHost<E> {
                 participant::field(&current["author"], "anchor")?,
                 self.owner_account.as_deref(),
             )
-            .await
-            .map_err(|error| if error.stops_host() { error } else { Error::Bus })?
+            .await?
         {
             eprintln!("agent host group reset dropped count=1 reason=role");
             return Ok(());
@@ -71,6 +71,9 @@ impl<E: EngineProvider> AgentHost<E> {
         input: GroupForward<'_>,
     ) -> Result<()> {
         let GroupForward { group, id, addressed, seq, now_ms } = input;
+        if self.engine.inbound_disposition(group, id) == InboundDisposition::Settled {
+            return Ok(());
+        }
         let Some(conversation) = participant::conversation(bus, &self.state, group).await? else {
             return Ok(());
         };
@@ -110,6 +113,7 @@ impl<E: EngineProvider> AgentHost<E> {
                 chat,
                 post["reply_to"].as_str().map(str::to_owned),
                 post["log_seq"].as_u64(),
+                Some(participant::field(post, "post_id")?.to_owned()),
             )?;
             if !addressed {
                 self.engine
@@ -161,6 +165,11 @@ impl<E: EngineProvider> AgentHost<E> {
             eprintln!("agent host group mutation NOT DELIVERED count=1 reason=missing_target");
             return Ok(());
         };
+        let edited = event.body["kind"] == "post_edited";
+        if !edited {
+            // Local queue invalidation needs only the authenticated tombstone target.
+            self.engine.drop_unsent_group_context(group, target)?;
+        }
         let Some(mut post) = crate::group_history::find(bus, group, target, None).await? else {
             eprintln!("agent host group mutation NOT DELIVERED count=1 reason=history_bound");
             return Ok(());
@@ -169,7 +178,6 @@ impl<E: EngineProvider> AgentHost<E> {
             return Ok(());
         }
         let revision = post["revision"].as_u64().ok_or(Error::State)?;
-        let edited = event.body["kind"] == "post_edited";
         if edited
             && (post["state"] != "visible"
                 || post["kind"] != "text"

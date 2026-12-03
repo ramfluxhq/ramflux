@@ -42,6 +42,8 @@ pub(super) struct Turn {
     pub ordinal: u64,
     pub conversation: String,
     pub message: String,
+    /// Native group source, including when `message` is a synthetic edit identity.
+    pub group_post: Option<String>,
     pub request: Value,
     pub accepted: bool,
     pub forwarded: bool,
@@ -251,6 +253,11 @@ impl State {
                 || turn.text.len() > crate::config::MAX_TEXT_BYTES
                 || turn.conversation.is_empty()
                 || turn.message.is_empty()
+                || (turn.context_input()
+                    && turn
+                        .group_post
+                        .as_deref()
+                        .is_none_or(|post| post.is_empty() || post.len() > 1024))
                 || turn.ordinal > state.next_input
                 || turn.outputs.iter().any(|reply| {
                     reply.text.len() > crate::config::MAX_TEXT_BYTES

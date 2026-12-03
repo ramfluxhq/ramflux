@@ -21,13 +21,31 @@ impl State {
             let oldest = self
                 .turns
                 .iter()
-                .filter(|(_, turn)| turn.context_input() && !turn.forwarded)
+                .filter(|(_, turn)| turn.context_input())
                 .min_by_key(|(_, turn)| turn.ordinal)
                 .map(|(key, _)| key.clone());
             let Some(oldest) = oldest else { return Err(Error::Limit) };
             self.retire_context(&oldest)?;
             eprintln!("agent bridge context dropped count=1 reason=backlog newest_kept=true");
         }
+    }
+
+    pub(super) fn drop_unsent_group_context(&mut self, group: &str, post: &str) -> Result<usize> {
+        let keys = self
+            .turns
+            .iter()
+            .filter(|(_, turn)| {
+                turn.context_input()
+                    && !turn.forwarded
+                    && turn.conversation == group
+                    && turn.group_post.as_deref() == Some(post)
+            })
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>();
+        for key in &keys {
+            self.retire_context(key)?;
+        }
+        Ok(keys.len())
     }
 
     pub(super) fn retire_context(&mut self, key: &str) -> Result<()> {
