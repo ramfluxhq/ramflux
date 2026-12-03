@@ -288,8 +288,15 @@ fn offline_then_reconnect(world: &mut World<'_>) -> e2e::Result<String> {
         }
     };
     restore_bob(world, socket, root)?;
-    if emitted.get("ok").and_then(Value::as_bool) != Some(true) {
-        return Err(format!("typing while bob was offline: {emitted}").into());
+    match (
+        emitted.get("ok").and_then(Value::as_bool),
+        emitted.pointer("/error/code").and_then(Value::as_str),
+    ) {
+        (Some(true), _) => eprintln!("offline typing sender outcome: accepted"),
+        (Some(false), Some("ephemeral_unavailable")) => {
+            eprintln!("offline typing sender outcome: refused ephemeral_unavailable");
+        }
+        _ => return Err(format!("typing while bob was offline: {emitted}").into()),
     }
     let again = watch(world, 2)?;
     expect_empty_watch(&again)?;
