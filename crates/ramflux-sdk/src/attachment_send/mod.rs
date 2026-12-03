@@ -9,6 +9,8 @@
 
 mod budget;
 mod bus;
+mod group_avatar;
+pub(crate) use group_avatar::avatar_prepare;
 mod chunks;
 mod codes;
 mod digest;

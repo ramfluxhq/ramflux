@@ -6,6 +6,11 @@ use super::{EvidenceError, OriginalHeader, RamfluxClient, SdkError, Value, g};
 use crate::client::identity_authority::NativeOperation;
 use crate::client::raw_inner_origin::{RetainedOrigin, VerifiedOrigin};
 
+fn scope_bad(check: &'static str) -> EvidenceError {
+    tracing::debug!(check, "history scope check failed");
+    EvidenceError::OriginCommitmentMismatch
+}
+
 impl RamfluxClient {
     pub(crate) fn import_generated_history_message(
         &self,
@@ -64,8 +69,7 @@ impl RamfluxClient {
     }
 
     fn authorize_direct_history_scope(&self, identity: &g::EventIdentity) -> Result<(), SdkError> {
-        let bad = EvidenceError::OriginCommitmentMismatch;
-        let author = identity.author.as_ref().ok_or(bad)?;
+        let author = identity.author.as_ref().ok_or_else(|| scope_bad("scope_author_missing"))?;
         let own = self.own_account_anchor()?;
         let thread = self.account_db()?.client_record("conversation", &identity.conversation_id)?;
         let roots = thread
@@ -79,6 +83,16 @@ impl RamfluxClient {
                     .map(str::to_owned)
                     .collect::<std::collections::BTreeSet<_>>()
             });
+        // Prerequisites that this device has not received yet are not a proof failure: contact
+        // bootstrap can land after the history page. A missing record for an own-authored item
+        // (its peer scope cannot be derived) and a record still without participant roots are
+        // not ready; the inbound retry, bounded by the inbox policy and the page's not-ready
+        // counter, asks again. A record that is present and disagrees stays terminal below.
+        let unestablished = thread.as_ref().is_some_and(|row| row["participant_roots"].is_null())
+            || (thread.is_none() && author.account_anchor == own);
+        if unestablished {
+            return Err(super::page::history_not_ready("peer conversation not established yet"));
+        }
         // A genuine original outgoing envelope has the local root as its author.
         // Its peer scope must already be established by native contact bootstrap;
         // an own-root history forwarder cannot invent a new relationship here.
@@ -88,20 +102,23 @@ impl RamfluxClient {
                 .filter(|roots| roots.len() == 2 && roots.contains(&own))
                 .and_then(|roots| roots.iter().find(|root| *root != &own))
                 .cloned()
-                .ok_or(bad)?
+                .ok_or_else(|| scope_bad("scope_peer_not_in_roots"))?
         } else {
             author.account_anchor.clone()
         };
-        g::dm_scope::validate_direct(&identity.conversation_id, &own, &peer).map_err(|_| bad)?;
+        g::dm_scope::validate_direct(&identity.conversation_id, &own, &peer)
+            .map_err(|_| scope_bad("scope_direct_id_invalid"))?;
         if let Some(thread) = thread {
             if thread["kind"] != "direct"
                 || !thread["group_id"].is_null()
                 || roots != Some(std::collections::BTreeSet::from([own, peer]))
             {
-                return Err(bad.into());
+                return Err(scope_bad("scope_thread_shape_or_roots").into());
             }
-        } else if identity.conversation_id != g::dm_scope::derive(&own, &peer).map_err(|_| bad)? {
-            return Err(bad.into());
+        } else if identity.conversation_id
+            != g::dm_scope::derive(&own, &peer).map_err(|_| scope_bad("scope_derive_failed"))?
+        {
+            return Err(scope_bad("scope_derived_id_differs").into());
         }
         Ok(())
     }

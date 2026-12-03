@@ -248,6 +248,7 @@ fn dissolve_from(
     wallet.post.clear();
     wallet.commit.clear();
     super::media::fence_unpublished(parts.store, &group.group_id)?;
+    super::settings::erase(parts, &group.group_id)?;
     parts.store.put_wallet(&group.group_id, &wallet)?;
     let mut history = parts.store.history(&group.group_id)?;
     for row in &mut history {

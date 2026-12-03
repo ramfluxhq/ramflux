@@ -557,6 +557,16 @@ fn defer_routed_pending(
     let key = staged_admission_key(account, turn, handle_generation(), entry.inbox_seq, &computed)?;
     let already = account.client.account_db()?.has_inbox_retry(&key)?;
     admit_failure(account, turn, handle_generation, entry, entry.inbox_seq, &key, (kind, code))?;
+    if crate::client::generated_history_not_ready(&error) {
+        // A history page waits for its prerequisite up to the envelope's own expiry; the page
+        // level age check refuses it visibly first. Idempotent and run on every pass, so a
+        // crash after the admission cannot leave the generic 600 s hold.
+        let wire_expiry = entry.envelope.created_at.saturating_add(i64::from(entry.envelope.ttl));
+        let db = account.client.account_db()?;
+        db.write_transaction(|| {
+            db.extend_trusted_inbox_hold(&key, wire_expiry).map_err(SdkError::from)
+        })?;
+    }
     // Leftover persist-without-cover re-opens W1. Skip only while the first
     // root is still blocking; a granted/cancelled attempt must re-retain so
     // group.receive waits again if the head is stale.

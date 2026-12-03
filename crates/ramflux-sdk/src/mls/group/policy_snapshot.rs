@@ -13,6 +13,7 @@ use serde::{
     Serialize, Serializer,
     ser::{Error as _, SerializeSeq},
 };
+use serde_json::Value;
 use std::{collections::BTreeMap, io};
 
 const PLAIN_MAX: usize = 15 * 1024 * 1024;
@@ -76,6 +77,7 @@ impl Serialize for Roster<'_> {
 #[derive(Serialize)]
 struct Snapshot<'a> {
     kind: &'static str,
+    settings: Option<Value>,
     policy_seq: u64,
     policy_epoch: u64,
     admin_chain: Vec<String>,
@@ -111,6 +113,7 @@ pub(super) fn encode(store: &Store, group: &GroupRow) -> Result<Vec<u8>, SdkErro
     }
     let snapshot = Snapshot {
         kind: "snapshot",
+        settings: store.read("rf/lg/settings-proof", &group.group_id)?,
         policy_seq: group.applied_seq,
         policy_epoch: group.epoch,
         admin_chain: chain.iter().map(|row| host::b64(row)).collect(),

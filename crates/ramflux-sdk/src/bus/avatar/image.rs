@@ -12,13 +12,13 @@ const MAX_PX: u32 = 512;
 const DECODE_BYTES: usize = 8 * 1024 * 1024;
 const RGBA_BYTES: usize = 1024 * 1024;
 
-pub(super) struct Sanitized {
+pub(crate) struct Sanitized {
     pub png: Vec<u8>,
     pub width: u16,
     pub height: u16,
 }
 
-pub(super) fn sanitize(input: &[u8]) -> Result<Sanitized, SdkError> {
+pub(crate) fn sanitize(input: &[u8]) -> Result<Sanitized, SdkError> {
     if input.len() > MAX_INPUT {
         return Err(too_large());
     }

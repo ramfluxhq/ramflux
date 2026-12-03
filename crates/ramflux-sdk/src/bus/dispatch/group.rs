@@ -46,7 +46,10 @@ async fn drive(
         crate::attachment_send::fence_group_post(&group, &crate::mls::group::parse_id16(post)?);
         engine.fence_media_post(&group, post)?;
     }
-    if network && let Err(error) = crate::attachment_send::group_cleanup::sweep(account).await {
+    if network
+        && !matches!(request.method.as_str(), "group.avatar.set" | "group.avatar.clear")
+        && let Err(error) = crate::attachment_send::group_cleanup::sweep(account).await
+    {
         tracing::warn!(%error, "group attachment cleanup deferred");
     }
     if super::super::publication_wait::carries_group_media(request) {
@@ -111,6 +114,16 @@ async fn invoke(
             engine.list_json(opt_str(body, "cursor"), opt_u32(body, "limit"), now_ms)?
         }
         "group.info" => engine.info_json(&gid(body)?, now_ms)?,
+        "group.avatar.get" => engine.avatar_get_json(&gid(body)?)?,
+        "group.avatar.set" | "group.avatar.clear" => {
+            engine
+                .avatar_change_json(
+                    &gid(body)?,
+                    if method == "group.avatar.set" { Some(req_str(body, "image")?) } else { None },
+                    now_ms,
+                )
+                .await?
+        }
         "group.members" => {
             engine.members_json(&gid(body)?, opt_str(body, "cursor"), opt_u32(body, "limit"))?
         }
@@ -146,6 +159,8 @@ async fn invoke(
         )?,
         "group.refresh" => Box::pin(engine.refresh_json(opt_gid(body)?, now_ms)).await?,
         "group.mark_read" => engine.mark_read_json(&gid(body)?, req_u64(body, "log_seq")?)?,
+        "group.message.edit" => engine.edit_json(&gid(body)?, body, now_ms).await?,
+        "group.message.react" => engine.react_json(&gid(body)?, body, now_ms).await?,
         "group.message.delete" => {
             engine.delete_json(&gid(body)?, req_str(body, "post_id")?, now_ms).await?
         }
@@ -297,6 +312,14 @@ fn error_body(code: &str, detail: &str) -> Value {
     let details = match code {
         "void_not_head" => u64_field(detail, "head_log_seq"),
         "paced" => u64_field(detail, "retry_at"),
+        "delayed_privacy" => {
+            let mut value = u64_field(detail, "send_after");
+            if let Some(fields) = value.as_object_mut() {
+                fields.insert("retryable".to_owned(), json!(true));
+            }
+            value
+        }
+        "queued" => json!({"detail":detail,"retryable":true}),
         "group_full" => u64_field(detail, "leaf_cap"),
         "tier_unavailable" => json!({ "allowed": [1000] }),
         "not_member" => json!({ "group_id": detail }),
@@ -316,6 +339,7 @@ fn error_body(code: &str, detail: &str) -> Value {
             "admin" | "owner" => json!({ "required": detail }),
             _ => json!({}),
         },
+        "avatar_too_large" => json!({"max_bytes": 40960}),
         "attachment_too_large" => json!({ "max_bytes": 4_294_967_296_u64 }),
         "too_many_attachments" => json!({ "max": 16 }),
         "too_many_devices" => json!({"max":ramflux_crypto::large_group::MAX_REMOVED}),

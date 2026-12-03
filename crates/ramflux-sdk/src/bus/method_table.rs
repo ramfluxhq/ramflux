@@ -49,6 +49,7 @@ macro_rules! methods {
 }
 
 methods! {
+    NeedsNetwork(Always) => Supervisor: ["agent.group.join", "agent.group.leave"];
     LocalRead(Always) => Actor: ["debug.call.key_state"];
     LocalRead(Always) => Reader: ["search.query", "search.index.status"];
     LocalRead(Always) => Supervisor: ["search.cancel", "search.cursor.close", "search.index.rebuild.cancel"];
@@ -302,6 +303,7 @@ methods! {
         "node.probe",
     ];
     LocalRead(Always) => Actor: [
+        "group.avatar.get",
         "group.bans.list",
         "group.history",
         "group.info",
@@ -314,6 +316,8 @@ methods! {
         "group.mark_read",
     ];
     NeedsNetwork(Always) => Actor: [
+        "group.avatar.set",
+        "group.avatar.clear",
         "group.catch_up",
         "group.create",
         "group.invite.create",
@@ -326,6 +330,8 @@ methods! {
         "group.member.remove",
         "group.member.unban",
         "group.message.delete",
+        "group.message.edit",
+        "group.message.react",
         "group.refresh",
         "group.requests.approve",
         "group.requests.list",

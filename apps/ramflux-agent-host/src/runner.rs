@@ -376,8 +376,43 @@ impl<E: EngineProvider> AgentHost<E> {
         match event.body["kind"].as_str() {
             Some("post") => self.group_post(bus, event, seq, now_ms).await,
             Some("read" | "post_state") => Ok(()),
-            _ => self.cancel_removed_conversations(bus, seq, now_ms).await,
+            _ => {
+                self.group_departure(bus, event, seq, now_ms).await?;
+                self.cancel_removed_conversations(bus, seq, now_ms).await
+            }
         }
+    }
+
+    /// Membership can end before this group has ever started a bridge turn.
+    async fn group_departure(
+        &mut self,
+        bus: &mut impl AgentBus,
+        event: &LocalBusFrame,
+        seq: u64,
+        now_ms: u64,
+    ) -> Result<()> {
+        let own_departure = event.body["kind"] == "dissolved"
+            || event.body["kind"] == "membership"
+                && event.body["body"]["changes"].as_array().is_some_and(|changes| {
+                    changes.iter().any(|change| {
+                        change["is_me"] == true
+                            && matches!(
+                                change["change"].as_str(),
+                                Some("removed" | "banned" | "device_removed" | "left")
+                            )
+                    })
+                });
+        if !own_departure || !self.engine.bridge_lifecycle() {
+            return Ok(());
+        }
+        let group = participant::field(&event.body, "group_id")?;
+        if participant::conversation(bus, &self.state, group).await?.is_none() {
+            self.engine.bridge_control(group, "agent_revoked", now_ms, seq).await?;
+            self.engine.cancel(group).await?;
+            self.state.approvals.remove(group);
+            self.save_state()?;
+        }
+        Ok(())
     }
 
     async fn group_post(
@@ -423,7 +458,7 @@ impl<E: EngineProvider> AgentHost<E> {
         let reply_author = participant::group_reply_author(bus, group_id, post, &anchor).await?;
         // The stored shape the bridge helpers read: reply target id and its author anchor.
         let message = json!({
-            "id": post_id, "text": text,
+            "id": post_id, "text": text, "log_seq": post["log_seq"],
             "content": {"message": {"reply_to": post["reply_to"].as_str().filter(|id| !id.is_empty()).map(|id| json!({"id": id, "author_anchor": reply_author}))}},
         });
         if self.engine.bridge_lifecycle()
@@ -554,7 +589,12 @@ impl<E: EngineProvider> AgentHost<E> {
             count,
             wire_mentioned,
         )?;
-        self.engine.set_inbound_facts(chat, crate::bridge::map_in::reply_message_id(message))
+        let sequence = if wire_kind == "group" { message["log_seq"].as_u64() } else { None };
+        self.engine.set_inbound_facts(
+            chat,
+            crate::bridge::map_in::reply_message_id(message),
+            sequence,
+        )
     }
 
     async fn set_bridge_sender(

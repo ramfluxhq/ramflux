@@ -68,7 +68,9 @@ pub(super) fn enqueue(
         authority: group.authority_hash,
         bans: group.ban_set_hash,
         completed: false,
-        retry_at: 0,
+        // Give explicit approvals and the bounded fill window priority over optional notes.
+        // This delay is uniform for all requests, including banned and unapproved requests.
+        retry_at: now.saturating_add(super::fill::MAX_WAIT_MS),
         terminal_receipt: None,
     });
     store.write(QUEUE, &group.group_id, &notes)
@@ -148,7 +150,12 @@ pub(super) async fn drain(parts: &Parts<'_>, group: &GroupRow, now: u64) -> Resu
         tracing::debug!("inspection note superseded by verified terminal receipt");
         return complete(parts.store, group, &mut notes, &note, true);
     }
-    if !super::tokens::can_spend(parts.store, group, super::election::reserve(group) + 1, now)? {
+    if !super::tokens::can_spend(
+        parts.store,
+        group,
+        super::election::reserve(group) + super::fill::MANAGEMENT_RESERVE + 1,
+        now,
+    )? {
         return Ok(());
     }
     let opened = join::parse_opened(&note.raw)?;

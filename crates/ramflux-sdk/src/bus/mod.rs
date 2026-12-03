@@ -4,6 +4,7 @@
 mod account_local;
 pub(crate) mod account_runtime;
 mod avatar;
+pub(crate) use avatar::image::sanitize as sanitize_avatar;
 mod background;
 #[cfg(test)]
 pub(crate) use account_runtime::apply_ack_flush;
