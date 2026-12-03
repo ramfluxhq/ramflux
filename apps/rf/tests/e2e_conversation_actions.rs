@@ -208,6 +208,11 @@ const NODE_EXEMPT: &[(&str, &str, &str)] = &[
         "pre-auth admission counters bumped by every connection",
     ),
     ("ramflux-router", "router_session_entry_v1", "router session binding written on reconnect"),
+    (
+        "ramflux-router",
+        "custody_registered_v1",
+        "delivery id and wall-clock time, rewritten by the registration of every reconnect",
+    ),
     ("ramflux-router", "router_replay_tuple_v1", "router replay-guard tuples of admitted frames"),
     ("ramflux-router", "router_replay_expiry_v1", "expiry index of the router replay tuples"),
 ];
