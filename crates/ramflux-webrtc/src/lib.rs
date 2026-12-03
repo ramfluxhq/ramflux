@@ -19,6 +19,7 @@ mod kid;
 mod media_task;
 mod stats;
 mod tracks;
+pub mod video;
 
 pub use connection::{
     DescriptionKind, MAX_SDP, SessionDescription, TransportStatus, VoiceTransport,

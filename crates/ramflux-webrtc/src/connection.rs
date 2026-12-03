@@ -102,6 +102,12 @@ pub struct VoiceTransport {
 }
 
 impl VoiceTransport {
+    /// Library-only video foundation sharing this call's key owner. No call media route enables it.
+    #[must_use]
+    pub fn video_foundation(&self) -> crate::video::VideoFoundation {
+        crate::video::VideoFoundation::new(Arc::clone(&self.inner.crypto))
+    }
+
     /// Creates the offerer and returns its gathered SDP.
     ///
     /// # Errors
@@ -357,6 +363,9 @@ impl VoiceTransport {
     pub fn retire_media(&self) {
         self.inner.cancel.send_replace(true);
         self.inner.pcm_ready.notify_waiters();
+        if let Ok(mut crypto) = self.inner.crypto.lock() {
+            crypto.video.close();
+        }
         let reader = self.inner.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(handle) = reader.as_ref() {
             handle.abort();
@@ -423,6 +432,7 @@ impl VoiceTransport {
         let (key_updates, key_rx) = watch::channel(epoch);
         let decoder = Arc::new(Mutex::new(Decoder::new()?));
         let crypto = Arc::new(Mutex::new(crypto));
+        crate::video::VideoFoundation::arm(&crypto)?;
         let pcm_ready = Arc::new(Notify::new());
         let reader = crate::spawn_media(tracks::read_remote(RemoteReader {
             tracks: built.remote_rx,
@@ -535,7 +545,7 @@ impl Drop for VoiceTransport {
         if Arc::strong_count(&self.inner) > 1 {
             return;
         }
-        let _ = self.inner.cancel.send(true);
+        self.retire_media();
         if let Ok(mut slot) = self.inner.reader.lock()
             && let Some(handle) = slot.take()
         {

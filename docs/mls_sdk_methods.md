@@ -65,6 +65,8 @@ For this owner-only entry point, the inviter is the authenticated custodian hand
 
 `quota.post` and `quota.commit` are `{limit, remaining, first_day, resets_at?}`. `privacy_delay: null` means under 50 leaves. `{send_after: null}` means the delay applies and a send now goes at once. `{send_after: t}` means a send now waits until `t`.
 
+`roster_ready` is `false`, with `owner: null`, while this device holds no verified roster, for example a fresh joiner before the first encrypted snapshot arrives or a list row whose owner cannot be verified; `group.list` still returns every other row, and clients reload on the `settings` event that fires when the snapshot installs. `group.members` and owner operations return the retryable `not_ready` until then, never an unverified roster.
+
 `unread` counts posts by others with `log_seq > read_log_seq` and state `visible`. `unread_mentions` counts those that mention me or reply to me. `last_post` is `{log_seq, kind, author, snippet, appended_at}` with `snippet` at most 100 characters, text only, otherwise null. `read_log_seq` is device-local and monotonic. A lower `group.mark_read` is ignored.
 
 `pending_requests` is the count of unexpired requests in the latest successful admin-only snapshot, or null when unavailable or this device is not an admin. `head_commit_log_seq` is the current log head only when it is an applied, verified commit, otherwise null; it is not the most recent commit before later posts.
