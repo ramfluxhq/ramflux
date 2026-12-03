@@ -215,10 +215,20 @@ pub(super) fn escape(prefix: &[u8], encrypted: &[u8]) -> Result<Vec<u8>, Error> 
         wire.push(*byte);
         zeros = if *byte == 0 { zeros + 1 } else { 0 };
     }
+    // A ciphertext may end in zero. A mandatory nonzero trailer preserves every
+    // encrypted byte across Annex B parsers that discard trailing_zero_8bits.
+    // It is framing only, removed before AEAD; an alteration still fails open.
+    if wire.len() >= MAX_WIRE {
+        return Err(reject());
+    }
+    wire.push(0x80);
     Ok(wire)
 }
 
 pub(super) fn unescape(prefix: &[u8], escaped: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
+    let Some((&0x80, escaped)) = escaped.split_last() else {
+        return Err(reject());
+    };
     let mut result = Zeroizing::new(Vec::with_capacity(MAX_WIRE));
     let mut zeros = trailing_zeros(prefix);
     let mut pos = 0_usize;

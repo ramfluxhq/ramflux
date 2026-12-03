@@ -1,0 +1,424 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) 2026 Span Brain
+
+//! Encoded video on the existing RTC payloader/packetizer and raw local track.
+use super::{SealedVideo, VideoFoundation, VideoFrame};
+use crate::Error;
+use bytes::Bytes;
+use rtc::rtp::{self, packetizer::Packetizer};
+use rtc::rtp_transceiver::rtp_sender::{RTCPFeedback, RTCRtpCodec, RTCRtpCodecParameters};
+use std::{
+    sync::{Arc, Mutex, MutexGuard, atomic::AtomicU64},
+    time::{Duration, Instant},
+};
+use tokio::sync::{mpsc, watch};
+use webrtc::media_stream::track_local::{
+    TrackLocal, TrackLocalEvent, static_rtp::TrackLocalStaticRTP,
+};
+use webrtc::media_stream::track_remote::TrackRemote;
+use webrtc::rtp_transceiver::RtpSender;
+
+const FRAME_MIN_US: u64 = 33_333;
+const FRAME_MAX_US: u64 = 66_667;
+const JOB_LIFETIME: Duration = Duration::from_millis(100);
+const VIDEO_PAYLOAD: u8 = 102;
+
+pub(crate) struct VideoTrack {
+    pub local: Arc<TrackLocalStaticRTP>,
+    pub sender: Arc<dyn RtpSender>,
+    pub ssrc: u32,
+}
+
+/// Signed directional state, installed by the account owner, never supplied with a frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VideoDirection {
+    pub send_enabled: bool,
+    pub receive_enabled: bool,
+    pub local_revision: u32,
+    pub peer_revision: u32,
+    pub max_rung: u32,
+}
+
+/// Native encoder control. The ABI maps these existing three fields without layout changes.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EncoderStatus {
+    pub target_bps: u32,
+    pub request_revision: u32,
+    pub ack_revision: u32,
+}
+
+pub(super) struct Controls {
+    pub direction: VideoDirection,
+    last_input: Option<(u64, u64)>,
+    starting: bool,
+    need_idr: bool,
+    request: u32,
+    ack: u32,
+    requested_at: Option<Instant>,
+    tokens: u64,
+    credited_at: Instant,
+    closed: bool,
+}
+
+impl Controls {
+    pub(super) fn request_idr(&mut self) {
+        self.need_idr = true;
+        if self.requested_at.is_none_or(|last| last.elapsed() >= Duration::from_secs(1)) {
+            self.request = self.request.saturating_add(1);
+            self.requested_at = Some(Instant::now());
+        }
+    }
+}
+
+struct Job {
+    sealed: SealedVideo,
+    revision: u32,
+    pts_us: u64,
+    idr: bool,
+    request: u32,
+    admitted: Instant,
+}
+
+pub(crate) struct VideoTransport {
+    pub(super) controls: Arc<Mutex<Controls>>,
+    pub(super) foundation: VideoFoundation,
+    target: Arc<AtomicU64>,
+    jobs: mpsc::Sender<Job>,
+    cancel: watch::Sender<bool>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl VideoTransport {
+    pub(crate) fn start(
+        track: VideoTrack,
+        remote: mpsc::Receiver<Arc<dyn TrackRemote>>,
+        foundation: VideoFoundation,
+        target: Arc<AtomicU64>,
+    ) -> Self {
+        let controls = Arc::new(Mutex::new(Controls {
+            direction: VideoDirection::default(),
+            last_input: None,
+            starting: true,
+            need_idr: true,
+            request: 0,
+            ack: 0,
+            requested_at: None,
+            tokens: 73_000,
+            credited_at: Instant::now(),
+            closed: false,
+        }));
+        let (jobs, receiver) = mpsc::channel(2);
+        let (cancel, cancelled) = watch::channel(false);
+        let feedback_track = track.local.clone();
+        let writer = tokio::spawn(write_jobs(
+            track,
+            receiver,
+            controls.clone(),
+            foundation.clone(),
+            cancelled.clone(),
+        ));
+        let feedback =
+            tokio::spawn(read_feedback(feedback_track, controls.clone(), cancelled.clone()));
+        let reader = tokio::spawn(super::receive::run(
+            remote,
+            foundation.clone(),
+            controls.clone(),
+            cancelled,
+        ));
+        Self { controls, foundation, target, jobs, cancel, tasks: vec![writer, feedback, reader] }
+    }
+
+    pub(crate) fn configure(&self, direction: VideoDirection) -> Result<(), Error> {
+        let mut state = lock(&self.controls)?;
+        if state.closed {
+            return Err(rejected());
+        }
+        if state.direction != direction {
+            self.foundation.reset_track()?;
+            if !direction.receive_enabled {
+                self.foundation.release_receiver()?;
+            }
+            if direction.send_enabled
+                && (!state.direction.send_enabled
+                    || direction.local_revision != state.direction.local_revision)
+            {
+                state.starting = true;
+            }
+            if direction.send_enabled {
+                state.request_idr();
+            }
+            state.direction = direction;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn submit(&self, frame: &VideoFrame) -> Result<(), Error> {
+        let mut state = lock(&self.controls)?;
+        let direction = state.direction;
+        if state.closed
+            || !direction.send_enabled
+            || frame.metadata.track_revision != direction.local_revision
+        {
+            return Err(rejected());
+        }
+        let idr = frame.metadata.flags & 3 == 3;
+        check_cadence(&mut state, frame)?;
+        state.last_input = Some((frame.metadata.frame_id, frame.metadata.pts_us));
+        if state.need_idr && !idr {
+            return Err(Error::rejected("video needs SPS/PPS and IDR"));
+        }
+        let permit = self.jobs.try_reserve().map_err(|_| {
+            state.request_idr();
+            rejected()
+        })?;
+        let target = self.target_bps(direction.max_rung);
+        if target == 0 {
+            state.request_idr();
+            return Err(Error::rejected("video held for voice bandwidth"));
+        }
+        credit(&mut state, target);
+        let sealed = self.foundation.seal(frame).inspect_err(|_| state.request_idr())?;
+        let length = self.foundation.submit(&sealed, <[u8]>::len)?;
+        let charge = u64::try_from(length).map_err(|_| rejected())?;
+        if charge > state.tokens {
+            state.request_idr();
+            return Err(Error::rejected("video encoder exceeds target bitrate"));
+        }
+        state.tokens -= charge;
+        let job = Job {
+            revision: direction.local_revision,
+            pts_us: frame.metadata.pts_us,
+            idr,
+            request: state.request,
+            admitted: Instant::now(),
+            sealed,
+        };
+        self.foundation.submit(&job.sealed, |_| ())?;
+        permit.send(job);
+        if idr {
+            state.need_idr = false;
+            state.starting = false;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn take(&self, capacity: usize) -> Result<Option<VideoFrame>, Error> {
+        let state = lock(&self.controls)?;
+        if state.closed || !state.direction.receive_enabled {
+            return Ok(None);
+        }
+        self.foundation.take_for_revision(capacity, state.direction.peer_revision)
+    }
+
+    pub(crate) fn status(&self) -> Result<EncoderStatus, Error> {
+        let state = lock(&self.controls)?;
+        Ok(EncoderStatus {
+            target_bps: if state.direction.send_enabled
+                && !state.closed
+                && self.foundation.status()?.available
+            {
+                self.target_bps(state.direction.max_rung)
+            } else {
+                0
+            },
+            request_revision: state.request,
+            ack_revision: state.ack,
+        })
+    }
+
+    fn target_bps(&self, max_rung: u32) -> u32 {
+        let available = crate::factory::load_bps(&self.target).saturating_sub(64_000);
+        if available < 192_000 {
+            return 0;
+        }
+        let ceiling = match max_rung {
+            0 => 192_000,
+            1 => 450_000,
+            2 => 900_000,
+            _ => 1_500_000,
+        };
+        u32::try_from(available).unwrap_or(1_500_000).clamp(192_000, ceiling)
+    }
+
+    pub(crate) fn close(&self) {
+        self.cancel.send_replace(true);
+        if let Ok(mut state) = self.controls.lock() {
+            state.closed = true;
+        }
+        for task in &self.tasks {
+            task.abort();
+        }
+        let _ = self.foundation.reset_track();
+    }
+}
+
+impl Drop for VideoTransport {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+fn check_cadence(state: &mut Controls, frame: &VideoFrame) -> Result<(), Error> {
+    if let Some((previous_id, previous_pts)) = state.last_input {
+        let delta = frame.metadata.pts_us.checked_sub(previous_pts).ok_or_else(rejected)?;
+        if frame.metadata.frame_id <= previous_id || delta < FRAME_MIN_US {
+            return Err(rejected());
+        }
+        if delta > FRAME_MAX_US && !state.starting {
+            state.request_idr();
+            return Err(Error::rejected(
+                "video requires 15 to 30 fps; restart the video track after a pause",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn credit(state: &mut Controls, target_bps: u32) {
+    let now = Instant::now();
+    let elapsed = now.duration_since(state.credited_at).as_micros().min(3_000_000);
+    let added = elapsed * u128::from(target_bps) / 8_000_000;
+    state.tokens = state.tokens.saturating_add(u64::try_from(added).unwrap_or(73_000)).min(73_000);
+    state.credited_at = now;
+}
+
+pub(super) fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>, Error> {
+    mutex.lock().map_err(|_| Error::Poisoned)
+}
+fn rejected() -> Error {
+    Error::rejected("video frame not admitted")
+}
+
+pub(crate) fn codec() -> RTCRtpCodecParameters {
+    RTCRtpCodecParameters {
+        payload_type: VIDEO_PAYLOAD,
+        rtp_codec: RTCRtpCodec {
+            mime_type: "video/H264".to_owned(),
+            clock_rate: 90_000,
+            channels: 0,
+            sdp_fmtp_line: "level-asymmetry-allowed=0;packetization-mode=1;profile-level-id=42e01f"
+                .to_owned(),
+            rtcp_feedback: vec![RTCPFeedback {
+                typ: "nack".to_owned(),
+                parameter: "pli".to_owned(),
+            }],
+        },
+    }
+}
+
+async fn write_jobs(
+    track: VideoTrack,
+    mut jobs: mpsc::Receiver<Job>,
+    controls: Arc<Mutex<Controls>>,
+    foundation: VideoFoundation,
+    mut cancel: watch::Receiver<bool>,
+) {
+    let mut payloader = rtp::codec::h264::H264Payloader::default();
+    payloader.preserve_nalus = true;
+    let mut packetizer = rtp::packetizer::new_packetizer(
+        Instant::now(),
+        1_162,
+        VIDEO_PAYLOAD,
+        track.ssrc,
+        Box::new(payloader),
+        Box::new(rtp::sequence::new_random_sequencer()),
+        90_000,
+    );
+    loop {
+        let job = tokio::select! {
+            biased;
+            _ = cancel.changed() => break,
+            job = jobs.recv() => match job { Some(job) => job, None => break },
+        };
+        let Some(deadline) = job.admitted.checked_add(JOB_LIFETIME) else { break };
+        let deadline = tokio::time::Instant::from_std(deadline);
+        let written = tokio::select! {
+            biased;
+            _ = cancel.changed() => false,
+            result = tokio::time::timeout_at(deadline,
+                write_job(&track.local, &track.sender, &mut packetizer, &job, &controls, &foundation)) => {
+                matches!(result, Ok(Ok(())))
+            }
+        };
+        if let Ok(mut state) = controls.lock() {
+            if written && job.idr && state.direction.local_revision == job.revision {
+                state.ack = state.ack.max(job.request);
+            } else if !written {
+                state.request_idr();
+            }
+        }
+    }
+}
+
+async fn write_job(
+    local: &TrackLocalStaticRTP,
+    sender: &Arc<dyn RtpSender>,
+    packetizer: &mut impl Packetizer,
+    job: &Job,
+    controls: &Mutex<Controls>,
+    foundation: &VideoFoundation,
+) -> Result<(), Error> {
+    let parameters = sender.get_parameters().await?;
+    let codec = parameters
+        .rtp_parameters
+        .codecs
+        .iter()
+        .find(|codec| {
+            codec.rtp_codec.mime_type.eq_ignore_ascii_case("video/h264")
+                && codec.rtp_codec.sdp_fmtp_line.contains("42e01f")
+        })
+        .ok_or_else(rejected)?;
+    let data = foundation.submit(&job.sealed, Bytes::copy_from_slice)?;
+    let mut packets = packetizer.packetize(Instant::now(), &data, 0)?;
+    if packets.is_empty() || packets.len() > 128 {
+        return Err(rejected());
+    }
+    let timestamp = u32::try_from((u128::from(job.pts_us) * 90 / 1_000) & u128::from(u32::MAX))
+        .map_err(|_| rejected())?;
+    for packet in &mut packets {
+        packet.header.timestamp = timestamp;
+        packet.header.payload_type = codec.payload_type;
+    }
+    for packet in packets {
+        {
+            let state = lock(controls)?;
+            if state.closed
+                || !state.direction.send_enabled
+                || state.direction.local_revision != job.revision
+            {
+                return Err(rejected());
+            }
+            foundation.submit(&job.sealed, |_| ())?;
+        }
+        // The write future owns one already-admitted packet; epoch changes fence the next one.
+        local.write_rtp(packet).await?;
+    }
+    Ok(())
+}
+
+async fn read_feedback(
+    local: Arc<TrackLocalStaticRTP>,
+    controls: Arc<Mutex<Controls>>,
+    mut cancel: watch::Receiver<bool>,
+) {
+    loop {
+        let event = tokio::select! {
+            biased;
+            _ = cancel.changed() => break,
+            event = local.poll() => event,
+        };
+        match event {
+            Some(TrackLocalEvent::OnRtcpPacket(packets)) if packets.iter().any(|packet| {
+                packet.as_any().is::<rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication>()
+            }) => { if let Ok(mut state) = controls.lock() { state.request_idr(); } }
+            None => {
+                tokio::select! {
+                    biased;
+                    _ = cancel.changed() => break,
+                    () = tokio::time::sleep(Duration::from_millis(20)) => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}

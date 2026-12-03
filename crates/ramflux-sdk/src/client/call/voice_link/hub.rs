@@ -90,6 +90,7 @@ pub(super) enum Phase {
 
 /// A send reservation that fails its matching slot if async work is dropped before publication.
 pub(crate) struct Startup {
+    pub(super) video: bool,
     pub(super) material: CallMaterial,
     hub: Arc<VoiceHub>,
     call_id: String,
@@ -340,6 +341,7 @@ impl VoiceHub {
             },
         );
         Ok(Box::new(Startup {
+            video: false,
             material: material_of(keying),
             hub: Arc::clone(self),
             call_id: call_id.to_owned(),
@@ -375,10 +377,7 @@ impl VoiceHub {
         if let Some(material) = pending.take() {
             // No video track was published with the initial setup material. Do not
             // carry its receive keys into a newer roster that arrived during startup.
-            transport
-                .video_foundation()
-                .retire_leaves(&startup.material.member_leaves)
-                .map_err(super::map_error)?;
+            let _ = transport.video_foundation().retire_leaves(&startup.material.member_leaves);
             transport.install_material(&material).map_err(super::map_error)?;
             session.bumps = session.bumps.saturating_add(1);
         } else if session.epoch != startup.material.epoch {
@@ -451,16 +450,18 @@ impl VoiceHub {
             .members
             .iter()
             .filter_map(|(root, device, leaf)| {
-                (!next_members.iter().any(|(next_root, next_device, next_leaf)| {
-                    root == next_root && device == next_device && leaf == next_leaf
-                }))
+                (root.is_empty()
+                    || device.is_empty()
+                    || !next_members.iter().any(|(next_root, next_device, next_leaf)| {
+                        root == next_root && device == next_device && leaf == next_leaf
+                    }))
                 .then_some(*leaf)
             })
             .collect();
         match &mut session.state {
             State::Starting { pending } => *pending = Some(material),
             State::Active(transport) => {
-                transport.video_foundation().retire_leaves(&retired).map_err(super::map_error)?;
+                let _ = transport.video_foundation().retire_leaves(&retired);
                 transport.install_material(&material).map_err(super::map_error)?;
                 session.bumps = session.bumps.saturating_add(1);
             }

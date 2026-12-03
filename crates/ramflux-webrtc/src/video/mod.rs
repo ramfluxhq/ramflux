@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Span Brain
 
-//! Native format-2 video foundation. No call track or host entry point enables it.
+//! Native format-2 H.264 frames on the call's WebRTC path.
 
 mod crypto;
+pub(crate) mod feedback;
 mod owner;
 mod profile;
+mod receive;
+pub(crate) mod transport;
 
 pub(crate) use crypto::VideoCrypto;
 pub(crate) use owner::VideoState;
 pub use owner::{SealedVideo, VideoFoundation, VideoStatus};
 pub use profile::{VideoFrame, VideoMetadata};
+pub use transport::{EncoderStatus, VideoDirection};

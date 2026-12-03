@@ -61,7 +61,8 @@ Minor 2 (ABI 2.2) adds the execute method `call.media.set_video` with the closed
 body `{"call_id":"...","enabled":true}` (capability `call`, in-process media
 ownership required). It returns the call row and publishes `call.changed`.
 The row's `video` object reports `offered`, `negotiated`, `local_enabled`,
-`peer_enabled`, `local_revision`, `peer_revision` and `max_rung`; revisions are
+`peer_enabled`, `local_receive_enabled`, `peer_receive_enabled`, `local_revision`,
+`peer_revision` and `max_rung`; receive flags report consent and revisions are
 JSON integers. A compatible video invitation can be accepted after a voice
 answer. Disabling affects local video only; re-enable needs a fresh SPS/PPS+IDR.
 Voice-only invitations require a new call to add video. See

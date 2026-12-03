@@ -264,8 +264,9 @@ fn activate(
 }
 
 async fn offer(mut startup: Box<Startup>, config: &TransportConfig) -> Result<Done, SdkError> {
+    let config = startup_config(config, startup.video);
     let (transport, description) =
-        VoiceTransport::offer(&startup.material, config).await.map_err(map_error)?;
+        VoiceTransport::offer(&startup.material, &config).await.map_err(map_error)?;
     startup.install_previous_receive(&transport)?;
     startup.erase_setup_key();
     Ok(Done::Description(Box::new(Started { startup, transport, description })))
@@ -276,8 +277,9 @@ async fn answer(
     sdp: &str,
     config: &TransportConfig,
 ) -> Result<Done, SdkError> {
+    let config = startup_config(config, startup.video);
     let (transport, description) =
-        VoiceTransport::answer(&startup.material, config, sdp).await.map_err(map_error)?;
+        VoiceTransport::answer(&startup.material, &config, sdp).await.map_err(map_error)?;
     startup.install_previous_receive(&transport)?;
     startup.erase_setup_key();
     Ok(Done::Description(Box::new(Started { startup, transport, description })))
@@ -382,13 +384,14 @@ fn owned_work(
 ) -> Result<Work, SdkError> {
     let (source, keying) = load_keying(client, call)?;
     let database = client.account_db()?.mls_kv();
-    let startup = client.voice.begin(
+    let mut startup = client.voice.begin(
         &call.row.call_id,
         &database,
         source,
         &keying,
         call.signaling_generation,
     )?;
+    startup.video = call.video.is_capable();
     Ok(match answer_sdp {
         Some(sdp) => Work::Answer(startup, sdp),
         None => Work::Offer(startup),
@@ -456,12 +459,21 @@ fn fingerprint_of(sdp: &str) -> Result<String, SdkError> {
     let mut found = None;
     for line in sdp.lines() {
         let Some(value) = line.trim().strip_prefix("a=fingerprint:") else { continue };
-        if found.is_some() {
+        if found.as_ref().is_some_and(|previous| previous != value.trim()) {
             return Err(invalid("sdp fingerprint"));
         }
         found = Some(value.trim().to_owned());
     }
     found.filter(|value| !value.is_empty()).ok_or_else(|| invalid("sdp fingerprint"))
+}
+
+fn startup_config(config: &TransportConfig, video: bool) -> TransportConfig {
+    TransportConfig {
+        video,
+        ice_servers: config.ice_servers.clone(),
+        relay_only: config.relay_only,
+        bind: config.bind.clone(),
+    }
 }
 
 fn invalid(message: &str) -> SdkError {
@@ -476,7 +488,7 @@ fn refused(code: &str) -> SdkError {
     }
 }
 
-fn map_error(error: ramflux_webrtc::Error) -> SdkError {
+pub(super) fn map_error(error: ramflux_webrtc::Error) -> SdkError {
     match error {
         ramflux_webrtc::Error::Rejected(reason) => invalid(reason),
         other => {

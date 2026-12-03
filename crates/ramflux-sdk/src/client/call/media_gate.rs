@@ -52,10 +52,10 @@ pub struct MediaStats {
     pub rebinds_answered: u64,
     /// Milliseconds since the last authenticated packet, when known.
     pub since_last_packet_ms: Option<u64>,
-    /// Video target bitrate. Zero until video transport exists.
+    /// Bounded target bitrate for the host encoder. Zero when local video is off.
     pub video_target_bps: u32,
-    /// Peer keyframe request revision. Zero until video transport exists.
+    /// Coalesced peer/local keyframe request revision.
     pub keyframe_request_revision: u32,
-    /// Applied keyframe revision. Zero until video transport exists.
+    /// Request revision acknowledged by a sent SPS/PPS+IDR AU.
     pub keyframe_ack_revision: u32,
 }

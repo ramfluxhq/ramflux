@@ -11,14 +11,12 @@ use crate::{SdkError, client::RamfluxClient};
 use ramflux_media::video::access_unit::{self, AccessUnit, MAX_AU_BYTES};
 use ramflux_webrtc::VoiceTransport;
 use std::cell::RefCell;
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 static AUDIO_RESERVED: AtomicBool = AtomicBool::new(false);
-const VIDEO_CAP: usize = 4;
 
 pub(crate) struct Reservation(String);
 impl Drop for Reservation {
@@ -92,7 +90,6 @@ struct Running {
     last: InProcessMediaStatus,
     transport: Option<VoiceTransport>,
     replacement_audio: Option<bool>,
-    video: VecDeque<AccessUnit>,
 }
 
 struct Pump {
@@ -186,7 +183,6 @@ impl OwnedMedia {
                 last: status,
                 transport: None,
                 replacement_audio: None,
-                video: VecDeque::new(),
             }),
             journal: Mutex::new(None),
             pump: Mutex::new(None),
@@ -311,6 +307,9 @@ impl OwnedMedia {
         if let Some(counters) = pcm_bridge::counters(self.token) {
             fill_counters(&mut running.host, counters);
         }
+        if let Some(transport) = &running.transport {
+            let _ = transport.configure_video(ramflux_webrtc::video::VideoDirection::default());
+        }
         running.transport = None;
         running.replacement_audio = None;
         running.gate.reason = Some(reason);
@@ -336,6 +335,11 @@ impl OwnedMedia {
                 concealed: status.counters.concealed,
                 ..MediaStats::default()
             };
+            if let Ok(video) = transport.video_status() {
+                running.last.stats.video_target_bps = video.target_bps;
+                running.last.stats.keyframe_request_revision = video.request_revision;
+                running.last.stats.keyframe_ack_revision = video.ack_revision;
+            }
         }
         running.last.gate = running.gate;
     }
@@ -347,24 +351,49 @@ impl OwnedMedia {
     }
 
     fn submit_video(&self, au: &AccessUnit) -> Result<(), SdkError> {
-        let mut running = self.running.lock().map_err(|_| unavailable())?;
-        if running.gate.retired {
-            return Err(unavailable());
-        }
-        if running.video.len() >= VIDEO_CAP {
-            return Err(SdkError::LocalBus("voice call: video frame not admitted".into()));
-        }
-        running.video.push_back(au.clone());
-        Ok(())
+        let transport = self.video_transport()?;
+        let frame = ramflux_webrtc::video::VideoFrame {
+            metadata: ramflux_webrtc::video::VideoMetadata {
+                frame_id: au.frame_id,
+                pts_us: au.pts_us,
+                track_revision: au.track_revision,
+                config_revision: au.config_revision,
+                rotation: u16::from(au.rotation),
+                flags: u16::from(au.idr) | (u16::from(au.config) << 1),
+            },
+            avcc: zeroize::Zeroizing::new(au.data.clone()),
+        };
+        transport.submit_video(&frame).map_err(super::voice_link::map_error)
     }
 
-    fn take_video(&self, capacity: usize) -> TakeOutcome {
-        let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(next) = running.video.front() else { return TakeOutcome::Empty };
-        if next.data.len() > capacity || next.data.len() > MAX_AU_BYTES {
-            return TakeOutcome::TooLarge;
+    fn video_transport(&self) -> Result<VoiceTransport, SdkError> {
+        let running = self.running.lock().map_err(|_| unavailable())?;
+        if running.gate.retired
+            || !matches!(running.gate.reason, None | Some(GateReason::AudioInactive))
+        {
+            return Err(unavailable());
         }
-        running.video.pop_front().map_or(TakeOutcome::Empty, TakeOutcome::Unit)
+        running.transport.clone().ok_or_else(unavailable)
+    }
+
+    fn take_video(&self, capacity: usize) -> Result<TakeOutcome, SdkError> {
+        match self.video_transport()?.take_video(capacity) {
+            Ok(None) => Ok(TakeOutcome::Empty),
+            Err(ramflux_webrtc::Error::Rejected("video buffer too small")) => {
+                Ok(TakeOutcome::TooLarge)
+            }
+            Err(error) => Err(super::voice_link::map_error(error)),
+            Ok(Some(frame)) => Ok(TakeOutcome::Unit(AccessUnit {
+                frame_id: frame.metadata.frame_id,
+                pts_us: frame.metadata.pts_us,
+                idr: frame.metadata.flags & 1 != 0,
+                config: frame.metadata.flags & 2 != 0,
+                rotation: u8::try_from(frame.metadata.rotation).map_err(|_| unavailable())?,
+                track_revision: frame.metadata.track_revision,
+                config_revision: frame.metadata.config_revision,
+                data: frame.avcc.to_vec(),
+            })),
+        }
     }
 }
 
@@ -502,7 +531,7 @@ impl RamfluxClient {
         Ok(owned.snapshot())
     }
 
-    /// Queue one validated access unit. Video is not sent on the voice peer connection.
+    /// Send a bounded encoded AU through the call's authenticated video track.
     ///
     /// # Errors
     /// The unit fails AVCC checks, or the call has no owned session.
@@ -511,6 +540,7 @@ impl RamfluxClient {
         call_id: &str,
         au: &AccessUnit,
     ) -> Result<InProcessMediaStatus, SdkError> {
+        self.reconcile_in_process_media()?;
         if au.rotation >= 4 || au.data.len() > MAX_AU_BYTES {
             return Err(SdkError::LocalBus("voice call: video frame refused".into()));
         }
@@ -530,12 +560,13 @@ impl RamfluxClient {
         call_id: &str,
         capacity: usize,
     ) -> Result<TakeOutcome, SdkError> {
+        self.reconcile_in_process_media()?;
         let owned = self
             .in_process_media
             .as_ref()
             .filter(|owned| owned.receipt.call_id == call_id)
             .ok_or_else(unavailable)?;
-        Ok(owned.take_video(capacity))
+        owned.take_video(capacity)
     }
 
     /// Open or close the PCM bridge for one owned call.
@@ -734,6 +765,27 @@ impl RamfluxClient {
             running.last.receipt.resolution_generation.clone_from(generation);
         }
         owned.sync_pcm(&running);
+        Self::sync_video(&running, call, reason.is_none());
+    }
+
+    fn sync_video(running: &Running, call: &super::state::LiveCall, authorized: bool) {
+        if let Some(transport) = &running.transport {
+            let allowed = authorized && !running.gate.retired;
+            let video = &call.row.video;
+            let _ = transport.configure_video(ramflux_webrtc::video::VideoDirection {
+                send_enabled: allowed
+                    && video.negotiated.is_enabled()
+                    && video.local_enabled.is_enabled()
+                    && video.peer_receive_enabled.is_enabled(),
+                receive_enabled: allowed
+                    && video.negotiated.is_enabled()
+                    && video.peer_enabled.is_enabled()
+                    && video.local_receive_enabled.is_enabled(),
+                local_revision: video.local_revision,
+                peer_revision: video.peer_revision,
+                max_rung: video.max_rung,
+            });
+        }
     }
 
     fn restore_replacement_audio(&self, owned: &OwnedMedia, running: &mut Running) {

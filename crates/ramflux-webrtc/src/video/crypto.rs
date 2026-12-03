@@ -151,9 +151,6 @@ impl VideoCrypto {
 }
 
 fn derive(material: &CallMaterial) -> Result<(Sender, Generation), Error> {
-    if material.member_leaves.len() > 32 {
-        return Err(profile::reject());
-    }
     let mut leaves = Vec::with_capacity(32);
     for leaf in material.member_leaves.iter().copied().chain(std::iter::once(material.own_leaf)) {
         if leaves.contains(&leaf) {

@@ -48,6 +48,7 @@ impl VoiceHub {
         };
         session.round = round;
         let startup = Box::new(Startup {
+            video: false,
             material,
             hub: Arc::clone(self),
             call_id: call_id.to_owned(),
@@ -114,7 +115,7 @@ impl VoiceHub {
             .filter_map(|(root, device, old)| {
                 members
                     .iter()
-                    .find(|(r, d, _)| r == root && d == device)
+                    .find(|(r, d, _)| !r.is_empty() && !d.is_empty() && r == root && d == device)
                     .map(|(_, _, new)| (*old, *new))
             })
             .collect();
@@ -151,8 +152,12 @@ impl VoiceHub {
         keying
             .members
             .iter()
-            .filter_map(|member| {
-                Some((member.root_commitment.clone()?, member.device_id.clone()?, member.leaf))
+            .map(|member| {
+                (
+                    member.root_commitment.clone().unwrap_or_default(),
+                    member.device_id.clone().unwrap_or_default(),
+                    member.leaf,
+                )
             })
             .collect()
     }

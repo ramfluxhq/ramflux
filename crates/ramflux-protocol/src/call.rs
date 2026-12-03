@@ -194,6 +194,61 @@ impl std::fmt::Debug for VoiceAllocation {
             .finish_non_exhaustive()
     }
 }
+/// Explicit video state in Rust, encoded as a JSON boolean at the host boundary.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(from = "bool", into = "bool")]
+pub enum VideoFlag {
+    #[default]
+    Disabled,
+    Enabled,
+}
+
+impl VideoFlag {
+    /// Whether this capability, consent or track is enabled.
+    #[must_use]
+    pub const fn is_enabled(self) -> bool {
+        matches!(self, Self::Enabled)
+    }
+}
+
+impl From<bool> for VideoFlag {
+    fn from(enabled: bool) -> Self {
+        if enabled { Self::Enabled } else { Self::Disabled }
+    }
+}
+
+impl From<VideoFlag> for bool {
+    fn from(flag: VideoFlag) -> Self {
+        flag.is_enabled()
+    }
+}
+
+/// Daemon-owned public video projection, shared by list, mutation replies and journal events.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallVideoState {
+    pub offered: VideoFlag,
+    pub negotiated: VideoFlag,
+    pub local_enabled: VideoFlag,
+    pub peer_enabled: VideoFlag,
+    pub local_receive_enabled: VideoFlag,
+    pub peer_receive_enabled: VideoFlag,
+    pub local_revision: u32,
+    pub peer_revision: u32,
+    pub max_rung: u32,
+}
+
+impl CallVideoState {
+    /// Fences both directions and receive consent in a terminal public row.
+    pub fn retire(&mut self) {
+        self.negotiated = VideoFlag::Disabled;
+        self.local_enabled = VideoFlag::Disabled;
+        self.peer_enabled = VideoFlag::Disabled;
+        self.local_receive_enabled = VideoFlag::Disabled;
+        self.peer_receive_enabled = VideoFlag::Disabled;
+    }
+}
+
 /// Daemon-owned public call state, shared by list, mutation replies and journal events.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -213,6 +268,8 @@ pub struct CallRow {
     pub answered_at: Option<i64>,
     pub ended_at: Option<i64>,
     pub media_generation: u64,
+    #[serde(default)]
+    pub video: CallVideoState,
 }
 
 /// A node-mesh lease mutation; UDP keepalives cannot renew authorization.
@@ -272,7 +329,7 @@ impl Drop for CallAction {
 ///
 /// # Errors
 /// The description, candidate or fingerprint is outside the published bounds, or the
-/// fingerprint does not match the single `a=fingerprint` line in the SDP.
+/// fingerprint does not match every `a=fingerprint` line in the bundled SDP.
 pub fn check_media_control(action: &CallAction) -> Result<(), &'static str> {
     match action {
         CallAction::Sdp { sdp_type, sdp, fingerprint, .. } => check_sdp(sdp_type, sdp, fingerprint),
@@ -306,7 +363,7 @@ fn check_sdp(sdp_type: &str, sdp: &str, fingerprint: &str) -> Result<(), &'stati
     let mut found: Option<&str> = None;
     for line in sdp.lines() {
         let Some(value) = line.trim().strip_prefix("a=fingerprint:") else { continue };
-        if found.is_some() {
+        if found.is_some_and(|previous| previous != value.trim()) {
             return Err("sdp fingerprint");
         }
         found = Some(value.trim());

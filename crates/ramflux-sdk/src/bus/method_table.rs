@@ -63,7 +63,7 @@ methods! {
     LocalMutation(Always) => Supervisor: ["attachment.transfer.pause", "attachment.transfer.resume"];
     LocalMutation(Always) => Actor: ["search.index.rebuild"];
     LocalRead(Always) => Actor: ["account.config.get", "diag.residue", "call.media.status", "conversation.send.status"];
-    LocalMutation(Always) => Actor: ["call.media.open", "call.media.set_muted", "call.media.audio_active", "call.media.audio_route", "call.media.close"];
+    LocalMutation(Always) => Actor: ["call.media.open", "call.media.set_muted", "call.media.set_video", "call.media.audio_active", "call.media.audio_route", "call.media.close"];
     LocalRead(Always) => Actor: ["call.transport.status"];
     LocalMutation(Always) => Actor: ["call.transport.push_pcm", "call.transport.push_frame", "call.transport.take_pcm", "call.transport.close"];
     NeedsNetwork(RelaySelected) => Actor: ["object.put", "object.put.finish", "object.delete"];

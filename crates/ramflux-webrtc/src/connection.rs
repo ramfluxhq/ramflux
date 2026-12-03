@@ -69,6 +69,8 @@ struct Inner {
     sender: Arc<dyn webrtc::rtp_transceiver::RtpSender>,
     ssrc: u32,
     crypto: Arc<Mutex<FrameCrypto>>,
+    video_crypto: Arc<Mutex<crate::video::VideoState>>,
+    video: Option<crate::video::transport::VideoTransport>,
     encoder: Mutex<Encoder>,
     connection: Arc<Mutex<String>>,
     gathering: Arc<Mutex<String>>,
@@ -98,10 +100,51 @@ pub struct VoiceTransport {
 }
 
 impl VoiceTransport {
-    /// Library-only video foundation sharing this call's key owner. No call media route enables it.
+    /// Video capability sharing the call's epoch owner, with a separate data mutex.
     #[must_use]
     pub fn video_foundation(&self) -> crate::video::VideoFoundation {
-        crate::video::VideoFoundation::new(Arc::clone(&self.inner.crypto))
+        crate::video::VideoFoundation::new(Arc::clone(&self.inner.video_crypto))
+    }
+
+    /// Installs the signed call's directional video consent. No host frame can grant consent.
+    /// # Errors
+    /// Video is unavailable or the owner has retired.
+    pub fn configure_video(&self, direction: crate::video::VideoDirection) -> Result<(), Error> {
+        self.ensure_media_active()?;
+        self.inner
+            .video
+            .as_ref()
+            .ok_or_else(|| Error::rejected("video not offered"))?
+            .configure(direction)
+    }
+
+    /// Copies/seals one encoded AU into a bounded asynchronous sender, never the audio mutex.
+    /// # Errors
+    /// Consent, metadata, queue, bitrate or profile admission failed.
+    pub fn submit_video(&self, frame: &crate::video::VideoFrame) -> Result<(), Error> {
+        self.ensure_media_active()?;
+        self.inner.video.as_ref().ok_or_else(|| Error::rejected("video not offered"))?.submit(frame)
+    }
+
+    /// Takes authenticated remote AVCC, preserving a frame when the caller's buffer is short.
+    /// # Errors
+    /// Media is retired, the output buffer is too small, or the video mutex is poisoned.
+    pub fn take_video(&self, capacity: usize) -> Result<Option<crate::video::VideoFrame>, Error> {
+        self.ensure_media_active()?;
+        match &self.inner.video {
+            Some(video) => video.take(capacity),
+            None => Ok(None),
+        }
+    }
+
+    /// Bounded encoder target and the PLI request/IDR acknowledgement revisions.
+    /// # Errors
+    /// The video mutex is poisoned.
+    pub fn video_status(&self) -> Result<crate::video::EncoderStatus, Error> {
+        self.inner.video.as_ref().map_or_else(
+            || Ok(crate::video::EncoderStatus::default()),
+            crate::video::transport::VideoTransport::status,
+        )
     }
 
     /// Creates the offerer and returns its gathered SDP.
@@ -339,8 +382,11 @@ impl VoiceTransport {
     /// Frames already submitted to the peer connection cannot be recalled.
     pub fn retire_media(&self) {
         self.inner.cancel.send_replace(true);
-        if let Ok(mut crypto) = self.inner.crypto.lock() {
-            crypto.video.close();
+        if let Some(video) = &self.inner.video {
+            video.close();
+        }
+        if let Ok(mut video) = self.inner.video_crypto.lock() {
+            video.close();
         }
         let reader = self.inner.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(handle) = reader.as_ref() {
@@ -398,6 +444,7 @@ impl VoiceTransport {
         role: Role,
     ) -> Result<Self, Error> {
         let crypto = FrameCrypto::install(material)?;
+        let video_crypto = Arc::clone(&crypto.video);
         let send_kid = crypto.send_kid();
         let epoch = crypto.epoch();
         let built = Box::pin(build(config)).await?;
@@ -407,7 +454,17 @@ impl VoiceTransport {
         let stats = Arc::new(Stats::new());
         let decoder = Arc::new(Mutex::new(Decoder::new()?));
         let crypto = Arc::new(Mutex::new(crypto));
-        crate::video::VideoFoundation::arm(&crypto)?;
+        if built.video.is_some() {
+            let _ = crate::video::VideoFoundation::arm(&video_crypto);
+        }
+        let video = built.video.map(|track| {
+            crate::video::transport::VideoTransport::start(
+                track,
+                built.video_rx,
+                crate::video::VideoFoundation::new(Arc::clone(&video_crypto)),
+                Arc::clone(&built.target_bits),
+            )
+        });
         let reader = tokio::spawn(tracks::read_remote(RemoteReader {
             tracks: built.remote_rx,
             crypto: Arc::clone(&crypto),
@@ -426,6 +483,8 @@ impl VoiceTransport {
                 sender: built.sender,
                 ssrc: built.ssrc,
                 crypto,
+                video_crypto,
+                video,
                 encoder: Mutex::new(encoder),
                 connection: built.connection,
                 gathering: built.gathering,

@@ -36,7 +36,8 @@ pub(super) fn prepare(account: &mut LocalBusAccountState, id: &str) -> Result<Wo
         next.signaling_generation = round;
         next.row.media_generation = next.row.media_generation.saturating_add(1);
         next.pending.push(restart);
-        let startup = account.client.voice.claim_replacement(id, round)?;
+        let mut startup = account.client.voice.claim_replacement(id, round)?;
+        startup.video = next.video.is_capable();
         account.client.voice_calls.insert(id.to_owned(), next);
         return Ok(Work::Offer(startup));
     }
@@ -57,6 +58,7 @@ pub(super) fn prepare(account: &mut LocalBusAccountState, id: &str) -> Result<Wo
     inbox.retain(|action| !matches!(action, CallAction::Restart { .. }));
     account.client.voice.put_inbox(id, inbox);
     let Some(sdp) = sdp else { return Ok(Work::Idle) };
-    let startup = account.client.voice.claim_replacement(id, round)?;
+    let mut startup = account.client.voice.claim_replacement(id, round)?;
+    startup.video = call.video.is_capable();
     Ok(Work::Answer(startup, sdp))
 }

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Span Brain
 
-//! One call's dormant video capability, sharing the voice key-owner lock.
+//! One call's video capability. Epoch installs are owned by voice; data uses its own lock.
 
 use super::{VideoCrypto, VideoFrame, profile};
-use crate::{CallMaterial, Error, crypto::FrameCrypto};
+use crate::{CallMaterial, Error};
 use rtc::{media::io::sample_builder::bounded::BoundedH264, rtp::Packet};
 use std::{
     collections::VecDeque,
@@ -18,12 +18,14 @@ use tokio::sync::Notify;
 pub struct SealedVideo {
     bytes: Vec<u8>,
     generation: u64,
-    owner: Weak<Mutex<FrameCrypto>>,
+    owner: Weak<Mutex<VideoState>>,
 }
 
 /// Non-secret state. Charged memory includes conservative scratch reservations.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct VideoStatus {
+    pub available: bool,
+    pub receiver_ssrc: Option<u32>,
     pub unknown_keys: u64,
     pub rejected: u64,
     pub waiting_for_idr: bool,
@@ -46,9 +48,11 @@ pub(crate) struct VideoState {
 }
 
 impl VideoState {
-    pub(crate) fn new(material: &CallMaterial) -> Result<Self, Error> {
-        Ok(Self {
-            crypto: Some(VideoCrypto::install(material)?),
+    pub(crate) fn new(material: &CallMaterial) -> Self {
+        let crypto = VideoCrypto::install(material).ok();
+        let closed = crypto.is_none();
+        Self {
+            crypto,
             builder: None,
             completed: VecDeque::with_capacity(2),
             generation: 1,
@@ -57,8 +61,8 @@ impl VideoState {
             rejected: 0,
             wake: Arc::new(Notify::new()),
             timer: None,
-            closed: false,
-        })
+            closed,
+        }
     }
 
     pub(crate) fn install_epoch(&mut self, material: &CallMaterial) {
@@ -172,20 +176,20 @@ impl Drop for VideoState {
     }
 }
 
-/// Library capability under the SAME mutex/epoch install as voice, not a host media path.
-/// Only unit 2 may admit a negotiated SSRC and connect its packets to this capability.
+/// Video data has a separate mutex; the voice epoch owner serializes key installation.
+#[derive(Clone)]
 pub struct VideoFoundation {
-    shared: Arc<Mutex<FrameCrypto>>,
+    shared: Arc<Mutex<VideoState>>,
 }
 
 impl VideoFoundation {
-    pub(crate) fn new(shared: Arc<Mutex<FrameCrypto>>) -> Self {
+    pub(crate) fn new(shared: Arc<Mutex<VideoState>>) -> Self {
         Self { shared }
     }
 
-    pub(crate) fn arm(shared: &Arc<Mutex<FrameCrypto>>) -> Result<(), Error> {
+    pub(crate) fn arm(shared: &Arc<Mutex<VideoState>>) -> Result<(), Error> {
         let mut guard = shared.lock().map_err(|_| profile::reject())?;
-        let state = &mut guard.video;
+        let state = &mut *guard;
         if state.closed || state.timer.is_some() {
             return Ok(());
         }
@@ -200,7 +204,7 @@ impl VideoFoundation {
     /// Refuses a closed/poisoned owner. No builder exists before this explicit admission.
     pub fn admit_ssrc(&self, ssrc: u32) -> Result<(), Error> {
         let mut guard = self.shared.lock().map_err(|_| profile::reject())?;
-        let state = &mut guard.video;
+        let state = &mut *guard;
         if state.closed {
             return Err(profile::reject());
         }
@@ -212,12 +216,23 @@ impl VideoFoundation {
         Ok(())
     }
 
+    /// Releases the receive builder/queued plaintext when the peer track is disabled or ends.
+    /// # Errors
+    /// Poisoned video lock.
+    pub fn release_receiver(&self) -> Result<(), Error> {
+        let mut state = self.shared.lock().map_err(|_| profile::reject())?;
+        state.builder = None;
+        state.completed.clear();
+        state.waiting_idr = true;
+        Ok(())
+    }
+
     /// Seals an AU with the move-only sender. There is no library packetizer replacement.
     /// # Errors
     /// Invalid profile, retired owner, exhausted counter or failed encryption.
     pub fn seal(&self, frame: &VideoFrame) -> Result<SealedVideo, Error> {
         let mut guard = self.shared.lock().map_err(|_| profile::reject())?;
-        let state = &mut guard.video;
+        let state = &mut *guard;
         let bytes = state.crypto.as_mut().ok_or_else(profile::reject)?.seal(frame)?;
         Ok(SealedVideo { bytes, generation: state.generation, owner: Arc::downgrade(&self.shared) })
     }
@@ -232,7 +247,7 @@ impl VideoFoundation {
         send: impl FnOnce(&[u8]) -> T,
     ) -> Result<T, Error> {
         let guard = self.shared.lock().map_err(|_| profile::reject())?;
-        let state = &guard.video;
+        let state = &*guard;
         if state.closed
             || state.generation != frame.generation
             || !Weak::ptr_eq(&frame.owner, &Arc::downgrade(&self.shared))
@@ -246,23 +261,71 @@ impl VideoFoundation {
     /// # Errors
     /// Unadmitted SSRC, bounds, AU/FU discontinuity or failed authentication.
     pub fn push_rtp(&self, packet: &Packet) -> Result<(), Error> {
-        self.shared.lock().map_err(|_| profile::reject())?.video.packet(Instant::now(), packet)
+        self.shared.lock().map_err(|_| profile::reject())?.packet(Instant::now(), packet)
     }
 
     /// Takes a fully authenticated AVCC AU, never a submitted local frame.
     /// # Errors
     /// Poisoned owner lock.
     pub fn take(&self) -> Result<Option<VideoFrame>, Error> {
+        self.take_if_fits(48_000)
+    }
+
+    /// Takes one remote frame only if its AVCC fits; an undersized buffer retains the head.
+    /// # Errors
+    /// Poisoned owner or an output buffer smaller than the next AU.
+    pub fn take_if_fits(&self, capacity: usize) -> Result<Option<VideoFrame>, Error> {
+        self.take_checked(capacity, None)
+    }
+
+    /// Discards stale authenticated track metadata before checking the native output capacity.
+    /// # Errors
+    /// Poisoned owner or an output buffer smaller than the next current-track AU.
+    pub fn take_for_revision(
+        &self,
+        capacity: usize,
+        revision: u32,
+    ) -> Result<Option<VideoFrame>, Error> {
+        self.take_checked(capacity, Some(revision))
+    }
+
+    fn take_checked(
+        &self,
+        capacity: usize,
+        revision: Option<u32>,
+    ) -> Result<Option<VideoFrame>, Error> {
         let mut guard = self.shared.lock().map_err(|_| profile::reject())?;
-        guard.video.service(Instant::now());
-        Ok(guard.video.completed.pop_front())
+        guard.service(Instant::now());
+        if revision.is_some_and(|revision| {
+            guard.completed.front().is_some_and(|frame| frame.metadata.track_revision != revision)
+        }) {
+            guard.loss();
+            return Ok(None);
+        }
+        if guard.completed.front().is_some_and(|frame| frame.avcc.len() > capacity) {
+            return Err(Error::rejected("video buffer too small"));
+        }
+        Ok(guard.completed.pop_front())
+    }
+
+    /// Fences queued sender jobs and discards old track AUs without resetting counters/keys.
+    /// # Errors
+    /// Poisoned/closed owner or generation exhaustion.
+    pub fn reset_track(&self) -> Result<(), Error> {
+        let mut state = self.shared.lock().map_err(|_| profile::reject())?;
+        if state.closed {
+            return Err(profile::reject());
+        }
+        state.generation = state.generation.checked_add(1).ok_or_else(profile::reject)?;
+        state.loss();
+        Ok(())
     }
 
     /// Drops affected AU/FU/output state on declared transport loss.
     /// # Errors
     /// Poisoned owner lock.
     pub fn declare_loss(&self) -> Result<(), Error> {
-        self.shared.lock().map_err(|_| profile::reject())?.video.loss();
+        self.shared.lock().map_err(|_| profile::reject())?.loss();
         Ok(())
     }
 
@@ -278,7 +341,7 @@ impl VideoFoundation {
             return Ok(());
         }
         let mut guard = self.shared.lock().map_err(|_| profile::reject())?;
-        let state = &mut guard.video;
+        let state = &mut *guard;
         if let Some(crypto) = state.crypto.as_mut() {
             crypto.retire_leaves(leaves);
         }
@@ -297,9 +360,11 @@ impl VideoFoundation {
     /// Poisoned owner lock.
     pub fn status(&self) -> Result<VideoStatus, Error> {
         let mut guard = self.shared.lock().map_err(|_| profile::reject())?;
-        let state = &mut guard.video;
+        let state = &mut *guard;
         state.service(Instant::now());
         Ok(VideoStatus {
+            available: !state.closed,
+            receiver_ssrc: state.builder.as_ref().map(BoundedH264::ssrc),
             unknown_keys: state.unknown_keys,
             rejected: state.rejected,
             waiting_for_idr: state.waiting_idr,
@@ -310,17 +375,17 @@ impl VideoFoundation {
     }
 }
 
-async fn run_deadlines(shared: Weak<Mutex<FrameCrypto>>, wake: Arc<Notify>) {
+async fn run_deadlines(shared: Weak<Mutex<VideoState>>, wake: Arc<Notify>) {
     loop {
         let notified = wake.notified();
         let deadline = {
             let Some(shared) = shared.upgrade() else { return };
             let Ok(mut guard) = shared.lock() else { return };
-            if guard.video.closed {
+            if guard.closed {
                 return;
             }
-            guard.video.service(Instant::now());
-            guard.video.deadline()
+            guard.service(Instant::now());
+            guard.deadline()
         };
         if let Some(deadline) = deadline {
             tokio::select! {

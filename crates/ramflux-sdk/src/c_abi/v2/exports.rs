@@ -39,8 +39,8 @@ struct Registry {
 }
 static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registry::default()));
 
-/// Video frame exports are minor 1. A host that requires a later minor is refused.
-const ABI_V2_MINOR: u32 = 1;
+/// Minor 2 makes video call controls and the remote encoded-frame path available.
+const ABI_V2_MINOR: u32 = 2;
 
 #[derive(zeroize::ZeroizeOnDrop)]
 pub(super) struct Config {

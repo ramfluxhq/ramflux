@@ -1,23 +1,18 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Span Brain
 
-//! Video offer/selection and per-peer video track admission (video calls).
-//! Signed controls are verified by the caller before they reach this module;
-//! keys are admitted here only after every check passes.
+//! Compatible video capabilities and explicit directional consent. No media keys on this wire.
 use super::state::invalid;
 use crate::SdkError;
-use ramflux_protocol::{VideoOffer, VideoSelection};
+use ramflux_protocol::{CallAction, CallVideoState, VideoOffer, VideoSelection};
 
 pub(crate) const VIDEO_VERSION: u32 = 1;
 pub(crate) const VIDEO_CODEC: &str = "h264";
 pub(crate) const VIDEO_PROFILE: &str = "42e01f";
-pub(crate) const VIDEO_PACKET_FORMAT: u32 = 1;
-/// Highest ladder rung (1280x720 at 30 fps).
+pub(crate) const VIDEO_PACKET_FORMAT: u32 = 2;
 pub(crate) const VIDEO_MAX_RUNG: u32 = 3;
-/// User video-state changes allowed per direction and call.
 const MAX_VIDEO_STATE_CHANGES: u32 = 32;
 
-/// The caller's video offer, attached to every Invite only when the caller asks for video.
 pub(crate) fn offer(receive_enabled: bool) -> VideoOffer {
     VideoOffer {
         version: VIDEO_VERSION,
@@ -29,7 +24,6 @@ pub(crate) fn offer(receive_enabled: bool) -> VideoOffer {
     }
 }
 
-/// Refuses an offer this build cannot honour.
 pub(crate) fn check_offer(offer: &VideoOffer) -> Result<(), SdkError> {
     if offer.version != VIDEO_VERSION
         || offer.codec != VIDEO_CODEC
@@ -42,93 +36,137 @@ pub(crate) fn check_offer(offer: &VideoOffer) -> Result<(), SdkError> {
     Ok(())
 }
 
-/// The callee's selection. `accept = false` is explicit audio-only consent.
-pub(crate) fn selection(
-    offer: &VideoOffer,
-    accept: bool,
-    receive_enabled: bool,
-) -> Result<VideoSelection, SdkError> {
-    check_offer(offer)?;
-    Ok(VideoSelection {
+/// Incompatible video is an explicit decline; it never fails the voice answer.
+pub(crate) fn selection(offer: &VideoOffer, accept: bool, receive_enabled: bool) -> VideoSelection {
+    VideoSelection {
         version: VIDEO_VERSION,
-        accepted: accept,
+        accepted: accept && check_offer(offer).is_ok(),
         codec: VIDEO_CODEC.to_owned(),
         profile: VIDEO_PROFILE.to_owned(),
-        max_rung: offer.max_rung,
+        max_rung: offer.max_rung.min(VIDEO_MAX_RUNG),
         packet_format: VIDEO_PACKET_FORMAT,
-        receive_enabled,
-    })
+        receive_enabled: accept && receive_enabled && check_offer(offer).is_ok(),
+    }
 }
 
-/// The caller's check of a selection against its own offer; returns whether video was accepted.
 pub(crate) fn check_selection(
     offer: &VideoOffer,
     selected: &VideoSelection,
 ) -> Result<bool, SdkError> {
+    check_offer(offer)?;
     if selected.version != VIDEO_VERSION
         || selected.codec != VIDEO_CODEC
         || selected.profile != VIDEO_PROFILE
         || selected.packet_format != VIDEO_PACKET_FORMAT
-        || (selected.accepted && selected.max_rung > offer.max_rung)
+        || selected.max_rung > offer.max_rung
     {
         return Err(invalid("unsupported video selection"));
     }
     Ok(selected.accepted)
 }
 
-/// The first track control of a call. Media keys stay off the wire.
-pub(crate) fn initial_track(max_rung: u32) -> ramflux_protocol::CallAction {
-    ramflux_protocol::CallAction::VideoTrack { revision: 1, enabled: true, max_rung }
+#[derive(Clone, Default, Eq, PartialEq)]
+struct Consent {
+    local: bool,
+    peer: bool,
+    peer_accepted: bool,
 }
 
-/// Video state for one call's selected peer device.
 #[derive(Clone, Default, Eq, PartialEq)]
 pub(crate) struct VideoTrackPeer {
-    negotiated: bool,
-    /// Callee: the user's choice for the offer. Absent or false is a decline.
+    capable: bool,
     accept: bool,
-    revision: u64,
-    changes: u32,
+    consent: Consent,
+    pub(crate) state: CallVideoState,
 }
 
 impl VideoTrackPeer {
-    /// Records the selection outcome. A declined selection never admits a track.
-    pub(crate) fn negotiate(&mut self, accepted: bool) {
-        self.negotiated = accepted;
+    pub(crate) fn offered(&mut self, offer: &VideoOffer, caller: bool) {
+        self.capable = check_offer(offer).is_ok();
+        self.state.offered = true.into();
+        self.state.max_rung = offer.max_rung.min(VIDEO_MAX_RUNG);
+        self.consent.local = caller && offer.receive_enabled;
+        self.consent.peer = !caller && offer.receive_enabled;
+        self.consent.peer_accepted = !caller;
+        self.state.local_receive_enabled = self.consent.local.into();
+        self.state.peer_receive_enabled = self.consent.peer.into();
     }
 
-    /// Records the user's choice for an incoming offer (callee side).
+    pub(crate) fn negotiate(&mut self, accepted: bool) {
+        self.state.negotiated = (self.capable && accepted).into();
+    }
+
+    pub(crate) fn selected(&mut self, accepted: bool, receive_enabled: bool, max_rung: u32) {
+        self.consent.peer = accepted && receive_enabled;
+        self.consent.peer_accepted = accepted;
+        self.state.peer_receive_enabled = self.consent.peer.into();
+        self.state.max_rung = self.state.max_rung.min(max_rung);
+        self.negotiate(self.consent.local && self.consent.peer_accepted);
+    }
+
     pub(crate) fn set_accept(&mut self, accept: bool) {
         self.accept = accept;
+        self.consent.local = accept;
+        self.state.local_receive_enabled = accept.into();
     }
 
-    /// The user's choice for an incoming offer; false is a decline.
     pub(crate) fn accepts(&self) -> bool {
         self.accept
     }
-
-    /// Whether the selected peer accepted video (a declined selection leaves this false).
+    pub(crate) fn is_capable(&self) -> bool {
+        self.capable
+    }
     pub(crate) fn is_negotiated(&self) -> bool {
-        self.negotiated
+        self.state.negotiated.is_enabled()
     }
 
-    /// Admits one peer track control. Keys stay off the wire. Later
-    /// controls must carry none. Every refusal happens before any state changes.
-    pub(crate) fn admit(&mut self, revision: u64, max_rung: u32) -> Result<(), SdkError> {
-        if !self.negotiated {
-            return Err(invalid("video not negotiated"));
+    pub(crate) fn local(&mut self, enabled: bool) -> Result<Option<CallAction>, SdkError> {
+        if !self.capable {
+            return Err(invalid("video not offered or incompatible"));
         }
-        if max_rung > VIDEO_MAX_RUNG {
-            return Err(invalid("unsupported video rung"));
+        if self.state.local_revision != 0 && self.state.local_enabled.is_enabled() == enabled {
+            return Ok(None);
         }
-        if revision <= self.revision {
-            return Err(invalid("stale video track revision"));
-        }
-        if self.changes >= MAX_VIDEO_STATE_CHANGES {
+        if self.state.local_revision >= MAX_VIDEO_STATE_CHANGES {
             return Err(invalid("video state change budget"));
         }
-        self.revision = revision;
-        self.changes += 1;
+        self.state.local_revision += 1;
+        self.state.local_enabled = enabled.into();
+        if enabled {
+            self.consent.local = true;
+        }
+        self.state.local_receive_enabled = self.consent.local.into();
+        self.negotiate(self.consent.local && self.consent.peer_accepted);
+        Ok(Some(CallAction::VideoTrack {
+            revision: u64::from(self.state.local_revision),
+            enabled,
+            max_rung: self.state.max_rung,
+        }))
+    }
+
+    pub(crate) fn admit(
+        &mut self,
+        revision: u64,
+        enabled: bool,
+        max_rung: u32,
+    ) -> Result<(), SdkError> {
+        if !self.capable || max_rung > self.state.max_rung {
+            return Err(invalid("video not offered or unsupported rung"));
+        }
+        if revision <= u64::from(self.state.peer_revision)
+            || revision > u64::from(MAX_VIDEO_STATE_CHANGES)
+        {
+            return Err(invalid("video track revision or budget"));
+        }
+        self.state.peer_revision =
+            u32::try_from(revision).map_err(|_| invalid("video revision"))?;
+        self.state.peer_enabled = enabled.into();
+        if enabled {
+            self.consent.peer = true;
+            self.consent.peer_accepted = true;
+        }
+        self.state.peer_receive_enabled = self.consent.peer.into();
+        self.negotiate(self.consent.local && self.consent.peer_accepted);
         Ok(())
     }
 }

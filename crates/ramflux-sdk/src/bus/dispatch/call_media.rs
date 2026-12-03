@@ -40,12 +40,42 @@ pub(super) fn dispatch(
         "call.media.open" => open(account, &parse(&request.body)?)?,
         "call.media.status" => status(account, parse::<TokenBody>(&request.body)?.media_token)?,
         "call.media.set_muted" => set_muted(account, &parse(&request.body)?)?,
+        "call.media.set_video" => set_video(account, &parse(&request.body)?)?,
         "call.media.audio_active" => audio_active(account, &parse(&request.body)?)?,
         "call.media.audio_route" => audio_route(account, &parse(&request.body)?)?,
         "call.media.close" => close(account, parse::<TokenBody>(&request.body)?.media_token)?,
         _ => return Err(invalid("unknown media method")),
     };
     Ok(local_bus_ok(value))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VideoBody {
+    call_id: String,
+    enabled: bool,
+}
+
+fn set_video(account: &mut LocalBusAccountState, body: &VideoBody) -> Result<Value, SdkError> {
+    let mut next = account
+        .client
+        .voice_calls
+        .get(&body.call_id)
+        .cloned()
+        .ok_or_else(|| invalid("call not live"))?;
+    if next.row.state != "active" || next.media_held {
+        return Err(invalid("video requires an answered call"));
+    }
+    account.client.current_call_media_authority(&next)?;
+    next.set_video(body.enabled, crate::time::now_unix_timestamp())?;
+    account.client.account_db()?.write_transaction(|| account.client.persist_live_call(&next))?;
+    let row = serde_json::to_value(&next.row)?;
+    account.client.voice_calls.insert(body.call_id.clone(), next);
+    account.client.reconcile_in_process_media()?;
+    if let Some(handle) = &account.connection {
+        handle.wake_couriers();
+    }
+    Ok(row)
 }
 
 /// Open the one in-process session. Re-reading an already admitted open for this call returns

@@ -138,6 +138,10 @@ impl LiveCall {
         let mut call = Self::new(id, conversation, (local.clone(), callee), local, now);
         call.invited = invited;
         call.video_offer = video.then(|| super::video_signaling::offer(true));
+        if let Some(offer) = &call.video_offer {
+            call.video.offered(offer, true);
+            call.row.video = call.video.state.clone();
+        }
         for peer in call.invited.clone() {
             let body = CallAction::Invite { video_offer: call.video_offer.clone() };
             let mut control = call.control(body, now)?;
@@ -154,9 +158,6 @@ impl LiveCall {
         let CallAction::Invite { video_offer } = &control.body else {
             return Err(invalid("unknown call"));
         };
-        if let Some(offer) = video_offer {
-            super::video_signaling::check_offer(offer)?;
-        }
         if control.sender != control.caller
             || control.callee != local
             || control.seq == 0
@@ -174,6 +175,10 @@ impl LiveCall {
         );
         call.ring_deadline = now.min(control.created_at).saturating_add(45);
         call.video_offer.clone_from(video_offer);
+        if let Some(offer) = &call.video_offer {
+            call.video.offered(offer, false);
+            call.row.video = call.video.state.clone();
+        }
         call.seen.insert(control.sender.clone(), control.seq);
         call.call_ref.clone_from(&control.call_ref);
         call.call_start.clone_from(&control.call_start);
@@ -213,6 +218,7 @@ impl LiveCall {
                 answered_at: None,
                 ended_at: None,
                 media_generation: 0,
+                video: Default::default(),
             },
             caller: origin,
             callee: target,
@@ -395,6 +401,7 @@ impl LiveCall {
         let continue_action = matches!(
             body,
             CallAction::Sdp { .. } | CallAction::Ice { .. } | CallAction::Restart { .. }
+                | CallAction::VideoTrack { .. }
         );
         !(continue_action && (!self.media_held || self.gateway_answered))
     }
@@ -437,14 +444,9 @@ impl LiveCall {
         if self.local != self.callee || self.row.state != "incoming_ringing" || self.expired(now) {
             return Err(invalid("call cannot be answered"));
         }
-        let video_selection = match self.video_offer.as_ref() {
-            Some(offer) => Some(super::video_signaling::selection(
-                offer,
-                self.video.accepts(),
-                self.video.accepts(),
-            )?),
-            None => None,
-        };
+        let video_selection = self.video_offer.as_ref().map(|offer| {
+            super::video_signaling::selection(offer, self.video.accepts(), self.video.accepts())
+        });
         let accepted = video_selection.as_ref().is_some_and(|selection| selection.accepted);
         let answer = self.control(CallAction::Answer { video_selection }, now)?;
         self.pending.push(answer);
@@ -456,32 +458,39 @@ impl LiveCall {
         Ok(())
     }
 
-    /// Sends the one key-carrying track control to the selected peer, after the selection is
-    /// settled and accepted. Never called for a declined selection.
+    /// Initial local camera consent follows the explicit video invite/answer.
     fn queue_video_track(&mut self, now: i64) -> Result<(), SdkError> {
-        let offer = self.video_offer.clone().ok_or_else(|| invalid("video track without offer"))?;
-        let body = super::video_signaling::initial_track(offer.max_rung);
-        self.video.negotiate(true);
-        let control = self.control(body, now)?;
-        self.pending.push(control);
+        self.set_video(true, now)?;
+        Ok(())
+    }
+
+    pub(crate) fn set_video(&mut self, enabled: bool, now: i64) -> Result<(), SdkError> {
+        if !matches!(self.row.state.as_str(), "active" | "incoming_ringing") {
+            return Err(invalid("video requires an answered call"));
+        }
+        if let Some(body) = self.video.local(enabled)? {
+            let control = self.control(body, now)?;
+            self.pending.push(control);
+            self.row.seq =
+                self.row.seq.checked_add(1).ok_or_else(|| invalid("row sequence exhausted"))?;
+        }
+        self.row.video = self.video.state.clone();
         Ok(())
     }
 
     /// The first answer selects that callee and tells every other invited device.
     /// Caller side: the answer's video selection, checked against the caller's own offer.
-    fn negotiate_video(
-        &mut self,
-        selection: Option<&ramflux_protocol::VideoSelection>,
-    ) -> Result<(), SdkError> {
+    fn negotiate_video(&mut self, selection: Option<&ramflux_protocol::VideoSelection>) {
         let Some(selection) = selection else {
             self.video.negotiate(false);
-            return Ok(());
+            self.row.video = self.video.state.clone();
+            return;
         };
-        let offer =
-            self.video_offer.as_ref().ok_or_else(|| invalid("video selection without offer"))?;
-        let accepted = super::video_signaling::check_selection(offer, selection)?;
-        self.video.negotiate(accepted);
-        Ok(())
+        let accepted = self.video_offer.as_ref().is_some_and(|offer| {
+            super::video_signaling::check_selection(offer, selection).unwrap_or(false)
+        });
+        self.video.selected(accepted, selection.receive_enabled, selection.max_rung);
+        self.row.video = self.video.state.clone();
     }
 
     fn apply_answer(&mut self, control: &CallControl, now: i64) -> Result<bool, SdkError> {
@@ -569,7 +578,7 @@ impl LiveCall {
             CallAction::Answer { video_selection } if self.local == self.caller => {
                 // Only the selecting answer may settle video; a sibling's answer must not.
                 if self.row.state == "outgoing_ringing" {
-                    self.negotiate_video(video_selection.as_ref())?;
+                    self.negotiate_video(video_selection.as_ref());
                 }
                 let selected = self.apply_answer(c, now)?;
                 if selected && self.video.is_negotiated() {
@@ -615,14 +624,10 @@ impl LiveCall {
                 };
                 self.finish(reason, c.created_at)?;
             }
-            CallAction::VideoTrack { revision, max_rung, .. }
+            CallAction::VideoTrack { .. }
                 if matches!(self.row.state.as_str(), "connecting" | "active") =>
             {
-                let peer = if self.local == self.caller { &self.callee } else { &self.caller };
-                if &c.sender != peer {
-                    return Err(invalid("video track from a device that is not selected"));
-                }
-                self.video.admit(*revision, *max_rung)?;
+                self.admit_video_control(c, now)?;
             }
             CallAction::Sdp { .. } | CallAction::Ice { .. } => {}
             CallAction::Restart { generation } => {
@@ -632,6 +637,24 @@ impl LiveCall {
             _ => return Err(invalid("control invalid for current state")),
         }
         Ok(false)
+    }
+
+    fn admit_video_control(&mut self, control: &CallControl, now: i64) -> Result<(), SdkError> {
+        let CallAction::VideoTrack { revision, enabled, max_rung } = &control.body else {
+            return Err(invalid("video track control required"));
+        };
+        let peer = if self.local == self.caller { &self.callee } else { &self.caller };
+        if &control.sender != peer {
+            return Err(invalid("video track from a device that is not selected"));
+        }
+        self.video.admit(*revision, *enabled, *max_rung)?;
+        if self.local == self.caller && self.video.is_negotiated()
+            && self.video.state.local_revision == 0 {
+            self.queue_video_track(now)?;
+        }
+        self.row.video = self.video.state.clone();
+        self.row.seq = self.row.seq.checked_add(1).ok_or_else(|| invalid("row sequence exhausted"))?;
+        Ok(())
     }
     pub fn end(&mut self, reject: bool, now: i64) -> Result<(), SdkError> {
         if self.row.state == "ended" {
@@ -792,6 +815,8 @@ impl LiveCall {
             .ok_or_else(|| invalid("local call generation exhausted"))?;
         self.peer_media.clear();
         self.media_held = true;
+        self.video.state.retire();
+        self.row.video = self.video.state.clone();
         self.held_answer = HeldAnswer::None;
         self.set_state("ended", now)?;
         self.row.end_reason = Some(reason.into());

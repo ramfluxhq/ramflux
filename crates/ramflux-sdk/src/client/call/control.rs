@@ -467,6 +467,7 @@ impl RamfluxClient {
             && row.state != "ended"
         {
             row.state = "ended".into();
+            row.video.retire();
             row.end_reason = Some("failed".into());
             row.failure_reason = Some(ramflux_protocol::VoiceCallFailureReason::DaemonRestarted);
             row.ended_at = Some(crate::time::now_unix_timestamp());

@@ -23,6 +23,7 @@ use rtc::rtp_transceiver::rtp_sender::{
     RtpCodecKind,
 };
 use webrtc::media_stream::track_local::TrackLocal;
+use webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
 use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
 use webrtc::media_stream::track_remote::TrackRemote;
 use webrtc::peer_connection::{
@@ -49,6 +50,8 @@ static RUNTIME: OnceLock<Arc<dyn Runtime>> = OnceLock::new();
 
 /// How to bind and which ICE servers to offer. Credentials are never logged.
 pub struct TransportConfig {
+    /// Offer a compatible H.264 track. Consent is enforced separately on the frame path.
+    pub video: bool,
     /// Servers from `client::call::ice::ice_servers_from_turn`. Empty gathers direct candidates.
     pub ice_servers: Vec<rtc::peer_connection::transport::RTCIceServer>,
     /// Relay-only ICE policy. Set only from `calls.always_relay`. This crate does not read that setting.
@@ -60,6 +63,7 @@ pub struct TransportConfig {
 impl Default for TransportConfig {
     fn default() -> Self {
         Self {
+            video: false,
             ice_servers: Vec::new(),
             relay_only: false,
             bind: vec!["0.0.0.0:0".to_owned(), "127.0.0.1:0".to_owned()],
@@ -89,6 +93,8 @@ pub struct Built {
     pub gathering: Arc<Mutex<String>>,
     pub ice: Arc<Mutex<String>>,
     pub target_bits: Arc<AtomicU64>,
+    pub video: Option<crate::video::transport::VideoTrack>,
+    pub video_rx: tokio::sync::mpsc::Receiver<Arc<dyn TrackRemote>>,
 }
 
 struct SharedGcc {
@@ -131,6 +137,7 @@ struct Handler {
     gather_tx: tokio::sync::mpsc::Sender<()>,
     candidate_tx: tokio::sync::mpsc::Sender<LocalCandidate>,
     remote_tx: tokio::sync::mpsc::Sender<Arc<dyn TrackRemote>>,
+    video_tx: tokio::sync::mpsc::Sender<Arc<dyn TrackRemote>>,
     connection: Arc<Mutex<String>>,
     gathering: Arc<Mutex<String>>,
     ice: Arc<Mutex<String>>,
@@ -177,7 +184,11 @@ impl PeerConnectionEventHandler for Handler {
     }
 
     async fn on_track(&self, track: Arc<dyn TrackRemote>) {
-        let _ = self.remote_tx.try_send(track);
+        if track.kind().await == RtpCodecKind::Video {
+            let _ = self.video_tx.try_send(track);
+        } else {
+            let _ = self.remote_tx.try_send(track);
+        }
     }
 }
 
@@ -187,18 +198,8 @@ impl PeerConnectionEventHandler for Handler {
 /// The runtime, the media engine, or the peer connection failed to start.
 pub async fn build(config: &TransportConfig) -> Result<Built, Error> {
     let runtime = shared_runtime()?;
-    let mut media = MediaEngine::default();
+    let (media, registry, target_bits) = configured_media(config.video)?;
     let codec = opus_codec();
-    media.register_codec(codec.clone(), RtpCodecKind::Audio)?;
-    let registry = register_default_interceptors(Registry::new(), &mut media)?;
-    let target_bits = Arc::new(AtomicU64::new(f64::to_bits(GCC_INITIAL)));
-    let estimator = SharedGcc {
-        inner: Gcc::new(GCC_INITIAL, GCC_MIN, GCC_MAX),
-        target: Arc::clone(&target_bits),
-    };
-    let registry =
-        configure_congestion_control(registry, estimator, CongestionFeedback::Twcc, &mut media)?;
-    let registry = registry.with(Slot::JitterBuffer, JitterBufferBuilder::new().build());
     let policy =
         if config.relay_only { RTCIceTransportPolicy::Relay } else { RTCIceTransportPolicy::All };
     let servers = config.ice_servers.clone();
@@ -209,6 +210,7 @@ pub async fn build(config: &TransportConfig) -> Result<Built, Error> {
     let (gather_tx, gather_rx) = tokio::sync::mpsc::channel(1);
     let (candidate_tx, candidate_rx) = tokio::sync::mpsc::channel(32);
     let (remote_tx, remote_rx) = tokio::sync::mpsc::channel(4);
+    let (video_tx, video_rx) = tokio::sync::mpsc::channel(1);
     let connection = Arc::new(Mutex::new("new".to_owned()));
     let gathering = Arc::new(Mutex::new("new".to_owned()));
     let ice_state = Arc::new(Mutex::new("new".to_owned()));
@@ -216,6 +218,7 @@ pub async fn build(config: &TransportConfig) -> Result<Built, Error> {
         gather_tx,
         candidate_tx,
         remote_tx,
+        video_tx,
         connection: Arc::clone(&connection),
         gathering: Arc::clone(&gathering),
         ice: Arc::clone(&ice_state),
@@ -256,6 +259,7 @@ pub async fn build(config: &TransportConfig) -> Result<Built, Error> {
         ),
     )?);
     let sender = peer.add_track(Arc::clone(&local) as Arc<dyn TrackLocal>).await?;
+    let video = build_video(&peer, config.video).await?;
     Ok(Built {
         peer,
         local,
@@ -268,7 +272,62 @@ pub async fn build(config: &TransportConfig) -> Result<Built, Error> {
         gathering,
         ice: ice_state,
         target_bits,
+        video,
+        video_rx,
     })
+}
+
+async fn build_video(
+    peer: &Arc<dyn PeerConnection>,
+    enabled: bool,
+) -> Result<Option<crate::video::transport::VideoTrack>, Error> {
+    let video = if enabled {
+        let video_ssrc = fresh_ssrc()?;
+        let track = Arc::new(TrackLocalStaticRTP::new(MediaStreamTrack::new(
+            "rf-video-stream".to_owned(),
+            "rf-video-track".to_owned(),
+            "rf-video".to_owned(),
+            RtpCodecKind::Video,
+            vec![RTCRtpEncodingParameters {
+                rtp_coding_parameters: RTCRtpCodingParameters {
+                    ssrc: Some(video_ssrc),
+                    ..Default::default()
+                },
+                codec: crate::video::transport::codec().rtp_codec,
+                ..Default::default()
+            }],
+        )));
+        let video_sender = peer.add_track(Arc::clone(&track) as Arc<dyn TrackLocal>).await?;
+        Some(crate::video::transport::VideoTrack {
+            local: track,
+            sender: video_sender,
+            ssrc: video_ssrc,
+        })
+    } else {
+        None
+    };
+    Ok(video)
+}
+
+fn configured_media(video: bool) -> Result<(MediaEngine, Registry, Arc<AtomicU64>), Error> {
+    let mut media = MediaEngine::default();
+    let codec = opus_codec();
+    media.register_codec(codec.clone(), RtpCodecKind::Audio)?;
+    if video {
+        media.register_codec(crate::video::transport::codec(), RtpCodecKind::Video)?;
+    }
+    let registry = register_default_interceptors(Registry::new(), &mut media)?;
+    let (initial, min, max) =
+        if video { (514_000.0, GCC_MIN, 1_564_000.0) } else { (GCC_INITIAL, GCC_MIN, GCC_MAX) };
+    let target_bits = Arc::new(AtomicU64::new(f64::to_bits(initial)));
+    let estimator =
+        SharedGcc { inner: Gcc::new(initial, min, max), target: Arc::clone(&target_bits) };
+    let registry =
+        configure_congestion_control(registry, estimator, CongestionFeedback::Twcc, &mut media)?;
+    let registry = registry.with(Slot::JitterBuffer, JitterBufferBuilder::new().build());
+    let registry =
+        registry.with(Slot::from(100_000), crate::video::feedback::KeyframeFeedback::default());
+    Ok((media, registry, target_bits))
 }
 
 fn opus_codec() -> RTCRtpCodecParameters {

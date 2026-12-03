@@ -132,6 +132,7 @@ policies! {
     "call.media.close" => ("call", true, true, false, false),
     "call.media.open" => ("call", true, true, false, false),
     "call.media.set_muted" => ("call", true, true, false, false),
+    "call.media.set_video" => ("call", true, true, false, false),
     "call.media.status" => ("call", true, true, false, false),
 
     "call.reject" => ("call", true, true, false, false),
