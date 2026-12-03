@@ -47,13 +47,14 @@ prompts and again before sending an output. It requires this schema, the exact
 conversation and message identifiers, `state = content`, `kind = message`, and
 `is_own = false`. It resolves the sender by `author.account_anchor`; device
 labels alone do not identify an author. Generated mention entities identify the
-agent's own account anchor. Committed `message.received` and
-`group.message.received` events supply lookup identifiers and verified author
-metadata; message content still comes from `message.read`.
+agent's own account anchor. Committed `message.received` events supply lookup identifiers and verified author
+metadata; message content still comes from `message.read`. MLS group posts do
+not use this model: they arrive as `group.event {kind: post}` carrying the
+history row, and are read with `group.refresh` and `group.history`.
 
 ### Notification and preview authors
 
-`message.received` and `group.message.received` expose `message.author`.
+`message.received` exposes `message.author`.
 Conversation directory rows expose `preview.author` when a preview exists.
 Both use the same author shape as `message.read`:
 
@@ -81,12 +82,14 @@ rf dm list --account A --conversation C [--limit N] [--before '<next_before JSON
 rf dm list --account A --conversation C --after-seq SEQ [--limit N]
 rf dm list --account A --conversation C --message ID
 rf dm read ...    # same flags; first asks the daemon to pull and commit deliveries
-rf group read --account A --group G --conversation C    # sync, then the page shape
+rf group refresh --account A [--group-id G]            # pull new group posts
+rf group history --account A --group-id G [--limit N]   # group history rows
 ```
 
-`rf dm list` never contacts the network. `rf dm read` and `rf group read` sync
-first and then print the same durable response; the sync response itself is not
-printed.
+`rf dm list` never contacts the network. `rf dm read` syncs first and then
+prints the same durable response; the sync response itself is not printed.
+Group posts use the group history row shape of `group.history`, not
+`MessageDetail`.
 
 `message.receive` keeps returning its in-memory delivery page (`entries`,
 `decrypted_messages`). That page is a volatile hint: it is cut at 64 entries and

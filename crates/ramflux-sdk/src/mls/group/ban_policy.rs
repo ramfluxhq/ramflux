@@ -88,6 +88,29 @@ pub(super) fn banned(store: &Store, gid: &[u8; 32], anchor: &str) -> Result<bool
     require_ready(store, gid)?;
     Ok(load(store, gid)?.anchors.contains_key(anchor))
 }
+/// One active ban as the local index holds it (no host call).
+pub(super) struct ListedBan {
+    pub anchor: String,
+    pub ban_log_seq: u64,
+    pub banned_by_p: String,
+}
+
+/// Active bans, newest first (ban log sequence descending, then anchor).
+pub(super) fn listing(store: &Store, gid: &[u8; 32]) -> Result<Vec<ListedBan>, SdkError> {
+    require_ready(store, gid)?;
+    let mut rows: Vec<ListedBan> = load(store, gid)?
+        .anchors
+        .into_iter()
+        .map(|(anchor, row)| ListedBan {
+            anchor,
+            ban_log_seq: row.ban_log_seq,
+            banned_by_p: row.banned_by_p,
+        })
+        .collect();
+    rows.sort_by(|a, b| b.ban_log_seq.cmp(&a.ban_log_seq).then_with(|| a.anchor.cmp(&b.anchor)));
+    Ok(rows)
+}
+
 pub(super) fn admit(
     store: &Store,
     group: &GroupRow,

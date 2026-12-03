@@ -516,7 +516,15 @@ impl LocalBusAccountState {
 
     pub(crate) fn finish_restored_resume_checkpoint(&self, restored: bool) -> Result<(), SdkError> {
         if restored {
-            self.client.set_projection_checkpoint(Self::GATEWAY_RESUME_CHECKPOINT, "")?;
+            self.checkpoint_if_changed(Self::GATEWAY_RESUME_CHECKPOINT, "")?;
+        }
+        Ok(())
+    }
+
+    /// Repeated session housekeeping must not enqueue an unchanged checkpoint in the outbox.
+    fn checkpoint_if_changed(&self, name: &str, value: &str) -> Result<(), SdkError> {
+        if self.client.projection_checkpoint(name)?.as_deref() != Some(value) {
+            self.client.set_projection_checkpoint(name, value)?;
         }
         Ok(())
     }
@@ -601,7 +609,7 @@ impl LocalBusAccountState {
             resume_token: config.resume_token.clone(),
             last_seen_inbox_seq: config.last_seen_inbox_seq,
         };
-        self.client.set_projection_checkpoint(
+        self.checkpoint_if_changed(
             Self::GATEWAY_RESUME_CHECKPOINT,
             &serde_json::to_string(&persisted)?,
         )?;
@@ -663,10 +671,9 @@ impl LocalBusAccountState {
             return;
         }
         let checkpoint = crate::bus::dispatch::device::PUSH_ROUTE_CHECKPOINT;
-        match self.client.set_projection_checkpoint(
-            checkpoint,
-            crate::bus::dispatch::device::EMPTY_PUSH_ROUTE_BOOK,
-        ) {
+        match self
+            .checkpoint_if_changed(checkpoint, crate::bus::dispatch::device::EMPTY_PUSH_ROUTE_BOOK)
+        {
             Ok(()) => self.gateway_config.push_route_clear_pending = false,
             Err(error) => tracing::warn!(%error, "push route clear confirmation not persisted"),
         }

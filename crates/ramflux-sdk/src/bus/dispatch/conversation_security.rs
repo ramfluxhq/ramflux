@@ -400,8 +400,34 @@ pub(super) fn complete_pending_send(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum ScopeActivity {
+    Send,
+    Maintenance,
+}
+
 fn remember_scope(client: &RamfluxClient, scope: &Scope, now: u64) -> Result<(), SdkError> {
     remember_scope_joined(client, scope, now, None)
+}
+
+/// Maintenance must register a missing scope without making an idle scope look used.
+fn remember_scope_activity(
+    client: &RamfluxClient,
+    scope: &Scope,
+    activity: ScopeActivity,
+) -> Result<(), SdkError> {
+    if matches!(activity, ScopeActivity::Maintenance)
+        && client
+            .account_db()?
+            .load_actor_state::<ScopeRow>(&format!(
+                "{SCOPE_PREFIX}{}",
+                hex(&scope.conversation_id)
+            ))?
+            .is_some()
+    {
+        return Ok(());
+    }
+    remember_scope(client, scope, now_u64())
 }
 
 /// Persist the scope row. An existing unconsented marker survives; `before_consent` is the group
@@ -1421,6 +1447,16 @@ pub(crate) async fn ensure_dm(
     anchor: &str,
     operation: &str,
 ) -> Result<(), SdkError> {
+    ensure_dm_scope(client, engine, anchor, operation, ScopeActivity::Send).await
+}
+
+async fn ensure_dm_scope(
+    client: &RamfluxClient,
+    engine: &mut impl crate::gateway::access::GatewaySessionAccess,
+    anchor: &str,
+    operation: &str,
+    activity: ScopeActivity,
+) -> Result<(), SdkError> {
     drain_welcomes(client, engine).await?;
     let own = client.own_account_anchor()?;
     let scope =
@@ -1442,7 +1478,7 @@ pub(crate) async fn ensure_dm(
         if local_scope_lost(client, &scope)? {
             return reestablish_known_scope(client, engine, &scope).await;
         }
-        remember_scope(client, &scope, now_u64())?;
+        remember_scope_activity(client, &scope, activity)?;
         Box::pin(membership::remove_known_revoked(client, engine, &scope)).await?;
         client.rotate_revoked_contact_channel(engine, &scope).await?;
         return Ok(());
@@ -1451,7 +1487,7 @@ pub(crate) async fn ensure_dm(
     let runtime = crate::mls::MlsRuntime::open_for(client, &[anchor])?;
     match order::reconcile(engine, runtime.mls(), &ConvStore::new(&kv), &scope, now_u64()).await? {
         ReconcileOutcome::InSync { .. } | ReconcileOutcome::Switched { .. } => {
-            remember_scope(client, &scope, now_u64())?;
+            remember_scope_activity(client, &scope, activity)?;
             client.rotate_revoked_contact_channel(engine, &scope).await?;
             return Ok(());
         }
@@ -1684,7 +1720,8 @@ async fn ensure_self_group(
     engine: &mut impl crate::gateway::access::GatewaySessionAccess,
 ) -> Result<(), SdkError> {
     let anchor = account.client.own_account_anchor()?;
-    ensure_dm(&account.client, engine, &anchor, "self-group").await
+    ensure_dm_scope(&account.client, engine, &anchor, "self-group", ScopeActivity::Maintenance)
+        .await
 }
 
 fn drain_pin_sync(account: &mut LocalBusAccountState) -> Result<(), SdkError> {

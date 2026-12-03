@@ -275,6 +275,7 @@ pub(crate) async fn invite_put(
 ) -> Result<InviteRecord, SdkError> {
     let group = load_group(parts.store, group_id)?;
     super::ownership::require_active(&group)?;
+    super::admin::require_admin(&group)?;
     if !(1..=100).contains(&max_uses) {
         return Err(fail("bad_request", "max_uses must be 1..=100"));
     }
