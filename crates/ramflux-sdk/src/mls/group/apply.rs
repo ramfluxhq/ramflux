@@ -40,7 +40,7 @@ pub(crate) async fn apply(
                 page
             }
             Err(error) => {
-                if matches!(error, SdkError::Mls { code: "unauthorized", .. }) {
+                if super::unconfirmed::is_refusal(&error) {
                     super::unconfirmed::refused(parts.store, &mut group, now_ms)?;
                     parts.store.put_group_progress(&group)?;
                 }

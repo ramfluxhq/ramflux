@@ -196,8 +196,9 @@ impl LargeGroupHost {
             let leaf = cx.pset(&gid, &req.p)?.filter(|row| {
                 !row.leaving || (bucket == TokenBucket::Open && head.dissolved_seq != 0)
             });
-            // A removed pseudonym (tombstone) may read the log up to its removal: `open` tokens
-            // only, within a small lifetime budget, never `post` or `commit`.
+            // A removed pseudonym (tombstone) may read the log (the host cannot cap a read at
+            // the removal: later entries are ciphertext to it, headers are cleartext): `open`
+            // tokens only, within a small lifetime budget, never `post` or `commit`.
             let tomb = match (&leaf, bucket) {
                 (None, TokenBucket::Open) => cx.tomb(&gid, &req.p)?,
                 _ => None,

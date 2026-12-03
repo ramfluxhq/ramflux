@@ -24,7 +24,18 @@ struct Refusals {
     first_ms: u64,
 }
 
-/// A read failed because the host refused to issue the `open` token.
+/// The host's plain refusal, or an exhausted `open` token budget (`quota`, which the token path
+/// reports as `rate_limited` on the `open` bucket): both mean the host keeps this device from
+/// reading. Other errors say nothing about the host's attitude.
+pub(super) fn is_refusal(error: &SdkError) -> bool {
+    match error {
+        SdkError::Mls { code: "unauthorized", .. } => true,
+        SdkError::Mls { code: "rate_limited", detail } => detail.starts_with("open"),
+        _ => false,
+    }
+}
+
+/// A read failed because the host refused the device (see [`is_refusal`]).
 pub(super) fn refused(store: &Store, group: &mut GroupRow, now_ms: u64) -> Result<(), SdkError> {
     let mut row = store
         .read::<Refusals>(LABEL, &group.group_id)?

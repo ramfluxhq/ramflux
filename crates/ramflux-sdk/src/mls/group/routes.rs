@@ -121,6 +121,21 @@ pub(super) async fn cleanup_closed(parts: &Parts<'_>, group: &GroupRow) {
     let _ = tokio::time::timeout(deadline, delete_route(parts, group)).await;
 }
 
+/// Days after which the host has dropped a route on its own (`ROUTE_DAYS` on the host).
+const HOST_ROUTE_DAYS: u64 = 8;
+
+/// A retired group's route is deleted on every maintenance turn until the host confirms, or the
+/// host's own expiry has passed (then only the local row is dropped). Nothing else of the group
+/// is kept for this.
+pub(super) async fn retire_pending(parts: &Parts<'_>, group: &GroupRow, now_ms: u64) {
+    let Ok(Some(route)) = parts.store.route_of(&group.group_id) else { return };
+    if route.registered_day.saturating_add(HOST_ROUTE_DAYS) <= now_ms / DAY_MS {
+        let _ = parts.store.clear_route(&group.group_id);
+        return;
+    }
+    cleanup_closed(parts, group).await;
+}
+
 pub(crate) async fn delete_routes_before_remove(parts: &Parts<'_>) -> Result<(), SdkError> {
     for id in parts.store.index_ids()? {
         let Some(group) = parts.store.group(&id)? else {

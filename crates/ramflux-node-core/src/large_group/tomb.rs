@@ -3,7 +3,8 @@
 
 //! Removal tombstones: when an admin removal or a ban deletes a leaf pseudonym, the host keeps
 //! `(group, P) -> removal log sequence` so that a device that was offline can still get a few
-//! `open` tokens and read the log up to the Commit that removed it. A tombstone is never a leaf:
+//! `open` tokens and read the log, reaching the Commit that removed it (the read itself is not
+//! capped there: later entries are ciphertext to the device, their headers are cleartext). A tombstone is never a leaf:
 //! it gets no `post` or `commit` token, no free refill, and at most [`TOMB_OPEN_BUDGET`] `open`
 //! tokens in total. It dies with the log entry that removed it (retention floor), when the table
 //! of its group is full (oldest first, at most [`TOMBS_MAX`] rows) or when `P` is added again.

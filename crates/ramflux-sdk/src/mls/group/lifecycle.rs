@@ -326,6 +326,14 @@ impl GroupEngine<'_> {
             session::held_groups(&join::data_root(self.client)?, store.session_owner()?).await;
         for id in store.index_ids()? {
             let Some(group) = store.group(&id)? else { continue };
+            if group.removed {
+                let parts = Parts {
+                    mls: self.runtime.mls(),
+                    store: &store,
+                    root: join::data_root(self.client)?,
+                };
+                super::routes::retire_pending(&parts, &group, now_ms).await;
+            }
             if !group.member || group.removed || group.dissolved_seq.is_some() {
                 continue;
             }
