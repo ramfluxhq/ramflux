@@ -1107,6 +1107,28 @@ pub(in crate::bridge) struct SourceContext<'a> {
     pub group_sequence: Option<u64>,
 }
 
+pub(in crate::bridge) async fn refused_group_text(
+    bus: &mut impl AgentBus,
+    input: &crate::EngineInput<'_>,
+    source: SourceContext<'_>,
+) -> Result<String> {
+    // A conversion refusal never authorizes a stale, deleted or foreign post.
+    let (post, _) = group_source::admit(
+        bus,
+        &input.conversation,
+        source.sender.ok_or(Error::Unauthorized)?,
+        source.group_sequence.ok_or(Error::Unauthorized)?,
+    )
+    .await?;
+    let files = post["attachments"].as_array().ok_or(Error::State)?;
+    if files.is_empty() {
+        return Err(Error::EngineRejected);
+    }
+    let metadata = context_metadata(files)?;
+    let metadata = serde_json::to_string(&metadata).map_err(|_| Error::State)?;
+    Ok(format!("Attachment unavailable; file access was refused. Files: {metadata}"))
+}
+
 pub(in crate::bridge) async fn admit(
     bus: &mut impl AgentBus,
     identity: &Checkpoint,

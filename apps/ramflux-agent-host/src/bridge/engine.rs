@@ -132,6 +132,7 @@ impl BridgeEngine {
         input: &EngineInput<'_>,
         now_ms: u64,
         files: Option<attach::TurnFiles>,
+        refusal_note: Option<&str>,
     ) -> Result<Vec<EngineEvent>> {
         let context_attachments = std::mem::take(&mut self.context_attachments);
         if self.task.is_none() {
@@ -164,6 +165,9 @@ impl BridgeEngine {
         });
         if let Some(reply_to) = reply_to {
             request["reply_to"] = json!(reply_to);
+        }
+        if let Some(note) = refusal_note {
+            request["text"] = json!(format!("{}\n\n{note}", input.conversation.text));
         }
         if let Some(files) = &files {
             request["attachments"] = json!(files.wire());
@@ -445,7 +449,7 @@ impl EngineProvider for BridgeEngine {
         }
         if input.chat_kind == "group" && !input.mentioned {
             // Runner already read the visible current group row. Context has no file authority.
-            return self.stage_input(&input, now_ms, None);
+            return self.stage_input(&input, now_ms, None, None);
         }
         let files = match attach::admit(
             bus,
@@ -462,8 +466,19 @@ impl EngineProvider for BridgeEngine {
         {
             Ok(files) => files,
             Err(error) if attach::retryable(&error) || error.stops_host() => return Err(error),
+            Err(_) if input.chat_kind == "group" => {
+                let note = attach::refused_group_text(
+                    bus,
+                    &input,
+                    attach::SourceContext {
+                        sender: self.sender.as_ref(),
+                        group_sequence: self.facts.as_ref().and_then(|facts| facts.group_sequence),
+                    },
+                )
+                .await?;
+                return self.stage_input(&input, now_ms, None, Some(&note));
+            }
             Err(Error::Unauthorized) => return Ok(Vec::new()),
-            Err(_) if input.chat_kind == "group" => return Ok(Vec::new()),
             Err(error) => {
                 return Ok(vec![EngineEvent::VisibleFailure {
                     conversation_id: input.conversation.conversation_id.into(),
@@ -472,7 +487,7 @@ impl EngineProvider for BridgeEngine {
                 }]);
             }
         };
-        self.stage_input(&input, now_ms, Some(files))
+        self.stage_input(&input, now_ms, Some(files), None)
     }
     async fn poll_with_bus(
         &mut self,
@@ -491,7 +506,7 @@ impl EngineProvider for BridgeEngine {
         std::future::ready(if self.task.is_none() {
             Err(Error::Config)
         } else {
-            self.stage_input(&input, now_ms, None)
+            self.stage_input(&input, now_ms, None, None)
         })
     }
     fn poll(&mut self, now_ms: u64) -> impl std::future::Future<Output = Result<Vec<EngineEvent>>> {

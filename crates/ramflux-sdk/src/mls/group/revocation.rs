@@ -30,8 +30,12 @@ fn current(client: &RamfluxClient, anchor: &str) -> Result<VerifiedRecord, SdkEr
 /// Fence group use only on a proven revocation of this device: the durable revoked marker or
 /// the durable local pair fence. Unavailable authority, lapsed leases or clock errors never fence.
 pub(super) fn require_not_revoked(client: &RamfluxClient) -> Result<(), SdkError> {
+    let root = match &client.reader_account_root {
+        Some(root) => root.as_path(),
+        None => client.account_index()?.root(),
+    };
     if crate::custody::agent_creation::host_branch_marked(
-        client.account_index()?.root(),
+        root,
         &client.account_db()?.local_account_id,
     ) {
         return Err(host::fail("credential_rejected", "local group device is revoked"));
