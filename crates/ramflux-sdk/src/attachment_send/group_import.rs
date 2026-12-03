@@ -51,7 +51,13 @@ pub(crate) async fn hydrate(
     let mut slot = None;
     let runtime = account.client.mls_runtime(&mut slot)?;
     let engine = GroupEngine::new(&account.client, runtime);
-    let pending: Vec<PendingMedia> = engine.pending_media(group)?;
+    let pending: Vec<PendingMedia> = match engine.pending_media(group) {
+        Ok(pending) => pending,
+        // Replay can install a Welcome while this hydration turn is awaiting the host.
+        // No attachment read is authorized until the complete snapshot arrives.
+        Err(SdkError::Mls { code: "policy_not_ready", .. }) => return Ok(()),
+        Err(error) => return Err(error),
+    };
     hydrate_pending(account, group, pending).await
 }
 
