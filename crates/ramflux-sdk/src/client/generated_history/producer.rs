@@ -284,6 +284,19 @@ impl RamfluxClient {
             .map(|row| row.done))
     }
 
+    /// The recorded failure reason of this target's durable transfer row, if it failed.
+    /// # Errors
+    /// Returns storage errors.
+    pub(crate) fn generated_history_transfer_failure(
+        &self,
+        target: &RootQualifiedDeviceRef,
+    ) -> Result<Option<String>, SdkError> {
+        Ok(self
+            .account_db()?
+            .load_actor_state::<Outgoing>(&transfer_key(target))?
+            .and_then(|row| row.failure))
+    }
+
     /// Start the native history transfer to one named own device (the importing device).
     /// The account's history courier then delivers the pages; progress is durable.
     /// # Errors

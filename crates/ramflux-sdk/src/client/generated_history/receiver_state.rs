@@ -150,7 +150,7 @@ impl RamfluxClient {
             state.refused_items = state.refused_items.saturating_add(u64::from(ack.refused_items));
             state.refused_pages = state.refused_pages.saturating_add(u64::from(ack.refused));
         }
-        state.receipts.insert(ack.page, ack.clone());
+        state.receipts.insert(super::page::receipt_key(&ack.transfer_id, ack.page), ack.clone());
         while state.receipts.len() > RETIRED_CAPACITY {
             state.receipts.pop_first();
         }
@@ -181,7 +181,7 @@ impl RamfluxClient {
         db.write_transaction(|| {
             let mut state = self.load_history_receiver(&key)?;
             let ack = &observed.pending.ack;
-            if state.receipts.get(&ack.page).is_some_and(|old| old.transfer_id == ack.transfer_id) {
+            if state.receipt(&ack.transfer_id, ack.page).is_some() {
                 return Ok(());
             }
             if state
@@ -223,7 +223,12 @@ impl RamfluxClient {
     pub(super) fn expire_received_history(&self, now: i64) -> Result<(), SdkError> {
         let db = self.account_db()?;
         for key in db.actor_state_key_page(INCOMING, 64)? {
-            let Some(mut state) = db.load_actor_state::<Transfer>(&key)? else { continue };
+            let Some(mut state) = db.load_actor_state::<Transfer>(&key).unwrap_or_else(|error| {
+                tracing::warn!(%error, "history receiver row unreadable; skipped");
+                None
+            }) else {
+                continue;
+            };
             let expired = state
                 .pending
                 .iter()
@@ -234,7 +239,7 @@ impl RamfluxClient {
                 continue;
             }
             let source = key.strip_prefix(INCOMING).and_then(|id| self.device_identity(id).ok());
-            db.write_transaction(|| {
+            let settled = db.write_transaction(|| {
                 for pending in &expired {
                     let mut ack = pending.ack.clone();
                     ack.refused = true;
@@ -250,7 +255,10 @@ impl RamfluxClient {
                 }
                 db.persist_actor_state(&key, &state)?;
                 Ok(())
-            })?;
+            });
+            if let Err(error) = settled {
+                tracing::warn!(%error, "history receipt expiry failed; retrying later");
+            }
         }
         Ok(())
     }

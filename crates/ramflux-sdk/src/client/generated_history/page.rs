@@ -23,7 +23,8 @@ pub(super) struct Transfer {
     pub(super) refusals: VecDeque<ItemRefusal>,
     #[serde(default)]
     pub(super) first_seq: u64,
-    pub(super) receipts: BTreeMap<u64, g::HistoryPageAck>,
+    // Keyed by `receipt_key(transfer, page)`: a refusal of another transfer never overwrites it.
+    pub(super) receipts: BTreeMap<String, g::HistoryPageAck>,
     pub(super) pending: Vec<super::receiver_state::Pending>,
     pub(super) received_pages: u64,
     pub(super) received_items: u64,
@@ -97,7 +98,22 @@ fn refusal_reason_is(error: &SdkError, wanted: &str) -> bool {
     matches!(error, SdkError::GeneratedRefused { reason, .. } if reason == wanted)
 }
 
+/// Receipt map key: page first (so oldest-page eviction keeps its meaning), then the full
+/// transfer id, so receipts of different transfers never share a slot.
+pub(super) fn receipt_key(transfer: &[u8], page: u64) -> String {
+    use std::fmt::Write as _;
+    let mut key = format!("{page:020}:");
+    for byte in transfer {
+        let _ = write!(key, "{byte:02x}");
+    }
+    key
+}
+
 impl Transfer {
+    pub(super) fn receipt(&self, transfer: &[u8], page: u64) -> Option<&g::HistoryPageAck> {
+        self.receipts.get(&receipt_key(transfer, page))
+    }
+
     // Only a newly accepted page refreshes the inactivity deadline. Retransmits cannot
     // hold the source's single transfer open forever or switch its active transfer id.
     // `seq` is the gateway inbox sequence of the carrying entry (0 = unknown); it is the only
@@ -136,9 +152,12 @@ impl Transfer {
                 until: now.saturating_add(i64::from(u32::MAX)),
             });
             self.started_at = 0;
-            self.id.clear();
             self.pages.clear();
-            self.receipts.clear();
+            // The retired transfer's pending pages and receipts go in the same state row write;
+            // receipts and pending pages of other (not yet active) transfers stay.
+            let old = std::mem::take(&mut self.id);
+            self.pending.retain(|pending| pending.ack.transfer_id != old);
+            self.receipts.retain(|_, ack| ack.transfer_id != old);
             self.broken = None;
             self.prefix_refused_items = 0;
         }
@@ -288,9 +307,7 @@ impl RamfluxClient {
         if state.id == page.transfer_id && state.broken.is_some_and(|broken| page.page > broken) {
             return Ok(page);
         }
-        if let Some(ack) =
-            state.receipts.get(&page.page).filter(|ack| ack.transfer_id == page.transfer_id)
-        {
+        if let Some(ack) = state.receipt(&page.transfer_id, page.page) {
             if ack.page_digest != page.page_digest {
                 return Err(SdkError::ReplayMismatch);
             }
@@ -345,7 +362,7 @@ impl RamfluxClient {
         db.write_transaction(|| {
             let key = super::receiver_state::transfer_key(source.storage_key());
             let mut state = self.load_history_receiver(&key)?;
-            if let Some(ack) = state.receipts.get(&page.page).filter(|ack| ack.transfer_id == page.transfer_id) {
+            if let Some(ack) = state.receipt(&page.transfer_id, page.page) {
                 if ack.page_digest != page.page_digest { return Err(SdkError::ReplayMismatch); }
                 return self.stage_history_ack(&source, ack);
             }

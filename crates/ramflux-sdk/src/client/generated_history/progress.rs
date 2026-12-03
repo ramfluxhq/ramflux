@@ -41,6 +41,8 @@ impl RamfluxClient {
                 || row.refused_items > 0
                 || row.refused_pages > 0
                 || row.skipped > 0;
+            // "complete" only means every page was settled: refused or skipped items can remain,
+            // so consumers must read `history_incomplete` before reporting full history.
             return Ok(Some(json!({
                 "direction":"outgoing", "device":target,
                 "transfer_id":ramflux_protocol::encode_base64url(&row.transfer_id),

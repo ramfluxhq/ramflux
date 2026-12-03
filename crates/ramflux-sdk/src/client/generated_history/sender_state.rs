@@ -289,14 +289,25 @@ impl RamfluxClient {
         let db = self.account_db()?;
         let now = crate::time::now_unix_timestamp();
         for key in db.actor_state_key_page(TRANSFER, 64)? {
-            let Some(mut row) = db.load_actor_state::<Outgoing>(&key)? else { continue };
+            // An unreadable row is skipped for this pass; it never blocks the others.
+            let Some(mut row) = db.load_actor_state::<Outgoing>(&key).unwrap_or_else(|error| {
+                tracing::warn!(%error, "history transfer row unreadable; skipped");
+                None
+            }) else {
+                continue;
+            };
             if row.done || row.failure.is_some() {
                 continue;
             }
-            if now >= row.started_at.saturating_add(TRANSFER_LIFETIME) {
-                self.fail_history_transfer(&key, &mut row, "deadline")?;
+            // One row's error never blocks the others or the receive pass; the row is
+            // untouched (not advanced) and retried on the next pass.
+            let result = if now >= row.started_at.saturating_add(TRANSFER_LIFETIME) {
+                self.fail_history_transfer(&key, &mut row, "deadline")
             } else {
-                self.live_history_target(&key, &mut row)?;
+                self.live_history_target(&key, &mut row).map(|_| ())
+            };
+            if let Err(error) = result {
+                tracing::warn!(%error, "history transfer maintenance failed; retrying later");
             }
         }
         self.expire_received_history(now)
