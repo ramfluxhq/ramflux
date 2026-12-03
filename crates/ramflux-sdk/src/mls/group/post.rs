@@ -76,7 +76,8 @@ pub(crate) async fn delete_post(
     if row.log_seq.is_none() {
         // An unsent message that is deleted must not be resubmitted from the outbox.
         if let Some(out) = parts.store.outbox(group_id)?
-            && Envelope::decode(&out.bytes).is_ok_and(|envelope| envelope.header.post_id == id)
+            && ramflux_crypto::large_group::Envelope::decode(&out.bytes)
+                .is_ok_and(|envelope| envelope.header.post_id == id)
         {
             parts.store.clear_outbox(group_id)?;
         }
@@ -708,8 +709,8 @@ pub(super) fn reconcile_text_outbox(
     if out.kind != "post" || out.epoch >= group.epoch {
         return Ok(false);
     }
-    let envelope =
-        Envelope::decode(&out.bytes).map_err(|error| fail("internal", error.to_string()))?;
+    let envelope = ramflux_crypto::large_group::Envelope::decode(&out.bytes)
+        .map_err(|error| fail("internal", error.to_string()))?;
     let post = b64(&envelope.header.post_id);
     let mut rows = store.history(&group.group_id)?;
     let Some(row) = rows.iter_mut().find(|row| row.post_id == post && row.log_seq.is_none()) else {
