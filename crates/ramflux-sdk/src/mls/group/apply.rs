@@ -614,7 +614,7 @@ fn project_commit(
     Ok(())
 }
 
-fn service_event(
+pub(super) fn service_event(
     parts: &Parts<'_>,
     group: &GroupRow,
     entry: &ramflux_crypto::large_group::LogView,
@@ -1068,11 +1068,17 @@ fn apply_state(
 ) -> Result<(), SdkError> {
     let now_ms = entry.appended_at_ms;
     let log_seq = entry.seq;
-    if bytes.len() > super::admission::MAX_BYTES
-        && serde_json::from_slice::<StateKind>(bytes)
-            .is_ok_and(|state| matches!(state.kind, Some(StateTag::Roster)))
-    {
+    let roster_state = serde_json::from_slice::<StateKind>(bytes)
+        .is_ok_and(|state| matches!(state.kind, Some(StateTag::Roster)));
+    if bytes.len() > super::admission::MAX_BYTES && roster_state {
         return Err(fail("too_large", "admission State exceeds 1 MiB"));
+    }
+    if !roster_state
+        && entry.envelope.header.revoke_ban_ids.is_empty()
+        && matches!(entry.envelope.header.auth, ramflux_crypto::large_group::EnvAuth::AdminSig(_))
+        && entry.envelope.header.post_id == super::settings::document_id(bytes)?
+    {
+        return apply_settings(parts, group, bytes, sender_leaf, entry);
     }
     let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
         if !entry.envelope.header.revoke_ban_ids.is_empty() {
@@ -1100,27 +1106,7 @@ fn apply_state(
             super::authority::dissolve(parts, group, entry)?;
         }
         Some("settings") => {
-            require_state_admin(parts, group, sender_leaf)?;
-            let name = value.get("name").and_then(Value::as_str);
-            let approval = value.get("approval").and_then(Value::as_bool);
-            if let Some(name) = name {
-                name.clone_into(&mut group.name);
-            }
-            if let Some(approval) = approval {
-                group.approval = approval;
-            }
-            let roster = parts.store.roster(&group.group_id)?;
-            let author = roster
-                .iter()
-                .find(|row| row.leaf == Some(sender_leaf))
-                .ok_or_else(|| fail("policy_rejected", "settings service author"))?;
-            let by = presentation::member(author, group);
-            service_event(
-                parts,
-                group,
-                entry,
-                events::settings_event(&group.group_id, name, approval, Some(&by)),
-            )?;
+            apply_settings(parts, group, bytes, sender_leaf, entry)?;
         }
         Some("unban") => super::ban::apply_unban(parts, group, entry, sender_leaf, &value)?,
         Some("roster") => {
@@ -1128,6 +1114,9 @@ fn apply_state(
                 return Err(fail("too_large", "admission State exceeds 1 MiB"));
             }
             super::roster::apply_state(parts.store, group, &value)?;
+            if entry.seq == 1 && (value.get("name").is_some() || value.get("approval").is_some()) {
+                apply_settings(parts, group, bytes, sender_leaf, entry)?;
+            }
         }
         Some("snapshot") => {
             super::roster::apply_snapshot(
@@ -1144,6 +1133,23 @@ fn apply_state(
         _ => {}
     }
     Ok(())
+}
+
+fn apply_settings(
+    parts: &Parts<'_>,
+    group: &mut GroupRow,
+    bytes: &[u8],
+    sender_leaf: u32,
+    entry: &ramflux_crypto::large_group::LogView,
+) -> Result<(), SdkError> {
+    if let Err(error) = require_state_admin(parts, group, sender_leaf) {
+        // Roster storage failures use the group's internal backend error code.
+        if matches!(error, SdkError::Mls { code: "internal", .. } | SdkError::Storage(_)) {
+            return Err(error);
+        }
+        return super::settings::drop_error(parts, group, entry.seq, error);
+    }
+    super::settings::receive(parts, group, bytes, entry)
 }
 
 fn require_state_admin(
@@ -1358,6 +1364,7 @@ fn project_received(
             if *removed {
                 group.removed = true;
                 group.member = false;
+                super::settings::erase(parts, &group.group_id)?;
                 super::media::fence_unpublished(parts.store, &group.group_id)?;
             }
             project_commit(parts, group, entry, now_ms)?;

@@ -132,6 +132,14 @@ pub(super) fn receive(
         pending.put_group_progress(&group)?;
         let mut slot = None;
         let runtime = client.mls_runtime(&mut slot)?;
+        super::settings::erase(
+            &super::Parts {
+                mls: runtime.mls(),
+                store: &pending,
+                root: super::join::data_root(client)?,
+            },
+            &id,
+        )?;
         match runtime.mls().delete_group(&id) {
             Ok(retired) => pending.commit_staged(runtime.mls(), &id, retired),
             Err(ramflux_mls::MlsError::NotFound(_)) => pending.commit_projection(),
