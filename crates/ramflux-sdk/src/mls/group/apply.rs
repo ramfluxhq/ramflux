@@ -228,7 +228,7 @@ pub(crate) async fn maintain(
         return Ok(());
     }
     let had_outbox = parts.store.outbox(&group.group_id)?.is_some();
-    if let Err(error) = resubmit(client, parts, &mut group, now_ms).await
+    if let Err(error) = resubmit(client, parts, &mut group, now_ms, events).await
         && !soft(&error)
     {
         parts.store.put_group_merged(parts.mls, &group)?;
@@ -915,6 +915,7 @@ async fn resubmit(
     parts: &Parts<'_>,
     group: &mut GroupRow,
     now_ms: u64,
+    events: &mut Vec<GroupEvent>,
 ) -> Result<(), SdkError> {
     if super::admit::resume(client, parts, group, now_ms).await? {
         return Ok(());
@@ -923,7 +924,7 @@ async fn resubmit(
         return Ok(());
     };
     if super::media::reconcile_outbox(parts.store, group, &out)?
-        || post::reconcile_text_outbox(parts.store, group, &out)?
+        || post::reconcile_text_outbox(parts.store, group, &out, now_ms, events)?
     {
         return Ok(());
     }

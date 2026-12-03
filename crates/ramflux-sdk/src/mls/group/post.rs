@@ -705,6 +705,8 @@ pub(super) fn reconcile_text_outbox(
     store: &Store,
     group: &GroupRow,
     out: &super::store::OutboxRow,
+    now_ms: u64,
+    events: &mut Vec<super::events::GroupEvent>,
 ) -> Result<bool, SdkError> {
     if out.kind != "post" || out.epoch >= group.epoch {
         return Ok(false);
@@ -723,7 +725,27 @@ pub(super) fn reconcile_text_outbox(
         "failed".clone_into(&mut row.state);
         row.send = Some(json!({ "state": "failed", "reason": "reconciliation_required" }));
         store.put_history(&group.group_id, &rows)?;
+        store.clear_outbox(&group.group_id)?;
+        // No queued row is left, so the old marker goes; clients learn the failure now.
+        settle_queue_mark(store, &group.group_id, now_ms)?;
+        events.push(super::events::post_state_event(
+            &group.group_id,
+            &post,
+            "failed",
+            json!({"reason":"reconciliation_required"}),
+            None,
+        ));
+        return Ok(true);
     }
+    // The row is re-sealed by the next flush: make sure it is a queued row with a marker, whatever
+    // wrote it, so it cannot stay unsent without one.
+    if row.send.as_ref().and_then(|send| send.get("state")).and_then(Value::as_str)
+        != Some("queued")
+    {
+        row.send = Some(json!({ "state": "queued", "reason": "epoch_changed" }));
+        store.put_history(&group.group_id, &rows)?;
+    }
+    store.write(QUEUE_MARK, &group.group_id, &QueueMark { due_at: 0, tries: 0 })?;
     store.clear_outbox(&group.group_id)?;
     Ok(true)
 }

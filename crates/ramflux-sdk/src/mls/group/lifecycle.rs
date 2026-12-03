@@ -389,7 +389,24 @@ impl GroupEngine<'_> {
             caught_up = caught_up_before.len(),
             "group poll turn"
         );
-        for id in ids.clone() {
+        self.apply_ids(&store, ids.clone(), &due, now_ms).await?;
+        self.poll_request_desks(&store, &ids, now_ms).await?;
+        let caught_up_before: Vec<_> = caught_up_before
+            .into_iter()
+            .filter(|(id, _)| maintain.binary_search(id).is_ok())
+            .collect();
+        Box::pin(self.maintain_groups(&store, caught_up_before, now_ms)).await
+    }
+
+    /// Replays every group read this turn; a read refused by the gateway backoff stays due.
+    async fn apply_ids(
+        &self,
+        store: &Store,
+        ids: Vec<[u8; 32]>,
+        due: &[[u8; 32]],
+        now_ms: u64,
+    ) -> Result<(), SdkError> {
+        for id in ids {
             match self.apply(&id, now_ms).await {
                 Ok(events) => {
                     if due.binary_search(&id).is_ok() {
@@ -425,16 +442,23 @@ impl GroupEngine<'_> {
                 }
             }
         }
-        for id in &ids {
+        Ok(())
+    }
+
+    /// Refreshes the pending-join desk of every group read this turn (10 s guard per group).
+    async fn poll_request_desks(
+        &self,
+        store: &Store,
+        ids: &[[u8; 32]],
+        now_ms: u64,
+    ) -> Result<(), SdkError> {
+        for id in ids {
             let Some(group) = store.group(id)? else { continue };
             if !group.member || group.removed || group.dissolved_seq.is_some() {
                 continue;
             }
-            let parts = Parts {
-                mls: self.runtime.mls(),
-                store: &store,
-                root: join::data_root(self.client)?,
-            };
+            let parts =
+                Parts { mls: self.runtime.mls(), store, root: join::data_root(self.client)? };
             if let Err(error) = self.poll_requests(&parts, &group, now_ms).await {
                 let mut view = store.view(id)?;
                 view.pending = None;
@@ -442,11 +466,7 @@ impl GroupEngine<'_> {
                 tracing::debug!(%error, "group request snapshot deferred");
             }
         }
-        let caught_up_before: Vec<_> = caught_up_before
-            .into_iter()
-            .filter(|(id, _)| maintain.binary_search(id).is_ok())
-            .collect();
-        Box::pin(self.maintain_groups(&store, caught_up_before, now_ms)).await
+        Ok(())
     }
 
     async fn maintain_groups(
