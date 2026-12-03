@@ -446,6 +446,7 @@ fn store_pending(
             reply_to: reply_to.map(str::to_owned),
             revision: 1,
             edited_at: None,
+            reactions: std::collections::BTreeMap::new(),
         },
     )
 }
@@ -484,6 +485,7 @@ fn store_queued(
             reply_to: reply_to.map(str::to_owned),
             revision: 1,
             edited_at: None,
+            reactions: std::collections::BTreeMap::new(),
         },
     )
 }
@@ -523,6 +525,7 @@ fn store_sent(
             reply_to: reply_to.map(str::to_owned),
             revision: 1,
             edited_at: None,
+            reactions: std::collections::BTreeMap::new(),
         },
     )
 }
@@ -562,6 +565,7 @@ fn mark_deleted(
         "deleted".clone_into(&mut row.state);
         row.attachments.clear();
         row.body.clear();
+        row.reactions.clear();
         row.send = None;
         super::media::mark_deleted(parts.store, group_id, post_id, seq)?;
     }

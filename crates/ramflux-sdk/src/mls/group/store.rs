@@ -105,6 +105,8 @@ pub(crate) struct HistoryRow {
     #[serde(default = "initial_revision")]
     pub revision: u64,
     pub edited_at: Option<u64>,
+    #[serde(default)]
+    pub reactions: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
 }
 
 fn initial_revision() -> u64 {

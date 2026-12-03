@@ -17,6 +17,10 @@ const PENDING: &str = "rf/lg/post-mutation";
 const RESULT: &str = "rf/lg/post-mutation-result";
 const REJECTED: &str = "rf/lg/post-mutation-rejected";
 const EDIT: u8 = 5;
+const REACTION: u8 = 6;
+const MAX_TOKENS: usize = 32;
+const MAX_REACTIONS: usize = 256;
+const MAX_BY: usize = 32;
 // An edit's target/revision/frame framing occupies 45 bytes of a 64 KiB post.
 const MAX_TEXT: usize = 64 * 1024 - 45;
 
@@ -24,8 +28,13 @@ const MAX_TEXT: usize = 64 * 1024 - 45;
 struct Mutation {
     post_id: [u8; 16],
     target: String,
-    revision: u64,
-    text: String,
+    change: Change,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+enum Change {
+    Edit { revision: u64, text: String },
+    Reaction { token: String, remove: bool },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -64,6 +73,29 @@ impl GroupEngine<'_> {
             .ok_or_else(|| fail("bad_request", "expected_revision"))?;
         let revision =
             expected.checked_add(1).ok_or_else(|| fail("bad_request", "revision exhausted"))?;
+        let group = self.mutation_group(group_id, now_ms).await?;
+        let store = self.store_handle()?;
+        let rows = store.history(group_id)?;
+        let row = rows
+            .iter()
+            .find(|row| row.post_id == target)
+            .ok_or_else(|| fail("message_not_found", target))?;
+        if !is_author(&store, &group, row, &b64(&display::our_p(&group.owner_seed)))? {
+            return Err(fail("not_author", target));
+        }
+        eligible(row, true).map_err(|reason| fail(reason, target))?;
+        if row.revision != expected {
+            return Err(conflict(row, revision));
+        }
+        let mutation = Mutation {
+            post_id: random_bytes()?,
+            target: target.to_owned(),
+            change: Change::Edit { revision, text: text.to_owned() },
+        };
+        self.send_mutation(&group, &mutation, now_ms).await
+    }
+
+    async fn mutation_group(&self, group_id: &[u8; 32], now_ms: u64) -> Result<GroupRow, SdkError> {
         self.push_events(self.apply(group_id, now_ms).await?);
         let store = self.store_handle()?;
         let group = commit::load_group(&store, group_id)?;
@@ -73,23 +105,45 @@ impl GroupEngine<'_> {
         if store.outbox(group_id)?.is_some() || group.applied_seq < group.log_seq {
             return Err(fail("queued", "catch_up"));
         }
-        let rows = store.history(group_id)?;
-        let row = rows
-            .iter()
+        Ok(group)
+    }
+
+    pub(crate) async fn react_json(
+        &self,
+        group_id: &[u8; 32],
+        body: &Value,
+        now_ms: u64,
+    ) -> Result<Value, SdkError> {
+        let target = body
+            .get("post_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| fail("bad_request", "post_id"))?;
+        b64_fixed::<16>(target)?;
+        let token = body
+            .get("token")
+            .and_then(Value::as_str)
+            .ok_or_else(|| fail("bad_request", "token"))?;
+        ramflux_protocol::message::validation::validate_reaction_token(token)
+            .map_err(|_| fail("bad_request", "token"))?;
+        let remove = match body.get("remove") {
+            None => false,
+            Some(Value::Bool(remove)) => *remove,
+            _ => return Err(fail("bad_request", "remove")),
+        };
+        let group = self.mutation_group(group_id, now_ms).await?;
+        let store = self.store_handle()?;
+        let mut row = store
+            .history(group_id)?
+            .into_iter()
             .find(|row| row.post_id == target)
             .ok_or_else(|| fail("message_not_found", target))?;
-        if !is_author(&store, &group, row, &b64(&display::our_p(&group.owner_seed)))? {
-            return Err(fail("not_author", target));
-        }
-        eligible(row).map_err(|reason| fail(reason, target))?;
-        if row.revision != expected {
-            return Err(conflict(row, revision));
-        }
+        eligible(&row, false).map_err(|reason| fail(reason, target))?;
+        let actor = member_anchor(&store, &group, &b64(&display::our_p(&group.owner_seed)))?;
+        react_row(&mut row, &actor, token, remove).map_err(|reason| fail(reason, target))?;
         let mutation = Mutation {
             post_id: random_bytes()?,
             target: target.to_owned(),
-            revision,
-            text: text.to_owned(),
+            change: Change::Reaction { token: token.to_owned(), remove },
         };
         self.send_mutation(&group, &mutation, now_ms).await
     }
@@ -102,19 +156,13 @@ impl GroupEngine<'_> {
     ) -> Result<Value, SdkError> {
         let group_id = &group.group_id;
         let target = mutation.target.as_str();
-        let revision = mutation.revision;
-        let text = mutation.text.as_str();
         let store = self.store_handle()?;
-        let mut wire = LgWriter::default();
-        wire.fixed(&b64_fixed::<16>(target)?);
-        wire.u64(revision);
-        wire.var(text.as_bytes());
-        let content = wire.finish();
+        let (kind, content) = encode(mutation)?;
         let parts =
             Parts { mls: self.runtime.mls(), store: &store, root: join::data_root(self.client)? };
         store.write(PENDING, group_id, mutation)?;
         let sent =
-            post::submit_mutation(&parts, group, mutation.post_id, EDIT, &content, now_ms).await;
+            post::submit_mutation(&parts, group, mutation.post_id, kind, &content, now_ms).await;
         if store.outbox(group_id)?.is_none() && !matches!(sent, Ok(SendState::Sent { .. })) {
             store.remove(PENDING, group_id)?;
         }
@@ -128,7 +176,7 @@ impl GroupEngine<'_> {
         let outcome: Outcome = store
             .read(RESULT, group_id)?
             .filter(|outcome: &Outcome| outcome.post_id == mutation.post_id)
-            .ok_or_else(|| fail("queued", "accepted edit awaits ordered replay"))?;
+            .ok_or_else(|| fail("queued", "accepted mutation awaits ordered replay"))?;
         if let Some(reason) = outcome.reason {
             if reason == "edit_conflict" {
                 let rows = store.history(group_id)?;
@@ -136,17 +184,26 @@ impl GroupEngine<'_> {
                     .iter()
                     .find(|row| row.post_id == target)
                     .ok_or_else(|| fail("message_not_found", target))?;
-                return Err(conflict(row, revision));
+                if let Change::Edit { revision, .. } = &mutation.change {
+                    return Err(conflict(row, *revision));
+                }
             }
-            return Err(fail("edit_refused", reason));
+            return Err(fail("mutation_refused", reason));
         }
         let row = store
             .history(group_id)?
             .into_iter()
             .find(|row| row.post_id == target)
             .ok_or_else(|| fail("message_not_found", target))?;
-        Ok(json!({"post_id":target,"state":"edited","revision":row.revision,
-            "edited_at":row.edited_at,"log_seq":log_seq}))
+        let mine = member_anchor(&store, group, &b64(&display::our_p(&group.owner_seed)))?;
+        Ok(match &mutation.change {
+            Change::Edit { .. } => {
+                json!({"post_id":target,"state":"edited","revision":row.revision,"edited_at":row.edited_at,"log_seq":log_seq})
+            }
+            Change::Reaction { token, remove } => {
+                json!({"post_id":target,"state":"reacted","token":token,"remove":remove,"reactions":reaction_summary(&row,&mine),"log_seq":log_seq})
+            }
+        })
     }
 }
 
@@ -184,14 +241,14 @@ fn conflict(row: &HistoryRow, received: u64) -> SdkError {
     }
 }
 
-fn eligible(row: &HistoryRow) -> Result<(), &'static str> {
+fn eligible(row: &HistoryRow, text_only: bool) -> Result<(), &'static str> {
     if row.state == "deleted" {
         return Err("message_deleted");
     }
     if row.log_seq.is_none() {
         return Err("message_not_sent");
     }
-    if row.kind != "text" {
+    if text_only && row.kind != "text" {
         return Err("unsupported_post_kind");
     }
     Ok(())
@@ -221,16 +278,46 @@ pub(super) fn receive(
     Ok(())
 }
 
+fn encode(mutation: &Mutation) -> Result<(u8, Vec<u8>), SdkError> {
+    let mut wire = LgWriter::default();
+    wire.fixed(&b64_fixed::<16>(&mutation.target)?);
+    let kind = match &mutation.change {
+        Change::Edit { revision, text } => {
+            wire.u64(*revision);
+            wire.var(text.as_bytes());
+            EDIT
+        }
+        Change::Reaction { token, remove } => {
+            wire.var(token.as_bytes());
+            wire.u8(u8::from(*remove));
+            REACTION
+        }
+    };
+    Ok((kind, wire.finish()))
+}
+
 fn decode(post_id: [u8; 16], kind: &str, content: &[u8]) -> Option<Mutation> {
-    if kind != "edit" {
-        return None;
-    }
     let mut wire = LgReader::new(content);
     let target = b64(&wire.fixed::<16>().ok()?);
-    let revision = wire.u64().ok()?;
-    let text = std::str::from_utf8(wire.var(MAX_TEXT).ok()?).ok()?.to_owned();
+    let change = match kind {
+        "edit" => Change::Edit {
+            revision: wire.u64().ok()?,
+            text: std::str::from_utf8(wire.var(MAX_TEXT).ok()?).ok()?.to_owned(),
+        },
+        "reaction" => {
+            let token = std::str::from_utf8(wire.var(64).ok()?).ok()?.to_owned();
+            ramflux_protocol::message::validation::validate_reaction_token(&token).ok()?;
+            let remove = match wire.u8().ok()? {
+                0 => false,
+                1 => true,
+                _ => return None,
+            };
+            Change::Reaction { token, remove }
+        }
+        _ => return None,
+    };
     wire.finish().ok()?;
-    Some(Mutation { post_id, target, revision, text })
+    Some(Mutation { post_id, target, change })
 }
 
 pub(super) fn apply_own(
@@ -271,26 +358,24 @@ fn project(
     let Some(row) = rows.iter_mut().find(|row| row.post_id == mutation.target) else {
         return Ok(Some("message_not_found"));
     };
-    if let Err(reason) = eligible(row) {
+    if let Err(reason) = eligible(row, matches!(mutation.change, Change::Edit { .. })) {
         return Ok(Some(reason));
     }
-    if !is_author(parts.store, group, row, sender)? {
-        return Ok(Some("not_author"));
+    let actor = member_anchor(parts.store, group, sender)?;
+    let result = match &mutation.change {
+        Change::Edit { revision, text } => {
+            if !is_author(parts.store, group, row, sender)? {
+                return Ok(Some("not_author"));
+            }
+            edit_row(row, *revision, text, entry.appended_at_ms)
+        }
+        Change::Reaction { token, remove } => react_row(row, &actor, token, *remove),
+    };
+    if let Err(reason) = result {
+        return Ok(Some(reason));
     }
-    if row.revision.checked_add(1) != Some(mutation.revision) {
-        return Ok(Some("edit_conflict"));
-    }
-    row.body.clone_from(&mutation.text);
-    row.revision = mutation.revision;
-    row.edited_at = Some(entry.appended_at_ms);
-    let event = body_event(
-        "post_edited",
-        &group.group_id,
-        json!({
-            "post_id":row.post_id,"text":row.body,"revision":row.revision,
-            "edited_at":row.edited_at,"log_seq":entry.seq,
-        }),
-    );
+    let mine = member_anchor(parts.store, group, &b64(&display::our_p(&group.owner_seed)))?;
+    let event = mutation_event(&group.group_id, row, &mutation.change, entry.seq, &actor, &mine);
     parts.store.put_history(&group.group_id, &rows)?;
     parts.store.queue_event_named(
         &group.group_id,
@@ -298,6 +383,85 @@ fn project(
         format!("post-mutation/{}", entry.seq),
     )?;
     Ok(None)
+}
+
+fn edit_row(row: &mut HistoryRow, revision: u64, text: &str, at: u64) -> Result<(), &'static str> {
+    if row.revision.checked_add(1) != Some(revision) {
+        return Err("edit_conflict");
+    }
+    text.clone_into(&mut row.body);
+    row.revision = revision;
+    row.edited_at = Some(at);
+    Ok(())
+}
+
+fn react_row(
+    row: &mut HistoryRow,
+    account_anchor: &str,
+    token: &str,
+    remove: bool,
+) -> Result<(), &'static str> {
+    if account_anchor.is_empty() {
+        return Err("unknown_sender");
+    }
+    if remove {
+        if let Some(members) = row.reactions.get_mut(token) {
+            members.remove(account_anchor);
+            if members.is_empty() {
+                row.reactions.remove(token);
+            }
+        }
+        return Ok(());
+    }
+    if row.reactions.get(token).is_some_and(|members| members.contains(account_anchor)) {
+        return Ok(());
+    }
+    if row.reactions.values().map(std::collections::BTreeSet::len).sum::<usize>() >= MAX_REACTIONS
+        || !row.reactions.contains_key(token) && row.reactions.len() >= MAX_TOKENS
+    {
+        return Err("reaction_capacity");
+    }
+    row.reactions.entry(token.to_owned()).or_default().insert(account_anchor.to_owned());
+    Ok(())
+}
+
+pub(super) fn reaction_summary(row: &HistoryRow, mine: &str) -> Vec<Value> {
+    row.reactions
+        .iter()
+        .map(|(token, members)| {
+            json!({
+                "token":token,"count":members.len(),"mine":members.contains(mine),
+                "by":members.iter().take(MAX_BY).collect::<Vec<_>>(),
+            })
+        })
+        .collect()
+}
+
+fn mutation_event(
+    group: &[u8; 32],
+    row: &HistoryRow,
+    change: &Change,
+    seq: u64,
+    actor: &str,
+    mine: &str,
+) -> super::events::GroupEvent {
+    match change {
+        Change::Edit { .. } => body_event(
+            "post_edited",
+            group,
+            json!({
+                "post_id":row.post_id,"text":row.body,"revision":row.revision,"edited_at":row.edited_at,"log_seq":seq,
+            }),
+        ),
+        Change::Reaction { token, remove } => body_event(
+            "reaction",
+            group,
+            json!({
+                "post_id":row.post_id,"token":token,"remove":remove,"actor":actor,"log_seq":seq,
+                "reactions":reaction_summary(row, mine),
+            }),
+        ),
+    }
 }
 
 fn reject(parts: &Parts<'_>, group: &GroupRow, seq: u64, reason: &str) -> Result<(), SdkError> {

@@ -233,3 +233,30 @@ pending returns a queued result/refusal; refresh/history gives the eventual stat
 
 CLI: `rf group message edit --account A --group-id G --post-id P --text TEXT
 --expected-revision R`.
+
+### Post reactions
+
+`group.message.react {group_id, post_id, token, remove?}` adds a reaction, or removes
+it when `remove:true`. Validation is shared with DM: exactly one grapheme and at most
+64 UTF-8 bytes. Reactions apply to any sent, non-deleted post. The authenticated
+member's account anchor identifies the actor, so paired devices share one reaction
+per token. Repeated adds and removals have set semantics; every transmitted operation
+spends a post token. Unknown/deleted targets are dropped on receipt and recorded.
+
+There are at most 32 distinct tokens and 256 member-token pairs per post. A new add at
+capacity is refused (`reaction_capacity` locally; `mutation_refused` with that reason
+if a concurrent append consumes the last slot). Removing or repeating an existing
+reaction remains possible at capacity. Deletes clear the set. History post rows
+include `reactions:[{token,count,mine,by:[account_anchor,...]}]`, ordered by token.
+`by` contains at most 32 sorted account anchors; `count` and `mine` use the full set.
+`mine` is the same on all devices of the reacting account.
+
+Success returns `{post_id,state:"reacted",token,remove,reactions,log_seq}`. Group
+events use `{kind:"reaction",group_id,body:{post_id,token,remove,actor,log_seq,reactions}}`
+plus the stream's common `at` field. `actor` is an authenticated account anchor;
+`reactions` is the receiver's current summary. Original post events carry
+`reactions:[]`. Reactions do not advance the text revision or change `edited_at`.
+Old builds ignore reaction frames and display no reactions or synthetic post.
+
+CLI: `rf group message react --account A --group-id G --post-id P --token TOKEN
+[--remove]`.

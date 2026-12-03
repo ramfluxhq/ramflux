@@ -1837,6 +1837,15 @@
       "bridge_allowed": true,
       "capability": "group",
       "key_export": false,
+      "name": "group.message.react",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "group",
+      "key_export": false,
       "name": "group.refresh",
       "secret_input": false,
       "secret_output": true,

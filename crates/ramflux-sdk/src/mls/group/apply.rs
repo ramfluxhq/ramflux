@@ -750,6 +750,7 @@ fn record_application(
             }
             "deleted".clone_into(&mut row.state);
             row.body.clear();
+            row.reactions.clear();
             row.attachments.clear();
             row.send = None;
         }
@@ -774,7 +775,7 @@ fn record_application(
     let Some(frame) = parse_frame(plaintext) else {
         return Ok(());
     };
-    if frame.kind == "edit" {
+    if matches!(frame.kind, "edit" | "reaction") {
         return super::mutation::receive(
             parts,
             group,
@@ -806,6 +807,7 @@ fn note_sent(
     if kind == EnvKind::Tombstone {
         row.state = "deleted".into();
         row.body.clear();
+        row.reactions.clear();
         row.attachments.clear();
         row.send = None;
         super::media::mark_deleted(parts.store, &group.group_id, &id, log_seq)?;
@@ -997,6 +999,7 @@ fn parse_frame(bytes: &[u8]) -> Option<ReceivedFrame<'_>> {
         3 => "attachment",
         4 => "application",
         5 => "edit",
+        6 => "reaction",
         _ => return None,
     };
     let content = dec.var(64 * 1024).ok()?;
@@ -1232,6 +1235,7 @@ fn store_received(
         reply_to: frame.reply_to.clone(),
         revision: 1,
         edited_at: None,
+        reactions: std::collections::BTreeMap::new(),
     };
     if let Some(existing) = rows.iter_mut().find(|row| row.post_id == stored.post_id) {
         *existing = stored;
@@ -1258,6 +1262,7 @@ fn store_received(
             "state": "visible",
             "revision": 1,
             "edited_at": Value::Null,
+            "reactions": [],
         }),
     ));
     Ok(())
@@ -1275,8 +1280,10 @@ fn leaf_author(parts: &Parts<'_>, group: &GroupRow, sender_leaf: u32) -> Value {
     };
     let row = roster.iter().find(|row| row.leaf == Some(sender_leaf));
     let mine = display::our_p(&group.owner_seed);
-    let is_me = row.is_some_and(|row| row.p == mine);
     let anchor = row.map_or("", |row| row.anchor.as_str());
+    let mine_anchor = roster.iter().find(|row| row.p == mine).map_or("", |row| row.anchor.as_str());
+    let is_me =
+        row.is_some_and(|row| row.p == mine) || !mine_anchor.is_empty() && anchor == mine_anchor;
     let self_name = row.and_then(|row| row.self_name.as_deref());
     let resolved = display::resolve_display(None, self_name, is_me);
     json!({

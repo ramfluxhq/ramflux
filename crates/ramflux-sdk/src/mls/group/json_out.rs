@@ -1178,7 +1178,10 @@ fn history_value(
     row: &HistoryRow,
     mine: [u8; 32],
 ) -> Value {
-    let author = author_value(engine, roster, &row.author_p, row.is_me, mine);
+    let mine_anchor =
+        roster.iter().find(|entry| entry.p == mine).map_or("", |entry| entry.anchor.as_str());
+    let is_me = row.is_me || !mine_anchor.is_empty() && row.author_anchor == mine_anchor;
+    let author = author_value(engine, roster, &row.author_p, is_me, mine);
     json!({
         "log_seq": row.log_seq,
         "appended_at": row.appended_at,
@@ -1193,6 +1196,7 @@ fn history_value(
         "send": row.send,
         "revision": row.revision,
         "edited_at": row.edited_at,
+        "reactions": super::mutation::reaction_summary(row, mine_anchor),
     })
 }
 

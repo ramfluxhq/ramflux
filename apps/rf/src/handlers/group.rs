@@ -202,6 +202,11 @@ fn invite_body(action: InviteAction) -> (String, &'static str, Value) {
 
 fn message_body(action: MessageAction) -> (String, &'static str, Value) {
     match action {
+        MessageAction::React(react) => scoped(
+            react.target.group,
+            "group.message.react",
+            json!({"post_id":react.target.post_id,"token":react.token,"remove":react.remove}),
+        ),
         MessageAction::Edit(edit) => scoped(
             edit.target.group,
             "group.message.edit",
