@@ -187,7 +187,7 @@ impl Work {
             && let Some(session) = session()
         {
             let kind = if kind.len() <= 128
-                && kind.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_'))
+                && kind.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
             {
                 kind
             } else {
