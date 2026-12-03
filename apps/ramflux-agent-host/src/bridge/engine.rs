@@ -417,8 +417,10 @@ impl EngineProvider for BridgeEngine {
             bus,
             identity,
             &input,
-            self.sender.as_ref(),
-            self.facts.as_ref().and_then(|(_, _, sequence)| *sequence),
+            attach::SourceContext {
+                sender: self.sender.as_ref(),
+                group_sequence: self.facts.as_ref().and_then(|(_, _, sequence)| *sequence),
+            },
             &id,
             &self.journal()?.files,
         )

@@ -1054,12 +1054,16 @@ async fn sdk_policy(bus: &mut impl AgentBus, conversation: &str) -> Result<Polic
     Ok(Policy { file_bytes, message_bytes, files })
 }
 
+pub(in crate::bridge) struct SourceContext<'a> {
+    pub sender: Option<&'a Value>,
+    pub group_sequence: Option<u64>,
+}
+
 pub(in crate::bridge) async fn admit(
     bus: &mut impl AgentBus,
     identity: &Checkpoint,
     engine_input: &crate::EngineInput<'_>,
-    sender: Option<&Value>,
-    group_sequence: Option<u64>,
+    source: SourceContext<'_>,
     turn: &str,
     queue: &Queue,
 ) -> Result<TurnFiles> {
@@ -1068,8 +1072,8 @@ pub(in crate::bridge) async fn admit(
         group_source::admit(
             bus,
             input,
-            sender.ok_or(Error::Unauthorized)?,
-            group_sequence.ok_or(Error::Unauthorized)?,
+            source.sender.ok_or(Error::Unauthorized)?,
+            source.group_sequence.ok_or(Error::Unauthorized)?,
         )
         .await?
     } else {
