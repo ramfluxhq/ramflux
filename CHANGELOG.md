@@ -15,12 +15,6 @@
 - Remove unused manual acceptance fixtures and the superseded C ABI header helper; retain the process-level refusal test and current header checker.
 - Remove deployment-specific host references from agent setup and pairing documentation; retain forward-secrecy fixture integrity metadata without internal design-history dumps.
 
-## [0.2.10] - 2026-12-03
-
-- Groups run on MLS with sealed sender, avatars, edits, bulk invitations and device removal; a fresh sibling device is handled on join.
-- Node certificate authority files are published atomically.
-- Backup export reports `not_writable` for an unwritable destination.
-
 ## [0.2.9] - 2026-11-25
 
 - Paired devices carry a signed, primary-endorsed message-layer declaration with renewal, so media works on accounts with a paired device.
