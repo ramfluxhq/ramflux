@@ -362,7 +362,7 @@ fn apply_one(
         | EnvKind::Post
         | EnvKind::State
         | EnvKind::Tombstone => {
-            if matches!(header.kind, EnvKind::State | EnvKind::Tombstone) {
+            if matches!(header.kind, EnvKind::State | EnvKind::Tombstone | EnvKind::Post) {
                 super::roster::cache_tree(parts, &group.group_id)?;
             }
             if header.kind == EnvKind::Commit {
@@ -440,6 +440,7 @@ fn apply_own(
         }
         group.applied_seq = entry.seq;
         group.log_seq = group.log_seq.max(entry.seq);
+        super::mutation::apply_own(&projected, group, entry)?;
         note_sent(&projected, group, header.post_id, header.kind, entry.seq, entry.appended_at_ms)?;
         note_head(&pending, group, entry)?;
         pending.put_group_progress(group)?;
@@ -451,6 +452,7 @@ fn apply_own(
             let pending = parts.store.staging();
             let projected = Parts { mls: parts.mls, store: &pending, root: parts.root.clone() };
             pending.clear_outbox(&group.group_id)?;
+            super::mutation::apply_own(&projected, group, entry)?;
             note_sent(
                 &projected,
                 group,
@@ -748,6 +750,7 @@ fn record_application(
             }
             "deleted".clone_into(&mut row.state);
             row.body.clear();
+            row.reactions.clear();
             row.attachments.clear();
             row.send = None;
         }
@@ -769,9 +772,22 @@ fn record_application(
     if header.kind != EnvKind::Post {
         return Ok(());
     }
+    if !accept_post_identity(parts, group, entry, sender_leaf, &b64(&header.post_id))? {
+        return Ok(());
+    }
     let Some(frame) = parse_frame(plaintext) else {
         return Ok(());
     };
+    if matches!(frame.kind, "edit" | "reaction") {
+        return super::mutation::receive(
+            parts,
+            group,
+            entry,
+            frame.kind,
+            frame.content,
+            sender_leaf,
+        );
+    }
     if frame.kind == "application" {
         return apply_profile_post(parts, group, frame.content, sender_leaf);
     }
@@ -791,9 +807,13 @@ fn note_sent(
     let Some(row) = rows.iter_mut().find(|row| row.post_id == id) else {
         return Ok(());
     };
+    if kind == EnvKind::Post && row.log_seq.is_some_and(|sequence| sequence != log_seq) {
+        return super::mutation::reject(parts, group, log_seq, "duplicate_post_id");
+    }
     if kind == EnvKind::Tombstone {
         row.state = "deleted".into();
         row.body.clear();
+        row.reactions.clear();
         row.attachments.clear();
         row.send = None;
         super::media::mark_deleted(parts.store, &group.group_id, &id, log_seq)?;
@@ -984,6 +1004,8 @@ fn parse_frame(bytes: &[u8]) -> Option<ReceivedFrame<'_>> {
         2 => "card",
         3 => "attachment",
         4 => "application",
+        5 => "edit",
+        6 => "reaction",
         _ => return None,
     };
     let content = dec.var(64 * 1024).ok()?;
@@ -1171,6 +1193,33 @@ fn apply_profile_post(
     parts.store.put_roster(&group.group_id, &rows)
 }
 
+fn accept_post_identity(
+    parts: &Parts<'_>,
+    group: &GroupRow,
+    entry: &ramflux_crypto::large_group::LogView,
+    sender_leaf: u32,
+    post_id: &str,
+) -> Result<bool, SdkError> {
+    let rows = parts.store.history(&group.group_id)?;
+    let Some(row) = rows.iter().find(|row| row.post_id == post_id) else {
+        return Ok(true);
+    };
+    if row.log_seq == Some(entry.seq) {
+        return Ok(false);
+    }
+    if row.log_seq.is_none() && row.is_me {
+        let roster = parts.store.roster(&group.group_id)?;
+        if roster
+            .iter()
+            .any(|sender| sender.leaf == Some(sender_leaf) && b64(&sender.p) == row.author_p)
+        {
+            return Ok(true);
+        }
+    }
+    super::mutation::reject(parts, group, entry.seq, "duplicate_post_id")?;
+    Ok(false)
+}
+
 fn store_received(
     parts: &Parts<'_>,
     group: &GroupRow,
@@ -1179,12 +1228,12 @@ fn store_received(
     sender_leaf: u32,
     events: &mut Vec<GroupEvent>,
 ) -> Result<(), SdkError> {
+    let post_id = b64(&entry.envelope.header.post_id);
     let roster = parts.store.roster(&group.group_id)?;
     let author = roster.iter().find(|row| row.leaf == Some(sender_leaf));
     let mine = display::our_p(&group.owner_seed);
     let is_me = author.is_some_and(|row| row.p == mine);
     let author_p = author.map(|row| b64(&row.p)).unwrap_or_default();
-    let post_id = b64(&entry.envelope.header.post_id);
     let (body, attachments) = if frame.kind == "attachment" {
         (String::new(), {
             if !frame.refs.is_empty() {
@@ -1210,12 +1259,16 @@ fn store_received(
         kind: frame.kind.to_owned(),
         body: body.clone(),
         author_p,
+        author_anchor: author.map(|row| row.anchor.clone()).unwrap_or_default(),
         is_me,
         state: "sent".to_owned(),
         send: Some(json!({ "state": "sent" })),
         attachments,
         mentions: frame.mentions.clone(),
         reply_to: frame.reply_to.clone(),
+        revision: 1,
+        edited_at: None,
+        reactions: std::collections::BTreeMap::new(),
     };
     if let Some(existing) = rows.iter_mut().find(|row| row.post_id == stored.post_id) {
         *existing = stored;
@@ -1240,6 +1293,9 @@ fn store_received(
             "reply_to": frame.reply_to,
             "mentions": frame.mentions,
             "state": "visible",
+            "revision": 1,
+            "edited_at": Value::Null,
+            "reactions": [],
         }),
     ));
     Ok(())
@@ -1257,8 +1313,10 @@ fn leaf_author(parts: &Parts<'_>, group: &GroupRow, sender_leaf: u32) -> Value {
     };
     let row = roster.iter().find(|row| row.leaf == Some(sender_leaf));
     let mine = display::our_p(&group.owner_seed);
-    let is_me = row.is_some_and(|row| row.p == mine);
     let anchor = row.map_or("", |row| row.anchor.as_str());
+    let mine_anchor = roster.iter().find(|row| row.p == mine).map_or("", |row| row.anchor.as_str());
+    let is_me =
+        row.is_some_and(|row| row.p == mine) || !mine_anchor.is_empty() && anchor == mine_anchor;
     let self_name = row.and_then(|row| row.self_name.as_deref());
     let resolved = display::resolve_display(None, self_name, is_me);
     json!({

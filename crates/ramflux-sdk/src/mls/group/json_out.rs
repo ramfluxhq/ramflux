@@ -45,7 +45,7 @@ impl GroupEngine<'_> {
         self.events.borrow_mut().drain(..).collect()
     }
 
-    fn push_events(&self, events: Vec<GroupEvent>) {
+    pub(super) fn push_events(&self, events: Vec<GroupEvent>) {
         self.events.borrow_mut().extend(events);
     }
 
@@ -188,6 +188,66 @@ impl GroupEngine<'_> {
         Ok(json!({ "requests": kept, "cursor": next }))
     }
 
+    /// Admin-only list of active bans, served from local state (ban index, roster, history).
+    pub(crate) fn bans_json(
+        &self,
+        group_id: &[u8; 32],
+        cursor: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<Value, SdkError> {
+        let store = self.store_handle()?;
+        let group = super::commit::load_group(&store, group_id)?;
+        super::ownership::require_active(&group)?;
+        admin::require_admin(&group)?;
+        let limit = members::page_limit(limit)?;
+        let listed = super::ban_policy::listing(&store, group_id)?;
+        let start = cursor
+            .filter(|text| !text.is_empty())
+            .and_then(|text| listed.iter().position(|row| row.anchor == text))
+            .map_or(0, |index| index.saturating_add(1));
+        let end = start.saturating_add(limit).min(listed.len());
+        let roster = store.roster(group_id)?;
+        let services = store.services(group_id)?;
+        let mine = display::our_p(&group.owner_seed);
+        let mine_b64 = b64(&mine);
+        let mut rows = Vec::new();
+        for ban in listed.get(start..end).unwrap_or(&[]) {
+            let change = services
+                .iter()
+                .filter(|row| row.log_seq == ban.ban_log_seq && row.kind == "membership")
+                .find_map(|row| {
+                    let found = row.body.get("changes")?.as_array()?.iter().find(|item| {
+                        item.get("change").and_then(Value::as_str) == Some("banned")
+                            && item.get("anchor").and_then(Value::as_str)
+                                == Some(ban.anchor.as_str())
+                    })?;
+                    Some((row.appended_at, found.clone()))
+                });
+            let stored_name =
+                change.as_ref().and_then(|(_, item)| item.get("display")).and_then(Value::as_str);
+            let contact = contact_name(self.client, &ban.anchor);
+            let resolved = resolve_display(contact.as_deref(), stored_name, false);
+            rows.push(json!({
+                "anchor": ban.anchor,
+                "display": resolved.display,
+                "display_source": resolved.display_source,
+                "ai_flag": change
+                    .as_ref()
+                    .and_then(|(_, item)| item.get("ai_flag"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                "banned_at": change.as_ref().map(|(at, _)| *at),
+                "by": author_value(self, &roster, &ban.banned_by_p, ban.banned_by_p == mine_b64, mine),
+            }));
+        }
+        let next = if end < listed.len() {
+            listed.get(end.saturating_sub(1)).map(|row| row.anchor.clone())
+        } else {
+            None
+        };
+        Ok(json!({ "rows": rows, "cursor": next }))
+    }
+
     pub(crate) async fn approve(
         &self,
         group_id: &[u8; 32],
@@ -267,7 +327,7 @@ impl GroupEngine<'_> {
         }
         let accepted = match post_id {
             Some(id) => store
-                .history(group_id)?
+                .visible_history(group_id)?
                 .iter()
                 .find(|row| row.post_id == id && row.is_me)
                 .and_then(|row| row.log_seq),
@@ -647,7 +707,7 @@ impl GroupEngine<'_> {
         if let Some(seq) = super::media::deleted_seq(&store, group_id, post_id)? {
             return Ok(json!({"post_id":post_id,"state":"deleted","log_seq":seq}));
         }
-        let rows = store.history(group_id)?;
+        let rows = store.visible_history(group_id)?;
         match rows.iter().find(|row| row.post_id == post_id) {
             None => return Err(fail("message_not_found", post_id)),
             Some(row) if !row.is_me && !super::commit::load_group(&store, group_id)?.admin => {
@@ -677,7 +737,7 @@ impl GroupEngine<'_> {
         self.media_group_gate(group)?;
         let store = self.store_handle()?;
         let current = super::commit::load_group(&store, group)?;
-        let rows = store.history(group)?;
+        let rows = store.visible_history(group)?;
         match rows.iter().find(|row| row.post_id == post) {
             Some(row) if row.is_me || current.admin => Ok(()),
             Some(_) => Err(fail("not_author", post)),
@@ -971,7 +1031,7 @@ fn warning_rows(raw: &[super::presentation::WarningRow]) -> Vec<Value> {
 fn activity_of(parts: &Parts<'_>, group: &GroupRow) -> Result<u64, SdkError> {
     let hist = parts
         .store
-        .history(&group.group_id)?
+        .visible_history(&group.group_id)?
         .into_iter()
         .filter_map(|row| row.appended_at)
         .max()
@@ -1178,7 +1238,10 @@ fn history_value(
     row: &HistoryRow,
     mine: [u8; 32],
 ) -> Value {
-    let author = author_value(engine, roster, &row.author_p, row.is_me, mine);
+    let mine_anchor =
+        roster.iter().find(|entry| entry.p == mine).map_or("", |entry| entry.anchor.as_str());
+    let is_me = row.is_me || !mine_anchor.is_empty() && row.author_anchor == mine_anchor;
+    let author = author_value(engine, roster, &row.author_p, is_me, mine);
     json!({
         "log_seq": row.log_seq,
         "appended_at": row.appended_at,
@@ -1191,6 +1254,9 @@ fn history_value(
         "attachments": row.attachments.iter().map(attachment_value).collect::<Vec<_>>(),
         "state": history_state(&row.state),
         "send": row.send,
+        "revision": row.revision,
+        "edited_at": row.edited_at,
+        "reactions": super::mutation::reaction_summary(row, mine_anchor),
     })
 }
 
@@ -1243,7 +1309,7 @@ fn last_post(
     group: &GroupRow,
     roster: &[RosterEntry],
 ) -> Result<Option<Value>, SdkError> {
-    let mut rows = engine.store_handle()?.history(&group.group_id)?;
+    let mut rows = engine.store_handle()?.visible_history(&group.group_id)?;
     rows.retain(|row| row.kind == "text" && row.log_seq.is_some());
     rows.sort_by_key(|left| std::cmp::Reverse(left.log_seq));
     let Some(row) = rows.first() else {
@@ -1268,7 +1334,7 @@ pub(super) fn unread_counts(
     let mine = display::our_p(&group.owner_seed);
     let material = join::local_material(engine.client).ok();
     let anchor = material.as_ref().map_or("", |item| item.anchor.as_str());
-    let history = parts.store.history(&group.group_id)?;
+    let history = parts.store.visible_history(&group.group_id)?;
     let mine_posts: Vec<&str> =
         history.iter().filter(|row| row.is_me).map(|row| row.post_id.as_str()).collect();
     let mut unread = 0u64;

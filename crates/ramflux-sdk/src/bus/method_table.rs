@@ -302,6 +302,7 @@ methods! {
         "node.probe",
     ];
     LocalRead(Always) => Actor: [
+        "group.bans.list",
         "group.history",
         "group.info",
         "group.invite.list",
@@ -325,6 +326,8 @@ methods! {
         "group.member.remove",
         "group.member.unban",
         "group.message.delete",
+        "group.message.edit",
+        "group.message.react",
         "group.refresh",
         "group.requests.approve",
         "group.requests.list",

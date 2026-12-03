@@ -28,10 +28,11 @@ Tier is always 1000. `group_id` is 32 bytes, hex or base64url as the rest of the
 | `group.refresh` | `{group_id?}` | `{groups[{group_id, last_log_seq, new_posts}]}` | `host_unreachable`, `not_member` |
 | `group.mark_read` | `{group_id, log_seq}` | `{read_log_seq, unread, unread_mentions}` | `not_member` |
 | `group.message.delete` | `{group_id, post_id}` | `{post_id, state: deleted, log_seq}` or `{post_id, state: queued \| delayed_privacy, params}` | `message_not_found`, `not_author`, `rate_limited` |
-| `group.leave` | `{group_id}` | `{state: left}` | `owner_protected`, `not_member` |
+| `group.leave` | `{group_id}` | `{state: left}` | `owner_must_transfer`, `not_member` |
 | `group.member.remove` | `{group_id, anchor}` | `{state: committed, log_seq}` | `not_admin`, `owner_protected`, `paced`, `rate_limited` |
 | `group.member.ban` | `{group_id, anchor}` | `{state: committed, log_seq}` | `not_admin`, `owner_protected`, `member_not_found`, `too_many_devices{max:100}`, `ban_capacity`, `policy_not_ready`, `group_dissolved` |
 | `group.member.unban` | `{group_id, anchor}` | `{state: applied, log_seq}` or `{state: unchanged}` | `not_admin`, `policy_not_ready`, `group_dissolved` |
+| `group.bans.list` | `{group_id, cursor?, limit?}` | `{rows[{anchor, display, display_source, ai_flag, banned_at, by}], cursor?}` | `not_admin`, `policy_not_ready`, `group_dissolved` |
 | `group.role.set` | `{group_id, anchor, role: admin \| member}` | `{state: committed, log_seq, appended_at}` | `not_admin{required: owner}` for promotion, `not_admin{required: admin}` for demotion, `owner_protected`, `paced` |
 | `group.settings.set` | `{group_id, name?, approval?, push?}` | name/approval: `{state: applied, log_seq}`; push only: `{state: applied}` | `not_admin` (name/approval only), `paced`, `not_member` |
 | `group.catch_up` | `{group_id, skip?: bool}` | `{state: running \| idle, done, total}` or `{state: rejoining}` | `not_member`, `rate_limited` |
@@ -43,7 +44,7 @@ Tier is always 1000. `group_id` is 32 bytes, hex or base64url as the rest of the
 
 `devices` on a member row is `string[]`; the count is the array length. `mentions` is at most 50 anchors; an anchor outside the roster is dropped. `push` is `mentions_replies` (default) | `all` | `none`. Any member may set this device-only preference without a commit. `name` and `approval` require an admin and do commit.
 
-Invite create: any member. A member spends one commit token. An admin or the owner signs on an ident session and spends none. List and revoke show only invites this account created. `uses_left` on a stored invite is null. Records are device-local.
+Invite create: an admin or the owner; any other member gets `not_admin`. It is signed on an ident session and spends no commit token. List and revoke show only invites this account created. `uses_left` on a stored invite is null. Records are device-local.
 
 `group.join` accepts the opaque link or `ramflux://group/join?l=` plus that link percent-encoded. Clients do not parse the opaque part. The prefix is the OS deep link.
 
@@ -78,7 +79,7 @@ Common: `log_seq`, `appended_at`, `kind`.
 | `settings` | `name?, approval?, by` — no `push` |
 | `void` | `voided_log_seq, epoch, by` |
 
-C1 exception: `role_changed` is emitted only as a `group.event` membership event on the ordered account journal, with the full change row and Author `by`. The admin chain has no group-log entry, so this event has no group `log_seq` or `appended_at` and is not stored in `group.history`. Use the account journal's `seq` for ordering, replay, and duplicate suppression. Persisted role-change service rows require a later host admin-log protocol extension.
+`role_changed` is persisted in `group.history` as a `membership` service row with the Admin log entry's `log_seq` and `appended_at`, the change row `{change: role_changed, anchor, display, display_source, ai_flag, is_me, role: admin|member|owner}` and Author `by`, and is also emitted as a `group.event` membership event. An owner transfer is one row with two changes: the previous owner becomes `admin`, the new owner `owner`, and `by` is the previous owner.
 
 A ban removes all current leaves of one verified anchor in a single ordinary MLS commit, with a maximum of100 devices. The committer cannot remove its own leaf; a non-owner administrator must ask another administrator to ban its own anchor. Its authenticated Ban ground produces one `banned` change for that anchor before roster pruning, including on the removed device. The encrypted policy binds retained host receipts to original credential chains; fresh pseudonyms do not bypass admission. A complete policy snapshot is required before admission or sending. Unban revokes every active opaque identifier for the anchor in an ordered admin State entry and produces `unbanned`; it does not add a member or erase history. The host stores only pseudonyms and random identifiers, never the anchor.
 
@@ -141,9 +142,13 @@ A group business refusal keeps `frame.error.code` and uses one body, `{reason_co
 
 `not_member{group_id}` · `not_admin{required: admin|owner}` · `banned{}` · `owner_protected` · `member_not_found` · `too_many_devices{max:100}` · `ban_capacity` · `policy_not_ready` · `tier_unavailable{allowed}` · `group_full{leaf_cap}` · `paced{retry_at}` · `rate_limited{bucket, retry_after_s?}` · `rejoin_needed{reason}` · `too_large{max_bytes}` · `attachment_too_large{max_bytes}` · `too_many_attachments{max}` · `host_unreachable{retry_after_s?}` · `unknown_invite{}` · `request_not_found` · `message_not_found` · `not_author` · `void_not_head{head_log_seq}`. `group.invite.revoke` has no `not_admin`. `paced.retry_at` and `rate_limited.retry_after_s` are omitted when the host reply or the call has no real time. A missing numeric field is omitted rather than sent as 0. `not_admin.required` is `owner` for promotion and `admin` for demotion and the other admin checks. It is not the host status word.
 
-Promotion to `admin` requires the owner. Demotion to `member` still allows an admin. The owner cannot leave, transfer, or dissolve the group (`owner_protected`). A member leaving is not the owner dissolving the group. The GUI disables the owner actions.
+Promotion to `admin` requires the owner. Demotion to `member` still allows an admin. The owner cannot leave the group (`group.leave` returns `owner_must_transfer`); the owner can transfer ownership with `group.owner.transfer` and dissolve the group with `group.dissolve`. `owner_protected` is returned only when an admin action (remove, ban, role change) targets the owner. A member leaving is not the owner dissolving the group.
 
 `contact.trust` fires only when a username resolve sees the same name on a new anchor. Recovery and pairing do not fire it. `contact.verify` still requires the expected CAS. There is no safety-number advanced fallback that drops that input. Native capabilities: `conversation.security` is `conversation`, `contact.trust.accept_change` is `contact`, and `contact.verify` stays `contact.verify.cas`.
+
+`group.bans.list` is admin-only and served from local state only (the encrypted ban index, the roster and the `banned` history rows); it makes no host call. Rows are the active bans, newest first (stable order: ban log sequence descending, then anchor); `cursor` is the anchor of the last row of the page and `limit` is 1..=200 (default 50). An unbanned anchor does not appear. `banned_at` is the `appended_at` of the `banned` membership row at the ban's log sequence; it is `null` when that row is not stored on this device (the row is outside the 30-day service-row retention, below the device's log floor, or this device never applied that entry). `display`, `display_source` and `ai_flag` come from the viewer's contact name, else from that `banned` row; without the row they are `null`, `null` and `false`. `by` is the banning admin in the member shape used by history authors (`anchor, display, display_source, ai_flag, is_me`); if that pseudonym is no longer on the roster it is the same placeholder history uses for an unresolved author (`anchor: ""`, `display: null`).
+
+MLS groups are not in `conversation.directory`, `conversation.list` or `surface.list`. A client builds its chat list by merging `group.list` rows with the direct-message conversation list. Group pushes are content-free wakes (a route hint only, no account, roster or text): on a wake call `group.refresh` and read `last_post.snippet`. `conversation.disappearing.*` and `conversation.mute` do not apply to groups; the per-group device-local control is `group.settings.set{push}`.
 
 ## Group lifecycle integration
 
@@ -210,3 +215,76 @@ This contract does not add a new live Commit/Add validity exception.
 `group.requests.approve` records a durable, idempotent approval for the exact request nonce and hash. It returns `{"state":"pending","log_seq":0}` while admission is queued; `committed` carries the real log sequence only once that commit has been applied on the approving device. Repeating approval does not create another admission. Approved pending requests disappear from `group.requests.list`, which remains the desk of requests awaiting a decision. The approving device receives the existing `group.event` membership change when the batch commits.
 
 Declining an approved request before commit records a durable withdrawal before sending the existing private decline operation. A withdrawn request cannot be approved again or selected locally. If an admission has already won at the host, the immutable joined receipt wins and decline reports `request_decided` with `joined`; it does not remove a member. Otherwise the existing refusal wins and the remaining approved requests can be admitted in another batch. After a request reaches a verified terminal outcome, that exact host-signed receipt durably supersedes its deferred inspection note; no note is posted after terminal. Still-pending notes retain their per-request retry and BanEvidence verification.
+
+### Post edits
+
+`group.message.edit {group_id, post_id, text, expected_revision}` edits a sent text post
+owned by the authenticated member (including their paired devices). Original posts
+have revision 1. `expected_revision` is the revision read from `group.history`;
+success returns `{post_id, state:"edited", revision, edited_at, log_seq}`. Stale bases
+return the same typed `edit_conflict` as DM edits. Deleted, unknown, unsent and
+non-text posts are refused. Text is UTF-8, at most 65,491 bytes (the remainder of the
+64 KiB encrypted post frame). An edit spends one post token.
+
+Edits are ordinary encrypted posts with typed application content. All devices apply
+edits in host-log order, only from the target author and at exactly the next revision.
+Unknown/deleted targets and invalid or unauthorized edits are dropped and recorded;
+there is no pending-target queue. History rows expose `revision` and nullable
+`edited_at` (host append time in milliseconds). The group event stream emits
+`{kind:"post_edited", group_id, body:{post_id,text,revision,edited_at,log_seq}}`.
+Old builds ignore edit frames and keep displaying the original post. No host or
+protobuf change is required. An accepted edit whose ordered projection is still
+pending remains in the durable outbox or reports a retryable refusal; refresh/history
+gives the eventual state. Before submission, privacy holds return a `delayed_privacy`
+error with `{send_after,retryable:true}` details, and catch-up holds return a `queued`
+error with `{detail:"catch_up",retryable:true}` details. These refusals store no
+mutation and spend no post token; retry explicitly after the hold clears. Privacy
+holds are never bypassed. A privacy refusal stores only an eligibility receipt bound
+to this group and the exact encoded mutation digest (including kind, target and
+revision/content), never queued mutation content. The same request retried at or
+after its deadline can claim that receipt once, before taking a post token. A newer
+Roll can extend the common privacy floor; a retry never redraws U or shortens an
+existing deadline, including when the group later drops below 50 leaves. Different
+mutations require independent holds. Each group has at
+most eight live receipts; a ninth returns `queued` with detail
+`privacy_hold_capacity`. Receipts expire ten minutes after their first request
+(lazily purged on access, never renewed by retry) and are cleared on local
+leave/removal. Expired or consumed receipts require a new full hold. Nothing is
+auto-sent from these receipts; callers retry explicitly.
+
+An accepted delete returns success even if immediate
+ordered replay fails: the local read projection hides it using its accepted
+tombstone position, while canonical history still replays earlier edits in order.
+
+CLI: `rf group message edit --account A --group-id G --post-id P --text TEXT
+--expected-revision R`.
+
+### Post reactions
+
+`group.message.react {group_id, post_id, token, remove?}` adds a reaction, or removes
+it when `remove:true`. Validation is shared with DM: exactly one grapheme and at most
+64 UTF-8 bytes. Reactions apply to any sent, non-deleted post. The authenticated
+member's account anchor identifies the actor, so paired devices share one reaction
+per token. Repeated adds and removals have set semantics; every transmitted operation
+spends a post token. A no-op add or remove returns `{post_id,state:"reacted",token,
+remove,changed:false,reactions}` without a log sequence, transmission or token spend.
+The edit refusal rules also apply to reactions. Unknown/deleted targets are dropped
+on receipt and recorded.
+
+There are at most 32 distinct tokens and 256 member-token pairs per post. A new add at
+capacity is refused (`reaction_capacity` locally; `mutation_refused` with that reason
+if a concurrent append consumes the last slot). Removing or repeating an existing
+reaction remains possible at capacity. Deletes clear the set. History post rows
+include `reactions:[{token,count,mine,by:[account_anchor,...]}]`, ordered by token.
+`by` contains at most 32 sorted account anchors; `count` and `mine` use the full set.
+`mine` is the same on all devices of the reacting account.
+
+Success returns `{post_id,state:"reacted",token,remove,reactions,log_seq}`. Group
+events use `{kind:"reaction",group_id,body:{post_id,token,remove,actor,log_seq,reactions}}`
+plus the stream's common `at` field. `actor` is an authenticated account anchor;
+`reactions` is the receiver's current summary. Original post events carry
+`reactions:[]`. Reactions do not advance the text revision or change `edited_at`.
+Old builds ignore reaction frames and display no reactions or synthetic post.
+
+CLI: `rf group message react --account A --group-id G --post-id P --token TOKEN
+[--remove]`.

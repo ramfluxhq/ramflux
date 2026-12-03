@@ -21,6 +21,8 @@ pub enum PrxError {
         revision: Option<ConfigRevision>,
         /// Set on `409 incarnation_mismatch`.
         current_incarnation: Option<String>,
+        /// Bounded, untrusted display text from the coded response; never used for decisions.
+        detail: Option<Box<ApiDetail>>,
     },
     /// The answer does not match the documented contract. Fail closed.
     #[error("PRX response violates the contract: {reason}")]
@@ -67,6 +69,29 @@ pub enum PrxError {
     /// `referrers` are PRX names, sorted as PRX sent them.
     #[error("PRX refused the purge because other agents still name this parent")]
     AgentReferenced { referrers: Vec<String> },
+}
+
+/// Untrusted display text from an engine refusal. Never use it for retries or authorization.
+/// Each string is at most 256 UTF-8 bytes and contains no control characters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiDetail {
+    /// The engine's explanation, without the request body or response extensions.
+    pub message: String,
+    /// Only the field explicitly named by the engine, never inferred from the message.
+    pub field: Option<String>,
+}
+
+const DISPLAY_TEXT_MAX_BYTES: usize = 256;
+
+fn display_text(text: &str) -> String {
+    let mut display = String::new();
+    for character in text.chars().filter(|character| !character.is_control()) {
+        if display.len() + character.len_utf8() > DISPLAY_TEXT_MAX_BYTES {
+            break;
+        }
+        display.push(character);
+    }
+    display
 }
 
 /// Why the PRX turn runtime is not ready. `Unknown` keeps a reason this client does not know yet.
@@ -217,6 +242,7 @@ pub(crate) fn local_refusal(code: ApiCode) -> PrxError {
         current_revision: None,
         revision: None,
         current_incarnation: None,
+        detail: None,
     }
 }
 
@@ -246,9 +272,10 @@ where
 #[derive(Deserialize)]
 struct CodedBody {
     code: String,
-    // Present by contract; never parsed for meaning.
-    #[serde(rename = "message")]
-    _message: String,
+    // Present by contract; display text only, never parsed for meaning.
+    message: String,
+    #[serde(default)]
+    field: Value,
     #[serde(default, deserialize_with = "present")]
     current_revision: Option<ConfigRevision>,
     #[serde(default, deserialize_with = "present")]
@@ -309,6 +336,10 @@ pub(crate) fn decode_api_error(status: u16, body: &[u8]) -> PrxError {
             current_revision: top.error.current_revision,
             revision: top.error.revision,
             current_incarnation: top.error.current_incarnation,
+            detail: Some(Box::new(ApiDetail {
+                message: display_text(&top.error.message),
+                field: top.error.field.as_str().map(display_text),
+            })),
         },
         Err(error) => error,
     }
@@ -420,6 +451,7 @@ mod tests {
                 ),
                 revision: None,
                 current_incarnation: None,
+                detail: Some(Box::new(ApiDetail { message: "stale".to_owned(), field: None })),
             }
         );
     }
@@ -534,6 +566,10 @@ mod tests {
                 current_revision: None,
                 revision: None,
                 current_incarnation: None,
+                detail: Some(Box::new(ApiDetail {
+                    message: "code: auth_failed, revision_conflict".to_owned(),
+                    field: None,
+                })),
             }
         );
     }
