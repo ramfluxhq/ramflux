@@ -50,7 +50,14 @@ pub(crate) async fn handle(socket: PathBuf, command: GroupCommand) -> Result<(),
         frame.operation_id = Some(operation);
         bus.request_frame_structured(frame).await
     } else {
-        bus.request(Some(account), "group", method, body).await
+        bus.request_frame_structured(LocalBusFrame::request(
+            "rf-group-read",
+            Some(account),
+            "group",
+            method,
+            body,
+        ))
+        .await
     };
     let mut response = response.inspect_err(explain_refusal)?;
     if let Some(guidance) = outcome_guidance(method, &response)
