@@ -11,7 +11,7 @@ use std::sync::{
 };
 use std::time::Instant;
 
-const LIMIT: u64 = 16_384;
+const LIMIT: u64 = 65_536;
 static EVENTS: AtomicU64 = AtomicU64::new(0);
 static ATTEMPT: AtomicU64 = AtomicU64::new(0);
 
@@ -169,10 +169,16 @@ pub(crate) struct Work {
 }
 impl Work {
     pub(crate) fn start(kind: &str, queued: Option<tokio::time::Instant>) -> Self {
+        Self::begin(kind, queued, None)
+    }
+    pub(crate) fn from_queue(queued: Queued) -> Self {
+        Self::begin(queued.kind, Some(queued.at), Some(queued.attempt))
+    }
+    fn begin(kind: &str, queued: Option<tokio::time::Instant>, attempt: Option<u64>) -> Self {
         let start = enabled().then(Instant::now);
         let timing = Wait {
             stage: "account_work",
-            attempt: if start.is_some() { ATTEMPT.fetch_add(1, Ordering::Relaxed) } else { 0 },
+            attempt: attempt.unwrap_or_else(|| if start.is_some() { ATTEMPT.fetch_add(1, Ordering::Relaxed) } else { 0 }),
             start,
         };
         if start.is_some()
@@ -207,5 +213,21 @@ impl Work {
             );
         }
         Self { _timing: timing }
+    }
+}
+
+
+pub(crate) struct Queued {
+    at: tokio::time::Instant,
+    attempt: u64,
+    kind: &'static str,
+}
+impl Queued {
+    pub(crate) fn new(kind: &'static str) -> Option<Self> {
+        let session = session()?;
+        let value = Self { at: tokio::time::Instant::now(), attempt: ATTEMPT.fetch_add(1, Ordering::Relaxed), kind };
+        session.record("I", "voice.signal", "account_work",
+            json!({"kind":"voice_signal","stage":"account_work","variant":"queued","method":kind,"attempt":value.attempt}),None);
+        Some(value)
     }
 }

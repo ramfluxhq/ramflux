@@ -22,8 +22,8 @@ fn runtime(
     let (_, preempt) = watch::channel(0);
     let (_, shutdown) = watch::channel(false);
     let (events, batches) = mpsc::channel(8);
-    let (connection_sender, connection_work) = mpsc::channel(2);
-    let (head_completion_sender, head_rx) = mpsc::channel(1);
+    let (connection_sender, connection_work) = crate::bus::connection_manager::WorkSender::channel(2);
+    let (head_completion_sender, head_rx) = crate::bus::connection_manager::WorkSender::channel(1);
     (
         AccountRuntime {
             attachment_sends:

@@ -11,7 +11,7 @@ use std::{
     sync::{Arc, Weak},
     time::{Duration, Instant},
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{oneshot};
 
 pub(crate) mod inbound;
 
@@ -476,7 +476,7 @@ pub(crate) fn apply_work(account: &mut LocalBusAccountState, work: Work) -> Resu
 #[cfg(test)]
 pub(crate) async fn pass(
     context: SessionContext,
-    writer: mpsc::Sender<AccountWork>,
+    writer: crate::bus::connection_manager::WorkSender,
 ) -> Result<(), SdkError> {
     if *context.cancel.borrow() {
         return Ok(());
@@ -508,8 +508,8 @@ async fn fetch_unless_preempted(
 
 async fn fetch_pass(
     context: &SessionContext,
-    writer: &mpsc::Sender<AccountWork>,
-    completion: &mpsc::Sender<AccountWork>,
+    writer: &crate::bus::connection_manager::WorkSender,
+    completion: &crate::bus::connection_manager::WorkSender,
     periodic: bool,
     attempted: &mut BTreeSet<String>,
     retry_budget: &mut usize,
@@ -613,7 +613,7 @@ fn foreign_fetch_status(
     Ok(())
 }
 
-async fn send(writer: &mpsc::Sender<AccountWork>, work: Work) -> Result<(), SdkError> {
+async fn send(writer: &crate::bus::connection_manager::WorkSender, work: Work) -> Result<(), SdkError> {
     writer
         .send(AccountWork::Directory(Box::new(super::directory::DirectoryWork::HeadRefresh(work))))
         .await
@@ -626,16 +626,16 @@ fn stopped() -> SdkError {
 /// The registered session child refreshes on connect, demand and the half-bound timer.
 pub(crate) async fn run(
     context: SessionContext,
-    writer: mpsc::Sender<AccountWork>,
-    completion: mpsc::Sender<AccountWork>,
+    writer: crate::bus::connection_manager::WorkSender,
+    completion: crate::bus::connection_manager::WorkSender,
 ) {
     run_with_triggers(context, writer, completion, true, true).await;
 }
 
 async fn cycle(
     context: &SessionContext,
-    writer: &mpsc::Sender<AccountWork>,
-    completion: &mpsc::Sender<AccountWork>,
+    writer: &crate::bus::connection_manager::WorkSender,
+    completion: &crate::bus::connection_manager::WorkSender,
     periodic: bool,
 ) -> Result<(), SdkError> {
     let mut attempted = BTreeSet::new();
@@ -668,8 +668,8 @@ fn advance_sweep(next: &mut tokio::time::Instant, now: tokio::time::Instant) -> 
 
 async fn run_with_triggers(
     context: SessionContext,
-    writer: mpsc::Sender<AccountWork>,
-    completion: mpsc::Sender<AccountWork>,
+    writer: crate::bus::connection_manager::WorkSender,
+    completion: crate::bus::connection_manager::WorkSender,
     connect: bool,
     periodic: bool,
 ) {
@@ -715,8 +715,8 @@ async fn run_with_triggers(
 #[cfg(test)]
 pub(crate) async fn run_without_timer(
     context: SessionContext,
-    writer: mpsc::Sender<AccountWork>,
-    completion: mpsc::Sender<AccountWork>,
+    writer: crate::bus::connection_manager::WorkSender,
+    completion: crate::bus::connection_manager::WorkSender,
 ) {
     run_with_triggers(context, writer, completion, true, false).await;
 }

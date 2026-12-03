@@ -15,7 +15,7 @@ use crate::client::{
 use crate::prelude::{LocalBusAccountState, now_unix_timestamp};
 use crate::{SdkDeviceManifestResponse, SdkError};
 use ramflux_protocol::Envelope;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{oneshot};
 use zeroize::Zeroize;
 
 pub(crate) struct Plan {
@@ -74,7 +74,7 @@ impl OwnCopyWork {
         }
     }
 }
-pub(crate) async fn run(context: SessionContext, writer: mpsc::Sender<AccountWork>) {
+pub(crate) async fn run(context: SessionContext, writer: crate::bus::connection_manager::WorkSender) {
     let mut cancel = context.cancel.clone();
     loop {
         let result = tokio::select! {biased; _=cancel.changed()=>break, result=pass(&context,&writer)=>result};
@@ -93,7 +93,7 @@ pub(crate) async fn run(context: SessionContext, writer: mpsc::Sender<AccountWor
 }
 async fn pass(
     context: &SessionContext,
-    writer: &mpsc::Sender<AccountWork>,
+    writer: &crate::bus::connection_manager::WorkSender,
 ) -> Result<bool, SdkError> {
     let generation = context.generation;
     let (reply, response) = oneshot::channel();
@@ -103,7 +103,7 @@ async fn pass(
 }
 async fn deliver_plan(
     context: &SessionContext,
-    writer: &mpsc::Sender<AccountWork>,
+    writer: &crate::bus::connection_manager::WorkSender,
     mut plan: Plan,
 ) -> Result<bool, SdkError> {
     let generation = context.generation;
@@ -182,7 +182,7 @@ async fn deliver_plan(
     response.await.map_err(|_| stopped())??;
     Ok(true)
 }
-async fn send(writer: &mpsc::Sender<AccountWork>, work: OwnCopyWork) -> Result<(), SdkError> {
+async fn send(writer: &crate::bus::connection_manager::WorkSender, work: OwnCopyWork) -> Result<(), SdkError> {
     writer.send(AccountWork::OwnCopy(Box::new(work))).await.map_err(|_| stopped())
 }
 fn stopped() -> SdkError {
@@ -528,7 +528,7 @@ pub(crate) async fn drive_once(account: &mut LocalBusAccountState) -> Result<boo
     };
     let client = account.session_client().await?;
     account.apply_session_metadata(client);
-    let (writer, mut work) = mpsc::channel(2);
+    let (writer, mut work) = crate::bus::connection_manager::WorkSender::channel(2);
     let context = account
         .connection
         .as_ref()

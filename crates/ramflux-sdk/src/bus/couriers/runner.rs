@@ -5,20 +5,19 @@
 
 use super::writer::Writer;
 use crate::SdkError;
-use crate::bus::connection_manager::{AccountWork, SessionContext};
+use crate::bus::connection_manager::{SessionContext};
 use std::{future::Future, time::Duration};
-use tokio::sync::mpsc;
 
 pub(crate) async fn run<F, R>(
     context: SessionContext,
-    sender: mpsc::Sender<AccountWork>,
+    sender: crate::bus::connection_manager::WorkSender,
     name: &'static str,
     pass: F,
 ) where
     F: Fn(SessionContext, Writer) -> R,
     R: Future<Output = Result<bool, SdkError>>,
 {
-    let writer = Writer::new(sender, context.generation);
+    let writer = Writer::new(sender.named(name), context.generation);
     let mut cancel = context.cancel.clone();
     loop {
         let outcome = tokio::select! {biased;_=cancel.changed()=>break,result=pass(context.clone(),writer.clone())=>result};

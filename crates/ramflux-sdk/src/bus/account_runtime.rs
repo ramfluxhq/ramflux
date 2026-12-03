@@ -92,8 +92,8 @@ struct AccountRuntime {
     networking_expiry_warned: bool,
     networking_observation_warned: bool,
     transfers: uploads::Transfers,
-    connection_sender: mpsc::Sender<super::connection_manager::AccountWork>,
-    head_completion_sender: mpsc::Sender<super::connection_manager::AccountWork>,
+    connection_sender: crate::bus::connection_manager::WorkSender,
+    head_completion_sender: crate::bus::connection_manager::WorkSender,
     connection_work: mpsc::Receiver<super::connection_manager::AccountWork>,
     /// Demanded head-refresh Apply. The runtime retains the sender.
     head_rx: mpsc::Receiver<super::connection_manager::AccountWork>,
@@ -170,8 +170,8 @@ pub(super) async fn run_async(bootstrap: Bootstrap) -> Result<(), SdkError> {
         attended_accounts: BTreeSet::new(),
         subscribers: BTreeMap::new(),
     };
-    let (connection_sender, connection_work) = mpsc::channel(CONNECTION_WORK_QUEUE);
-    let (head_completion_sender, head_rx) = mpsc::channel(HEAD_COMPLETION_QUEUE);
+    let (connection_sender, connection_work) = crate::bus::connection_manager::WorkSender::channel(CONNECTION_WORK_QUEUE);
+    let (head_completion_sender, head_rx) = crate::bus::connection_manager::WorkSender::channel(HEAD_COMPLETION_QUEUE);
     let mut account = AccountRuntime {
         timeouts,
         id: account_id,
