@@ -85,6 +85,13 @@ impl VideoCrypto {
         self.generations.retain(|generation| generation.until.is_none_or(|until| now < until));
     }
 
+    pub(crate) fn retire_leaves(&mut self, leaves: &[u32]) {
+        for generation in &mut self.generations {
+            generation.keys.retain(|key| !leaves.contains(&key.leaf));
+        }
+        self.generations.retain(|generation| !generation.keys.is_empty());
+    }
+
     pub(crate) fn needs_update(&self) -> bool {
         self.sender.counter.current() >= COUNTERS - 1 || self.sender.counter.is_exhausted()
     }
@@ -111,9 +118,6 @@ impl VideoCrypto {
         let escaped = wire.get(boundary..).ok_or_else(profile::reject)?;
         let encrypted = profile::unescape(prefix, escaped)?;
         let frame = EncryptedFrameView::try_with_meta_data(&*encrypted, prefix)?;
-        if frame.header().counter() >= COUNTERS {
-            return Err(profile::reject());
-        }
         let kid = frame.header().key_id();
         let Some(index) = self
             .generations
@@ -122,6 +126,10 @@ impl VideoCrypto {
         else {
             return Ok(None);
         };
+        // Unknown keys drop/count only, even if their unauthenticated CTR is out of range.
+        if frame.header().counter() >= COUNTERS {
+            return Err(profile::reject());
+        }
         let generation = self.generations.get_mut(index).ok_or_else(profile::reject)?;
         let full_epoch = generation.epoch;
         let receiver =

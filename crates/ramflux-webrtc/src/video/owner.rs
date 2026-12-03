@@ -266,6 +266,26 @@ impl VideoFoundation {
         Ok(())
     }
 
+    /// Erases departed identities before the commit hook installs the new epoch.
+    /// The shared SDK owner resolves identities to their OLD leaves, including leaf reuse.
+    /// # Errors
+    /// More than 32 leaves, or a poisoned owner lock.
+    pub fn retire_leaves(&self, leaves: &[u32]) -> Result<(), Error> {
+        if leaves.len() > 32 {
+            return Err(profile::reject());
+        }
+        if leaves.is_empty() {
+            return Ok(());
+        }
+        let mut guard = self.shared.lock().map_err(|_| profile::reject())?;
+        let state = &mut guard.video;
+        if let Some(crypto) = state.crypto.as_mut() {
+            crypto.retire_leaves(leaves);
+        }
+        state.loss();
+        Ok(())
+    }
+
     /// Target-specific sequence-slot cost even while the builder is unallocated.
     #[must_use]
     pub const fn fixed_slot_bytes() -> usize {

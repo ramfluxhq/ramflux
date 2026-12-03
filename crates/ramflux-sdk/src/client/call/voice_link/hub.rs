@@ -373,6 +373,12 @@ impl VoiceHub {
             return Err(invalid("voice startup no longer pending"));
         };
         if let Some(material) = pending.take() {
+            // No video track was published with the initial setup material. Do not
+            // carry its receive keys into a newer roster that arrived during startup.
+            transport
+                .video_foundation()
+                .retire_leaves(&startup.material.member_leaves)
+                .map_err(super::map_error)?;
             transport.install_material(&material).map_err(super::map_error)?;
             session.bumps = session.bumps.saturating_add(1);
         } else if session.epoch != startup.material.epoch {
@@ -440,9 +446,21 @@ impl VoiceHub {
         let session =
             guard.sessions.get_mut(call_id).ok_or_else(|| invalid("voice session retired"))?;
         let material = material_of(keying);
+        let next_members = Self::member_ids(keying);
+        let retired: Vec<_> = session
+            .members
+            .iter()
+            .filter_map(|(root, device, leaf)| {
+                (!next_members.iter().any(|(next_root, next_device, next_leaf)| {
+                    root == next_root && device == next_device && leaf == next_leaf
+                }))
+                .then_some(*leaf)
+            })
+            .collect();
         match &mut session.state {
             State::Starting { pending } => *pending = Some(material),
             State::Active(transport) => {
+                transport.video_foundation().retire_leaves(&retired).map_err(super::map_error)?;
                 transport.install_material(&material).map_err(super::map_error)?;
                 session.bumps = session.bumps.saturating_add(1);
             }
@@ -455,7 +473,7 @@ impl VoiceHub {
             session.base_key_b3 = key_state::digest(keying);
         }
         session.epoch = keying.epoch;
-        session.members = Self::member_ids(keying);
+        session.members = next_members;
         Ok(())
     }
 
