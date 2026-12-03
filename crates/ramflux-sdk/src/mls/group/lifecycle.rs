@@ -12,6 +12,18 @@ use crate::bus::connection_manager::AccountWork;
 use crate::bus::state::LocalBusAccountState;
 use crate::{RamfluxClient, SdkError};
 
+const READ_DUE: &str = "rf/lg/read-due";
+/// A failed read is retried at most this many times, one per `READ_RETRY_MS`; after that the group
+/// is left to the sweep.
+const READ_TRIES: u32 = 3;
+const READ_RETRY_MS: u64 = 30_000;
+
+/// Retry marker of a group whose notified read failed with a retryable error.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy)]
+struct ReadDue {
+    tries: u32,
+    next_at: u64,
+}
 pub(super) const DEVICE_JOBS: &str = "rf/lg/device-jobs";
 const POLL_SECONDS: u64 = 10;
 pub(super) const PENDING_POLL_MS: u64 = POLL_SECONDS * 1000;
@@ -143,7 +155,9 @@ async fn background(
     mut cancel: watch::Receiver<bool>,
     sender: mpsc::Sender<AccountWork>,
 ) {
-    let mut foreground = false;
+    // The first turn after start or unlock reads every group once, so notices missed while the
+    // account was suspended are recovered and the group sockets are subscribed again.
+    let mut foreground = true;
     let mut notices = Vec::new();
     loop {
         let buffered = tokio::select! { biased; _ = cancel.changed() => break, result = session::notices(&root, &account) => result };
@@ -175,12 +189,18 @@ pub(crate) async fn poll_account(
     notices: Vec<[u8; 32]>,
     foreground: bool,
 ) -> Result<(), SdkError> {
+    Box::pin(super::pacing::background(poll_background(account, notices, foreground))).await
+}
+
+async fn poll_background(
+    account: &mut LocalBusAccountState,
+    notices: Vec<[u8; 32]>,
+    foreground: bool,
+) -> Result<(), SdkError> {
     if let Err(error) = super::revocation::require_not_revoked(&account.client) {
-        session::close(
-            &join::data_root(&account.client)?,
-            &account.client.account_db()?.local_account_id,
-        )
-        .await;
+        let db = account.client.account_db()?;
+        session::close(&join::data_root(&account.client)?, &db.local_account_id).await;
+        session::forget_all_grants(&Store::with_owner(db.mls_kv(), db.local_account_id.clone()))?;
         return Err(error);
     }
     let mut slot = None;
@@ -319,11 +339,14 @@ impl GroupEngine<'_> {
     ) -> Result<(), SdkError> {
         let store = self.store_handle()?;
         let caught_up_before = caught_up_groups(&store)?;
-        ids.extend(super::revocation::scan(self.client, &store, now_ms)?);
+        let scanned = super::revocation::scan(self.client, &store, now_ms)?;
+        ids.extend(scanned.iter().copied());
         self.poll_welcomes(&store, &mut ids, now_ms).await?;
-        // Poll open groups for log growth, including ordinary role entries.
-        let opened =
-            session::held_groups(&join::data_root(self.client)?, store.session_owner()?).await;
+        // A turn reads only groups that were notified, are behind, have local work waiting, or
+        // belong to the current sweep slice (`sweep.rs`). It never reads every held group.
+        let mut maintain: Vec<[u8; 32]> = scanned;
+        let mut active = Vec::new();
+        let mut due = Vec::new();
         for id in store.index_ids()? {
             let Some(group) = store.group(&id)? else { continue };
             if group.removed {
@@ -337,22 +360,71 @@ impl GroupEngine<'_> {
             if !group.member || group.removed || group.dissolved_seq.is_some() {
                 continue;
             }
-            if foreground || group.applied_seq < group.log_seq || opened.contains(&id) {
+            active.push(id);
+            if store.read::<ReadDue>(READ_DUE, &id)?.is_some_and(|mark| now_ms >= mark.next_at) {
+                due.push(id);
+            }
+            let work = local_work(&store, &id, now_ms)? || due.last() == Some(&id);
+            if work {
+                maintain.push(id);
+            }
+            if work || group.applied_seq < group.log_seq {
                 ids.push(id);
             }
         }
+        active.sort_unstable();
+        let root = join::data_root(self.client)?;
+        let now = std::time::Instant::now();
+        let mut full = Vec::new();
+        if foreground {
+            full = super::sweep::full_read(&root, store.session_owner()?, &active, now);
+        }
+        // A full read only reads; maintenance (status, election, admission) stays on the slice.
+        let slice = if full.is_empty() {
+            super::sweep::next_slice(&root, store.session_owner()?, &active, now)
+        } else {
+            full.iter().copied().take(super::sweep::slice_len(active.len())).collect()
+        };
+        ids.extend(full.iter().copied());
+        ids.extend(slice.iter().copied());
+        due.sort_unstable();
+        maintain.extend(slice.iter().copied());
+        maintain.sort_unstable();
+        maintain.dedup();
         ids.sort_unstable();
         ids.dedup();
         tracing::debug!(
             foreground,
             ids = ids.len(),
-            opened = opened.len(),
+            swept = slice.len(),
             caught_up = caught_up_before.len(),
             "group poll turn"
         );
+        self.apply_ids(&store, ids.clone(), &due, now_ms).await?;
+        self.poll_request_desks(&store, &ids, now_ms).await?;
+        let caught_up_before: Vec<_> = caught_up_before
+            .into_iter()
+            .filter(|(id, _)| maintain.binary_search(id).is_ok())
+            .collect();
+        Box::pin(self.maintain_groups(&store, caught_up_before, now_ms)).await
+    }
+
+    /// Replays every group read this turn; a read refused by the gateway backoff stays due.
+    async fn apply_ids(
+        &self,
+        store: &Store,
+        ids: Vec<[u8; 32]>,
+        due: &[[u8; 32]],
+        now_ms: u64,
+    ) -> Result<(), SdkError> {
         for id in ids {
             match self.apply(&id, now_ms).await {
-                Ok(events) => self.events.borrow_mut().extend(events),
+                Ok(events) => {
+                    if due.binary_search(&id).is_ok() {
+                        store.remove(READ_DUE, &id)?;
+                    }
+                    self.events.borrow_mut().extend(events);
+                }
                 Err(SdkError::Mls { code: "pruned", .. }) => {
                     match self.rejoin(&id, now_ms).await? {
                         JoinOutcome::Pending { .. } => {
@@ -372,28 +444,50 @@ impl GroupEngine<'_> {
                     }
                 }
                 Err(error) => {
+                    // A retryable failure (gateway backoff, unreachable host) keeps the group due:
+                    // one retry per 30 s, three at most, then the sweep reaches it. A terminal error
+                    // (not a member, removed, dissolved, unsupported) clears the marker.
+                    let retryable = super::pacing::is_gateway_refusal(&error)
+                        || super::session::is_host_unreachable(&error);
+                    let tries = store.read::<ReadDue>(READ_DUE, &id)?.map_or(0, |mark| mark.tries);
+                    if retryable && tries.saturating_add(1) < READ_TRIES {
+                        let mark = ReadDue {
+                            tries: tries.saturating_add(1),
+                            next_at: now_ms.saturating_add(READ_RETRY_MS),
+                        };
+                        store.write(READ_DUE, &id, &mark)?;
+                    } else {
+                        store.remove(READ_DUE, &id)?;
+                    }
                     tracing::debug!(group_id = %host::b64(&id), %error, "group replay deferred");
                 }
             }
         }
-        for id in store.index_ids()? {
-            let Some(group) = store.group(&id)? else { continue };
+        Ok(())
+    }
+
+    /// Refreshes the pending-join desk of every group read this turn (10 s guard per group).
+    async fn poll_request_desks(
+        &self,
+        store: &Store,
+        ids: &[[u8; 32]],
+        now_ms: u64,
+    ) -> Result<(), SdkError> {
+        for id in ids {
+            let Some(group) = store.group(id)? else { continue };
             if !group.member || group.removed || group.dissolved_seq.is_some() {
                 continue;
             }
-            let parts = Parts {
-                mls: self.runtime.mls(),
-                store: &store,
-                root: join::data_root(self.client)?,
-            };
+            let parts =
+                Parts { mls: self.runtime.mls(), store, root: join::data_root(self.client)? };
             if let Err(error) = self.poll_requests(&parts, &group, now_ms).await {
-                let mut view = store.view(&id)?;
+                let mut view = store.view(id)?;
                 view.pending = None;
-                store.put_view(&id, &view)?;
+                store.put_view(id, &view)?;
                 tracing::debug!(%error, "group request snapshot deferred");
             }
         }
-        Box::pin(self.maintain_groups(&store, caught_up_before, now_ms)).await
+        Ok(())
     }
 
     async fn maintain_groups(
@@ -406,8 +500,10 @@ impl GroupEngine<'_> {
         // but only on groups whose replay cursor was already at the head before this turn.
         // A client that keeps issuing group commands makes every turn a foreground turn, so
         // gating on `!foreground` would starve admission while the UI is in use.
+        session::close_departed(&join::data_root(self.client)?, store).await?;
         self.maintain_caught_up(store, caught_up_before, now_ms).await?;
         super::leave::poll(self, store, now_ms).await?;
+        session::close_departed(&join::data_root(self.client)?, store).await?;
         Ok(())
     }
     async fn maintain_caught_up(
@@ -445,6 +541,21 @@ impl GroupEngine<'_> {
         }
         Ok(())
     }
+}
+
+/// Work this device owes the host for a group: a retained submission, a queued or delayed post,
+/// a leave or admission in flight, or a snapshot due. Such a group is read and maintained on every
+/// turn (its operations stay behind the gateway backoff), not only when the sweep reaches it.
+fn local_work(store: &Store, id: &[u8; 32], now_ms: u64) -> Result<bool, SdkError> {
+    Ok(store.outbox(id)?.is_some()
+        || super::leave::pending(store, id)?
+        || super::admit::work_pending(store, id)?
+        || store.read::<bool>("rf/lg/snapshot-due", id)?.unwrap_or(false)
+        || super::post::queued_due(store, id, now_ms)?
+        || super::election::hot(store, id)?
+        || store
+            .read::<Vec<[u8; 32]>>("rf/lg/leaves", id)?
+            .is_some_and(|leaves| !leaves.is_empty()))
 }
 
 fn caught_up_groups(store: &Store) -> Result<Vec<([u8; 32], u64)>, SdkError> {

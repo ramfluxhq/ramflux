@@ -179,6 +179,11 @@ pub(super) fn accepted(
     Ok(())
 }
 
+/// A prepared admission waits for this device's next maintenance turn.
+pub(super) fn work_pending(store: &Store, group_id: &[u8; 32]) -> Result<bool, SdkError> {
+    Ok(store.read::<Work>(WORK, group_id)?.is_some())
+}
+
 /// Resume exact persisted bytes. Ordered replay alone merges/finalizes the accepted Commit.
 pub(super) async fn resume(
     client: &crate::RamfluxClient,

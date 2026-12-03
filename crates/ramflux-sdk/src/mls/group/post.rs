@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use super::commit::{self, require_member};
 use super::host::{b64, b64_fixed, fail, put_var, random_bytes};
-use super::store::{GroupFileRef, GroupRow, HistoryRow, PrivacyU};
+use super::store::{GroupFileRef, GroupRow, HistoryRow, PrivacyU, Store};
 use super::tokens::take;
 use super::{Parts, SendState};
 use crate::SdkError;
@@ -72,11 +72,18 @@ pub(crate) async fn delete_post(
     if !row.is_me && !group.admin {
         return Err(fail("not_author", post_id));
     }
+    let id = b64_fixed::<16>(post_id)?;
     if row.log_seq.is_none() {
+        // An unsent message that is deleted must not be resubmitted from the outbox.
+        if let Some(out) = parts.store.outbox(group_id)?
+            && ramflux_crypto::large_group::Envelope::decode(&out.bytes)
+                .is_ok_and(|envelope| envelope.header.post_id == id)
+        {
+            parts.store.clear_outbox(group_id)?;
+        }
         mark_deleted(parts, group_id, post_id, 0)?;
         return Ok(SendState::Sent { log_seq: 0 });
     }
-    let id = b64_fixed::<16>(post_id)?;
     let plain = commit::padded(Vec::new())?;
     let mut secrets =
         take(parts.store, &group, &parts.root, TokenBucket::Post, 1, now_ms, &group.owner_seed)
@@ -107,12 +114,74 @@ pub(crate) async fn delete_post(
     }
 }
 
+const QUEUE_MARK: &str = "rf/lg/queue-mark";
+/// A group whose queued row could not be sent this many turns in a row stops being hot.
+const QUEUE_TRIES: u32 = 6;
+const QUEUE_COOL_MS: u64 = 5 * 60 * 1000;
+
+/// O(1) marker of a group with a queued or delayed row: when it is due and how many maintenance
+/// passes left a due row unsent. Read by the poll instead of decoding the history.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy)]
+struct QueueMark {
+    due_at: u64,
+    tries: u32,
+}
+
+fn row_due_at(row: &HistoryRow) -> Option<u64> {
+    let send = row.send.as_ref()?;
+    match send.get("state").and_then(Value::as_str) {
+        Some("queued") => Some(0),
+        Some("delayed_privacy") => send.get("send_after").and_then(Value::as_u64),
+        _ => None,
+    }
+}
+
+fn note_queued(store: &Store, group_id: &[u8; 32], row: &HistoryRow) -> Result<(), SdkError> {
+    let Some(due) = row_due_at(row) else { return Ok(()) };
+    let old: Option<QueueMark> = store.read(QUEUE_MARK, group_id)?;
+    let due_at = old.map_or(due, |mark| mark.due_at.min(due));
+    store.write(QUEUE_MARK, group_id, &QueueMark { due_at, tries: 0 })
+}
+
+/// After a pass over the rows: drop the marker when nothing waits, back off a group whose due row
+/// stays unsent, otherwise keep the earliest due time.
+fn settle_queue_mark(store: &Store, group_id: &[u8; 32], now_ms: u64) -> Result<(), SdkError> {
+    let rows = store.history(group_id)?;
+    let Some(earliest) = rows.iter().filter_map(row_due_at).min() else {
+        return store.remove(QUEUE_MARK, group_id);
+    };
+    let tries = store.read::<QueueMark>(QUEUE_MARK, group_id)?.map_or(0, |mark| mark.tries);
+    let mark = if earliest > now_ms {
+        QueueMark { due_at: earliest, tries: 0 }
+    } else if tries.saturating_add(1) >= QUEUE_TRIES {
+        QueueMark { due_at: now_ms.saturating_add(QUEUE_COOL_MS), tries: 0 }
+    } else {
+        QueueMark { due_at: 0, tries: tries.saturating_add(1) }
+    };
+    store.write(QUEUE_MARK, group_id, &mark)
+}
+
 pub(crate) async fn flush_delayed(
     parts: &Parts<'_>,
     group: &GroupRow,
     now_ms: u64,
     events: &mut Vec<super::events::GroupEvent>,
 ) -> Result<(), SdkError> {
+    let result = flush_rows(parts, group, now_ms, events).await;
+    settle_queue_mark(parts.store, &group.group_id, now_ms)?;
+    result
+}
+
+async fn flush_rows(
+    parts: &Parts<'_>,
+    group: &GroupRow,
+    now_ms: u64,
+    events: &mut Vec<super::events::GroupEvent>,
+) -> Result<(), SdkError> {
+    let exhausted = parts
+        .store
+        .read::<QueueMark>(QUEUE_MARK, &group.group_id)?
+        .is_some_and(|mark| mark.tries.saturating_add(1) >= QUEUE_TRIES);
     let rows = parts.store.history(&group.group_id)?;
     let due: Vec<HistoryRow> = rows.into_iter().filter(|row| delayed_due(row, now_ms)).collect();
     for row in due {
@@ -122,7 +191,26 @@ pub(crate) async fn flush_delayed(
         let content = if row.kind == "attachment" {
             match super::media::payload(parts.store, &group.group_id, &id, group.epoch) {
                 Ok(content) => content,
-                Err(SdkError::Mls { code: "epoch_changed", .. }) => continue,
+                Err(SdkError::Mls { code: "epoch_changed", .. }) => {
+                    // Metadata that stays unsealed for the new epoch fails visibly after a
+                    // bounded number of passes instead of keeping the group hot forever.
+                    if exhausted {
+                        super::media::fail_post(
+                            parts.store,
+                            &group.group_id,
+                            &id,
+                            "epoch_changed",
+                        )?;
+                        events.push(super::events::post_state_event(
+                            &group.group_id,
+                            &row.post_id,
+                            "failed",
+                            json!({"reason":"epoch_changed"}),
+                            None,
+                        ));
+                    }
+                    continue;
+                }
                 Err(SdkError::Mls {
                     code: code @ ("attachment_expired" | "attachment_revoked" | "layout_invalid"),
                     ..
@@ -160,7 +248,14 @@ pub(crate) async fn flush_delayed(
             &mentions,
             reply.as_deref(),
         )
-        .await?;
+        .await;
+        let state = match state {
+            Ok(state) => state,
+            Err(error) => {
+                tracing::debug!(group_id = %b64(&group.group_id), %error, "queued send deferred");
+                continue;
+            }
+        };
         let quota = super::tokens::quota_view(group, &parts.store.wallet(&group.group_id)?, now_ms);
         let (name, params) = super::json_out::state_value(&state, &quota);
         events.push(super::events::post_state_event(
@@ -294,7 +389,22 @@ async fn deliver(
     .await
     {
         Ok(bytes) => bytes,
-        Err(error) => return as_send(error),
+        Err(error) => {
+            if skip_history {
+                return as_send(error);
+            }
+            let failed = Failed { post_id: &post_id, kind_name, content, existing, now_ms };
+            return settle_failure(
+                parts,
+                group,
+                &failed,
+                attachments,
+                mentions,
+                reply_to,
+                error,
+                false,
+            );
+        }
     };
     commit::remember_outbox(parts.store, group, envelope.clone(), "post", now_ms)?;
     match commit::submit(parts, group, &envelope, "post", now_ms).await {
@@ -317,24 +427,93 @@ async fn deliver(
             Ok(SendState::Sent { log_seq: receipt.log_seq })
         }
         Err(error) => {
-            if rate_limited(&error) {
-                parts.store.clear_outbox(&group.group_id)?;
-            } else if !skip_history {
-                store_queued(
-                    parts,
-                    group,
-                    &post_id,
-                    kind_name,
-                    content,
-                    attachments,
-                    &error,
-                    mentions,
-                    reply_to,
-                )?;
+            // A retryable outcome (the gateway's source gate, an unreachable host, a stale token
+            // epoch) keeps the sealed submission in the outbox and the row queued; maintenance
+            // resubmits the same bytes. Any other refusal is final: the outbox goes and the row
+            // is removed (new send) or failed (queued send), so it is never sent later.
+            if skip_history {
+                if rate_limited(&error) && !super::pacing::is_gateway_refusal(&error) {
+                    parts.store.clear_outbox(&group.group_id)?;
+                }
+                return as_send(error);
             }
-            as_send(error)
+            let failed = Failed { post_id: &post_id, kind_name, content, existing, now_ms };
+            settle_failure(parts, group, &failed, attachments, mentions, reply_to, error, true)
         }
     }
+}
+
+struct Failed<'a> {
+    post_id: &'a [u8; 16],
+    kind_name: &'a str,
+    content: &'a [u8],
+    existing: bool,
+    now_ms: u64,
+}
+
+fn is_retryable(error: &SdkError) -> bool {
+    super::pacing::is_gateway_refusal(error)
+        || super::session::is_host_unreachable(error)
+        || matches!(error, SdkError::Mls { code: "internal" | "token_epoch_stale", .. })
+}
+
+fn error_code(error: &SdkError) -> &'static str {
+    match error {
+        SdkError::Mls { code, .. } => code,
+        _ => "internal",
+    }
+}
+
+/// The stored row and the reported state always agree: retryable keeps a queued row, a final
+/// refusal removes a new send's row or fails a queued row (the caller emits its `post_state`).
+fn settle_failure(
+    parts: &Parts<'_>,
+    group: &GroupRow,
+    failed: &Failed<'_>,
+    attachments: Vec<GroupFileRef>,
+    mentions: &[String],
+    reply_to: Option<&str>,
+    error: SdkError,
+    drop_outbox: bool,
+) -> Result<SendState, SdkError> {
+    if is_retryable(&error) {
+        let state = super::send_state_of(Err(error));
+        if let SendState::Queued { reason } = &state
+            && !failed.existing
+        {
+            store_queued(
+                parts,
+                group,
+                failed.post_id,
+                failed.kind_name,
+                failed.content,
+                attachments,
+                reason,
+                mentions,
+                reply_to,
+            )?;
+        }
+        return Ok(state);
+    }
+    if drop_outbox {
+        parts.store.clear_outbox(&group.group_id)?;
+    }
+    if failed.existing && rate_limited(&error) {
+        // A spent post bucket or a host quota/pacing refusal is transient: the queued or delayed
+        // row stays and the next maintenance pass (bounded by the queue marker) tries again.
+        return as_send(error);
+    }
+    if failed.existing {
+        let code = error_code(&error);
+        super::media::fail_post(parts.store, &group.group_id, failed.post_id, code)?;
+        return Ok(SendState::Failed { reason: code.to_owned() });
+    }
+    let post = b64(failed.post_id);
+    let mut rows = parts.store.history(&group.group_id)?;
+    rows.retain(|row| !(row.post_id == post && row.log_seq.is_none()));
+    parts.store.put_history(&group.group_id, &rows)?;
+    settle_queue_mark(parts.store, &group.group_id, failed.now_ms)?;
+    as_send(error)
 }
 
 fn held_state(
@@ -458,8 +637,14 @@ fn store_pending(
     mentions: &[String],
     reply_to: Option<&str>,
 ) -> Result<(), SdkError> {
-    let SendState::DelayedPrivacy { send_after, .. } = state else {
-        return Ok(());
+    let send = match state {
+        SendState::DelayedPrivacy { send_after, .. } => {
+            json!({ "state": "delayed_privacy", "send_after": send_after })
+        }
+        // A send held behind a retained submission or a replay is kept as a queued row and sent
+        // in order once the way is clear; it is never reported queued and dropped.
+        SendState::Queued { reason } => json!({ "state": "queued", "reason": reason }),
+        _ => return Ok(()),
     };
     upsert(
         parts,
@@ -474,7 +659,7 @@ fn store_pending(
             author_anchor: super::mutation::own_anchor(parts, group)?,
             is_me: true,
             state: "pending".to_owned(),
-            send: Some(json!({ "state": "delayed_privacy", "send_after": send_after })),
+            send: Some(send),
             attachments,
             mentions: mentions.to_vec(),
             reply_to: reply_to.map(str::to_owned),
@@ -492,7 +677,7 @@ fn store_queued(
     kind_name: &str,
     content: &[u8],
     attachments: Vec<GroupFileRef>,
-    error: &SdkError,
+    reason: &str,
     mentions: &[String],
     reply_to: Option<&str>,
 ) -> Result<(), SdkError> {
@@ -509,7 +694,7 @@ fn store_queued(
             author_anchor: super::mutation::own_anchor(parts, group)?,
             is_me: true,
             state: "pending".to_owned(),
-            send: Some(json!({ "state": "queued", "reason": error.to_string() })),
+            send: Some(json!({ "state": "queued", "reason": reason })),
             attachments,
             mentions: mentions.to_vec(),
             reply_to: reply_to.map(str::to_owned),
@@ -571,6 +756,7 @@ fn history_body(
 }
 
 fn upsert(parts: &Parts<'_>, group_id: &[u8; 32], row: HistoryRow) -> Result<(), SdkError> {
+    note_queued(parts.store, group_id, &row)?;
     let mut rows = parts.store.history(group_id)?;
     if let Some(existing) = rows.iter_mut().find(|item| item.post_id == row.post_id) {
         *existing = row;
@@ -596,6 +782,69 @@ fn mark_deleted(
         super::media::mark_deleted(parts.store, group_id, post_id, seq)?;
     }
     parts.store.put_history(group_id, &rows)
+}
+
+/// A retained text post sealed in an earlier epoch. Replay has reached the head (the caller checked
+/// the host head against the applied state) and the row is still unsent, so the old operation is
+/// not in the retained log. With the whole prefix retained the outbox is dropped and the queued
+/// row is sealed once more under the current epoch (same post id, new operation). A pruned prefix
+/// proves nothing: the row is failed visibly, never resent blind. Returns true when handled.
+pub(super) fn reconcile_text_outbox(
+    store: &Store,
+    group: &GroupRow,
+    out: &super::store::OutboxRow,
+    now_ms: u64,
+    events: &mut Vec<super::events::GroupEvent>,
+) -> Result<bool, SdkError> {
+    if out.kind != "post" || out.epoch >= group.epoch {
+        return Ok(false);
+    }
+    let envelope = ramflux_crypto::large_group::Envelope::decode(&out.bytes)
+        .map_err(|error| fail("internal", error.to_string()))?;
+    let post = b64(&envelope.header.post_id);
+    let mut rows = store.history(&group.group_id)?;
+    let Some(row) = rows.iter_mut().find(|row| row.post_id == post && row.log_seq.is_none()) else {
+        return Ok(false);
+    };
+    if group.applied_seq != group.log_seq {
+        return Ok(true);
+    }
+    if group.floor_seq > 1 {
+        "failed".clone_into(&mut row.state);
+        row.send = Some(json!({ "state": "failed", "reason": "reconciliation_required" }));
+        store.put_history(&group.group_id, &rows)?;
+        store.clear_outbox(&group.group_id)?;
+        // No queued row is left, so the old marker goes; clients learn the failure now.
+        settle_queue_mark(store, &group.group_id, now_ms)?;
+        events.push(super::events::post_state_event(
+            &group.group_id,
+            &post,
+            "failed",
+            json!({"reason":"reconciliation_required"}),
+            None,
+        ));
+        return Ok(true);
+    }
+    // The row is re-sealed by the next flush: make sure it is a queued row with a marker, whatever
+    // wrote it, so it cannot stay unsent without one.
+    if row.send.as_ref().and_then(|send| send.get("state")).and_then(Value::as_str)
+        != Some("queued")
+    {
+        row.send = Some(json!({ "state": "queued", "reason": "epoch_changed" }));
+        store.put_history(&group.group_id, &rows)?;
+    }
+    store.write(QUEUE_MARK, &group.group_id, &QueueMark { due_at: 0, tries: 0 })?;
+    store.clear_outbox(&group.group_id)?;
+    Ok(true)
+}
+
+/// True when a queued or delayed post of this group is due: one marker read, no history decode.
+pub(super) fn queued_due(
+    store: &Store,
+    group_id: &[u8; 32],
+    now_ms: u64,
+) -> Result<bool, SdkError> {
+    Ok(store.read::<QueueMark>(QUEUE_MARK, group_id)?.is_some_and(|mark| now_ms >= mark.due_at))
 }
 
 fn delayed_due(row: &HistoryRow, now_ms: u64) -> bool {

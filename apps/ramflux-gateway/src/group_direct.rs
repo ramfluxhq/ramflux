@@ -7,9 +7,10 @@
 //! authorisation of the DM frames (`mls_dm.rs`) is never called here.
 //!
 //! The gateway keeps only the session kind, the group, the 32 MiB upload reservation and a
-//! subscription in this task's memory, plus the per-source counters of `group_gate`. Calls to
+//! subscription in process-local memory, plus the per-source counters of `group_gate`. Calls to
 //! the router carry the kind, the group and the op body, nothing about the source. This module
 //! writes no log line and no trace event: no source key, address, session id or op can reach one.
+use std::sync::Arc;
 use std::time::Duration;
 
 use ramflux_node_core::{
@@ -19,6 +20,7 @@ use ramflux_node_core::{
 use ramflux_transport::TransportError;
 
 use crate::group_gate::{SourceGuard, gate, now_ms};
+use crate::group_grants::{Grant, TeVerdict};
 use crate::session::write_gateway_frame;
 use crate::state::GatewayQuicContext;
 
@@ -27,6 +29,8 @@ type Source = Box<dyn ramflux_transport::GatewaySessionFrameSource + Send>;
 
 /// A member session with no frame for this long is closed.
 const MEMBER_IDLE: Duration = Duration::from_secs(300);
+/// Longest wait for the group's first status when a retained grant re-attaches.
+const EPOCH_WAIT: Duration = Duration::from_secs(3);
 /// An ident session must send its one op within this time.
 const IDENT_WAIT: Duration = Duration::from_secs(10);
 /// A stalled notice writer cannot retain a subscription indefinitely.
@@ -46,7 +50,7 @@ pub(crate) fn starts_direct_group(frame: &Client) -> bool {
     matches!(frame, Client::GroupOpen { .. } | Client::GroupIdent { .. })
 }
 
-struct State {
+pub(crate) struct State {
     kind: GroupDirectKind,
     group_id: String,
     uploads: UploadCap,
@@ -72,18 +76,19 @@ pub(crate) async fn run(
                 .await;
         }
     };
+    if matches!(first, Client::GroupOpen { .. }) {
+        return run_member(send, recv, context, first, guard, source).await;
+    }
     drop(source);
-    let Some(mut state) = open(&mut *send, &context, first).await? else {
+    let (status, state) = authorize(&context, first).await;
+    write_gateway_frame(&mut *send, &Server::GroupOpened { status }).await?;
+    let Some(mut state) = state else {
         return Ok(());
     };
     serve(&mut send, &mut recv, &context, &mut state, &guard).await
 }
 
-async fn open(
-    send: &mut (dyn ramflux_transport::GatewaySessionFrameSink + Send),
-    context: &GatewayQuicContext,
-    first: Client,
-) -> anyhow::Result<Option<State>> {
+async fn authorize(context: &GatewayQuicContext, first: Client) -> (String, Option<State>) {
     let (kind, group_id, status) = match first {
         Client::GroupOpen { group_id, open_token, nonce } => {
             let parts = (
@@ -109,17 +114,122 @@ async fn open(
             };
             (GroupDirectKind::Ident, group_id, status.to_owned())
         }
-        _ => return Ok(None),
+        _ => return ("bad_request".to_owned(), None),
     };
     let opened = status == "ok";
-    write_gateway_frame(send, &Server::GroupOpened { status }).await?;
-    Ok(opened.then_some(State {
-        kind,
-        group_id,
-        uploads: UploadCap::default(),
-        routes: 0,
-        subscribed: None,
-    }))
+    (
+        status,
+        opened.then_some(State {
+            kind,
+            group_id,
+            uploads: UploadCap::default(),
+            routes: 0,
+            subscribed: None,
+        }),
+    )
+}
+
+async fn run_member(
+    mut send: Sink,
+    mut recv: Source,
+    context: GatewayQuicContext,
+    first: Client,
+    guard: SourceGuard,
+    source: String,
+) -> anyhow::Result<()> {
+    let Client::GroupOpen { group_id, nonce, open_token } = &first else {
+        return Ok(());
+    };
+    let decoded = (
+        ramflux_node_core::group_decode_b64::<32>(group_id),
+        ramflux_node_core::group_decode_b64::<32>(nonce),
+        ramflux_node_core::group_decode_b64::<68>(open_token),
+    );
+    let (Some(group), Some(nonce), Some(token)) = decoded else {
+        return opened(&mut send, "bad_request").await;
+    };
+    let grant = context.hub.group_grants.get(&source, &group, &nonce, &token);
+    let (generation, mut closed) = match grant.attach() {
+        Ok(attached) => attached,
+        Err(status) => return opened(&mut send, status).await,
+    };
+    // From here on the grant is released however this future ends, also when it is cancelled.
+    let mut hold = GrantHold {
+        hub: Arc::clone(&context.hub),
+        grant: Arc::clone(&grant),
+        generation,
+        end: false,
+    };
+    let Ok(mut state) = tokio::time::timeout(IDENT_WAIT, grant.state.lock()).await else {
+        return opened(&mut send, "busy").await;
+    };
+    if *closed.borrow() != generation {
+        return Ok(());
+    }
+    let mut epoch = match context.hub.group_watches.subscribe(&context.router, group_id) {
+        Ok(epoch) => epoch,
+        Err(status) => return opened(&mut send, status).await,
+    };
+    if let Some(state) = state.as_mut() {
+        // A reservation belongs to the transport that made it, also one that was cancelled.
+        state.uploads = UploadCap::default();
+        state.subscribed = None;
+        // A detached grant never survives a roll: it re-attaches only while the group's token
+        // epoch is the token's, and only if the host's status could be read (a missing status
+        // is a fresh Open, never access). A session that stays attached is not touched by a
+        // roll, exactly as before grants existed.
+        let _ = tokio::time::timeout(EPOCH_WAIT, epoch.initial()).await;
+        if !matches!(grant.te_verdict(epoch.current_te()), TeVerdict::Valid) {
+            hold.end = true;
+            return opened(&mut send, "token_epoch_stale").await;
+        }
+    } else {
+        let (status, authorized) = authorize(&context, first).await;
+        // Retain the grant BEFORE writing the acknowledgement: a lost reply is
+        // a continuation of this session, never another blind-token redemption.
+        *state = authorized;
+        if state.is_none() {
+            return opened(&mut send, &status).await;
+        }
+        context.hub.group_grants.confirm(&grant);
+    }
+    drop(epoch);
+    opened(&mut send, "ok").await?;
+    let Some(state) = state.as_mut() else {
+        return Err(anyhow::anyhow!("group grant has no authorized state"));
+    };
+    let result = tokio::select! {
+        biased;
+        _ = closed.changed() => Ok(()),
+        () = tokio::time::sleep_until(grant.expires) => Ok(()),
+        result = serve(&mut send, &mut recv, &context, state, &guard) => result,
+    };
+    state.subscribed = None;
+    state.uploads = UploadCap::default();
+    result
+}
+
+/// Releases a member grant when its session ends: removed when it re-attached past its epoch,
+/// otherwise detached for a short continuation. Runs on cancellation too.
+struct GrantHold {
+    hub: Arc<crate::state::GatewaySessionHub>,
+    grant: Arc<Grant>,
+    generation: u64,
+    end: bool,
+}
+
+impl Drop for GrantHold {
+    fn drop(&mut self) {
+        if self.end {
+            self.hub.group_grants.remove(&self.grant);
+        } else {
+            self.hub.group_grants.detach(&self.grant, self.generation);
+        }
+    }
+}
+
+async fn opened(send: &mut Sink, status: &str) -> anyhow::Result<()> {
+    write_gateway_frame(&mut **send, &Server::GroupOpened { status: status.to_owned() }).await
 }
 
 async fn serve(
@@ -230,7 +340,9 @@ async fn upload(context: &GatewayQuicContext, state: &mut State, body: String) -
     };
     let op = "blob.put";
     if head.idx == 0 {
-        if !state.uploads.begin(head.blob_ref, head.total_bytes) {
+        if !state.uploads.holds_bytes(&head.blob_ref, head.total_bytes)
+            && !state.uploads.begin(head.blob_ref, head.total_bytes)
+        {
             return GroupHostReply::status("upload_cap");
         }
     } else if !state.uploads.holds(&head.blob_ref) {
@@ -254,7 +366,7 @@ async fn notice(
     }
 }
 
-fn reply_bytes(reply: &GroupHostReply) -> Option<Vec<u8>> {
+pub(crate) fn reply_bytes(reply: &GroupHostReply) -> Option<Vec<u8>> {
     ramflux_protocol::decode_base64url(&reply.body).ok()
 }
 

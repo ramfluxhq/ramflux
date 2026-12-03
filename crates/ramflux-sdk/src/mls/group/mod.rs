@@ -26,6 +26,7 @@ pub(crate) use device::debug_dispatch;
 mod election;
 mod events;
 mod fill;
+mod grant_forget;
 mod host;
 mod inspection;
 mod join;
@@ -42,6 +43,7 @@ mod mutation_privacy;
 pub(crate) use media::{NativePost, PendingMedia};
 mod own_control;
 mod ownership;
+mod pacing;
 pub(crate) use own_control::{receive_own_control, validate_own_control};
 mod policy_snapshot;
 mod post;
@@ -53,6 +55,7 @@ mod rotation;
 mod routes;
 pub(crate) mod session;
 mod store;
+mod sweep;
 mod tokens;
 mod unconfirmed;
 
@@ -64,6 +67,23 @@ use serde_json::Value;
 
 pub(crate) use self::events::GroupEvent;
 pub(crate) use join::data_root;
+
+/// Sign-out: this account keeps no bearer proof of any group socket.
+pub(crate) fn forget_open_grants(client: &RamfluxClient) -> Result<(), SdkError> {
+    let db = client.account_db()?;
+    session::forget_all_grants(&Store::with_owner(db.mls_kv(), db.local_account_id.clone()))
+}
+
+/// Sign-out of an account that cannot be opened (locked): the encrypted proof rows stay, so a
+/// small non-secret marker outside the account store records that they must be dropped. The next
+/// group open of that account consumes it. Best effort: sign-out never fails because of it.
+pub(crate) fn mark_forget_open_grants(root: &std::path::Path, account: &str) {
+    if let Err(error) = grant_forget::write(root, account) {
+        tracing::debug!(%error, "group proof marker not written");
+    }
+}
+
+pub(crate) use grant_forget::remove as remove_forget_open_grants;
 pub(crate) use json_out::MediaPolicy;
 pub(crate) use lifecycle::{Background, journal_events, load_event, poll_account};
 
@@ -393,6 +413,11 @@ impl<'a> GroupEngine<'a> {
 }
 
 pub(crate) fn rate_limited_state(detail: &str) -> SendState {
+    // The gateway's own source gate is neither a wallet bucket nor a daily quota: the submission
+    // stays retained and is retried after the window, so it is reported as queued.
+    if detail == "rate_limited" || detail.starts_with("gateway:") {
+        return SendState::Queued { reason: "gateway_rate_limited".to_owned() };
+    }
     let mut parts = detail.split(':');
     let bucket = match parts.next() {
         Some("commit") => "commit",
