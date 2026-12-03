@@ -23,7 +23,9 @@ impl<E: EngineProvider> AgentHost<E> {
         now_ms: u64,
     ) -> Result<()> {
         let post = &event.body["post"];
-        if post["kind"] != "text" || post["author"]["is_me"] == true {
+        if !matches!(post["kind"].as_str(), Some("text" | "attachment"))
+            || post["author"]["is_me"] == true
+        {
             return Ok(());
         }
         let group = participant::field(&event.body, "group_id")?;
@@ -109,6 +111,10 @@ impl<E: EngineProvider> AgentHost<E> {
                 post["reply_to"].as_str().map(str::to_owned),
                 post["log_seq"].as_u64(),
             )?;
+            if !addressed {
+                self.engine
+                    .set_context_attachments(post["attachments"].as_array().ok_or(Error::State)?)?;
+            }
         }
         let name = participant::group_display_name(post);
         let events = self

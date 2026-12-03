@@ -593,6 +593,13 @@ pub trait EngineProvider {
     ) -> Result<()> {
         Ok(())
     }
+    /// Metadata for the next group context input, without file authority.
+    ///
+    /// # Errors
+    /// Rejects metadata that cannot be represented within the bridge bounds.
+    fn set_context_attachments(&mut self, _files: &[serde_json::Value]) -> Result<()> {
+        Ok(())
+    }
     /// Queue `inbound.message_deleted`. The default engine has no bridge socket.
     ///
     /// # Errors

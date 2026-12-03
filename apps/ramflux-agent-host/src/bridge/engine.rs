@@ -28,6 +28,7 @@ pub struct BridgeEngine {
     objects: Option<Arc<Objects>>,
     sender: Option<Value>,
     facts: Option<(Value, Option<String>, Option<u64>)>,
+    context_attachments: Vec<Value>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
 impl BridgeEngine {
@@ -58,6 +59,7 @@ impl BridgeEngine {
             objects: None,
             sender: None,
             facts: None,
+            context_attachments: Vec::new(),
             task: None,
         })
     }
@@ -125,6 +127,7 @@ impl BridgeEngine {
         now_ms: u64,
         files: Option<attach::TurnFiles>,
     ) -> Result<Vec<EngineEvent>> {
+        let context_attachments = std::mem::take(&mut self.context_attachments);
         if self.task.is_none() {
             return Err(Error::Config);
         }
@@ -157,6 +160,9 @@ impl BridgeEngine {
         }
         if let Some(files) = &files {
             request["attachments"] = json!(files.wire());
+        } else if input.chat_kind == "group" && !input.mentioned && !context_attachments.is_empty()
+        {
+            request["attachments"] = json!(context_attachments);
         }
         let request = wire::neutralize(request);
         let key = State::key(conversation, &id);
@@ -335,6 +341,11 @@ impl EngineProvider for BridgeEngine {
             return Err(Error::EngineRejected);
         }
         self.facts = Some((chat, reply_to, group_sequence));
+        self.context_attachments.clear();
+        Ok(())
+    }
+    fn set_context_attachments(&mut self, files: &[Value]) -> Result<()> {
+        self.context_attachments = attach::context_metadata(files)?;
         Ok(())
     }
     fn set_sender(&mut self, sender: Value) -> Result<()> {
