@@ -36,7 +36,9 @@ Patch inventory:
    first-packet 100ms deadlines, and drop-only expiry. The owner must service its
    deadline without requiring another packet. Unknown SSRCs allocate nothing.
 6. Upstream unit-struct test constructors use the struct value directly for current
-   Clippy compatibility; assertions and test behavior are unchanged. No tests added.
+   Clippy compatibility; the existing VP9 counter loop uses an equivalent range.
+   Modulo arithmetic preserves the vendor MSRV for four upstream alignment checks.
+   Assertions and test behavior are unchanged. No tests added.
 
 The budget is the target-specific fixed sequence-slot arrays plus 2 MiB dynamic.
 Before packet copying the builder charges actual compact payload lengths, prepared
