@@ -115,7 +115,13 @@ async fn authorize(context: &GatewayQuicContext, first: Client) -> (String, Opti
     let opened = status == "ok";
     (
         status,
-        opened.then_some(State { kind, group_id, uploads: UploadCap::default(), routes: 0, subscribed: None }),
+        opened.then_some(State {
+            kind,
+            group_id,
+            uploads: UploadCap::default(),
+            routes: 0,
+            subscribed: None,
+        }),
     )
 }
 
