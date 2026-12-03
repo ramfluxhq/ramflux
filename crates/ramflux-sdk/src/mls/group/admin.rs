@@ -156,7 +156,10 @@ pub(crate) async fn approve(
         &group,
         &join::parse_opened(&ready.entry.admission.raw)?,
     )?;
-    super::election::approve(parts.store, &group, &row, now_ms)?;
+    parts.store.project(|store| {
+        super::election::approve(store, &group, &row, now_ms)?;
+        super::fill::approved_at(store, &group, &ready, now_ms)
+    })?;
     Ok(0)
 }
 

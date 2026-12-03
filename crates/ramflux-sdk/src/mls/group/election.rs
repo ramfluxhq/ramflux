@@ -10,7 +10,7 @@ use super::{
     Parts, admission,
     admit::{self, Ready},
     commit::{self, QueuedJoin},
-    host, join, roster,
+    fill, host, join, roster,
     store::{GroupRow, Store},
     tokens,
 };
@@ -40,6 +40,7 @@ struct Rejected {
 }
 
 pub(super) fn clear(store: &Store, id: &[u8; 32]) -> Result<(), SdkError> {
+    fill::clear(store, id)?;
     store.remove(APPROVALS, id)?;
     store.remove(OUTCOMES, id)?;
     store.remove("rf/lg/election-polled-at", id)
@@ -341,10 +342,37 @@ pub(super) async fn run(
     rejected.retain(|old| live.contains(&(old.p, old.nonce)));
     parts.store.write(OUTCOMES, &group.group_id, &rejected)?;
     live_approvals(parts.store, group, now)?;
-    let selected = select(client, parts, group, queued, &rejected, now)?;
-    if !selected.is_empty() && tokens::can_spend(parts.store, group, reserve(group), now)? {
-        admit::begin(parts.store, group, selected)?;
-        admit::resume(client, parts, group, now).await?;
+    let mut selected = select(client, parts, group, queued, &rejected, now)?;
+    let oldest = fill::observe(parts.store, group, &selected, now)?;
+    if !selected.is_empty() {
+        let (limit, remaining) = tokens::commit_balance(parts.store, group, now)?;
+        let delay = fill::delay(limit, remaining);
+        if (selected.len() == admission::MAX_ENTRIES || now.saturating_sub(oldest) >= delay)
+            && fill::funded(parts.store, group, &selected, now)?
+        {
+            let roster = parts.store.roster(&group.group_id)?;
+            let mut eligible = Vec::new();
+            for request in selected.drain(..) {
+                let opened = join::parse_opened(&request.entry.admission.raw)?;
+                let kind = JoinKind::from_code(request.entry.admission.kind)
+                    .map_err(|error| host::fail("internal", error.to_string()))?;
+                if commit::election_ready(group, &roster, &opened, kind, now)? {
+                    eligible.push(request);
+                }
+            }
+            if !eligible.is_empty() {
+                tracing::debug!(
+                    group_id = %host::b64(&group.group_id),
+                    ready_at_ms = oldest, fill_delay_ms = delay,
+                    ready_age_ms = now.saturating_sub(oldest), remaining_commit = remaining,
+                    "group admission fill window released"
+                );
+                admit::begin(parts.store, group, eligible)?;
+                admit::resume(client, parts, group, now).await?;
+            }
+        }
+        // Optional inspection must not spend the tokens this ready queue needs to finish.
+        return Ok(());
     }
     super::inspection::drain(parts, group, now).await
 }
@@ -357,7 +385,6 @@ fn select(
     rejected: &[Rejected],
     now: u64,
 ) -> Result<Vec<Ready>, SdkError> {
-    let roster = parts.store.roster(&group.group_id)?;
     let mut selected: Vec<Ready> = Vec::new();
     for row in queued {
         if selected.len() >= admission::MAX_ENTRIES {
@@ -407,9 +434,6 @@ fn select(
                 && row.kind == JoinKind::Invite
                 && !approved(parts.store, group, &row)?)
         {
-            continue;
-        }
-        if !commit::election_ready(group, &roster, &opened, row.kind, now)? {
             continue;
         }
         let replacement = roster::replacement(parts.store, group, &ready.entry.admission)?;
