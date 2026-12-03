@@ -10,9 +10,10 @@ use serde_json::{Value, json};
 
 use crate::RfError;
 use crate::cli::{
-    GroupAction, GroupCatchUp, GroupCommand, GroupCreate, GroupHistory, GroupJoin, GroupList,
-    GroupMarkRead, GroupPage, GroupRefresh, GroupScoped, GroupSend, GroupVoid, InviteAction,
-    InviteCreate, InviteRevoke, MemberAction, MessageAction, RequestId, RequestsAction, RoleAction,
+    BansAction, GroupAction, GroupCatchUp, GroupCommand, GroupCreate, GroupDissolve, GroupHistory,
+    GroupJoin, GroupList, GroupMarkRead, GroupPage, GroupRefresh, GroupScoped, GroupSend,
+    GroupVoid, InviteAction, InviteCreate, InviteRevoke, JoinCancel, JoinPending, MemberAction,
+    MessageAction, OwnerAction, OwnerTransfer, RequestId, RequestsAction, RoleAction,
     SettingsAction,
 };
 
@@ -26,6 +27,13 @@ pub(crate) async fn handle(socket: PathBuf, command: GroupCommand) -> Result<(),
     };
     let operation = match &action {
         GroupAction::Send(send) => send.operation_id.clone(),
+        GroupAction::Join(GroupJoin { pending: Some(JoinPending::Cancel(cancel)), .. }) => {
+            cancel.operation_id.clone()
+        }
+        GroupAction::Owner(owner) => match &owner.action {
+            OwnerAction::Transfer(transfer) => transfer.operation_id.clone(),
+        },
+        GroupAction::Dissolve(dissolve) => dissolve.operation_id.clone(),
         _ => None,
     };
     let (account, method, body) = body_of(action)?;
@@ -93,7 +101,9 @@ fn body_of(action: GroupAction) -> Result<(String, &'static str, Value), RfError
         }
         GroupAction::Invite(invite) => invite_body(invite.action),
         GroupAction::Join(GroupJoin { account, link, pending }) => {
-            if pending.is_some() {
+            if let Some(JoinPending::Cancel(JoinCancel { request_id, .. })) = pending {
+                (account, "group.join.cancel", json!({ "request_id": request_id }))
+            } else if pending.is_some() {
                 (account, "group.join.pending", json!({}))
             } else {
                 let link =
@@ -149,6 +159,13 @@ fn body_of(action: GroupAction) -> Result<(String, &'static str, Value), RfError
                 scoped(delete.group, "group.message.delete", json!({ "post_id": delete.post_id }))
             }
         },
+        other => admin_body(other)?,
+    })
+}
+
+/// Membership and control subcommands (everything after the read and send commands).
+fn admin_body(action: GroupAction) -> Result<(String, &'static str, Value), RfError> {
+    Ok(match action {
         GroupAction::Leave(scope) => scoped(scope, "group.leave", json!({})),
         GroupAction::Member(member) => match member.action {
             MemberAction::Remove(row) => {
@@ -156,6 +173,22 @@ fn body_of(action: GroupAction) -> Result<(String, &'static str, Value), RfError
             }
             MemberAction::Ban(row) => {
                 scoped(row.group, "group.member.ban", json!({ "anchor": row.anchor }))
+            }
+            MemberAction::Unban(row) => {
+                scoped(row.group, "group.member.unban", json!({ "anchor": row.anchor }))
+            }
+        },
+        GroupAction::Owner(owner) => match owner.action {
+            OwnerAction::Transfer(OwnerTransfer { group, to, .. }) => {
+                scoped(group, "group.owner.transfer", json!({ "to": to }))
+            }
+        },
+        GroupAction::Dissolve(GroupDissolve { group, .. }) => {
+            scoped(group, "group.dissolve", json!({}))
+        }
+        GroupAction::Bans(bans) => match bans.action {
+            BansAction::List(GroupPage { group, cursor, limit }) => {
+                scoped(group, "group.bans.list", json!({ "cursor": cursor, "limit": limit }))
             }
         },
         GroupAction::Role(role) => match role.action {
@@ -178,6 +211,7 @@ fn body_of(action: GroupAction) -> Result<(String, &'static str, Value), RfError
         GroupAction::Void(GroupVoid { group, log_seq }) => {
             scoped(group, "group.void", json!({ "log_seq": log_seq }))
         }
+        _ => return Err(RfError::Message("not a group control command".to_owned())),
     })
 }
 
