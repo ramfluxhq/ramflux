@@ -98,7 +98,9 @@ pub(crate) async fn delete_post(
     match commit::submit(parts, &group, &envelope, "post", now_ms).await {
         Ok(receipt) => {
             parts.store.clear_outbox(group_id)?;
-            mark_deleted(parts, group_id, post_id, receipt.log_seq)?;
+            // Hide the accepted deletion without changing canonical history: earlier edits
+            // still replay before the tombstone and preserve identical revision metadata.
+            super::media::mark_deleted(parts.store, group_id, post_id, receipt.log_seq)?;
             Ok(SendState::Sent { log_seq: receipt.log_seq })
         }
         Err(error) => Ok(super::send_state_of(Err(error))),
@@ -175,6 +177,64 @@ pub(crate) async fn flush_delayed(
     Ok(())
 }
 
+pub(super) fn mutation_hold_refusal(held: SendState) -> SdkError {
+    match held {
+        SendState::DelayedPrivacy { send_after, .. } => {
+            fail("delayed_privacy", send_after.to_string())
+        }
+        SendState::Queued { reason } => fail("queued", reason),
+        _ => fail("queued", "catch_up"),
+    }
+}
+
+pub(super) fn require_mutation_ready(
+    parts: &Parts<'_>,
+    group: &GroupRow,
+    kind: u8,
+    content: &[u8],
+    now_ms: u64,
+) -> Result<(), SdkError> {
+    require_mutation_caught_up(parts, group)?;
+    super::mutation_privacy::authorize(parts, group, kind, content, now_ms, false)
+}
+
+fn require_mutation_caught_up(parts: &Parts<'_>, group: &GroupRow) -> Result<(), SdkError> {
+    if group.applied_seq < group.log_seq || parts.store.outbox(&group.group_id)?.is_some() {
+        return Err(fail("queued", "catch_up"));
+    }
+    Ok(())
+}
+
+pub(super) async fn submit_mutation(
+    parts: &Parts<'_>,
+    group: &GroupRow,
+    post_id: [u8; 16],
+    kind: u8,
+    content: &[u8],
+    now_ms: u64,
+) -> Result<SendState, SdkError> {
+    require_mutation_ready(parts, group, kind, content, now_ms)?;
+    // Validate the entire encoded frame before spending a token or creating an outbox.
+    commit::padded(framed(kind, content, &[], &[], None)?)?;
+    deliver(
+        parts,
+        group,
+        kind,
+        "mutation",
+        post_id,
+        content,
+        &[],
+        Vec::new(),
+        None,
+        now_ms,
+        false,
+        plain_tags(&post_id)?,
+        &[],
+        None,
+    )
+    .await
+}
+
 async fn deliver(
     parts: &Parts<'_>,
     group: &GroupRow,
@@ -191,8 +251,15 @@ async fn deliver(
     mentions: &[String],
     reply_to: Option<&str>,
 ) -> Result<SendState, SdkError> {
-    let skip_history = kind_code == KIND_APP && is_profile(content);
-    if let Some(held) = held_state(parts, group, existing, now_ms)? {
+    let skip_history = kind_code >= 5 || kind_code == KIND_APP && is_profile(content);
+    let held = if kind_code >= 5 {
+        require_mutation_caught_up(parts, group)?;
+        super::mutation_privacy::authorize(parts, group, kind_code, content, now_ms, true)?;
+        None
+    } else {
+        held_state(parts, group, existing, now_ms)?
+    };
+    if let Some(held) = held {
         if !existing && !skip_history {
             store_pending(
                 parts,
@@ -404,12 +471,16 @@ fn store_pending(
             kind: kind_name.to_owned(),
             body: history_body(parts, group, post_id, kind_name, content)?,
             author_p: b64(&super::display::our_p(&group.owner_seed)),
+            author_anchor: super::mutation::own_anchor(parts, group)?,
             is_me: true,
             state: "pending".to_owned(),
             send: Some(json!({ "state": "delayed_privacy", "send_after": send_after })),
             attachments,
             mentions: mentions.to_vec(),
             reply_to: reply_to.map(str::to_owned),
+            revision: 1,
+            edited_at: None,
+            reactions: std::collections::BTreeMap::new(),
         },
     )
 }
@@ -435,12 +506,16 @@ fn store_queued(
             kind: kind_name.to_owned(),
             body: history_body(parts, group, post_id, kind_name, content)?,
             author_p: b64(&super::display::our_p(&group.owner_seed)),
+            author_anchor: super::mutation::own_anchor(parts, group)?,
             is_me: true,
             state: "pending".to_owned(),
             send: Some(json!({ "state": "queued", "reason": error.to_string() })),
             attachments,
             mentions: mentions.to_vec(),
             reply_to: reply_to.map(str::to_owned),
+            revision: 1,
+            edited_at: None,
+            reactions: std::collections::BTreeMap::new(),
         },
     )
 }
@@ -467,12 +542,16 @@ fn store_sent(
             kind: kind_name.to_owned(),
             body: history_body(parts, group, post_id, kind_name, content)?,
             author_p: b64(&super::display::our_p(&group.owner_seed)),
+            author_anchor: super::mutation::own_anchor(parts, group)?,
             is_me: true,
             state: "sent".to_owned(),
             send: Some(json!({ "state": "sent" })),
             attachments,
             mentions: mentions.to_vec(),
             reply_to: reply_to.map(str::to_owned),
+            revision: 1,
+            edited_at: None,
+            reactions: std::collections::BTreeMap::new(),
         },
     )
 }
@@ -512,6 +591,7 @@ fn mark_deleted(
         "deleted".clone_into(&mut row.state);
         row.attachments.clear();
         row.body.clear();
+        row.reactions.clear();
         row.send = None;
         super::media::mark_deleted(parts.store, group_id, post_id, seq)?;
     }

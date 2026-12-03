@@ -236,6 +236,8 @@ policies! {
     "group.member.unban" => ("group", true, true, false, false),
     "group.members" => ("group", false, true, false, false),
     "group.message.delete" => ("group", true, true, false, false),
+    "group.message.edit" => ("group", true, true, false, false),
+    "group.message.react" => ("group", true, true, false, false),
     "group.refresh" => ("group", false, true, false, false),
     "group.requests.approve" => ("group", true, true, false, false),
     "group.requests.decline" => ("group", true, true, false, false),

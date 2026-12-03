@@ -82,7 +82,7 @@ pub(crate) fn list_groups(
 fn activity_of(parts: &Parts<'_>, group: &GroupRow) -> Result<u64, SdkError> {
     let hist = parts
         .store
-        .history(&group.group_id)?
+        .visible_history(&group.group_id)?
         .into_iter()
         .filter_map(|row| row.appended_at)
         .max()
@@ -118,7 +118,7 @@ fn list_cursor(cursor: Option<&str>, groups: &[ListedGroup]) -> Result<usize, Sd
 }
 
 pub(crate) enum TimelineRow {
-    Post(HistoryRow),
+    Post(Box<HistoryRow>),
     Service(super::presentation::ServiceRow),
 }
 
@@ -147,8 +147,13 @@ pub(crate) fn history_page(
     if after.is_some() && before.is_some() {
         return Err(fail("bad_request", "history direction"));
     }
-    let mut rows =
-        parts.store.history(group_id)?.into_iter().map(TimelineRow::Post).collect::<Vec<_>>();
+    let mut rows = parts
+        .store
+        .visible_history(group_id)?
+        .into_iter()
+        .map(Box::new)
+        .map(TimelineRow::Post)
+        .collect::<Vec<_>>();
     rows.extend(parts.store.services(group_id)?.into_iter().map(TimelineRow::Service));
     let mut pending = Vec::new();
     rows.retain(|row| {
@@ -160,9 +165,10 @@ pub(crate) fn history_page(
     if before.is_none() && !departed {
         pending = parts
             .store
-            .history(group_id)?
+            .visible_history(group_id)?
             .into_iter()
             .filter(|row| row.log_seq.is_none() && row.state == "pending")
+            .map(Box::new)
             .map(TimelineRow::Post)
             .collect();
     }
