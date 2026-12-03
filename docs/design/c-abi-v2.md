@@ -57,6 +57,24 @@ SPSC rule: at most one host thread calls capture at a time for a given
 concurrently with each other. Concurrent callers of one endpoint can garble a frame
 (memory stays safe, all shared fields are atomics).
 
+Minor 2 (ABI 2.2) adds the execute method `call.media.set_video` with the closed
+body `{"call_id":"...","enabled":true}` (capability `call`, in-process media
+ownership required). It returns the call row and publishes `call.changed`.
+The row's `video` object reports `offered`, `negotiated`, `local_enabled`,
+`peer_enabled`, `local_revision`, `peer_revision` and `max_rung`; revisions are
+JSON integers. A compatible video invitation can be accepted after a voice
+answer. Disabling affects local video only; re-enable needs a fresh SPS/PPS+IDR.
+Voice-only invitations require a new call to add video. See
+[`voice-calls.md`](../voice-calls.md#native-one-to-one-video) for consent,
+15–30 fps, codec, adaptation and recovery requirements.
+
+The three existing video exports and their frame/status layouts are unchanged.
+Submit copies one bounded AVCC AU; take yields authenticated remote AVCC only.
+Use the call row's local video revision in submitted frame metadata. The host
+owns capture/rendering and reports camera off before background or permission
+loss. Video operations block and must run off the audio callback. Their existing
+return-code and caller-owned-buffer contracts apply unchanged.
+
 `client_open` accepts I-JSON `{ "data_root": "/absolute/private/path",
 "builtin_nodes": [] }`. It creates one current-thread supervisor and acquires
 the existing data-root writer lease. A second opener of that root fails. No

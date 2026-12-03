@@ -172,6 +172,47 @@ second; control and terminal changes are journaled at once. A media tick on the
 in-process loop (every 125 ms) reconciles the session, so a terminal change is
 journaled within that tick and a pending stats row is published after its window.
 
+## Native one-to-one video
+
+Video uses the same signed call and WebRTC peer connection as voice. The host
+captures, encodes, decodes and renders; the SDK transports encoded H.264 only.
+Invite with `call.invite {conversation_id, video:true}` and answer with
+`call.answer {call_id, video:true}` to enable both directions. Omitting video
+answers with voice. A compatible video invitation can be accepted later with
+`call.media.set_video {call_id, enabled:true}`. This in-process-only method
+returns the public call row and journals `call.changed`. `enabled:false` stops
+local video while retaining voice and consent to receive peer video. Enabling
+again requires a fresh SPS/PPS+IDR. A voice-only invitation cannot be upgraded;
+start a new video call. Unsupported video profiles settle as voice.
+
+The call row has `video` with `offered`, `negotiated`, `local_enabled`,
+`peer_enabled`, `local_revision`, `peer_revision` and `max_rung`. Revisions are
+monotonic per direction, start at 1 and permit at most 32 local/peer state
+changes. They are JSON integers. Submit the current `local_revision` as the
+frame's `track_revision`; received metadata names `peer_revision`. A stale
+revision is refused. `enabled` expresses the host's explicit consent: the host
+must stop capture before background, lock or camera permission loss, and call
+set_video(false). The SDK also fences media on loss of call/account authority.
+
+Negotiate ABI 2.2 for this contract. The existing `ramflux_v2_video_submit`,
+`ramflux_v2_video_take` and `ramflux_v2_video_status` signatures and structs stay.
+Submit/take four-byte-length AVCC access units, at most 48,000 bytes and 64 NALs;
+SPS/PPS are at most 1,024 bytes. Use H.264 Constrained Baseline `42e01f`, packet
+format 2, at **15–30 fps** (640x480/15 fps acceptance target, 1280x720/30 ceiling).
+Lower rates cannot satisfy the 100 ms reassembly deadline with the library's
+next-timestamp lookahead. A pause drops its final AU; restart with SPS/PPS+IDR.
+Use strictly increasing frame IDs and presentation timestamps on the call's
+microsecond clock. Frame IDs, timestamps and configuration revisions belong
+to the encoder; track revisions belong to the signed SDK controls.
+
+Poll video_status off the real-time audio callback. Its bounded target bitrate
+is the encoder's adaptation input. `keyframe_request_revision` advances for a
+peer PLI or local restart; submit SPS/PPS+IDR to acknowledge it through
+`keyframe_ack_revision`. Requests are coalesced to at most one per second.
+take returns only authenticated remote AUs; an undersized output buffer retains
+the head AU. There is no local submit/take echo. Camera/rendering interoperability,
+delivery rate and voice performance require a real call verification.
+
 ## Node configuration and acceptance
 
 Configure all relay endpoints together: `RAMFLUX_RELAY_VOICE_UDP_ADDR`,
