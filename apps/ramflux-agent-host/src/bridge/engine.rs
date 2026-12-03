@@ -408,21 +408,27 @@ impl EngineProvider for BridgeEngine {
         if state.turns.contains_key(&key) || state.retired.contains_key(&key) {
             return Ok(Vec::new());
         }
-        let files =
-            match attach::admit(bus, identity, &input.conversation, &id, &self.journal()?.files)
-                .await
-            {
-                Ok(files) => files,
-                Err(error) if attach::retryable(&error) || error.stops_host() => return Err(error),
-                Err(Error::Unauthorized) => return Ok(Vec::new()),
-                Err(error) => {
-                    return Ok(vec![EngineEvent::VisibleFailure {
-                        conversation_id: input.conversation.conversation_id.into(),
-                        message_id: input.conversation.message_id.into(),
-                        reason: attach::failure(&error).ok_or(Error::State)?,
-                    }]);
-                }
-            };
+        let files = match attach::admit(
+            bus,
+            identity,
+            &input,
+            self.sender.as_ref(),
+            &id,
+            &self.journal()?.files,
+        )
+        .await
+        {
+            Ok(files) => files,
+            Err(error) if attach::retryable(&error) || error.stops_host() => return Err(error),
+            Err(Error::Unauthorized) => return Ok(Vec::new()),
+            Err(error) => {
+                return Ok(vec![EngineEvent::VisibleFailure {
+                    conversation_id: input.conversation.conversation_id.into(),
+                    message_id: input.conversation.message_id.into(),
+                    reason: attach::failure(&error).ok_or(Error::State)?,
+                }]);
+            }
+        };
         self.stage_input(&input, now_ms, Some(files))
     }
     async fn poll_with_bus(

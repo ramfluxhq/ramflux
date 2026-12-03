@@ -3,6 +3,8 @@
 
 //! Validated bridge file conversion through the account's existing SDK handles.
 
+#[path = "attach/group_source.rs"]
+mod group_source;
 #[path = "attach/objects.rs"]
 mod objects;
 pub(in crate::bridge) use objects::Objects;
@@ -61,6 +63,7 @@ impl Policy {
 pub enum SourceKind {
     InputMessage,
     PeerTurn,
+    GroupPost { sequence: u64, fingerprint: [u8; 32] },
 }
 
 /// Conversion is bound to its source message or an admitted peer turn.
@@ -94,6 +97,17 @@ impl Scope<'_> {
         }
         if self.origin == SourceKind::PeerTurn {
             return Ok(Value::Null);
+        }
+        if let SourceKind::GroupPost { sequence, fingerprint } = self.origin {
+            return group_source::read(
+                bus,
+                &identity,
+                self.conversation,
+                self.message,
+                sequence,
+                &fingerprint,
+            )
+            .await;
         }
         let message = crate::message_input::read(bus, self.conversation, self.message)
             .await?
@@ -1043,13 +1057,22 @@ async fn sdk_policy(bus: &mut impl AgentBus, conversation: &str) -> Result<Polic
 pub(in crate::bridge) async fn admit(
     bus: &mut impl AgentBus,
     identity: &Checkpoint,
-    input: &crate::ConversationInput<'_>,
+    engine_input: &crate::EngineInput<'_>,
+    sender: Option<&Value>,
     turn: &str,
     queue: &Queue,
 ) -> Result<TurnFiles> {
-    let message = crate::message_input::read(bus, input.conversation_id, input.message_id)
-        .await?
-        .ok_or(Error::Unauthorized)?;
+    let input = &engine_input.conversation;
+    let (message, origin) = if engine_input.chat_kind == "group" {
+        group_source::admit(bus, input, sender.ok_or(Error::Unauthorized)?).await?
+    } else {
+        (
+            crate::message_input::read(bus, input.conversation_id, input.message_id)
+                .await?
+                .ok_or(Error::Unauthorized)?,
+            SourceKind::InputMessage,
+        )
+    };
     if message
         .pointer("/content/message/media")
         .and_then(Value::as_array)
@@ -1057,8 +1080,15 @@ pub(in crate::bridge) async fn admit(
     {
         queue.require_peer()?;
     }
-    let revision = message.get("revision").and_then(Value::as_u64).ok_or(Error::State)?;
-    let policy = sdk_policy(bus, input.conversation_id).await?;
+    let (revision, policy) = if matches!(origin, SourceKind::GroupPost { .. }) {
+        // Group files remain refused; their authority and output transport differ from DM.
+        (0, Policy { file_bytes: 0, message_bytes: 0, files: 0 })
+    } else {
+        (
+            message.get("revision").and_then(Value::as_u64).ok_or(Error::State)?,
+            sdk_policy(bus, input.conversation_id).await?,
+        )
+    };
     let identity = Checkpoint {
         account_id: identity.account_id.clone(),
         principal_id: identity.principal_id.clone(),
@@ -1071,7 +1101,7 @@ pub(in crate::bridge) async fn admit(
         turn,
         message: input.message_id,
         revision,
-        origin: SourceKind::InputMessage,
+        origin,
     };
     let descriptions = Service::new(&identity.account_id, &queue.objects)
         .describe(bus, &scope, policy, Sha256::new)
@@ -1082,7 +1112,7 @@ pub(in crate::bridge) async fn admit(
         turn: turn.into(),
         message: input.message_id.into(),
         revision,
-        origin: SourceKind::InputMessage,
+        origin,
         policy,
         descriptions,
         exports: std::collections::BTreeSet::new(),
