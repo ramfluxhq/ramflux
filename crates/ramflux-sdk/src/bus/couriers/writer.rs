@@ -22,6 +22,7 @@ impl Checkpoint {
 pub(crate) struct Writer {
     sender: mpsc::Sender<AccountWork>,
     generation: u64,
+    trace_call: bool,
     #[cfg(test)]
     source_reads: bool,
 }
@@ -30,9 +31,13 @@ impl Writer {
         Self {
             sender,
             generation,
+            trace_call: false,
             #[cfg(test)]
             source_reads: false,
         }
+    }
+    pub(crate) fn traced_call(&self) -> Self {
+        Self { trace_call: true, ..self.clone() }
     }
     #[cfg(test)]
     pub(crate) fn source_reads(&self) -> Self {
@@ -70,7 +75,12 @@ impl Writer {
         let (reply, response) = oneshot::channel();
         #[cfg(test)]
         let source_reads = self.source_reads;
+        let timing =
+            self.trace_call.then(|| crate::client::call::signal_trace::Wait::new("call_writer"));
         let step = Box::new(move |account: &mut LocalBusAccountState| {
+            if let Some(timing) = &timing {
+                timing.point("entered");
+            }
             #[cfg(test)]
             let _source_scope = source_reads
                 .then(|| {

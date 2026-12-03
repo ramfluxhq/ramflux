@@ -247,6 +247,14 @@ impl AccountRuntime {
         if matches!(&work, AccountWork::Courier(_)) {
             tokio::spawn(async {}).await.map_err(|_| SdkError::NetworkingPending)?;
         }
+        let _timing = crate::client::call::signal_trace::Wait::new(match &work {
+            AccountWork::GroupPoll { .. } => "actor_group_poll",
+            AccountWork::ApplyPage { .. } => "actor_receive",
+            AccountWork::Courier(_) => "actor_courier",
+            AccountWork::PrepareMlsReceive { .. } => "actor_mls_receive",
+            AccountWork::AckResults { .. } => "actor_ack_results",
+            _ => "actor_other",
+        });
         let result = self.apply_connection_work_inner(work).await;
         if let Some(account) = self.state.accounts.get(&self.id) {
             super::super::media::reconcile(account);

@@ -9,6 +9,7 @@ pub(crate) mod media_contract;
 pub(crate) mod media_gate;
 pub(crate) mod media_owner;
 pub(crate) mod pcm_bridge;
+pub(crate) mod signal_trace;
 pub(crate) mod state;
 pub(crate) mod video_signaling;
 pub(crate) mod voice_link;

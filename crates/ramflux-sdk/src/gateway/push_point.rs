@@ -183,6 +183,7 @@ impl GatewaySessionEngine {
         &mut self,
         ack: ramflux_protocol::Ack,
     ) -> Result<GatewayCursor, SdkError> {
+        crate::client::call::signal_trace::envelope("ack_submitted", &ack.envelope_id);
         let id = self.incarnation_of("ack")?;
         let frame =
             CapableClientFrame::ack(&id, ack).map_err(|error| client_error("ack", error))?;

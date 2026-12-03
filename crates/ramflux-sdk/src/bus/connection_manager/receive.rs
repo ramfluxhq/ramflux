@@ -283,6 +283,7 @@ async fn wait_engine_idle(
     handle: &ConnectionHandle,
     stop: &mut tokio::sync::watch::Receiver<bool>,
 ) -> bool {
+    let _timing = crate::client::call::signal_trace::Wait::new("receive_engine_idle");
     loop {
         let idle = handle.shared.receive_idle.notified();
         if handle.in_flight_calls() == 0 {
@@ -955,6 +956,8 @@ pub(crate) async fn ack_prepared(
     }
     #[cfg(test)]
     let started = std::time::Instant::now();
+    let trace_id = ack.envelope_id.clone();
+    crate::client::call::signal_trace::envelope("ack_queued", &trace_id);
     let cursor = handle
         .call(
             move |engine| Box::pin(async move { engine.ack(ack).await }),
@@ -963,6 +966,10 @@ pub(crate) async fn ack_prepared(
         .await;
     #[cfg(test)]
     handle.test_record_receive("ack-network", started.elapsed());
+    crate::client::call::signal_trace::envelope(
+        if cursor.is_ok() { "acked" } else { "ack_failed" },
+        &trace_id,
+    );
     let (reply, response) = oneshot::channel();
     work.send(AccountWork::AckResults {
         generation,

@@ -332,7 +332,7 @@ fn queue_description(
     };
     ramflux_protocol::check_media_control(&action).map_err(invalid)?;
     let control = call.control(action, now_unix_timestamp())?;
-    call.pending.push(control);
+    call.queue_control(control);
     Ok(())
 }
 
@@ -370,7 +370,7 @@ fn queue_local_candidates(account: &mut LocalBusAccountState, id: &str) -> Resul
             continue;
         }
         let control = call.control(action, now_unix_timestamp())?;
-        call.pending.push(control);
+        call.queue_control(control);
         current.transport().note_startup(ramflux_webrtc::StartupStage::CandidateQueued);
         pending = pending.saturating_add(1);
     }

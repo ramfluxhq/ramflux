@@ -61,6 +61,7 @@ struct ControlOutcome {
 }
 
 pub(crate) async fn pass(context: SessionContext, writer: Writer) -> Result<bool, SdkError> {
+    let writer = writer.traced_call();
     let ids = writer
         .apply(|account| {
             recover(account)?;
@@ -250,6 +251,7 @@ async fn send_controls(
     if plan.original.retry_at > now_unix_timestamp() {
         return Ok(false);
     }
+    let _timing = call::signal_trace::Wait::new("send_controls");
     let result = Box::pin(async {
         if plan.original.pending.is_empty() {
             return Ok((false, None, Vec::new()));
@@ -317,6 +319,8 @@ async fn deliver_control(
     input_root: &str,
     mut control: Control,
 ) -> Result<Delivered, SdkError> {
+    let _timing = call::signal_trace::Wait::new("deliver_control");
+    call::signal_trace::envelope("material_start", &control.message.envelope_id);
     let request = std::mem::replace(
         &mut control.request,
         SendMaterialRequest { root: None, prekey: None, dm: None },
@@ -333,6 +337,7 @@ async fn deliver_control(
         },
     )
     .await?;
+    call::signal_trace::envelope("material_done", &control.message.envelope_id);
     let route = control.target.federation.clone();
     let extras = std::mem::replace(
         &mut control.extras,
@@ -711,6 +716,7 @@ fn bind_pending_control(
         created_at: signed.intent_created_at.unwrap_or_else(now_unix_timestamp),
         ttl: crate::offline_retention::CALL_SIGNAL_TTL_SECS,
     };
+    call::signal_trace::control("writer_bound", &control, &message.envelope_id);
     let request = account.client.routed_send_material_request(&plan.config, &message)?;
     Ok(Control {
         plan: plan.clone(),
@@ -830,13 +836,14 @@ fn seal_control(
         crate::client::routed::Route::control(),
         material,
     )?;
-    crate::dm::gateway_generated_envelope_from_sealed(
+    let envelope = crate::dm::gateway_generated_envelope_from_sealed(
         &account.client,
         &control.plan.config,
         &mut control.message,
         sealed,
-    )
-    .map(Some)
+    )?;
+    call::signal_trace::envelope("sealed", &envelope.envelope_id);
+    Ok(Some(envelope))
 }
 fn release(_context: &SessionContext, _writer: &Writer, _id: &str) {
     // Node relay allocation is removed in U3. This pass does not hold a lease.
