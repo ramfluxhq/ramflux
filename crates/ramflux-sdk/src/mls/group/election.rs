@@ -247,7 +247,8 @@ pub(super) fn prepare(
     {
         return Err(host::fail("policy_rejected", "KeyPackage pseudonym"));
     }
-    super::revocation::require_admission(client, &opened, row.kind)?;
+    super::revocation::require_admission(client, &opened, row.kind)
+        .map_err(|error| SdkError::InboundPending(error.to_string()))?;
     let package_ref = parts.mls.validate_add_package(&group.group_id, &row.key_package)?;
     Ok(Ready {
         entry: admission::Entry { admission: entry, nonce: row.request_nonce, package_ref },
@@ -374,6 +375,7 @@ fn select(
         }
         let ready = match prepare(client, parts, group, &row, now) {
             Ok(ready) => ready,
+            Err(SdkError::InboundPending(_)) => continue,
             Err(
                 error @ SdkError::Mls {
                     code:
