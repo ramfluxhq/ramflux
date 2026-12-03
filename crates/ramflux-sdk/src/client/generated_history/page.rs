@@ -54,10 +54,11 @@ impl Transfer {
             return Err(refused("retired history transfer"));
         }
         if !self.id.is_empty() && self.id != page.transfer_id {
-            if now.saturating_sub(self.accepted_at) < 60
-                || page.page != 0
-                || page.previous_page_digest != [0; 32]
-            {
+            // The state is keyed by the authenticated source, so another source can never reach
+            // this branch. The same source re-staging from page zero cleanly replaces its own
+            // chain at once (items already imported stay, re-sent ones settle as replays); a
+            // different id that is not a fresh chain start is still interleaving.
+            if page.page != 0 || page.previous_page_digest != [0; 32] {
                 return Err(refused("interleaved history transfer"));
             }
             if self.retired.len() >= RETIRED_CAPACITY {
@@ -123,6 +124,21 @@ fn item_refusal(error: SdkError) -> Result<crate::error::GeneratedRefusalCode, S
     }
 }
 
+fn short(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().take(4).fold(String::new(), |mut out, byte| {
+        let _ = write!(out, "{byte:02x}");
+        out
+    })
+}
+
+/// Names the failing check without logging ids or content.
+fn staged<T>(stage: &'static str, result: Result<T, SdkError>) -> Result<T, SdkError> {
+    result.inspect_err(|error| {
+        tracing::debug!(stage, %error, "own history item check failed");
+    })
+}
+
 impl RamfluxClient {
     fn import_history_page_item(
         &self,
@@ -139,20 +155,20 @@ impl RamfluxClient {
             crate::client::call::history::open_summary_history(&item.exact_inner)?
         {
             // The message verifier requires kind 1 and a sender envelope. A summary has neither.
-            self.authorize_history_message_scope(&identity)?;
-            self.import_generated_history_message(source, item)?;
+            staged("summary_scope", self.authorize_history_message_scope(&identity))?;
+            staged("summary_import", self.import_generated_history_message(source, item))?;
             return Ok(());
         }
         let identity = if edited(item)? {
-            self.verify_generated_edited_history_item(item)?
+            staged("edited_origin", self.verify_generated_edited_history_item(item))?
         } else {
-            Self::verify_history_message_origin(item)?.0
+            staged("origin", Self::verify_history_message_origin(item))?.0
         };
-        self.authorize_history_message_scope(&identity)?;
+        staged("scope", self.authorize_history_message_scope(&identity))?;
         if edited(item)? {
-            self.apply_generated_history_edit(entry, item)?;
+            staged("edit_apply", self.apply_generated_history_edit(entry, item))?;
         } else {
-            self.import_generated_history_message(source, item)?;
+            staged("import", self.import_generated_history_message(source, item))?;
         }
         Ok(())
     }
@@ -199,8 +215,12 @@ impl RamfluxClient {
                 let code = match imported {
                     Ok(()) => continue,
                     Err(error) => {
-                        tracing::debug!(item = index, %error, "own history item deferred or refused");
-                        item_refusal(error)?
+                        let code = item_refusal(error)?;
+                        tracing::warn!(
+                            transfer = %short(&page.transfer_id), page = page.page, item = index,
+                            code = ?code, "own history item refused; page still advances"
+                        );
+                        code
                     }
                 };
                 if state.refusals.len() >= RETIRED_CAPACITY {
@@ -213,6 +233,10 @@ impl RamfluxClient {
                     code,
                 });
             }
+            tracing::debug!(
+                transfer = %short(&page.transfer_id), page = page.page, items = page.items.len(),
+                "own history page accepted"
+            );
             db.persist_actor_state(&key, &state)?;
             Ok(())
         })

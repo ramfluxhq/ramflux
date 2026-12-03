@@ -83,6 +83,13 @@ impl RamfluxClient {
         // Its peer scope must already be established by native contact bootstrap;
         // an own-root history forwarder cannot invent a new relationship here.
         let peer = if author.account_anchor == own {
+            if thread.is_none() {
+                // Contact bootstrap on this device can land after the history page. Not ready:
+                // the inbound retry (bounded by the inbox failure policy) asks again later.
+                return Err(SdkError::InboundPending(
+                    "history peer conversation not established yet".into(),
+                ));
+            }
             roots
                 .as_ref()
                 .filter(|roots| roots.len() == 2 && roots.contains(&own))

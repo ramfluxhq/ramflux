@@ -22,6 +22,11 @@ pub(crate) struct Author {
     pub(crate) device: ramflux_crypto::RootQualifiedDeviceRef,
 }
 
+fn named(error: EvidenceError, check: &'static str) -> EvidenceError {
+    tracing::debug!(check, "history origin authority check failed");
+    error
+}
+
 pub(crate) fn authority(
     outer: &Value,
     manifest: &g::NativeCustodyManifest,
@@ -29,14 +34,15 @@ pub(crate) fn authority(
 ) -> Result<Author, SdkError> {
     let bad = EvidenceError::OriginCommitmentMismatch;
     let manifest: ramflux_protocol::custody::CustodyManifest =
-        ramflux_protocol::custody::decode(&manifest.canonical, 5 * 1024 * 1024).map_err(|_| bad)?;
+        ramflux_protocol::custody::decode(&manifest.canonical, 5 * 1024 * 1024)
+            .map_err(|_| named(bad, "authority_manifest_decode"))?;
     let issued = outer["created_at"].as_u64().ok_or(bad)?;
     let verified = crate::custody::verify_public_authority(
         &manifest.publication,
         manifest.custodian_publication.as_ref(),
         issued,
     )
-    .map_err(|_| bad)?;
+    .map_err(|_| named(bad, "authority_publication"))?;
     let root = &verified.envelope().body.account_anchor;
     let author = identity.author.as_ref().ok_or(bad)?;
     if author.account_anchor != *root
@@ -45,14 +51,16 @@ pub(crate) fn authority(
             != Some(verified.envelope().body.principal_id.as_str())
         || outer["ext"]["source_root_commitment"].as_str() != Some(root.as_str())
     {
-        return Err(bad.into());
+        return Err(named(bad, "authority_outer_binding").into());
     }
     let device = ramflux_protocol::custody::DeviceRef {
         account_anchor: root.clone(),
         device_id: author.device_id.clone(),
         device_epoch: author.device_epoch,
     };
-    let certified = verified.authorize(&device, "message", issued).map_err(|_| bad)?;
+    let certified = verified
+        .authorize(&device, "message", issued)
+        .map_err(|_| named(bad, "authority_device_not_authorized"))?;
     ramflux_protocol::verify_sender_signature(
         outer,
         ramflux_protocol::SenderTranscriptMode::Evidence,
