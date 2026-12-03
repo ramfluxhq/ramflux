@@ -1046,18 +1046,17 @@ fn apply_state(
 ) -> Result<(), SdkError> {
     let now_ms = entry.appended_at_ms;
     let log_seq = entry.seq;
-    if bytes.len() > super::admission::MAX_BYTES
-        && serde_json::from_slice::<StateKind>(bytes)
-            .is_ok_and(|state| matches!(state.kind, Some(StateTag::Roster)))
-    {
+    let roster_state = serde_json::from_slice::<StateKind>(bytes)
+        .is_ok_and(|state| matches!(state.kind, Some(StateTag::Roster)));
+    if bytes.len() > super::admission::MAX_BYTES && roster_state {
         return Err(fail("too_large", "admission State exceeds 1 MiB"));
     }
-    if entry.envelope.header.revoke_ban_ids.is_empty()
+    if !roster_state
+        && entry.envelope.header.revoke_ban_ids.is_empty()
         && matches!(entry.envelope.header.auth, ramflux_crypto::large_group::EnvAuth::AdminSig(_))
         && entry.envelope.header.post_id == super::settings::document_id(bytes)?
     {
-        require_state_admin(parts, group, sender_leaf)?;
-        return super::settings::receive(parts, group, bytes, entry);
+        return apply_settings(parts, group, bytes, sender_leaf, entry);
     }
     let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
         if !entry.envelope.header.revoke_ban_ids.is_empty() {
@@ -1085,8 +1084,7 @@ fn apply_state(
             super::authority::dissolve(parts, group, entry)?;
         }
         Some("settings") => {
-            require_state_admin(parts, group, sender_leaf)?;
-            super::settings::receive(parts, group, bytes, entry)?;
+            apply_settings(parts, group, bytes, sender_leaf, entry)?;
         }
         Some("unban") => super::ban::apply_unban(parts, group, entry, sender_leaf, &value)?,
         Some("roster") => {
@@ -1094,6 +1092,9 @@ fn apply_state(
                 return Err(fail("too_large", "admission State exceeds 1 MiB"));
             }
             super::roster::apply_state(parts.store, group, &value)?;
+            if entry.seq == 1 && (value.get("name").is_some() || value.get("approval").is_some()) {
+                apply_settings(parts, group, bytes, sender_leaf, entry)?;
+            }
         }
         Some("snapshot") => {
             super::roster::apply_snapshot(
@@ -1110,6 +1111,23 @@ fn apply_state(
         _ => {}
     }
     Ok(())
+}
+
+fn apply_settings(
+    parts: &Parts<'_>,
+    group: &mut GroupRow,
+    bytes: &[u8],
+    sender_leaf: u32,
+    entry: &ramflux_crypto::large_group::LogView,
+) -> Result<(), SdkError> {
+    if let Err(error) = require_state_admin(parts, group, sender_leaf) {
+        // Roster storage failures use the group's internal backend error code.
+        if matches!(error, SdkError::Mls { code: "internal", .. } | SdkError::Storage(_)) {
+            return Err(error);
+        }
+        return super::settings::drop_error(parts, group, entry.seq, error);
+    }
+    super::settings::receive(parts, group, bytes, entry)
 }
 
 fn require_state_admin(

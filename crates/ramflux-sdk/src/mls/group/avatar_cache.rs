@@ -3,16 +3,14 @@
 
 //! Atomic, bounded member-image cache and account lifecycle erasure.
 
-use super::{
-    host::{self, fail},
-    settings,
-    store::Store,
-};
-use crate::{RamfluxClient, SdkError};
+use super::host::{self, fail};
+use crate::SdkError;
 use std::{
     io::{Read as _, Write as _},
     path::Path,
 };
+
+const CACHE_MAX: u64 = 262_144;
 
 pub(super) fn write(path: &Path, bytes: &[u8]) -> Result<(), SdkError> {
     let dir = path.parent().ok_or_else(|| fail("storage", "avatar cache directory"))?;
@@ -24,9 +22,7 @@ pub(super) fn write(path: &Path, bytes: &[u8]) -> Result<(), SdkError> {
     }
     if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file()) {
         let mut cached = Vec::new();
-        std::fs::File::open(path)?
-            .take((settings::IMAGE_MAX + 1) as u64)
-            .read_to_end(&mut cached)?;
+        std::fs::File::open(path)?.take(CACHE_MAX + 1).read_to_end(&mut cached)?;
         if cached == bytes {
             return Ok(());
         }
@@ -54,7 +50,13 @@ pub(super) fn write(path: &Path, bytes: &[u8]) -> Result<(), SdkError> {
     result.map_err(SdkError::from)
 }
 
-pub(crate) fn erase_account_cache(root: &Path, owner: &str) -> Result<(), SdkError> {
+pub(crate) fn erase_account_cache(root: &Path, owner: &str) {
+    if let Err(error) = try_erase_account_cache(root, owner) {
+        tracing::warn!(%error, "account group-avatar cache cleanup failed");
+    }
+}
+
+fn try_erase_account_cache(root: &Path, owner: &str) -> Result<(), SdkError> {
     let dir =
         root.join("group-avatar-cache").join(blake3::hash(owner.as_bytes()).to_hex().as_str());
     match std::fs::symlink_metadata(&dir) {
@@ -64,18 +66,4 @@ pub(crate) fn erase_account_cache(root: &Path, owner: &str) -> Result<(), SdkErr
         Err(error) => return Err(error.into()),
     }
     Ok(())
-}
-
-pub(crate) fn erase_account_images(client: &RamfluxClient) -> Result<(), SdkError> {
-    let db = client.account_db()?;
-    let store = Store::with_owner(db.mls_kv(), db.local_account_id.clone());
-    let pending = store.staging();
-    for id in store.index_ids()? {
-        // Keep the sequence fence: after unlock, mutations require an authenticated refresh.
-        pending.remove("rf/lg/settings", &id)?;
-        pending.remove("rf/lg/settings-proof", &id)?;
-        pending.remove("rf/lg/settings-retained", &id)?;
-    }
-    pending.commit_projection()?;
-    erase_account_cache(&super::join::data_root(client)?, &db.local_account_id)
 }

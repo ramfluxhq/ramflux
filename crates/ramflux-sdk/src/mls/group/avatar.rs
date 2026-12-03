@@ -27,6 +27,7 @@ impl GroupEngine<'_> {
         let group = commit::load_group(&store, id)?;
         super::ownership::require_active(&group)?;
         admin::require_admin(&group)?;
+        let observed = settings::sequence(&store, id)?;
         let avatar = if let Some(prepare) = prepare {
             let bytes = crate::attachment_send::avatar_prepare(self.client, prepare, id, now_ms)?;
             let image = crate::bus::sanitize_avatar(&bytes)?;
@@ -38,6 +39,7 @@ impl GroupEngine<'_> {
             Value::Null
         };
         self.require_current(id, now_ms).await?;
+        settings::ensure_sequence(&store, id, observed)?;
         let mut group = commit::load_group(&store, id)?;
         admin::require_admin(&group)?;
         let body = settings::document(&store, &group, None, None, Some(avatar))?;
@@ -48,7 +50,6 @@ impl GroupEngine<'_> {
         store.put_group_merged(parts.mls, &group)?;
         let events = self.apply(id, now_ms).await?;
         self.events.borrow_mut().extend(events);
-        settings::confirmed(&store, id, seq)?;
         Ok(json!({"state":"applied","log_seq":seq,"avatar":settings::avatar_view(&store,id)?}))
     }
 

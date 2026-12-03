@@ -807,6 +807,7 @@ impl GroupEngine<'_> {
         if name.is_none() && approval.is_none() && push.is_none() {
             return Err(fail("bad_request", "settings"));
         }
+        let observed = super::settings::sequence(&self.store_handle()?, group_id)?;
         self.require_current(group_id, now_ms).await?;
         open_parts!(self, store, parts);
         if let Some(mode) = push {
@@ -821,9 +822,12 @@ impl GroupEngine<'_> {
             .await?;
         }
         if name.is_some() || approval.is_some() {
+            if push.is_some() {
+                self.require_current(group_id, now_ms).await?;
+            }
+            super::settings::ensure_sequence(&store, group_id, observed)?;
             let seq = admin::set_named(&parts, group_id, name, approval, now_ms).await?;
             self.push_events(self.apply(group_id, now_ms).await?);
-            super::settings::confirmed(&store, group_id, seq)?;
             return Ok(json!({ "state": "applied", "log_seq": seq }));
         }
         Ok(json!({ "state": "applied" }))
@@ -881,7 +885,7 @@ async fn seed_owner(
     };
     let parts =
         Parts { mls: engine.runtime.mls(), store: &store, root: join::data_root(engine.client)? };
-    let body = super::settings::seed_document(&store, &group, &super::roster::state(&admission)?)?;
+    let body = super::settings::seed_document(&group, &super::roster::state(&admission)?)?;
     let seq = super::admin::admin_state(&parts, &mut group, &body, now_ms).await?;
     super::roster::remember(&store, group_id, &admission)?;
     super::roster::activate(&store, group_id, &[opened.p])?;

@@ -34,10 +34,10 @@ Tier is always 1000. `group_id` is 32 bytes, hex or base64url as the rest of the
 | `group.member.unban` | `{group_id, anchor}` | `{state: applied, log_seq}` or `{state: unchanged}` | `not_admin`, `policy_not_ready`, `group_dissolved` |
 | `group.bans.list` | `{group_id, cursor?, limit?}` | `{rows[{anchor, display, display_source, ai_flag, banned_at, by}], cursor?}` | `not_admin`, `policy_not_ready`, `group_dissolved` |
 | `group.role.set` | `{group_id, anchor, role: admin \| member}` | `{state: committed, log_seq, appended_at}` | `not_admin{required: owner}` for promotion, `not_admin{required: admin}` for demotion, `owner_protected`, `paced` |
-| `group.avatar.set` | `{group_id, image: prepare_id}` | `{state: applied, log_seq, avatar: {avatar_id, updated_at}}` | `not_admin`, `avatar_too_large`, `avatar_invalid_image`, `settings_conflict`, `settings_unavailable`, prepare ownership/expiry errors |
-| `group.avatar.clear` | `{group_id}` | `{state: applied, log_seq, avatar: null}` | `not_admin`, `not_member`, `settings_conflict`, `settings_unavailable` |
+| `group.avatar.set` | `{group_id, image: prepare_id}` | `{state: applied, log_seq, avatar: {avatar_id, updated_at}}` | `not_admin`, `avatar_too_large`, `avatar_invalid_image`, `settings_conflict`, prepare ownership/expiry errors |
+| `group.avatar.clear` | `{group_id}` | `{state: applied, log_seq, avatar: null}` | `not_admin`, `not_member`, `settings_conflict` |
 | `group.avatar.get` | `{group_id}` | `{avatar: {avatar_id, updated_at}, path}` or `{avatar: null, path: null}` | `not_member`, membership/policy gate errors |
-| `group.settings.set` | `{group_id, name?, approval?, push?}` | name/approval: `{state: applied, log_seq}`; push only: `{state: applied}` | `not_admin` (name/approval only), `settings_conflict`, `settings_unavailable`, `paced`, `not_member` |
+| `group.settings.set` | `{group_id, name?, approval?, push?}` | name/approval: `{state: applied, log_seq}`; push only: `{state: applied}` | `not_admin` (name/approval only), `settings_conflict`, `paced`, `not_member` |
 | `group.catch_up` | `{group_id, skip?: bool}` | `{state: running \| idle, done, total}` or `{state: rejoining}` | `not_member`, `rate_limited` |
 | `group.void` | `{group_id, log_seq}` | `{state: voided, epoch}` | `not_admin`, `void_not_head{head_log_seq}` |
 
@@ -248,28 +248,36 @@ snapshot. Previously applied settings sequences never regress. As with roster
 snapshot delivery, a bootstrap requires an honest online member; a malicious
 snapshot sender can withhold settings that the joiner cannot decrypt in an older MLS
 epoch. A newer settings entry successfully applied from the retained log takes
-precedence over an older snapshot proof. Before its first settings base arrives,
-a joiner retains up to 16 valid settings documents and replays them in log order
-after the snapshot, including compare-and-set conflict checks. A snapshot without settings preserves
+precedence over an older snapshot proof. A snapshot without settings preserves
 known name and approval. An omitted or stale bootstrap proof cannot establish
 which inaccessible pre-join revision was latest; there is no authenticated latest
-settings pointer on the host. A standalone receipt also cannot prove that its
-base won a historical concurrent race. Bootstrap still relies on an honest online
-member for completeness and that historical outcome.
+settings pointer on the host. An honest online member remains necessary for
+bootstrap completeness. A subsequent newer valid proof or live State replaces a
+stale bootstrap view without requiring intermediate revisions.
 
-Every complete settings document carries its `base_seq`. Live apply installs it
-only when that sequence matches the installed settings sequence; otherwise it
-records a drop and advances the cursor. The sender receives `settings_conflict`
-and can call `group.refresh`, read the current settings, and retry. Signed but
-unusable documents are recorded and skipped without replacing the current settings.
+Apply uses the highest valid host-log settings sequence, independently on every
+device. Senders read their local settings sequence, catch up before submission,
+and return `settings_conflict` if that sequence changed during catch-up. Clients
+can refresh and retry. A change accepted after this final check has a small race
+window: host-log ordering resolves it with last-writer-wins. Both callers can
+succeed; all devices converge to the last valid document. Complete documents carry
+no base sequence and no receiver-side conflict chain. Unusable settings or proof
+content, binding, signature, base64, count, or image is logged and dropped while
+replay advances; storage failures remain retryable errors.
+
 Names must be nonempty after trimming, at most 256 UTF-8 bytes, and contain no
-control characters. Initial settings share the owner seed State; creating a group
-does not submit a second settings State or spend another commit token.
+control characters. The original owner roster State carries additive name and
+approval fields. Its admission still runs through the regular roster installer;
+creation does not submit another State or spend another commit token.
 
 Cache writes use a private temporary file and atomic rename, and unchanged bytes
-are not rewritten. Leave, removal and dissolution erase local settings and image
-cache. Account lock/sign-out removes the stored image and its bootstrap proof,
-retaining the sequence fence. After unlock the image is unavailable until an
-authenticated snapshot or later settings entry restores it; mutations return
-`settings_unavailable` in the meantime. Account removal erases its database,
-custody directory, and image cache; it does not wipe the shared daemon data root.
+are not rewritten. The cache contains the locally sanitized PNG. Its encoding can
+differ across SDK versions; `avatar_id` identifies the sender PNG in the signed
+document. Received input stays capped at40960 bytes; shared image decode/dimension
+and output-memory bounds remain, without a version-dependent40960-byte check on
+re-encoding. Leave, removal, dissolution and account erase purge stored settings
+and plaintext cache. Account lock/sign-out remove only the plaintext cache;
+encrypted settings and their proof stay inside the encrypted account store.
+Cache cleanup errors warn and do not abort lock, sign-out or erase. Account erase
+already removes account database/object/segment payloads and custody; it does not
+wipe the shared daemon data root.

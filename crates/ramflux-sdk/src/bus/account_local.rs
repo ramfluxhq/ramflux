@@ -152,7 +152,7 @@ pub(super) fn erase(
     vault: &dyn crate::custody::PrimaryVault,
     id: &str,
 ) -> Result<(), SdkError> {
-    crate::mls::group::erase_avatar_cache(root, id)?;
+    crate::mls::group::erase_avatar_cache(root, id);
     delete_secrets(root, vault, id)?;
     forget_database(index, id)?;
     // The stopped managed host's object and pending directories are owned by this tree.

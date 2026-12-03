@@ -7,9 +7,7 @@ mod admin;
 mod avatar;
 mod avatar_cache;
 pub(crate) use avatar::size_error as avatar_size_error;
-pub(crate) use avatar_cache::{
-    erase_account_cache as erase_avatar_cache, erase_account_images as erase_avatar_images,
-};
+pub(crate) use avatar_cache::erase_account_cache as erase_avatar_cache;
 mod admission;
 mod admit;
 mod apply;
