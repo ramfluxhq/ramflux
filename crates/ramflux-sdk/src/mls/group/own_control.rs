@@ -461,7 +461,7 @@ impl GroupEngine<'_> {
                 || !request.owner_device.as_ref().is_some_and(|named| {
                     named.account_anchor == owner.anchor && named.device_id == owner.device_id
                 })
-                || request.to_anchor != owner.anchor
+                || !ownership::transfer_matches(&request.to_anchor, &owner.anchor, &owner.device_id)
             {
                 return Err(host::fail("policy_rejected", "unchanged owner result binding"));
             }
@@ -657,7 +657,7 @@ fn project_authority_change(
     let named_owner = json!({"anchor":owner.anchor,"device_id":owner.device_id});
     let named_previous = json!({"anchor":previous.anchor,"device_id":previous.device_id});
     if reply.state != "committed"
-        || request.to_anchor != owner.anchor
+        || !ownership::transfer_matches(&request.to_anchor, &owner.anchor, &owner.device_id)
         || !request.owner_device.as_ref().is_some_and(|named| {
             named.account_anchor == previous.anchor && named.device_id == previous.device_id
         })

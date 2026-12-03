@@ -84,6 +84,71 @@ pub(super) fn owner_json(row: &RosterEntry) -> Result<Value, SdkError> {
     Ok(json!({"anchor":row.anchor,"device_id":device}))
 }
 
+/// A qualified transfer names one own device; an account-only transfer keeps account selection.
+pub(super) fn transfer_matches(to: &str, anchor: &str, device: &str) -> bool {
+    match to.split_once('/') {
+        Some((named_anchor, named_device)) => named_anchor == anchor && named_device == device,
+        None => to == anchor,
+    }
+}
+
+fn transfer_target(
+    client: &crate::RamfluxClient,
+    parts: &Parts<'_>,
+    group: &GroupRow,
+    to: &str,
+) -> Result<RosterEntry, SdkError> {
+    let Some((anchor, device)) = to.split_once('/') else {
+        let target = select(parts, group, to)?;
+        if target.ai_flag != 0 {
+            return Err(host::fail("policy_rejected", "agent cannot hold ownership"));
+        }
+        return Ok(target);
+    };
+    if anchor != client.own_account_anchor()? || device.is_empty() || device.contains('/') {
+        return Err(host::fail("bad_request", "handover requires one own device"));
+    }
+    let leaving: Vec<[u8; 32]> =
+        parts.store.read("rf/lg/leaves", &group.group_id)?.unwrap_or_default();
+    let target = parts
+        .store
+        .roster(&group.group_id)?
+        .into_iter()
+        .find(|row| {
+            row.anchor == anchor
+                && row.devices.len() == 1
+                && row.devices.first().is_some_and(|id| id == device)
+        })
+        .ok_or_else(|| host::fail("member_not_found", "handover device is not a group member"))?;
+    if target.ai_flag != 0 || target.leaf.is_none() || leaving.contains(&target.p) {
+        return Err(host::fail("policy_rejected", "handover requires an active non-agent leaf"));
+    }
+    let now = crate::custody::network_now()?;
+    let authority = client.current_custody_authority(anchor, now)?.ok_or_else(|| {
+        host::fail("credential_rejected", "handover device authority unavailable")
+    })?;
+    let enrolled = authority
+        .envelope()
+        .body
+        .devices
+        .iter()
+        .find(|row| row.device_id == device)
+        .ok_or_else(|| host::fail("credential_rejected", "handover device is not enrolled"))?;
+    let certificate = authority.authorize(
+        &ramflux_protocol::custody::DeviceRef {
+            account_anchor: anchor.to_owned(),
+            device_id: device.to_owned(),
+            device_epoch: enrolled.device_epoch,
+        },
+        "group",
+        now,
+    )?;
+    if certificate.principal_kind != ramflux_protocol::PrincipalKind::Human {
+        return Err(host::fail("policy_rejected", "handover requires a human device"));
+    }
+    Ok(target)
+}
+
 fn select(parts: &Parts<'_>, group: &GroupRow, anchor: &str) -> Result<RosterEntry, SdkError> {
     let leaving: Vec<[u8; 32]> =
         parts.store.read("rf/lg/leaves", &group.group_id)?.unwrap_or_default();
@@ -297,6 +362,17 @@ impl GroupEngine<'_> {
         deadline_ms: u64,
         now_ms: u64,
     ) -> Result<Value, SdkError> {
+        let mut body = body.clone();
+        // Bind account-only self transfers to the requesting device before persisting or forwarding.
+        if method == "group.owner.transfer"
+            && body.get("to").and_then(Value::as_str)
+                == Some(self.client.own_account_anchor()?.as_str())
+        {
+            let own = self.client.owned_device_identity()?;
+            let to = body.get_mut("to").ok_or_else(|| host::fail("bad_request", "to"))?;
+            *to = json!(format!("{}/{}", own.root_commitment(), own.device_id()));
+        }
+        let body = &body;
         let (group_id, fingerprint) = command_input(method, body, operation_id)?;
         let store = self.store_handle()?;
         let parts =
@@ -347,7 +423,7 @@ impl GroupEngine<'_> {
                     );
                 }
                 let mut row = new_operation(&group, method, fingerprint, previous, &attempt)?;
-                prepare(&parts, &group, &key, &mut row, body, now_ms)?;
+                prepare(self.client, &parts, &group, &mut row, &attempt)?;
                 if let Some(result) = &row.result {
                     return Ok(result.clone());
                 }
@@ -437,19 +513,21 @@ fn required_text<'a>(body: &'a Value, name: &str) -> Result<&'a str, SdkError> {
 }
 
 fn prepare(
+    client: &crate::RamfluxClient,
     parts: &Parts<'_>,
     group: &GroupRow,
-    key: &[u8; 32],
     operation: &mut Operation,
-    body: &Value,
-    now_ms: u64,
+    attempt: &Attempt<'_>,
 ) -> Result<(), SdkError> {
     match operation.method.as_str() {
-        "group.role.set" => prepare_role(parts, group, key, operation, body),
+        "group.role.set" => prepare_role(parts, group, &attempt.key, operation, attempt.body),
         "group.owner.transfer" => {
-            prepare_transfer(parts, group, key, operation, required_text(body, "to")?, now_ms)
+            let target = transfer_target(client, parts, group, required_text(attempt.body, "to")?)?;
+            prepare_transfer(parts, group, &attempt.key, operation, &target, attempt.now_ms)
         }
-        "group.dissolve" => prepare_dissolve(parts, group, key, operation, now_ms),
+        "group.dissolve" => {
+            prepare_dissolve(parts, group, &attempt.key, operation, attempt.now_ms)
+        }
         _ => Err(host::fail("bad_request", "authority method")),
     }
 }
@@ -501,16 +579,15 @@ fn prepare_transfer(
     group: &GroupRow,
     key: &[u8; 32],
     operation: &mut Operation,
-    target_anchor: &str,
+    target: &RosterEntry,
     now_ms: u64,
 ) -> Result<(), SdkError> {
     let pending = parts.store.staging();
     let owner = super::presentation::subject(parts.store, group, &group.owner_p)?;
-    if owner.anchor == target_anchor {
+    if target.p == group.owner_p {
         finish(&pending, key, operation, json!({"state":"unchanged","owner":owner_json(&owner)?}))?;
         return pending.commit_projection();
     }
-    let target = select(parts, group, target_anchor)?;
     let authority = authority::current(parts.store, group)?;
     if authority.count >= ramflux_crypto::large_group::AUTHORITY_LIMIT {
         return Err(host::fail("authority_limit", "authority proof chain is full"));
@@ -537,7 +614,7 @@ fn prepare_transfer(
     let aad = header.aad_bytes();
     let staged = parts.mls.update_with(&group.group_id, CommitMeta { aad: &aad })?;
     operation.envelope = signed(header, group, staged.output().message.clone())?;
-    operation.result_template = json!({"state":"committed","owner":owner_json(&target)?,"previous_owner":owner_json(&owner)?});
+    operation.result_template = json!({"state":"committed","owner":owner_json(target)?,"previous_owner":owner_json(&owner)?});
     save(&pending, key, operation)?;
     pending.write(IN_FLIGHT, &group.group_id, key)?;
     commit::remember_outbox(&pending, group, operation.envelope.clone(), "commit", now_ms)?;
