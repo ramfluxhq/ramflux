@@ -5,7 +5,7 @@
 use super::{
     CapturedAccount,
     format::{self, Metadata, Unpack},
-    io::{PartialFile, PrivateDirectory, ProgressIo, check_space},
+    io::{PartialFile, PrivateDirectory, ProgressIo, check_output_space, check_space},
     service::{BackupJobs, now},
 };
 use crate::SdkError;
@@ -213,7 +213,7 @@ impl BackupJobs {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(std::path::Path::new("."));
-        check_space(destination, estimate.saturating_add(20 * 1024 * 1024))?;
+        check_output_space(destination, estimate.saturating_add(20 * 1024 * 1024))?;
         let database = directory.join("account.db");
         let mut snapshot = captured
             .reader
@@ -257,7 +257,7 @@ impl BackupJobs {
         let metadata = archive_metadata(captured.identity, &database, &snapshot.key)?;
         let size =
             std::fs::metadata(&database).map_err(|_| failure(BackupFailureCode::Unreadable))?.len();
-        check_space(parent, size.saturating_add(20 * 1024 * 1024))?;
+        check_output_space(parent, size.saturating_add(20 * 1024 * 1024))?;
         let temporary = parent.join(format!(".ramflux-backup-{}.partial", job.job_id));
         super::recovery::remember_partial_output(&directory, &temporary)
             .map_err(|_| failure(BackupFailureCode::NotWritable))?;

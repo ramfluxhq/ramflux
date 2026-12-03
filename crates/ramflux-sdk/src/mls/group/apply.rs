@@ -1064,7 +1064,7 @@ fn apply_state(
     bytes: &[u8],
     sender_leaf: u32,
     entry: &ramflux_crypto::large_group::LogView,
-    _events: &mut Vec<GroupEvent>,
+    events: &mut Vec<GroupEvent>,
 ) -> Result<(), SdkError> {
     let now_ms = entry.appended_at_ms;
     let log_seq = entry.seq;
@@ -1119,6 +1119,8 @@ fn apply_state(
             }
         }
         Some("snapshot") => {
+            // A fresh joiner holds an empty verified roster until this first snapshot.
+            let was_empty = parts.store.roster(&group.group_id)?.is_empty();
             super::roster::apply_snapshot(
                 parts,
                 group,
@@ -1128,6 +1130,10 @@ fn apply_state(
             )?;
             parts.store.write("rf/lg/snapshot-seq", &group.group_id, &log_seq)?;
             parts.store.remove("rf/lg/snapshot-due", &group.group_id)?;
+            if was_empty {
+                // Existing settings event: clients reload info, members and owner.
+                events.push(events::settings_event(&group.group_id, None, None, None));
+            }
         }
         Some("join_key") => super::rotation::receive(parts, group, &value, now_ms)?,
         _ => {}

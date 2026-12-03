@@ -227,12 +227,21 @@ pub(super) fn member(row: &RosterEntry, group: &GroupRow) -> Value {
     Value::Object(author_fields(row, group))
 }
 
+/// Retryable: a fresh joiner has no verified roster until its first snapshot installs.
+pub(super) fn not_ready() -> SdkError {
+    host::fail("not_ready", "group roster not ready: awaiting the verified snapshot")
+}
+
 pub(super) fn subject(
     store: &Store,
     group: &GroupRow,
     p: &[u8; 32],
 ) -> Result<RosterEntry, SdkError> {
-    store.roster(&group.group_id)?.into_iter().find(|row| &row.p == p).ok_or_else(|| {
+    let roster = store.roster(&group.group_id)?;
+    if roster.is_empty() && group.dissolved_seq.is_none() {
+        return Err(not_ready());
+    }
+    roster.into_iter().find(|row| &row.p == p).ok_or_else(|| {
         host::fail("policy_rejected", "service subject missing from verified roster")
     })
 }

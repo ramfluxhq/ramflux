@@ -162,6 +162,10 @@ const CLIENT_EXEMPT: &[(ClientKey, &str)] = &[
         ClientKey::Exact("own-contact/last-refresh"),
         "wall-clock stamp of the contact backfill timer",
     ),
+    (
+        ClientKey::Exact("contact-request/maintenance-next"),
+        "next wall-clock run of the 60 s contact request maintenance timer",
+    ),
     (ClientKey::Exact("sync/tick"), "monotonic tick counter of the sync status timer"),
     (ClientKey::Exact("sync/status"), "published sync status snapshot, no message data"),
     (ClientKey::Exact("sync/health"), "published node health snapshot, no message data"),
@@ -204,6 +208,11 @@ const NODE_EXEMPT: &[(&str, &str, &str)] = &[
         "pre-auth admission counters bumped by every connection",
     ),
     ("ramflux-router", "router_session_entry_v1", "router session binding written on reconnect"),
+    (
+        "ramflux-router",
+        "custody_registered_v1",
+        "delivery id and wall-clock time, rewritten by the registration of every reconnect",
+    ),
     ("ramflux-router", "router_replay_tuple_v1", "router replay-guard tuples of admitted frames"),
     ("ramflux-router", "router_replay_expiry_v1", "expiry index of the router replay tuples"),
 ];
@@ -712,23 +721,18 @@ fn require_regular(path: &Path) -> e2e::Result<()> {
 fn assert_same_stores(before: &Persistence, after: &Persistence) -> e2e::Result<()> {
     let left = comparable(before);
     let right = comparable(after);
-    if let Some(diff) = nested_diff("client", &left.client, &right.client) {
-        return Err(diff.into());
-    }
-    if let Some(diff) = nested_diff("node", &left.node, &right.node) {
-        return Err(diff.into());
-    }
+    let mut diffs = nested_diff("client", &left.client, &right.client);
+    diffs.extend(nested_diff("node", &left.node, &right.node));
     if left.wal != right.wal {
         let source = if left.wal.len() > right.wal.len() { &left.wal } else { &right.wal };
-        return Err(format!(
+        diffs.push(format!(
             "router wal changed: before={} after={} sample={}",
             left.wal.len(),
             right.wal.len(),
             sample(source.first().map_or("", String::as_str))
-        )
-        .into());
+        ));
     }
-    Ok(())
+    if diffs.is_empty() { Ok(()) } else { Err(diffs.join("; ").into()) }
 }
 
 fn comparable(snapshot: &Persistence) -> Persistence {
@@ -797,7 +801,8 @@ fn field(line: &str, index: usize) -> &str {
     line.split('\t').nth(index).unwrap_or("")
 }
 
-fn nested_diff(label: &str, before: &AccountTables, after: &AccountTables) -> Option<String> {
+fn nested_diff(label: &str, before: &AccountTables, after: &AccountTables) -> Vec<String> {
+    let mut diffs = Vec::new();
     let mut names = before.keys().chain(after.keys()).collect::<Vec<_>>();
     names.sort();
     names.dedup();
@@ -814,7 +819,7 @@ fn nested_diff(label: &str, before: &AccountTables, after: &AccountTables) -> Op
             if before_rows != after_rows {
                 let extra = after_rows.iter().find(|row| !before_rows.contains(row));
                 let missing = before_rows.iter().find(|row| !after_rows.contains(row));
-                return Some(format!(
+                diffs.push(format!(
                     "{label}.{name}.{table} before={} after={} sample={}",
                     before_rows.len(),
                     after_rows.len(),
@@ -823,7 +828,7 @@ fn nested_diff(label: &str, before: &AccountTables, after: &AccountTables) -> Op
             }
         }
     }
-    None
+    diffs
 }
 
 fn sample(row: &str) -> String {
@@ -1151,6 +1156,7 @@ fn only_listed_client_rows_are_exempt() {
         ("runtime_actor_state", "sync/tick\t7"),
         ("runtime_actor_state", "sync/status/event\t{}"),
         ("runtime_actor_state", "own-contact/last-refresh\t1"),
+        ("runtime_actor_state", "contact-request/maintenance-next\t1"),
         ("runtime_actor_state", "account/networking\t{}"),
         ("runtime_actor_state", "inbox/recovery-revision\t3"),
         ("runtime_outbox", "device_directory\tupdate\tx\t{}"),
@@ -1164,6 +1170,7 @@ fn only_listed_client_rows_are_exempt() {
         ("runtime_actor_state", "sync/attachment/a\t01"),
         ("runtime_actor_state", "sync/tickets\t01"),
         ("runtime_actor_state", "own-contact/last-refresh-extra\t1"),
+        ("runtime_actor_state", "contact-request/maintenance-next-extra\t1"),
         ("runtime_outbox", "runtime_actor_state\tupdate\tsync/attachment/a\t{}"),
         ("runtime_outbox", "device_directory_x\tupdate\tx\t{}"),
         ("message_projection", "dm-pair/session/abc"),
