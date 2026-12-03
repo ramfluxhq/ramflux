@@ -12,7 +12,7 @@ pub(crate) mod delivery;
 mod import;
 mod ordinary;
 mod page;
-pub(crate) use page::is_history_not_ready;
+pub(crate) use page::{HISTORY_HOLD_STORAGE_CAP_SECS, is_history_not_ready};
 mod pending;
 pub(crate) mod producer;
 #[cfg(test)]

@@ -47,13 +47,27 @@ fn refused(reason: &str) -> SdkError {
     }
 }
 
-// A page whose predecessor has not been accepted yet is held (InboundPending) only while it
-// is within this many pages of the next expected one. Each held page is a retained inbox row
-// (at most 1 MiB); the inbox policy admits at most 8 other rows per trusted source and 64
-// retry rows per account, so the window matches that cap and the held bytes per source stay
-// below 9 MiB. A page beyond the window is refused; the sender has no acknowledgement
-// channel, so a very long history behind a long-unready first page cannot all be held.
-const HOLD_WINDOW: u64 = 8;
+// A page whose predecessor has not been accepted yet is held (InboundPending) only while it is
+// fewer than this many pages from the next expected one; the expected page itself counts, so at
+// most this many pages of the source are held. Each held page is a retained inbox row (at most
+// 1 MiB) and the inbox policy admits 8 other rows per trusted source and 64 retry rows per
+// account; 5 leaves room for the source's other deliveries (an edit or reaction that waits for
+// its target). A page at or beyond the window is refused and recorded (warn): the sender has
+// no acknowledgement channel (delivery.rs complete_generated_history_delivery marks a page done
+// on gateway acceptance and sends the next one PAGE_INTERVAL_SECS later), so that page is lost
+// for good. The receiver acknowledgement is a separate card.
+const HOLD_WINDOW: u64 = 5;
+// Age bound of a not-ready hold, from the retained row's first_seen. A phone can be suspended for
+// hours after pairing. At the bound an unready item is recorded as a refusal and the page
+// advances; a page that still lacks its predecessor or start is refused and recorded.
+const HOLD_MAX_AGE_SECS: i64 = 6 * 3600;
+// The inbox policy holds the row this much longer than the receive-level bound, so the visible
+// refusal always happens before the silent policy expiry.
+pub(crate) const HISTORY_HOLD_STORAGE_CAP_SECS: i64 = HOLD_MAX_AGE_SECS + 600;
+// The envelope's own expiry also ends a hold; act a minute before it.
+const WIRE_MARGIN_SECS: i64 = 60;
+const CHAIN_MISMATCH: &str = "history page chain mismatch";
+const BEYOND_WINDOW: &str = "history page beyond the hold window";
 // A same-source replacement of the active transfer waits for this much quiet time. It stays
 // below the sender's 120 s restart idle; the held page is retried on every receive pass.
 const QUIET_SECS: i64 = 30;
@@ -68,6 +82,35 @@ pub(crate) fn history_not_ready(reason: &str) -> SdkError {
 
 pub(crate) fn is_history_not_ready(error: &SdkError) -> bool {
     matches!(error, SdkError::InboundPending(reason) if reason.starts_with(HISTORY_NOT_READY))
+}
+
+// Transfers whose chain broke at a page (digest mismatch with the right page number): later
+// pages of the same transfer are refused at once instead of waiting for a predecessor that
+// will never be accepted. In memory and bounded; a restart only means they are held again,
+// which the age bound limits.
+static BROKEN: std::sync::Mutex<Vec<(String, Vec<u8>, u64)>> = std::sync::Mutex::new(Vec::new());
+const BROKEN_CAPACITY: usize = 64;
+
+fn mark_broken(source: &str, transfer: &[u8], page: u64) {
+    if let Ok(mut rows) = BROKEN.lock() {
+        if rows.len() >= BROKEN_CAPACITY {
+            rows.remove(0);
+        }
+        rows.push((source.to_owned(), transfer.to_vec(), page));
+    }
+}
+
+fn broken_at(source: &str, transfer: &[u8]) -> Option<u64> {
+    BROKEN.lock().ok().and_then(|rows| {
+        rows.iter()
+            .filter(|(owner, id, _)| owner == source && id == transfer)
+            .map(|(_, _, page)| *page)
+            .min()
+    })
+}
+
+fn refusal_reason_is(error: &SdkError, wanted: &str) -> bool {
+    matches!(error, SdkError::GeneratedRefused { reason, .. } if reason == wanted)
 }
 
 impl Transfer {
@@ -86,7 +129,7 @@ impl Transfer {
             // reaches this branch.
             if !fresh_start {
                 // Its page zero (or an earlier page) is still in flight behind the active chain.
-                return if page.page <= HOLD_WINDOW {
+                return if page.page < HOLD_WINDOW {
                     Err(history_not_ready("page awaits its transfer start"))
                 } else {
                     Err(refused("interleaved history transfer"))
@@ -113,7 +156,7 @@ impl Transfer {
         }
         if self.id.is_empty() {
             if !fresh_start {
-                return if page.page != 0 && page.page <= HOLD_WINDOW {
+                return if page.page != 0 && page.page < HOLD_WINDOW {
                     Err(history_not_ready("page awaits its transfer start"))
                 } else {
                     Err(refused("history transfer must start at page zero"))
@@ -134,8 +177,14 @@ impl Transfer {
                 // The predecessor is not accepted yet; a genuine mismatch is judged when it is.
                 return Err(history_not_ready("page awaits its predecessor"));
             }
-            if page.page != expected || self.last_digest != page.previous_page_digest {
-                return Err(refused("history page chain gap or mismatch"));
+            if page.page > expected {
+                return Err(refused(BEYOND_WINDOW));
+            }
+            if page.page < expected {
+                return Err(refused("history page chain gap"));
+            }
+            if self.last_digest != page.previous_page_digest {
+                return Err(refused(CHAIN_MISMATCH));
             }
         }
         self.last_page = page.page;
@@ -235,8 +284,43 @@ impl RamfluxClient {
             .map_err(|_| refused("history page exact-item digest mismatch"))?;
         let key = format!("routed/history-transfer/{}", source.storage_key());
         let mut state = self.account_db()?.load_actor_state::<Transfer>(&key)?.unwrap_or_default();
-        state.advance(&page, crate::time::now_unix_timestamp(), entry.inbox_seq)?;
+        if broken_at(source.storage_key(), &page.transfer_id)
+            .is_some_and(|broken| page.page > broken)
+        {
+            return Err(refused("history chain broke at an earlier page"));
+        }
+        let advanced = state.advance(&page, crate::time::now_unix_timestamp(), entry.inbox_seq);
+        if let Err(error) = &advanced {
+            if refusal_reason_is(error, CHAIN_MISMATCH) {
+                mark_broken(source.storage_key(), &page.transfer_id, page.page);
+            }
+            if refusal_reason_is(error, BEYOND_WINDOW) {
+                tracing::warn!(
+                    transfer = %short(&page.transfer_id), page = page.page,
+                    "own history page beyond the hold window refused; it is lost"
+                );
+            }
+            if is_history_not_ready(error) && self.history_hold_aged(entry)? {
+                tracing::warn!(
+                    transfer = %short(&page.transfer_id), page = page.page, %error,
+                    "own history page still not ready at the hold bound; refused and recorded"
+                );
+                return Err(refused("history page not ready within the hold bound"));
+            }
+        }
+        advanced?;
         Ok(page)
+    }
+
+    /// Whether a not-ready hold reached its age bound (first_seen of the retained row) or is
+    /// about to reach the envelope's own expiry.
+    fn history_hold_aged(&self, entry: &GatewayInboxEntry) -> Result<bool, SdkError> {
+        let now = crate::time::now_unix_timestamp();
+        let key = self.inbox_admission_key(entry)?;
+        let first_seen = self.account_db()?.inbox_policy_first_seen(&key)?;
+        let wire_expiry = entry.envelope.created_at.saturating_add(i64::from(entry.envelope.ttl));
+        Ok(first_seen.is_some_and(|first| now.saturating_sub(first) >= HOLD_MAX_AGE_SECS)
+            || now.saturating_add(WIRE_MARGIN_SECS) >= wire_expiry)
     }
 
     pub(crate) fn receive_generated_history_page(
@@ -260,9 +344,20 @@ impl RamfluxClient {
                     db.write_transaction(|| self.import_history_page_item(entry, &source, item));
                 let code = match imported {
                     Ok(()) => continue,
+                    Err(error) if is_history_not_ready(&error) => {
+                        // Not ready: the page is not advanced and waits for its prerequisite,
+                        // until the age bound; then the item is a recorded refusal and the
+                        // page (and its successors) advance.
+                        if !self.history_hold_aged(entry)? {
+                            return Err(error);
+                        }
+                        tracing::warn!(
+                            transfer = %short(&page.transfer_id), page = page.page, item = index,
+                            %error, "own history item still not ready at the hold bound; recorded as refused"
+                        );
+                        crate::error::GeneratedRefusalCode::OriginCommitmentMismatch
+                    }
                     Err(error) => {
-                        // A not-ready item ends here with the typed error: the page is not
-                        // advanced and waits for its prerequisite (see HISTORY_NOT_READY).
                         let code = item_refusal(error)?;
                         tracing::warn!(
                             transfer = %short(&page.transfer_id), page = page.page, item = index,

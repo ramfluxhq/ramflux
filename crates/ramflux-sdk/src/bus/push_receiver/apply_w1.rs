@@ -557,12 +557,14 @@ fn defer_routed_pending(
     let key = staged_admission_key(account, turn, handle_generation(), entry.inbox_seq, &computed)?;
     let already = account.client.account_db()?.has_inbox_retry(&key)?;
     admit_failure(account, turn, handle_generation, entry, entry.inbox_seq, &key, (kind, code))?;
-    if crate::client::generated_history_not_ready(&error) {
-        // A history page waits for its prerequisite until the transfer's own expiry.
+    if !already && crate::client::generated_history_not_ready(&error) {
+        // A history page waits for its prerequisite by age (first_seen, capped by the envelope
+        // expiry), not by the generic 600 s window. Done once, at the first admission.
         let json = serde_json::to_vec(entry)?;
         let db = account.client.account_db()?;
         db.write_transaction(|| {
-            db.extend_trusted_inbox_hold_to_wire_expiry(&key, &json).map_err(SdkError::from)
+            db.extend_trusted_inbox_hold(&key, &json, crate::client::HISTORY_HOLD_STORAGE_CAP_SECS)
+                .map_err(SdkError::from)
         })?;
     }
     // Leftover persist-without-cover re-opens W1. Skip only while the first

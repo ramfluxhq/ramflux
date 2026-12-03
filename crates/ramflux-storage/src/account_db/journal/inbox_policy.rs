@@ -147,30 +147,44 @@ impl AccountDb {
         }
         Ok(())
     }
-    /// Extends the hold of one trusted (authenticated, related) source's entry to the envelope's
-    /// own wire expiry. Used only for a typed not-ready prerequisite, so the page is dropped by
-    /// age at the transfer's expiry, never earlier by the generic 600 s window. Counts and the
-    /// per-source and account-wide row caps are unchanged.
+    /// First-seen time of a held entry's policy row, if one exists.
     /// # Errors
     /// Returns SQLite errors.
-    pub fn extend_trusted_inbox_hold_to_wire_expiry(
+    pub fn inbox_policy_first_seen(&self, key: &str) -> Result<Option<i64>, StorageError> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT first_seen FROM runtime_inbox_policy WHERE envelope_key=?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+    /// Extends the hold of one trusted (authenticated, related) source's entry to
+    /// `min(envelope wire expiry, first_seen + max_age_secs)`. Used only for a typed not-ready
+    /// prerequisite, so the page is dropped by age, never earlier by the generic 600 s window
+    /// and never later than the cap. Row counts and the per-source and account-wide row caps
+    /// are unchanged. Returns whether the expiry moved; an expiry already at the target is left
+    /// alone.
+    /// # Errors
+    /// Returns SQLite errors.
+    pub fn extend_trusted_inbox_hold(
         &self,
         key: &str,
         entry: &[u8],
-    ) -> Result<(), StorageError> {
+        max_age_secs: i64,
+    ) -> Result<bool, StorageError> {
         let value: serde_json::Value = serde_json::from_slice(entry).unwrap_or_default();
-        let Some(wire_expiry) = value["envelope"]["created_at"]
+        let wire_expiry = value["envelope"]["created_at"]
             .as_i64()
             .zip(value["envelope"]["ttl"].as_i64())
-            .map(|(created, ttl)| created.saturating_add(ttl))
-        else {
-            return Ok(());
-        };
-        self.connection.execute(
-            "UPDATE runtime_inbox_policy SET expires_at=max(expires_at,?2) WHERE envelope_key=?1 AND trusted=1",
-            params![key, wire_expiry],
+            .map_or(i64::MAX, |(created, ttl)| created.saturating_add(ttl));
+        let moved = self.connection.execute(
+            "UPDATE runtime_inbox_policy SET expires_at=min(?2,first_seen+?3) \
+             WHERE envelope_key=?1 AND trusted=1 AND expires_at<min(?2,first_seen+?3)",
+            params![key, wire_expiry, max_age_secs],
         )?;
-        Ok(())
+        Ok(moved > 0)
     }
     /// Selectively wakes work affected by actual manifest changes. Each entry can be woken
     /// at most once per minute, without extending its first-seen lifetime or attempt budget.
