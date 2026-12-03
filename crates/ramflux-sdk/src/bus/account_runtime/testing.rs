@@ -607,6 +607,26 @@ impl AccountSessionHarness {
         self.drive(async { Ok(consumer.next(resolve).await) }).await
     }
 
+    /// Push the periodic own-contact directory refresh timestamp ten minutes ahead, as the SDK
+    /// tests that need a quiet account do. The refresh is maintenance, not account content.
+    /// # Errors
+    /// Returns storage failures.
+    pub fn defer_own_contact_refresh(&self) -> Result<(), SdkError> {
+        let db = self
+            .runtime
+            .state
+            .accounts
+            .get(&self.runtime.id)
+            .ok_or(SdkError::AccountDbNotUnlocked)?
+            .client
+            .account_db()?;
+        db.persist_actor_state(
+            "own-contact/last-refresh",
+            &(crate::time::now_unix_timestamp() + 600),
+        )?;
+        Ok(())
+    }
+
     /// Snapshot the actual owned account's durable journal/outbox/actor state.
     /// # Errors
     /// Returns storage failures.
