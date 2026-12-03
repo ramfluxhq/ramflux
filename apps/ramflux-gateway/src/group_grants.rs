@@ -30,7 +30,7 @@ fn grant_lifetime(key: &Key) -> Duration {
         key.first().copied().unwrap_or(0),
         key.get(1).copied().unwrap_or(0),
     ]));
-    GRANT_LIFETIME - Duration::from_secs(spread % (GRANT_LIFETIME.as_secs() / 10 + 1))
+    GRANT_LIFETIME.saturating_sub(Duration::from_secs(spread % (GRANT_LIFETIME.as_secs() / 10 + 1)))
 }
 /// A grant whose transport is gone is dropped after this idle time.
 const DETACHED_IDLE: Duration = Duration::from_mins(15);
