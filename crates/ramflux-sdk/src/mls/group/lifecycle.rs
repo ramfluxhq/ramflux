@@ -175,7 +175,7 @@ pub(crate) async fn poll_account(
     notices: Vec<[u8; 32]>,
     foreground: bool,
 ) -> Result<(), SdkError> {
-    super::pacing::background(poll_background(account, notices, foreground)).await
+    Box::pin(super::pacing::background(poll_background(account, notices, foreground))).await
 }
 
 async fn poll_background(
