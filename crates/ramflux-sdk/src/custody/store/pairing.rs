@@ -7,6 +7,7 @@ use super::{BornAccount, CreationState, StoredAuthority, directory, invalid};
 use crate::SdkError;
 use crate::custody::PrimaryVault;
 use crate::custody::pairing::install_store::Install;
+use crate::custody::pairing::publication::head_changed;
 use ramflux_crypto::custody::{AuthorityPins, PinOutcome};
 use ramflux_protocol::custody::{CustodyAuthority, object_hash};
 use std::{fs, path::Path};
@@ -46,11 +47,14 @@ fn verify_keys_and_record(
 ) -> Result<(), SdkError> {
     let verified = ramflux_crypto::custody::verify_publication(authority, now)?;
     let body = &verified.envelope().body;
-    if body.account_anchor != install.account_anchor
-        || install.record_hash.as_deref() != Some(object_hash(verified.envelope())?.as_str())
-        || install.recipient_ref.account_anchor != body.account_anchor
-    {
-        return Err(SdkError::PairingCode("HeadChanged"));
+    if body.account_anchor != install.account_anchor {
+        return Err(head_changed("acknowledge_install_anchor"));
+    }
+    if install.record_hash.as_deref() != Some(object_hash(verified.envelope())?.as_str()) {
+        return Err(head_changed("acknowledge_install_record"));
+    }
+    if install.recipient_ref.account_anchor != body.account_anchor {
+        return Err(head_changed("acknowledge_install_recipient_anchor"));
     }
     let cert = verified.authorize(&install.recipient_ref, "register", now)?;
     let branch =
@@ -133,7 +137,7 @@ fn write_verified_authority(
             stored.pins.observe_with_previous(&verified, Some(&stored.record))?,
             PinOutcome::Advanced | PinOutcome::Unchanged
         ) {
-            return Err(SdkError::PairingCode("HeadChanged"));
+            return Err(head_changed("acknowledge_write_pins"));
         }
         stored
     } else {
