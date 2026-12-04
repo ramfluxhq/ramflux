@@ -19,7 +19,8 @@ pub(crate) const MAX_PAGE_ITEMS: usize = 32;
 /// page header, Control framing and the event identity.
 pub(crate) const MAX_PAGE_ITEM_BYTES: usize = g::validation::MAX_INNER_BYTES - 16 * 1024;
 /// Absolute lifetime and bounded credit for one durable transfer.
-pub(super) const TRANSFER_LIFETIME: i64 = ramflux_storage::PAIRING_HISTORY_LIFETIME_SECONDS as i64;
+pub(super) const TRANSFER_LIFETIME: i64 =
+    ramflux_storage::PAIRING_HISTORY_LIFETIME_SECONDS.cast_signed();
 pub(super) const WINDOW: usize = 5;
 pub(super) const MAX_TARGETS: u64 = 64;
 
