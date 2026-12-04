@@ -133,3 +133,10 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 [[profile.ci.overrides]]
 filter = 'package(ramflux-sdk) & (test(generation::recovery::tests::) | test(frontend_writer::tests::tail::) | test(linked_reverse::tests::races::) | test(linked_reverse::tests::third::))'
 test-group = "heavy"
+
+# This existing scenario retains its120s outer deadline while three surviving branches
+# honor the node's real60s source-issuance retry hint. The generic60s runner kill
+# would interrupt the explicit bounded quota wait before the scenario can complete.
+[[profile.default.overrides]]
+filter = 'package(ramflux-sdk) & binary(pairing_multi_device) & test(=pairing_receiver_concurrency_and_transfer_acceptance)'
+slow-timeout = { period = "60s", terminate-after = 2 }

@@ -12,7 +12,7 @@ mod device;
 #[path = "native_devices/node.rs"]
 mod node;
 #[path = "native_devices/vault.rs"]
-mod vault;
+pub(super) mod vault;
 
 #[tokio::test]
 async fn pairing_tls_fedwire_enrollment_activates_independent_native_sdk_stores() -> TestResult {

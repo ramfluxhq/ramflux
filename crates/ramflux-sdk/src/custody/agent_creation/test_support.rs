@@ -602,7 +602,7 @@ pub(crate) const THIRD_PRIMARY_DEVICE: &str = "primary-three";
 
 /// Builds the three devices of one human. Nothing is transferred yet. The laptop was enrolled
 /// before the second sibling, so after that enrollment it follows the human's newest authority and
-/// manifest (FIXTURE: the store write of `replace_rebound_authority`, not the pairing refresh).
+/// manifest through the ordered authority installation owner.
 pub(crate) fn transfer_fixture(id: &str) -> TestResult<Transfer> {
     let (mut phone, phrase) = native_person_keeping_phrase(&format!("owner-{id}"), "phone")?;
     let mut laptop = native_sibling(&mut phone, &format!("laptop-{id}"), "laptop")?;
@@ -613,7 +613,7 @@ pub(crate) fn transfer_fixture(id: &str) -> TestResult<Transfer> {
     let laptop_root = root_of(&laptop)?;
     let laptop_id = laptop.client.account_db()?.local_account_id.clone();
     let newest = load_account(&phone_root, &phone_id, now)?.record().clone();
-    crate::custody::store::replace_rebound_authority(&laptop_root, &laptop_id, &newest, None, now)?;
+    install_transferred_authority(&laptop, &laptop_root, &laptop_id, &newest, now)?;
     refresh(&mut laptop.client, &laptop_root, &laptop_id, now)?;
     let manifest =
         phone.client.native_bus_fixture.as_ref().ok_or("test: the phone fixture")?.manifest.clone();
@@ -630,7 +630,7 @@ pub(crate) fn transfer_fixture(id: &str) -> TestResult<Transfer> {
 
 /// The human of the two-transfer test: the three devices of `transfer_fixture` and a fourth
 /// sibling (`THIRD_PRIMARY_DEVICE`). Every earlier sibling adopts the newest authority and manifest
-/// (FIXTURE, the same store write as `transfer_fixture`).
+/// through the same ordered installation as `transfer_fixture`.
 pub(crate) fn transfer_fixture_two(id: &str) -> TestResult<Transfer> {
     let mut t = transfer_fixture(id)?;
     let now = now()?;
@@ -660,7 +660,17 @@ pub(crate) fn transfer_fixture_two(id: &str) -> TestResult<Transfer> {
             &mut t.new_primary.client,
         ),
     ] {
-        crate::custody::store::replace_rebound_authority(&root, &id, &newest, None, now)?;
+        crate::custody::pairing::refresh_authority(
+            &root,
+            client.account_db()?,
+            vault_of(client)?.as_ref(),
+            &id,
+            &ramflux_protocol::custody::CustodyAuthority {
+                publication: Publication { record: newest.clone(), compacted_ids: None },
+                custodian_publication: None,
+            },
+            now,
+        )?;
         refresh(client, &root, &id, now)?;
         client.native_bus_fixture.as_mut().ok_or("test: the sibling fixture")?.manifest =
             manifest.clone();

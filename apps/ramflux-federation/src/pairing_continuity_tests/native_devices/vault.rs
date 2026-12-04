@@ -78,6 +78,21 @@ impl Vault {
         }
         owned.ok_or_else(unavailable)
     }
+    pub(crate) fn primary_for_public_key(
+        &self,
+        expected: &str,
+    ) -> Result<SelfSigningKey, SdkError> {
+        let entries = self.0.lock().map_err(|_| unavailable())?;
+        for value in entries.values().filter(|value| value.len() == 32) {
+            let seed: [u8; 32] = value.as_slice().try_into().map_err(|_| unavailable())?;
+            let key = SelfSigningKey::from_vault_seed(&Zeroizing::new(seed));
+            if key.public_key() == expected {
+                return Ok(key);
+            }
+        }
+        Err(unavailable())
+    }
+
     pub fn primary_entries(&self) -> Result<usize, SdkError> {
         Ok(self
             .0

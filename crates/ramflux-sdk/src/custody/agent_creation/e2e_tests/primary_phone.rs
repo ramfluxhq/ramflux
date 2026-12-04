@@ -206,11 +206,10 @@ async fn node_view(
 
     // (iii) The directory record of the agent, read by a peer through the production lookup of an
     // established session: the record the receipt names is the one the node serves.
-    let mut peer = CustodyConnection::connect(
-        node.config(laptop_root, &laptop_id, &laptop_device),
-        desk_vault.clone(),
-    )
-    .await?;
+    let mut config = node.config(laptop_root, &laptop_id, &laptop_device);
+    config.pairing_admission =
+        Some(Arc::new(pair.laptop.client.account_db()?.pairing_admission_reader()));
+    let mut peer = CustodyConnection::connect(config, desk_vault.clone()).await?;
     let entry = peer.lookup(&plan.agent_device).await?;
     assert_eq!(object_hash(&entry.publication.record)?, receipt.record_hash);
     drop(peer);

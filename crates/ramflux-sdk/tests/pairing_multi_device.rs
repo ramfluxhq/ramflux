@@ -61,7 +61,7 @@ async fn three_devices() -> ResultOf<()> {
         ));
         agreement.insert(ramflux_protocol::encode_base64url(dh.public));
         references.insert(reference.device_id.clone());
-        let session = device.endpoint.open_session()?;
+        let session = device.endpoint.open_session().await?;
         assert_eq!(
             session.device_ref, reference,
             "test: session admitted another device reference"
@@ -163,7 +163,7 @@ async fn full_acceptance() -> ResultOf<()> {
     fixture.c.participant.take_client(&mut fixture.c.client)?;
     fixture.c.admit_client(&fixture.node).await?;
     for device in [&fixture.a, &fixture.b, &fixture.c] {
-        let session = device.endpoint.open_session()?;
+        let session = device.endpoint.open_session().await?;
         assert!(
             matches!(
                 device.endpoint.inbox(&session)?,

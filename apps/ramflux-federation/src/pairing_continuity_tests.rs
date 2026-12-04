@@ -6,8 +6,8 @@ use super::pairing_limits;
 use super::tests::{NodeMesh, PairingEnv, enable_pairing_with_trusted_proxy, spawn_node_mesh_at};
 use crate::RouterMeshClient;
 use ramflux_crypto::custody::{
-    GenesisInput, MasterKey, RecoveryPhrase, SelfSigningKey, branch_exporter_hash, create_genesis,
-    sign_branch_proof_v3, sign_proxy_acceptance, verify_record,
+    SelfSigningKey, branch_exporter_hash, sign_branch_proof_v3, sign_proxy_acceptance,
+    verify_record,
 };
 use ramflux_crypto::{X25519KeyPair, create_device_branch, random_32};
 use ramflux_node_core::NodeHttpRequest;
@@ -34,6 +34,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
+#[path = "pairing_continuity_tests/local_owner.rs"]
+mod local_owner;
 #[path = "pairing_continuity_tests/native_devices.rs"]
 mod native_devices;
 
@@ -51,6 +53,7 @@ struct Continuity {
     origin: String,
     public_addr: SocketAddr,
     native: Arc<ProofPairingNative>,
+    participant: Arc<ramflux_sdk::custody::pairing::LocalPairingParticipant>,
     secondary_native: Arc<ProofPairingNative>,
     published: PublishedPrimary,
     config: PairingConfig,
@@ -85,6 +88,7 @@ struct PublishedPrimary {
 }
 
 struct PrimaryProver {
+    local: local_owner::Owner,
     service: Arc<ramflux_node_core::CustodyService>,
     router: Arc<ramflux_node_core::RouterCore>,
     redb: Arc<ramflux_node_core::RouterRedbStore>,
@@ -267,6 +271,7 @@ async fn pairing_begin_requires_current_primary_spec_primary_mismatch() -> TestR
             as _,
         PairingConfig { enabled: true, extra_root_ca_pem: None },
     );
+    other.set_participant(fx.participant.clone());
     match other.begin(begin_body()?).await {
         Err(SdkError::CustodyNetwork(CustodyRefusal::BindingRefused)) => Ok(()),
         other => Err(format!("non-primary begin: {other:?}").into()),
@@ -290,6 +295,7 @@ async fn pairing_begin_refuses_secondary_device() -> TestResult {
             as _,
         PairingConfig { enabled: true, extra_root_ca_pem: None },
     );
+    secondary.set_participant(fx.participant.clone());
     match secondary.begin(begin_body()?).await {
         Err(SdkError::CustodyNetwork(CustodyRefusal::BindingRefused)) => Ok(()),
         other => Err(format!("secondary-device begin: {other:?}").into()),
@@ -330,27 +336,32 @@ impl Continuity {
             rustls_server_config(&server.tls.service_cert, &server.tls.service_key)?;
         let tls_front = spawn_tls_front(front, public_addr, server_config)?;
         refuse_direct_pairing(&public_addr)?;
-        let prover = Arc::new(PrimaryProver::bootstrap(&node)?);
+        let (prover, mut client) = PrimaryProver::bootstrap(&node)?;
+        let prover = Arc::new(prover);
         prover.publish()?;
         let published = published_from(&prover)?;
         let native = proof_native(Arc::clone(&prover), false);
         let secondary_native = proof_native(Arc::clone(&prover), true);
         let config = PairingConfig { enabled: true, extra_root_ca_pem: Some(server.ca_pem) };
         let relay = Arc::new(HttpRelay::from_config(&config)?);
+        let participant = prover.local.participant(&mut client, native.clone(), prover.clone())?;
+        prover.local.install(&participant, &prover.publication.record)?;
+        let mut primary = PairingActor::new(
+            PairingIdentity {
+                account_id: "primary".into(),
+                local_ref: published.reference.clone(),
+                master_public_key: Some(published.master_public_key.clone()),
+                base_record_hash: published.base_record_hash.clone(),
+                base_epoch: published.base_epoch,
+                is_primary: true,
+            },
+            Some(Arc::clone(&native) as _),
+            Arc::clone(&relay) as _,
+            config.clone(),
+        );
+        primary.set_participant(participant.clone());
         Ok(Self {
-            primary: PairingActor::new(
-                PairingIdentity {
-                    account_id: "primary".into(),
-                    local_ref: published.reference.clone(),
-                    master_public_key: Some(published.master_public_key.clone()),
-                    base_record_hash: published.base_record_hash.clone(),
-                    base_epoch: published.base_epoch,
-                    is_primary: true,
-                },
-                Some(Arc::clone(&native) as _),
-                Arc::clone(&relay) as _,
-                config.clone(),
-            ),
+            primary,
             recipient: PairingActor::new(
                 PairingIdentity {
                     account_id: "recipient".into(),
@@ -373,6 +384,7 @@ impl Continuity {
             origin,
             public_addr,
             native,
+            participant,
             secondary_native,
             published,
             config,
@@ -766,27 +778,14 @@ fn wall() -> TestResult<u64> {
 }
 
 impl PrimaryProver {
-    fn bootstrap(node: &NodeMesh) -> TestResult<Self> {
-        let now = wall()?;
+    fn bootstrap(node: &NodeMesh) -> TestResult<(Self, ramflux_sdk::RamfluxClient)> {
         let seed = 10_u8;
-        let master = MasterKey::from_phrase(&RecoveryPhrase::from_entropy(&[seed; 32])?)?;
-        let primary = SelfSigningKey::from_vault_seed(&Zeroizing::new([seed + 1; 32]));
-        let branch = create_device_branch("alice", "primary", 1, [seed + 2; 32]);
-        let agreement = X25519KeyPair::from_seed([seed + 3; 32]);
-        let genesis = create_genesis(
-            &master,
-            &primary,
-            &branch,
-            &agreement,
-            GenesisInput {
-                principal_kind: ramflux_protocol::PrincipalKind::Human,
-                display_name: "Human".into(),
-                issued_at: now,
-                master_cert_id: encode_base64url([seed + 4; 32]),
-                branch_cert_id: encode_base64url([seed + 5; 32]),
-                external_human_primary: None,
-            },
+        let (local, client, account) = local_owner::Owner::create()?;
+        let primary = local.vault.primary_for_public_key(
+            &account.record().body.master_certificate.body.self_signing_public_key,
         )?;
+        let (branch, _, _) = local.vault.local_branch(account.record())?;
+        let genesis = account.record().clone();
         let secondary_branch = create_device_branch("alice", "secondary", 1, [seed + 6; 32]);
         let secondary_agreement = X25519KeyPair::from_seed([seed + 7; 32]);
         let record =
@@ -801,20 +800,24 @@ impl PrimaryProver {
             device_id: "secondary".into(),
             device_epoch: 1,
         };
-        Ok(Self {
-            service: Arc::clone(&node.service),
-            router: Arc::clone(&node.router),
-            redb: Arc::clone(&node.redb),
-            publication: ramflux_node_core::CustodyPublication { record, compacted_ids: None },
-            branch,
-            reference,
-            secondary_branch,
-            secondary_reference,
-            node: node.node.clone(),
-            proxy_branch: node.proxy_branch.clone(),
-            connection: encode_base64url([seed; 32]),
-            secondary_connection: encode_base64url([seed.wrapping_add(9); 32]),
-        })
+        Ok((
+            Self {
+                local,
+                service: Arc::clone(&node.service),
+                router: Arc::clone(&node.router),
+                redb: Arc::clone(&node.redb),
+                publication: ramflux_node_core::CustodyPublication { record, compacted_ids: None },
+                branch,
+                reference,
+                secondary_branch,
+                secondary_reference,
+                node: node.node.clone(),
+                proxy_branch: node.proxy_branch.clone(),
+                connection: encode_base64url([seed; 32]),
+                secondary_connection: encode_base64url([seed.wrapping_add(9); 32]),
+            },
+            client,
+        ))
     }
 
     fn publish(&self) -> TestResult {
@@ -866,7 +869,17 @@ impl PrimaryProver {
             CustodyServerFrame::Challenge { challenge } => challenge,
             other => return Ok(other),
         };
-        let proof = self.proof(branch, reference, &challenge, now)?;
+        let record = match &action {
+            CustodyProofAction::Publish { publication } => publication.record.clone(),
+            _ => {
+                self.router
+                    .custody_record(&reference.account_anchor, now)
+                    .map_err(|error| SdkError::LocalBus(error.to_string()))?
+                    .ok_or(SdkError::PairingCode("NotFound"))?
+                    .record
+            }
+        };
+        let proof = self.proof(branch, reference, &record, &challenge, now)?;
         let observed = branch_exporter_hash(&[5; 32]);
         let receipt = sign_proxy_acceptance(
             &self.proxy_branch.signing_key,
@@ -895,12 +908,11 @@ impl PrimaryProver {
         &self,
         branch: &ramflux_crypto::DeviceBranch,
         reference: &DeviceRef,
+        record: &ramflux_protocol::custody::Envelope<ramflux_protocol::custody::DeviceSet>,
         challenge: &ramflux_protocol::custody::BranchChallenge,
         now: u64,
     ) -> Result<ramflux_protocol::custody::Envelope<BranchProofV3>, SdkError> {
-        let cert = self
-            .publication
-            .record
+        let cert = record
             .body
             .devices
             .iter()
@@ -915,7 +927,7 @@ impl PrimaryProver {
                 device_ref: reference.clone(),
                 certificate_hash: object_hash(cert)
                     .map_err(|error| SdkError::LocalBus(error.to_string()))?,
-                record_hash: object_hash(&self.publication.record)
+                record_hash: object_hash(record)
                     .map_err(|error| SdkError::LocalBus(error.to_string()))?,
                 proof_id: encode_base64url(
                     random_32().map_err(|error| SdkError::LocalBus(error.to_string()))?,
@@ -972,7 +984,7 @@ pub(super) fn native_issue_refused_when_disabled() -> TestResult {
     // test below is separately built through the real environment-gated constructor.
     let clock = ramflux_node_core::pairing_relay::TestPairingClock::new(wall()?);
     let node = spawn_node_mesh_at("https://relay.example:443".into(), Some(clock))?;
-    let mut prover = PrimaryProver::bootstrap(&node)?;
+    let (mut prover, _client) = PrimaryProver::bootstrap(&node)?;
     prover.service = Arc::new(
         ramflux_node_core::CustodyService::new(
             node.node.clone(),

@@ -103,8 +103,11 @@ async fn run() -> ResultOf<()> {
     for device in [&mut a, &mut b, &mut c] {
         device.admit_client(&node).await?;
     }
-    let sessions =
-        [a.endpoint.open_session()?, b.endpoint.open_session()?, c.endpoint.open_session()?];
+    let sessions = [
+        a.endpoint.open_session().await?,
+        b.endpoint.open_session().await?,
+        c.endpoint.open_session().await?,
+    ];
     let before = node.current_authority(&a_ref.account_anchor)?;
     a.participant.take_client(&mut a.client)?;
     let published = revoke(&a, &b_ref.device_id)?;

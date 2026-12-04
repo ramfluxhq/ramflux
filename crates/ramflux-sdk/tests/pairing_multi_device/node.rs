@@ -25,6 +25,7 @@ pub struct Node {
     pub service: CustodyService,
     pub clock: Arc<ramflux_node_core::pairing_relay::TestPairingClock>,
     pub relay: Arc<Mutex<ramflux_node_core::pairing_relay::PairingRelayStore>>,
+    challenge_count: std::sync::atomic::AtomicUsize,
     _root: tempfile::TempDir,
 }
 pub fn now() -> Result<u64, SdkError> {
@@ -81,7 +82,16 @@ impl Node {
         })?));
         let service = CustodyService::new(node.clone(), false, &store, time)?
             .with_pairing_relay(relay.clone());
-        Ok(Arc::new(Self { identity: node, router, store, service, clock, relay, _root: root }))
+        Ok(Arc::new(Self {
+            identity: node,
+            router,
+            store,
+            service,
+            clock,
+            relay,
+            challenge_count: std::sync::atomic::AtomicUsize::new(0),
+            _root: root,
+        }))
     }
     pub fn frame(
         &self,
@@ -90,6 +100,16 @@ impl Node {
         exporter: Option<[u8; 32]>,
     ) -> Result<CustodyServerFrame, SdkError> {
         // Exercise the public native wire grammar in both directions.
+        if let CustodyClientFrame::Challenge { action, .. } = frame {
+            let count = self.challenge_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            let action = match action {
+                CustodyProofAction::Publish { .. } => "publish",
+                CustodyProofAction::Register { .. } => "register",
+                CustodyProofAction::OpenSession => "open_session",
+                _ => "ceremony",
+            };
+            eprintln!("test: native challenge count={count} action={action}");
+        }
         let bytes = serde_json::to_vec(frame)?;
         let frame = decode(&bytes, MAX_CUSTODY_FRAME_BYTES)?;
         let reply = self.service.tls(
@@ -212,7 +232,34 @@ impl Endpoint {
 }
 
 impl Endpoint {
-    pub fn open_session(&self) -> Result<CustodySession, SdkError> {
+    async fn session_proof(
+        &self,
+        action: CustodyProofAction,
+        deadline: tokio::time::Instant,
+    ) -> Result<CustodyServerFrame, SdkError> {
+        for _ in 0..3 {
+            let reply = self.prove(action.clone())?;
+            let CustodyServerFrame::Refused {
+                code: CustodyRefusal::Busy,
+                retry: Some(RetryHint { scope: RetryScope::PreAuthSource, retry_after_ms }),
+                ..
+            } = &reply
+            else {
+                return Ok(reply);
+            };
+            let delay = std::time::Duration::from_millis(u64::from(*retry_after_ms).max(1));
+            if tokio::time::Instant::now() + delay >= deadline {
+                return Ok(reply);
+            }
+            eprintln!("test: native session source retry_after_ms={retry_after_ms}");
+            tokio::time::sleep(delay).await;
+        }
+        Err(SdkError::PairingCode("Busy"))
+    }
+
+    pub async fn open_session(&self) -> Result<CustodySession, SdkError> {
+        // One source issuance window; the surrounding operation retains its120s deadline.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(65);
         let (branch, agreement, _) = self.branch()?;
         let secret = zeroize::Zeroizing::new(agreement.secret.to_bytes());
         let signed_seed = zeroize::Zeroizing::new(ramflux_crypto::blake3_keyed_derive(
@@ -229,13 +276,17 @@ impl Endpoint {
             None,
         )?;
         let registered = self
-            .prove(CustodyProofAction::Register { prekey_bundle: serde_json::to_value(bundle)? })?;
+            .session_proof(
+                CustodyProofAction::Register { prekey_bundle: serde_json::to_value(bundle)? },
+                deadline,
+            )
+            .await?;
         if !matches!(registered, CustodyServerFrame::Registered { .. }) {
             return Err(SdkError::LocalBus(format!(
                 "test: own branch registration refused: {registered:?}"
             )));
         }
-        match self.prove(CustodyProofAction::OpenSession)? {
+        match self.session_proof(CustodyProofAction::OpenSession, deadline).await? {
             CustodyServerFrame::SessionEstablished { session } => Ok(session),
             reply => {
                 Err(SdkError::LocalBus(format!("test: own branch session refused: {reply:?}")))
