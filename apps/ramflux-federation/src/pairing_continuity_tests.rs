@@ -879,7 +879,7 @@ impl PrimaryProver {
                     .record
             }
         };
-        let proof = self.proof(branch, reference, &record, &challenge, now)?;
+        let proof = Self::proof(branch, reference, &record, &challenge, now)?;
         let observed = branch_exporter_hash(&[5; 32]);
         let receipt = sign_proxy_acceptance(
             &self.proxy_branch.signing_key,
@@ -905,7 +905,6 @@ impl PrimaryProver {
     }
 
     fn proof(
-        &self,
         branch: &ramflux_crypto::DeviceBranch,
         reference: &DeviceRef,
         record: &ramflux_protocol::custody::Envelope<ramflux_protocol::custody::DeviceSet>,
