@@ -3,6 +3,7 @@
 
 //! Move-only video sender and full-epoch, per-leaf authenticated receive state.
 
+use super::open_diagnostics::{FrameContext, OpenStage, Refusals};
 use super::profile::{self, MAX_WIRE, VideoFrame};
 use crate::{CallMaterial, Error, Stream, kid};
 use sframe::{
@@ -40,12 +41,18 @@ pub(crate) struct VideoCrypto {
     epoch: u64,
     sender: Sender,
     generations: Vec<Generation>,
+    diagnostics: Refusals,
 }
 
 impl VideoCrypto {
     pub(crate) fn install(material: &CallMaterial) -> Result<Self, Error> {
         let (sender, generation) = derive(material)?;
-        Ok(Self { epoch: material.epoch, sender, generations: vec![generation] })
+        Ok(Self {
+            epoch: material.epoch,
+            sender,
+            generations: vec![generation],
+            diagnostics: Refusals::new(),
+        })
     }
 
     pub(crate) fn install_epoch(&mut self, material: &CallMaterial) -> Result<(), Error> {
@@ -78,10 +85,15 @@ impl VideoCrypto {
     }
 
     pub(crate) fn deadline(&self) -> Option<Instant> {
-        self.generations.iter().filter_map(|generation| generation.until).min()
+        self.generations
+            .iter()
+            .filter_map(|generation| generation.until)
+            .chain(self.diagnostics.deadline())
+            .min()
     }
 
     pub(crate) fn expire(&mut self, now: Instant) {
+        self.diagnostics.report(now, false);
         self.generations.retain(|generation| generation.until.is_none_or(|until| now < until));
     }
 
@@ -113,10 +125,33 @@ impl VideoCrypto {
 
     pub(crate) fn open(&mut self, wire: &[u8]) -> Result<Option<VideoFrame>, Error> {
         self.expire(Instant::now());
+        let mut point = OpenStage::WirePrefix;
+        let mut context = FrameContext::default();
+        let result = self.open_frame(wire, &mut point, &mut context);
+        match &result {
+            Ok(Some(frame)) => {
+                context.authenticated(frame.metadata.flags);
+                self.diagnostics.authenticated(context);
+            }
+            Err(error) => self.diagnostics.refused(point, context, error),
+            Ok(None) => {}
+        }
+        result
+    }
+
+    fn open_frame(
+        &mut self,
+        wire: &[u8],
+        point: &mut OpenStage,
+        context: &mut FrameContext,
+    ) -> Result<Option<VideoFrame>, Error> {
         let boundary = profile::wire_prefix(wire)?;
+        *point = OpenStage::SliceBound;
         let prefix = wire.get(..boundary).ok_or_else(profile::reject)?;
         let escaped = wire.get(boundary..).ok_or_else(profile::reject)?;
+        *point = OpenStage::Unescape;
         let encrypted = profile::unescape(prefix, escaped)?;
+        *point = OpenStage::SframeParse;
         let frame = EncryptedFrameView::try_with_meta_data(&*encrypted, prefix)?;
         let kid = frame.header().key_id();
         let Some(index) = self
@@ -126,18 +161,25 @@ impl VideoCrypto {
         else {
             return Ok(None);
         };
+        if self.diagnostics.wants_context() {
+            *context = FrameContext::capture(&frame);
+        }
+        *point = OpenStage::CounterBound;
         // Unknown keys drop/count only, even if their unauthenticated CTR is out of range.
         if frame.header().counter() >= COUNTERS {
             return Err(profile::reject());
         }
+        *point = OpenStage::KeyLookup;
         let generation = self.generations.get_mut(index).ok_or_else(profile::reject)?;
         let full_epoch = generation.epoch;
         let receiver =
             generation.keys.iter_mut().find(|key| key.kid == kid).ok_or_else(profile::reject)?;
         let leaf = receiver.leaf;
         let mut plaintext = Zeroizing::new(Vec::with_capacity(MAX_WIRE));
+        *point = OpenStage::ValidatedDecrypt;
         let opened =
             frame.validated_decrypt_into(&receiver.key, &mut *plaintext, &mut receiver.replay)?;
+        *point = OpenStage::Restore;
         let result = profile::restore(prefix, opened.payload())?;
         // Only a fully authenticated and validated AU retires this sender's older epochs.
         for generation in &mut self.generations {

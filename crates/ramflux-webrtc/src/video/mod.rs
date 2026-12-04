@@ -6,6 +6,7 @@
 mod crypto;
 mod diagnostics;
 pub(crate) mod feedback;
+mod open_diagnostics;
 mod owner;
 pub(crate) mod pacing;
 mod profile;
