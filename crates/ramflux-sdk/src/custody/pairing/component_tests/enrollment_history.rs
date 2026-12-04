@@ -134,7 +134,7 @@ async fn pending_gate() -> TestResult {
 
 #[tokio::test(flavor = "current_thread")]
 async fn enrollment_history_deadline_survives_restart_and_releases_pairing() -> TestResult {
-    crate::bus::credentials::contract_tests::deadline(async {
+    crate::bus::credentials::contract_tests::deadline(Box::pin(async {
         let mut rig = Box::pin(Rig::open()).await?;
         Box::pin(super::enrollment::enroll(&mut rig)).await?;
         let deadline = {
@@ -175,6 +175,6 @@ async fn enrollment_history_deadline_survives_restart_and_releases_pairing() -> 
         rig.primary.lock().await?;
         rig.secondary.lock().await?;
         Ok(())
-    })
+    }))
     .await
 }
