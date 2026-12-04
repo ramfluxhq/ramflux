@@ -270,7 +270,17 @@ async fn send_controls(
     id: &str,
 ) -> Result<bool, SdkError> {
     let owned_id = id.to_owned();
-    let Some(prepared) = writer.apply(move |account| prepare(account, &owned_id)).await? else {
+    let held = super::reuse::held_manifest(id);
+    // One actor turn prepares the batch; when an earlier batch of this call already fetched the
+    // recipient manifest, the controls are bound in the same turn instead of a second one.
+    let Some((prepared, early)) = writer
+        .apply(move |account| {
+            let Some(prepared) = prepare(account, &owned_id)? else { return Ok(None) };
+            let early = held.and_then(|held| early_controls(account, &prepared, held));
+            Ok(Some((prepared, early)))
+        })
+        .await?
+    else {
         return Ok(false);
     };
     let plan = prepared.plan;
@@ -283,24 +293,36 @@ async fn send_controls(
             return Ok((false, None, Vec::new()));
         }
         let input = prepared.input?;
-        let manifest = federation::manifest_for_route(
-            context,
-            writer,
-            &plan.config,
-            &input.root,
-            input.federation.as_ref(),
-        )
-        .await?;
-        let captured = plan.clone();
-        let controls =
-            writer.apply(move |account| prepare_controls(account, &captured, manifest)).await?;
+        let controls = match early {
+            Some(Ok(controls)) => controls,
+            failed => {
+                if failed.is_some() {
+                    super::reuse::forget_manifest(id);
+                }
+                let manifest = federation::manifest_for_route(
+                    context,
+                    writer,
+                    &plan.config,
+                    &input.root,
+                    input.federation.as_ref(),
+                )
+                .await?;
+                super::reuse::hold_manifest(id, &input.root, route_key(&input), &manifest);
+                let captured = plan.clone();
+                writer.apply(move |account| prepare_controls(account, &captured, manifest)).await?
+            }
+        };
         let Some(controls) = controls else { return Ok((false, None, Vec::new())) };
         let mut acknowledged = None;
         let mut resolutions = Vec::new();
+        // Submission stays strictly in order: the receiver rejects a control whose per-sender
+        // sequence is not above the last one it applied. Pair material is reused inside a batch.
+        let mut material = None;
         for control in controls {
             let call_ref = control.extras.call_ref.clone();
             let delivered =
-                Box::pin(deliver_control(context, writer, &input.root, control)).await?;
+                Box::pin(deliver_control(context, writer, &input.root, control, &mut material))
+                    .await?;
             let Delivered::Posted(resolved) = delivered else {
                 return Ok((false, None, Vec::new()));
             };
@@ -339,11 +361,41 @@ enum Delivered {
     Posted(Option<Box<crate::gateway::call_resolution::CallSubmitOutcome>>),
 }
 
+fn route_key(input: &DirectTargetInput) -> Option<String> {
+    input
+        .federation
+        .as_ref()
+        .map(|route| format!("{}>{}", route.source_node_id, route.target_node_id))
+}
+
+/// Binds the batch inside the first actor turn from a manifest an earlier batch of this call
+/// fetched for the same recipient root and route. `None` leaves the fetch path to run.
+fn early_controls(
+    account: &LocalBusAccountState,
+    prepared: &Prepared,
+    held: super::reuse::HeldManifest,
+) -> Option<Result<Option<Vec<Control>>, SdkError>> {
+    let input = prepared.input.as_ref().ok()?;
+    let plan = &prepared.plan;
+    if plan.original.pending.is_empty()
+        || plan.original.retry_at > now_unix_timestamp()
+        || input.root != held.root
+        || route_key(input) != held.route
+    {
+        return None;
+    }
+    Some(prepare_controls(account, plan, held.manifest))
+}
+
+/// Pair material already obtained for the same recipient root and anchor in this batch.
+type BatchMaterial = Option<((Option<String>, Option<String>, Option<String>), SendMaterial)>;
+
 async fn deliver_control(
     context: &SessionContext,
     writer: &Writer,
     input_root: &str,
     mut control: Control,
+    batch_material: &mut BatchMaterial,
 ) -> Result<Delivered, SdkError> {
     let _timing = call::signal_trace::Wait::new("deliver_control");
     call::signal_trace::envelope("material_start", &control.message.envelope_id);
@@ -351,18 +403,31 @@ async fn deliver_control(
         &mut control.request,
         SendMaterialRequest { root: None, prekey: None, dm: None },
     );
-    let material = federation::material_for_route(
-        context,
-        &control.plan.config,
-        request,
-        crate::bus::connection_manager::CallClass::Priority,
-        federation::HomeLookup {
-            writer,
-            commitment: input_root,
-            route: control.target.federation.as_ref(),
-        },
-    )
-    .await?;
+    let key = (
+        request.root.clone(),
+        request.prekey.clone(),
+        request.dm.as_ref().map(|(anchor, _)| anchor.clone()),
+    );
+    let material = if let Some((held, material)) = batch_material.as_ref()
+        && *held == key
+    {
+        material.clone()
+    } else {
+        let fetched = federation::material_for_route(
+            context,
+            &control.plan.config,
+            request,
+            crate::bus::connection_manager::CallClass::Priority,
+            federation::HomeLookup {
+                writer,
+                commitment: input_root,
+                route: control.target.federation.as_ref(),
+            },
+        )
+        .await?;
+        *batch_material = Some((key, fetched.clone()));
+        fetched
+    };
     call::signal_trace::envelope("material_done", &control.message.envelope_id);
     let route = control.target.federation.clone();
     let extras = std::mem::replace(
