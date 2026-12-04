@@ -371,6 +371,10 @@ async fn dispatch_device_pair(
             account_id,
             declaration.as_ref(),
         )?;
+    } else if result.is_ok()
+        && let Some(declaration) = declaration
+    {
+        declaration.persist(&state.config.data_root, account_id)?;
     }
     match result {
         Ok(result) => Ok(local_bus_ok(serde_json::to_value(result)?)),

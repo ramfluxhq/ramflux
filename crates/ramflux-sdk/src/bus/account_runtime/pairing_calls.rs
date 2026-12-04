@@ -13,6 +13,7 @@ pub(super) struct Completion {
     command: AccountCommand,
     reply: Reply,
     result: Result<ActorResponse, SdkError>,
+    declaration: Option<crate::client::device_label::PairingDeclaration>,
 }
 #[derive(Default)]
 pub(super) struct Calls {
@@ -59,6 +60,20 @@ impl AccountRuntime {
             let _ = reply.send(Err(SdkError::PairingCode("Busy")));
             return;
         }
+        let declaration = if !self.state.accounts.contains_key(&self.id) {
+            match crate::client::device_label::pairing_declaration(
+                &command.request.method,
+                &command.request.body,
+            ) {
+                Ok(declaration) => declaration,
+                Err(error) => {
+                    let _ = reply.send(Err(error));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let staged = match self.prepare_pairing_owner(&command).await {
             Ok(staged) => staged,
             Err(error) => {
@@ -104,7 +119,7 @@ impl AccountRuntime {
             if cancelled {
                 let _ = crate::custody::pairing::remove_actor_and_drain(&root, &account).await;
             }
-            Completion { command, reply, result }
+            Completion { command, reply, result, declaration }
         }));
     }
     async fn prepare_pairing_owner(
@@ -122,7 +137,20 @@ impl AccountRuntime {
         &mut self,
         completion: Completion,
     ) -> Result<bool, SdkError> {
-        let Completion { command, reply, result } = completion;
+        let Completion { command, reply, result, declaration } = completion;
+        let result = result.and_then(|response| {
+            if let Some(declaration) = declaration {
+                declaration.persist(&self.state.config.data_root, &self.id)?;
+                if let Some(account) = self.state.accounts.get(&self.id) {
+                    account.client.accept_pairing_declaration(
+                        &self.state.config.data_root,
+                        &self.id,
+                        None,
+                    )?;
+                }
+            }
+            Ok(response)
+        });
         if let Some(account) = self.state.accounts.get_mut(&self.id) {
             super::super::pairing::refresh_source_role(account)?;
             if let Ok(response) = &result {

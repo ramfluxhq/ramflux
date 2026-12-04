@@ -60,6 +60,21 @@ pub(crate) struct PairingDeclaration {
     written_at_ms: u64,
 }
 
+impl PairingDeclaration {
+    /// Keep a new recipient's declaration until its branch and account are installed.
+    pub(crate) fn persist(&self, root: &Path, account_id: &str) -> Result<(), SdkError> {
+        write_pending_file(&pending_path(root, account_id), &self.pending())
+    }
+
+    fn pending(&self) -> PendingFace {
+        PendingFace {
+            label: self.label.clone(),
+            platform: self.platform.as_str().to_owned(),
+            written_at_ms: self.written_at_ms,
+        }
+    }
+}
+
 /// Fields merged onto one `device.list` row. Database absence leaves the private fields empty.
 pub(crate) struct ListFace {
     pub label: Option<String>,
@@ -170,11 +185,7 @@ impl RamfluxClient {
         declaration: Option<&PairingDeclaration>,
     ) -> Result<(), SdkError> {
         if let Some(declaration) = declaration {
-            let pending = PendingFace {
-                label: declaration.label.clone(),
-                platform: declaration.platform.as_str().to_owned(),
-                written_at_ms: declaration.written_at_ms,
-            };
+            let pending = declaration.pending();
             write_pending_file(&pending_path(root, account_id), &pending)?;
             if self.account_db().is_ok() {
                 self.set_projection_checkpoint(PENDING_KEY, &serde_json::to_string(&pending)?)?;
