@@ -11,7 +11,7 @@ use ramflux_sdk::{
     RamfluxClient,
     custody::{self},
 };
-const PASSWORD: &[u8] = b"continuity-local-data";
+const PASSWORD: &[u8] = b"731907";
 const ACCOUNT: &str = "primary";
 
 pub(super) struct Owner {
