@@ -24,6 +24,7 @@ pub(crate) struct Plan {
     fingerprint: serde_json::Value,
     config: crate::SealingConfig,
     root: String,
+    owner_trace: Option<(String, String)>,
     manifest: Option<SdkDeviceManifestResponse>,
     cached_manifest: bool,
 }
@@ -175,6 +176,7 @@ async fn deliver_plan(
             plan
         }
     };
+    trace_owner_plan(&plan.plan, "submit");
     let outcome = fanout(context, &plan).await;
     let (reply, response) = oneshot::channel();
     send(writer, OwnCopyWork::Complete { generation, plan: Box::new(plan), outcome, reply })
@@ -286,11 +288,13 @@ fn prepare(account: &LocalBusAccountState) -> Result<Option<Plan>, SdkError> {
         } else {
             None
         };
+        let owner_trace = owner_trace(&work);
         return Ok(Some(Plan {
             fingerprint: serde_json::to_value(&work)?,
             work,
             key,
             root: account.client.surface_local_root_commitment()?,
+            owner_trace,
             config: account.sealing_config()?,
             cached_manifest: manifest.is_some(),
             manifest,
@@ -421,6 +425,7 @@ fn seal_generated(
         }
         result => result?,
     };
+    trace_owner_plan(&plan, "seal");
     plan.work.context_delivery = context_delivery;
     plan.work.targets = generated
         .iter()
@@ -500,6 +505,37 @@ fn persist_generated(
             .filter(|(device, _)| due.iter().any(|id| id == device))
             .collect(),
     })
+}
+
+fn owner_trace(work: &Work) -> Option<(String, String)> {
+    use prost::Message as _;
+    use ramflux_protocol::message as g;
+    if std::env::var_os("RAMFLUX_OWNER_CONTROL_TRACE").as_deref() != Some(std::ffi::OsStr::new("1"))
+    {
+        return None;
+    }
+    if work.intent.conversation != "own-group-control" {
+        return None;
+    }
+    let bytes =
+        zeroize::Zeroizing::new(ramflux_protocol::decode_base64url(&work.intent.body).ok()?);
+    let control = g::Control::decode(bytes.as_slice()).ok()?;
+    let Some(g::control::Payload::OwnGroup(control)) = control.payload else { return None };
+    let request = match control.packet? {
+        g::own_group_control::Packet::Request(request) => request,
+        g::own_group_control::Packet::Reply(reply) => reply.request?,
+        _ => return None,
+    };
+    Some((
+        blake3::hash(request.operation_id.as_bytes()).to_hex().chars().take(12).collect(),
+        blake3::hash(&request.group_id).to_hex().chars().take(12).collect(),
+    ))
+}
+
+fn trace_owner_plan(plan: &Plan, stage: &'static str) {
+    if let Some((operation, group)) = &plan.owner_trace {
+        tracing::debug!(target: "ramflux_sdk::owner_control", operation, group, stage, "owner control transport");
+    }
 }
 
 fn complete(
