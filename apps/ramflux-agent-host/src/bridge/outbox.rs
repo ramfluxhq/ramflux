@@ -157,8 +157,15 @@ pub(super) struct Lifecycle {
     pub params: Value,
     pub ordinal: u64,
     pub accepted: bool,
+    /// A terminal peer refusal is not an erasure receipt and must remain retained.
+    pub refused_code: Option<i64>,
     pub deletes: bool,
     pub control_kind: String,
+}
+impl Lifecycle {
+    pub(super) fn pending(&self) -> bool {
+        !self.accepted && self.refused_code.is_none()
+    }
 }
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -237,6 +244,8 @@ impl State {
                 || row.ordinal == 0
                 || !matches!(row.method.as_str(), "inbound.message_deleted" | "inbound.control")
                 || !row.params.is_object()
+                || row.refused_code.is_some_and(|code| !matches!(code, -32601 | -32602))
+                || row.accepted && row.refused_code.is_some()
             {
                 return Err(Error::State);
             }
@@ -862,6 +871,7 @@ impl Journal {
                 params,
                 ordinal: state.next_lifecycle,
                 accepted: false,
+                refused_code: None,
                 deletes,
                 control_kind: control_kind.into(),
             });
@@ -871,8 +881,27 @@ impl Journal {
     pub(super) fn accept_lifecycle(&self, key: &str) -> Result<()> {
         self.update(|state| {
             let row = state.lifecycle.iter_mut().find(|row| row.key == key).ok_or(Error::State)?;
+            if row.refused_code.is_some() {
+                return Err(Error::State);
+            }
             row.accepted = true;
             Ok(())
+        })
+    }
+    pub(super) fn refuse_lifecycle(&self, key: &str, code: i64) -> Result<bool> {
+        self.update(|state| {
+            if !matches!(code, -32601 | -32602) {
+                return Err(Error::State);
+            }
+            let row = state.lifecycle.iter_mut().find(|row| row.key == key).ok_or(Error::State)?;
+            if row.accepted {
+                return Err(Error::State);
+            }
+            if row.refused_code.is_some() {
+                return Ok(false);
+            }
+            row.refused_code = Some(code);
+            Ok(true)
         })
     }
     pub(super) fn lifecycle_accepted(&self, key: &str) -> Result<bool> {
