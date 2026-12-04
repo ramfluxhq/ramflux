@@ -178,6 +178,10 @@ async fn deliver_plan(
     };
     trace_owner_plan(&plan.plan, "submit");
     let outcome = fanout(context, &plan).await;
+    trace_owner_plan(
+        &plan.plan,
+        if outcome.is_ok() { "submit_accepted" } else { "submit_deferred" },
+    );
     let (reply, response) = oneshot::channel();
     send(writer, OwnCopyWork::Complete { generation, plan: Box::new(plan), outcome, reply })
         .await?;

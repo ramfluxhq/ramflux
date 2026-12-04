@@ -17,7 +17,6 @@ const OUTGOING: &str = "rf/lg/own-command-outgoing";
 const DECISIONS: &str = "rf/lg/own-command-decisions";
 const MAX_PENDING: usize = 32;
 const INDEX: &str = "rf/lg/own-outgoing-index";
-const ADMISSION_LIMIT: &str = "rf/lg/own-admission-limit";
 const RETRY_EXTENSION_MS: u64 = 30_000;
 
 fn now_ms() -> Result<u64, SdkError> {
@@ -461,9 +460,9 @@ fn admit_request(
         }
         return answer_refusal(client, request, host::fail(code, "own group queue admission"), now);
     }
-    let bound = now.saturating_add(RETRY_EXTENSION_MS).min(request.deadline_ms);
-    store.write(ADMISSION_LIMIT, &key, &bound)?;
-    queue.push(request.clone());
+    let mut queued = request.clone();
+    queued.deadline_ms = queued.deadline_ms.min(now.saturating_add(RETRY_EXTENSION_MS));
+    queue.push(queued);
     store.write(QUEUE, b"all", &queue)?;
     trace(request, if ready { "admitted" } else { "deferred" });
     Ok(())
@@ -718,7 +717,7 @@ impl GroupEngine<'_> {
         let key = request_key(request)?;
         let operation = format!("own:{}", host::b64(&key));
         // First receipt sets this bound; duplicate delivery and polling cannot extend it.
-        let bound: u64 = store.read(ADMISSION_LIMIT, &key)?.unwrap_or(request.deadline_ms);
+        let bound = request.deadline_ms;
         let admission = request_admission(self.client, store, request);
         let result = match admission {
             Err(SdkError::InboundRejected(_)) => return remove_request(store, &key),
@@ -794,7 +793,9 @@ impl GroupEngine<'_> {
     ) -> Result<(), SdkError> {
         let key = request_key(request)?;
         self.client.account_db()?.join_write(|| {
-            if !ownership::retryable(&reply.error_code) {
+            // Conflicting input must not replace the original operation's decision.
+            if !ownership::retryable(&reply.error_code) && reply.error_code != "operation_conflict"
+            {
                 store.write(DECISIONS, &key, &reply)?;
             }
             send_reply(self.client, request, reply, now)?;
@@ -868,7 +869,6 @@ fn project_authority_change(
 fn remove_request(store: &Store, key: &[u8; 32]) -> Result<(), SdkError> {
     let mut queue: Vec<g::OwnGroupRequest> = store.read(QUEUE, b"all")?.unwrap_or_default();
     queue.retain(|row| request_key(row).ok().as_ref() != Some(key));
-    store.remove(ADMISSION_LIMIT, key)?;
     store.write(QUEUE, b"all", &queue)
 }
 
