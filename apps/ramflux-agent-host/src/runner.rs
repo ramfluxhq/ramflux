@@ -858,8 +858,7 @@ impl<E: EngineProvider> AgentHost<E> {
             // Keep the owner recovery RPC alive while agent events and polling make progress.
             // Cancelling it on every agent event would repeatedly abandon a journal page.
             let event = {
-                let event = owner_event(owner);
-                tokio::pin!(event);
+                let mut event = Box::pin(owner_event(owner));
                 loop {
                     tokio::select! {
                         event = bus.next_event() => {

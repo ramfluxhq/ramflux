@@ -50,8 +50,7 @@ pub(super) async fn wait_and_forward<E: EngineProvider>(
     flush.tick().await;
     loop {
         let wake = {
-            let event = owner_frame(owner);
-            tokio::pin!(event);
+            let mut event = Box::pin(owner_frame(owner));
             loop {
                 tokio::select! {
                     () = &mut sleep => break Wake::Slept,

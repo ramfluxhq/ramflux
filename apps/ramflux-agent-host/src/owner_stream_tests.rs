@@ -20,6 +20,8 @@ mod support;
 type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
 
 const MAX_TEST_FRAME_BYTES: u32 = 65_536;
+const MAX_TEST_CONNECTIONS: usize = 8;
+const MAX_TEST_REQUESTS: usize = 512;
 
 async fn read_frame(stream: &mut UnixStream) -> TestResultFrame {
     let len = stream.read_u32().await?;
@@ -59,13 +61,13 @@ impl Server {
         let mut tasks = JoinSet::new();
         tasks.spawn(async move {
             let mut children = JoinSet::new();
-            for _ in 0..8 {
+            for _ in 0..MAX_TEST_CONNECTIONS {
                 let Ok((mut stream, _)) = listener.accept().await else { return };
                 let (counts, ready) = (Arc::clone(&counts), Arc::clone(&ready));
                 let (notice, release) = (Arc::clone(&notice), Arc::clone(&release));
                 let entered = Arc::clone(&entered);
                 children.spawn(async move {
-                    for _ in 0..512 {
+                    for _ in 0..MAX_TEST_REQUESTS {
                         let Ok(mut request) = read_frame(&mut stream).await else { return };
                         let method = request.method.clone();
                         request.kind = LocalBusFrameKind::Response;
@@ -203,22 +205,28 @@ struct Snapshot {
     full: bool,
 }
 impl AgentBus for Snapshot {
-    async fn request(&mut self, method: &str, _: Value, _: Option<&str>) -> Result<Value> {
-        Ok(match method {
-            "stream.read" => json!({"bounds":{"head_seq":198},"resync_required":true}),
+    fn request(
+        &mut self,
+        method: &str,
+        _: Value,
+        _: Option<&str>,
+    ) -> impl std::future::Future<Output = Result<Value>> {
+        let result = match method {
+            "stream.read" => Ok(json!({"bounds":{"head_seq":198},"resync_required":true})),
             "agent.approval.list" => {
                 let mut rows = vec![
                     json!({"approval_id":"saved","status":"decided","source":"owner","decision":"approved"});
-                    if self.full { 256 } else { 2 }
+                    if self.full { SNAPSHOT_CAP } else { 2 }
                 ];
                 rows.last_mut().expect("test: nonempty snapshot")["approval_id"] = json!("second");
-                json!({"approvals":rows})
+                Ok(json!({"approvals":rows}))
             }
-            _ => return Err(Error::Bus),
-        })
+            _ => Err(Error::Bus),
+        };
+        std::future::ready(result)
     }
-    async fn next_event(&mut self) -> Result<LocalBusFrame> {
-        Err(Error::Bus)
+    fn next_event(&mut self) -> impl std::future::Future<Output = Result<LocalBusFrame>> {
+        std::future::ready(Err(Error::Bus))
     }
 }
 #[tokio::test]
