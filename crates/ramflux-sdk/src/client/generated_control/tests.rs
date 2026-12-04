@@ -101,6 +101,18 @@ fn samples() -> Result<Vec<Control>, SdkError> {
         contact()?,
         own_contact_sync()?,
         own_history()?,
+        control_from_payload(control::Payload::OwnHistoryAck(
+            ramflux_protocol::message::HistoryPageAck {
+                transfer_id: vec![1; 32],
+                page: 0,
+                page_digest: vec![2; 32],
+                item_count: 1,
+                refused_items: 0,
+                refused: false,
+                refused_prefix_items: 0,
+                contiguous: true,
+            },
+        ))?,
         home_migration()?,
         recovery_invite()?,
         live_presence()?,
@@ -264,11 +276,11 @@ fn friend() -> Result<Control, SdkError> {
 }
 
 fn round_trip_all_operations() -> TestResult {
-    assert_eq!(CONTROLS.len(), 19);
+    assert_eq!(CONTROLS.len(), 20);
     let operations: BTreeSet<u32> = CONTROLS.iter().map(|binding| binding.operation).collect();
     let tags: BTreeSet<u32> = CONTROLS.iter().map(|binding| binding.tag).collect();
-    assert_eq!(operations, [1, 2, 3].into_iter().chain(6..=13).chain(15..=22).collect());
-    assert_eq!(tags, [16, 17, 18].into_iter().chain(21..=28).chain(30..=37).collect());
+    assert_eq!(operations, [1, 2, 3].into_iter().chain(6..=13).chain(15..=23).collect());
+    assert_eq!(tags, [16, 17, 18].into_iter().chain(21..=28).chain(30..=38).collect());
     let mut events = stream();
     let mut seen = BTreeSet::new();
     for (index, control) in samples()?.into_iter().enumerate() {
@@ -306,7 +318,7 @@ fn round_trip_all_operations() -> TestResult {
         );
         RamfluxClient::validate_generated_control(&decoded_control)?;
     }
-    assert_eq!(seen.len(), 19);
+    assert_eq!(seen.len(), 20);
     Ok(())
 }
 

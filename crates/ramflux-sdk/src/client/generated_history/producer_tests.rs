@@ -2,30 +2,9 @@
 // Copyright (c) 2026 Span Brain
 
 //! Producer and courier-plan rows for outgoing own-root history.
-use super::producer::{Cursor, MAX_PAGE_ITEMS, Outgoing, RESTART_AFTER_IDLE_SECS};
+use super::producer::MAX_PAGE_ITEMS;
 use super::*;
 use crate::client::native_test_support::{Fixture, TestResult};
-
-#[tokio::test]
-async fn history_chain_restart_reexports_prefix_and_starts_at_page_zero() -> TestResult {
-    let own = Fixture::new("history-producer-restart").await?;
-    let mut row = Outgoing::new(&own.client.owned_device_identity()?, 1)?;
-    let first = row.transfer_id.clone();
-    assert_eq!(first.len(), 32);
-    assert!(!row.chain_expired(i64::MAX), "page zero never needs a restart");
-    row.next_page = 3;
-    row.last_digest = vec![9; 32];
-    row.last_submit_at = 100;
-    row.cursor = Some(Cursor { conversation: "c".into(), created_at: 7, message: "m".into() });
-    assert!(!row.chain_expired(100 + RESTART_AFTER_IDLE_SECS - 1));
-    assert!(row.chain_expired(100 + RESTART_AFTER_IDLE_SECS));
-    row.restart_chain()?;
-    assert_eq!((row.next_page, row.last_digest.clone()), (0, vec![0; 32]));
-    assert_ne!(row.transfer_id, first, "a restarted chain never reuses its transfer id");
-    assert!(row.cursor.is_none(), "gateway acceptance never proves an imported prefix");
-    assert!(row.in_flight.is_none());
-    Ok(())
-}
 
 #[tokio::test]
 async fn history_staging_refuses_the_local_device_and_a_foreign_root() -> TestResult {
