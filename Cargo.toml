@@ -188,3 +188,4 @@ quinn = { path = "vendor/quinn" }
 quinn-proto = { path = "vendor/quinn-proto" }
 rtc-rtp = { path = "vendor/rtc-rtp" }
 rtc-media = { path = "vendor/rtc-media" }
+rtc-interceptor = { path = "vendor/rtc-interceptor" }
