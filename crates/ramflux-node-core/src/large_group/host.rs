@@ -52,7 +52,7 @@ pub struct HostConfig {
 
 impl HostConfig {
     /// Placeholder `open` quota until MEAS-8 (spec 2.6).
-    pub const OPEN_PER_DAY_PLACEHOLDER: u32 = 24;
+    pub const OPEN_PER_DAY_PLACEHOLDER: u32 = 96;
 
     /// Defaults for `host_node_id`: the `open` placeholder and the 1 440 commit cap bound.
     #[must_use]
@@ -651,5 +651,27 @@ fn xor_into(acc: &mut [u8; 32], p: &[u8; 32]) {
     let hashed = blake3::hash(p);
     for (dst, src) in acc.iter_mut().zip(hashed.as_bytes()) {
         *dst ^= *src;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_open_quota_is_96_and_first_day_is_32() {
+        let config = HostConfig::new("node");
+        let open = TokenBucket::Open.quota(config.open_per_day);
+        assert_eq!(
+            (open.per_day, open.first_day),
+            (96, 32),
+            "host Open allowance must use the shared-source capacity decision"
+        );
+        let post = TokenBucket::Post.quota(config.open_per_day);
+        assert_eq!(
+            (post.per_day, post.first_day),
+            (500, 20),
+            "Open changes must not change Post quota"
+        );
     }
 }
