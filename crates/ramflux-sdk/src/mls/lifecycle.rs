@@ -16,7 +16,7 @@ use super::order::{CommitOutcome, ConvState, ConvStore, MadeCommit, Scope, commi
 use crate::SdkError;
 use crate::gateway::access::MlsFrameAccess;
 
-/// The approving device spreads its adds over `U(0, 60 s)` per conversation.
+/// Other own devices spread fallback self-group adds over `U(0, 60 s)`.
 pub(crate) const ADD_JITTER_MAX_SECS: u64 = 60;
 /// Another own device adds a missing sibling only after this long (10 min).
 pub(crate) const OWN_SIBLING_ADD_DELAY_SECS: u64 = 600;
@@ -33,8 +33,10 @@ pub(crate) const UPDATE_BACKSTOP_GENERATIONS: u64 = 1_000;
 /// Who notices a device missing from a conversation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum DeviceAdder {
-    /// The own device that approved the new device.
-    Approver,
+    /// The pairing primary is the unique eager adder; ordered commits resolve races.
+    PairingPrimary,
+    /// Another own device's short self-group fallback keeps its jitter.
+    OwnGroupSibling,
     /// Another own device of the same account.
     #[allow(dead_code)]
     OwnSibling,
@@ -44,10 +46,11 @@ pub(crate) enum DeviceAdder {
 }
 
 /// Seconds after the device was first seen missing before `role` adds it. `jitter_draw` is a
-/// uniform random `u64` from the caller; only the approver uses it.
+/// uniform random `u64` from the caller; only the self-group sibling uses it.
 pub(crate) fn add_delay_secs(role: DeviceAdder, jitter_draw: u64) -> u64 {
     match role {
-        DeviceAdder::Approver => jitter_draw % (ADD_JITTER_MAX_SECS + 1),
+        DeviceAdder::PairingPrimary => 0,
+        DeviceAdder::OwnGroupSibling => jitter_draw % (ADD_JITTER_MAX_SECS + 1),
         DeviceAdder::OwnSibling => OWN_SIBLING_ADD_DELAY_SECS,
         DeviceAdder::PeerDevice => PEER_DEVICE_ADD_DELAY_SECS,
     }
@@ -425,9 +428,14 @@ mod tests {
     }
 
     #[test]
-    fn approver_jitter_stays_inside_sixty_seconds() {
+    fn primary_is_immediate_and_sibling_jitter_stays_inside_sixty_seconds() {
         for draw in [0, 1, 60, 61, u64::MAX] {
-            assert!(add_delay_secs(DeviceAdder::Approver, draw) <= 60, "draw {draw}");
+            assert_eq!(
+                add_delay_secs(DeviceAdder::PairingPrimary, draw),
+                0,
+                "pairing primary must not wait for draw {draw}"
+            );
+            assert!(add_delay_secs(DeviceAdder::OwnGroupSibling, draw) <= 60, "draw {draw}");
         }
         assert_eq!(add_delay_secs(DeviceAdder::OwnSibling, 7), 600, "own sibling waits 10 min");
         assert_eq!(add_delay_secs(DeviceAdder::PeerDevice, 7), 1_800, "peer device waits 30 min");
