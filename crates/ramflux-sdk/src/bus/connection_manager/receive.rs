@@ -79,6 +79,7 @@ pub(super) async fn run(
     work: crate::bus::connection_manager::WorkSender,
     limits: RuntimeTimeouts,
 ) {
+    let work = handle.shared.head_completion.clone().unwrap_or(work);
     let mut stop = handle.stop.subscribe();
     let mut interval = limits.receive_min;
     let mut next = Instant::now() + interval;
@@ -154,6 +155,9 @@ pub(crate) async fn run_anchored(
     mut mode: crate::bus::push_receiver::sweep::SweepMode,
 ) {
     use crate::bus::push_receiver::sweep::{Planner, SweepMode};
+    // Receive checkpoints share the existing authority-completion priority slot.
+    // The serial pass and its durable apply/ACK fences are unchanged.
+    let work = handle.shared.head_completion.clone().unwrap_or(work);
     let mut stop = handle.stop.subscribe();
     let mut planner = Planner::new(&setting, mode);
     let mut mode_locked = false;

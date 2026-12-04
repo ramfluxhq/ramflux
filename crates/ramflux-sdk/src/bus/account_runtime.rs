@@ -387,6 +387,9 @@ impl AccountRuntime {
     }
 
     fn queued_command(&mut self, checkpoints: &mut u8) -> Option<AccountCommand> {
+        if !self.head_rx.is_empty() && self.lifecycle.is_empty() {
+            return None;
+        }
         // A mailbox command is claimed before a parked publication wait. The
         // parked command is not in this mailbox, and it must not delay one that is.
         // A claimed entry must run without requiring another mailbox arrival.
@@ -394,9 +397,6 @@ impl AccountRuntime {
             self.command_waiting.load(Ordering::Acquire) > 0 || !self.ready_commands.is_empty();
         if waiting && let Some(command) = self.try_mailbox() {
             return Some(command);
-        }
-        if head_demand::demand_active() && !self.head_rx.is_empty() {
-            return None;
         }
         if let Some(command) = command_park::take_ready(&self.id) {
             let _ = command_park::take_skip_note();
@@ -642,16 +642,16 @@ impl AccountRuntime {
             biased;
             _ = self.shutdown.changed() => return Ok(true),
             command = self.lifecycle.recv() => {self.preempt.borrow_and_update();command},
-            command = self.receiver.recv() => command,
-            event = self.attachment_sends.next(), if self.attachment_sends.active() => {
-                return Box::pin(self.service_attachment_send(event)).await;
-            },
-            () = std::future::ready(()), if head_demand::demand_active() && !self.head_rx.is_empty() => {
-                if let Ok(work) = self.head_rx.try_recv() {
+            work = self.head_rx.recv() => {
+                if let Some(work) = work {
                     *checkpoints = checkpoints.saturating_add(1);
                     return Box::pin(self.drive_connection_work(work, checkpoints)).await;
                 }
                 return Ok(false);
+            },
+            command = self.receiver.recv() => command,
+            event = self.attachment_sends.next(), if self.attachment_sends.active() => {
+                return Box::pin(self.service_attachment_send(event)).await;
             },
             () = command_park::until_ready(&self.id), if command_park::pending(&self.id) => {
                 match command_park::take_ready(&self.id) {
@@ -665,7 +665,7 @@ impl AccountRuntime {
                 return Ok(false);
             },
             checkpoint=self.transfers.receive.recv()=>{*checkpoints = checkpoints.saturating_add(1);if let Some(checkpoint)=checkpoint {self.apply_transfer_checkpoint(checkpoint);}return Ok(false);},
-            work = recv(&mut self.deferred, &mut self.head_rx, &mut self.connection_work) => {
+            work = head_demand::recv_background(&mut self.deferred, &mut self.connection_work) => {
                 *checkpoints = checkpoints.saturating_add(1);
                 if let Some(work)=work {
                     return Box::pin(self.drive_connection_work(work, checkpoints)).await;
@@ -897,6 +897,7 @@ fn stopped() -> SdkError {
     SdkError::LocalBus("account runtime stopped".to_owned())
 }
 
+#[cfg(test)]
 async fn recv(
     deferred: &mut std::collections::VecDeque<super::connection_manager::AccountWork>,
     completion: &mut mpsc::Receiver<super::connection_manager::AccountWork>,

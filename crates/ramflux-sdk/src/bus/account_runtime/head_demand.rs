@@ -62,6 +62,7 @@ fn is_head_refresh(work: &AccountWork) -> bool {
 /// Popping a queued item returns immediately, so a cancelled `select` cannot
 /// lose it: the pop and the `Ready` happen in the same poll. The runtime keeps
 /// the completion sender; a closed slot must not starve the shared queue.
+#[cfg(any(test, feature = "test-support"))]
 pub(super) async fn recv(
     deferred: &mut std::collections::VecDeque<AccountWork>,
     completion: &mut tokio::sync::mpsc::Receiver<AccountWork>,
@@ -85,6 +86,17 @@ pub(super) async fn recv(
         work = completion.recv() => work,
         work = incoming.recv() => work,
     }
+}
+
+/// Ordinary work retains FIFO order after the existing priority slot is checked.
+pub(super) async fn recv_background(
+    deferred: &mut std::collections::VecDeque<AccountWork>,
+    incoming: &mut tokio::sync::mpsc::Receiver<AccountWork>,
+) -> Option<AccountWork> {
+    if let Some(work) = deferred.pop_front() {
+        return Some(work);
+    }
+    incoming.recv().await
 }
 
 struct PreferGuard;
