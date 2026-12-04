@@ -15,11 +15,15 @@ pub enum StartupStage {
     LocalDescription,
     /// First local candidate gathered.
     LocalCandidate,
-    /// First candidate queued for signed signaling.
+    /// First candidate queued for signed signaling as its own control. Candidates that were
+    /// already gathered when the first SDP was produced travel inside that SDP and never reach
+    /// this stage; the `sdp_embedded` line reports their number.
     CandidateQueued,
-    /// First candidate acknowledged by signed control delivery.
+    /// First separately trickled candidate acknowledged by signed control delivery. Absent when
+    /// every candidate was embedded in the SDP.
     CandidateSent,
-    /// Local SDP acknowledged by signed control delivery.
+    /// Local SDP, with the candidates gathered when it was produced, acknowledged by signed
+    /// control delivery.
     DescriptionSent,
     /// First remote candidate applied.
     RemoteCandidate,
