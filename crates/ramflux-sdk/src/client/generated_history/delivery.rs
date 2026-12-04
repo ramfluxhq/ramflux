@@ -86,7 +86,7 @@ impl RamfluxClient {
         &self,
         plan: &Plan,
     ) -> Result<Option<Outgoing>, SdkError> {
-        let Some(row) = self.account_db()?.load_actor_state::<Outgoing>(&plan.key)? else {
+        let Some(mut row) = self.account_db()?.load_actor_state::<Outgoing>(&plan.key)? else {
             return Ok(None);
         };
         if row.failure.is_some()
@@ -94,6 +94,10 @@ impl RamfluxClient {
             || serde_json::to_value(&row)? != plan.fingerprint
             || self.history_target_epoch(&plan.target)? != Some(row.target_epoch)
         {
+            return Ok(None);
+        }
+        if crate::time::now_unix_timestamp() >= row.deadline {
+            self.fail_history_transfer(&plan.key, &mut row, "deadline")?;
             return Ok(None);
         }
         if let Some(page) = plan.retry_page {

@@ -19,7 +19,7 @@ pub(crate) const MAX_PAGE_ITEMS: usize = 32;
 /// page header, Control framing and the event identity.
 pub(crate) const MAX_PAGE_ITEM_BYTES: usize = g::validation::MAX_INNER_BYTES - 16 * 1024;
 /// Absolute lifetime and bounded credit for one durable transfer.
-pub(super) const TRANSFER_LIFETIME: i64 = 6 * 3600;
+pub(super) const TRANSFER_LIFETIME: i64 = ramflux_storage::PAIRING_HISTORY_LIFETIME_SECONDS as i64;
 pub(super) const WINDOW: usize = 5;
 pub(super) const MAX_TARGETS: u64 = 64;
 
@@ -68,6 +68,8 @@ pub(crate) struct Outgoing {
     pub(crate) done: bool,
     pub(crate) awaiting: Vec<Awaiting>,
     pub(crate) started_at: i64,
+    /// Absolute expiry; enrollment uses the ledger deadline, ordinary exports use start + lifetime.
+    pub(crate) deadline: i64,
     pub(crate) scan_done: bool,
     pub(crate) acknowledged_pages: u64,
     pub(crate) refused_items: u64,
@@ -111,6 +113,7 @@ impl Outgoing {
         target: &RootQualifiedDeviceRef,
         target_epoch: u64,
     ) -> Result<Self, SdkError> {
+        let started_at = crate::time::now_unix_timestamp();
         Ok(Self {
             transfer_id: random_transfer_id()?,
             target: target.storage_key().into(),
@@ -126,7 +129,8 @@ impl Outgoing {
             skipped: 0,
             done: false,
             awaiting: Vec::new(),
-            started_at: crate::time::now_unix_timestamp(),
+            started_at,
+            deadline: started_at.saturating_add(TRANSFER_LIFETIME),
             scan_done: false,
             acknowledged_pages: 0,
             refused_items: 0,
@@ -196,7 +200,14 @@ impl RamfluxClient {
                 if db.load_actor_state::<(u64, u64)>(&marker)? == Some(epochs) {
                     continue;
                 }
-                self.stage_generated_history_transfer(&target)?;
+                match db.enrollment_history_deadline(target.device_id(), entry.device_epoch)? {
+                    Some(deadline) => {
+                        self.stage_enrollment_history_transfer(&target, deadline)?;
+                    }
+                    None => {
+                        self.stage_generated_history_transfer(&target)?;
+                    }
+                }
                 db.persist_actor_state(&marker, &epochs)?;
             }
             Ok(())
@@ -247,6 +258,23 @@ impl RamfluxClient {
         &self,
         target: &RootQualifiedDeviceRef,
     ) -> Result<bool, SdkError> {
+        self.stage_history_transfer_with_deadline(target, None)
+    }
+
+    pub(crate) fn stage_enrollment_history_transfer(
+        &self,
+        target: &RootQualifiedDeviceRef,
+        deadline: u64,
+    ) -> Result<bool, SdkError> {
+        let deadline = i64::try_from(deadline).map_err(|_| refused("history deadline overflow"))?;
+        self.stage_history_transfer_with_deadline(target, Some(deadline))
+    }
+
+    fn stage_history_transfer_with_deadline(
+        &self,
+        target: &RootQualifiedDeviceRef,
+        deadline: Option<i64>,
+    ) -> Result<bool, SdkError> {
         self.require_native_operation(&self.owned_device_identity()?, NativeOperation::Sync)?;
         let epoch = self
             .history_target_epoch(target)?
@@ -257,6 +285,10 @@ impl RamfluxClient {
         db.write_transaction(|| {
             if let Some(mut previous) = db.load_actor_state::<Outgoing>(&key)? {
                 if !previous.done && previous.failure.is_none() && previous.target_epoch == epoch {
+                    if let Some(deadline) = deadline {
+                        previous.deadline = previous.deadline.min(deadline);
+                        db.persist_actor_state(&key, &previous)?;
+                    }
                     return Ok(false);
                 }
                 self.fail_history_transfer(&key, &mut previous, "replaced")?;
@@ -265,7 +297,15 @@ impl RamfluxClient {
             if !db.actor_state_exists(&key)? && db.actor_state_usage(TRANSFER)?.0 >= MAX_TARGETS {
                 return Err(refused("history target row capacity reached"));
             }
-            db.persist_actor_state(&key, &Outgoing::new(target, epoch)?)?;
+            let mut row = Outgoing::new(target, epoch)?;
+            if let Some(deadline) = deadline {
+                row.deadline = deadline;
+            }
+            db.persist_actor_state(&key, &row)?;
+            if row.deadline <= crate::time::now_unix_timestamp() {
+                self.fail_history_transfer(&key, &mut row, "deadline")?;
+                return Ok(false);
+            }
             self.stage_native_application_history(target)?;
             Ok(true)
         })

@@ -13,6 +13,8 @@ pub(super) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS pairing_own_sync(
  operation_kind TEXT NOT NULL CHECK(operation_kind='pairing_own_sync_v1')
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS pairing_own_sync_kind ON pairing_own_sync(operation_kind,operation_id);";
+/// Absolute lifetime of an enrollment history job, including queued time.
+pub const PAIRING_HISTORY_LIFETIME_SECONDS: u64 = 6 * 3600;
 const KIND: &str = "pairing_own_sync_v1";
 const LIMIT: usize = 2048;
 const CAPACITY: u64 = 128;
@@ -20,6 +22,9 @@ const CAPACITY: u64 = 128;
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PairingOwnSyncJob {
+    /// Derived from the stored queue timestamp; never serialized twice.
+    #[serde(skip)]
+    pub deadline: u64,
     pub operation_id: String,
     pub record_hash: String,
     /// `device_set_epoch` of the enrollment head: the floor a later current head must meet.
@@ -119,6 +124,9 @@ impl AccountDb {
         terminal: &TerminalRow,
     ) -> Result<(), StorageError> {
         let Some(head) = self.pairing_head()? else { return Ok(()) };
+        if head.kind == "enroll" && adoption.local_role == "secondary" {
+            self.persist_actor_state("history/enrollment-received", &terminal.finished_at)?;
+        }
         if head.kind != "enroll" || adoption.local_role != "primary" {
             return Ok(());
         }
@@ -142,6 +150,7 @@ impl AccountDb {
         let target = head.recipient_ref.as_ref().ok_or_else(wrong)?;
         let publication: Publication = ramflux_protocol::parse_i_json(&head.candidate)?;
         let job = PairingOwnSyncJob {
+            deadline: terminal.finished_at.saturating_add(PAIRING_HISTORY_LIFETIME_SECONDS),
             operation_id: terminal.operation_id.clone(),
             record_hash: adoption.record_hash.clone(),
             record_epoch: publication.record.body.device_set_epoch,
@@ -201,7 +210,9 @@ impl AccountDb {
         let Some((fingerprint, bytes)) = row else { return Ok(None) };
         let fingerprint = fingerprint.ok_or_else(wrong)?;
         let bytes = bytes.ok_or_else(wrong)?;
-        let value: Stored = ramflux_protocol::parse_i_json(bytes.as_bytes())?;
+        let mut value: Stored = ramflux_protocol::parse_i_json(bytes.as_bytes())?;
+        value.job.deadline =
+            value.queued_at.checked_add(PAIRING_HISTORY_LIFETIME_SECONDS).ok_or_else(wrong)?;
         value.validate(self)?;
         if value.job.operation_id != operation
             || value.encode(self)? != bytes.as_bytes()
@@ -218,17 +229,76 @@ impl AccountDb {
     /// Read one bounded enrollment history request. Full transfers never enqueue this work.
     /// # Errors
     /// Refuses malformed local receipts or a retired account generation.
-    pub fn next_pairing_own_sync(&self) -> Result<Option<PairingOwnSyncJob>, StorageError> {
-        let operation: Option<Option<String>> = self.connection.query_row(
-            "SELECT CASE WHEN length(operation_id)<=96 THEN operation_id END FROM pairing_own_sync WHERE operation_kind=?1 AND CASE WHEN length(response_json)<=2048 AND json_valid(response_json) THEN json_extract(response_json,'$.phase') END='queued' ORDER BY operation_id LIMIT 1",
-            params![KIND],|row|row.get(0),
-        ).optional()?;
-        let Some(operation) = operation else { return Ok(None) };
-        let operation = operation.ok_or_else(wrong)?;
-        let operation = operation.strip_prefix("pairing-own-sync:").ok_or_else(wrong)?;
-        let value = self.own_sync_stored(operation)?.ok_or_else(wrong)?;
-        Ok(Some(value.job))
+    pub fn next_pairing_own_sync(
+        &self,
+        now: u64,
+    ) -> Result<Option<PairingOwnSyncJob>, StorageError> {
+        for _ in 0..CAPACITY {
+            let operation: Option<Option<String>> = self.connection.query_row(
+                "SELECT CASE WHEN length(operation_id)<=96 THEN operation_id END FROM pairing_own_sync WHERE operation_kind=?1 AND CASE WHEN length(response_json)<=2048 AND json_valid(response_json) THEN json_extract(response_json,'$.phase') END='queued' ORDER BY operation_id LIMIT 1",
+                params![KIND], |row| row.get(0),
+            ).optional()?;
+            let Some(operation) = operation else { return Ok(None) };
+            let operation = operation.ok_or_else(wrong)?;
+            let operation = operation.strip_prefix("pairing-own-sync:").ok_or_else(wrong)?;
+            let value = self.own_sync_stored(operation)?.ok_or_else(wrong)?;
+            if now < value.job.deadline {
+                return Ok(Some(value.job));
+            }
+            // Empty/current queues remain read-only on every ordinary courier pass.
+            // Expiry rechecks under the writer transaction before retiring the job.
+            self.join_write(|| {
+                let mut expired = self.own_sync_stored(operation)?.ok_or_else(wrong)?;
+                if expired.phase != Phase::Queued || now < expired.job.deadline {
+                    return Ok::<(), StorageError>(());
+                }
+                expired.phase = Phase::Failed;
+                expired.result = Some("deadline".into());
+                self.connection.execute(
+                    "UPDATE pairing_own_sync SET response_json=?1 WHERE operation_id=?2 AND operation_kind=?3",
+                    params![String::from_utf8(expired.encode(self)?).map_err(|_| wrong())?, key(&expired.job.operation_id), KIND],
+                )?;
+                Ok(())
+            })?;
+        }
+        Ok(None)
     }
+
+    /// Enrollment deadline for automatic staging, including expired jobs; never resets on restart.
+    /// # Errors
+    /// Returns SQLite or malformed-ledger errors.
+    pub fn enrollment_history_deadline(
+        &self,
+        target: &str,
+        epoch: u64,
+    ) -> Result<Option<u64>, StorageError> {
+        let mut statement = self.connection.prepare(
+            "SELECT operation_id FROM pairing_own_sync WHERE operation_kind=?1 ORDER BY operation_id LIMIT 128")?;
+        let ids = statement
+            .query_map(params![KIND], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut deadline = None;
+        for id in ids {
+            let operation = id.strip_prefix("pairing-own-sync:").ok_or_else(wrong)?;
+            let row = self.own_sync_stored(operation)?.ok_or_else(wrong)?;
+            if row.job.target_ref.device_id == target && row.job.target_ref.device_epoch == epoch {
+                deadline =
+                    Some(deadline.map_or(row.job.deadline, |old: u64| old.min(row.job.deadline)));
+            }
+        }
+        Ok(deadline)
+    }
+
+    /// Whether enrollment history terminated without a complete receiver acknowledgement.
+    /// # Errors
+    /// Returns SQLite errors.
+    pub fn pairing_history_incomplete(&self) -> Result<bool, StorageError> {
+        Ok(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pairing_own_sync WHERE operation_kind=?1 AND CASE WHEN length(response_json)<=2048 AND json_valid(response_json) THEN json_extract(response_json,'$.phase') END='failed')",
+            params![KIND], |row| row.get(0),
+        )?)
+    }
+
     /// Whether an enrollment history attempt for this target device is still queued or running.
     /// # Errors
     /// Returns SQLite errors.

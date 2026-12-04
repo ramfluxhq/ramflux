@@ -171,14 +171,18 @@ impl AccountSessionHarness {
             .accounts
             .get(&self.runtime.id)
             .ok_or(SdkError::AccountDbNotUnlocked)?;
-        Ok(account.client.account_db()?.next_pairing_own_sync()?.is_some())
+        Ok(account
+            .client
+            .account_db()?
+            .next_pairing_own_sync(crate::custody::network_now()?)?
+            .is_some())
     }
 
     /// Service this writer and run the enrollment history job until the job is finished, which
-    /// happens only after the gateway durably accepted every history page.
+    /// happens only after the enrolled device durably acknowledged every history page.
     /// # Errors
     /// Refuses a job that does not finish within the bounded number of passes.
-    pub async fn settle_pairing_history(&mut self) -> Result<(), SdkError> {
+    pub async fn settle_pairing_history(&mut self, target: &mut Self) -> Result<(), SdkError> {
         const MAX_PASSES: usize = 256;
         for _ in 0..MAX_PASSES {
             Box::pin(self.runtime.service_pairing_own_sync()).await?;
@@ -192,6 +196,15 @@ impl AccountSessionHarness {
             .await
             {
                 Box::pin(self.runtime.apply_connection_work(work)).await?;
+            }
+            if let Ok(work) = tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                target.runtime.recv_connection_work(),
+            )
+            .await
+            {
+                let work = work.ok_or(SdkError::GatewaySessionNotEstablished)?;
+                Box::pin(target.runtime.apply_connection_work(work)).await?;
             }
         }
         Err(SdkError::PairingCode("TransferCapacity"))

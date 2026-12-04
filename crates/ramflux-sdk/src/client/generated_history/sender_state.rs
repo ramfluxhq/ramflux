@@ -3,9 +3,7 @@
 
 //! Credit, receipt matching and retirement of the durable outgoing history window.
 use super::delivery::{ACK_RETRY_SECS, Cached, MAX_PAGE_ATTEMPTS, backoff};
-use super::producer::{
-    Awaiting, InFlight, Outgoing, TRANSFER, TRANSFER_LIFETIME, WINDOW, page_key, refused,
-};
+use super::producer::{Awaiting, InFlight, Outgoing, TRANSFER, WINDOW, page_key, refused};
 use super::{RamfluxClient, SdkError, g};
 use crate::client::identity_authority::{HeadUse, NativeOperation};
 use ramflux_crypto::RootQualifiedDeviceRef;
@@ -199,8 +197,7 @@ impl RamfluxClient {
             {
                 return Ok(());
             }
-            if crate::time::now_unix_timestamp() >= row.started_at.saturating_add(TRANSFER_LIFETIME)
-            {
+            if crate::time::now_unix_timestamp() >= row.deadline {
                 return self.fail_history_transfer(&key, &mut row, "deadline");
             }
             self.settle_history_ack(&mut row, ack)?;
@@ -301,7 +298,7 @@ impl RamfluxClient {
             }
             // One row's error never blocks the others or the receive pass; the row is
             // untouched (not advanced) and retried on the next pass.
-            let result = if now >= row.started_at.saturating_add(TRANSFER_LIFETIME) {
+            let result = if now >= row.deadline {
                 self.fail_history_transfer(&key, &mut row, "deadline")
             } else {
                 self.live_history_target(&key, &mut row).map(|_| ())

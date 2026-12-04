@@ -53,7 +53,7 @@ impl RamfluxClient {
         }
         current.authorize(&job.target_ref, "sync", now)?;
         let _ = pool;
-        self.queue_pairing_history(root, &job.target_ref.device_id)
+        self.queue_pairing_history(root, &job.target_ref.device_id, job.deadline)
     }
 
     async fn reject_projected_history_drift(
@@ -80,6 +80,7 @@ impl RamfluxClient {
         &mut self,
         root: &str,
         device_id: &str,
+        deadline: u64,
     ) -> Result<PairingHistoryProgress, SdkError> {
         let target = self.device_identity_for_root(root, device_id)?;
         // Enrollment authorizes the sibling before its prekey-backed route is projected.
@@ -90,6 +91,9 @@ impl RamfluxClient {
         // Retry block staging even when the history transfer was already created. A prior
         // failed block stage must not be hidden by the durable history job's progress.
         self.stage_block_decisions_to(&target, crate::time::now_unix_timestamp())?;
+        if self.generated_history_transfer_done(&target)? == Some(false) {
+            self.stage_enrollment_history_transfer(&target, deadline)?;
+        }
         match self.generated_history_transfer_done(&target)? {
             Some(true) => Ok(PairingHistoryProgress::Complete),
             Some(false) => match self.generated_history_transfer_failure(&target)? {
@@ -101,7 +105,7 @@ impl RamfluxClient {
                 }),
                 None => Ok(PairingHistoryProgress::Pending),
             },
-            None => match self.stage_generated_history_transfer(&target) {
+            None => match self.stage_enrollment_history_transfer(&target, deadline) {
                 Ok(_) => Ok(PairingHistoryProgress::Pending),
                 // The sibling is not sync-admitted or its prekey is not published yet.
                 Err(SdkError::GeneratedRefused { .. } | SdkError::InboundPending(_)) => {

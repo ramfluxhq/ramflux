@@ -38,7 +38,21 @@ impl Fixture {
         certificate.agreement_identity_public_key =
             ramflux_protocol::encode_base64url(&agreement.public);
         certificate.cert_id = ramflux_protocol::encode_base64url(ramflux_crypto::random_32()?);
-        let message_layer = ramflux_crypto::custody::sign_enrollment_layer(&branch, &certificate)?;
+        let message_layer =
+            crate::custody::layer_declaration::candidate(
+                &branch,
+                ramflux_protocol::custody::DeviceRef {
+                    account_anchor: certificate.account_anchor.clone(),
+                    device_id: device.into(),
+                    device_epoch: certificate.device_epoch,
+                },
+                ramflux_protocol::message::registry::COMPILED_LAYER,
+                1,
+                now,
+                certificate.expires_at.min(now.saturating_add(
+                    crate::bus::couriers::layer_publish::DECLARATION_VALIDITY_SECONDS,
+                )),
+            )?;
         native.publication.record = primary.enroll_device(
             &current,
             primary.certify_branch(certificate)?,
@@ -46,8 +60,10 @@ impl Fixture {
             now,
         )?;
         let account_id = self.client.account_db()?.local_account_id.clone();
-        crate::custody::accept_publication(
-            &self.root.0,
+        crate::custody::pairing::refresh_authority(
+            self.client.account_index()?.root(),
+            self.client.account_db()?,
+            self.vault.as_ref(),
             &account_id,
             &ramflux_protocol::custody::CustodyAuthority {
                 publication: native.publication.clone(),

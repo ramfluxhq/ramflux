@@ -49,7 +49,7 @@ impl Fixture {
         let record = account.record().clone();
         Ok((Self::finish_creation(root, vault, id, device, record).await?, phrase))
     }
-    pub(super) async fn with_device_at(id: &str, device: &str, now: u64) -> TestResult<Self> {
+    pub(crate) async fn with_device_at(id: &str, device: &str, now: u64) -> TestResult<Self> {
         let root = Root::new()?;
         let vault = Arc::new(TestVault::default());
         let account = create_with_device(&root.0, id, device, vault.as_ref(), now)?;

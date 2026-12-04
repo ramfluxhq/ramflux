@@ -3,7 +3,7 @@
 
 //! Content-free durable history views shared by the read API and account journal.
 use super::page::Transfer;
-use super::producer::{Outgoing, TRANSFER, TRANSFER_LIFETIME};
+use super::producer::{Outgoing, TRANSFER};
 use super::receiver_state::INCOMING;
 use super::{RamfluxClient, SdkError};
 use serde_json::{Value, json};
@@ -22,12 +22,36 @@ impl RamfluxClient {
                 }
             }
         }
+        // The receiver has no authenticated terminal notice. Its own enrollment clock
+        // supplies a conservative bound; receiving visible pages cannot prove there is no tail.
+        let receiver_deadline =
+            db.load_actor_state::<u64>("history/enrollment-received")?.map(|at| {
+                at.saturating_add(ramflux_storage::PAIRING_HISTORY_LIFETIME_SECONDS)
+                    .saturating_add(crate::custody::pairing::readiness::DECLARATION_MARGIN_SECONDS)
+            });
+        let now = crate::custody::network_now()?;
+        let receiver_expired = receiver_deadline.is_some_and(|deadline| now >= deadline);
+        let incomplete = receiver_expired
+            || db.pairing_history_incomplete()?
+            || transfers.iter().any(|view| view["history_incomplete"] == true);
+        let active = receiver_deadline.is_some_and(|deadline| now < deadline)
+            || transfers
+                .iter()
+                .any(|view| view["state"] == "transferring" || view["state"] == "waiting");
+        let state = if incomplete {
+            "incomplete"
+        } else if active {
+            "transferring"
+        } else if transfers.is_empty() {
+            "idle"
+        } else {
+            "complete"
+        };
         let incomplete_count = transfers.iter().fold(0_u64, |count, view| {
             count.saturating_add(view["incomplete_count"].as_u64().unwrap_or(0))
         });
-        Ok(
-            json!({"transfers":transfers,"history_incomplete":transfers.iter().any(|view| view["history_incomplete"] == true),"incomplete_count":incomplete_count}),
-        )
+        Ok(json!({"state":state,"transfers":transfers,
+                "history_incomplete":incomplete,"incomplete_count":incomplete_count}))
     }
 
     pub(crate) fn generated_history_progress_row(
@@ -53,7 +77,7 @@ impl RamfluxClient {
                 "refused_pages":row.refused_pages,"refused_items":row.refused_items,"skipped_items":row.skipped,
                 "history_incomplete":incomplete,"incomplete_count":row.refused_items.saturating_add(row.skipped),
                 "failure":row.failure,"unknown_tail":row.failure.is_some() && !row.scan_done,
-                "deadline":row.started_at.saturating_add(TRANSFER_LIFETIME),
+                "deadline":row.deadline,
             })));
         }
         if let Some(source) = key.strip_prefix(INCOMING) {
