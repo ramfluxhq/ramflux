@@ -3,6 +3,7 @@
 import hashlib
 import demo_node_state
 import demo_node_username
+import demo_node_centre_edge
 import ipaddress
 import json
 import os
@@ -22,6 +23,7 @@ SNAPSHOT_ROOT_FILES = (
     "owner.json", "owner.token", "demo-override.json", "deploy-tree.version",
     "identity.env", ".env", "username-pin.json", "username-start.sh", "username-init.sh",
     "username-private.json", "username-center-ca.pem",
+    *demo_node_centre_edge.FILES,
 )
 PAIRING_KEY_PATH = "/etc/ramflux/pairing/node-signing.key"
 SNAPSHOT_DIRECTORIES = ("config", "certs", "secrets")
@@ -388,6 +390,7 @@ def validate_snapshot_overlays(state, reference):
     values = snapshot_runtime_values(state, reference)
     source, _, _ = read_snapshot_manifest(state, reference)
     demo_node_username.validate_snapshot(source)
+    demo_node_centre_edge.validate_snapshot(source)
     turn_values(values)
     if values.get("RAMFLUX_DEMO_TURN_ENABLED", "0") == "1" and not (source / "compose.turn.yml").is_file():
         raise SnapshotError("TURN overlay missing from snapshot")
@@ -712,6 +715,7 @@ def render_files(repo, state, owner):
         router.setdefault("volumes", []).append(f"./certs/node-identity/node-signing.key:{PAIRING_KEY_PATH}:ro")
         router["group_add"] = ["${RAMFLUX_SECRET_GID:-0}"]
     demo_node_username.render(state, override, label, record)
+    demo_node_centre_edge.render_override(override)
     if selected["RAMFLUX_DEMO_TURN_ENABLED"]:
         override["services"]["ramflux-turn"] = {"labels": label}
     atomic_json(state / "demo-override.json", override)
@@ -764,6 +768,17 @@ def check_pending(state):
         sys.exit(3)
 
 
+def enable_extra_roles(previous, selected):
+    """Allow independent enable-only options together without changing ordinary settings."""
+    for module, other_prefix in ((demo_node_username, demo_node_centre_edge.PREFIX),
+                                 (demo_node_centre_edge, "DEMO_USERNAME_")):
+        before = {key: value for key, value in previous.items() if not key.startswith(other_prefix)}
+        after = {key: value for key, value in selected.items() if not key.startswith(other_prefix)}
+        if before != after and not module.enable_only(before, after):
+            return False
+    return True
+
+
 def prepare(repo, state, command, validate_only=False):
     public_origin()
     if command in ("up", "upgrade"):
@@ -775,6 +790,9 @@ def prepare(repo, state, command, validate_only=False):
     )}
     settings["DEMO_PUBLIC_ORIGIN"] = os.environ.get("DEMO_PUBLIC_ORIGIN", "")
     settings.update(demo_node_username.settings())
+    settings.update(demo_node_centre_edge.settings())
+    if command in ("up", "upgrade"):
+        demo_node_centre_edge.validate_input(state)
     if command in ("up", "upgrade") and settings.get(demo_node_username.EXTERNAL) == "1":
         demo_node_username.ca_bytes(settings["DEMO_USERNAME_CENTER_CA_FILE"])
     marker = state / "owner.json"
@@ -793,7 +811,7 @@ def prepare(repo, state, command, validate_only=False):
         if command == "upgrade":
             validate_maintenance_overlays(state)
             validate_selected_overlay_values(state)
-        elif command == "up" and demo_node_username.enable_only(owner["settings"], settings):
+        elif command == "up" and enable_extra_roles(owner["settings"], settings):
             pass
         elif owner["settings"] != settings:
             sys.exit("demo settings changed: use upgrade for DEMO_VERSION only, or restore the original env file")
@@ -912,6 +930,7 @@ def router_admin_settings(state, command):
     values = snapshot_runtime_values(state, reference)
     source, _, _ = read_snapshot_manifest(state, reference)
     demo_node_username.validate_snapshot(source)
+    demo_node_centre_edge.validate_snapshot(source)
     token = json.loads((source / "owner.json").read_text())["token"]
     port = values.get("RAMFLUX_ROUTER_ADMIN_PORT", "59488")
     admin = values.get("RAMFLUX_FEDERATION_ADMIN_LOOPBACK_PORT", "")
@@ -927,8 +946,9 @@ def initial_recovery_owner(state):
     if owner is None:
         # Initial transactions made by older tooling retain the pending owner.
         owner = json.loads((state / "owner.json.pending").read_text())
+    effective = {**os.environ, **demo_node_centre_edge.settings()}
     if owner["directory"] != str(state) or any(
-            os.environ.get(key) != value for key, value in owner["settings"].items()
+            effective.get(key) != value for key, value in owner["settings"].items()
             if key != "DEMO_VERSION"):
         sys.exit("demo settings changed during recovery: restore every original setting")
     return owner
@@ -965,14 +985,16 @@ def recover(state):
         sys.exit("failed initial up has no previous snapshot to restore")
     source, _, _ = read_snapshot_manifest(state, previous)
     demo_node_username.validate_snapshot(source)
+    demo_node_centre_edge.validate_snapshot(source)
     turn_values(snapshot_runtime_values(state, previous))
     if snapshot_runtime_values(state, previous).get("RAMFLUX_DEMO_TURN_ENABLED", "0") == "1" and not (source / "compose.turn.yml").is_file():
         raise SnapshotError("TURN overlay missing from snapshot")
     restore_snapshot(state, previous)
     durable_unlink(state / "owner.json.pending")
     owner = json.loads((state / "owner.json").read_text())
+    effective = {**os.environ, **demo_node_centre_edge.settings()}
     changed = [key for key, value in owner["settings"].items()
-               if key != "DEMO_VERSION" and os.environ.get(key) != value]
+               if key != "DEMO_VERSION" and effective.get(key) != value]
     if changed:
         sys.exit("demo settings changed during recovery: restore every original setting")
     print(owner["settings"]["DEMO_VERSION"])
@@ -1180,6 +1202,10 @@ def main():
             print(federation_bind())
         elif action == "username-material":
             demo_node_username.material(state, atomic_bytes)
+        elif action == "centre-edge-material":
+            demo_node_centre_edge.material(state, atomic_bytes)
+        elif action == "centre-edge-validate":
+            demo_node_centre_edge.validate_input(state)
         elif action == "username-validate":
             selected = demo_node_username.settings()
             if selected.get(demo_node_username.EXTERNAL) == "1":

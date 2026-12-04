@@ -185,6 +185,115 @@ class DemoNodeTests(unittest.TestCase):
         self.run_script("down")
         self.assertEqual((self.state / "username-center-ca.pem").read_bytes(), original_ca)
 
+    def enable_centre_edge(self):
+        import base64
+        key = base64.urlsafe_b64encode(bytes(range(32))).decode().rstrip("=")
+        bundle = {"kind": "rfc-centre-pin-1", "centre_id": "centre.example.org",
+                  "edge": {"host": "127.0.0.1", "port": 59999, "transport": "quic",
+                           "alpn": ["rfc-node-1", "rfc-push-1", "rfc-dir-1"],
+                           "ca_pem": (self.state / "certs/ca.pem").read_text()},
+                  "push_keyset_verify": [{"key_id": "push-1", "public_key": key}],
+                  "directory_verify": [{"key_id": "dir-1", "public_key": key}]}
+        path = self.root / "centre-pin.json"
+        path.write_text(json.dumps(bundle))
+        with self.env_file.open("a") as output:
+            output.write(f"DEMO_CENTRE_EDGE=1\nDEMO_CENTRE_PIN_BUNDLE={path}\n"
+                         "DEMO_CENTRE_REGION=US\nDEMO_CENTRE_SUBDIVISION=US-CA\n")
+        return path, bundle
+
+    def assert_centre_sections(self):
+        values = {}
+        for service in ("gateway", "router", "notify", "federation", "relay", "signaling", "retention"):
+            config = tomllib.loads((self.state / "config" / (service + ".toml")).read_text())
+            values[service] = {key: config[key] for key in ("node_report", "push_central", "node_directory")
+                               if key in config}
+            expected = {"node_report", "push_central", "node_directory"} if service == "federation" else (
+                {"push_central"} if service in ("gateway", "notify", "router") else set())
+            self.assertEqual(set(values[service]), expected, service)
+        report = values["federation"]["node_report"]
+        self.assertEqual(report["centre"]["addr"], "127.0.0.1:59999")
+        self.assertEqual(report["key_gen"], 1)
+        self.assertEqual(report["region"], {"country": "US", "subdivision": "US-CA"})
+        for service in ("gateway", "router", "notify"):
+            self.assertEqual(values[service]["push_central"], values["federation"]["push_central"])
+        return values
+
+    def test_centre_edge_combines_with_external_username_turn_and_survives_maintenance(self):
+        self.enable_prebuilt_images()
+        self.enable_turn()
+        self.run_script("up")
+        self.enable_external_username()
+        pin, _ = self.enable_centre_edge()
+        self.run_script("up")
+        expected = self.assert_centre_sections()
+        override = json.loads((self.state / "demo-override.json").read_text())
+        self.assertIn("ramflux-turn", override["services"])
+        self.assertIn("username-home", override["volumes"])
+        self.assertIn("./centre-edge-ca.pem:/etc/ramflux/centre-edge-ca.pem:ro",
+                      override["services"]["ramflux-federation"]["volumes"])
+        revisions = {name: value["labels"].get("org.ramflux.demo.centre-edge")
+                     for name, value in override["services"].items()}
+        for name in ("federation", "gateway", "notify", "router"):
+            self.assertRegex(revisions["ramflux-" + name], r"^[0-9a-f]{64}$")
+        self.assertEqual(len({revisions["ramflux-" + name]
+                              for name in ("federation", "gateway", "notify", "router")}), 1)
+        for name in ("relay", "signaling", "retention", "turn"):
+            self.assertIsNone(revisions["ramflux-" + name])
+        snapshot = self.current_snapshot()
+        for name in ("centre-pin.json", "centre-edge.json", "centre-edge-ca.pem"):
+            self.assertIn(name, json.loads((snapshot / "manifest.json").read_text())["files"])
+        self.run_script("status")
+        with self.env_file.open("a") as output:
+            output.write("DEMO_VERSION=demo-v2\n")
+        self.run_script("upgrade")
+        pin_bytes = pin.read_bytes()
+        pin.unlink()
+        self.run_script("rollback")
+        self.assertEqual(self.assert_centre_sections(), expected)
+        pin.write_bytes(pin_bytes)
+        self.control.write_text(json.dumps({"fail_up_versions": ["demo-v2"]}))
+        self.run_script("upgrade", success=False)
+        pin.unlink()
+        self.control.write_text("{}")
+        self.run_script("recover")
+        with self.env_file.open("a") as output:
+            output.write("DEMO_VERSION=demo-test\n")
+        self.assertEqual(self.assert_centre_sections(), expected)
+        self.run_script("status")
+        self.run_script("down")
+
+    def test_centre_edge_invalid_bundles_refuse_before_start_and_never_echo_input(self):
+        self.enable_prebuilt_images()
+        self.run_script("up")
+        pin, valid = self.enable_centre_edge()
+        for label, change in (
+            ("kind", lambda value: value.update(kind="planted-private-value")),
+            ("three keys", lambda value: value.update(directory_verify=value["directory_verify"] * 3)),
+            ("CA", lambda value: value["edge"].update(ca_pem="planted-private-value")),
+            ("port", lambda value: value["edge"].update(port=True)),
+            ("key", lambda value: value["directory_verify"][0].update(public_key="a" * 42 + "B")),
+            ("unknown", lambda value: value.update(unknown="planted-private-value")),
+        ):
+            with self.subTest(label=label):
+                value = json.loads(json.dumps(valid))
+                change(value)
+                pin.write_text(json.dumps(value))
+                before = self.commands()
+                result = self.run_script("up", success=False)
+                self.assertIn("DEMO_CENTRE_EDGE:", result.stderr)
+                self.assertNotIn("planted-private-value", result.stdout + result.stderr)
+                self.assertEqual(self.commands(), before)
+                self.assertFalse((self.state / "transaction.pending").exists())
+        pin.write_text(json.dumps(valid))
+        self.run_script("up")
+        valid["centre_id"] = "other.example.org"
+        pin.write_text(json.dumps(valid))
+        self.assertIn("pins changed", self.run_script("up", success=False).stderr)
+        with self.env_file.open("a") as output:
+            output.write("DEMO_CENTRE_EDGE=0\nDEMO_CENTRE_PIN_BUNDLE=\n"
+                         "DEMO_CENTRE_REGION=\nDEMO_CENTRE_SUBDIVISION=\n")
+        self.assertIn("demo settings changed", self.run_script("up", success=False).stderr)
+
     def test_external_username_refuses_missing_ca_and_self_hosted_switch_before_changes(self):
         self.enable_prebuilt_images()
         self.run_script("up")

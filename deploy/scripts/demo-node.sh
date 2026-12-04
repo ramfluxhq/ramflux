@@ -201,6 +201,9 @@ export RAMFLUX_DEMO_VOICE_UDP_PORT
 case "$command" in
   up|upgrade) python3 "$script_dir/demo-node-config.py" "$repo" "$DEMO_DATA_DIR" username-validate ;;
 esac
+case "$command" in
+  up|upgrade) python3 "$script_dir/demo-node-config.py" "$repo" "$DEMO_DATA_DIR" centre-edge-validate ;;
+esac
 case "$DEMO_DATA_DIR" in /*) ;; *) fail 'DEMO_DATA_DIR must be absolute' ;; esac
 verify_published_discovery() {
   discovery_pin=$1
@@ -721,6 +724,7 @@ case "$command" in
     # Service identities and certificate SPIFFE identities must use the same node id.
       python3 "$script_dir/demo-node-config.py" "$repo" "$state" set-node-id "$DEMO_NODE_ID"
       python3 "$script_dir/demo-node-config.py" "$repo" "$state" username-material
+      python3 "$script_dir/demo-node-config.py" "$repo" "$state" centre-edge-material
     # The signing seed has its own mount, shared only by federation and retention.
       [ ! -e "$state/certs/federation/node-signing.key" ] || fail "obsolete layout: $state/certs/federation/node-signing.key; the node identity key lives only in certs/node-identity (no migration before v1; redeploy into a fresh data directory)"
       chmod 755 "$state/certs/node-identity"

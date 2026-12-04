@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import demo_node_centre_edge
 
 MAPPING = json.loads((Path(__file__).resolve().parents[1] / "compose-inputs.json").read_text())
 PUBLIC_SECRET = "ramflux-local-admin-token"
@@ -505,6 +506,11 @@ def main(argv=None):
     options, compose_arguments = parser.parse_known_args(argv)
     try:
         validate_compose_file_sources(compose_arguments)
+        files = compose_files(compose_arguments)
+        if files:
+            state = project_directory(files, None, os.environ, Path.cwd())
+            if (state / "centre-edge.json").exists():
+                demo_node_centre_edge.validate_material(state)
         if options.provider != "docker":
             validate_podman_arguments(compose_arguments)
         invalid = validate_legacy_inputs(compose_arguments)

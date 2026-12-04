@@ -17,7 +17,8 @@ from unittest import mock
 SCRIPT = Path(__file__).resolve().parents[1] / "compose-preflight.py"
 spec = importlib.util.spec_from_file_location("preflight", SCRIPT)
 preflight = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(preflight)
+with mock.patch.object(sys, "path", [str(SCRIPT.parent), *sys.path]):
+    spec.loader.exec_module(preflight)
 
 
 class PreflightUnitTests(unittest.TestCase):

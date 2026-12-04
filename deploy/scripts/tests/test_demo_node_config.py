@@ -188,6 +188,68 @@ class DemoNodeConfigTests(unittest.TestCase):
         }
         self.assertEqual(retained, set(history[-4:]))
 
+    def test_centre_edge_resolves_once_and_snapshot_checks_saved_material_without_dns(self):
+        values = self.external_settings()
+        key = values["DEMO_USERNAME_CENTER_PUBLIC_KEY"]
+        bundle = {"kind": "rfc-centre-pin-1", "centre_id": "centre.example.org",
+                  "edge": {"host": "edge.example.org", "port": 443, "transport": "quic",
+                           "alpn": ["rfc-node-1", "rfc-push-1", "rfc-dir-1"],
+                           "ca_pem": Path(values["DEMO_USERNAME_CENTER_CA_FILE"]).read_text()},
+                  "push_keyset_verify": [{"key_id": "push", "public_key": key}],
+                  "directory_verify": [{"key_id": "dir", "public_key": key}]}
+        pin = Path(self.temp.name) / "pin.json"
+        pin.write_text(json.dumps(bundle))
+        (self.state / "demo-override.json").write_text(json.dumps({
+            "services": {"ramflux-" + service: {} for service in CONFIG.SERVICES}}))
+        env = {**self.settings, "DEMO_CENTRE_EDGE": "1", "DEMO_CENTRE_PIN_BUNDLE": str(pin)}
+        edge = CONFIG.demo_node_centre_edge
+        resolved = subprocess.CompletedProcess([], 0, '["2001:db8::1", "192.0.2.2", "192.0.2.1"]', '')
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+                edge.subprocess, "run", return_value=resolved) as lookup:
+            edge.material(self.state, CONFIG.atomic_bytes)
+            self.assertEqual(lookup.call_count, 1, "only the render may resolve the edge host")
+            self.assertEqual(json.loads((self.state / "centre-edge.json").read_text())["addr"], "192.0.2.1:443")
+            owner = json.loads((self.state / "owner.json").read_text())
+            owner["settings"].update(edge.settings())
+            (self.state / "owner.json").write_text(json.dumps(owner))
+            CONFIG.capture_snapshot(self.state, "demo-v1/centre-edge")
+            pin.unlink()
+            lookup.reset_mock()
+            source = self.state / "version-snapshots/demo-v1/centre-edge"
+            edge.validate_snapshot(source)
+            self.assertFalse(lookup.called, "snapshot validation must not resolve DNS")
+            CONFIG.restore_snapshot(self.state, "demo-v1/centre-edge")
+            config = self.state / "config/router.toml"
+            config.write_text(config.read_text().replace("enabled = true", "enabled = false"))
+            with self.assertRaisesRegex(SystemExit, "inconsistent"):
+                edge.validate_material(self.state)
+
+    def test_centre_edge_refuses_ambiguous_bundle_shapes(self):
+        values = self.external_settings()
+        key = values["DEMO_USERNAME_CENTER_PUBLIC_KEY"]
+        ca = Path(values["DEMO_USERNAME_CENTER_CA_FILE"]).read_text()
+        valid = {"kind": "rfc-centre-pin-1", "centre_id": "centre.example.org",
+                 "edge": {"host": "::1", "port": 443, "transport": "quic",
+                          "alpn": ["rfc-node-1", "rfc-push-1", "rfc-dir-1"], "ca_pem": ca},
+                 "push_keyset_verify": [{"key_id": "push", "public_key": key}],
+                 "directory_verify": [{"key_id": "dir", "public_key": key}]}
+        edge = CONFIG.demo_node_centre_edge
+        self.assertEqual(edge.resolve(valid["edge"]), "[::1]:443")
+        for change in (lambda v: v["edge"].update(ca_pem=ca + ca),
+                       lambda v: v["edge"].update(alpn=["rfc-node-1"] * 3),
+                       lambda v: v.update(push_keyset_verify=[]),
+                       lambda v: v.update(push_keyset_verify=v["push_keyset_verify"] * 3),
+                       lambda v: v["edge"].update(port="443"),
+                       lambda v: v.update(directory_verify=[{"key_id": "dir", "public_key": key + "="}])):
+            value = json.loads(json.dumps(valid))
+            change(value)
+            with self.assertRaises(SystemExit):
+                edge.validate_bundle(value)
+        pin = Path(self.temp.name) / "duplicate.json"
+        pin.write_text('{"kind":"one","kind":"two"}')
+        with self.assertRaisesRegex(SystemExit, "duplicate"):
+            edge.read_json(pin)
+
     def test_product_identity_comes_from_the_build_input(self):
         repo = Path(__file__).resolve().parents[3]
         self.assertEqual(CONFIG.workspace_product_version(repo / "Cargo.toml"), "0.2.9")

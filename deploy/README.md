@@ -250,6 +250,93 @@ remove the new username lines before `recover`; then re-enable with `up`.
 Keep the operator CA source available for subsequent `up`/`upgrade`; maintenance
 uses the saved copy and does not require the source file. TURN is independent.
 
+### Optional central edge
+
+This option requires Python 3.11 or newer. After the centre operator approves
+this node's signing key and generation, obtain
+their public `rfc-centre-pin-1` bundle over a trusted channel. Add to the private
+operator env file:
+
+```sh
+DEMO_CENTRE_EDGE=1
+DEMO_CENTRE_PIN_BUNDLE=/etc/ramflux/centre-pin.json
+# Optional; use the generation approved by the centre:
+DEMO_CENTRE_KEY_GEN=1
+# Optional declared region, never inferred from the address:
+# DEMO_CENTRE_REGION=US
+# DEMO_CENTRE_SUBDIVISION=US-CA
+```
+
+The bundle must contain `kind`, `centre_id`, `edge` (`host`, integer `port`,
+`transport="quic"`, `alpn`, `ca_pem`), `push_keyset_verify` and `directory_verify`.
+Each verify list has one or two distinct key ids and canonical, unpadded base64url
+32-byte public keys. The three ALPNs are exactly `rfc-node-1`, `rfc-push-1`,
+`rfc-dir-1`. Each CA is exactly one parseable PEM certificate. Unknown fields,
+duplicate JSON fields, malformed values and files over 64 KiB refuse startup
+before any container starts. An optional `username` pin object is preserved;
+this option does not select or change either username form.
+
+Federation alone reads `[node_report]` and `[node_directory]`; federation,
+gateway, notify and router read `[push_central]`. The tool writes public
+`centre-pin.json`, `centre-edge.json` and `centre-edge-ca.pem` into the private
+state directory and every version snapshot. `centre-edge.json` records the
+resolved IP socket address, approved generation, declared region and bundle
+digest. The host is resolved once per `up`/`upgrade`, within ten seconds, choosing
+the numerically first IPv4 address, otherwise IPv6. Rollback/recovery retain the
+saved address and pins without DNS or the source bundle. If DNS changes, run
+`up` with the unchanged approved bundle and settings to resolve again.
+
+All four processes inherit the supplied images' UID 0. Federation creates
+`/etc/ramflux/config/node-identity/central-push` in their existing shared
+`node-privacy` volume with mode 0700; it writes `state.json` atomically with mode
+0600 and binds `handoff.sock` there. Notify/router socket peers must have the
+same UID; gateway also needs that UID to read state. Notify publishes policy
+statistics alongside the state. Do not override these services to different
+users. The socket's own mode is umask-dependent; its private parent and the
+peer-UID check enforce access. No new volume or host listener is needed.
+
+Allow outbound UDP from federation to the bundle's edge port and stateful
+replies, plus DNS for a DNS host. The centre never dials this node for these
+sessions. Keep the ordinary node, username and TURN ports as already configured.
+Transport failures leave services running: report retries every 60–66 seconds;
+directory doubles from 2 to 300 seconds; push doubles from 2 to 300 seconds with
+20% jitter. Admission refusals use longer waits; revoked report keys stop the
+report worker until configuration/restart. Certificate-name mismatch is a
+transport failure, never a reason to disable certificate verification.
+
+Use the same env file for `up`, `upgrade`, `rollback`, `recover`, `status`, `down`.
+`up` can enable central edge on an existing node, including with external
+username and TURN. Ordinary settings and existing options must match. Once
+enabled, attempts to disable it or change bundle pins/generation/region are
+refused before changing state; restore the saved selection. For a failed
+enable, remove the new env lines before `recover` to restore the previous
+snapshot. Keep the original bundle for subsequent `up`/`upgrade`; status, down,
+rollback and recover use saved material. `up` recreates affected containers:
+expect a short session interruption. An image rollback preserves central edge;
+recover reverses an unfinished configuration transaction. A public configuration
+digest labels all four consumers, so Docker Compose also recreates them when
+the contents of their bind-mounted TOML change on enable or DNS refresh.
+
+Health is not proof of centre acceptance. Read only these public facts:
+
+* Push: select `updated_at_ms` and `ks_seq` from `central-push/state.json` in
+  federation's shared volume. A fresh timestamp proves an accepted push reply;
+  a positive sequence indicates a received keyset. Never print `ks` or the file.
+* Directory: authenticated `POST /admin/federation/directory`, selecting only
+  `enabled`, `seq`, `usable`, `expires_at`; `usable=true` proves a current verified
+  snapshot. `node directory snapshot adopted` is the corresponding info log.
+* Report: the centre operator confirms an accepted hello for this node. There
+  is currently no node-side success log, status field or admin endpoint for it.
+
+Failure log names are `node report: centre unreachable`, `push centre unreachable`,
+`node directory: centre unreachable`; admission messages include `node report:
+key not admitted; reports paused with back-off`, `push sync rejected; stopped`,
+and `node directory: centre rejected the poll`. Inspect event names without
+printing peer payloads, signing keys, tokens or complete state files.
+`push_keyset_verify` is saved for clients/operators; the node relays the signed
+push keyset and does not verify it. Directory verify keys feed the federation's
+`node_directory.verify`, with sanction mode `refuse`.
+
 ### Optional TURN call relay
 
 For calls across NATs, prepare coturn configuration and TLS files using

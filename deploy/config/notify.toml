@@ -42,9 +42,9 @@ root_budget = 4096
 "spiffe://localhost/ramflux-gateway/ramflux-gateway" = "ramflux-gateway:7443"
 
 # Central push (rfc-push-1), disabled by default. Uncomment on a node that uses the central service.
-# Requires [node_report] (centre id, edge address, CA). Paths must be absolute.
+# Federation requires [node_report]; other consumers need only this section.
 # [push_central]
 # enabled = true
-# state_file = "/var/lib/ramflux/push_central.json"
-# The state file is mode 0600: federation, gateway and notify must run as the same uid.
-# handoff_socket = "/var/lib/ramflux/push/handoff.sock"
+# state_file = "/etc/ramflux/config/node-identity/central-push/state.json"
+# The state file is mode 0600: federation, gateway, notify and router must run as the same uid.
+# handoff_socket = "/etc/ramflux/config/node-identity/central-push/handoff.sock"
