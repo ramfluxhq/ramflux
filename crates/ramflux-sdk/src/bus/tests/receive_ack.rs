@@ -279,8 +279,9 @@ fn ack_runtime(mut account: LocalBusAccountState) -> (super::super::AccountRunti
             let _ = batch.accepted.send(());
         }
     });
-    let (connection_sender, connection_work) = mpsc::channel(8);
-    let (head_completion_sender, head_rx) = mpsc::channel(1);
+    let (connection_sender, connection_work) =
+        crate::bus::connection_manager::WorkSender::channel(8);
+    let (head_completion_sender, head_rx) = crate::bus::connection_manager::WorkSender::channel(1);
     let (_lifecycle_sender, lifecycle) = mpsc::channel(4);
     let (_preempt_sender, preempt) = watch::channel(0_u64);
     let runtime = super::super::AccountRuntime {

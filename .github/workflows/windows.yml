@@ -50,7 +50,7 @@ jobs:
     # Release rf.exe and the dev-profile DM test each compile ramflux-rf.
     # On a slow runner the second compile starts with only a few minutes left
     # on a 60-minute cap, and the job is cancelled while cargo is still compiling.
-    timeout-minutes: 90
+    timeout-minutes: 150
     env:
       CARGO_TERM_COLOR: always
     steps:

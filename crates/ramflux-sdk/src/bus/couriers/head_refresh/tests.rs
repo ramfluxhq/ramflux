@@ -108,7 +108,7 @@ async fn refresh_stops_on_lock() -> TestResult {
         prekey_http_url: None,
     });
     let context = handle.test_context();
-    let (writer, mut work) = mpsc::channel(2);
+    let (writer, mut work) = crate::bus::connection_manager::WorkSender::channel(2);
     let task = tokio::spawn(pass(context, writer));
     let AccountWork::Directory(message) = work.recv().await.ok_or("prepare work")? else {
         return Err("wrong work".into());
@@ -274,7 +274,7 @@ async fn refresh_session_loss_cancels_registered_child() -> TestResult {
         target_delivery_id: "refresh".into(),
         prekey_http_url: None,
     });
-    let (writer, mut work) = mpsc::channel(4);
+    let (writer, mut work) = crate::bus::connection_manager::WorkSender::channel(4);
     // The real registration supplies Children.cancel, rather than test_context's
     // handle-wide stop channel. Use the same child body as production activation.
     handle.spawn_session_child("head-refresh", move |context| {

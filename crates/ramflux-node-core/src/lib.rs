@@ -13,6 +13,7 @@ mod attachment_reader;
 mod attachment_wire;
 pub use attachment_reader::*;
 mod authority_refusal;
+pub mod call_signal_trace;
 mod config;
 mod log_path;
 pub use log_path::log_path;

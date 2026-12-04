@@ -85,9 +85,9 @@ pub(crate) struct LocalBusAccountState {
     pub(crate) client: RamfluxClient,
     pub(crate) engine: Option<GatewaySessionEngine>,
     pub(crate) connection: Option<ConnectionHandle>,
-    pub(crate) connection_work: Option<mpsc::Sender<super::connection_manager::AccountWork>>,
+    pub(crate) connection_work: Option<crate::bus::connection_manager::WorkSender>,
     /// Demanded head-refresh Apply. `None` until the account writer installs it.
-    pub(crate) head_completion: Option<mpsc::Sender<super::connection_manager::AccountWork>>,
+    pub(crate) head_completion: Option<crate::bus::connection_manager::WorkSender>,
     pub(crate) transfer_slots: Option<super::transfer_slots::TransferSlots>,
     #[cfg(test)]
     pub(crate) test_connector:

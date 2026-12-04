@@ -98,7 +98,10 @@ pub(super) fn start(
     auxiliary
 }
 
-fn spawn_head_refresh(handle: &ConnectionHandle, work: &mpsc::Sender<AccountWork>) {
+fn spawn_head_refresh(
+    handle: &ConnectionHandle,
+    work: &crate::bus::connection_manager::WorkSender,
+) {
     let refresh_work = work.clone();
     // A missing dedicated sender keeps Apply on the shared pipe. Tests that
     // pass only `account_work` still read that pipe; the account writer installs one.
@@ -114,7 +117,7 @@ fn spawn_head_refresh(handle: &ConnectionHandle, work: &mpsc::Sender<AccountWork
 
 fn spawn_account_receive(
     handle: &ConnectionHandle,
-    work: mpsc::Sender<AccountWork>,
+    work: crate::bus::connection_manager::WorkSender,
     timeouts: &RuntimeTimeouts,
 ) -> Vec<JoinHandle<()>> {
     if !handle.shared.session_push_advertise {
@@ -142,7 +145,10 @@ fn spawn_receive(fut: impl std::future::Future<Output = ()> + Send + 'static) ->
     tokio::spawn(fut)
 }
 
-fn register_private_history_couriers(handle: &ConnectionHandle, work: &mpsc::Sender<AccountWork>) {
+fn register_private_history_couriers(
+    handle: &ConnectionHandle,
+    work: &crate::bus::connection_manager::WorkSender,
+) {
     register_courier(
         handle,
         work,
@@ -155,7 +161,7 @@ fn register_private_history_couriers(handle: &ConnectionHandle, work: &mpsc::Sen
 
 fn register_courier<F, R>(
     handle: &ConnectionHandle,
-    work: &mpsc::Sender<AccountWork>,
+    work: &crate::bus::connection_manager::WorkSender,
     name: &'static str,
     pass: F,
 ) where

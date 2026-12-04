@@ -321,6 +321,7 @@ fn queue_description(
     id: &str,
     description: &ramflux_webrtc::SessionDescription,
 ) -> Result<(), SdkError> {
+    tracing::info!(target: "rf_diag", kind = "voice_startup", stage = "sdp_queued", session_id = id);
     let fingerprint = fingerprint_of(&description.sdp)?;
     let Some(call) = account.client.voice_calls.get_mut(id) else {
         return Err(invalid("call not live"));
@@ -333,7 +334,7 @@ fn queue_description(
     };
     ramflux_protocol::check_media_control(&action).map_err(invalid)?;
     let control = call.control(action, now_unix_timestamp())?;
-    call.pending.push(control);
+    call.queue_control(control);
     Ok(())
 }
 
@@ -371,7 +372,8 @@ fn queue_local_candidates(account: &mut LocalBusAccountState, id: &str) -> Resul
             continue;
         }
         let control = call.control(action, now_unix_timestamp())?;
-        call.pending.push(control);
+        call.queue_control(control);
+        current.transport().note_startup(ramflux_webrtc::StartupStage::CandidateQueued);
         pending = pending.saturating_add(1);
     }
     Ok(())

@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{oneshot, watch};
 
 use super::{GroupEngine, JoinOutcome, Parts, events, host, join, session, store::Store};
 use crate::bus::connection_manager::AccountWork;
@@ -105,7 +105,7 @@ impl Background {
     pub(crate) fn start(
         root: std::path::PathBuf,
         account: String,
-        sender: mpsc::Sender<AccountWork>,
+        sender: crate::bus::connection_manager::WorkSender,
     ) -> Result<Self, SdkError> {
         let generation = GENERATION
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| value.checked_add(1))
@@ -153,7 +153,7 @@ async fn background(
     generation: u64,
     demand: std::sync::Arc<tokio::sync::Notify>,
     mut cancel: watch::Receiver<bool>,
-    sender: mpsc::Sender<AccountWork>,
+    sender: crate::bus::connection_manager::WorkSender,
 ) {
     // The first turn after start or unlock reads every group once, so notices missed while the
     // account was suspended are recovered and the group sockets are subscribed again.

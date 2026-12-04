@@ -58,6 +58,8 @@ pub struct TransportConfig {
     pub relay_only: bool,
     /// Local UDP addresses. Empty selects every interface plus loopback.
     pub bind: Vec<String>,
+    /// Wake the signaling owner when a newly gathered candidate is queued.
+    pub candidate_wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Default for TransportConfig {
@@ -66,6 +68,7 @@ impl Default for TransportConfig {
             video: false,
             ice_servers: Vec::new(),
             relay_only: false,
+            candidate_wake: None,
             bind: vec!["0.0.0.0:0".to_owned(), "127.0.0.1:0".to_owned()],
         }
     }
@@ -87,7 +90,6 @@ pub struct Built {
     pub sender: Arc<dyn RtpSender>,
     pub ssrc: u32,
     pub remote_rx: tokio::sync::mpsc::Receiver<Arc<dyn TrackRemote>>,
-    pub gather_rx: tokio::sync::mpsc::Receiver<()>,
     pub candidate_rx: tokio::sync::mpsc::Receiver<LocalCandidate>,
     pub connection: Arc<Mutex<String>>,
     pub gathering: Arc<Mutex<String>>,
@@ -134,7 +136,8 @@ impl BandwidthEstimator for SharedGcc {
 }
 
 struct Handler {
-    gather_tx: tokio::sync::mpsc::Sender<()>,
+    stats: Arc<crate::stats::Stats>,
+    candidate_wake: Option<Arc<dyn Fn() + Send + Sync>>,
     candidate_tx: tokio::sync::mpsc::Sender<LocalCandidate>,
     remote_tx: tokio::sync::mpsc::Sender<Arc<dyn TrackRemote>>,
     video_tx: tokio::sync::mpsc::Sender<Arc<dyn TrackRemote>>,
@@ -151,17 +154,36 @@ impl PeerConnectionEventHandler for Handler {
         if candidate.is_empty() || candidate.len() > 512 {
             return;
         }
-        let _ = self.candidate_tx.try_send(LocalCandidate {
-            mid: init.sdp_mid.unwrap_or_default(),
-            mline_index: u32::from(init.sdp_mline_index.unwrap_or(0)),
-            candidate,
-        });
+        if self
+            .candidate_tx
+            .try_send(LocalCandidate {
+                mid: init.sdp_mid.unwrap_or_default(),
+                mline_index: u32::from(init.sdp_mline_index.unwrap_or(0)),
+                candidate,
+            })
+            .is_ok()
+        {
+            self.stats.startup.record(crate::StartupStage::LocalCandidate);
+            if let Some(wake) = &self.candidate_wake {
+                wake();
+            }
+        }
     }
 
     async fn on_ice_connection_state_change(
         &self,
         state: webrtc::peer_connection::RTCIceConnectionState,
     ) {
+        use webrtc::peer_connection::RTCIceConnectionState;
+        match state {
+            RTCIceConnectionState::Checking => {
+                self.stats.startup.record(crate::StartupStage::IceChecking);
+            }
+            RTCIceConnectionState::Connected | RTCIceConnectionState::Completed => {
+                self.stats.startup.record(crate::StartupStage::IceConnected);
+            }
+            _ => {}
+        }
         if let Ok(mut slot) = self.ice.lock() {
             *slot = state.to_string();
         }
@@ -172,11 +194,14 @@ impl PeerConnectionEventHandler for Handler {
             *slot = state.to_string();
         }
         if state == RTCIceGatheringState::Complete {
-            let _ = self.gather_tx.try_send(());
+            self.stats.startup.record(crate::StartupStage::GatherComplete);
         }
     }
 
     async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
+        if state == RTCPeerConnectionState::Connected {
+            self.stats.startup.record(crate::StartupStage::Connected);
+        }
         if let Ok(mut slot) = self.connection.lock() {
             *slot = state.to_string();
         }
@@ -201,11 +226,15 @@ pub(crate) async fn build(
     stats: Arc<crate::stats::Stats>,
 ) -> Result<Built, Error> {
     let runtime = shared_runtime()?;
+    if let Err(error) = crate::media_task::admit_reactor(&runtime).await {
+        tracing::error!(target: "rf_diag", kind = "voice_startup", stage = "reactor_failed", reason_code = "media_reactor_unavailable");
+        return Err(error);
+    }
+    stats.startup.record(crate::StartupStage::Build);
     let video_feedback = Arc::new(AtomicBool::new(false));
     let (media, registry, target_bits) =
-        configured_media(config.video, Arc::clone(&video_feedback), stats)?;
+        configured_media(config.video, Arc::clone(&video_feedback), Arc::clone(&stats))?;
     let codec = opus_codec();
-
     let policy =
         if config.relay_only { RTCIceTransportPolicy::Relay } else { RTCIceTransportPolicy::All };
     let servers = config.ice_servers.clone();
@@ -213,7 +242,6 @@ pub(crate) async fn build(
         .with_ice_servers(servers)
         .with_ice_transport_policy(policy)
         .build();
-    let (gather_tx, gather_rx) = tokio::sync::mpsc::channel(1);
     let (candidate_tx, candidate_rx) = tokio::sync::mpsc::channel(32);
     let (remote_tx, remote_rx) = tokio::sync::mpsc::channel(4);
     let (video_tx, video_rx) = tokio::sync::mpsc::channel(1);
@@ -221,7 +249,8 @@ pub(crate) async fn build(
     let gathering = Arc::new(Mutex::new("new".to_owned()));
     let ice_state = Arc::new(Mutex::new("new".to_owned()));
     let handler = Arc::new(Handler {
-        gather_tx,
+        stats,
+        candidate_wake: config.candidate_wake.clone(),
         candidate_tx,
         remote_tx,
         video_tx,
@@ -273,7 +302,6 @@ pub(crate) async fn build(
         sender,
         ssrc,
         remote_rx,
-        gather_rx,
         candidate_rx,
         connection,
         gathering,

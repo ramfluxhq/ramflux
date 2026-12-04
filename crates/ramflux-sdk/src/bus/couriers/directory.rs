@@ -82,7 +82,10 @@ pub(crate) fn take_paused() -> Option<DirectoryWork> {
         .flatten()
 }
 
-pub(crate) async fn backfill(context: SessionContext, writer: mpsc::Sender<AccountWork>) {
+pub(crate) async fn backfill(
+    context: SessionContext,
+    writer: crate::bus::connection_manager::WorkSender,
+) {
     let mut cancel = context.cancel.clone();
     loop {
         let pass = backfill_pass(context.generation, &writer);
@@ -110,7 +113,7 @@ pub(crate) async fn backfill(context: SessionContext, writer: mpsc::Sender<Accou
 }
 async fn backfill_pass(
     generation: u64,
-    writer: &mpsc::Sender<AccountWork>,
+    writer: &crate::bus::connection_manager::WorkSender,
 ) -> Result<BackfillProgress, SdkError> {
     let (reply, response) = oneshot::channel();
     writer
@@ -140,7 +143,7 @@ async fn backfill_pass(
 
 pub(crate) async fn safety(
     mut context: SessionContext,
-    writer: mpsc::Sender<AccountWork>,
+    writer: crate::bus::connection_manager::WorkSender,
     requests: Arc<Mutex<mpsc::Receiver<String>>>,
 ) {
     loop {
@@ -158,7 +161,7 @@ pub(crate) async fn safety(
 }
 async fn safety_pass(
     generation: u64,
-    writer: &mpsc::Sender<AccountWork>,
+    writer: &crate::bus::connection_manager::WorkSender,
     root: String,
 ) -> Result<(), SdkError> {
     let (reply, response) = oneshot::channel();

@@ -21,7 +21,6 @@ use crate::ice::LocalCandidate;
 use crate::stats::{Counters, Meters, Stats};
 use crate::tracks::{self, RemoteReader};
 
-const GATHER_WAIT: Duration = Duration::from_secs(5);
 const CLOSE_WAIT: Duration = Duration::from_secs(2);
 const PCM_QUEUE: usize = 32;
 /// Largest SDP this entry will accept.
@@ -77,7 +76,6 @@ struct Inner {
     connection: Arc<Mutex<String>>,
     gathering: Arc<Mutex<String>>,
     ice: Arc<Mutex<String>>,
-    gather: Mutex<Option<mpsc::Receiver<()>>>,
     candidates: Mutex<mpsc::Receiver<LocalCandidate>>,
     rtt_ms: AtomicU64,
     lost: AtomicU64,
@@ -151,7 +149,7 @@ impl VoiceTransport {
         )
     }
 
-    /// Creates the offerer and returns its gathered SDP.
+    /// Creates the offerer and returns its initial SDP.
     ///
     /// # Errors
     /// See [`Self::answer`].
@@ -164,7 +162,7 @@ impl VoiceTransport {
         Ok((transport, description))
     }
 
-    /// Accepts an offer and returns the gathered answer.
+    /// Accepts an offer and returns the initial answer.
     ///
     /// # Errors
     /// The keys, the peer connection, or the SDP failed.
@@ -316,10 +314,11 @@ impl VoiceTransport {
                 url: None,
             })
             .await?;
+        self.inner.stats.startup.record(crate::StartupStage::RemoteCandidate);
         Ok(())
     }
 
-    /// Applies a restarted remote offer and returns the gathered answer.
+    /// Applies a restarted remote offer and returns the initial answer.
     ///
     /// # Errors
     /// The offer or the local answer was rejected.
@@ -359,6 +358,11 @@ impl VoiceTransport {
         drop(crypto);
         self.inner.key_updates.send_replace(epoch);
         Ok(())
+    }
+
+    /// Record one bounded signaling milestone without descriptions or addresses.
+    pub fn note_startup(&self, stage: crate::StartupStage) {
+        self.inner.stats.startup.record(stage);
     }
 
     /// Whether these handles own the same peer connection and crypto state.
@@ -516,7 +520,6 @@ impl VoiceTransport {
                 connection: built.connection,
                 gathering: built.gathering,
                 ice: built.ice,
-                gather: Mutex::new(Some(built.gather_rx)),
                 candidates: Mutex::new(built.candidate_rx),
                 target_bits: built.target_bits,
                 stats,
@@ -557,19 +560,11 @@ impl VoiceTransport {
             DescriptionKind::Answer => self.inner.peer.create_answer(None).await?,
         };
         self.inner.peer.set_local_description(created).await?;
-        self.wait_gather().await;
+        self.inner.stats.startup.record(crate::StartupStage::LocalDescription);
         let Some(description) = self.inner.peer.local_description().await else {
             return Err(Error::rejected("local description is missing"));
         };
         Ok(SessionDescription { sdp_type: description.sdp_type.to_string(), sdp: description.sdp })
-    }
-
-    async fn wait_gather(&self) {
-        let receiver = lock(&self.inner.gather).ok().and_then(|mut slot| slot.take());
-        let Some(mut receiver) = receiver else {
-            return;
-        };
-        let _ = tokio::time::timeout(GATHER_WAIT, receiver.recv()).await;
     }
 
     async fn set_remote(&self, kind: DescriptionKind, sdp: &str) -> Result<(), Error> {
@@ -584,6 +579,7 @@ impl VoiceTransport {
             return Err(Error::rejected("sdp type"));
         }
         self.inner.peer.set_remote_description(description).await?;
+        self.inner.stats.startup.record(crate::StartupStage::RemoteDescription);
         Ok(())
     }
 
@@ -594,6 +590,7 @@ impl VoiceTransport {
             slot.clear();
             slot.extend_from_slice(frame);
         }
+        self.inner.stats.startup.record(crate::StartupStage::FirstSend);
         Stats::add(&self.inner.stats.sent);
         Ok(())
     }

@@ -140,7 +140,7 @@ async fn refresh_on_connect(
     restored.gateway_config.ca_cert = root.join("ca.pem");
     let (handle, _io) = crate::bus::connection_manager::tests::fixture().await?;
     restored.connection = Some(handle.clone());
-    let (writer, mut receiver) = mpsc::channel(2);
+    let (writer, mut receiver) = crate::bus::connection_manager::WorkSender::channel(2);
     // Real directory fetches with a scripted Live session; no demand or timer can satisfy this.
     let child = tokio::spawn(head_refresh::run_without_timer(
         handle.test_context(),
