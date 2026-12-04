@@ -12,11 +12,14 @@ use std::time::Instant;
 /// Length of one counting window.
 const WINDOW_MS: u64 = 60_000;
 /// Group sessions one source may open per window (beta default, TBD-MEAS).
-const OPENS_PER_WINDOW: u32 = 240;
+const OPENS_PER_WINDOW: u32 = 960;
 /// Group ops one source may send per window (beta default, TBD-MEAS).
-const OPS_PER_WINDOW: u32 = 1_200;
+const OPS_PER_WINDOW: u32 = 4_800;
 /// Live group sessions one source may hold (beta default, TBD-MEAS).
-const LIVE_MAX: u32 = 256;
+const LIVE_MAX: u32 = 1_024;
+/// Bound aggregate group-session buffers independently of the number of sources.
+/// At most 1 GiB of partially read 1 MiB frames can be held by admitted sessions.
+const TOTAL_LIVE_MAX: u32 = 1_024;
 /// Sources counted at once; at the bound a new source is refused until an old one is idle.
 const SOURCES_MAX: usize = 65_536;
 
@@ -45,7 +48,13 @@ impl Counter {
 /// The counters of every source, keyed by the transport source key.
 #[derive(Default)]
 pub(crate) struct SourceGate {
-    sources: Mutex<HashMap<String, Counter>>,
+    inner: Mutex<Inner>,
+}
+
+#[derive(Default)]
+struct Inner {
+    sources: HashMap<String, Counter>,
+    live: u32,
 }
 
 /// One live group session of a source; dropping it frees the live slot.
@@ -61,7 +70,11 @@ impl SourceGate {
         source: &str,
         now_ms: u64,
     ) -> Result<SourceGuard, &'static str> {
-        let mut sources = self.sources.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if inner.live >= TOTAL_LIVE_MAX {
+            return Err("rate_limited");
+        }
+        let sources = &mut inner.sources;
         if sources.len() >= SOURCES_MAX && !sources.contains_key(source) {
             sources.retain(|_, counter| !counter.idle(now_ms));
             if sources.len() >= SOURCES_MAX {
@@ -75,19 +88,21 @@ impl SourceGate {
         }
         counter.live += 1;
         counter.opens += 1;
+        inner.live += 1;
         Ok(SourceGuard { gate: Arc::clone(self), source: source.to_owned() })
     }
 
     fn release(&self, source: &str) {
-        let mut sources = self.sources.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(counter) = sources.get_mut(source) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(counter) = inner.sources.get_mut(source) {
             counter.live = counter.live.saturating_sub(1);
+            inner.live = inner.live.saturating_sub(1);
         }
     }
 
     fn op(&self, source: &str, now_ms: u64) -> bool {
-        let mut sources = self.sources.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(counter) = sources.get_mut(source) else {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(counter) = inner.sources.get_mut(source) else {
             return false;
         };
         counter.roll(now_ms);
@@ -150,8 +165,9 @@ mod tests {
             "test: the live bound is reachable across open windows"
         );
         assert_eq!(gate.begin("a", now).err(), Some("rate_limited"), "test: at the live bound");
-        assert!(gate.begin("b", now).is_ok(), "another source is not affected");
+        assert_eq!(gate.begin("b", now).err(), Some("rate_limited"), "global live bound");
         held.truncate(1);
+        assert!(gate.begin("b", now).is_ok(), "dropping guards releases global slots");
         let first = held.pop().expect("test: one guard left");
         let in_window = now.saturating_add(1);
         for _ in 0..OPS_PER_WINDOW {
@@ -169,8 +185,8 @@ mod tests {
         let gate = Arc::new(SourceGate::default());
         let guard = gate.begin("a", 0).expect("test: first session");
         drop(guard);
-        let lock = gate.sources.lock().expect("test: lock");
-        assert_eq!(lock.get("a").map(|counter| counter.live), Some(0));
+        let lock = gate.inner.lock().expect("test: lock");
+        assert_eq!(lock.sources.get("a").map(|counter| counter.live), Some(0));
         drop(lock);
         for index in 0..SOURCES_MAX {
             drop(gate.begin(&format!("s{index}"), 0));
@@ -180,12 +196,51 @@ mod tests {
     }
 
     #[test]
-    fn opens_per_window_are_bounded() {
+    fn opens_per_window_are_bounded_and_isolated() {
         let gate = Arc::new(SourceGate::default());
-        for _ in 0..OPENS_PER_WINDOW {
-            drop(gate.begin("a", 5).expect("test: below the open bound"));
+        for _ in 0..959 {
+            drop(gate.begin("a", 5).expect("test: opens through 959 accepted"));
         }
-        assert_eq!(gate.begin("a", 6).err(), Some("rate_limited"));
-        assert!(gate.begin("a", WINDOW_MS + 6).is_ok());
+        drop(gate.begin("a", 5).expect("test: open 960 accepted"));
+        assert_eq!(gate.begin("a", 6).err(), Some("rate_limited"), "open 961 refused");
+        assert!(gate.begin("b", 6).is_ok(), "another source has its own open window");
+        assert_eq!(
+            gate.begin("a", WINDOW_MS - 1).err(),
+            Some("rate_limited"),
+            "window not rolled early"
+        );
+        assert!(gate.begin("a", WINDOW_MS).is_ok(), "opens reset at the window boundary");
+    }
+
+    #[test]
+    fn global_live_bound_is_shared_and_releases_without_charging_a_refusal() {
+        let gate = Arc::new(SourceGate::default());
+        let mut held = Vec::new();
+        for index in 0..TOTAL_LIVE_MAX {
+            held.push(gate.begin(&format!("s{index}"), 0).expect("test: global slot available"));
+        }
+        assert_eq!(
+            gate.begin("new", WINDOW_MS).err(),
+            Some("rate_limited"),
+            "rolling does not release live slots"
+        );
+        drop(held.pop());
+        let guard = gate.begin("new", WINDOW_MS).expect("test: released global slot reused");
+        for _ in 0..OPS_PER_WINDOW {
+            assert!(guard.allow_op(WINDOW_MS), "test: operation within source window");
+        }
+        assert!(!guard.allow_op(WINDOW_MS), "operation 4801 refused");
+        assert!(
+            held.first().expect("test: another live source").allow_op(WINDOW_MS),
+            "operation budgets are isolated"
+        );
+        assert!(guard.allow_op(2 * WINDOW_MS), "operation window rolls at its exact boundary");
+        let inner = gate.inner.lock().expect("test: gate lock");
+        assert_eq!(inner.live, TOTAL_LIVE_MAX, "refusals never consume global slots");
+        assert_eq!(
+            inner.sources.get("new").map(|counter| counter.opens),
+            Some(0),
+            "operation roll resets opens"
+        );
     }
 }

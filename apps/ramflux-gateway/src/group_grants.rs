@@ -35,7 +35,7 @@ fn grant_lifetime(key: &Key) -> Duration {
 /// A grant whose transport is gone is dropped after this idle time.
 const DETACHED_IDLE: Duration = Duration::from_mins(15);
 const GRANTS_MAX: usize = 65_536;
-const PER_SOURCE_MAX: usize = 256;
+const PER_SOURCE_MAX: usize = 1_024;
 const PER_GROUP_MAX: usize = 4_096;
 const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 

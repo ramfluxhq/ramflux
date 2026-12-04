@@ -256,11 +256,7 @@ async fn issue(
     }
     if reply.status != "ok" {
         tracing::debug!(group_id = %super::host::b64(&group.group_id), bucket = bucket_name(bucket), status = %reply.status, "group token issuance refused");
-        let code = status_code(&reply.status);
-        if code == "rate_limited" {
-            return Err(limited(bucket, None));
-        }
-        return Err(fail(code, reply.status));
+        return Err(issuance_refusal(bucket, &reply.status));
     }
     let bytes = reply_bytes(&reply)?;
     let proof_at = bytes.len().checked_sub(64).ok_or_else(|| fail("bad_request", "token reply"))?;
@@ -308,4 +304,40 @@ pub(crate) struct QuotaView {
     pub commit_spent: u32,
     pub open_per_day: u32,
     pub open_first_day: u32,
+}
+
+// Preserve source-gate provenance so the existing post retry keeps its durable row.
+fn issuance_refusal(bucket: TokenBucket, status: &str) -> SdkError {
+    let code = status_code(status);
+    if code == "rate_limited" && status != "rate_limited" {
+        return limited(bucket, None);
+    }
+    fail(code, status)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_refusal_is_retryable_while_wallet_refusals_keep_their_bucket() {
+        for bucket in [TokenBucket::Open, TokenBucket::Post, TokenBucket::Commit] {
+            let source = issuance_refusal(bucket, "rate_limited");
+            assert!(
+                super::super::pacing::is_gateway_refusal(&source),
+                "source refusal must reach the post retry path"
+            );
+            for status in ["quota", "paced"] {
+                let wallet = issuance_refusal(bucket, status);
+                assert!(
+                    !super::super::pacing::is_gateway_refusal(&wallet),
+                    "host wallet refusal must retain its classification"
+                );
+                assert!(
+                    matches!(wallet, SdkError::Mls { code: "rate_limited", detail } if detail == bucket_name(bucket)),
+                    "host refusal must identify the wallet"
+                );
+            }
+        }
+    }
 }
