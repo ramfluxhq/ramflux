@@ -188,7 +188,7 @@ impl AccountDb {
         } else {
             Phase::Failed
         };
-        self.insert_own_sync(Stored {
+        self.insert_own_sync(&Stored {
             version: 1,
             job,
             phase,
@@ -196,7 +196,7 @@ impl AccountDb {
             result: (phase == Phase::Failed).then(|| "Busy".into()),
         })
     }
-    fn insert_own_sync(&self, stored: Stored) -> Result<(), StorageError> {
+    fn insert_own_sync(&self, stored: &Stored) -> Result<(), StorageError> {
         self.connection.execute("DELETE FROM pairing_own_sync WHERE operation_kind=?1 AND operation_id IN(SELECT operation_id FROM pairing_own_sync WHERE operation_kind=?1 AND CASE WHEN length(response_json)<=2048 AND json_valid(response_json) THEN json_extract(response_json,'$.phase') END IN ('done','failed') ORDER BY operation_id LIMIT max(0,(SELECT count(*) FROM pairing_own_sync WHERE operation_kind=?1)-127))",params![KIND])?;
         let count: u64 = self.connection.query_row(
             "SELECT count(*) FROM pairing_own_sync WHERE operation_kind=?1",
