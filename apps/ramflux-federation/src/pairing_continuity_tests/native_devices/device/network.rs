@@ -23,15 +23,8 @@ impl Device {
         let Initial { mut client, identity, phrase } = initial(&local, primary)?;
         let credential = Arc::new(Credential::default());
         let session = session_config(&local, profile, stack, &identity.local_ref)?;
-        // Pre-Issue layer publication installs an adoption receipt. Later proofs must read
-        // that receipt from the actual writer, including while the participant borrows it.
-        let pairing_admission = if primary {
-            Some(ramflux_sdk::NativePairingNetworkFixture::admission_reader(&client)?)
-        } else {
-            None
-        };
         let network = custody::CustodyNetworkConfig {
-            pairing_admission,
+            pairing_admission: None,
             account_root: local.root.path().into(),
             account_id: id.into(),
             device_id: identity.local_ref.device_id.clone(),

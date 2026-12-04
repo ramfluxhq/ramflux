@@ -45,10 +45,8 @@ pub(crate) mod tests {
     ) -> TestResult {
         let now = crate::custody::network_now()?;
         let id = fixture.client.account_db()?.local_account_id.clone();
-        // The account directory is the client's own; an adopted fixture's `root` is not it.
-        let account_root = fixture.client.account_index()?.root().to_path_buf();
-        crate::custody::tests::mark_live(&account_root, &id, now)?;
-        let account = crate::custody::load_account(&account_root, &id, now)?;
+        crate::custody::tests::mark_live(&fixture.root.0, &id, now)?;
+        let account = crate::custody::load_account(&fixture.root.0, &id, now)?;
         // Native revisions and declaration sequences order endorsements. Advancing wall
         // time here makes the fixture advertise a capability that is not usable yet.
         let now = now.max(account.record().body.issued_at);
@@ -115,15 +113,8 @@ pub(crate) mod tests {
             publication: native.publication.clone(),
             custodian_publication: native.custodian_publication.clone(),
         };
-        crate::custody::pairing::refresh_authority(
-            &account_root,
-            fixture.client.account_db()?,
-            fixture.vault.as_ref(),
-            &id,
-            &authority,
-            now,
-        )
-        .map_err(|error| format!("layer declaration installation: {error:?}"))?;
+        crate::custody::accept_publication(&fixture.root.0, &id, &authority, now)
+            .map_err(|error| format!("layer declaration adoption: {error:?}"))?;
         fixture.manifest = crate::prekey::SdkDeviceManifestResponse::from_native(native)?;
         fixture
             .client

@@ -80,7 +80,7 @@ struct Fixture {
 #[tokio::test]
 async fn pairing_coordinator_requires_two_local_confirmations() -> TestResult {
     let mut fx = Fixture::open()?;
-    let begun = begin_result(fx.primary.begin_prepared(begin_body()).await?)?;
+    let begun = begin_result(fx.primary.begin(begin_body()).await?)?;
     let secret = begun.invite_token.recipient_token.clone();
     let op = begun.operation_id.clone();
     let generation = begun.generation;
@@ -125,18 +125,18 @@ async fn pairing_mismatch_rejects_sas() -> TestResult {
 #[tokio::test]
 async fn pairing_lock_background_and_head_change() -> TestResult {
     let mut fx = Fixture::open()?;
-    let begun = begin_result(fx.primary.begin_prepared(begin_body()).await?)?;
+    let begun = begin_result(fx.primary.begin(begin_body()).await?)?;
     let locked = update(fx.primary.lock().await?)?;
     assert_eq!((locked.phase.as_str(), locked.result.as_deref()), ("cancelled", Some("Retired")));
     assert!(fx.primary.frontend_generation() > begun.generation);
     drop(fx);
     let mut fx = Fixture::open()?;
-    let _ = begin_result(fx.primary.begin_prepared(begin_body()).await?)?;
+    let _ = begin_result(fx.primary.begin(begin_body()).await?)?;
     let expired = update(fx.primary.background().await?)?;
     assert_eq!((expired.phase.as_str(), expired.result.as_deref()), ("expired", Some("Expired")));
     drop(fx);
     let mut fx = Fixture::open()?;
-    let _ = begin_result(fx.primary.begin_prepared(begin_body()).await?)?;
+    let _ = begin_result(fx.primary.begin(begin_body()).await?)?;
     let changed = update(fx.primary.note_head_change().await?)?;
     assert_eq!(
         (changed.phase.as_str(), changed.result.as_deref()),
@@ -176,10 +176,7 @@ async fn pairing_disabled_without_opt_in() -> TestResult {
     let config = PairingConfig { enabled: false, extra_root_ca_pem: None };
     assert!(!config.enabled);
     let mut fx = Fixture::with_config(config)?;
-    assert!(matches!(
-        fx.primary.begin_prepared(begin_body()).await,
-        Err(SdkError::PairingCode("NotFound"))
-    ));
+    assert!(matches!(fx.primary.begin(begin_body()).await, Err(SdkError::PairingCode("NotFound"))));
     let root = tempfile::tempdir()?;
     assert!(
         matches!(
@@ -226,7 +223,7 @@ async fn pairing_stale_generation_is_refused() -> TestResult {
 #[tokio::test]
 async fn pairing_forged_invitation_is_refused() -> TestResult {
     let mut fx = Fixture::open()?;
-    let mut begun = begin_result(fx.primary.begin_prepared(begin_body()).await?)?;
+    let mut begun = begin_result(fx.primary.begin(begin_body()).await?)?;
     let mut raw = ramflux_protocol::decode_base64url(&begun.invite_token.invitation.signature)?;
     raw[0] ^= 1;
     begun.invite_token.invitation.signature = encode_base64url(raw);
@@ -251,7 +248,7 @@ async fn pairing_forged_invitation_is_refused() -> TestResult {
 #[tokio::test]
 async fn pairing_bad_mac_is_terminal() -> TestResult {
     let mut fx = Fixture::open()?;
-    let begun = begin_result(fx.primary.begin_prepared(begin_body()).await?)?;
+    let begun = begin_result(fx.primary.begin(begin_body()).await?)?;
     let recipient_token = begun.invite_token.recipient_token.clone();
     let invitation_id = begun.invite_token.invitation.body.invitation_id.clone();
     let issuer_seq = begun.invite_token.invitation.body.issuer_seq;
@@ -308,7 +305,7 @@ async fn pairing_bad_mac_is_terminal() -> TestResult {
 }
 
 async fn joined(fx: &mut Fixture) -> TestResult<(String, u64)> {
-    let begun = begin_result(Box::pin(fx.primary.begin_prepared(begin_body())).await?)?;
+    let begun = begin_result(Box::pin(fx.primary.begin(begin_body())).await?)?;
     let op = begun.operation_id.clone();
     let generation = begun.generation;
     Box::pin(fx.recipient.join(Join {
@@ -511,7 +508,7 @@ async fn pairing_join_commitment_uses_staged_identity() -> TestResult {
         vault,
         provider,
     }));
-    let begun = begin_result(fx.primary.begin_prepared(begin_body()).await?)?;
+    let begun = begin_result(fx.primary.begin(begin_body()).await?)?;
     let op = begun.operation_id.clone();
     let generation = begun.generation;
     fx.recipient
@@ -552,7 +549,7 @@ async fn pairing_staging_failure_queues_no_commit() -> TestResult {
     }
     let mut fx = Fixture::open()?;
     fx.recipient.set_recipient_staging(Arc::new(Fail));
-    let begun = begin_result(fx.primary.begin_prepared(begin_body()).await?)?;
+    let begun = begin_result(fx.primary.begin(begin_body()).await?)?;
     let op = begun.operation_id.clone();
     let generation = begun.generation;
     fx.recipient
@@ -576,15 +573,19 @@ async fn pairing_staging_failure_queues_no_commit() -> TestResult {
 
 #[tokio::test]
 async fn pairing_bus_actor_ownership_is_root_scoped_and_lock_retires_it() -> TestResult {
-    let mut fx = Fixture::open()?;
+    let fx = Fixture::open()?;
     let first = tempfile::tempdir()?;
     let second = tempfile::tempdir()?;
-    // This wire-only fixture has no local account participant. Prepare its ceremony before
-    // testing registry ownership; the real component tests exercise the admission entry.
-    let begun = begin_result(fx.primary.begin_prepared(begin_body()).await?)?;
-    let request = serde_json::to_value(status_req(&begun.operation_id, begun.generation))?;
     super::install_actor(first.path(), "primary".into(), fx.primary)?;
-    super::handle_bus(first.path(), "primary", "device.pair.status", request.clone()).await?;
+    let result = super::handle_bus(
+        first.path(),
+        "primary",
+        "device.pair.begin",
+        serde_json::to_value(begin_body())?,
+    )
+    .await?;
+    let begun = begin_result(result)?;
+    let request = serde_json::to_value(status_req(&begun.operation_id, begun.generation))?;
     assert!(matches!(
         super::handle_bus(second.path(), "primary", "device.pair.status", request.clone()).await,
         Err(SdkError::PairingCode("NotFound"))

@@ -84,18 +84,6 @@ pub(super) async fn ensure_actor(
     account_id: &str,
     request: &LocalBusFrame,
 ) -> Result<(), SdkError> {
-    if request.method == "device.pair.begin" {
-        let account = state
-            .accounts
-            .get(account_id)
-            .ok_or_else(|| SdkError::AccountNotOpen(account_id.into()))?;
-        let native =
-            account.client.born_v3_account.as_deref().ok_or(SdkError::NetworkingPending)?;
-        if !crate::custody::pairing::readiness::layer_ready(native, crate::custody::network_now()?)?
-        {
-            return Err(SdkError::PairingCode("PublicationPending"));
-        }
-    }
     if work_signal(&state.config.data_root, account_id).is_some() {
         // The installed actor kept the head of its last ceremony; a removal or another
         // authority change since then must not leak into the next invitation's base.

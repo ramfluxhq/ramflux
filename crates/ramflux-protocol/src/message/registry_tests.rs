@@ -106,7 +106,7 @@ fn verify_approved_fields() -> TestResult {
         assert_eq!(actual, expected, "{message}.{name}");
         count += 1;
     }
-    assert_eq!(count, 440, "v3 native mapping inventory covers every descriptor field");
+    assert_eq!(count, 432, "v3 native mapping inventory covers every descriptor field");
     Ok(())
 }
 

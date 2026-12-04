@@ -191,19 +191,11 @@ pub fn ordinary_session_admitted(
     client: &crate::RamfluxClient,
     account_id: &str,
 ) -> Result<bool, SdkError> {
-    ordinary_session_admitted_in(client.account_index()?.root(), client.account_db()?, account_id)
-}
-
-/// The same receipt checks for a borrowed frontend writer or a direct SDK participant.
-pub(super) fn ordinary_session_admitted_in(
-    root: &Path,
-    db: &AccountDb,
-    account_id: &str,
-) -> Result<bool, SdkError> {
-    if db.authority_refresh_pending()? {
+    let root = client.account_index()?.root();
+    if client.account_db()?.authority_refresh_pending()? {
         return Ok(false);
     }
-    let adoption = db.pairing_adoption()?;
+    let adoption = client.account_db()?.pairing_adoption()?;
     let installed = install_store::read_installed(root, account_id)?;
     if let (Some(install), Some(adoption)) = (&installed, &adoption)
         && (install.full_transfer.is_some()

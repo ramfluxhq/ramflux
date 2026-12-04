@@ -21,9 +21,7 @@ impl AccountRuntime {
         // This service runs one attempt at a time, so an attempt still marked as started here was
         // interrupted by a crash or restart. The durable transfer makes running it again idempotent.
         account.client.account_db()?.requeue_interrupted_pairing_own_sync()?;
-        let Some(job) =
-            account.client.account_db()?.next_pairing_own_sync(crate::custody::network_now()?)?
-        else {
+        let Some(job) = account.client.account_db()?.next_pairing_own_sync()? else {
             return Ok(false);
         };
         let Ok(mut engine) = account.live_session_client() else { return Ok(false) };

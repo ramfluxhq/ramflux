@@ -296,31 +296,6 @@ impl PairingActor {
         if !self.identity.is_primary {
             return Err(SdkError::PairingCode("PrimaryRequired"));
         }
-        if self.native.is_none() || self.identity.master_public_key.is_none() {
-            return Err(SdkError::PairingCode("PrimaryRequired"));
-        }
-        self.expire_live().await;
-        if self.ceremony.as_ref().is_some_and(|c| !terminal(&c.phase)) {
-            return Err(SdkError::PairingCode("Busy"));
-        }
-        let participant =
-            self.participant.clone().ok_or(SdkError::PairingCode("UpdateRequired"))?;
-        let (hash, epoch) = if let Some(writer) = &self.local_writer {
-            writer.request(move |db| participant.prepare_issue_in(db)).await?
-        } else {
-            self.full_runtime.clone().run_blocking(move || participant.prepare_issue()).await?
-        };
-        self.rebase_idle(hash, epoch);
-        self.begin_prepared(begin).await
-    }
-
-    /// Coordinator state machine after readiness. Only wire-unit mocks call it directly.
-    pub(super) async fn begin_prepared(&mut self, begin: Begin) -> Result<LocalResult, SdkError> {
-        begin.validate().map_err(|e| wire(&e))?;
-        self.require_open()?;
-        if !self.identity.is_primary {
-            return Err(SdkError::PairingCode("PrimaryRequired"));
-        }
         let native = self.native.clone().ok_or(SdkError::PairingCode("PrimaryRequired"))?;
         let master = self
             .identity
@@ -1619,7 +1594,7 @@ fn spec_from_begin(identity: &PairingIdentity, begin: &Begin) -> Result<CreateSp
         lease_not_before: begin.lease_not_before,
         lease_expires_at: begin.lease_expires_at,
         data_selection: vec![],
-        ttl_seconds: super::readiness::CEREMONY_LIFETIME_SECONDS,
+        ttl_seconds: 300,
     };
     spec.validate().map_err(|e| wire(&e))?;
     Ok(spec)

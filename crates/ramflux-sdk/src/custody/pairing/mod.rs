@@ -21,7 +21,6 @@ pub use full_bootstrap::{
 };
 mod native_ports;
 mod participant;
-pub(crate) mod readiness;
 pub use activate::{Installation, PairingAuthorityQuery, activate_recipient, refresh_authority};
 pub use native_ports::{NativePairingPublication, NativePairingQuery};
 pub use participant::{

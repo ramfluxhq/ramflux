@@ -988,10 +988,7 @@ mod producer_rows {
         let after_erase =
             client.build_generated_history_page(&[4; 32], 0, &[0; 32], None)?.ok_or("page")?;
         assert_eq!(after_erase.owners, vec![second], "an erased row is never exported");
-        assert_eq!(
-            after_erase.skipped, 1,
-            "a deliberately erased row only advances the cursor; just the evidence-free row is skipped"
-        );
+        assert_eq!(after_erase.skipped, 2);
         Ok(())
     }
 }

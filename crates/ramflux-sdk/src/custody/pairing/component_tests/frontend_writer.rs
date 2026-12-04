@@ -290,9 +290,6 @@ mod tests {
         let hold = ClockHold::new();
         let result = crate::bus::credentials::contract_tests::deadline(Box::pin(async {
             let mut rig = Box::pin(Rig::open()).await?;
-            // Model the daemon's publication before the frontend-only writer is attached.
-            // This fixture has no background layer courier; use its production publisher.
-            let _ready = rig.participant_a.prepare_issue()?;
             rig.participant_a.return_client(&mut rig.source.client)?;
             let mut service = rig.primary.bind_frontend_writer(rig.source.client.account_db()?)?;
             let begun = drive(

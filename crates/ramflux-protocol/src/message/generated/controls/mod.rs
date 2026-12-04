@@ -140,9 +140,6 @@ pub use history_original_metadata_evidence_types::*;
 #[path = "history_page.rs"]
 mod history_page_types;
 pub use history_page_types::*;
-#[path = "history_page_ack.rs"]
-mod history_page_ack_types;
-pub use history_page_ack_types::*;
 #[path = "home_migration_control.rs"]
 mod home_migration_control_types;
 pub use home_migration_control_types::*;

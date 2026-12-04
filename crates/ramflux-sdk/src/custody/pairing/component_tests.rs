@@ -99,23 +99,16 @@ struct Rig {
 struct ComponentSource {
     client: crate::RamfluxClient,
     vault: Arc<dyn crate::custody::PrimaryVault>,
-    /// The concrete fixture vault of a fresh-account source, for tests that adopt it as a fixture.
-    fixture_vault: Option<Arc<crate::custody::tests::TestVault>>,
     root: crate::custody::tests::Root,
     phrase: Option<zeroize::Zeroizing<String>>,
 }
 impl ComponentSource {
     async fn open(full: bool, now: u64) -> Result<Self, Box<dyn std::error::Error>> {
         if !full {
-            let fixture = crate::client::native_test_support::Fixture::with_device_at(
-                "component-source",
-                "primary",
-                now.saturating_sub(2),
-            )
-            .await?;
+            let fixture =
+                crate::client::native_test_support::Fixture::new("component-source").await?;
             return Ok(Self {
                 client: fixture.client,
-                fixture_vault: Some(fixture.vault.clone()),
                 vault: fixture.vault,
                 root: fixture.root,
                 phrase: None,
@@ -129,7 +122,7 @@ impl ComponentSource {
             "component-source",
             "primary",
             vault.as_ref(),
-            now.saturating_sub(2),
+            now,
         )?;
         let mut client = crate::RamfluxClient::new();
         client.open_account_index(&root.0)?;
@@ -139,7 +132,7 @@ impl ComponentSource {
             b"fresh-source-data",
         )?;
         client.unlock_account("component-source", b"fresh-source-data")?;
-        Ok(Self { client, vault, fixture_vault: None, root, phrase: Some(phrase) })
+        Ok(Self { client, vault, root, phrase: Some(phrase) })
     }
 }
 
@@ -418,7 +411,7 @@ fn assert_enrollment_own_sync(
     let db = slot.as_ref().ok_or("test: source unlocked writer missing")?;
     let before = db.pairing_adoption()?;
     let job = db
-        .next_pairing_own_sync(crate::custody::network_now()?)?
+        .next_pairing_own_sync()?
         .ok_or("test: completed enrollment did not schedule automatic history")?;
     assert_eq!(job.operation_id, operation, "test: history job belongs to another ceremony");
     let adopted = target.account_db()?.pairing_adoption()?.ok_or("test: target adoption")?;
@@ -426,7 +419,7 @@ fn assert_enrollment_own_sync(
         ramflux_protocol::parse_i_json(&adopted.local_ref)?;
     assert_eq!(job.target_ref, reference, "test: automatic history selected another enrolled Ref");
     assert!(
-        target.account_db()?.next_pairing_own_sync(crate::custody::network_now()?)?.is_none(),
+        target.account_db()?.next_pairing_own_sync()?.is_none(),
         "test: recipient scheduled an export back to A"
     );
     assert!(db.claim_pairing_own_sync(&job)?, "test: first automatic history attempt was lost");
@@ -434,22 +427,14 @@ fn assert_enrollment_own_sync(
     // A pending history transfer returns the attempt to the queue, and a crash while attempted
     // is recovered the same way; neither changes pairing authority.
     db.requeue_pairing_own_sync(&job)?;
-    assert_eq!(
-        db.next_pairing_own_sync(crate::custody::network_now()?)?.as_ref(),
-        Some(&job),
-        "test: requeue lost the job"
-    );
+    assert_eq!(db.next_pairing_own_sync()?.as_ref(), Some(&job), "test: requeue lost the job");
     assert!(db.claim_pairing_own_sync(&job)?, "test: requeued job could not be claimed again");
     assert_eq!(db.requeue_interrupted_pairing_own_sync()?, 1, "test: crash recovery missed it");
-    assert_eq!(
-        db.next_pairing_own_sync(crate::custody::network_now()?)?.as_ref(),
-        Some(&job),
-        "test: recovery lost the job"
-    );
+    assert_eq!(db.next_pairing_own_sync()?.as_ref(), Some(&job), "test: recovery lost the job");
     assert!(db.claim_pairing_own_sync(&job)?, "test: recovered job could not be claimed again");
     db.finish_pairing_own_sync(&job, Some("NodeTimeout"))?;
     assert!(
-        db.next_pairing_own_sync(crate::custody::network_now()?)?.is_none(),
+        db.next_pairing_own_sync()?.is_none(),
         "test: failed sync retried without manual export"
     );
     assert_eq!(
@@ -532,27 +517,8 @@ fn assert_retained_roster(
     original_devices: Vec<ramflux_protocol::custody::Device>,
     vault: &dyn crate::custody::PrimaryVault,
 ) {
-    for mut old in original_devices {
-        let current = admitted
-            .record()
-            .body
-            .devices
-            .iter()
-            .find(|device| device.device_id == old.device_id)
-            .expect("test: enrollment removed the original primary");
-        // Begin now publishes the primary's declaration before freezing the enrollment head.
-        // Every other field of the original device must remain byte-for-byte unchanged.
-        assert!(
-            current.message_layer.as_ref().is_some_and(
-                |signed| signed.declaration.max_layer >= super::readiness::REQUIRED_LAYER
-            ),
-            "test: enrollment lost the verified pre-Issue layer declaration"
-        );
-        old.message_layer.clone_from(&current.message_layer);
-        assert_eq!(
-            current, &old,
-            "test: enrollment changed an original device's identity or authority"
-        );
+    for old in original_devices {
+        assert!(admitted.record().body.devices.contains(&old));
     }
     assert_eq!(admitted.record().body.devices.len(), 2);
     assert_eq!(admitted.primary_vault_ref(), "");

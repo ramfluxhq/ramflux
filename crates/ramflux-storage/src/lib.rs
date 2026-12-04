@@ -98,6 +98,7 @@ mod schema_receipt_identity;
 #[cfg(any(test, feature = "test-instrumentation"))]
 mod sqlite_work;
 
+pub use account_db::AccountDb;
 pub use account_db::checkpoint_writer::ProjectionCheckpointWriter;
 pub use account_db::full_transfer::{
     CellRule, CodecRule, EncryptedStageChunk, FamilyRule, FamilySelector, FieldRule,
@@ -136,7 +137,7 @@ pub use account_db::object_retention::{
 pub use account_db::pairing::admission::PairingAdmissionReader;
 pub use account_db::pairing::full_reference::{FULL_STAGE_REFERENCE_KIND, FullStageReference};
 pub use account_db::pairing::journal::{AdoptionRow, FloorRow, HeadRow, LiveRow, TerminalRow};
-pub use account_db::pairing::own_sync::{PAIRING_HISTORY_LIFETIME_SECONDS, PairingOwnSyncJob};
+pub use account_db::pairing::own_sync::PairingOwnSyncJob;
 pub use account_db::pairing::refresh_owner::{
     AUTHORITY_REFRESH_OWNER, AuthorityRefreshCommit, MAX_AUTHORITY_REFRESH_OWNER_BYTES,
 };
@@ -148,7 +149,6 @@ pub use account_db::runtime::{AccountOutboxEntry, OperationLookup};
 pub use account_db::safety_verification::LEGACY_SAFETY_VERIFICATION_MARKER;
 pub use account_db::username_candidates::UsernameRecoveryCandidate;
 pub use account_db::username_directory::{UsernameFloor, UsernameNamePin, UsernameStorageError};
-pub use account_db::{AccountDb, HistoryMessagePosition};
 pub use account_db::{ConversationReadPosition, DirectoryTotals};
 pub use account_db::{
     ResidueHit, ResidueScan, ResidueScanStatus, ResidueTable, ResidueTableStatus, residue_needles,

@@ -63,16 +63,6 @@ pub trait NodeHeadPersist: Send + Sync {
     /// # Errors
     /// Returns a pairing or local-bus error when the node refuses the candidate.
     fn persist_head(&self, publication: &Publication, now: u64) -> Result<String, SdkError>;
-    /// Publish the primary's journaled layer head before an Issue ceremony exists.
-    /// # Errors
-    /// Returns the same authenticated publication refusals as `persist_head`.
-    fn persist_pre_issue_layer(
-        &self,
-        publication: &Publication,
-        now: u64,
-    ) -> Result<String, SdkError> {
-        self.persist_head(publication, now)
-    }
     /// Close only the ceremony proof connection after local role handback.
     /// Ordinary branch sessions have an independent owner and remain available.
     fn close_ceremony(&self) {}

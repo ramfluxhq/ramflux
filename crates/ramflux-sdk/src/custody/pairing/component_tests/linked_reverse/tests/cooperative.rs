@@ -72,11 +72,7 @@ async fn run() -> TestResult {
     )
     .await?;
     assert!(
-        fixture
-            .target
-            .account_db()?
-            .next_pairing_own_sync(crate::custody::network_now()?)?
-            .is_none(),
+        fixture.target.account_db()?.next_pairing_own_sync()?.is_none(),
         "test: full handoff scheduled an enrollment-only history export"
     );
     fixture.rig.primary.lock().await?;

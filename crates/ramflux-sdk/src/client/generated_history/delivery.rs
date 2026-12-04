@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Span Brain
 
-//! Durable five-page history window. Only a receiver ACK settles retained ciphertext.
-use super::producer::{InFlight, Outgoing, TRANSFER, WINDOW, page_key};
+//! Conditional history-page courier plans: durable outbox first, then send, then advance.
+//! One page per target is in flight; the writer owns every ratchet and store change.
+use super::producer::{InFlight, Outgoing, TRANSFER, page_key, refused};
 use super::{RamfluxClient, SdkError};
 use crate::client::identity_authority::NativeOperation;
 use crate::client::routed::{Route, SendMaterial, SendMaterialRequest};
@@ -11,50 +12,104 @@ use ramflux_crypto::RootQualifiedDeviceRef;
 use ramflux_protocol::Envelope;
 use serde::{Deserialize, Serialize};
 
-pub(super) const MAX_PAGE_ATTEMPTS: u32 = 256;
-pub(super) const ACK_RETRY_SECS: i64 = 60;
+/// Minimum spacing between accepted pages to one target; far inside the receiver window.
+const PAGE_INTERVAL_SECS: i64 = 1;
+/// Resends of one sealed page before its chain is restarted from the durable item cursor.
+const MAX_PAGE_ATTEMPTS: u32 = 10;
 
-#[derive(Clone, Serialize, Deserialize)]
-pub(super) struct Cached {
-    pub(super) transfer_id: Vec<u8>,
-    pub(super) page: u64,
-    pub(super) envelope: Envelope,
+/// The sealed in-flight page. Bound to every carried owner as a history container, so an
+/// Edit or Delete of any owner removes the whole cached page in the same transaction.
+#[derive(Serialize, Deserialize)]
+struct Cached {
+    transfer_id: Vec<u8>,
+    page: u64,
+    envelope: Envelope,
 }
 
 pub(crate) struct Plan {
-    pub(super) key: String,
-    pub(super) fingerprint: serde_json::Value,
-    pub(super) target: RootQualifiedDeviceRef,
-    pub(super) retry_page: Option<u64>,
+    key: String,
+    fingerprint: serde_json::Value,
+    target: RootQualifiedDeviceRef,
     pub(crate) message: GatewayDirectMessage,
     pub(crate) request: SendMaterialRequest,
     pub(crate) envelope: Option<Envelope>,
 }
 
-pub(super) fn backoff(attempts: u32) -> i64 {
-    (1_i64 << attempts.min(6)).min(ACK_RETRY_SECS)
+fn backoff(attempts: u32) -> i64 {
+    (1_i64 << attempts.min(6)).min(60)
 }
 
 impl RamfluxClient {
-    /// Select a due retransmit before granting a new page a free window slot.
+    /// Select one due transfer. A retained sealed page is resent unchanged; an invalidated
+    /// one (any owner erased, expired or torn) restarts the digest chain after a quiet period.
     /// # Errors
-    /// Returns storage and authority errors; transient authority only defers the target.
+    /// Returns storage and authority errors; unavailable authority only defers a target.
     pub(crate) fn prepare_generated_history_delivery(
         &self,
         config: &GatewaySessionConfig,
     ) -> Result<Option<Plan>, SdkError> {
-        self.maintain_generated_history()?;
         let db = self.account_db()?;
         let now = crate::time::now_unix_timestamp();
-        for key in db.actor_state_key_page(TRANSFER, 64)? {
+        for key in db.actor_state_keys(TRANSFER)? {
             let Some(mut row) = db.load_actor_state::<Outgoing>(&key)? else { continue };
-            if row.done || row.failure.is_some() {
+            if row.done || row.next_at > now {
                 continue;
             }
-            let Some(target) = self.live_history_target(&key, &mut row)? else { continue };
-            let Some(selected) = self.select_history_page(&key, &mut row, now)? else {
+            let Ok(target) = self.device_identity(&row.target) else {
+                // An unknown target can never be admitted again under this row.
+                self.retire_generated_history_transfer(&key, &row.target)?;
                 continue;
             };
+            match self.history_target_epoch(&target) {
+                Ok(Some(epoch)) if epoch == row.target_epoch => (),
+                Ok(_) => {
+                    self.retire_generated_history_transfer(&key, &row.target)?;
+                    continue;
+                }
+                Err(
+                    SdkError::InboundPending(_) | SdkError::DirectoryAuthorityUnavailable { .. },
+                ) => continue,
+                Err(error) => return Err(error),
+            }
+            let page = page_key(&row.target);
+            let cached = db.load_actor_state::<Cached>(&page)?;
+            let envelope = match (row.in_flight.clone(), cached) {
+                (Some(flight), Some(cached))
+                    if row.attempts < MAX_PAGE_ATTEMPTS
+                        && cached.transfer_id == row.transfer_id
+                        && cached.page == flight.page
+                        && cached.envelope.envelope_id == flight.envelope_id
+                        && cached.envelope.payload_hash == flight.payload_hash
+                        && cached
+                            .envelope
+                            .created_at
+                            .saturating_add(i64::from(cached.envelope.ttl))
+                            > now =>
+                {
+                    Some(cached.envelope)
+                }
+                (Some(_), _) => {
+                    // The page may already have reached the receiver under this digest; a
+                    // rebuilt page with another digest would fork the chain. Start a new chain.
+                    db.write_transaction(|| {
+                        db.remove_actor_state(&page)?;
+                        row.restart_chain()?;
+                        row.attempts = 0;
+                        row.next_at = now.saturating_add(super::producer::RESTART_AFTER_IDLE_SECS);
+                        db.persist_actor_state(&key, &row)?;
+                        Ok::<_, SdkError>(())
+                    })?;
+                    continue;
+                }
+                (None, Some(_)) => {
+                    db.remove_actor_state(&page)?;
+                    None
+                }
+                (None, None) => None,
+            };
+            row.attempts = row.attempts.saturating_add(1);
+            row.next_at = now.saturating_add(backoff(row.attempts));
+            db.persist_actor_state(&key, &row)?;
             let message = GatewayDirectMessage {
                 conversation_id: String::new(),
                 message_id: String::new(),
@@ -73,41 +128,30 @@ impl RamfluxClient {
                 key,
                 fingerprint: serde_json::to_value(&row)?,
                 target,
-                retry_page: selected.retry_page,
                 message,
                 request,
-                envelope: selected.envelope,
+                envelope,
             }));
         }
         Ok(None)
     }
 
-    pub(super) fn current_history_transfer(
-        &self,
-        plan: &Plan,
-    ) -> Result<Option<Outgoing>, SdkError> {
-        let Some(mut row) = self.account_db()?.load_actor_state::<Outgoing>(&plan.key)? else {
-            return Ok(None);
-        };
-        if row.failure.is_some()
-            || row.done
-            || serde_json::to_value(&row)? != plan.fingerprint
+    fn retire_generated_history_transfer(&self, key: &str, target: &str) -> Result<(), SdkError> {
+        let db = self.account_db()?;
+        db.write_transaction(|| {
+            db.remove_actor_state(&page_key(target))?;
+            db.remove_actor_state(key)?;
+            Ok(())
+        })
+    }
+
+    fn current_history_transfer(&self, plan: &Plan) -> Result<Option<Outgoing>, SdkError> {
+        let db = self.account_db()?;
+        let Some(row) = db.load_actor_state::<Outgoing>(&plan.key)? else { return Ok(None) };
+        if serde_json::to_value(&row)? != plan.fingerprint
             || self.history_target_epoch(&plan.target)? != Some(row.target_epoch)
+            || !self.history_cached_page_current(&row)?
         {
-            return Ok(None);
-        }
-        if crate::time::now_unix_timestamp() >= row.deadline {
-            self.fail_history_transfer(&plan.key, &mut row, "deadline")?;
-            return Ok(None);
-        }
-        if let Some(page) = plan.retry_page {
-            let Some(waiting) = row.awaiting.iter().find(|entry| entry.flight.page == page) else {
-                return Ok(None);
-            };
-            if !self.retained_history_flight(&row, &waiting.flight, true)? {
-                return Ok(None);
-            }
-        } else if !self.history_cached_page_current(&row)? {
             return Ok(None);
         }
         self.require_native_operation(&self.owned_device_identity()?, NativeOperation::Sync)?;
@@ -115,15 +159,26 @@ impl RamfluxClient {
         Ok(Some(row))
     }
 
+    // A plan may outlive an Edit/Delete while the network material is fetched. The
+    // transfer row is content-free and survives that retirement; its fingerprint
+    // alone cannot authorize handing the plan's captured ciphertext to transport.
     fn history_cached_page_current(&self, row: &Outgoing) -> Result<bool, SdkError> {
-        row.in_flight
-            .as_ref()
-            .map_or(Ok(true), |flight| self.retained_history_flight(row, flight, false))
+        let Some(flight) = &row.in_flight else { return Ok(true) };
+        let Some(cached) = self.account_db()?.load_actor_state::<Cached>(&page_key(&row.target))?
+        else {
+            return Ok(false);
+        };
+        Ok(cached.transfer_id == row.transfer_id
+            && cached.page == flight.page
+            && cached.envelope.envelope_id == flight.envelope_id
+            && cached.envelope.payload_hash == flight.payload_hash)
     }
 
-    /// Seal a new page atomically, or return the unchanged retained retransmission.
+    /// Build, seal and durably retain the next page in one writer transaction.
+    /// Returns `None` when the plan is stale, only skipped rows were consumed, or the
+    /// transfer is finished.
     /// # Errors
-    /// Returns sealing, authority and storage errors. A stale plan changes nothing.
+    /// Returns sealing, authority and storage errors; the transaction rolls back as a whole.
     pub(crate) fn seal_generated_history_delivery(
         &self,
         config: &crate::SealingConfig,
@@ -136,8 +191,9 @@ impl RamfluxClient {
             if let Some(envelope) = plan.envelope.clone() {
                 return Ok(Some((plan, envelope)));
             }
-            if row.awaiting.len() >= WINDOW {
-                return Ok(None);
+            let now = crate::time::now_unix_timestamp();
+            if row.chain_expired(now) {
+                row.restart_chain()?;
             }
             let Some(built) = self.build_generated_history_page(
                 &row.transfer_id,
@@ -146,8 +202,7 @@ impl RamfluxClient {
                 row.cursor.as_ref(),
             )?
             else {
-                row.scan_done = true;
-                row.done = row.awaiting.is_empty();
+                row.done = true;
                 row.attempts = 0;
                 db.persist_actor_state(&plan.key, &row)?;
                 return Ok(None);
@@ -156,10 +211,12 @@ impl RamfluxClient {
                 row.cursor = Some(built.after);
                 row.skipped = row.skipped.saturating_add(built.skipped);
                 row.attempts = 0;
-                row.next_at = crate::time::now_unix_timestamp();
+                row.next_at = now;
                 db.persist_actor_state(&plan.key, &row)?;
                 return Ok(None);
             }
+            self.require_native_operation(&self.owned_device_identity()?, NativeOperation::Sync)?;
+            self.require_native_operation(&plan.target, NativeOperation::Sync)?;
             let (identity, inner) = self.encode_generated_history_page(&built)?;
             let inner = zeroize::Zeroizing::new(inner);
             plan.message.conversation_id.clone_from(&built.conversation);
@@ -178,7 +235,6 @@ impl RamfluxClient {
                 sealed,
             )?;
             let page = page_key(&row.target);
-            db.retire_history_page_container(&page)?;
             db.persist_actor_state(
                 &page,
                 &Cached {
@@ -193,7 +249,7 @@ impl RamfluxClient {
             row.in_flight = Some(InFlight {
                 page: row.next_page,
                 previous: row.last_digest.clone(),
-                digest: built.page.page_digest,
+                digest: built.page.page_digest.clone(),
                 after: built.after,
                 owners: built.owners,
                 skipped: built.skipped,
@@ -206,16 +262,27 @@ impl RamfluxClient {
         })
     }
 
-    /// Gateway acceptance occupies credit; it never acknowledges receiver import.
+    /// After the gateway accepted the page: advance the chain and the item cursor, and drop
+    /// the retained ciphertext. A stale plan changes nothing.
     /// # Errors
-    /// Returns storage errors. Retained bytes and cursors survive either daemon restarting.
+    /// Returns storage errors.
     pub(crate) fn complete_generated_history_delivery(&self, plan: &Plan) -> Result<(), SdkError> {
         let db = self.account_db()?;
         db.write_transaction(|| {
             let Some(mut row) = self.current_history_transfer(plan)? else { return Ok(()) };
-            if plan.retry_page.is_none() {
-                self.history_page_submitted(&mut row)?;
-            }
+            let Some(flight) = row.in_flight.take() else { return Ok(()) };
+            let now = crate::time::now_unix_timestamp();
+            row.next_page =
+                flight.page.checked_add(1).ok_or_else(|| refused("history page overflow"))?;
+            row.last_digest = flight.digest;
+            row.cursor = Some(flight.after);
+            row.exported =
+                row.exported.saturating_add(u64::try_from(flight.owners.len()).unwrap_or(u64::MAX));
+            row.skipped = row.skipped.saturating_add(flight.skipped);
+            row.last_submit_at = now;
+            row.next_at = now.saturating_add(PAGE_INTERVAL_SECS);
+            row.attempts = 0;
+            db.remove_actor_state(&page_key(&row.target))?;
             db.persist_actor_state(&plan.key, &row)?;
             Ok(())
         })

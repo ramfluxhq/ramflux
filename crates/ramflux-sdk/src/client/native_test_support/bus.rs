@@ -56,10 +56,8 @@ pub(crate) async fn sibling(
     let now = crate::custody::network_now()?;
     let account_id = native.client.account_db()?.local_account_id.clone();
     let publication = sibling.manifest.custody.as_ref().ok_or("sibling native publication")?;
-    crate::custody::pairing::refresh_authority(
-        native.client.account_index()?.root(),
-        native.client.account_db()?,
-        native.vault.as_ref(),
+    crate::custody::accept_publication(
+        &native.root.0,
         &account_id,
         &ramflux_protocol::custody::CustodyAuthority {
             publication: publication.publication.clone(),
