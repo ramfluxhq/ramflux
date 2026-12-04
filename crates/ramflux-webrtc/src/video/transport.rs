@@ -3,6 +3,7 @@
 
 //! Encoded video on the existing RTC payloader/packetizer and raw local track.
 use super::{FrameRefusal, VideoFoundation, VideoFrame};
+use super::diagnostics::Stage;
 use crate::Error;
 use bytes::Bytes;
 use rtc::rtp::{self, packetizer::Packetizer};
@@ -222,6 +223,7 @@ impl VideoTransport {
             frame,
         };
         permit.send(job);
+        self.foundation.record(Stage::Admitted);
         state.last_input = Some(input);
         if idr {
             state.need_idr = false;
@@ -377,6 +379,7 @@ async fn write_jobs(
                 matches!(result, Ok(Ok(())))
             }
         };
+        foundation.record(if written { Stage::Sent } else { Stage::SendFailed });
         if let Ok(mut state) = controls.lock() {
             if written && job.idr && state.direction.local_revision == job.revision {
                 state.ack = state.ack.max(job.request);
@@ -439,6 +442,7 @@ async fn write_job(
         }
         // The write future owns one already-admitted packet; epoch changes fence the next one.
         local.write_rtp(packet).await?;
+        foundation.record(Stage::SentRtp);
     }
     Ok(())
 }

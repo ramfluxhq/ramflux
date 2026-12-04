@@ -4,6 +4,7 @@
 //! Native format-2 H.264 frames on the call's WebRTC path.
 
 mod crypto;
+mod diagnostics;
 pub(crate) mod feedback;
 mod owner;
 pub(crate) mod pacing;

@@ -6,6 +6,7 @@ use super::{
     VideoFoundation,
     transport::{Controls, lock},
 };
+use super::diagnostics::Stage;
 use rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use std::{
     sync::{Arc, Mutex},
@@ -43,7 +44,11 @@ pub(super) async fn run(
                         current = None;
                     }
                     Some(TrackRemoteEvent::OnRtpPacket(packet)) => {
-                        if !receive_enabled(&controls) { continue; }
+                        foundation.record(Stage::Received);
+                        if !receive_enabled(&controls) {
+                            foundation.record(Stage::Ignored);
+                            continue;
+                        }
                         let current_ssrc = foundation.status().ok().and_then(|status| status.receiver_ssrc);
                         if current_ssrc.is_none() && accepts(&track, packet.header.ssrc).await {
                             if foundation.admit_ssrc(packet.header.ssrc).is_err() { continue; }
@@ -51,6 +56,8 @@ pub(super) async fn run(
                         }
                         if admitted == Some(packet.header.ssrc) {
                             let _ = foundation.push_rtp(&packet);
+                        } else {
+                            foundation.record(Stage::Ignored);
                         }
                     }
                     Some(_) => {}

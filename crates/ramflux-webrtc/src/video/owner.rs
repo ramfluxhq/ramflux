@@ -4,6 +4,7 @@
 //! One call's video capability. Epoch installs are owned by voice; data uses its own lock.
 
 use super::{VideoCrypto, VideoFrame, profile};
+use super::diagnostics::{Stage, Trace};
 use crate::{CallMaterial, Error};
 use rtc::{media::io::sample_builder::bounded::BoundedH264, rtp::Packet};
 use std::{
@@ -35,6 +36,7 @@ pub struct VideoStatus {
 }
 
 pub(crate) struct VideoState {
+    trace: Option<Arc<Trace>>,
     crypto: Option<VideoCrypto>,
     builder: Option<BoundedH264>,
     completed: VecDeque<VideoFrame>,
@@ -52,6 +54,7 @@ impl VideoState {
         let crypto = VideoCrypto::install(material).ok();
         let closed = crypto.is_none();
         Self {
+            trace: Trace::new(),
             crypto,
             builder: None,
             completed: VecDeque::with_capacity(2),
@@ -83,30 +86,37 @@ impl VideoState {
             return;
         }
         self.generation = next;
+        self.record(Stage::EpochInstall, 1);
         self.wake.notify_one();
     }
 
     pub(crate) fn close(&mut self) {
+        if !self.closed { self.record(Stage::Closed, 1); }
         self.closed = true;
         self.crypto = None;
         self.builder = None;
+        self.record(Stage::Cleared, u64::try_from(self.completed.len()).unwrap_or(u64::MAX));
         self.completed.clear();
         if let Some(timer) = self.timer.take() {
             timer.abort();
         }
         self.wake.notify_waiters();
+        if let Some(trace) = &self.trace { trace.report(true); }
     }
 
     fn service(&mut self, now: Instant) {
+        if let Some(trace) = &self.trace { trace.report(false); }
         if let Some(crypto) = self.crypto.as_mut() {
             crypto.expire(now);
         }
         if self.builder.as_mut().is_some_and(|builder| builder.expire(now)) {
+            self.record(Stage::SampleExpired, 1);
             self.loss();
         }
     }
 
     fn loss(&mut self) {
+        self.record(Stage::Cleared, u64::try_from(self.completed.len()).unwrap_or(u64::MAX));
         if let Some(builder) = self.builder.as_mut() {
             builder.reset();
         }
@@ -121,7 +131,12 @@ impl VideoState {
             .and_then(BoundedH264::deadline)
             .into_iter()
             .chain(self.crypto.as_ref().and_then(VideoCrypto::deadline))
+            .chain(self.trace.as_ref().and_then(|trace| trace.deadline()))
             .min()
+    }
+
+    fn record(&self, stage: Stage, amount: u64) {
+        if let Some(trace) = &self.trace { trace.add(stage, amount); }
     }
 
     fn packet(&mut self, now: Instant, packet: &Packet) -> Result<(), Error> {
@@ -131,6 +146,7 @@ impl VideoState {
             return Err(profile::reject());
         }
         if !builder.push(now, packet) {
+            self.record(Stage::SampleRejected, 1);
             self.loss();
             return Err(profile::reject());
         }
@@ -139,27 +155,37 @@ impl VideoState {
             let rejected = builder.rejected_samples();
             let sample = builder.pop(now);
             if builder.rejected_samples() != rejected {
+                self.record(Stage::SampleRejected, 1);
                 self.loss();
                 return Err(profile::reject());
             }
             let Some(sample) = sample else {
                 break;
             };
+            self.record(Stage::Assembled, 1);
             let result = self.crypto.as_mut().ok_or_else(profile::reject)?.open(&sample.data);
             match result {
                 Ok(Some(frame)) => {
+                    self.record(Stage::Authenticated, 1);
                     if self.waiting_idr && frame.metadata.flags & 3 != 3 {
+                        self.record(Stage::WaitingIdr, 1);
                         continue;
                     }
                     if self.completed.len() >= 2 {
+                        self.record(Stage::DroppedFull, 1);
                         self.loss();
                         return Err(profile::reject());
                     }
                     self.waiting_idr = false;
                     self.completed.push_back(frame);
+                    self.record(Stage::Queued, 1);
                 }
-                Ok(None) => self.unknown_keys = self.unknown_keys.saturating_add(1),
+                Ok(None) => {
+                    self.record(Stage::UnknownKey, 1);
+                    self.unknown_keys = self.unknown_keys.saturating_add(1);
+                }
                 Err(error) => {
+                    self.record(Stage::AuthFailed, 1);
                     self.loss();
                     return Err(error);
                 }
@@ -180,11 +206,17 @@ impl Drop for VideoState {
 #[derive(Clone)]
 pub struct VideoFoundation {
     shared: Arc<Mutex<VideoState>>,
+    trace: Option<Arc<Trace>>,
 }
 
 impl VideoFoundation {
     pub(crate) fn new(shared: Arc<Mutex<VideoState>>) -> Self {
-        Self { shared }
+        let trace = shared.lock().ok().and_then(|state| state.trace.clone());
+        Self { shared, trace }
+    }
+
+    pub(super) fn record(&self, stage: Stage) {
+        if let Some(trace) = &self.trace { trace.add(stage, 1); }
     }
 
     pub(crate) fn arm(shared: &Arc<Mutex<VideoState>>) -> Result<(), Error> {
@@ -208,7 +240,9 @@ impl VideoFoundation {
         if state.closed {
             return Err(profile::reject());
         }
+        state.record(Stage::ReceiverReset, 1);
         state.builder = None;
+        state.record(Stage::Cleared, u64::try_from(state.completed.len()).unwrap_or(u64::MAX));
         state.completed.clear();
         state.waiting_idr = true;
         state.builder = Some(BoundedH264::new(ssrc));
@@ -221,7 +255,9 @@ impl VideoFoundation {
     /// Poisoned video lock.
     pub fn release_receiver(&self) -> Result<(), Error> {
         let mut state = self.shared.lock().map_err(|_| profile::reject())?;
+        state.record(Stage::ReceiverReleased, 1);
         state.builder = None;
+        state.record(Stage::Cleared, u64::try_from(state.completed.len()).unwrap_or(u64::MAX));
         state.completed.clear();
         state.waiting_idr = true;
         Ok(())
@@ -273,6 +309,7 @@ impl VideoFoundation {
             return Err(profile::reject());
         }
         state.generation = state.generation.checked_add(1).ok_or_else(profile::reject)?;
+        state.record(Stage::SenderFence, 1);
         Ok(())
     }
 
@@ -347,6 +384,7 @@ impl VideoFoundation {
                 .is_some_and(|frame| frame.metadata.track_revision < revision)
             {
                 guard.completed.pop_front();
+                guard.record(Stage::Stale, 1);
             }
             // Signalling can arrive after authenticated media. Keep the bounded future AU.
             if guard.completed.front().is_some_and(|frame| frame.metadata.track_revision > revision)
@@ -357,7 +395,9 @@ impl VideoFoundation {
         if guard.completed.front().is_some_and(|frame| frame.avcc.len() > capacity) {
             return Err(Error::rejected("video buffer too small"));
         }
-        Ok(guard.completed.pop_front())
+        let frame = guard.completed.pop_front();
+        if frame.is_some() { guard.record(Stage::Taken, 1); }
+        Ok(frame)
     }
 
     /// Fences queued sender jobs and discards old track AUs without resetting counters/keys.
