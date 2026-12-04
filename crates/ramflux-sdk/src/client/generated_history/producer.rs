@@ -18,9 +18,11 @@ pub(crate) const MAX_PAGE_ITEMS: usize = 32;
 /// Local soft budget for exact item bytes, below the Inner wire bound, leaving room for the
 /// page header, Control framing and the event identity.
 pub(crate) const MAX_PAGE_ITEM_BYTES: usize = g::validation::MAX_INNER_BYTES - 16 * 1024;
-/// Idle permits a fresh authenticated page zero after 60 seconds. A producer restart
-/// reexports the prefix because gateway acceptance does not prove receiver import.
-pub(super) const RESTART_AFTER_IDLE_SECS: i64 = 120;
+/// Absolute lifetime and bounded credit for one durable transfer.
+pub(super) const TRANSFER_LIFETIME: i64 =
+    ramflux_storage::PAIRING_HISTORY_LIFETIME_SECONDS.cast_signed();
+pub(super) const WINDOW: usize = 5;
+pub(super) const MAX_TARGETS: u64 = 64;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(crate) struct Cursor {
@@ -44,6 +46,13 @@ pub(crate) struct InFlight {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Awaiting {
+    pub(crate) flight: InFlight,
+    pub(crate) retry_at: i64,
+    pub(crate) attempts: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Outgoing {
     pub(crate) transfer_id: Vec<u8>,
     pub(crate) target: String,
@@ -58,6 +67,16 @@ pub(crate) struct Outgoing {
     pub(crate) exported: u64,
     pub(crate) skipped: u64,
     pub(crate) done: bool,
+    pub(crate) awaiting: Vec<Awaiting>,
+    pub(crate) started_at: i64,
+    /// Absolute expiry; enrollment uses the ledger deadline, ordinary exports use start + lifetime.
+    pub(crate) deadline: i64,
+    pub(crate) scan_done: bool,
+    pub(crate) acknowledged_pages: u64,
+    pub(crate) refused_items: u64,
+    pub(crate) prefix_refused_items: u64,
+    pub(crate) refused_pages: u64,
+    pub(crate) failure: Option<String>,
 }
 
 /// One page built from the local store, before sealing.
@@ -95,6 +114,7 @@ impl Outgoing {
         target: &RootQualifiedDeviceRef,
         target_epoch: u64,
     ) -> Result<Self, SdkError> {
+        let started_at = crate::time::now_unix_timestamp();
         Ok(Self {
             transfer_id: random_transfer_id()?,
             target: target.storage_key().into(),
@@ -109,24 +129,16 @@ impl Outgoing {
             exported: 0,
             skipped: 0,
             done: false,
+            awaiting: Vec::new(),
+            started_at,
+            deadline: started_at.saturating_add(TRANSFER_LIFETIME),
+            scan_done: false,
+            acknowledged_pages: 0,
+            refused_items: 0,
+            prefix_refused_items: 0,
+            refused_pages: 0,
+            failure: None,
         })
-    }
-
-    /// Restart the chain and export prefix; gateway acceptance does not prove import.
-    pub(super) fn restart_chain(&mut self) -> Result<(), SdkError> {
-        self.transfer_id = random_transfer_id()?;
-        self.next_page = 0;
-        self.cursor = None;
-        self.exported = 0;
-        self.skipped = 0;
-        self.done = false;
-        self.last_digest = vec![0; 32];
-        self.in_flight = None;
-        Ok(())
-    }
-
-    pub(super) fn chain_expired(&self, now: i64) -> bool {
-        self.next_page > 0 && now.saturating_sub(self.last_submit_at) >= RESTART_AFTER_IDLE_SECS
     }
 }
 
@@ -181,17 +193,23 @@ impl RamfluxClient {
                     continue;
                 }
                 let marker = format!(
-                    "history-out/bootstrap/{}/{}/{}/{}",
+                    "history-out/bootstrap/{}/{}",
                     local.storage_key(),
-                    local_epoch,
-                    target.storage_key(),
-                    entry.device_epoch
+                    target.storage_key()
                 );
-                if db.load_actor_state::<bool>(&marker)?.unwrap_or(false) {
+                let epochs = (local_epoch, entry.device_epoch);
+                if db.load_actor_state::<(u64, u64)>(&marker)? == Some(epochs) {
                     continue;
                 }
-                self.stage_generated_history_transfer(&target)?;
-                db.persist_actor_state(&marker, &true)?;
+                match db.enrollment_history_deadline(target.device_id(), entry.device_epoch)? {
+                    Some(deadline) => {
+                        self.stage_enrollment_history_transfer(&target, deadline)?;
+                    }
+                    None => {
+                        self.stage_generated_history_transfer(&target)?;
+                    }
+                }
+                db.persist_actor_state(&marker, &epochs)?;
             }
             Ok(())
         })
@@ -241,6 +259,23 @@ impl RamfluxClient {
         &self,
         target: &RootQualifiedDeviceRef,
     ) -> Result<bool, SdkError> {
+        self.stage_history_transfer_with_deadline(target, None)
+    }
+
+    pub(crate) fn stage_enrollment_history_transfer(
+        &self,
+        target: &RootQualifiedDeviceRef,
+        deadline: u64,
+    ) -> Result<bool, SdkError> {
+        let deadline = i64::try_from(deadline).map_err(|_| refused("history deadline overflow"))?;
+        self.stage_history_transfer_with_deadline(target, Some(deadline))
+    }
+
+    fn stage_history_transfer_with_deadline(
+        &self,
+        target: &RootQualifiedDeviceRef,
+        deadline: Option<i64>,
+    ) -> Result<bool, SdkError> {
         self.require_native_operation(&self.owned_device_identity()?, NativeOperation::Sync)?;
         let epoch = self
             .history_target_epoch(target)?
@@ -249,11 +284,32 @@ impl RamfluxClient {
         let db = self.account_db()?;
         let key = transfer_key(target);
         db.write_transaction(|| {
-            if db.load_actor_state::<Outgoing>(&key)?.is_some_and(|row| !row.done) {
+            if let Some(mut previous) = db.load_actor_state::<Outgoing>(&key)? {
+                if !previous.done && previous.failure.is_none() && previous.target_epoch == epoch {
+                    // A producer recheck must not rewrite an unchanged transfer deadline.
+                    if let Some(deadline) =
+                        deadline.filter(|deadline| *deadline < previous.deadline)
+                    {
+                        previous.deadline = deadline;
+                        db.persist_actor_state(&key, &previous)?;
+                    }
+                    return Ok(false);
+                }
+                self.fail_history_transfer(&key, &mut previous, "replaced")?;
+            }
+            db.retire_history_page_container(&page_key(target.storage_key()))?;
+            if !db.actor_state_exists(&key)? && db.actor_state_usage(TRANSFER)?.0 >= MAX_TARGETS {
+                return Err(refused("history target row capacity reached"));
+            }
+            let mut row = Outgoing::new(target, epoch)?;
+            if let Some(deadline) = deadline {
+                row.deadline = deadline;
+            }
+            db.persist_actor_state(&key, &row)?;
+            if row.deadline <= crate::time::now_unix_timestamp() {
+                self.fail_history_transfer(&key, &mut row, "deadline")?;
                 return Ok(false);
             }
-            db.remove_actor_state(&page_key(target.storage_key()))?;
-            db.persist_actor_state(&key, &Outgoing::new(target, epoch)?)?;
             self.stage_native_application_history(target)?;
             Ok(true)
         })
@@ -270,6 +326,19 @@ impl RamfluxClient {
             .account_db()?
             .load_actor_state::<Outgoing>(&transfer_key(target))?
             .map(|row| row.done))
+    }
+
+    /// The recorded failure reason of this target's durable transfer row, if it failed.
+    /// # Errors
+    /// Returns storage errors.
+    pub(crate) fn generated_history_transfer_failure(
+        &self,
+        target: &RootQualifiedDeviceRef,
+    ) -> Result<Option<String>, SdkError> {
+        Ok(self
+            .account_db()?
+            .load_actor_state::<Outgoing>(&transfer_key(target))?
+            .and_then(|row| row.failure))
     }
 
     /// Start the native history transfer to one named own device (the importing device).
@@ -312,8 +381,8 @@ impl RamfluxClient {
 
     /// Build the next page strictly after `cursor`. Pages are homogeneous per conversation,
     /// hold at most 32 items and stay inside the exact-item byte budget. Rows without
-    /// exportable first-hand evidence (legacy, deleted, retired, oversized) are skipped and
-    /// counted, never forwarded as attested content.
+    /// exportable first-hand evidence (retired, missing or oversized) are skipped and
+    /// counted. Deliberately erased rows only advance the cursor.
     /// # Errors
     /// Returns storage errors and digest/encoding failures; evidence failures only skip a row.
     pub(crate) fn build_generated_history_page(
@@ -324,35 +393,33 @@ impl RamfluxClient {
         cursor: Option<&Cursor>,
     ) -> Result<Option<BuiltPage>, SdkError> {
         let db = self.account_db()?;
-        let mut rows = db
-            .all_direct_messages()?
-            .into_iter()
-            .map(|row| {
-                (
-                    Cursor {
-                        conversation: row.conversation_id,
-                        created_at: row.created_at,
-                        message: row.message_id,
-                    },
-                    row.deleted,
-                )
-            })
-            .filter(|(position, _)| cursor.is_none_or(|cursor| position > cursor))
-            .collect::<Vec<_>>();
-        rows.sort();
+        let rows = db.history_message_positions(cursor.map(|cursor| {
+            (cursor.conversation.as_str(), cursor.created_at, cursor.message.as_str())
+        }))?;
         let mut items = Vec::new();
         let mut owners = Vec::new();
         let mut exact = Vec::<Vec<u8>>::new();
         let (mut bytes, mut skipped) = (0_usize, 0_u64);
         let mut after = None;
         let mut conversation = None::<String>;
-        for (position, deleted) in rows {
+        for row in rows {
+            let deleted = row.deleted;
+            let position = Cursor {
+                conversation: row.conversation,
+                created_at: row.created_at,
+                message: row.message,
+            };
             if conversation.as_ref().is_some_and(|current| current != &position.conversation)
                 || items.len() == MAX_PAGE_ITEMS
             {
                 break;
             }
-            let item = if deleted { None } else { self.exportable_history_item(&position)? };
+            if deleted {
+                // Deliberate erasure is not an incomplete-history failure.
+                after = Some(position);
+                continue;
+            }
+            let item = self.exportable_history_item(&position)?;
             let Some(item) = item else {
                 skipped += 1;
                 after = Some(position);

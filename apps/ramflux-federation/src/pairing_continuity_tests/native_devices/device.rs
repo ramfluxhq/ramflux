@@ -223,7 +223,7 @@ impl Device {
             let slot = self.participant.db.lock().map_err(|_| "test: local SDK writer mutex")?;
             let db = slot.as_ref().ok_or("test: local SDK writer missing")?;
             assert_eq!(
-                db.next_pairing_own_sync()?.is_some(),
+                db.next_pairing_own_sync(wall()?)?.is_some(),
                 self.vault.primary_entries()? == 1,
                 "test: own-history attempt is queued only by the approving primary"
             );

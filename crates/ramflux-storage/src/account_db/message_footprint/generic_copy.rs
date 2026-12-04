@@ -22,6 +22,27 @@ pub fn history_container_locator(transfer_id: &str, page: u32) -> String {
 }
 
 impl AccountDb {
+    /// Removes one retired SDK history page and its any-owner erasure references.
+    /// # Errors
+    /// Refuses a locator outside the sealed history-page namespace; returns storage errors.
+    pub fn retire_history_page_container(&self, locator: &str) -> Result<(), StorageError> {
+        if !locator.starts_with("history/page/out/") {
+            return Err(StorageError::AuthorizationRejected);
+        }
+        self.write_transaction(|| {
+            self.remove_actor_state(locator)?;
+            self.connection.execute(
+                "DELETE FROM message_footprint WHERE kind IN ('history_container','actor') AND locator=?1",
+                params![locator],
+            )?;
+            self.connection.execute(
+                "DELETE FROM message_copy_binding WHERE copy_id IN (?1,?2)",
+                params![format!("history_container:{locator}"), format!("actor:{locator}")],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Persists a prepared copy and its erasure locator in the caller's transaction.
     ///
     /// # Errors

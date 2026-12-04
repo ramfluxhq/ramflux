@@ -110,6 +110,14 @@ pub trait PairingNative: std::marker::Send + std::marker::Sync {
     ) -> BoxFut<Result<String, SdkError>> {
         Box::pin(async { Err(SdkError::PairingCode("UpdateRequired")) })
     }
+    /// Publish the primary's durable layer prerequisite on a standalone proof connection.
+    /// This grants neither a ceremony connection nor an ordinary account session.
+    fn publish_pre_issue_layer(
+        &self,
+        publication: ramflux_protocol::custody::Publication,
+    ) -> BoxFut<Result<String, SdkError>> {
+        self.publish(publication)
+    }
 }
 
 type NativeOpen<S> =
@@ -235,6 +243,27 @@ impl<S> FreshPairingNative<S> {
 impl<S: ramflux_transport::GatewaySessionTransport + std::marker::Send + 'static> PairingNative
     for FreshPairingNative<S>
 {
+    fn publish_pre_issue_layer(
+        &self,
+        publication: ramflux_protocol::custody::Publication,
+    ) -> BoxFut<Result<String, SdkError>> {
+        let open = Arc::clone(&self.open);
+        let slot = Arc::clone(&self.connection);
+        let generation = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).generation;
+        Box::pin(async move {
+            let connection = open().await.map_err(publication_unavailable)?;
+            {
+                let state = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if state.generation != generation || state.connection.is_some() {
+                    return Err(SdkError::PairingCode("WrongContext"));
+                }
+            }
+            ProofPairingNative::from_connection(Arc::new(tokio::sync::Mutex::new(connection)))
+                .publish(publication)
+                .await
+                .map_err(publication_unavailable)
+        })
+    }
     fn full_node(&self) -> BoxFut<Result<ramflux_crypto::custody::VerifiedNodeRecord, SdkError>> {
         let connection = self
             .connection

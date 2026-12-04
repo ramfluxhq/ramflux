@@ -43,6 +43,15 @@ pub(crate) async fn handle_device(socket: PathBuf, command: DeviceCommand) -> Re
                 .await?,
         ),
         DeviceAction::Sync(sync) => handle_device_sync(&mut bus, sync).await,
+        DeviceAction::SyncStatus(selector) => print_json(
+            &bus.request(
+                Some(selector.account),
+                "device",
+                "device.sync.status",
+                serde_json::json!({}),
+            )
+            .await?,
+        ),
         DeviceAction::PushPolicy(policy) => print_json(
             &bus.request(
                 Some(policy.account),

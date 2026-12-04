@@ -21,6 +21,7 @@ fn payload_operation_and_tag(payload: &g::control::Payload) -> (u32, u32) {
         g::control::Payload::ContactControl(_) => (3, 18),
         g::control::Payload::OwnContactSync(_) => (6, 21),
         g::control::Payload::OwnHistory(_) => (7, 22),
+        g::control::Payload::OwnHistoryAck(_) => (23, 38),
         g::control::Payload::HomeMigration(_) => (8, 23),
         g::control::Payload::RecoveryControl(_) => (9, 24),
         g::control::Payload::LivePresence(_) => (10, 25),
@@ -121,6 +122,9 @@ pub fn validate_control_native(control: &g::Control) -> Result<(), SdkError> {
             "contact control requires native consent",
         ),
         Some(g::control::Payload::OwnContactSync(body)) => validate_own_contact_sync(body),
+        Some(g::control::Payload::OwnHistoryAck(ack)) => {
+            crate::client::generated_history::validate_history_ack(ack)
+        }
         Some(g::control::Payload::OwnHistory(page)) => {
             if page.transfer_id.is_empty() {
                 Err(refused("own history requires a transfer id"))
