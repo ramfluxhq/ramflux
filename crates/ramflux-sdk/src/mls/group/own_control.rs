@@ -18,6 +18,9 @@ const DECISIONS: &str = "rf/lg/own-command-decisions";
 const MAX_PENDING: usize = 32;
 const INDEX: &str = "rf/lg/own-outgoing-index";
 const RETRY_EXTENSION_MS: u64 = 30_000;
+const REFUSAL_RETRY_MS: u64 = 2_000;
+const EXPIRED_DETAIL: &str =
+    "owner request expired without authenticated reply; retry with a new operation";
 
 fn now_ms() -> Result<u64, SdkError> {
     crate::push_keyset::unix_millis_now().ok_or_else(|| host::fail("internal", "clock"))
@@ -58,9 +61,7 @@ fn expire_outgoing(client: &RamfluxClient, store: &Store, now: u64) -> Result<()
             }
             if now >= outgoing.request.deadline_ms.saturating_add(RETRY_EXTENSION_MS) {
                 let mut expired = failed_reply(&outgoing.request, "owner_device_unavailable");
-                expired.error_detail =
-                    "owner request expired without authenticated reply; retry with a new operation"
-                        .into();
+                expired.error_detail = EXPIRED_DETAIL.into();
                 outgoing.reply = Some(expired);
                 store.write(OUTGOING, key, &outgoing)?;
                 trace(&outgoing.request, "marker_expired");
@@ -329,8 +330,10 @@ fn receive_owner_control(
             if !same(initiator) || request.owner_device.as_ref() != Some(&local) {
                 return Err(host::fail("unauthorized", "own group request endpoints"));
             }
+            let now = now_ms()?;
             trace(request, "receipt");
-            admit_request(client, &store, request, now_ms()?)
+            expire_owner_queue(client, &store, now)?;
+            admit_request(client, &store, request, now)
         }
         Some(g::own_group_control::Packet::Reply(reply)) => {
             let request = reply.request.as_ref().ok_or_else(|| invalid("reply request"))?;
@@ -353,6 +356,7 @@ fn receive_owner_control(
                 return Ok(());
             }
             outgoing.reply = Some(reply.clone());
+            outgoing.last_sent_ms = now;
             let mut pending: Vec<[u8; 32]> = store.read(INDEX, b"all")?.unwrap_or_default();
             pending.retain(|pending| pending != &key);
             store.write(INDEX, b"all", &pending)?;
@@ -367,6 +371,61 @@ fn receive_owner_control(
         ) => Err(invalid("device exchange dispatch")),
         None => Err(invalid("own group packet")),
     }
+}
+
+fn finish_reply(
+    client: &RamfluxClient,
+    store: &Store,
+    request: &g::OwnGroupRequest,
+    reply: &g::OwnGroupReply,
+    now: u64,
+) -> Result<(), SdkError> {
+    let key = request_key(request)?;
+    client.account_db()?.join_write(|| {
+        if !ownership::retryable(&reply.error_code) && reply.error_code != "operation_conflict" {
+            store.write(DECISIONS, &key, reply)?;
+        }
+        send_reply(client, request, reply.clone(), now)?;
+        remove_request(store, &key)
+    })
+}
+
+fn expired_owner_reply(
+    client: &RamfluxClient,
+    store: &Store,
+    request: &g::OwnGroupRequest,
+) -> Result<Option<g::OwnGroupReply>, SdkError> {
+    let result = request_admission(client, store, request);
+    let code = match result {
+        Err(SdkError::InboundRejected(_) | SdkError::InboundPending(_)) => return Ok(None),
+        Err(error) if deferable(&error) => "not_ready",
+        Err(SdkError::Mls { code, .. }) if code != "internal" => code,
+        Err(error) => return Err(error),
+        Ok(()) => {
+            let key = request_key(request)?;
+            if let Some(reply) = store.read::<g::OwnGroupReply>(DECISIONS, &key)? {
+                return Ok(Some(reply));
+            }
+            if ownership::operation_exists(store, &format!("own:{}", host::b64(&key)))? {
+                "not_ready"
+            } else {
+                "owner_device_unavailable"
+            }
+        }
+    };
+    trace(request, "owner_deadline_expired");
+    Ok(Some(failed_reply(request, code)))
+}
+
+fn expire_owner_queue(client: &RamfluxClient, store: &Store, now: u64) -> Result<(), SdkError> {
+    let queue: Vec<g::OwnGroupRequest> = store.read(QUEUE, b"all")?.unwrap_or_default();
+    for request in queue.iter().filter(|request| request.deadline_ms <= now) {
+        match expired_owner_reply(client, store, request)? {
+            Some(reply) => finish_reply(client, store, request, &reply, now)?,
+            None => remove_request(store, &request_key(request)?)?,
+        }
+    }
+    Ok(())
 }
 
 fn request_admission(
@@ -430,6 +489,12 @@ fn admit_request(
         }
         return send_reply(client, request, reply, now);
     }
+    if request.deadline_ms <= now {
+        if let Some(reply) = expired_owner_reply(client, store, request)? {
+            return finish_reply(client, store, request, &reply, now);
+        }
+        return Ok(());
+    }
     let mut queue: Vec<g::OwnGroupRequest> = store.read(QUEUE, b"all")?.unwrap_or_default();
     if let Some(saved) = queue.iter().find(|saved| request_key(saved).ok() == Some(key)) {
         if !same_input(saved, request) {
@@ -447,7 +512,7 @@ fn admit_request(
         return Ok(());
     }
     let code = if queue.iter().any(|saved| saved.group_id == request.group_id) {
-        Some("operation_pending")
+        Some("not_ready")
     } else if queue.len() >= MAX_PENDING {
         Some("rate_limited")
     } else {
@@ -579,11 +644,20 @@ impl GroupEngine<'_> {
         store: &Store,
         group: &super::store::GroupRow,
         mut outgoing: Outgoing,
-        _deadline_ms: u64,
+        deadline_ms: u64,
         now_ms: u64,
     ) -> Result<Value, SdkError> {
         let key = *blake3::hash(outgoing.request.operation_id.as_bytes()).as_bytes();
         if let Some(reply) = &outgoing.reply {
+            if reply.state == "failed"
+                && ownership::retryable(&reply.error_code)
+                && reply.error_detail != EXPIRED_DETAIL
+                && now_ms.saturating_sub(outgoing.last_sent_ms) >= REFUSAL_RETRY_MS
+                && deadline_ms > now_ms
+                && deadline_ms <= now_ms.saturating_add(RETRY_EXTENSION_MS)
+            {
+                return self.retry_refused_command(store, outgoing, deadline_ms, now_ms);
+            }
             return Self::project_owner_reply(
                 store,
                 group,
@@ -606,6 +680,55 @@ impl GroupEngine<'_> {
             })?;
         }
         Err(host::fail("owner_device_unavailable", "owner request awaiting authenticated reply"))
+    }
+
+    fn retry_refused_command(
+        &self,
+        store: &Store,
+        mut outgoing: Outgoing,
+        deadline: u64,
+        now: u64,
+    ) -> Result<Value, SdkError> {
+        let key = *blake3::hash(outgoing.request.operation_id.as_bytes()).as_bytes();
+        let mut pending: Vec<[u8; 32]> = store.read(INDEX, b"all")?.unwrap_or_default();
+        for pending_key in &pending {
+            if let Some(other) = store.read::<Outgoing>(OUTGOING, pending_key)?
+                && *pending_key != key
+                && other.request.group_id == outgoing.request.group_id
+                && other.reply.is_none()
+            {
+                return Err(host::fail("not_ready", "another owner command is pending"));
+            }
+        }
+        if !pending.contains(&key) {
+            if pending.len() >= MAX_PENDING {
+                return Err(host::fail("not_ready", "owner queue full"));
+            }
+            pending.push(key);
+        }
+        outgoing.request.deadline_ms = deadline;
+        outgoing.reply = None;
+        outgoing.last_sent_ms = now;
+        let target =
+            outgoing.request.owner_device.as_ref().ok_or_else(|| invalid("owner device"))?;
+        self.client.account_db()?.join_write(|| {
+            store.write(OUTGOING, &key, &outgoing)?;
+            store.write(INDEX, b"all", &pending)?;
+            stage(
+                self.client,
+                g::OwnGroupControl {
+                    delivery_nonce: host::random_bytes::<16>()?.to_vec(),
+                    packet: Some(g::own_group_control::Packet::Request(outgoing.request.clone())),
+                },
+                target,
+                now,
+            )
+        })?;
+        trace(&outgoing.request, "retry_after_refusal");
+        Err(host::fail(
+            "owner_device_unavailable",
+            "owner request queued; retry the same operation",
+        ))
     }
 
     fn project_owner_reply(
@@ -701,6 +824,7 @@ impl GroupEngine<'_> {
     pub(super) async fn drain_owner_controls(&self, now_ms: u64) -> Result<(), SdkError> {
         let store = self.store_handle()?;
         expire_outgoing(self.client, &store, now_ms)?;
+        expire_owner_queue(self.client, &store, now_ms)?;
         let queued: Vec<g::OwnGroupRequest> = store.read(QUEUE, b"all")?.unwrap_or_default();
         for request in queued {
             self.drain_owner_request(&store, &request, now_ms).await?;
@@ -737,7 +861,7 @@ impl GroupEngine<'_> {
             Err(error) => Err(error),
             Ok(()) => {
                 if let Some(reply) = store.read::<g::OwnGroupReply>(DECISIONS, &key)? {
-                    return self.finish_owner_request(store, request, reply, now);
+                    return self.finish_owner_request(store, request, &reply, now);
                 }
                 let existed = ownership::operation_exists(store, &operation)?;
                 if now >= request.deadline_ms && !existed {
@@ -781,26 +905,17 @@ impl GroupEngine<'_> {
             return result.map(|_| ());
         }
         let reply = owner_reply(store, request, &operation, result)?;
-        self.finish_owner_request(store, request, reply, now)
+        self.finish_owner_request(store, request, &reply, now)
     }
 
     fn finish_owner_request(
         &self,
         store: &Store,
         request: &g::OwnGroupRequest,
-        reply: g::OwnGroupReply,
+        reply: &g::OwnGroupReply,
         now: u64,
     ) -> Result<(), SdkError> {
-        let key = request_key(request)?;
-        self.client.account_db()?.join_write(|| {
-            // Conflicting input must not replace the original operation's decision.
-            if !ownership::retryable(&reply.error_code) && reply.error_code != "operation_conflict"
-            {
-                store.write(DECISIONS, &key, &reply)?;
-            }
-            send_reply(self.client, request, reply, now)?;
-            remove_request(store, &key)
-        })
+        finish_reply(self.client, store, request, reply, now)
     }
 }
 
