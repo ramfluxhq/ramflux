@@ -33,6 +33,56 @@ impl NativePairingNetworkFixture {
     }
 }
 impl AccountSessionHarness {
+    fn fixture_client(&self) -> Result<&RamfluxClient, SdkError> {
+        Ok(&self
+            .runtime
+            .state
+            .accounts
+            .get(&self.runtime.id)
+            .ok_or(SdkError::AccountDbNotUnlocked)?
+            .client)
+    }
+
+    fn history_producer_due(
+        &self,
+        target: &ramflux_crypto::RootQualifiedDeviceRef,
+    ) -> Result<bool, SdkError> {
+        let client = self.fixture_client()?;
+        Ok(client.generated_history_transfer_done(target)? != Some(false)
+            || client.generated_history_transfer_failure(target)?.is_some())
+    }
+
+    fn diagnostic_history(&self, side: &str, event: &str, pass: usize) {
+        if std::env::var_os("RAMFLUX_PAIRING_TRACE_STAGES").is_none_or(|value| value != "1") {
+            return;
+        }
+        let wall_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let status = self
+            .runtime
+            .state
+            .accounts
+            .get(&self.runtime.id)
+            .and_then(|a| a.client.generated_history_status().ok());
+        let rows = status.as_ref().and_then(|s| s.get("transfers")).and_then(|s| s.as_array()).map(
+            |rows| {
+                rows.iter().take(64).map(|row| serde_json::json!({
+                "direction":row.get("direction"), "state":row.get("state"),
+                "submitted_pages":row.get("submitted_pages"),
+                "acknowledged_pages":row.get("acknowledged_pages"),
+                "accepted_items":row.get("accepted_items"),
+                "pending_pages":row.get("pending_pages"), "refused_pages":row.get("refused_pages")
+            })).collect::<Vec<_>>()
+            },
+        );
+        eprintln!(
+            "R8_WRITER wall_ms={wall_ms} side={side} event={event} pass={pass} rows={}",
+            serde_json::json!(rows)
+        );
+    }
+
     /// Attach the enrolled device's actual writer to the production resident host.
     /// # Errors
     /// Refuses uninstalled authority, a foreign node/directory or a mismatched branch.
@@ -134,7 +184,10 @@ impl AccountSessionHarness {
         expected: &str,
     ) -> Result<(), SdkError> {
         const MAX_WRITER_STEPS: usize = 4096;
-        for _ in 0..MAX_WRITER_STEPS {
+        let target = self.fixture_client()?.owned_device_identity()?;
+        for pass in 0..MAX_WRITER_STEPS {
+            self.diagnostic_history("target", "wait_enter", pass);
+            source.diagnostic_history("source", "wait_enter", pass);
             let account = self
                 .runtime
                 .state
@@ -148,8 +201,13 @@ impl AccountSessionHarness {
                     Err(SdkError::InboundRejected("paired history text mismatch".into()))
                 };
             }
-            // The enrollment history job re-checks its durable transfer on every pass.
-            Box::pin(source.runtime.service_pairing_own_sync()).await?;
+            // Once staged, the native courier owns progress. Keep both writers available
+            // instead of refreshing the producer's directory before each checkpoint.
+            if source.history_producer_due(&target)? {
+                source.diagnostic_history("source", "service_enter", pass);
+                Box::pin(source.runtime.service_pairing_own_sync()).await?;
+                source.diagnostic_history("source", "service_exit", pass);
+            }
             // Either writer may have work; a bounded wait on each keeps both advancing.
             if let Ok(Some(work)) = tokio::time::timeout(
                 std::time::Duration::from_millis(50),
@@ -157,7 +215,9 @@ impl AccountSessionHarness {
             )
             .await
             {
+                source.diagnostic_history("source", "apply_enter", pass);
                 Box::pin(source.runtime.apply_connection_work(work)).await?;
+                source.diagnostic_history("source", "apply_exit", pass);
             }
             if let Ok(work) = tokio::time::timeout(
                 std::time::Duration::from_millis(50),
@@ -166,7 +226,9 @@ impl AccountSessionHarness {
             .await
             {
                 let work = work.ok_or(SdkError::GatewaySessionNotEstablished)?;
+                self.diagnostic_history("self", "apply_enter", pass);
                 Box::pin(self.runtime.apply_connection_work(work)).await?;
+                self.diagnostic_history("self", "apply_exit", pass);
             }
         }
         Err(SdkError::PairingCode("TransferCapacity"))
@@ -195,8 +257,16 @@ impl AccountSessionHarness {
     /// Refuses a job that does not finish within the bounded number of passes.
     pub async fn settle_pairing_history(&mut self, target: &mut Self) -> Result<(), SdkError> {
         const MAX_PASSES: usize = 256;
-        for _ in 0..MAX_PASSES {
-            Box::pin(self.runtime.service_pairing_own_sync()).await?;
+        let identity = target.fixture_client()?.owned_device_identity()?;
+        for pass in 0..MAX_PASSES {
+            // A pending transfer only finishes on its authenticated receiver ACK (or a
+            // terminal failure). Revisit the job after that transition, not every work item.
+            if self.history_producer_due(&identity)? {
+                self.diagnostic_history("source", "settle_service_enter", pass);
+                Box::pin(self.runtime.service_pairing_own_sync()).await?;
+                self.diagnostic_history("source", "settle_service_exit", pass);
+            }
+            target.diagnostic_history("target", "settle", pass);
             if !self.pairing_history_pending()? {
                 return Ok(());
             }
@@ -206,7 +276,9 @@ impl AccountSessionHarness {
             )
             .await
             {
+                self.diagnostic_history("self", "apply_enter", pass);
                 Box::pin(self.runtime.apply_connection_work(work)).await?;
+                self.diagnostic_history("self", "apply_exit", pass);
             }
             if let Ok(work) = tokio::time::timeout(
                 std::time::Duration::from_millis(50),
@@ -215,7 +287,9 @@ impl AccountSessionHarness {
             .await
             {
                 let work = work.ok_or(SdkError::GatewaySessionNotEstablished)?;
+                target.diagnostic_history("target", "apply_enter", pass);
                 Box::pin(target.runtime.apply_connection_work(work)).await?;
+                target.diagnostic_history("target", "apply_exit", pass);
             }
         }
         Err(SdkError::PairingCode("TransferCapacity"))

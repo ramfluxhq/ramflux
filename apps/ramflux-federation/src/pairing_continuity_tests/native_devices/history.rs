@@ -11,6 +11,92 @@ pub(super) const BODY: &[u8] = b"existing DM authored on phone before enrollment
 /// The primary's own reply in the same conversation, authored before enrollment.
 pub(super) const OWN_BODY: &[u8] = b"own reply authored on phone before enrollment";
 
+struct DiagnosticStage {
+    started: std::time::Instant,
+    stage_started: std::time::Instant,
+    stage: &'static str,
+    active: bool,
+}
+static DIAGNOSTIC_STAGE: std::sync::Mutex<Option<DiagnosticStage>> = std::sync::Mutex::new(None);
+
+fn diagnostic_enabled() -> bool {
+    std::env::var_os("RAMFLUX_PAIRING_TRACE_STAGES").is_some_and(|value| value == "1")
+}
+fn stage(name: &'static str, active: bool) {
+    if !diagnostic_enabled() {
+        return;
+    }
+    let Ok(mut slot) = DIAGNOSTIC_STAGE.lock() else { return };
+    let now = std::time::Instant::now();
+    let state = slot.get_or_insert(DiagnosticStage {
+        started: now,
+        stage_started: now,
+        stage: name,
+        active,
+    });
+    if active {
+        state.stage_started = now;
+    }
+    state.stage = name;
+    state.active = active;
+    eprintln!(
+        "R8_STAGE wall_ms={} elapsed_ms={} stage={} edge={} stage_ms={}",
+        diagnostic_wall(),
+        state.started.elapsed().as_millis(),
+        name,
+        if active { "enter" } else { "exit" },
+        state.stage_started.elapsed().as_millis()
+    );
+}
+fn diagnostic_wall() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+}
+pub(super) fn diagnostic_timeout() {
+    if let Ok(slot) = DIAGNOSTIC_STAGE.lock()
+        && let Some(state) = slot.as_ref()
+    {
+        eprintln!(
+            "R8_DEADLINE wall_ms={} elapsed_ms={} active_stage={} active={} stage_ms={}",
+            diagnostic_wall(),
+            state.started.elapsed().as_millis(),
+            state.stage,
+            state.active,
+            state.stage_started.elapsed().as_millis()
+        );
+    }
+}
+async fn timed<T>(name: &'static str, work: impl std::future::Future<Output = T>) -> T {
+    stage(name, true);
+    let value = work.await;
+    stage(name, false);
+    value
+}
+fn authority(device: &device::Device, name: &'static str) {
+    if !diagnostic_enabled() {
+        return;
+    }
+    if let Ok(account) =
+        custody::load_account(device.root.path(), &device.id, wall().unwrap_or_default())
+    {
+        let layers = account
+            .record()
+            .body
+            .devices
+            .iter()
+            .map(|d| d.message_layer.as_ref().map(|s| s.declaration.max_layer))
+            .collect::<Vec<_>>();
+        eprintln!(
+            "R8_AUTHORITY wall_ms={} stage={} epoch={} layers={layers:?}",
+            diagnostic_wall(),
+            name,
+            account.record().body.device_set_epoch
+        );
+    }
+}
+
 struct Network {
     _front: TlsFront,
     objects: objects::Objects,
@@ -116,7 +202,10 @@ async fn pairing_tls_approve_after_custody_deadline_enrolls_and_delivers_to_both
     tokio::task::LocalSet::new().run_until(deadline(Box::pin(run(true)))).await
 }
 async fn run(late: bool) -> TestResult {
+    stage("network_setup", true);
     let mut network = Network::open(late.then_some(CUSTODY_AUTH_TIMEOUT_MS))?;
+    stage("network_setup", false);
+    stage("source_setup", true);
     let (mut primary, mut a) = Box::pin(device::Device::create_network(
         &network.profile,
         &network.stack,
@@ -125,6 +214,8 @@ async fn run(late: bool) -> TestResult {
         &network.config,
     ))
     .await?;
+    stage("source_setup", false);
+    stage("recipient_setup", true);
     let (mut recipient, mut b) = Box::pin(device::Device::create_network(
         &network.profile,
         &network.stack,
@@ -133,39 +224,22 @@ async fn run(late: bool) -> TestResult {
         &network.config,
     ))
     .await?;
+    stage("recipient_setup", false);
+    authority(&a, "before_begin");
     assert_ne!(a.root.path(), b.root.path(), "test: history endpoints share account directory");
     assert!(!Arc::ptr_eq(&a.vault, &b.vault), "test: history endpoints share vault");
-    Box::pin(enroll(&mut primary, &mut recipient, late)).await?;
+    Box::pin(enroll(&mut primary, &mut recipient, late, &a)).await?;
+    authority(&a, "after_enrollment");
     let original_branch = branch_identity(&b)?;
     let wrapping =
         ramflux_storage::AccountIndex::open(b.root.path())?.load_wrapped_db_key(&b.id)?;
-    let mut target = Box::pin(b.connect_network(&network.profile, &network.stack)).await?;
-    let mut source = Box::pin(a.connect_network(&network.profile, &network.stack)).await?;
-    let (conversation, message) = a.history.clone().ok_or("test: seeded history id")?;
-    let text = std::str::from_utf8(BODY)?;
-    let (own_conversation, own_message) =
-        a.own_history.clone().ok_or("test: seeded own-authored history id")?;
-    let source_sessions = source.pairing_pair_sessions()?;
-    assert!(!source_sessions.is_empty(), "test: the source holds no live pair secret to protect");
-    assert!(
-        !target.has_pairing_history(&conversation, &message)?,
-        "test: recipient already owned the pre-enrollment DM"
-    );
-    assert!(
-        !target.has_pairing_history(&own_conversation, &own_message)?,
-        "test: recipient already owned the owner's own pre-enrollment DM"
-    );
-    assert!(
-        Box::pin(source.pairing_history_attempt()).await?,
-        "test: enrollment history attempt was absent"
-    );
-    assert!(
-        source.pairing_history_pending()?,
-        "test: the history job finished before any page was durably accepted"
-    );
-    Box::pin(target.wait_pairing_history(&mut source, &conversation, &message, text)).await?;
-    Box::pin(wait_own_history(&mut target, &mut source, (&own_conversation, &own_message))).await?;
-    Box::pin(source.settle_pairing_history(&mut target)).await?;
+    let mut target =
+        timed("target_connect", Box::pin(b.connect_network(&network.profile, &network.stack)))
+            .await?;
+    let mut source =
+        timed("source_connect", Box::pin(a.connect_network(&network.profile, &network.stack)))
+            .await?;
+    let source_sessions = Box::pin(transfer_history(&a, &mut source, &mut target)).await?;
     assert_eq!(
         (network.objects.puts.load(Ordering::SeqCst), network.objects.gets.load(Ordering::SeqCst)),
         (0, 0),
@@ -203,6 +277,46 @@ async fn run(late: bool) -> TestResult {
     network.objects.stop().await?;
     Ok(())
 }
+async fn transfer_history(
+    device: &device::Device,
+    source: &mut ramflux_sdk::AccountSessionHarness,
+    target: &mut ramflux_sdk::AccountSessionHarness,
+) -> TestResult<Vec<String>> {
+    let (conversation, message) = device.history.clone().ok_or("test: seeded history id")?;
+    let text = std::str::from_utf8(BODY)?;
+    let (own_conversation, own_message) =
+        device.own_history.clone().ok_or("test: seeded own-authored history id")?;
+    let source_sessions = source.pairing_pair_sessions()?;
+    assert!(!source_sessions.is_empty(), "test: the source holds no live pair secret to protect");
+    assert!(
+        !target.has_pairing_history(&conversation, &message)?,
+        "test: recipient already owned the pre-enrollment DM"
+    );
+    assert!(
+        !target.has_pairing_history(&own_conversation, &own_message)?,
+        "test: recipient already owned the owner's own pre-enrollment DM"
+    );
+    assert!(
+        timed("history_job_start", Box::pin(source.pairing_history_attempt())).await?,
+        "test: enrollment history attempt was absent"
+    );
+    assert!(
+        source.pairing_history_pending()?,
+        "test: the history job finished before any page was durably accepted"
+    );
+    timed(
+        "peer_history_read",
+        Box::pin(target.wait_pairing_history(source, &conversation, &message, text)),
+    )
+    .await?;
+    timed(
+        "own_history_read",
+        Box::pin(wait_own_history(target, source, (&own_conversation, &own_message))),
+    )
+    .await?;
+    timed("history_settlement", Box::pin(source.settle_pairing_history(target))).await?;
+    Ok(source_sessions)
+}
 /// The owner's own text is not driven by hand: the source's real background children (the
 /// authored-history courier) deliver it while both writers are serviced. The wait is bounded by
 /// the writer step limit of the helper and by the test's overall deadline.
@@ -222,20 +336,26 @@ fn branch_identity(device: &device::Device) -> TestResult<([u8; 32], [u8; 32], D
 async fn exchange(a: &mut PairingActor, b: &mut PairingActor) -> TestResult<(String, String)> {
     // Child services own real clocks; honor their one-second SAS poll admission turn.
     tokio::time::sleep(Duration::from_millis(1001)).await;
-    let a = update(a.sync_relay().await?)?.phase;
-    let b = update(b.sync_relay().await?)?.phase;
+    let a = update(timed("primary_sync", a.sync_relay()).await?)?.phase;
+    let b = update(timed("recipient_sync", b.sync_relay()).await?)?.phase;
+    if diagnostic_enabled() {
+        eprintln!("R8_PHASE wall_ms={} primary={} recipient={}", diagnostic_wall(), a, b);
+    }
     Ok((a, b))
 }
 async fn enroll(
     a: &mut PairingActor,
     b: &mut PairingActor,
     wait_past_custody_deadline: bool,
+    source_device: &device::Device,
 ) -> TestResult {
     let mut begin = begin_body()?;
     begin.capabilities = vec!["group".into(), "message".into(), "register".into(), "sync".into()];
     begin.lease_expires_at = begin.lease_not_before + 604_800;
-    let value = begin_result(a.begin(begin).await?)?;
+    let value = begin_result(timed("begin_with_layer_publication", a.begin(begin)).await?)?;
+    authority(source_device, "after_begin");
     let operation = value.operation_id.clone();
+    stage("recipient_join", true);
     b.join(Join {
         schema: "ramflux.pairing.Join.v2".into(),
         version: 2,
@@ -246,6 +366,7 @@ async fn enroll(
         platform: None,
     })
     .await?;
+    stage("recipient_join", false);
     for _ in 0..32 {
         exchange(a, b).await?;
         if a.displayed_transcript().is_ok() && b.displayed_transcript().is_ok() {
@@ -257,8 +378,8 @@ async fn enroll(
         b.displayed_transcript()?,
         "test: ordinary wire enrollment SAS mismatch"
     );
-    a.confirm(&confirm_ok(a, &operation)?).await?;
-    b.confirm(&confirm_ok(b, &operation)?).await?;
+    timed("primary_confirm", a.confirm(&confirm_ok(a, &operation)?)).await?;
+    timed("recipient_confirm", b.confirm(&confirm_ok(b, &operation)?)).await?;
     for _ in 0..32 {
         exchange(a, b).await?;
         if a.displayed_proposal().is_ok() {
@@ -267,11 +388,17 @@ async fn enroll(
     }
     if wait_past_custody_deadline {
         // Each turn waits the one-second SAS poll admission: four turns outlast the 3 s deadline.
+        if diagnostic_enabled() {
+            eprintln!("R8_DELAY wall_ms={} edge=enter", diagnostic_wall());
+        }
         for _ in 0..4 {
             exchange(a, b).await?;
         }
+        if diagnostic_enabled() {
+            eprintln!("R8_DELAY wall_ms={} edge=exit", diagnostic_wall());
+        }
     }
-    a.approve(&approve_ok(a, &operation)?).await?;
+    timed("primary_approve", a.approve(&approve_ok(a, &operation)?)).await?;
     for _ in 0..32 {
         if exchange(a, b).await? == ("completed".into(), "completed".into()) {
             return Ok(());

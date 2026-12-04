@@ -286,8 +286,11 @@ impl RamfluxClient {
         db.write_transaction(|| {
             if let Some(mut previous) = db.load_actor_state::<Outgoing>(&key)? {
                 if !previous.done && previous.failure.is_none() && previous.target_epoch == epoch {
-                    if let Some(deadline) = deadline {
-                        previous.deadline = previous.deadline.min(deadline);
+                    // A producer recheck must not rewrite an unchanged transfer deadline.
+                    if let Some(deadline) =
+                        deadline.filter(|deadline| *deadline < previous.deadline)
+                    {
+                        previous.deadline = deadline;
                         db.persist_actor_state(&key, &previous)?;
                     }
                     return Ok(false);
