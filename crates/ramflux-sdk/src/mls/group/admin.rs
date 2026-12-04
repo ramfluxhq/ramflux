@@ -28,6 +28,7 @@ pub(crate) async fn remove(
     anchor: &str,
     ban: bool,
     now_ms: u64,
+    refused: &mut bool,
 ) -> Result<u64, SdkError> {
     let mut group = commit::load_group(parts.store, group_id)?;
     super::ownership::require_active(&group)?;
@@ -40,7 +41,16 @@ pub(crate) async fn remove(
         return Err(fail("owner_protected", "owner"));
     }
     let leaf = entry.leaf.ok_or_else(|| fail("member_not_found", "missing leaf"))?;
-    admin_remove(parts, &mut group, entry.p, leaf, now_ms).await
+    remove_leaf_attempt(
+        parts,
+        &mut group,
+        entry.p,
+        leaf,
+        RemoveGround::Admin,
+        now_ms,
+        Some(refused),
+    )
+    .await
 }
 
 pub(crate) async fn set_named(
@@ -270,16 +280,6 @@ pub(super) fn blank_header(group: &GroupRow, kind: EnvKind, post_id: [u8; 16]) -
     }
 }
 
-async fn admin_remove(
-    parts: &Parts<'_>,
-    group: &mut GroupRow,
-    target: [u8; 32],
-    leaf: u32,
-    now_ms: u64,
-) -> Result<u64, SdkError> {
-    remove_leaf(parts, group, target, leaf, RemoveGround::Admin, now_ms).await
-}
-
 pub(super) async fn remove_leaf(
     parts: &Parts<'_>,
     group: &mut GroupRow,
@@ -287,6 +287,18 @@ pub(super) async fn remove_leaf(
     leaf: u32,
     ground: RemoveGround,
     now_ms: u64,
+) -> Result<u64, SdkError> {
+    remove_leaf_attempt(parts, group, target, leaf, ground, now_ms, None).await
+}
+
+async fn remove_leaf_attempt(
+    parts: &Parts<'_>,
+    group: &mut GroupRow,
+    target: [u8; 32],
+    leaf: u32,
+    ground: RemoveGround,
+    now_ms: u64,
+    refused: Option<&mut bool>,
 ) -> Result<u64, SdkError> {
     if parts.store.outbox(&group.group_id)?.is_some() {
         return Err(fail("queued", "pending group submission"));
@@ -332,7 +344,17 @@ pub(super) async fn remove_leaf(
     let bytes = Envelope { header, payload: output.message.clone() }.encode();
     commit::remember_outbox(&pending, group, bytes.clone(), "commit", now_ms)?;
     pending.commit_staged(parts.mls, &group.group_id, staged)?;
-    let receipt = commit::submit(parts, group, &bytes, "commit", now_ms).await?;
+    let receipt = match commit::submit(parts, group, &bytes, "commit", now_ms).await {
+        Ok(receipt) => receipt,
+        Err(error) => {
+            if let Some(refused) = refused {
+                // Only this submission's explicit refusal and completed rollback prove
+                // no removal occurred. Later join-key publication errors are different.
+                *refused = parts.store.outbox(&group.group_id)?.is_none();
+            }
+            return Err(error);
+        }
+    };
     let seq = receipt.log_seq;
     commit::merge_own(parts, group, now_ms)?;
     parts.store.clear_outbox(&group.group_id)?;

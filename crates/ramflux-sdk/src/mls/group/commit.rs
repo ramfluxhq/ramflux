@@ -395,6 +395,7 @@ pub(crate) async fn submit(
         .await?
     };
     if reply.status != "ok" {
+        super::remove_refusal::settle(parts, group, &envelope, &reply.status)?;
         let is_ban = envelope
             .header
             .removed
