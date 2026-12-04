@@ -5,7 +5,7 @@
 
 The check reads lines added between the merge base with --base (default
 origin/next) and HEAD. It looks at tracked Rust, Markdown, TOML, YAML,
-JSON, shell and Python files. A hit prints file:line: id and the process
+JSON, shell and Python files outside vendor/. A hit prints file:line: id and the process
 exits 1. Usage and git failures exit 2. Silence and exit 0 means the
 added lines are clean.
 
@@ -22,6 +22,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 ALLOWLIST_PATH = ROOT / "scripts" / "card-id-allowlist.txt"
 TEXT_SUFFIXES = {".rs", ".md", ".toml", ".yaml", ".yml", ".json", ".sh", ".bash", ".py"}
+# Vendored third-party sources keep their upstream text, including upstream identifiers.
+VENDORED_PREFIX = "vendor/"
 
 TOKEN = re.compile(r"(?<![A-Za-z0-9])[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+(?![A-Za-z0-9])")
 BOARD = re.compile(r"(?:RFCORE|RFGUI|PRX|SV)-\d+")
@@ -190,6 +192,8 @@ def scan(base):
     )
     hits = []
     for path, line_no, text in added_lines(diff_text):
+        if path.startswith(VENDORED_PREFIX):
+            continue
         seen = set()
         for match in TOKEN.finditer(text):
             for found in ids_in_token(match.group(0), exact, prefixes):
