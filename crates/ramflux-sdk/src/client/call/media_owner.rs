@@ -8,17 +8,14 @@ use super::media_gate::{GateReason, GateSnapshot, MediaStats};
 use super::pcm_bridge::{self, DRAIN_DEADLINE};
 use crate::bus::protocol::MediaOwnership;
 use crate::{SdkError, client::RamfluxClient};
-#[cfg(feature = "c-abi")]
 use ramflux_media::video::access_unit::AccessUnit;
 use ramflux_webrtc::VoiceTransport;
-use ramflux_webrtc::video::VideoDirection;
-#[cfg(feature = "c-abi")]
-use ramflux_webrtc::video::{EncoderStatus, FrameRefusal, VideoFrame, VideoMetadata};
+use ramflux_webrtc::video::{
+    EncoderStatus, FrameRefusal, VideoDirection, VideoFrame, VideoMetadata,
+};
 use std::cell::RefCell;
-#[cfg(feature = "c-abi")]
-use std::sync::MutexGuard;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
@@ -188,7 +185,6 @@ impl OwnedMedia {
         })
     }
 
-    #[cfg(feature = "c-abi")]
     pub(crate) fn video_handle(&self) -> NativeVideoHandle {
         NativeVideoHandle { running: Arc::clone(&self.running) }
     }
@@ -767,13 +763,11 @@ impl RamfluxClient {
 }
 
 /// A client-owned view of the owner's actual gate and existing two-frame queues.
-#[cfg(feature = "c-abi")]
 #[derive(Clone)]
 pub(crate) struct NativeVideoHandle {
     running: Arc<Mutex<Running>>,
 }
 
-#[cfg(feature = "c-abi")]
 impl NativeVideoHandle {
     fn gate(&self) -> Result<MutexGuard<'_, Running>, FrameRefusal> {
         let state = self.running.try_lock().map_err(|_| FrameRefusal::Busy)?;
