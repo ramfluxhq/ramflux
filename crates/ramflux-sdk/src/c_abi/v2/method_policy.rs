@@ -395,7 +395,7 @@ pub(super) fn loaded_cas_descriptor_matches(descriptor_hex: &str) -> bool {
         && CONTACT_VERIFY_CAS_CONTRACT == "CONTACT-VERIFY-CAS-01"
         && CONTACT_VERIFY_CAS_REQUEST_TYPE == "ramflux.message.v1.ContactSafetyVerifyRequest"
         && CONTACT_VERIFY_CAS_RESPONSE_TYPE == "ramflux.message.v1.ContactSafetyVerifyResult"
-        && CONTACT_VERIFY_CAS_PRODUCT_PIN == "b758e8437a916f654e941d996e01817cce959699"
+        && CONTACT_VERIFY_CAS_PRODUCT_PIN == "14963736dd9a1ae3eb41224da448b5d34519f399"
 }
 
 #[cfg(test)]
