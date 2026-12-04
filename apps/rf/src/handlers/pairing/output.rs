@@ -132,6 +132,7 @@ pub(super) fn class(error: &RfError) -> String {
         RfError::Json(_) => "Invalid pairing JSON.".to_owned(),
         RfError::Sdk(SdkError::PairingCode(code)) => known(code).to_owned(),
         RfError::Sdk(SdkError::PassphrasePolicy(error)) => error.user_message(),
+        RfError::Sdk(SdkError::NetworkingPending) => "NetworkingPending".to_owned(),
         RfError::Sdk(SdkError::GatewayWriterBusy) => "GatewayWriterBusy".to_owned(),
         RfError::Sdk(SdkError::LocalBusRefused { code, message, .. }) => http_status(message)
             .map_or_else(|| refused_class(code), |status| format!("HTTP {status}")),
@@ -158,6 +159,11 @@ fn http_status(message: &str) -> Option<u16> {
     digits.parse::<u16>().ok().filter(|status| (100..=599).contains(status))
 }
 pub(super) fn failure(error: RfError) -> RfError {
+    if class(&error) == "NetworkingPending" {
+        eprintln!(
+            "Pairing guidance: Check account status. A fresh content restore must explicitly complete account recovery before issuing a pairing invitation. Recovery revokes all old active devices. An authorized device may still be publishing or connecting; wait for networking to become live."
+        );
+    }
     if !matches!(error, RfError::PairingExit { .. }) {
         eprintln!("Pairing error: {}", class(&error));
     }

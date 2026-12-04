@@ -104,6 +104,12 @@ pub(super) fn fields() -> ramflux_protocol::SignedFields {
         signature: String::new(),
     }
 }
+// Fixed diagnostic labels only: never include proofs, identifiers, keys or exporter bytes.
+fn binding_refused(stage: &'static str, reason: &'static str) -> SdkError {
+    tracing::warn!(stage, reason, "custody local binding refused");
+    CustodyRefusal::BindingRefused.into()
+}
+
 impl CustodyConnection<GatewayTcpTlsStream> {
     /// Read this independently configured receiving node's signed identity over a fresh
     /// bounded TLS connection. No account, vault, proof or ordinary session is opened.
@@ -115,7 +121,7 @@ impl CustodyConnection<GatewayTcpTlsStream> {
     ) -> Result<ramflux_crypto::custody::VerifiedNodeRecord, SdkError> {
         tokio::time::timeout(Duration::from_secs(10), async {
             if config.binding_mode == BindingMode::NoChannelBinding {
-                return Err(CustodyRefusal::BindingRefused.into());
+                return Err(binding_refused("discovery", "unbound_discovery"));
             }
             let (_, tls) = ramflux_transport::TcpTlsGatewayClient::connect(
                 "0.0.0.0:0".parse().map_err(|_| invalid())?,
@@ -135,7 +141,7 @@ impl CustodyConnection<GatewayTcpTlsStream> {
         stream: GatewayTcpTlsStream,
     ) -> Result<ramflux_crypto::custody::VerifiedNodeRecord, SdkError> {
         if config.binding_mode == BindingMode::NoChannelBinding {
-            return Err(CustodyRefusal::BindingRefused.into());
+            return Err(binding_refused("discovery_stream", "unbound_discovery"));
         }
         let opened = Self::open_stream(&config, stream).await?;
         let pins = opened.pins;
@@ -305,7 +311,7 @@ impl<S: ramflux_transport::GatewaySessionTransport + Send> CustodyConnection<S> 
     {
         if config.binding_mode == BindingMode::NoChannelBinding && !config.allow_no_channel_binding
         {
-            return Err(CustodyRefusal::BindingRefused.into());
+            return Err(binding_refused("connect", "unbound_disabled"));
         }
         let capacity_key = super::capacity_backoff::key(&config);
         super::capacity_backoff::check(&capacity_key)?;
@@ -457,17 +463,27 @@ impl<S: ramflux_transport::GatewaySessionTransport + Send> CustodyConnection<S> 
             || binding_mode != config.binding_mode
             || !record.body.channel_binding_modes.contains(&binding_mode)
         {
-            return Err(CustodyRefusal::BindingRefused.into());
+            return Err(binding_refused("open", "node_scope"));
         }
         if binding_mode == BindingMode::DirectExporter {
             let expected = record
                 .body
                 .client_tls_certificate_sha256
                 .as_deref()
-                .ok_or(CustodyRefusal::BindingRefused)?;
+                .ok_or_else(|| binding_refused("open", "certificate_pin_missing"))?;
             stream.verify_custody_certificate_pin(expected)?;
         }
-        let pins = super::discovery::authenticate(config, &mut stream, *record).await?;
+        let pins = super::discovery::authenticate(config, &mut stream, *record).await.inspect_err(
+            |error| {
+                if matches!(error, SdkError::CustodyNetwork(CustodyRefusal::BindingRefused)) {
+                    tracing::warn!(
+                        stage = "discovery",
+                        reason = "node_history",
+                        "custody local binding refused"
+                    );
+                }
+            },
+        )?;
         if binding_mode == BindingMode::NoChannelBinding {
             tracing::warn!(node_id=%config.node_id,"custody connection explicitly uses no_channel_binding");
             let log_root = config.account_root.clone();
@@ -679,7 +695,7 @@ impl<S: ramflux_transport::GatewaySessionTransport + Send> CustodyConnection<S> 
             || challenge.audience != self.audience
             || challenge.action_hash != ramflux_protocol::custody::custody_action_hash(&action)?
         {
-            return Err(CustodyRefusal::BindingRefused.into());
+            return Err(binding_refused("challenge", "challenge_scope"));
         }
         let nonce: [u8; 32] = ramflux_protocol::decode_base64url(&challenge.challenge_nonce)
             .map_err(|_| invalid())?
@@ -693,7 +709,7 @@ impl<S: ramflux_transport::GatewaySessionTransport + Send> CustodyConnection<S> 
             _ => self.account.record(),
         };
         if record.body.account_anchor != self.device.account_anchor {
-            return Err(CustodyRefusal::BindingRefused.into());
+            return Err(binding_refused("prove", "account_anchor"));
         }
         let certificate = record
             .body
@@ -710,7 +726,7 @@ impl<S: ramflux_transport::GatewaySessionTransport + Send> CustodyConnection<S> 
                 self.credentials.signing.signing_key.verifying_key().to_bytes(),
             )
         {
-            return Err(CustodyRefusal::BindingRefused.into());
+            return Err(binding_refused("prove", "branch_key"));
         }
         let issued = now()?;
         let proof = sign_branch_proof_v3(
@@ -829,7 +845,10 @@ pub(super) async fn exchange<S: ramflux_transport::GatewaySessionTransport + ?Si
         let bytes = stream.recv_custody_frame().await?;
         let response: CustodyServerFrame = decode(&bytes, MAX_CUSTODY_FRAME_BYTES)?;
         if let CustodyServerFrame::Refused { code, capacity, retry } = response {
-            if matches!(code, CustodyRefusal::Capacity | CustodyRefusal::Busy) {
+            if matches!(
+                code,
+                CustodyRefusal::Capacity | CustodyRefusal::Busy | CustodyRefusal::BindingRefused
+            ) {
                 let (phase, action) = match request {
                     CustodyClientFrame::CustodyOpen { .. } => ("open", "identity"),
                     CustodyClientFrame::NodeIdentity { .. } => ("identity", "identity"),

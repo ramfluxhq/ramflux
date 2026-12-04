@@ -533,7 +533,67 @@ impl AccountRuntime {
                 }
             }
         }
+        let (command, reply) = self.defer_recovery_layer(command, reply)?;
         self.defer_initial_receive(command, reply)
+    }
+
+    fn defer_recovery_layer(
+        &self,
+        command: AccountCommand,
+        reply: CommandReply,
+    ) -> Option<(AccountCommand, CommandReply)> {
+        if command.request.method != "device.pair.begin" {
+            return Some((command, reply));
+        }
+        let Some(admission) = &command.admission else {
+            return Some((command, reply));
+        };
+        let deadline = admission.command_deadline;
+        let generation = crate::custody::pairing::activate::INSTALL_GENERATION
+            .load(std::sync::atomic::Ordering::Acquire);
+        match self.recovery_layer_missing() {
+            Ok(false) => return Some((command, reply)),
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return None;
+            }
+            Ok(true) => {}
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let _ = reply.send(Err(SdkError::PairingCode("PublicationPending")));
+            return None;
+        }
+        // Recovery creates the primary without a declaration. Its first courier install
+        // must settle before Issue freezes the head; parking releases this writer to do it.
+        tracing::debug!(reason = "recovery_initial_layer", "pairing Issue waiting for publication");
+        super::command_park::park(&self.id, command, reply, deadline, generation);
+        None
+    }
+
+    fn recovery_layer_missing(&self) -> Result<bool, SdkError> {
+        let Some(native) = self
+            .state
+            .accounts
+            .get(&self.id)
+            .and_then(|account| account.client.born_v3_account.as_deref())
+        else {
+            return Ok(false);
+        };
+        let body = &native.record().body;
+        if native.branch_pending()
+            || native.authority_blocked()
+            || native.state() != crate::custody::CreationState::Live
+            || body.principal_kind != ramflux_protocol::PrincipalKind::Human
+            || body.master_certificate.body.range_index <= 1
+        {
+            return Ok(false);
+        }
+        let local = native.local_device_id()?;
+        Ok(body.master_certificate.body.primary_device_ref.device_id == local
+            && body
+                .devices
+                .iter()
+                .any(|device| device.device_id == local && device.message_layer.is_none()))
     }
 
     fn publish_live_sends(&mut self) {

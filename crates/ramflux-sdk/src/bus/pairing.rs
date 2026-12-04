@@ -148,7 +148,7 @@ async fn install_source(
         .get(account_id)
         .ok_or_else(|| SdkError::AccountNotOpen(account_id.into()))?;
     let root = &state.config.data_root;
-    let native = actor_authority(root, account_id, resume.is_some())?;
+    let native = source_authority(root, account_id, recipient, resume)?;
     let record = native.record();
     let device_id = native.local_device_id()?;
     let device = record
@@ -235,6 +235,19 @@ async fn install_source(
     actor.set_participant(participant);
     let writer = actor.bind_frontend_writer(account.client.account_db()?)?;
     install_actor_with_writer(root, account_id.into(), actor, Some(writer))
+}
+
+fn source_authority(
+    root: &std::path::Path,
+    account: &str,
+    recipient: Option<&Join>,
+    resume: Option<&StatusRequest>,
+) -> Result<crate::custody::BornAccount, SdkError> {
+    let native = actor_authority(root, account, resume.is_some())?;
+    if recipient.is_none() && resume.is_none() && native.branch_pending() {
+        return Err(SdkError::NetworkingPending);
+    }
+    Ok(native)
 }
 
 fn actor_authority(

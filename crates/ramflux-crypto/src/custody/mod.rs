@@ -58,8 +58,9 @@ fn random_secret() -> Result<zeroize::Zeroizing<[u8; 32]>, crate::CryptoError> {
 mod branch_proof;
 mod node_identity;
 pub use branch_proof::{
-    MAX_BRANCH_PROOF_BYTES, ProofChannel, branch_exporter_hash, sign_branch_proof_v3,
-    sign_proxy_acceptance, verify_branch_proof_v3,
+    BranchProofError, MAX_BRANCH_PROOF_BYTES, ProofChannel, branch_exporter_hash,
+    sign_branch_proof_v3, sign_proxy_acceptance, verify_branch_proof_v3,
+    verify_branch_proof_v3_detailed,
 };
 pub use node_identity::{
     NodeKeyBinding, VerifiedNodeRecord, sign_node_identity_record, verify_node_identity_record,

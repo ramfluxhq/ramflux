@@ -18,6 +18,7 @@ mod hosted_admission;
 mod networking;
 pub(crate) mod pairing;
 mod publication;
+pub(crate) mod record_trace;
 mod revoked_reserve;
 pub(crate) use revoked_reserve::with_anchor_ceremony;
 mod verification_cache;
@@ -290,7 +291,9 @@ impl BornAccount {
         if ramflux_protocol::custody::object_hash(current.record())?
             != ramflux_protocol::custody::object_hash(self.record())?
         {
-            return Err(SdkError::PairingCode("HeadChanged"));
+            return Err(super::pairing::publication::head_changed(
+                "prepare_primary_snapshot_record",
+            ));
         }
         Ok(())
     }
@@ -1262,7 +1265,10 @@ pub(crate) fn replace_rebound_authority(
     stored.record = record.clone();
     stored.compacted_ids = None;
     stored.custodian_publication = custodian_publication;
-    genesis::replace_public(&path, &ramflux_protocol::canonical_json_bytes(&stored)?)
+    let bytes = ramflux_protocol::canonical_json_bytes(&stored)?;
+    record_trace::write("agent_authority_rebind", root, account_id, &stored.record, || {
+        genesis::replace_public(&path, &bytes)
+    })
 }
 
 fn current_custodian_publication(
@@ -1325,7 +1331,10 @@ pub(crate) fn retarget_agent_custodian(
     }
     stored.custodian_account_id = Some(to_human.to_owned());
     let path = directory(root, agent_account_id)?.join("authority.json");
-    genesis::replace_public(&path, &ramflux_protocol::canonical_json_bytes(&stored)?)
+    let bytes = ramflux_protocol::canonical_json_bytes(&stored)?;
+    record_trace::write("retarget_agent_custodian", root, agent_account_id, &stored.record, || {
+        genesis::replace_public(&path, &bytes)
+    })
 }
 
 /// Human id named by an agent account's stored authority.
@@ -1775,7 +1784,13 @@ impl BornAccount {
             ramflux_protocol::encode_base64url(ramflux_crypto::random_32()?)
         ));
         create_private_temp(&temp, &bytes)?;
-        fs::rename(temp, dir.join("authority.json"))?;
+        record_trace::write(
+            "registration_mark_live",
+            root,
+            self.local_account_id(),
+            &current.stored.record,
+            || fs::rename(temp, dir.join("authority.json")),
+        )?;
         crate::platform::fs::sync_path(&dir)?;
         self.stored.state = CreationState::Live;
         self.stored.networking_reason = None;

@@ -210,8 +210,11 @@ fn prepare_submission(
         let lock = super::activate::authority_lock(root, &write.account_id)?;
         let (built, _lease) = prepare_candidate_leased(db, root, vault, write, &lock)?;
         let mut head = journal(db, |db| db.pairing_head()?.ok_or(SdkError::PairingField("state")))?;
-        if head.operation_id != built.operation_id || head.candidate_hash != built.candidate_hash {
-            return Err(SdkError::PairingCode("HeadChanged"));
+        if head.operation_id != built.operation_id {
+            return Err(head_changed("prepare_journal_operation"));
+        }
+        if head.candidate_hash != built.candidate_hash {
+            return Err(head_changed("prepare_journal_candidate"));
         }
         if head.state == "prepared" {
             validate_head_advance("prepared", "submitted", &write.publisher_ref, &write.local_ref)?;
@@ -270,15 +273,26 @@ pub(crate) fn acknowledge_ceremony_in(
     let verified = ramflux_crypto::custody::verify_publication(authority, now)?;
     let hash = object_hash(verified.envelope())?;
     let mut head = db.pairing_head()?.ok_or(SdkError::PairingField("state"))?;
-    if head.operation_id != write.operation_id
-        || head.kind != kind_label(write.kind)
-        || !matches!(head.state.as_str(), "submitted" | "acknowledged")
-        || head.candidate_hash != hash
-        || canonical_json_bytes(&authority.publication)? != head.candidate
-        || decode_ref(&head.publisher_ref)? != write.local_ref
-        || write.publisher_ref != write.local_ref
-    {
-        return Err(SdkError::PairingCode("HeadChanged"));
+    if head.operation_id != write.operation_id {
+        return Err(head_changed("acknowledge_operation"));
+    }
+    if head.kind != kind_label(write.kind) {
+        return Err(head_changed("acknowledge_kind"));
+    }
+    if !matches!(head.state.as_str(), "submitted" | "acknowledged") {
+        return Err(head_changed("acknowledge_state"));
+    }
+    if head.candidate_hash != hash {
+        return Err(head_changed("acknowledge_record"));
+    }
+    if canonical_json_bytes(&authority.publication)? != head.candidate {
+        return Err(head_changed("acknowledge_publication"));
+    }
+    if decode_ref(&head.publisher_ref)? != write.local_ref {
+        return Err(head_changed("acknowledge_stored_publisher"));
+    }
+    if write.publisher_ref != write.local_ref {
+        return Err(head_changed("acknowledge_requested_publisher"));
     }
     validate_head_advance(&head.state, "acknowledged", &write.publisher_ref, &write.local_ref)?;
     head.state = "acknowledged".into();
@@ -420,10 +434,11 @@ fn require_resume_primary(
     }
     let account = load_data_account(root, &write.account_id, write.now)?;
     let current_hash = object_hash(account.record())?;
-    if account.authority_blocked()
-        || (current_hash != head.base_record_hash && current_hash != head.candidate_hash)
-    {
-        return Err(SdkError::PairingCode("HeadChanged"));
+    if account.authority_blocked() {
+        return Err(head_changed("prepare_resume_authority_fenced"));
+    }
+    if current_hash != head.base_record_hash && current_hash != head.candidate_hash {
+        return Err(head_changed("prepare_resume_record"));
     }
     if account.local_device_id()? != publisher.device_id
         || account.record().body.master_certificate.body.primary_device_ref != publisher
@@ -463,7 +478,7 @@ fn submit_and_ack(
             // No authority file lock (and no SQLite transaction) spans this call.
             let published = persist.persist_head(&publication, write.now)?;
             if published != head.candidate_hash {
-                return Err(SdkError::PairingCode("HeadChanged"));
+                return Err(head_changed("submit_sync_returned_record"));
             }
             let _lock = super::activate::authority_lock(root, &write.account_id)?;
             validate_head_advance("submitted", "acknowledged", &stored, &write.local_ref)?;
@@ -615,7 +630,7 @@ fn refuse_foreign_head(db: &impl Journal, operation_id: &str) -> Result<(), SdkE
             Ok(db.pairing_head()?.is_none()
                 && super::refresh_owner::operation_retired(db, operation_id)?)
         })? {
-            return Err(SdkError::PairingCode("HeadChanged"));
+            return Err(head_changed("prepare_retired_operation"));
         }
         let pending = db.pairing_head()?.map(|head| head.operation_id);
         if pending_head_fence_blocks(pending.as_deref(), operation_id) {
@@ -624,6 +639,15 @@ fn refuse_foreign_head(db: &impl Journal, operation_id: &str) -> Result<(), SdkE
             Ok(())
         }
     })
+}
+
+pub(crate) fn head_changed(reason: &'static str) -> SdkError {
+    tracing::debug!(
+        stage = "pairing_approval_publication",
+        reason,
+        "pairing publication head changed"
+    );
+    SdkError::PairingCode("HeadChanged")
 }
 
 fn account_gate(account_id: &str) -> Arc<Mutex<()>> {
