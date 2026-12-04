@@ -31,6 +31,9 @@ class PreflightUnitTests(unittest.TestCase):
             "RAMFLUX_FEDERATION_TRUST_ENDPOINT",
             "RAMFLUX_FEDERATION_PROVIDER_OFFLINE_ROOT_PUBLIC_KEY",
             "RAMFLUX_FEDERATION_TRUST_ISSUER_NODE_ID",
+            "RAMFLUX_SIGNALING_TURN_CONTROL_ENDPOINT",
+            "RAMFLUX_TURN_SECRET_FILE",
+            "RAMFLUX_TURN_URLS",
         )
         for key in keys:
             for value in ("", "  ", "${S70_DO_NOT_LOG:?private-sentinel}"):

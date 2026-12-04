@@ -14,23 +14,61 @@ tracing or print the generated configuration. The certificate must cover the pub
 ```sh
 python3 deploy/turn/prepare.py --output-dir /etc/ramflux/turn \
   --public-host turn.example.org --realm turn.example.org --external-ip "$PUBLIC_IP"
-export RAMFLUX_TURN_CONFIG_DIR=/etc/ramflux/turn
-export RAMFLUX_TURN_CERT_DIR=/etc/ramflux/turn-tls
-export RAMFLUX_TURN_GID="$(id -g)"
-export RAMFLUX_TURN_URLS='turn:turn.example.org:3478?transport=udp,turn:turn.example.org:3478?transport=tcp,turns:turn.example.org:5349?transport=tcp'
-docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.turn.yml up -d ramflux-turn ramflux-signaling
 ```
+
+Add these lines to the private operator env file already used by `demo-node.sh`:
+
+```sh
+RAMFLUX_DEMO_TURN_ENABLED=1
+. /etc/ramflux/turn/public.env
+RAMFLUX_TURN_CERT_DIR=/etc/ramflux/turn-tls
+```
+
+`public.env` supplies `RAMFLUX_TURN_CONFIG_DIR`, `RAMFLUX_TURN_GID` and
+`RAMFLUX_TURN_URLS`; it contains no credential. Paths must be absolute and contain
+no whitespace or shell/Compose metacharacters. Then run:
+
+```sh
+sh deploy/scripts/demo-node.sh up /etc/ramflux/node.env
+sh deploy/scripts/demo-node.sh status /etc/ramflux/node.env
+```
+
+The tool freezes the shipped overlay as `compose.turn.yml`, labels coturn with the
+project owner, and saves its selection and four inputs in `runtime.env` and every
+version snapshot. `upgrade`, `rollback` and `recover` preserve those settings;
+`status`, `logs` and `down` use the applied selection even if the operator has since
+cleared the opt-in. `down` removes coturn along with the node services. A subsequent
+`up` with the option off starts the stock node. Keep the option on during upgrades;
+change inputs with `up` before upgrading. Enabling it on a running project recreates
+services and interrupts sessions. Do not use a separate hand-maintained Compose set.
+Missing/unreadable config or TLS files refuse startup. The tool never runs the
+preparer, creates secrets, or copies the external TURN/TLS files into snapshots;
+retain those directories separately for rollback and recovery. Coturn is checked
+for running state (the image has no healthcheck); the seven node services must be healthy.
 
 The protected certificate directory contains `fullchain.pem` and `privkey.pem`. The runtime
 private reader group must be able to traverse the certificate directory and read the TLS
 files. The preparer creates 0440 secret/config files and a 0750 directory; both containers
 join `RAMFLUX_TURN_GID`. Use a dedicated private group on the deployment host.
+Install the TLS directory as 0750 and its two files as 0440 for that group.
+Certificate renewal and replacing these files are the operator's responsibility;
+restart/recreate coturn after renewal and verify the served certificate's expiry.
 Allow public UDP/TCP 3478, TCP 5349 and UDP 49160–49259. Host networking follows the upstream
 container recommendation; NAT must preserve the relay port mapping. TCP/TLS denotes the
 client-to-TURN connection; relay media sockets remain UDP (`no-tcp-relay` disables RFC 6062,
 not TCP client connections). Network changes/restart and encrypted media require voice call transport.
 Coturn logging is disabled to keep even random credential usernames out of logs. Diagnose with
 redacted counters/client results, never credentials, SDP or candidates in logs/pushes.
+
+The overlay drops all capabilities and adds only `NET_BIND_SERVICE`, required by
+the pinned image's file capability on `turnserver` even on these high ports.
+The generated deny list intentionally omits `denied-peer-ip=::`: coturn treats
+zero-valued range endpoints as unbounded, so both `::` and `::-::` match every peer,
+including IPv4. The parser accepts an IP or IP-IP range, not a CIDR-only alternative.
+See upstream [range matching](https://github.com/coturn/coturn/blob/4.19.2/src/client/ns_turn_ioaddr.c#L481-L507),
+[zero address handling](https://github.com/coturn/coturn/blob/4.19.2/src/client/ns_turn_ioaddr.c#L51-L71),
+and [deny-list parsing](https://github.com/coturn/coturn/blob/4.19.2/src/apps/relay/mainrelay.c#L2592-L2601).
+All other private, loopback, link-local, CGNAT and unique-local deny entries remain.
 
 ## voice call transport integration boundary
 

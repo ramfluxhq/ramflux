@@ -21,6 +21,7 @@ services:
     stop_grace_period: 5s
     security_opt: ["no-new-privileges:true"]
     cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
     group_add: ["${RAMFLUX_TURN_GID:?set the private TURN reader group}"]
     read_only: true
     tmpfs: [/tmp, /var/lib/coturn]
