@@ -139,7 +139,7 @@ pub(crate) async fn begin(
     account: &mut crate::bus::state::LocalBusAccountState,
     request: &LocalBusFrame,
 ) -> Result<LocalBusDispatchResult, SdkError> {
-    diagnostics::observe(None, begin_inner(account, request).await)
+    diagnostics::observe(request, None, begin_inner(account, request).await)
 }
 
 async fn begin_inner(
@@ -434,7 +434,8 @@ fn import_resume(
                 // Admission reopens the grant from the authorized message instead of retaining its key.
                 begin_with_pause(account, &request, paused).map(|_| ())
             })();
-            if result.is_err() {
+            if let Err(error) = &result {
+                diagnostics::emit(&import_id, "resume", error);
                 if bus::unix_now().is_ok_and(|now| job.dead(now)) {
                     job.invalidate();
                 }
@@ -470,6 +471,7 @@ fn resolve(
         if job.account != account_id {
             return Err(Refusal::new(CODE_NOT_OWNER).into());
         }
+        tracing::debug!(import_id = %binding.import_id, "attachment import handle reused");
         return Ok(Resolved::Live(job, binding.import_id));
     }
     let record = import_journal::load_record(client.account_db()?, &binding.import_id)?
@@ -674,6 +676,10 @@ struct Task {
 impl Task {
     fn run(self) {
         let Self { job, source, plane, ledger, done, dispatch } = self;
+        let import_id = ledger.record.borrow().import_id.clone();
+        tracing::dispatcher::with_default(&dispatch, || {
+            tracing::debug!(import_id, "attachment import worker started");
+        });
         let result = stream(&job, &source, plane.as_deref(), &ledger);
         match result.and_then(|()| ledger.settle(ImportPhase::Ready, None)) {
             Ok(()) => job.ready.store(true, Ordering::Release),
@@ -688,7 +694,7 @@ impl Task {
                     let _ = ledger.settle(ImportPhase::Failed, Some(code));
                 }
                 tracing::dispatcher::with_default(&dispatch, || {
-                    diagnostics::worker_refused(&job, &SdkError::from(refusal));
+                    diagnostics::worker_refused(&import_id, &job, &SdkError::from(refusal));
                 });
                 // A poll cannot observe the stored failure before its diagnostic is emitted.
                 fail(&job, code);
@@ -932,7 +938,7 @@ fn read_sync(
         return Err(Refusal::new(CODE_STREAM_OFFSET).into());
     }
     let account = request_account_id(request)?;
-    let job = lookup(&body.import_id, account)?;
+    let job = lookup_read(client, &body.import_id, account)?;
     if body.generation != job.generation {
         return Err(Refusal::new(CODE_STALE_GENERATION).into());
     }
@@ -952,7 +958,7 @@ fn read_sync(
         read_authenticated(&job, body.offset, take)?
     };
     live(client, &job)?;
-    lookup(&body.import_id, account)?;
+    lookup_read(client, &body.import_id, account)?;
     if let Some(code) = failed_code(&job) {
         return Err(Refusal::new(code).into());
     }
@@ -971,6 +977,7 @@ pub(crate) async fn read(
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let job = diagnostics::job(request);
     diagnostics::observe(
+        request,
         job.as_deref(),
         async {
             if let Some(job) = &job {
@@ -1029,6 +1036,7 @@ pub(crate) async fn status(
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let job = diagnostics::job(request);
     diagnostics::observe(
+        request,
         job.as_deref(),
         async {
             if let Some(job) = &job {
@@ -1045,7 +1053,7 @@ fn status_sync(
     request: &LocalBusFrame,
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let body: IdBody = serde_json::from_value(request.body.clone())?;
-    let job = lookup(&body.import_id, request_account_id(request)?)?;
+    let job = lookup_read(client, &body.import_id, request_account_id(request)?)?;
     gate(client, &job)?;
     if let Some(code) = failed_code(&job) {
         return Err(Refusal::new(code).into());
@@ -1068,7 +1076,7 @@ pub(crate) async fn finish(
     request: &LocalBusFrame,
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let job = diagnostics::job(request);
-    diagnostics::observe(job.as_deref(), finish_inner(account, request).await)
+    diagnostics::observe(request, job.as_deref(), finish_inner(account, request).await)
 }
 
 async fn finish_inner(
@@ -1101,7 +1109,7 @@ pub(crate) fn cancel(
     request: &LocalBusFrame,
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let job = diagnostics::job(request);
-    diagnostics::observe(job.as_deref(), cancel_inner(account, request))
+    diagnostics::observe(request, job.as_deref(), cancel_inner(account, request))
 }
 
 fn cancel_inner(
@@ -1191,11 +1199,11 @@ pub(crate) fn read_import(
     let result = match request.method.as_str() {
         "attachment.import.status" => {
             let job = diagnostics::job(request);
-            diagnostics::observe(job.as_deref(), status_sync(client, request))
+            diagnostics::observe(request, job.as_deref(), status_sync(client, request))
         }
         "attachment.import.read" => {
             let job = diagnostics::job(request);
-            diagnostics::observe(job.as_deref(), read_sync(client, request))
+            diagnostics::observe(request, job.as_deref(), read_sync(client, request))
         }
         "attachment.import.export" => export(client, request, alive),
         _ => return Err(SdkError::LocalBus("unsupported import read".to_owned())),
@@ -1226,6 +1234,12 @@ fn reap(now: u64) {
         table.iter().filter(|(_, job)| job.dead(now)).map(|(id, _)| id.clone()).collect();
     for id in dead {
         if let Some(job) = table.remove(&id) {
+            tracing::debug!(
+                import_id = %id,
+                cancelled = job.cancelled.load(Ordering::Acquire),
+                finished = job.finished.load(Ordering::Acquire),
+                "attachment import handle reaped"
+            );
             job.invalidate();
         }
     }
@@ -1355,6 +1369,28 @@ fn lookup(import_id: &str, account: &str) -> Result<Arc<Job>, Refusal> {
         return Err(Refusal::new(CODE_NOT_OWNER));
     }
     Ok(job)
+}
+
+/// A reaped handle still obeys its account's durable message fence. The record never grants
+/// access to bytes: an unfenced import without a live handle keeps `not_grantee`.
+fn lookup_read(
+    client: &crate::RamfluxClient,
+    import_id: &str,
+    account: &str,
+) -> Result<Arc<Job>, SdkError> {
+    let missing = match lookup(import_id, account) {
+        Ok(job) => return Ok(job),
+        Err(refusal) if refusal.code == CODE_NOT_GRANTEE => refusal,
+        Err(refusal) => return Err(refusal.into()),
+    };
+    let db = client.account_db()?;
+    if db.local_account_id == account
+        && let Some(record) = import_journal::load_record(db, import_id)?
+        && record.import_id == import_id
+    {
+        super::retire::barrier_db(db, &record.message_id)?;
+    }
+    Err(missing.into())
 }
 
 fn normalize(body: &mut BeginBody) -> Result<Option<GroupScope>, SdkError> {

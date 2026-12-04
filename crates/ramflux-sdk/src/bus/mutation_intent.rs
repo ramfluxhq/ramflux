@@ -91,7 +91,7 @@ impl<'a> MutationIntent<'a> {
     /// Only explicitly receipt-backed commands resume a matched operation. The live guard
     /// still serializes each key; their durable SDK state reconciles effects before resubmission.
     fn resumable(&self) -> bool {
-        self.resumes || self.group_receipt()
+        self.resumes || self.group_receipt() || self.method == "attachment.import.begin"
     }
     fn group_receipt(&self) -> bool {
         matches!(
@@ -105,8 +105,12 @@ impl<'a> MutationIntent<'a> {
         )
     }
     fn progressive(&self, body: &Value) -> bool {
-        matches!(self.method, "group.join" | "group.join.cancel")
-            && body.get("state").and_then(Value::as_str) == Some("pending")
+        // Import admission owns the durable binding and the volatile handle. Even a completed
+        // begin receipt must reconcile that handle, or a restart replays an unusable ID.
+        (self.method == "attachment.import.begin"
+            && body.get("object_erased").and_then(Value::as_bool) != Some(true))
+            || (matches!(self.method, "group.join" | "group.join.cancel")
+                && body.get("state").and_then(Value::as_str) == Some("pending"))
     }
 
     fn held_send_response(&self, body: &Value) -> bool {

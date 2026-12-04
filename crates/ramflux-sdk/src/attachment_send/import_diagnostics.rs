@@ -4,8 +4,8 @@
 //! One safe diagnostic for a terminal import refusal, including its worker and later polls.
 
 use super::{
-    Arc, CODE_ATTACHMENT_DELETED, CODE_EXPIRED, CODE_NOT_READY, Job, LocalBusFrame, Ordering,
-    SdkError, failed_code, lookup, request_account_id,
+    Arc, CODE_ATTACHMENT_DELETED, CODE_EXPIRED, CODE_NOT_GRANTEE, CODE_NOT_OWNER, CODE_NOT_READY,
+    Job, LocalBusFrame, Ordering, SdkError, failed_code, lookup, request_account_id,
 };
 
 pub(super) fn job(request: &LocalBusFrame) -> Option<Arc<Job>> {
@@ -14,21 +14,22 @@ pub(super) fn job(request: &LocalBusFrame) -> Option<Arc<Job>> {
     lookup(id, account).ok()
 }
 
-pub(super) fn observe<T>(job: Option<&Job>, result: Result<T, SdkError>) -> Result<T, SdkError> {
-    result.inspect_err(|error| refused(job, error))
+pub(super) fn observe<T>(
+    request: &LocalBusFrame,
+    job: Option<&Job>,
+    result: Result<T, SdkError>,
+) -> Result<T, SdkError> {
+    result.inspect_err(|error| refused(request, job, error))
 }
 
-pub(super) fn worker_refused(job: &Job, error: &SdkError) {
+pub(super) fn worker_refused(import_id: &str, job: &Job, error: &SdkError) {
     if !job.refusal_reported.swap(true, Ordering::AcqRel) {
-        crate::client::attachment_diagnostics::failed("", "attachment_import", error);
+        emit(import_id, "worker", error);
     }
 }
 
-pub(super) fn refused(job: Option<&Job>, error: &SdkError) {
-    let code = match error {
-        SdkError::LocalBusRefused { code, .. } => crate::attachment_send::refusal_for(code).code,
-        _ => crate::bus::io::local_bus_error_code(error),
-    };
+fn refused(request: &LocalBusFrame, job: Option<&Job>, error: &SdkError) {
+    let code = error_code(error);
     // Polling a pending job is normal readiness, not a terminal failure.
     if code == CODE_NOT_READY {
         return;
@@ -46,6 +47,36 @@ pub(super) fn refused(job: Option<&Job>, error: &SdkError) {
             return;
         }
     }
-    // No exception text, private selector, grant or key is passed to the diagnostic helper.
-    crate::client::attachment_diagnostics::failed("", "attachment_import", error);
+    let path = if request.method == "attachment.import.begin" {
+        "admission"
+    } else if code == CODE_NOT_OWNER {
+        "owner_mismatch"
+    } else if job.is_none() && code == CODE_NOT_GRANTEE {
+        "missing_handle"
+    } else if job.is_none() && code == CODE_ATTACHMENT_DELETED {
+        "durable_fence"
+    } else if job.is_some_and(|job| failed_code(job).is_some()) {
+        "stored_worker_failure"
+    } else {
+        "handle_gate"
+    };
+    let import_id = request.body.get("import_id").and_then(serde_json::Value::as_str).unwrap_or("");
+    emit(import_id, path, error);
+}
+
+fn error_code(error: &SdkError) -> &'static str {
+    match error {
+        SdkError::LocalBusRefused { code, .. } => crate::attachment_send::refusal_for(code).code,
+        _ => crate::bus::io::local_bus_error_code(error),
+    }
+}
+
+/// Only durable import identifiers and fixed categories; no error text, grant or key material.
+pub(super) fn emit(import_id: &str, refusal_path: &'static str, error: &SdkError) {
+    tracing::warn!(
+        import_id,
+        refusal_path,
+        error_code = error_code(error),
+        "attachment import refused"
+    );
 }
