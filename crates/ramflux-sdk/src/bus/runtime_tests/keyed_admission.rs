@@ -197,3 +197,70 @@ async fn case() -> Case {
     clock.abort();
     Ok(())
 }
+
+#[test]
+fn import_begin_reconciles_completed_receipts_before_replaying_a_missing_handle() -> Case {
+    let temp = tempfile::tempdir()?;
+    let account = crate::bus::runtime_tests::account(
+        temp.path(),
+        "import-replay",
+        None,
+        Arc::new(AtomicBool::new(false)),
+    )?;
+    let db = account.client.account_db()?;
+    let mut begin = LocalBusFrame::request(
+        "resume-import",
+        Some("import-replay".into()),
+        "attachment",
+        "attachment.import.begin",
+        json!({"message_id":"received-media","index":0,"operation_id":"resume-import"}),
+    );
+    begin.operation_id = Some("resume-import".into());
+    let intent = MutationIntent::new(&begin)?;
+    let live = intent.enter("import-replay")?;
+    assert!(
+        intent.enter("import-replay").is_err(),
+        "import reconciliation must still serialize a live frame operation key"
+    );
+    assert!(intent.reserve(db)?.is_none(), "first import admission must reserve its frame key");
+    let original = json!({"import_id":"missing-after-restart","generation":1,"state":"pending","accepted_through":0});
+    db.complete_operation("resume-import", &original)?;
+    drop(live);
+    let status = LocalBusFrame::request(
+        "status-after-restart",
+        Some("import-replay".into()),
+        "attachment",
+        "attachment.import.status",
+        json!({"import_id":"missing-after-restart"}),
+    );
+    let error = crate::attachment_send::read_import(&account.client, &status, &|| Ok(()))
+        .expect_err("a durable begin receipt alone cannot recreate an in-memory import handle");
+    assert!(
+        matches!(error, SdkError::LocalBusRefused { code, .. } if code == "not_grantee"),
+        "a missing handle must retain the existing status refusal"
+    );
+    let reader = db.open_reader()?;
+    assert!(
+        intent.lookup(&reader)?.is_none(),
+        "a completed begin receipt must reach import admission to reconcile the missing handle"
+    );
+    assert!(
+        intent.reserve(db)?.is_none(),
+        "reservation must also reach import admission instead of returning the stale begin reply"
+    );
+    let mut changed = begin.clone();
+    changed.body["index"] = json!(1);
+    assert!(
+        matches!(
+            MutationIntent::new(&changed)?.lookup(db),
+            Err(SdkError::Storage(StorageError::EventIdConflict(_)))
+        ),
+        "import replay must still reject a different intent on the same frame key"
+    );
+    db.complete_operation("resume-import", &json!({"object_erased":true}))?;
+    assert!(
+        matches!(intent.lookup(db), Err(SdkError::ObjectErased)),
+        "an erasure receipt must refuse before import reconciliation"
+    );
+    Ok(())
+}

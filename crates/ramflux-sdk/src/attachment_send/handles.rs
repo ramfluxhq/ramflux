@@ -139,7 +139,7 @@ pub(crate) async fn begin(
     account: &mut crate::bus::state::LocalBusAccountState,
     request: &LocalBusFrame,
 ) -> Result<LocalBusDispatchResult, SdkError> {
-    diagnostics::observe(None, begin_inner(account, request).await)
+    diagnostics::observe(request, None, begin_inner(account, request).await)
 }
 
 async fn begin_inner(
@@ -434,7 +434,8 @@ fn import_resume(
                 // Admission reopens the grant from the authorized message instead of retaining its key.
                 begin_with_pause(account, &request, paused).map(|_| ())
             })();
-            if result.is_err() {
+            if let Err(error) = &result {
+                diagnostics::emit(&import_id, "resume", error);
                 if bus::unix_now().is_ok_and(|now| job.dead(now)) {
                     job.invalidate();
                 }
@@ -470,6 +471,7 @@ fn resolve(
         if job.account != account_id {
             return Err(Refusal::new(CODE_NOT_OWNER).into());
         }
+        tracing::debug!(import_id = %binding.import_id, "attachment import handle reused");
         return Ok(Resolved::Live(job, binding.import_id));
     }
     let record = import_journal::load_record(client.account_db()?, &binding.import_id)?
@@ -674,6 +676,10 @@ struct Task {
 impl Task {
     fn run(self) {
         let Self { job, source, plane, ledger, done, dispatch } = self;
+        let import_id = ledger.record.borrow().import_id.clone();
+        tracing::dispatcher::with_default(&dispatch, || {
+            tracing::debug!(import_id, "attachment import worker started");
+        });
         let result = stream(&job, &source, plane.as_deref(), &ledger);
         match result.and_then(|()| ledger.settle(ImportPhase::Ready, None)) {
             Ok(()) => job.ready.store(true, Ordering::Release),
@@ -688,7 +694,7 @@ impl Task {
                     let _ = ledger.settle(ImportPhase::Failed, Some(code));
                 }
                 tracing::dispatcher::with_default(&dispatch, || {
-                    diagnostics::worker_refused(&job, &SdkError::from(refusal));
+                    diagnostics::worker_refused(&import_id, &job, &SdkError::from(refusal));
                 });
                 // A poll cannot observe the stored failure before its diagnostic is emitted.
                 fail(&job, code);
@@ -971,6 +977,7 @@ pub(crate) async fn read(
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let job = diagnostics::job(request);
     diagnostics::observe(
+        request,
         job.as_deref(),
         async {
             if let Some(job) = &job {
@@ -1029,6 +1036,7 @@ pub(crate) async fn status(
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let job = diagnostics::job(request);
     diagnostics::observe(
+        request,
         job.as_deref(),
         async {
             if let Some(job) = &job {
@@ -1068,7 +1076,7 @@ pub(crate) async fn finish(
     request: &LocalBusFrame,
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let job = diagnostics::job(request);
-    diagnostics::observe(job.as_deref(), finish_inner(account, request).await)
+    diagnostics::observe(request, job.as_deref(), finish_inner(account, request).await)
 }
 
 async fn finish_inner(
@@ -1101,7 +1109,7 @@ pub(crate) fn cancel(
     request: &LocalBusFrame,
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let job = diagnostics::job(request);
-    diagnostics::observe(job.as_deref(), cancel_inner(account, request))
+    diagnostics::observe(request, job.as_deref(), cancel_inner(account, request))
 }
 
 fn cancel_inner(
@@ -1191,11 +1199,11 @@ pub(crate) fn read_import(
     let result = match request.method.as_str() {
         "attachment.import.status" => {
             let job = diagnostics::job(request);
-            diagnostics::observe(job.as_deref(), status_sync(client, request))
+            diagnostics::observe(request, job.as_deref(), status_sync(client, request))
         }
         "attachment.import.read" => {
             let job = diagnostics::job(request);
-            diagnostics::observe(job.as_deref(), read_sync(client, request))
+            diagnostics::observe(request, job.as_deref(), read_sync(client, request))
         }
         "attachment.import.export" => export(client, request, alive),
         _ => return Err(SdkError::LocalBus("unsupported import read".to_owned())),
