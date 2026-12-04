@@ -33,7 +33,7 @@ impl NativePairingNetworkFixture {
     }
 }
 impl AccountSessionHarness {
-    fn fixture_client(&self) -> Result<&RamfluxClient, SdkError> {
+    fn pairing_history_client(&self) -> Result<&RamfluxClient, SdkError> {
         Ok(&self
             .runtime
             .state
@@ -47,7 +47,7 @@ impl AccountSessionHarness {
         &self,
         target: &ramflux_crypto::RootQualifiedDeviceRef,
     ) -> Result<bool, SdkError> {
-        let client = self.fixture_client()?;
+        let client = self.pairing_history_client()?;
         Ok(client.generated_history_transfer_done(target)? != Some(false)
             || client.generated_history_transfer_failure(target)?.is_some())
     }
@@ -184,7 +184,7 @@ impl AccountSessionHarness {
         expected: &str,
     ) -> Result<(), SdkError> {
         const MAX_WRITER_STEPS: usize = 4096;
-        let target = self.fixture_client()?.owned_device_identity()?;
+        let target = self.pairing_history_client()?.owned_device_identity()?;
         for pass in 0..MAX_WRITER_STEPS {
             self.diagnostic_history("target", "wait_enter", pass);
             source.diagnostic_history("source", "wait_enter", pass);
@@ -257,7 +257,7 @@ impl AccountSessionHarness {
     /// Refuses a job that does not finish within the bounded number of passes.
     pub async fn settle_pairing_history(&mut self, target: &mut Self) -> Result<(), SdkError> {
         const MAX_PASSES: usize = 256;
-        let identity = target.fixture_client()?.owned_device_identity()?;
+        let identity = target.pairing_history_client()?.owned_device_identity()?;
         for pass in 0..MAX_PASSES {
             // A pending transfer only finishes on its authenticated receiver ACK (or a
             // terminal failure). Revisit the job after that transition, not every work item.
