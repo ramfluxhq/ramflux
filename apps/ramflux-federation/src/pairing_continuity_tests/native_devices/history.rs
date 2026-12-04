@@ -68,11 +68,18 @@ pub(super) fn diagnostic_timeout() {
         );
     }
 }
-async fn timed<T>(name: &'static str, work: impl std::future::Future<Output = T>) -> T {
-    stage(name, true);
-    let value = work.await;
-    stage(name, false);
-    value
+fn timed<T>(
+    name: &'static str,
+    work: impl std::future::Future<Output = T>,
+) -> impl std::future::Future<Output = T> {
+    // Box before constructing the tracing future so it cannot inflate its caller's stack.
+    let work = Box::pin(work);
+    async move {
+        stage(name, true);
+        let value = work.await;
+        stage(name, false);
+        value
+    }
 }
 fn authority(device: &device::Device, name: &'static str) {
     if !diagnostic_enabled() {
