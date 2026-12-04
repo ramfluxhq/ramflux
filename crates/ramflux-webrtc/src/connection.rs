@@ -3,6 +3,7 @@
 
 //! One voice peer connection: offer/answer, sealed Opus, and a bounded shutdown.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -25,6 +26,17 @@ const CLOSE_WAIT: Duration = Duration::from_secs(2);
 const PCM_QUEUE: usize = 32;
 /// Largest SDP this entry will accept.
 pub const MAX_SDP: usize = 64 * 1024;
+/// How long the first description waits for gathering to finish before it is produced. Local
+/// host candidates appear within 2 ms of the description in the retained r8b timing logs
+/// (`local_description` to `gather_complete`); 100 ms is fifty times that. Candidates that miss
+/// the bound are trickled as before, so the bound only trades latency for fewer controls.
+const GATHER_WAIT: Duration = Duration::from_millis(100);
+const GATHER_POLL: Duration = Duration::from_millis(2);
+/// Embedded candidates are dropped, and trickled instead, when the SDP would exceed this.
+/// The call control body budget is 16 KiB for the JSON-escaped SDP plus the envelope.
+const EMBED_SDP_MAX: usize = 8 * 1024;
+/// The longest candidate line the trickle path forwards (`factory.rs` `on_ice_candidate`).
+const CANDIDATE_MAX: usize = 512;
 
 /// Which description a caller is applying.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -91,6 +103,8 @@ struct Inner {
     send_kid: AtomicU64,
     epoch: AtomicU64,
     key_updates: watch::Sender<u64>,
+    /// Candidates already carried by the first local SDP; the trickle queue skips them.
+    embedded: Mutex<HashSet<String>>,
 }
 
 /// One encrypted Opus peer connection.
@@ -115,7 +129,7 @@ impl VoiceTransport {
         config: &TransportConfig,
     ) -> Result<(Self, SessionDescription), Error> {
         let transport = Box::pin(Self::start(material, config, Role::Offerer)).await?;
-        let description = transport.local_description(DescriptionKind::Offer).await?;
+        let description = transport.first_description(DescriptionKind::Offer).await?;
         Ok((transport, description))
     }
 
@@ -130,7 +144,7 @@ impl VoiceTransport {
     ) -> Result<(Self, SessionDescription), Error> {
         let transport = Box::pin(Self::start(material, config, Role::Answerer)).await?;
         transport.set_remote(DescriptionKind::Offer, offer).await?;
-        let description = transport.local_description(DescriptionKind::Answer).await?;
+        let description = transport.first_description(DescriptionKind::Answer).await?;
         Ok((transport, description))
     }
 
@@ -237,10 +251,17 @@ impl VoiceTransport {
     /// The candidate queue lock is poisoned.
     pub fn take_local_candidate(&self) -> Result<Option<LocalCandidate>, Error> {
         let mut queue = lock(&self.inner.candidates)?;
-        match queue.try_recv() {
-            Ok(candidate) => Ok(Some(candidate)),
-            Err(mpsc::error::TryRecvError::Empty | mpsc::error::TryRecvError::Disconnected) => {
-                Ok(None)
+        loop {
+            match queue.try_recv() {
+                Ok(candidate) => {
+                    if lock(&self.inner.embedded)?.contains(&candidate_key(&candidate.candidate)) {
+                        continue;
+                    }
+                    return Ok(Some(candidate));
+                }
+                Err(mpsc::error::TryRecvError::Empty | mpsc::error::TryRecvError::Disconnected) => {
+                    return Ok(None);
+                }
             }
         }
     }
@@ -478,6 +499,7 @@ impl VoiceTransport {
                 rtp_received: AtomicU64::new(0),
                 muted: AtomicBool::new(false),
                 mute_reset: AtomicBool::new(true),
+                embedded: Mutex::new(HashSet::new()),
             }),
         })
     }
@@ -493,6 +515,38 @@ impl VoiceTransport {
                 rtp_received: self.inner.rtp_received.load(Ordering::Relaxed),
             },
         )
+    }
+
+    /// The first description of this peer connection. After a bounded wait for gathering, the
+    /// candidates already gathered travel inside the SDP; later ones are trickled.
+    async fn first_description(&self, kind: DescriptionKind) -> Result<SessionDescription, Error> {
+        let created = match kind {
+            DescriptionKind::Offer => self.inner.peer.create_offer(None).await?,
+            DescriptionKind::Answer => self.inner.peer.create_answer(None).await?,
+        };
+        self.inner.peer.set_local_description(created).await?;
+        self.inner.stats.startup.record(crate::StartupStage::LocalDescription);
+        let waited = self.wait_gathered().await;
+        let Some(description) = self.inner.peer.local_description().await else {
+            return Err(Error::rejected("local description is missing"));
+        };
+        let embedded = embed_gathered(&description.sdp);
+        let count = embedded.keys.len();
+        lock(&self.inner.embedded)?.clone_from(&embedded.keys);
+        tracing::info!(target: "rf_diag", kind = "voice_startup", stage = "sdp_embedded", candidates = count, gather_wait_ms = waited);
+        Ok(SessionDescription { sdp_type: description.sdp_type.to_string(), sdp: embedded.sdp })
+    }
+
+    /// Waits until gathering completes or [`GATHER_WAIT`] passes. Returns the milliseconds waited.
+    async fn wait_gathered(&self) -> u64 {
+        let began = std::time::Instant::now();
+        loop {
+            let done = lock(&self.inner.gathering).is_ok_and(|state| state.as_str() == "complete");
+            if done || began.elapsed() >= GATHER_WAIT {
+                return u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
+            }
+            tokio::time::sleep(GATHER_POLL).await;
+        }
     }
 
     async fn local_description(&self, kind: DescriptionKind) -> Result<SessionDescription, Error> {
@@ -590,6 +644,66 @@ fn meters_of(report: &rtc::statistics::report::RTCStatsReport) -> Meters {
     Meters { ice_rtt_ms: rtt_ms, packets_lost: lost, rtp_received: received }
 }
 
+/// The SDP to send and the candidates it carries.
+struct Embedded {
+    sdp: String,
+    keys: HashSet<String>,
+}
+
+/// Compares candidates by everything except the component, so an `a=candidate:` line of the
+/// SDP and the same candidate from the trickle queue (`candidate:` prefix) have one key.
+fn candidate_key(line: &str) -> String {
+    let body = line.strip_prefix("a=").unwrap_or(line);
+    let body = body.strip_prefix("candidate:").unwrap_or(body);
+    let mut key = String::new();
+    for (index, token) in body.split_whitespace().enumerate() {
+        if index == 1 {
+            continue;
+        }
+        if !key.is_empty() {
+            key.push(' ');
+        }
+        key.push_str(token);
+    }
+    key
+}
+
+/// Whether an `a=candidate` line is one the trickle path would also have sent: component 1 and
+/// within the trickle length cap. Everything else is dropped, never embedded.
+fn forwardable(line: &str) -> bool {
+    let body = line.strip_prefix("a=candidate:").unwrap_or(line);
+    let component_one = body.split_whitespace().nth(1) == Some("1");
+    component_one && body.len().saturating_add("candidate:".len()) <= CANDIDATE_MAX
+}
+
+/// Keeps the candidates that the trickle path would send, as standard `a=candidate` lines, and
+/// removes component-2 lines, over-long lines and `a=end-of-candidates`. When the result would
+/// exceed [`EMBED_SDP_MAX`], no candidate is embedded and every candidate trickles.
+fn embed_gathered(sdp: &str) -> Embedded {
+    let mut kept = String::with_capacity(sdp.len().min(MAX_SDP));
+    let mut bare = String::with_capacity(sdp.len().min(MAX_SDP));
+    let mut keys = HashSet::new();
+    for line in sdp.split_inclusive('\n') {
+        let text = line.trim_end();
+        if text == "a=end-of-candidates" {
+            continue;
+        }
+        if text.starts_with("a=candidate:") {
+            if forwardable(text) {
+                keys.insert(candidate_key(text));
+                kept.push_str(line);
+            }
+            continue;
+        }
+        kept.push_str(line);
+        bare.push_str(line);
+    }
+    if kept.len() > EMBED_SDP_MAX {
+        return Embedded { sdp: bare, keys: HashSet::new() };
+    }
+    Embedded { sdp: kept, keys }
+}
+
 fn expected_type(kind: DescriptionKind) -> RTCSdpType {
     match kind {
         DescriptionKind::Offer => RTCSdpType::Offer,
@@ -599,4 +713,180 @@ fn expected_type(kind: DescriptionKind) -> RTCSdpType {
 
 fn lock<T>(mutex: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, Error> {
     mutex.lock().map_err(|_| Error::Poisoned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zeroize::Zeroizing;
+
+    const HOST: &str = "candidate:1 1 udp 2130706431 10.0.0.1 40000 typ host";
+    const HOST_RTCP: &str = "candidate:1 2 udp 2130706430 10.0.0.1 40000 typ host";
+    const RELAY: &str =
+        "candidate:2 1 udp 41885439 203.0.113.9 50000 typ relay raddr 0.0.0.0 rport 0";
+    const WAIT: Duration = Duration::from_secs(10);
+
+    fn sdp_with(lines: &[&str]) -> String {
+        let mut sdp = String::from(
+            "v=0\r\no=- 1 2 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n\
+             a=ice-ufrag:abcd\r\na=ice-pwd:0123456789012345678901\r\na=ice-options:trickle\r\n",
+        );
+        for line in lines {
+            sdp.push_str(line);
+            sdp.push_str("\r\n");
+        }
+        sdp.push_str("a=fingerprint:sha-256 AA:BB\r\n");
+        sdp
+    }
+
+    fn material(leaf: u32) -> CallMaterial {
+        CallMaterial {
+            epoch: 1,
+            own_leaf: leaf,
+            base_key: Zeroizing::new([7_u8; 32]),
+            member_leaves: vec![0, 1],
+        }
+    }
+
+    fn loopback() -> TransportConfig {
+        let mut config = TransportConfig::default();
+        config.bind = vec!["127.0.0.1:0".to_owned()];
+        config
+    }
+
+    fn drain(transport: &VoiceTransport) -> usize {
+        let mut count = 0_usize;
+        while let Some(_candidate) = transport.take_local_candidate().expect("test: queue lock") {
+            count += 1;
+            assert!(count <= 64, "test: candidate queue is bounded by its channel");
+        }
+        count
+    }
+
+    #[test]
+    fn embeds_component_one_candidates_and_keeps_other_lines() {
+        let sdp = sdp_with(&[
+            &format!("a={HOST}"),
+            &format!("a={HOST_RTCP}"),
+            &format!("a={RELAY}"),
+            "a=end-of-candidates",
+        ]);
+        let embedded = embed_gathered(&sdp);
+        assert!(embedded.sdp.contains(&format!("a={HOST}\r\n")), "host candidate is embedded");
+        assert!(embedded.sdp.contains(&format!("a={RELAY}\r\n")), "relay candidate is embedded");
+        assert!(!embedded.sdp.contains(HOST_RTCP), "component 2 is never sent by trickle");
+        assert!(!embedded.sdp.contains("end-of-candidates"), "trickle never sends it either");
+        assert!(embedded.sdp.contains("a=fingerprint:sha-256 AA:BB\r\n"), "other lines survive");
+        assert_eq!(embedded.keys.len(), 2, "one key per embedded candidate");
+    }
+
+    #[test]
+    fn leaves_a_bare_sdp_unchanged() {
+        let sdp = sdp_with(&[]);
+        let embedded = embed_gathered(&sdp);
+        assert_eq!(embedded.sdp, sdp, "a peer-compatible bare SDP stays byte for byte");
+        assert!(embedded.keys.is_empty(), "nothing is suppressed from the trickle queue");
+    }
+
+    #[test]
+    fn drops_candidates_the_trickle_path_would_withhold() {
+        let long =
+            format!("a=candidate:3 1 udp 1 10.0.0.2 1 typ host {}", "x".repeat(CANDIDATE_MAX));
+        let embedded = embed_gathered(&sdp_with(&[&long, &format!("a={HOST}")]));
+        assert!(!embedded.sdp.contains("10.0.0.2"), "an over-long line is not embedded");
+        assert_eq!(embedded.keys.len(), 1, "only the forwardable candidate is registered");
+    }
+
+    #[test]
+    fn falls_back_to_trickle_when_the_sdp_would_be_too_large() {
+        let many: Vec<String> = (0..200)
+            .map(|index| {
+                format!("a=candidate:{index} 1 udp 2130706431 10.0.{index}.1 4000 typ host")
+            })
+            .collect();
+        let lines: Vec<&str> = many.iter().map(String::as_str).collect();
+        let embedded = embed_gathered(&sdp_with(&lines));
+        assert!(!embedded.sdp.contains("a=candidate:"), "no candidate is embedded");
+        assert!(embedded.keys.is_empty(), "so every candidate still trickles");
+        assert!(embedded.sdp.len() <= EMBED_SDP_MAX, "the SDP stays inside the control budget");
+    }
+
+    #[test]
+    fn sdp_line_and_trickle_string_share_a_key() {
+        assert_eq!(
+            candidate_key(&format!("a={HOST}")),
+            candidate_key(HOST),
+            "the same candidate must dedupe between SDP and trickle"
+        );
+        assert_ne!(candidate_key(HOST), candidate_key(RELAY), "different candidates differ");
+    }
+
+    #[tokio::test]
+    async fn first_sdp_carries_the_gathered_candidates_and_trickles_none_again() {
+        let started = tokio::time::timeout(WAIT, async {
+            let late = Box::pin(VoiceTransport::start(&material(0), &loopback(), Role::Offerer))
+                .await
+                .expect("test: peer builds");
+            late.local_description(DescriptionKind::Offer).await.expect("test: bare offer");
+            let (offerer, offer) =
+                VoiceTransport::offer(&material(0), &loopback()).await.expect("test: offer");
+            let (answerer, answer) = VoiceTransport::answer(&material(1), &loopback(), &offer.sdp)
+                .await
+                .expect("test: answer from an SDP with candidates");
+            (late, offerer, offer, answerer, answer)
+        })
+        .await
+        .expect("test: negotiation stays within its deadline");
+        let (late, offerer, offer, answerer, answer) = started;
+        assert!(offer.sdp.contains("a=candidate:"), "the offer carries gathered candidates");
+        assert!(answer.sdp.contains("a=candidate:"), "the answer carries gathered candidates");
+        assert_eq!(drain(&offerer), 0, "embedded offer candidates are not trickled again");
+        assert_eq!(drain(&answerer), 0, "embedded answer candidates are not trickled again");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(drain(&late) > 0, "candidates that were not embedded still trickle");
+        offerer.complete(&answer.sdp).await.expect("test: answer with candidates applies");
+        for transport in [late, offerer, answerer] {
+            transport.close().await.expect("test: close");
+        }
+    }
+
+    #[tokio::test]
+    async fn answers_a_bare_offer_and_applies_trickled_candidates() {
+        let (offerer, _) = Box::pin(async {
+            let transport =
+                Box::pin(VoiceTransport::start(&material(0), &loopback(), Role::Offerer))
+                    .await
+                    .expect("test: peer builds");
+            let description = transport
+                .local_description(DescriptionKind::Offer)
+                .await
+                .expect("test: bare offer");
+            (transport, description)
+        })
+        .await;
+        let bare = offerer
+            .inner
+            .peer
+            .local_description()
+            .await
+            .map(|description| embed_gathered(&description.sdp).sdp.replace("a=candidate:", "a=x-"))
+            .expect("test: description exists");
+        assert!(!bare.contains("a=candidate:"), "test: the offer has no candidate lines");
+        let (answerer, answer) = VoiceTransport::answer(&material(1), &loopback(), &bare)
+            .await
+            .expect("test: a bare offer is accepted");
+        offerer.complete(&answer.sdp).await.expect("test: answer applies");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut applied = 0_usize;
+        while let Some(candidate) = answerer.take_local_candidate().expect("test: queue lock") {
+            offerer
+                .add_remote_candidate(&candidate.mid, candidate.mline_index, &candidate.candidate)
+                .await
+                .expect("test: a trickled candidate applies");
+            applied += 1;
+            assert!(applied <= 64, "test: bounded by the channel");
+        }
+        offerer.close().await.expect("test: close");
+        answerer.close().await.expect("test: close");
+    }
 }
