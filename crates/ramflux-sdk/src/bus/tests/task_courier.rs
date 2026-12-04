@@ -745,98 +745,120 @@ fn assert_pass_unfinished(events: &mut mpsc::UnboundedReceiver<CourierEvent>, wh
 
 #[tokio::test]
 async fn r6_twenty_busy_actor_passes_keep_one_gateway_session_deliver_inbound_and_lock() -> Case {
-    bounded(
-        150,
-        Box::pin(
-            r6_twenty_busy_actor_passes_keep_one_gateway_session_deliver_inbound_and_lock_body(),
-        ),
+    let queued = std::time::Instant::now();
+    let _guard = tokio::time::timeout(
+        Duration::from_secs(600),
+        crate::bus::dispatch::task_transport::manifest_test_lock().lock(),
     )
     .await
-}
-
-async fn r6_twenty_busy_actor_passes_keep_one_gateway_session_deliver_inbound_and_lock_body() -> Case
-{
+    .map_err(|_| format!("manifest lock queue deadline; queue={:?} work=0s", queued.elapsed()))?;
+    let queue = queued.elapsed();
     LocalSet::new()
         .run_until(Box::pin(async {
-            let _guard = crate::bus::dispatch::task_transport::manifest_test_lock().lock().await;
-            let mut fixture = Box::pin(Fixture::new("courier-session-ownership-r6")).await?;
-            let slow = carrier(&fixture.source, "stalled", "slow-task")?;
-            let healthy = carrier(&fixture.source, "healthy", "healthy-task")?;
-            for index in 0..44 {
-                ack(&fixture.source, &format!("task/ack/stalled-{index:02}"), &slow)?;
-            }
-            for index in 0..20 {
-                forward(&fixture.source, &format!("task/forward/healthy-{index:02}"), &healthy)?;
-            }
-            let call_id = fixture.inbound().await?;
-            let conversation = fixture::direct_conversation(&fixture.source.client)?;
-            let (stalled, mut entered, _base) = stall(&fixture.source).await?;
-            let root = fixture.root.clone();
-            let gateway = fixture.gateway.clone();
-            let (mut actor, sender, stop, mut events) =
-                runtime(fixture.source, &root.join("source"));
-            if let Some(courier) = actor.courier.take() {
-                courier.stop().await;
-            }
-            let courier = TaskCourier::with_limits(Duration::from_millis(750), 4);
-            let deadline_control = courier.test_deadline_control();
-            let pass_control = courier.test_pass_control();
-            // Background delivery wakeups cannot begin the final pass during queue drain.
-            pass_control.send(21)?;
-            actor.courier = Some(courier);
-            let driver = async {
-                let _shutdown = Shutdown(stop.clone());
-                tokio::time::timeout(Duration::from_secs(10), entered.recv())
-                    .await?
-                    .ok_or("manifest never stalled")?;
-                let mut charged = 0;
-                let mut finished = 0;
-                while finished < 20 {
-                    let rows = pass(&mut events).await?;
-                    charged += rows.iter().filter(|(_, _, charged)| *charged).count();
-                    finished += 1;
-                    let (sessions, protocol_errors) = {
-                        let gateway = gateway.lock().map_err(|_|"gateway")?;
-                        (gateway.sessions.get("device-sender").copied(), gateway.protocol_errors.clone())
-                    };
-                    assert_eq!(sessions, Some(1),
-                        "gateway session reopened on pass {finished}; protocol errors: {protocol_errors:?}");
-                    // Each command executes in the live actor and signals the preparation loop.
-                    command(&sender, "identity.directory", json!({"limit":16})).await?;
-                    if finished == 2 {
-                        inbound_delivered(&sender, &call_id, &conversation).await?;
-                    }
-                }
-                assert!(charged >= 20, "courier passes did not contain stalled work");
-                lock_during_fresh_preparation(&sender, &mut events, &mut entered, &deadline_control, &pass_control).await?;
-                Ok::<_, Box<dyn std::error::Error>>(())
-            };
-            let (served, result) = tokio::join!(serving(&mut actor), driver);
-            stalled.abort();
-            let _ = stalled.await;
-            served?;
-            result?;
-            assert!(actor.state.accounts.is_empty());
-            assert!(
-                gateway
-                    .lock()
-                    .map_err(|_| "gateway")?
-                    .sent
-                    .iter()
-                    .any(|envelope| envelope.target_delivery_id == fixture.sibling.target_delivery_id),
-                "healthy forwarding did not progress during stalled courier passes"
-            );
-            assert_eq!(
-                gateway.lock().map_err(|_| "gateway")?.sessions.get("device-sender"),
-                Some(&1)
-            );
-            drop(actor);
-            drop(fixture.peer);
-            drop(fixture.sibling);
-            std::fs::remove_dir_all(root)?;
-            Ok(())
+            let setup_started = std::time::Instant::now();
+            let fixture = tokio::time::timeout(
+                Duration::from_secs(150),
+                Box::pin(Fixture::new("courier-session-ownership-r6")),
+            )
+            .await
+            .map_err(|_| format!("courier fixture setup deadline; queue={queue:?} setup={:?} work=0s", setup_started.elapsed()))??;
+            let setup = setup_started.elapsed();
+            let started = std::time::Instant::now();
+            let result = bounded(
+                150,
+                Box::pin(r6_twenty_busy_actor_passes_keep_one_gateway_session_deliver_inbound_and_lock_body(fixture)),
+            ).await;
+            let work = started.elapsed();
+            eprintln!("twenty courier passes queue={queue:?} setup={setup:?} work={work:?}");
+            result.map_err(|error| format!("{error}; queue={queue:?} setup={setup:?} work={work:?}").into())
         }))
         .await
+}
+
+async fn r6_twenty_busy_actor_passes_keep_one_gateway_session_deliver_inbound_and_lock_body(
+    mut fixture: Fixture,
+) -> Case {
+    let slow = carrier(&fixture.source, "stalled", "slow-task")?;
+    let healthy = carrier(&fixture.source, "healthy", "healthy-task")?;
+    for index in 0..44 {
+        ack(&fixture.source, &format!("task/ack/stalled-{index:02}"), &slow)?;
+    }
+    for index in 0..20 {
+        forward(&fixture.source, &format!("task/forward/healthy-{index:02}"), &healthy)?;
+    }
+    let call_id = fixture.inbound().await?;
+    let conversation = fixture::direct_conversation(&fixture.source.client)?;
+    let (stalled, mut entered, _base) = stall(&fixture.source).await?;
+    let root = fixture.root.clone();
+    let gateway = fixture.gateway.clone();
+    let (mut actor, sender, stop, mut events) = runtime(fixture.source, &root.join("source"));
+    if let Some(courier) = actor.courier.take() {
+        courier.stop().await;
+    }
+    let courier = TaskCourier::with_limits(Duration::from_millis(750), 4);
+    let deadline_control = courier.test_deadline_control();
+    let pass_control = courier.test_pass_control();
+    // Background delivery wakeups cannot begin the final pass during queue drain.
+    pass_control.send(21)?;
+    actor.courier = Some(courier);
+    let driver = async {
+        let _shutdown = Shutdown(stop.clone());
+        tokio::time::timeout(Duration::from_secs(10), entered.recv())
+            .await?
+            .ok_or("manifest never stalled")?;
+        let mut charged = 0;
+        let mut finished = 0;
+        while finished < 20 {
+            let rows = pass(&mut events).await?;
+            charged += rows.iter().filter(|(_, _, charged)| *charged).count();
+            finished += 1;
+            let (sessions, protocol_errors) = {
+                let gateway = gateway.lock().map_err(|_| "gateway")?;
+                (gateway.sessions.get("device-sender").copied(), gateway.protocol_errors.clone())
+            };
+            assert_eq!(
+                sessions,
+                Some(1),
+                "gateway session reopened on pass {finished}; protocol errors: {protocol_errors:?}"
+            );
+            // Each command executes in the live actor and signals the preparation loop.
+            command(&sender, "identity.directory", json!({"limit":16})).await?;
+            if finished == 2 {
+                inbound_delivered(&sender, &call_id, &conversation).await?;
+            }
+        }
+        assert!(charged >= 20, "courier passes did not contain stalled work");
+        lock_during_fresh_preparation(
+            &sender,
+            &mut events,
+            &mut entered,
+            &deadline_control,
+            &pass_control,
+        )
+        .await?;
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    let (served, result) = tokio::join!(serving(&mut actor), driver);
+    stalled.abort();
+    let _ = stalled.await;
+    served?;
+    result?;
+    assert!(actor.state.accounts.is_empty());
+    assert!(
+        gateway
+            .lock()
+            .map_err(|_| "gateway")?
+            .sent
+            .iter()
+            .any(|envelope| envelope.target_delivery_id == fixture.sibling.target_delivery_id),
+        "healthy forwarding did not progress during stalled courier passes"
+    );
+    assert_eq!(gateway.lock().map_err(|_| "gateway")?.sessions.get("device-sender"), Some(&1));
+    drop(actor);
+    drop(fixture.peer);
+    drop(fixture.sibling);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
 }
 
 #[tokio::test]
