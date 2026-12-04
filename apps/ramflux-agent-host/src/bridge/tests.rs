@@ -1158,3 +1158,218 @@ fn bridge_socket_path_capacity_checks_full_encoded_path_before_startup() -> Test
     }
     Ok(())
 }
+
+async fn permanently_refusing_peer(
+    listener: UnixListener,
+    refused: tokio::sync::oneshot::Sender<()>,
+    done: tokio::sync::oneshot::Sender<()>,
+    stop: tokio::sync::oneshot::Receiver<()>,
+) -> crate::Result<()> {
+    let (socket, _) = listener.accept().await.map_err(|_| Error::State)?;
+    let (reader, mut writer) = socket.into_split();
+    let mut reader = BufReader::new(reader);
+    hello(&mut reader, &mut writer).await?;
+    let deleted = read(&mut reader).await?;
+    assert_eq!(
+        deleted.method.as_deref(),
+        Some("inbound.message_deleted"),
+        "the fixture must refuse the queued erasure obligation"
+    );
+    send(
+        &mut writer,
+        json!({"jsonrpc":"2.0","id":deleted.id,
+        "error":{"code":-32602,"message":"remote text must not be retained"}}),
+    )
+    .await?;
+    refused.send(()).map_err(|()| Error::State)?;
+    let (mut input, mut control) = (false, false);
+    for _ in 0..MAX_HOST_REQUESTS {
+        let frame = read(&mut reader).await?;
+        match frame.method.as_deref() {
+            Some("inbound.message") => {
+                assert!(!input, "the following input must be delivered once");
+                let params = frame.params.as_ref().ok_or(Error::State)?;
+                assert_eq!(
+                    params.get("message_id"),
+                    Some(&json!("input")),
+                    "the delete barrier must release the following input"
+                );
+                let sender = params.get("sender").and_then(Value::as_object).ok_or(Error::State)?;
+                assert!(
+                    !sender.contains_key("extra") && !sender.contains_key("timestamp_ms"),
+                    "input Sender must not pass event metadata to a strict peer"
+                );
+                assert_eq!(
+                    params.get("timestamp_ms"),
+                    Some(&json!(42)),
+                    "input event time must stay in the envelope"
+                );
+                input = true;
+            }
+            Some("inbound.control") => control = true,
+            Some("bridge.ping") => {}
+            _ => return Err(Error::State), // A repeated delete or a new hello fails this session.
+        }
+        send(&mut writer, json!({"jsonrpc":"2.0","id":frame.id,"result":{"ok":true}})).await?;
+        if input && control {
+            done.send(()).map_err(|()| Error::State)?;
+            stop.await.map_err(|_| Error::State)?;
+            return Ok(());
+        }
+    }
+    Err(Error::Limit)
+}
+
+#[tokio::test]
+async fn refused_delete_keeps_session_delivering_input_and_other_lifecycle_once() -> TestResult {
+    tokio::time::timeout(TEST_DEADLINE, async {
+        let (dir, store) = store()?;
+        let path = dir.path().join("bridge.sock");
+        let listener = UnixListener::bind(&path)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        let config = BridgeConfig {
+            sync: None,
+            socket: path,
+            workspace_dir: dir.path().join("prx-workspace"),
+            authorization: BridgeAuthorization::Full,
+        };
+        let (refused_tx, refused_rx) = tokio::sync::oneshot::channel();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let peer = tokio::spawn(permanently_refusing_peer(listener, refused_tx, done_tx, stop_rx));
+        let mut engine = BridgeEngine::new(&config, "agent")?;
+        engine.attach_checkpoint(Arc::clone(&store), std::path::Path::new("/unused-rfd.sock"))?;
+        let sender = json!({"principal_id":"human", "device_id":"device", "kind":"human",
+            "trust":"unverified", "is_self":false, "timestamp_ms":42, "extra":"event metadata"});
+        engine.delete_message("dm", "deleted", &sender, 1).await?;
+        engine.configure_authorization(&policy())?;
+        refused_rx.await?;
+        engine.bridge_control("dm", "agent_added", 2, 2).await?;
+        engine.set_sender(sender)?;
+        engine
+            .submit(
+                EngineInput {
+                    conversation: ConversationInput {
+                        conversation_id: "dm",
+                        message_id: "input",
+                        text: "following question",
+                    },
+                    sender_display_name: "Human",
+                    chat_kind: "direct",
+                    mentioned: true,
+                },
+                2,
+            )
+            .await?;
+        done_rx.await?;
+        let saved = State::restore(&store.load()?.engine.ok_or("journal")?, "agent")?;
+        let row = saved.lifecycle.iter().find(|row| row.deletes).ok_or("delete row")?;
+        assert_eq!(
+            row.refused_code,
+            Some(-32602),
+            "permanent refusal must persist before continuing"
+        );
+        assert!(
+            !row.accepted && !row.pending(),
+            "unconfirmed erasure is terminal, never accepted or replayable"
+        );
+        engine.shutdown().await;
+        stop_tx.send(()).map_err(|()| "stop peer")?;
+        peer.await??;
+        Ok::<(), Box<dyn std::error::Error>>(())
+    })
+    .await??;
+    Ok(())
+}
+
+#[test]
+fn refused_lifecycle_survives_restore_without_becoming_an_erasure_receipt() -> TestResult {
+    let (_dir, store) = store()?;
+    let journal = Journal::new(State::new("agent"), Arc::clone(&store))?;
+    for (key, code) in [("method-refused", -32601), ("params-refused", -32602)] {
+        journal.enqueue_lifecycle(
+            "inbound.message_deleted",
+            json!({"conversation_id":"dm"}),
+            key.into(),
+            true,
+            "",
+        )?;
+        assert!(journal.refuse_lifecycle(key, code)?, "first refusal must produce one diagnostic");
+        assert!(
+            !journal.refuse_lifecycle(key, code)?,
+            "same terminal refusal must not log or mutate twice"
+        );
+        assert!(!journal.lifecycle_accepted(key)?, "refusal is not confirmation of remote erasure");
+    }
+    let saved = store.load()?.engine.ok_or("saved journal")?;
+    let restored = Journal::new(State::restore(&saved, "agent")?, store)?;
+    restored.begin_recovery()?;
+    for row in restored.snapshot()?.lifecycle {
+        assert!(
+            !row.pending() && !row.accepted,
+            "restart must preserve terminal unconfirmed obligations"
+        );
+        assert!(
+            row.refused_code.is_some(),
+            "refusal code survives peer recovery without remote text"
+        );
+    }
+    assert!(
+        !saved.to_string().contains("remote text"),
+        "only numeric refusal metadata may persist"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn transient_lifecycle_refusal_reconnects_and_replays_before_acceptance() -> TestResult {
+    tokio::time::timeout(TEST_DEADLINE, async {
+        let (dir, store) = store()?;
+        let path = dir.path().join("bridge.sock");
+        let listener = UnixListener::bind(&path)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        let config = BridgeConfig { sync: None, socket: path,
+            workspace_dir: dir.path().join("prx-workspace"), authorization: BridgeAuthorization::Full };
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let peer = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.map_err(|_| Error::State)?;
+            let (reader, mut writer) = socket.into_split();
+            let mut reader = BufReader::new(reader);
+            hello(&mut reader, &mut writer).await?;
+            let first = read(&mut reader).await?;
+            assert_eq!(first.method.as_deref(), Some("inbound.message_deleted"), "fixture must refuse a lifecycle request");
+            send(&mut writer, json!({"jsonrpc":"2.0","id":first.id,"error":{"code":-32001,"message":"temporary"}})).await?;
+            assert!(read(&mut reader).await.is_err(), "transient refusal must still disconnect");
+            drop(reader); drop(writer);
+            let (socket, _) = listener.accept().await.map_err(|_| Error::State)?;
+            let (reader, mut writer) = socket.into_split();
+            let mut reader = BufReader::new(reader);
+            hello(&mut reader, &mut writer).await?;
+            let repeated = read(&mut reader).await?;
+            assert_eq!(repeated.method.as_deref(), Some("inbound.message_deleted"), "transient lifecycle must be retried");
+            assert_eq!(repeated.params, first.params, "transient retry must retain the exact request body");
+            send(&mut writer, json!({"jsonrpc":"2.0","id":repeated.id,"result":{"erased":true}})).await?;
+            // An explicit request/response barrier ensures the receipt was processed first.
+            send(&mut writer, wire::request(&Id::String("barrier".into()), "future.extension", json!({}))).await?;
+            assert!(read(&mut reader).await?.result.is_some(), "session must continue after the erasure receipt");
+            done_tx.send(()).map_err(|()| Error::State)?;
+            stop_rx.await.map_err(|_| Error::State)?;
+            Ok::<(), Error>(())
+        });
+        let mut engine = BridgeEngine::new(&config, "agent")?;
+        engine.attach_checkpoint(Arc::clone(&store), std::path::Path::new("/unused-rfd.sock"))?;
+        let sender = json!({"principal_id":"human","device_id":"device","kind":"human"});
+        engine.delete_message("dm", "deleted", &sender, 1).await?;
+        engine.configure_authorization(&policy())?;
+        done_rx.await?;
+        let saved = State::restore(&store.load()?.engine.ok_or("journal")?, "agent")?;
+        let row = saved.lifecycle.front().ok_or("delete row")?;
+        assert!(row.accepted && row.refused_code.is_none(), "transient failure must permit a later confirmed erasure");
+        engine.shutdown().await;
+        stop_tx.send(()).map_err(|()| "stop peer")?;
+        peer.await??;
+        Ok::<(), Box<dyn std::error::Error>>(())
+    }).await??;
+    Ok(())
+}

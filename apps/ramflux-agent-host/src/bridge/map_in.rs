@@ -115,15 +115,7 @@ pub(crate) fn delete_params(
     {
         return Err(Error::EngineRejected);
     }
-    let mut sender = deleted_by.as_object().cloned().ok_or(Error::EngineRejected)?;
-    require_field(&sender, "principal_id")?;
-    require_field(&sender, "device_id")?;
-    match sender.get("kind").and_then(Value::as_str) {
-        Some("human" | "headless_ai") => {}
-        _ => return Err(Error::EngineRejected),
-    }
-    sender.entry("trust").or_insert_with(|| json!("unverified"));
-    sender.entry("is_self").or_insert_with(|| json!(false));
+    let sender = sender_body(deleted_by)?;
     Ok(json!({
         "conversation_id": conversation_id,
         "message_id": message_id,
@@ -131,6 +123,25 @@ pub(crate) fn delete_params(
         "timestamp_ms": timestamp_ms,
         "idempotency_key": idempotency_key,
     }))
+}
+
+/// Project only the contract's Sender fields; event metadata belongs to its envelope.
+pub(super) fn sender_body(value: &Value) -> Result<Value> {
+    let source = value.as_object().ok_or(Error::EngineRejected)?;
+    require_field(source, "principal_id")?;
+    require_field(source, "device_id")?;
+    if !matches!(source.get("kind").and_then(Value::as_str), Some("human" | "headless_ai")) {
+        return Err(Error::EngineRejected);
+    }
+    let mut sender = serde_json::Map::new();
+    for name in ["principal_id", "device_id", "kind", "trust", "is_self", "display_name"] {
+        if let Some(value) = source.get(name) {
+            sender.insert(name.into(), value.clone());
+        }
+    }
+    sender.entry("trust").or_insert_with(|| json!("unverified"));
+    sender.entry("is_self").or_insert_with(|| json!(false));
+    Ok(Value::Object(sender))
 }
 
 /// `inbound.control` params for one lifecycle kind.
@@ -241,6 +252,28 @@ mod tests {
         assert_eq!(params["deleted_by"]["device_id"], "device");
         assert_eq!(params["idempotency_key"], key);
         assert!(delete_params("c1", "m1", &json!({"kind":"human"}), 9, &key).is_err());
+    }
+
+    #[test]
+    fn delete_sender_excludes_event_metadata_and_unknown_fields() -> Result<()> {
+        let source = json!({"principal_id":"root", "device_id":"device", "kind":"human",
+            "trust":"verified", "is_self":true, "display_name":"Human",
+            "timestamp_ms":123, "extra":{"private":"metadata"}});
+        let params = delete_params("c1", "m1", &source, 456, "delete-key")?;
+        assert_eq!(
+            params.get("deleted_by"),
+            Some(&json!({
+                "principal_id":"root", "device_id":"device", "kind":"human",
+                "trust":"verified", "is_self":true, "display_name":"Human"
+            })),
+            "delete Sender must contain exactly the contract fields"
+        );
+        assert_eq!(
+            params.get("timestamp_ms"),
+            Some(&json!(456)),
+            "the event timestamp stays in the delete envelope"
+        );
+        Ok(())
     }
 
     #[test]

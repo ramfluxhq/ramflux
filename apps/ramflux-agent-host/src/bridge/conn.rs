@@ -327,7 +327,7 @@ async fn send_input(
         .filter(|(id, turn)| {
             !turn.accepted
                 && !state.lifecycle.iter().any(|row| {
-                    !row.accepted
+                    row.pending()
                         && row.deletes
                         && row.params["conversation_id"] == turn.conversation
                 })
@@ -371,7 +371,7 @@ async fn send_lifecycle(
     journal: &Journal,
 ) -> Result<()> {
     let next = journal.snapshot()?.lifecycle.into_iter().filter(|row| {
-        !row.accepted
+        row.pending()
             && !pending.values().any(|item| matches!(&item.kind, PendingKind::Lifecycle { key, .. } if key == &row.key))
     }).min_by_key(|row| row.ordinal);
     if let Some(row) = next {
@@ -495,6 +495,45 @@ fn validate_hello(body: &Value, authorization: BridgeAuthorization) -> Result<()
     Ok(())
 }
 
+fn error_response(journal: &Journal, kind: &PendingKind, error: wire::RpcError) -> Result<bool> {
+    // Remote text is intentionally never emitted or persisted.
+    drop(error.message);
+    if matches!(kind, PendingKind::Hello) && matches!(error.code, -32601 | -32602) {
+        return Err(Error::BridgeRefused { code: error.code });
+    }
+    if matches!(error.code, -32003 | -32004 | -32006) {
+        return Err(Error::BridgeRefused { code: error.code });
+    }
+    if let PendingKind::Lifecycle { key, deletes } = kind
+        && matches!(error.code, -32601 | -32602)
+    {
+        // A request-level permanent refusal must not restart unrelated dialogue.
+        // Persist before logging; refused deletes remain unconfirmed erasure obligations.
+        if journal.refuse_lifecycle(key, error.code)? {
+            let (method, row_kind) = if *deletes {
+                ("inbound.message_deleted", "delete")
+            } else {
+                ("inbound.control", "control")
+            };
+            eprintln!(
+                "agent bridge lifecycle refused method={method} row_kind={row_kind} error_code={}",
+                error.code
+            );
+        }
+        return Ok(false);
+    }
+    if let PendingKind::Input(turn) = kind
+        && error.code != -32001
+    {
+        reject_input(journal, turn)?;
+    }
+    if let PendingKind::Relay(key) = kind {
+        journal.settle_outbound(key, None)?;
+        return Ok(false);
+    }
+    Err(Error::EngineUnavailable)
+}
+
 async fn response(
     frame: Frame,
     writer: &mut OwnedWriteHalf,
@@ -515,24 +554,7 @@ async fn response(
         return Err(Error::EngineRejected);
     };
     if let Some(error) = frame.error {
-        // Remote text is intentionally never emitted or persisted.
-        drop(error.message);
-        if matches!(&item.kind, PendingKind::Hello) && matches!(error.code, -32601 | -32602) {
-            return Err(Error::BridgeRefused { code: error.code });
-        }
-        if matches!(error.code, -32003 | -32004 | -32006) {
-            return Err(Error::BridgeRefused { code: error.code });
-        }
-        if let PendingKind::Input(turn) = &item.kind
-            && error.code != -32001
-        {
-            reject_input(journal, turn)?;
-        }
-        if let PendingKind::Relay(key) = &item.kind {
-            journal.settle_outbound(key, None)?;
-            return Ok(false);
-        }
-        return Err(Error::EngineUnavailable);
+        return error_response(journal, &item.kind, error);
     }
     let body = frame.result.ok_or(Error::EngineRejected)?;
     match item.kind {

@@ -145,10 +145,10 @@ impl BridgeEngine {
         if facts.is_none() && input.chat_kind == "group" {
             return Err(Error::EngineRejected);
         }
-        let mut sender = self.sender.take().ok_or(Error::Unauthorized)?;
+        let source = self.sender.take().ok_or(Error::Unauthorized)?;
+        let timestamp = source.get("timestamp_ms").and_then(Value::as_u64).unwrap_or(now_ms);
+        let mut sender = map_in::sender_body(&source)?;
         let fields = sender.as_object_mut().ok_or(Error::State)?;
-        let timestamp =
-            fields.remove("timestamp_ms").and_then(|value| value.as_u64()).unwrap_or(now_ms);
         fields.insert("display_name".into(), json!(input.sender_display_name));
         let id = Self::identity(&input.conversation)?;
         let conversation = input.conversation.conversation_id;
