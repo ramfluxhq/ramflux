@@ -75,9 +75,11 @@ pub(crate) async fn pass(context: SessionContext, writer: Writer) -> Result<bool
         writer.apply(move |account| promote_requested_answer(account, &promote_id)).await?;
         let owned_id = id.clone();
         let prepared = writer.apply(move |account| prepare(account, &owned_id)).await?;
-        if prepared.is_none() {
-            continue;
-        }
+        let Some(prepared) = prepared else { continue };
+        let ringing = matches!(
+            prepared.plan.original.row.state.as_str(),
+            "outgoing_ringing" | "incoming_ringing"
+        );
         let voice_id = id.clone();
         let work = writer
             .apply(move |account| {
@@ -114,6 +116,9 @@ pub(crate) async fn pass(context: SessionContext, writer: Writer) -> Result<bool
         // Completion of the delivery attempt, including failure, always precedes release.
         let sent = Box::pin(send_controls(&context, &writer, &id)).await;
         release(&context, &writer, &id);
+        if ringing {
+            warm_ice(&context, &writer, &id).await;
+        }
         if let Err(error) = sent {
             tracing::debug!(%error,"call control delivery deferred");
         } else {
@@ -131,6 +136,27 @@ pub(crate) async fn pass(context: SessionContext, writer: Writer) -> Result<bool
         })
         .await?;
     Ok(active)
+}
+/// While a call rings, requests the account's own-node ICE servers once, after the ring's own
+/// controls were delivered, so that `ice_config` at the answer is a cache hit. Nothing is
+/// gathered, connected or sent to the peer; the entry expires as the ICE cache defines. One
+/// bounded attempt per call, awaited inside the pass: nothing keeps running after a decline,
+/// timeout or busy end.
+async fn warm_ice(context: &SessionContext, writer: &Writer, id: &str) {
+    if !super::reuse::first_warm(id) {
+        return;
+    }
+    let Ok(facts) = writer.apply(|account| crate::client::call::ice::ice_account(account)).await
+    else {
+        return;
+    };
+    tracing::info!(target: "rf_diag", kind = "voice_startup", stage = "ice_warm_start", session_id = id);
+    let warmed = tokio::time::timeout(
+        super::reuse::WARM_BUDGET,
+        crate::client::call::ice::ice_servers(context, &facts, false),
+    )
+    .await;
+    tracing::info!(target: "rf_diag", kind = "voice_startup", stage = "ice_warm_done", session_id = id, ok = warmed.is_ok());
 }
 fn refuse_ice(
     account: &mut LocalBusAccountState,
