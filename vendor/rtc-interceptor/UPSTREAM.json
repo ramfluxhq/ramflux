@@ -5,12 +5,13 @@
   "upstream": "https://github.com/webrtc-rs/rtc",
   "upstream_base": "2a732df55ca4bcf26b80914fa0f570cfaf74cfcb",
   "fork": "https://github.com/ramfluxhq/rtc",
-  "fork_commit": "1fe672c48a1f05309f3a7841350f00eeefb15c28",
+  "fork_commit": "cba50a404a8ed8b1a5bc79dc15655add15ba1d21",
   "upstream_pr": "https://github.com/webrtc-rs/rtc/pull/350",
   "source_path": "rtc-interceptor",
   "modified_source": [
     "src/jitterbuffer/receiver.rs"
   ],
   "resolution": "normalized 0.21.1 package patched to exact fork source; licenses copied from upstream",
-  "retirement": "replace fork provenance with upstream merge commit when PR350 merges; remove path patch when a compatible release includes it"
+  "retirement": "replace fork provenance with upstream merge commit when PR350 merges; remove path patch when a compatible release includes it",
+  "bounds_fix": "evicted packet deadlines are removed so deadline storage stays within the existing packet capacity"
 }
