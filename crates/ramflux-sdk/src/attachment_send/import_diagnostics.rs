@@ -53,6 +53,8 @@ fn refused(request: &LocalBusFrame, job: Option<&Job>, error: &SdkError) {
         "owner_mismatch"
     } else if job.is_none() && code == CODE_NOT_GRANTEE {
         "missing_handle"
+    } else if job.is_none() && code == CODE_ATTACHMENT_DELETED {
+        "durable_fence"
     } else if job.is_some_and(|job| failed_code(job).is_some()) {
         "stored_worker_failure"
     } else {

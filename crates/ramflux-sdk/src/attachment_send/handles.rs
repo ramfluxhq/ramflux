@@ -938,7 +938,7 @@ fn read_sync(
         return Err(Refusal::new(CODE_STREAM_OFFSET).into());
     }
     let account = request_account_id(request)?;
-    let job = lookup(&body.import_id, account)?;
+    let job = lookup_read(client, &body.import_id, account)?;
     if body.generation != job.generation {
         return Err(Refusal::new(CODE_STALE_GENERATION).into());
     }
@@ -958,7 +958,7 @@ fn read_sync(
         read_authenticated(&job, body.offset, take)?
     };
     live(client, &job)?;
-    lookup(&body.import_id, account)?;
+    lookup_read(client, &body.import_id, account)?;
     if let Some(code) = failed_code(&job) {
         return Err(Refusal::new(code).into());
     }
@@ -1053,7 +1053,7 @@ fn status_sync(
     request: &LocalBusFrame,
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let body: IdBody = serde_json::from_value(request.body.clone())?;
-    let job = lookup(&body.import_id, request_account_id(request)?)?;
+    let job = lookup_read(client, &body.import_id, request_account_id(request)?)?;
     gate(client, &job)?;
     if let Some(code) = failed_code(&job) {
         return Err(Refusal::new(code).into());
@@ -1234,6 +1234,12 @@ fn reap(now: u64) {
         table.iter().filter(|(_, job)| job.dead(now)).map(|(id, _)| id.clone()).collect();
     for id in dead {
         if let Some(job) = table.remove(&id) {
+            tracing::debug!(
+                import_id = %id,
+                cancelled = job.cancelled.load(Ordering::Acquire),
+                finished = job.finished.load(Ordering::Acquire),
+                "attachment import handle reaped"
+            );
             job.invalidate();
         }
     }
@@ -1363,6 +1369,28 @@ fn lookup(import_id: &str, account: &str) -> Result<Arc<Job>, Refusal> {
         return Err(Refusal::new(CODE_NOT_OWNER));
     }
     Ok(job)
+}
+
+/// A reaped handle still obeys its account's durable message fence. The record never grants
+/// access to bytes: an unfenced import without a live handle keeps `not_grantee`.
+fn lookup_read(
+    client: &crate::RamfluxClient,
+    import_id: &str,
+    account: &str,
+) -> Result<Arc<Job>, SdkError> {
+    let missing = match lookup(import_id, account) {
+        Ok(job) => return Ok(job),
+        Err(refusal) if refusal.code == CODE_NOT_GRANTEE => refusal,
+        Err(refusal) => return Err(refusal.into()),
+    };
+    let db = client.account_db()?;
+    if db.local_account_id == account
+        && let Some(record) = import_journal::load_record(db, import_id)?
+        && record.import_id == import_id
+    {
+        super::retire::barrier_db(db, &record.message_id)?;
+    }
+    Err(missing.into())
 }
 
 fn normalize(body: &mut BeginBody) -> Result<Option<GroupScope>, SdkError> {

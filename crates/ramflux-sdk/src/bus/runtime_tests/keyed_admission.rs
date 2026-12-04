@@ -264,3 +264,72 @@ fn import_begin_reconciles_completed_receipts_before_replaying_a_missing_handle(
     );
     Ok(())
 }
+
+#[test]
+fn missing_import_reads_obey_only_the_callers_durable_message_fence() -> Case {
+    use crate::attachment_send::import_journal::{self, ImportPhase, ImportRecord};
+
+    let temp = tempfile::tempdir()?;
+    let account = crate::bus::runtime_tests::account(
+        temp.path(),
+        "durable-import-fence",
+        None,
+        Arc::new(AtomicBool::new(false)),
+    )?;
+    let db = account.client.account_db()?;
+    let record = ImportRecord {
+        import_id: "reaped-import-fence".into(),
+        generation: 1,
+        message_id: "deleted-import-message".into(),
+        index: 0,
+        operation_id: "durable-import-fence".into(),
+        plaintext_length: 1,
+        expires_at: u64::MAX,
+        phase: ImportPhase::Ready,
+        revision: 1,
+        verified: vec![true],
+        failure: None,
+    };
+    import_journal::save_record(db, &record)?;
+    let frames = ["attachment.import.read", "attachment.import.status"].map(|method| {
+        LocalBusFrame::request(
+            "durable-import-fence",
+            Some(db.local_account_id.clone()),
+            "attachment",
+            method,
+            json!({"import_id":record.import_id,"generation":1,"offset":0,"max_bytes":1}),
+        )
+    });
+    let read = |request: &LocalBusFrame| {
+        crate::attachment_send::read_import(&account.client, request, &|| Ok(()))
+    };
+    for request in &frames {
+        let error = read(request).expect_err("a journal record cannot replace a live handle");
+        assert!(
+            matches!(error, SdkError::LocalBusRefused { code, .. } if code == "not_grantee"),
+            "an unfenced record must not grant bytes or a status handle"
+        );
+    }
+    db.persist_client_record("attachment-tombstone", &record.message_id, &json!({"revoked_at":1}))?;
+    for mut request in frames {
+        let error = read(&request).expect_err("the durable deletion fence must refuse a cold read");
+        assert!(
+            matches!(error, SdkError::LocalBusRefused { code, .. } if code == "attachment_deleted"),
+            "reaping or restarting must not erase a known import's deletion outcome"
+        );
+        request.account_id = Some("another-account".into());
+        let error = read(&request).expect_err("another account cannot use the import record");
+        assert!(
+            matches!(error, SdkError::LocalBusRefused { code, .. } if code == "not_grantee"),
+            "a foreign account must not observe the local import's durable fence"
+        );
+        request.account_id = Some(db.local_account_id.clone());
+        request.body["import_id"] = json!("never-admitted-import");
+        let error = read(&request).expect_err("a deletion elsewhere cannot grant an import record");
+        assert!(
+            matches!(error, SdkError::LocalBusRefused { code, .. } if code == "not_grantee"),
+            "an unknown import must retain not_grantee after another message was deleted"
+        );
+    }
+    Ok(())
+}
