@@ -950,6 +950,15 @@
       "bridge_allowed": true,
       "capability": "call",
       "key_export": false,
+      "name": "call.media.set_video",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "call",
+      "key_export": false,
       "name": "call.media.status",
       "secret_input": true,
       "secret_output": true,
