@@ -181,6 +181,9 @@ pub(in crate::bus) async fn send_account(
         principal: &principal,
         account_id,
     };
+    let Some(targets) = prepared_targets(account, request, &intent, &sending).await? else {
+        return Ok(held_delivery(&message_id, &intent.conversation_id, "awaiting_device_add"));
+    };
     let content = send_content(account, &intent, &sending).await?;
     if !intent.prepares.is_empty() {
         let pin = crate::attachment_send::authority(&account.client)?;
@@ -198,7 +201,7 @@ pub(in crate::bus) async fn send_account(
             message: &message_id,
             principal: &principal,
             sender: &sender,
-            thread: &thread,
+            targets: &targets,
             content: &content,
         },
     ))
@@ -219,6 +222,9 @@ fn finish_delivery(
         (sending.operation, sending.message_id, sending.account_id);
     let submitted =
         deliveries.iter().all(|delivery| delivery.get("state") == Some(&json!("submitted")));
+    let pending =
+        deliveries.iter().any(|delivery| delivery.get("state") == Some(&json!("pending")));
+    let failed = deliveries.iter().any(|delivery| delivery.get("state") == Some(&json!("failed")));
     let event_id =
         deliveries.iter().find_map(|delivery| delivery.get("message_id").and_then(Value::as_str));
     if deliveries
@@ -250,7 +256,12 @@ fn finish_delivery(
         Ok::<_, SdkError>(())
     })?;
     let mut body = json!({"message_id":event_id,"client_message_id":message_id,"conversation_id":intent.conversation_id,
-        "delivery_state":if submitted {"submitted"} else {"failed"},"deliveries":deliveries});
+        "delivery_state":if submitted {"submitted"} else if pending && !failed {"pending"} else {"failed"},"deliveries":deliveries});
+    if pending {
+        body.as_object_mut()
+            .ok_or(SdkError::ReplayMismatch)?
+            .insert("reason".into(), json!("awaiting_device_add"));
+    }
     if !intent.prepares.is_empty() {
         let mut progress = vec!["accepted", "reserved", "sealed", "uploaded", "granted"];
         if submitted {
@@ -258,7 +269,9 @@ fn finish_delivery(
         }
         body["progress"] = json!(progress);
     }
-    send_reconcile::complete(client, operation, &body)?;
+    if !pending {
+        send_reconcile::complete(client, operation, &body)?;
+    }
     Ok(local_bus_ok(body))
 }
 
@@ -349,16 +362,45 @@ struct DirectSend<'a> {
     message: &'a str,
     principal: &'a str,
     sender: &'a str,
-    thread: &'a Value,
+    targets: &'a DirectTargets,
     content: &'a ramflux_protocol::message::Content,
 }
 
-async fn send_direct(
+struct DirectTargets {
+    root: String,
+    devices: Vec<crate::prekey::SdkDeviceManifestEntry>,
+    missing: std::collections::BTreeSet<String>,
+}
+
+/// Keep the whole intent queued only until its durable short Add deadline.
+async fn prepared_targets(
     account: &mut LocalBusAccountState,
+    request: &LocalBusFrame,
     intent: &Intent,
-    send: &DirectSend<'_>,
-) -> Result<Vec<Value>, SdkError> {
-    let (peer, root) = peer_root(account, send.thread, send.principal)?;
+    sending: &Sending<'_>,
+) -> Result<Option<DirectTargets>, SdkError> {
+    let targets =
+        direct_targets(account, sending.thread, sending.principal, &intent.conversation_id).await?;
+    if !targets.missing.is_empty()
+        && super::conversation_pending::wait_for_device_add(
+            &account.client,
+            request,
+            sending.message_id,
+            &intent.conversation_id,
+        )?
+    {
+        return Ok(None);
+    }
+    Ok(Some(targets))
+}
+
+async fn direct_targets(
+    account: &mut LocalBusAccountState,
+    thread: &Value,
+    principal: &str,
+    conversation: &str,
+) -> Result<DirectTargets, SdkError> {
+    let (peer, root) = peer_root(account, thread, principal)?;
     let engine = account.session_client().await?;
     let manifest = account
         .client
@@ -372,23 +414,51 @@ async fn send_direct(
             "direct_peer_manifest_mismatch",
         ));
     }
+    let members = dm_group_members(&account.client, conversation, &root)?.unwrap_or_default();
+    let missing = manifest
+        .devices
+        .iter()
+        .filter(|device| {
+            !members.iter().any(|member| {
+                !member.revoked
+                    && member.root_commitment.as_deref() == Some(root.as_str())
+                    && member.device_id.as_deref() == Some(device.device_id.as_str())
+            })
+        })
+        .map(|device| device.device_id.clone())
+        .collect();
+    Ok(DirectTargets { root, devices: manifest.devices, missing })
+}
+
+async fn send_direct(
+    account: &mut LocalBusAccountState,
+    intent: &Intent,
+    send: &DirectSend<'_>,
+) -> Result<Vec<Value>, SdkError> {
+    // Use exactly the roster checked before authoring; a later publication cannot introduce
+    // an unchecked target into this fan-out.
+    let root = &send.targets.root;
     let mut deliveries = Vec::new();
-    let targets = manifest
+    let targets = send
+        .targets
         .devices
         .iter()
         .map(|device| (Some(root.clone()), device.device_id.clone()))
         .collect::<Vec<_>>();
     send_reconcile::plan(&account.client, &targets)?;
-    for device in manifest.devices {
-        if let Some(id) =
-            send_reconcile::submitted(&account.client, Some(&root), &device.device_id)?
+    for device in &send.targets.devices {
+        if send.targets.missing.contains(&device.device_id) {
+            deliveries.push(json!({"target":device.device_id,"state":"pending","error_code":"NetworkingPending"}));
+            continue;
+        }
+        if let Some(id) = send_reconcile::submitted(&account.client, Some(root), &device.device_id)?
         {
             deliveries.push(json!({"target":device.device_id,"state":"submitted","message_id":id}));
             continue;
         }
         let envelope = ramflux_crypto::blake3_256_base64url(
             "ramflux.conversation.envelope.v1",
-            &ramflux_protocol::canonical_json_bytes(&(send.message, &root, &device.device_id))?,
+            &ramflux_protocol::canonical_json_bytes(&(send.message, root, &device.device_id))?,
         );
         let body: LocalBusMessageSubmitRequest = serde_json::from_value(json!({
             "conversation_id":intent.conversation_id,"message_id":send.message,"envelope_id":envelope,
@@ -400,7 +470,7 @@ async fn send_direct(
         let outcome = Box::pin(super::message::submit_conversation_message(account, body)).await;
         deliveries.push(delivery(&device.device_id, outcome));
     }
-    hand_off_to_group_siblings(account, intent, send, &root, &deliveries).await?;
+    hand_off_to_group_siblings(account, intent, send, root, &deliveries).await?;
     Ok(deliveries)
 }
 

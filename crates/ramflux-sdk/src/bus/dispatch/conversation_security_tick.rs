@@ -158,17 +158,17 @@ async fn tick_scope(
 
 fn add_role(add: &DeviceAdd) -> Result<DeviceAdder, SdkError> {
     match add.role.as_str() {
-        "approver" => Ok(DeviceAdder::Approver),
+        "approver" => Ok(DeviceAdder::PairingPrimary),
         "sibling" => Ok(DeviceAdder::OwnSibling),
         "peer" => Ok(DeviceAdder::PeerDevice),
         _ => Err(SdkError::InboundRejected("invalid MLS device Add role".into())),
     }
 }
 
-/// Who adds in the own-device group: a sibling uses the approver's short, jittered delay.
+/// A self-group sibling keeps the short jittered fallback; only the primary is immediate.
 fn self_group_adder(role: DeviceAdder) -> DeviceAdder {
     match role {
-        DeviceAdder::OwnSibling => DeviceAdder::Approver,
+        DeviceAdder::OwnSibling => DeviceAdder::OwnGroupSibling,
         other => other,
     }
 }

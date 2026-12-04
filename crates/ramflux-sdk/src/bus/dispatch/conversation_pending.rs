@@ -10,6 +10,15 @@ const PREFIX: &str = "conversation-intent/send/";
 const CURSOR: &str = "conversation-pending-cursor";
 const MAX_BODY: usize = 1 << 20;
 const BATCH: usize = 4;
+/// A published device must not hold delivery to the person's current devices indefinitely.
+pub(super) const DEVICE_ADD_HOLD_SECS: i64 = 10;
+const DEVICE_ADD_PREFIX: &str = "conversation-intent/device-add/";
+
+#[derive(Deserialize, Serialize)]
+struct DeviceAddWait {
+    until: i64,
+    expires_at: i64,
+}
 
 #[derive(Deserialize, Serialize, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
 struct Pending {
@@ -28,6 +37,40 @@ struct Cursor {
 
 fn key(operation: &str) -> String {
     send_journal::key(operation).replace("conversation-send/", PREFIX)
+}
+
+pub(super) fn device_add_key(operation: &str) -> String {
+    send_journal::key(operation).replace("conversation-send/", DEVICE_ADD_PREFIX)
+}
+
+/// Queue the original intent and retain its first Add deadline across retries and restarts.
+pub(super) fn wait_for_device_add(
+    client: &RamfluxClient,
+    request: &LocalBusFrame,
+    message: &str,
+    conversation: &str,
+) -> Result<bool, SdkError> {
+    queue(client, request, message, conversation)?;
+    let operation = request.operation_id.as_deref().ok_or(SdkError::ReplayMismatch)?;
+    let db = client.account_db()?;
+    let now = now_unix_timestamp();
+    db.write_transaction(|| {
+        let key = device_add_key(operation);
+        if let Some(wait) = db.load_actor_state::<DeviceAddWait>(&key)? {
+            return Ok(now < wait.until);
+        }
+        super::conversation_journal::capacity(client, "conversation-intent/")?;
+        let pending = db
+            .load_actor_state::<Pending>(&self::key(operation))?
+            .ok_or(SdkError::ReplayMismatch)?;
+        let until = now.saturating_add(DEVICE_ADD_HOLD_SECS).min(pending.expires_at);
+        db.persist_message_actor_state(
+            message,
+            &key,
+            &DeviceAddWait { until, expires_at: pending.expires_at },
+        )?;
+        Ok(now < until)
+    })
 }
 
 pub(super) fn queue(
@@ -96,6 +139,7 @@ pub(super) fn complete(
 ) -> Result<(), SdkError> {
     client.account_db()?.write_transaction(|| {
         client.account_db()?.remove_actor_state(&key(operation))?;
+        client.account_db()?.remove_actor_state(&device_add_key(operation))?;
         super::conversation_security::complete_pending_send(client, conversation, operation)
     })
 }
