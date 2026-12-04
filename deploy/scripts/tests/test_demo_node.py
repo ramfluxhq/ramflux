@@ -134,6 +134,81 @@ class DemoNodeTests(unittest.TestCase):
             success = with_record or not enabled
         return self.run_script("up", success=success)
 
+    def enable_external_username(self):
+        import base64
+        # Use the already provisioned node's public CA as the rehearsal centre root.
+        ca = self.root / "directory-ca.pem"
+        ca.write_bytes((self.state / "certs/ca.pem").read_bytes())
+        record = self.root / "username-node-record.json"
+        record.write_text('{"signed-record":"fixture"}\n')
+        with self.env_file.open("a") as output:
+            output.write(f"RAMFLUX_CUSTODY_NODE_RECORD_FILE={record}\n"
+                         "RAMFLUX_CUSTODY_NODE_PUBLIC_KEY=test-custody-public\n"
+                         "RAMFLUX_CUSTODY_PROXY_SIGNING_SEED=test-proxy-seed\n"
+                         "DEMO_USERNAME_EXTERNAL_CENTER=1\n"
+                         "DEMO_USERNAME_CENTER_URL=https://directory.example.org:59484\n"
+                         "DEMO_USERNAME_CENTER_ID=directory.example.org\n"
+                         "DEMO_USERNAME_CENTER_PUBLIC_KEY=" + base64.urlsafe_b64encode(bytes(range(32))).decode().rstrip("=") + "\n"
+                         "DEMO_USERNAME_CENTER_TLS_SERVER_NAME=directory.example.org\n"
+                         "DEMO_USERNAME_TRUST_GENERATION=1\n"
+                         f"DEMO_USERNAME_CENTER_CA_FILE={ca}\n")
+        return ca
+
+    def test_external_username_enable_upgrade_rollback_recover_and_down(self):
+        self.enable_prebuilt_images()
+        self.run_script("up")
+        ca = self.enable_external_username()
+        self.run_script("up")
+        external = json.loads((self.state / "demo-override.json").read_text())
+        self.assertFalse(any(name.startswith("ramflux-username-") for name in external["services"]))
+        self.assertIn("username-home", external["volumes"])
+        self.assertEqual(external["services"]["ramflux-federation"]["environment"]["RAMFLUX_USERNAME_ROLE"], "home")
+        original_ca = (self.state / "username-center-ca.pem").read_bytes()
+        self.assertEqual(original_ca, ca.read_bytes())
+        self.run_script("status")
+        with self.env_file.open("a") as output:
+            output.write("DEMO_VERSION=demo-v2\n")
+        self.run_script("upgrade")
+        self.assertEqual((self.state / "username-center-ca.pem").read_bytes(), original_ca)
+        ca.unlink()
+        self.run_script("rollback")
+        self.assertEqual((self.state / "username-center-ca.pem").read_bytes(), original_ca)
+        ca.write_bytes(original_ca)
+        self.control.write_text(json.dumps({"fail_up_versions": ["demo-v2"]}))
+        self.run_script("upgrade", success=False)
+        ca.unlink()
+        self.control.write_text("{}")
+        self.run_script("recover")
+        with self.env_file.open("a") as output:
+            output.write("DEMO_VERSION=demo-test\n")
+        self.run_script("status")
+        self.run_script("down")
+        self.assertEqual((self.state / "username-center-ca.pem").read_bytes(), original_ca)
+
+    def test_external_username_refuses_missing_ca_and_self_hosted_switch_before_changes(self):
+        self.enable_prebuilt_images()
+        self.run_script("up")
+        ca = self.enable_external_username()
+        original = (self.state / "owner.json").read_bytes()
+        ca.unlink()
+        self.assertIn("DEMO_USERNAME_CENTER_CA_FILE", self.run_script("up", success=False).stderr)
+        self.assertEqual((self.state / "owner.json").read_bytes(), original)
+        ca.write_bytes((self.state / "certs/ca.pem").read_bytes())
+        with self.env_file.open("a") as output:
+            output.write("DEMO_USERNAME_DIRECTORY=1\n")
+        self.assertIn("mutually exclusive", self.run_script("up", success=False).stderr)
+        self.assertEqual((self.state / "owner.json").read_bytes(), original)
+        # Frozen self-hosted ownership refuses a form switch, leaving all state untouched.
+        owner = json.loads(original)
+        owner["settings"].update(DEMO_USERNAME_DIRECTORY="1", DEMO_USERNAME_CENTER_PORT="59484",
+                                 DEMO_USERNAME_HOME_PORT="59485")
+        (self.state / "owner.json").write_text(json.dumps(owner))
+        with self.env_file.open("a") as output:
+            output.write("DEMO_USERNAME_DIRECTORY=0\n")
+        self.assertIn("demo settings changed", self.run_script("up", success=False).stderr)
+        self.assertEqual(json.loads((self.state / "owner.json").read_text()), owner)
+        self.assertFalse((self.state / "transaction.pending").exists())
+
     def test_pairing_is_off_by_default_in_generated_override(self):
         self.pairing_override(False)
         text = (self.state / "demo-override.json").read_text()

@@ -186,6 +186,70 @@ Federation header, body, timeout and connection limits are validated before ever
 local command. An invalid value therefore also blocks `status`, `logs`, `down` and
 `down --purge`; correct the operator env before retrying the maintenance command.
 
+### Optional username directory
+
+The self-hosted form remains `DEMO_USERNAME_DIRECTORY=1`: it runs a centre and
+protected witness alongside the node's home. The witness registers this node
+only and refreshes that list hourly. It publishes centre TCP/UDP 59484 and home
+TCP 59485 by default (`DEMO_USERNAME_CENTER_PORT`, `DEMO_USERNAME_HOME_PORT`).
+
+To join a separately operated centre instead, put these values from its trusted
+operator in the node's private env file (the example values are placeholders):
+
+```sh
+DEMO_USERNAME_EXTERNAL_CENTER=1
+DEMO_USERNAME_CENTER_URL=https://directory.example.org:59484
+DEMO_USERNAME_CENTER_ID=directory.example.org
+DEMO_USERNAME_CENTER_PUBLIC_KEY=<canonical-unpadded-base64url-32-byte-public-key>
+DEMO_USERNAME_CENTER_TLS_SERVER_NAME=directory.example.org
+DEMO_USERNAME_TRUST_GENERATION=1
+DEMO_USERNAME_CENTER_CA_FILE=/etc/ramflux/directory-ca.pem
+# Optional, default 59485:
+DEMO_USERNAME_HOME_PORT=59485
+```
+
+Replace the public-key placeholder before sourcing this file. Both forms require
+a canonical lowercase DNS `DEMO_NODE_ID` and the existing custody provisioning
+inputs. Selecting both forms refuses startup. External inputs are mandatory:
+the HTTPS origin needs an explicit canonical port, the id and TLS name must be
+canonical DNS, the key must decode to 32 bytes, and generation must be a positive
+safe integer. The CA must be readable nonempty PEM, at most 16384 bytes. Startup
+copies it into state as `username-center-ca.pem`; snapshots include that file.
+Only router/federation receive home settings; no centre, witness or init
+container is created. The home volume is provisioned once; a missing database
+in an already provisioned volume refuses startup rather than reconstructing it.
+
+Give the centre operator the node's public signing key from `identity.env` over
+a trusted channel. On the centre, use the registration procedure in
+[the central deployment guide](central/README.md): the witness's
+`RAMFLUX_USERNAME_REGISTERED_NODES_FILE` contains
+`{"v":1,"generated_at":<current-Unix-seconds>,"nodes":[{"node_key":"<node-public-key>","state":"active"}]}`.
+Preserve other entries and publish with tmp+rename. Refresh before 86400 seconds;
+the witness reloads every five seconds. Entries contain only `node_key` and
+`state` (`active` or `suspended`), with no node id, origin or generation fields.
+
+Home reports go outbound over mTLS TCP to the centre's supplied port. There is
+no centre/witness callback. A resolving home fetches the target home's profile:
+allow inbound TCP `DEMO_USERNAME_HOME_PORT` from resolving nodes and permit DNS.
+The node automatically signs and reports its home URL
+`https://DEMO_HOST:DEMO_USERNAME_HOME_PORT`, TLS name `ramflux-federation`, public
+node identity and its own mesh CA (`certs/federation/ca.pem`). These do not need
+manual installation at the centre. For private-address home destinations, the
+resolving home's `RAMFLUX_USERNAME_PRIVATE_PEERS_FILE` must explicitly allow the
+exact `{node,public_key,origin}` triple; it does not configure centre trust and
+is forbidden on centre/witness roles. The demo tool pins its own home only.
+
+Use `up`, `status`, `upgrade`, `rollback`, `recover` and `down` with the same env
+file. `up` can enable either form on a running stock node without changing its
+ordinary settings. An existing self-hosted selection cannot switch to external
+in place: it is refused before changing state or stopping containers. Other
+username settings are frozen too. Upgrades change only `DEMO_VERSION`; rollback
+and recovery require the target snapshot's username selection and restore its
+CA bytes. If enabling external failed and the last good snapshot was stock,
+remove the new username lines before `recover`; then re-enable with `up`.
+Keep the operator CA source available for subsequent `up`/`upgrade`; maintenance
+uses the saved copy and does not require the source file. TURN is independent.
+
 ### Optional TURN call relay
 
 For calls across NATs, prepare coturn configuration and TLS files using

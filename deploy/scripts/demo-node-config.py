@@ -21,7 +21,7 @@ SNAPSHOT_ROOT_FILES = (
     "compose.yml", "compose.voice.yml", "compose.admin.yml", "compose.router-admin.yml", "compose.turn.yml", "runtime.env",
     "owner.json", "owner.token", "demo-override.json", "deploy-tree.version",
     "identity.env", ".env", "username-pin.json", "username-start.sh", "username-init.sh",
-    "username-private.json",
+    "username-private.json", "username-center-ca.pem",
 )
 PAIRING_KEY_PATH = "/etc/ramflux/pairing/node-signing.key"
 SNAPSHOT_DIRECTORIES = ("config", "certs", "secrets")
@@ -775,6 +775,8 @@ def prepare(repo, state, command, validate_only=False):
     )}
     settings["DEMO_PUBLIC_ORIGIN"] = os.environ.get("DEMO_PUBLIC_ORIGIN", "")
     settings.update(demo_node_username.settings())
+    if command in ("up", "upgrade") and settings.get(demo_node_username.EXTERNAL) == "1":
+        demo_node_username.ca_bytes(settings["DEMO_USERNAME_CENTER_CA_FILE"])
     marker = state / "owner.json"
     pending_marker = state / "owner.json.pending"
     check_pending(state)
@@ -1178,6 +1180,10 @@ def main():
             print(federation_bind())
         elif action == "username-material":
             demo_node_username.material(state, atomic_bytes)
+        elif action == "username-validate":
+            selected = demo_node_username.settings()
+            if selected.get(demo_node_username.EXTERNAL) == "1":
+                demo_node_username.ca_bytes(selected["DEMO_USERNAME_CENTER_CA_FILE"])
         elif action == "client-runtime":
             print(client_runtime(), end="")
         elif action == "check-pending":
