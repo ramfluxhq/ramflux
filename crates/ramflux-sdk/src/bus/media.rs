@@ -3,6 +3,8 @@
 
 //! Typed in-process control, routed to the existing account writer. Never serializes keys.
 
+pub(crate) mod video;
+
 use super::actor::{AccountActor, PrivateCommand};
 use crate::SdkError;
 use crate::client::call::InProcessMediaStatus;

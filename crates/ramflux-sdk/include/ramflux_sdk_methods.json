@@ -1020,6 +1020,33 @@
     },
     {
       "bridge_allowed": true,
+      "capability": "call",
+      "key_export": false,
+      "name": "call.transport.video_submit",
+      "secret_input": true,
+      "secret_output": false,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "call",
+      "key_export": false,
+      "name": "call.transport.video_take",
+      "secret_input": false,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "call",
+      "key_export": false,
+      "name": "call.transport.video_status",
+      "secret_input": false,
+      "secret_output": false,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
       "capability": "card",
       "key_export": false,
       "name": "card.session.dispose",

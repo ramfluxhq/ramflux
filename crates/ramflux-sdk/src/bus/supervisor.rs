@@ -615,6 +615,18 @@ impl Supervisor {
         if let Some(body) = super::custody_setup::guard_account(&self.config.data_root, &request)? {
             return Ok(reply(body));
         }
+        if super::media::video::handles(&request.method) {
+            let id = request_account_id(&request)?;
+            if !self.accounts.borrow().get(id).is_some_and(AccountActor::is_open) {
+                return Err(self.account_unavailable(id));
+            }
+            // The owner updates this shared gate synchronously; frame traffic never enters
+            // its account mailbox, mutation receipts, database or journal.
+            return Ok(reply(super::media::video::dispatch(
+                self.config.media_control.as_ref(),
+                &request,
+            )?));
+        }
         if crate::backup::BACKUP_JOB_METHODS.contains(&request.method.as_str()) {
             return self.backup_request(request, connection).await;
         }

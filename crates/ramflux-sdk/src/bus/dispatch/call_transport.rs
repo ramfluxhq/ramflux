@@ -85,12 +85,27 @@ fn take_pcm(account: &LocalBusAccountState, key: &SessionKey) -> Result<Value, S
 }
 
 async fn status(account: &LocalBusAccountState, key: &SessionKey) -> Result<Value, SdkError> {
-    require_live(account, &key.call_id)?;
-    let transport = lookup(account, &key.call_id)?;
+    let call =
+        account.client.voice_calls.get(&key.call_id).ok_or_else(|| invalid("call not live"))?;
+    if call.row.state == "ended" {
+        return Err(invalid("call is not active"));
+    }
+    if call.media_held || call.row.state != "active" {
+        return Err(not_ready());
+    }
+    let transport = lookup(account, &key.call_id).map_err(|_| not_ready())?;
     transport.refresh_meters().await.map_err(transport_error)?;
     let mut value = status_of(&transport, &key.call_id)?;
     value["pcm"] = account.client.voice_pcm_diagnostics(&key.call_id);
     Ok(value)
+}
+
+fn not_ready() -> SdkError {
+    SdkError::LocalBusRefused {
+        code: "Unavailable".into(),
+        message: "voice transport is not ready".into(),
+        body: Box::new(json!({"state":"not_ready"})),
+    }
 }
 
 async fn close(account: &LocalBusAccountState, call_id: &str) -> Result<Value, SdkError> {

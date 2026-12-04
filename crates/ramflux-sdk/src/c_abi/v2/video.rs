@@ -78,19 +78,11 @@ pub enum RamfluxV2VideoResult {
 }
 
 fn refused(reason: FrameRefusal) -> CAbiError {
-    let status = match reason {
-        FrameRefusal::Dropped => RamfluxV2VideoResult::Dropped,
-        FrameRefusal::KeyframeNeeded => RamfluxV2VideoResult::KeyframeNeeded,
-        FrameRefusal::TooFast => RamfluxV2VideoResult::TooFast,
-        FrameRefusal::InvalidFrame => RamfluxV2VideoResult::InvalidFrame,
-        FrameRefusal::NotEnabled => RamfluxV2VideoResult::NotEnabled,
-        FrameRefusal::HandleClosed => RamfluxV2VideoResult::HandleClosed,
-        FrameRefusal::Busy => RamfluxV2VideoResult::Busy,
-        FrameRefusal::BandwidthLimited => RamfluxV2VideoResult::BandwidthLimited,
-        FrameRefusal::BufferTooSmall => return invalid("access unit"),
-    };
+    if reason == FrameRefusal::BufferTooSmall {
+        return invalid("access unit");
+    }
     let mut error = invalid("video admission");
-    error.status = Some(status as i32);
+    error.status = Some(crate::bus::media::video::refusal_code(reason));
     error
 }
 
