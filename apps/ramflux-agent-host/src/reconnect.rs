@@ -4,9 +4,8 @@
 //! Bound retry traffic across socket reconnects, including validated authentication races.
 //! An owner decision is posted during the backoff, before the agent socket is up again.
 use ramflux_agent_host::{
-    AgentBus, AgentHost, Config, EngineProvider, Error, Result, RfdBus, subscribe_owner,
+    AgentBus, AgentHost, Config, EngineProvider, Error, OwnerStream, Result, RfdBus,
 };
-use ramflux_sdk::LocalBusFrameKind;
 use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -19,19 +18,18 @@ type OwnerFrame = std::result::Result<ramflux_sdk::LocalBusFrame, Error>;
 
 enum Wake {
     Slept,
-    Flush,
     Event(Box<OwnerFrame>),
 }
 
 pub(super) async fn one_attempt<E: EngineProvider>(
     config: &Config,
     host: &mut AgentHost<E>,
-    owner: &mut Option<RfdBus>,
+    owner: &mut Option<OwnerStream>,
 ) -> Result<()> {
     let mut bus = RfdBus::connect(&config.socket, &config.account_id).await?;
     host.start(&mut bus).await?;
     if owner.is_none() {
-        *owner = connect_owner(config, host.owner_account()).await?;
+        *owner = connect_owner(config, host.owner_account());
     }
     host.run_paired(&mut bus, owner).await
 }
@@ -39,34 +37,37 @@ pub(super) async fn one_attempt<E: EngineProvider>(
 pub(super) async fn wait_and_forward<E: EngineProvider>(
     config: &Config,
     host: &mut AgentHost<E>,
-    owner: &mut Option<RfdBus>,
+    owner: &mut Option<OwnerStream>,
     delay: Duration,
 ) -> Result<Wait> {
     if owner.is_none() {
-        *owner = connect_owner(config, host.owner_account()).await.ok().flatten();
+        *owner = connect_owner(config, host.owner_account());
     }
     let sleep = tokio::time::sleep(delay);
     tokio::pin!(sleep);
     let mut flush = tokio::time::interval(Duration::from_millis(250));
     flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     flush.tick().await;
-    let mut replaced = false;
     loop {
-        // `owner_frame` borrows `owner`. Drop that future before `forward_one` borrows it again.
-        let wake = tokio::select! {
-            () = &mut sleep => Wake::Slept,
-            _ = flush.tick() => Wake::Flush,
-            result = tokio::signal::ctrl_c() => {
-                result.map_err(|_| Error::State)?;
-                return Ok(Wait::Stop);
+        let wake = {
+            let event = owner_frame(owner);
+            tokio::pin!(event);
+            loop {
+                tokio::select! {
+                    () = &mut sleep => break Wake::Slept,
+                    _ = flush.tick() => host.flush_held_posts().await?,
+                    result = tokio::signal::ctrl_c() => {
+                        result.map_err(|_| Error::State)?;
+                        return Ok(Wait::Stop);
+                    }
+                    event = &mut event => break Wake::Event(Box::new(event)),
+                }
             }
-            event = owner_frame(owner) => Wake::Event(Box::new(event)),
         };
         match wake {
             Wake::Slept => return Ok(Wait::Slept),
-            Wake::Flush => host.flush_held_posts().await?,
             Wake::Event(event) => {
-                if let Err(error) = forward_one(config, host, owner, &mut replaced, *event).await {
+                if let Err(error) = forward_one(host, *event).await {
                     eprintln!("prx approval forward deferred: {error}");
                 }
             }
@@ -74,30 +75,12 @@ pub(super) async fn wait_and_forward<E: EngineProvider>(
     }
 }
 
-async fn connect_owner(config: &Config, account: Option<&str>) -> Result<Option<RfdBus>> {
-    let Some(account) = account else { return Ok(None) };
-    let mut bus = RfdBus::connect_owner(&config.socket, account).await?;
-    subscribe_owner(&mut bus).await?;
-    Ok(Some(bus))
+fn connect_owner(config: &Config, account: Option<&str>) -> Option<OwnerStream> {
+    account.map(|account| OwnerStream::new(config.socket.clone(), account.to_owned()))
 }
 
-async fn forward_one<E: EngineProvider>(
-    config: &Config,
-    host: &mut AgentHost<E>,
-    owner: &mut Option<RfdBus>,
-    replaced: &mut bool,
-    event: OwnerFrame,
-) -> Result<()> {
-    let frame = match event {
-        Ok(frame) if frame.kind == LocalBusFrameKind::Event && frame.method == "stream.lagged" => {
-            return replace_owner(config, host, owner, replaced).await;
-        }
-        Ok(frame) => frame,
-        Err(error) => {
-            replace_owner(config, host, owner, replaced).await?;
-            return Err(error);
-        }
-    };
+async fn forward_one<E: EngineProvider>(host: &mut AgentHost<E>, event: OwnerFrame) -> Result<()> {
+    let frame = event?;
     match host.post_owner_decision(&frame).await {
         Ok(()) => Ok(()),
         Err(error) if error.stops_host() => Err(error),
@@ -113,22 +96,7 @@ async fn forward_one<E: EngineProvider>(
     }
 }
 
-async fn replace_owner<E: EngineProvider>(
-    config: &Config,
-    host: &AgentHost<E>,
-    owner: &mut Option<RfdBus>,
-    replaced: &mut bool,
-) -> Result<()> {
-    *owner = None;
-    if *replaced {
-        return Ok(());
-    }
-    *replaced = true;
-    *owner = connect_owner(config, host.owner_account()).await.ok().flatten();
-    Ok(())
-}
-
-async fn owner_frame(owner: &mut Option<RfdBus>) -> OwnerFrame {
+async fn owner_frame(owner: &mut Option<OwnerStream>) -> OwnerFrame {
     if let Some(bus) = owner.as_mut() {
         return bus.next_event().await;
     }

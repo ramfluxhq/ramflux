@@ -855,41 +855,42 @@ impl<E: EngineProvider> AgentHost<E> {
         // Consume the immediate interval tick; ordinary events can arrive before the first poll.
         tick.tick().await;
         loop {
-            tokio::select! {
-                event = bus.next_event() => {
-                    self.accept_bus_event(bus, event?).await?;
-                }
-                event = owner_event(owner) => {
-                    if let Some(frame) = event {
-                        let frame = frame?;
-                        if frame.kind == LocalBusFrameKind::Event && frame.method == "stream.lagged"
-                        {
-                            return Err(Error::Resync);
+            // Keep the owner recovery RPC alive while agent events and polling make progress.
+            // Cancelling it on every agent event would repeatedly abandon a journal page.
+            let event = {
+                let event = owner_event(owner);
+                tokio::pin!(event);
+                loop {
+                    tokio::select! {
+                        event = bus.next_event() => {
+                            self.accept_bus_event(bus, event?).await?;
                         }
-                        match crate::runner_run_approval::forward(bus, &mut self.engine, &frame).await
-                        {
-                            Ok(()) => {}
-                            Err(error) if error.stops_host() => return Err(error),
-                            Err(Error::RateLimited { retry_after_ms }) => {
-                                self.hold_owner(frame, retry_after_ms);
+                        event = &mut event => break event,
+                        _ = tick.tick() => {
+                            let now_ms = crate::bus::now_ms();
+                            self.flush_held_owner(bus).await?;
+                            if self.engine.job_poll_ready() {
+                                self.poll(bus, now_ms).await?;
+                            } else {
+                                self.poll_with(bus, now_ms, false).await?;
                             }
-                            Err(error) => {
-                                eprintln!("prx approval forward deferred: {error}");
-                                self.hold_owner(frame, 3_000);
-                            }
+                            self.drain_deferred(bus).await?;
                         }
                     }
                 }
-                _ = tick.tick() => {
-                    let now_ms = crate::bus::now_ms();
-                    self.flush_held_owner(bus).await?;
-                    if self.engine.job_poll_ready() {
-                        self.poll(bus, now_ms).await?;
-                    } else {
-                        // A parked submit still retries here. Job status stays on its own gap.
-                        self.poll_with(bus, now_ms, false).await?;
+            };
+            if let Some(frame) = event {
+                let frame = frame?;
+                match crate::runner_run_approval::forward(bus, &mut self.engine, &frame).await {
+                    Ok(()) => {}
+                    Err(error) if error.stops_host() => return Err(error),
+                    Err(Error::RateLimited { retry_after_ms }) => {
+                        self.hold_owner(frame, retry_after_ms);
                     }
-                    self.drain_deferred(bus).await?;
+                    Err(error) => {
+                        eprintln!("prx approval forward deferred: {error}");
+                        self.hold_owner(frame, 3_000);
+                    }
                 }
             }
         }
@@ -928,22 +929,6 @@ impl<E: EngineProvider> AgentHost<E> {
             };
             self.apply(bus, event, crate::bus::now_ms()).await?;
         }
-    }
-}
-
-/// Tails the owner journal from the start so a decision made before this socket attached is posted.
-///
-/// # Errors
-/// Returns a bus failure. A pruned cursor resubscribes at the current head.
-pub async fn subscribe_owner(owner: &mut impl AgentBus) -> Result<()> {
-    let topics = json!(["agent.approval"]);
-    match owner.request("bus.subscribe", json!({"topics": topics, "since_seq": 0}), None).await {
-        Ok(_) => Ok(()),
-        Err(Error::Resync) => {
-            owner.request("bus.subscribe", json!({"topics": topics}), None).await?;
-            Ok(())
-        }
-        Err(error) => Err(error),
     }
 }
 
