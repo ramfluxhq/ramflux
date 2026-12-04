@@ -195,6 +195,7 @@ impl VideoState {
                 Err(error) => {
                     self.record(Stage::AuthFailed, 1);
                     self.loss();
+                    self.wake.notify_one();
                     return Err(error);
                 }
             }
