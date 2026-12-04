@@ -898,15 +898,6 @@ fn stopped() -> SdkError {
 }
 
 #[cfg(test)]
-async fn recv(
-    deferred: &mut std::collections::VecDeque<super::connection_manager::AccountWork>,
-    completion: &mut mpsc::Receiver<super::connection_manager::AccountWork>,
-    incoming: &mut mpsc::Receiver<super::connection_manager::AccountWork>,
-) -> Option<super::connection_manager::AccountWork> {
-    head_demand::recv(deferred, completion, incoming).await
-}
-
-#[cfg(test)]
 #[path = "tests/task_courier.rs"]
 mod tests;
 
