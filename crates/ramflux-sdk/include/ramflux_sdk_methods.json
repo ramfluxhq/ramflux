@@ -1304,7 +1304,7 @@
       "key_export": false,
       "message_descriptor_blake3": "e5dde8245513c44f75a1e14e01d32cefaf8002738aea8e2543cb371fc2a3ed5c",
       "name": "contact.verify",
-      "product_pin": "adfbb44921c11736522487e9b487285ea39d71e0",
+      "product_pin": "80ed05c5c353e2dbfd766dbb695ff1880ec7d8c1",
       "request_type": "ramflux.message.v1.ContactSafetyVerifyRequest",
       "response_type": "ramflux.message.v1.ContactSafetyVerifyResult",
       "secret_input": true,
