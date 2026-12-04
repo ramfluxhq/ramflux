@@ -9,7 +9,7 @@ use super::{
 };
 use crate::bus::dispatch::task_transport::prepared::Draft;
 use crate::bus::{
-    connection_manager::{AccountWork, SessionContext},
+    connection_manager::SessionContext,
     couriers::{federation, writer::Writer},
     dispatch::{task_approval, task_approval_transport, task_transport},
 };
@@ -71,7 +71,7 @@ struct Plan {
 
 pub(crate) async fn run(
     context: SessionContext,
-    writer: mpsc::Sender<AccountWork>,
+    writer: crate::bus::connection_manager::WorkSender,
     queue: Arc<tokio::sync::Mutex<mpsc::Receiver<Work>>>,
 ) {
     let mut cancel = context.cancel.clone();

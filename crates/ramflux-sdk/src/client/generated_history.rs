@@ -14,13 +14,9 @@ mod ordinary;
 mod page;
 pub(crate) use page::is_history_not_ready;
 mod pending;
-mod sender_state;
-pub(crate) use sender_state::validate_ack as validate_history_ack;
 pub(crate) mod producer;
 #[cfg(test)]
 mod producer_tests;
-mod progress;
-mod receiver_state;
 
 pub(crate) struct Author {
     pub(crate) root: String,

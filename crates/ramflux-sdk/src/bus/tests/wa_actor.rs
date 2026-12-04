@@ -210,7 +210,7 @@ async fn drive_spawned<F, Fut, T>(runtime: &mut super::super::AccountRuntime, st
 where
     F: FnOnce(
         crate::bus::connection_manager::ConnectionHandle,
-        tokio::sync::mpsc::Sender<crate::bus::connection_manager::AccountWork>,
+        crate::bus::connection_manager::WorkSender,
         u64,
     ) -> Fut,
     Fut: Future<Output = Result<T, SdkError>> + 'static,

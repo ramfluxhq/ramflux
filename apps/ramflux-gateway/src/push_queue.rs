@@ -459,6 +459,12 @@ impl PushQueue {
                     if !self.write(&send, &frame.bytes, frame.incarnation.as_deref(), None).await {
                         break;
                     }
+                    ramflux_node_core::call_signal_trace::delivery(
+                        "node_delivered",
+                        None,
+                        &target,
+                        frame.seq,
+                    );
                     self.complete(Some(&frame));
                 }
                 Next::Transient(frame) => {

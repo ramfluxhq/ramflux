@@ -660,7 +660,9 @@ impl GatewaySessionEngine {
         let deadline = deadline.min(tokio::time::Instant::now() + Duration::from_secs(10));
         self.pending_calls.install(context.clone(), deadline)?;
         let writes = self.wire_writes;
+        let trace_id = submit.envelope.envelope_id.clone();
         let admitted = tokio::time::timeout_at(deadline, self.submit_frame(submit)).await;
+        crate::client::call::signal_trace::envelope("submit_reply", &trace_id);
         let result = match admitted {
             Ok(Ok(Ok(_))) => self.await_call_decision(&context, action, deadline).await,
             Ok(Ok(Err(refusal))) => Err(SdkError::gateway_nack(refusal.reason().to_owned())),
@@ -670,6 +672,7 @@ impl GatewaySessionEngine {
             Err(_) if self.wire_writes != writes => self.drain_owed_submit_reply().await,
             Err(_) => Err(SdkError::GatewaySessionRejected("call_resolution_timeout".into())),
         };
+        crate::client::call::signal_trace::envelope("resolution_done", &trace_id);
         self.pending_calls.retire(&context);
         result
     }
@@ -766,7 +769,9 @@ impl GatewaySessionEngine {
         let expected_envelope_id = submit.envelope.envelope_id.clone();
         let expected_target_delivery_id = submit.envelope.target_delivery_id.clone();
         let submitted_envelope = submit.envelope.clone();
+        crate::client::call::signal_trace::envelope("submit_start", &expected_envelope_id);
         self.write_frame(&GatewayClientFrame::Submit { submit }).await?;
+        crate::client::call::signal_trace::envelope("submitted", &expected_envelope_id);
         if matches!(self.mode, super::session_push::SessionMode::Push { .. }) {
             return self.read_push_submit_reply(submitted_envelope).await;
         }
@@ -906,6 +911,18 @@ impl GatewaySessionEngine {
         ack.signed = sdk_device_signed_fields(receiver.device_id(), "");
         ack.signed.signature =
             ramflux_crypto::sign_protocol_object_with_device_branch(branch.as_ref(), &ack)?;
+        let trace_id = ack.envelope_id.clone();
+        let result = self.send_signed_ack(ack).await;
+        if result.is_ok() {
+            crate::client::call::signal_trace::envelope("acked", &trace_id);
+        }
+        result
+    }
+
+    async fn send_signed_ack(
+        &mut self,
+        ack: ramflux_protocol::Ack,
+    ) -> Result<GatewayCursor, SdkError> {
         if matches!(self.mode, super::session_push::SessionMode::Push { .. }) {
             return self.push_ack(ack).await;
         }

@@ -260,8 +260,9 @@ fn runtime(
     let (preempt_owner, preempt) = watch::channel(0);
     let (shutdown_owner, shutdown) = watch::channel(false);
     let (events, _batches) = mpsc::channel(1);
-    let (connection_sender, connection_work) = mpsc::channel(1);
-    let (head_completion_sender, head_rx) = mpsc::channel(1);
+    let (connection_sender, connection_work) =
+        crate::bus::connection_manager::WorkSender::channel(1);
+    let (head_completion_sender, head_rx) = crate::bus::connection_manager::WorkSender::channel(1);
     Ok((
         AccountRuntime {
             attachment_sends:

@@ -61,6 +61,7 @@ struct ControlOutcome {
 }
 
 pub(crate) async fn pass(context: SessionContext, writer: Writer) -> Result<bool, SdkError> {
+    let writer = writer.traced_call();
     let ids = writer
         .apply(|account| {
             recover(account)?;
@@ -157,8 +158,19 @@ async fn ice_config(
     }
     let restart = matches!(work, Work::Remote(_, _, _));
     let facts = writer.apply(|account| crate::client::call::ice::ice_account(account)).await?;
-    match crate::client::call::ice::ice_servers(context, &facts, restart).await {
-        Ok(list) => Ok(config_of(&list)),
+    let handle = writer.apply(|account| Ok(account.connection.clone())).await?;
+    tracing::info!(target: "rf_diag", kind = "voice_startup", stage = "ice_config_start");
+    let servers = crate::client::call::ice::ice_servers(context, &facts, restart).await;
+    tracing::info!(target: "rf_diag", kind = "voice_startup", stage = "ice_config_done");
+    match servers {
+        Ok(list) => {
+            let mut config = config_of(&list);
+            config.candidate_wake = handle.map(|handle| {
+                std::sync::Arc::new(move || handle.wake_courier("call-signaling"))
+                    as std::sync::Arc<dyn Fn() + Send + Sync>
+            });
+            Ok(config)
+        }
         Err(crate::client::call::ice::IceServersError::RelayUnavailable) => {
             Err(SdkError::LocalBus("relay_unavailable".into()))
         }
@@ -183,7 +195,7 @@ fn current(account: &LocalBusAccountState, plan: &Plan) -> Result<bool, SdkError
         .client
         .voice_calls
         .get(&plan.original.row.call_id)
-        .is_some_and(|live| live.same_signaling(&plan.original))
+        .is_some_and(|live| live.same_outbound_signaling(&plan.original))
         && account
             .client
             .account_db()?
@@ -239,6 +251,7 @@ async fn send_controls(
     if plan.original.retry_at > now_unix_timestamp() {
         return Ok(false);
     }
+    let _timing = call::signal_trace::Wait::new("send_controls");
     let result = Box::pin(async {
         if plan.original.pending.is_empty() {
             return Ok((false, None, Vec::new()));
@@ -306,6 +319,8 @@ async fn deliver_control(
     input_root: &str,
     mut control: Control,
 ) -> Result<Delivered, SdkError> {
+    let _timing = call::signal_trace::Wait::new("deliver_control");
+    call::signal_trace::envelope("material_start", &control.message.envelope_id);
     let request = std::mem::replace(
         &mut control.request,
         SendMaterialRequest { root: None, prekey: None, dm: None },
@@ -322,6 +337,7 @@ async fn deliver_control(
         },
     )
     .await?;
+    call::signal_trace::envelope("material_done", &control.message.envelope_id);
     let route = control.target.federation.clone();
     let extras = std::mem::replace(
         &mut control.extras,
@@ -397,6 +413,7 @@ fn note_control_result(
         next.last_control_error.clone_from(&outcome.error);
     }
     if outcome.success && outcome.sent {
+        note_startup_delivery(account, plan);
         // Receiving Ringing or Answer may advance the caller while this submit
         // completes. Keep that state and any controls queued after this batch.
         next.pending.retain(|control| !plan.original.pending.contains(control));
@@ -420,6 +437,27 @@ fn note_control_result(
     }
     next.queue_requested_answer(now)?;
     install(account, next)
+}
+
+fn note_startup_delivery(account: &LocalBusAccountState, plan: &Plan) {
+    use ramflux_webrtc::StartupStage;
+    let id = &plan.original.row.call_id;
+    for control in &plan.original.pending {
+        let stage = match &control.body {
+            ramflux_protocol::CallAction::Ice { .. } => Some(StartupStage::CandidateSent),
+            ramflux_protocol::CallAction::Sdp { .. } => Some(StartupStage::DescriptionSent),
+            ramflux_protocol::CallAction::Answer { .. } => {
+                tracing::info!(target: "rf_diag", kind = "voice_startup", stage = "answer_delivered", session_id = id.as_str());
+                None
+            }
+            _ => None,
+        };
+        if let Some(stage) = stage
+            && let Ok(transport) = account.client.voice.transport(id)
+        {
+            transport.note_startup(stage);
+        }
+    }
 }
 
 fn current_control_result(
@@ -678,6 +716,7 @@ fn bind_pending_control(
         created_at: signed.intent_created_at.unwrap_or_else(now_unix_timestamp),
         ttl: crate::offline_retention::CALL_SIGNAL_TTL_SECS,
     };
+    call::signal_trace::control("writer_bound", &control, &message.envelope_id);
     let request = account.client.routed_send_material_request(&plan.config, &message)?;
     Ok(Control {
         plan: plan.clone(),
@@ -797,13 +836,14 @@ fn seal_control(
         crate::client::routed::Route::control(),
         material,
     )?;
-    crate::dm::gateway_generated_envelope_from_sealed(
+    let envelope = crate::dm::gateway_generated_envelope_from_sealed(
         &account.client,
         &control.plan.config,
         &mut control.message,
         sealed,
-    )
-    .map(Some)
+    )?;
+    call::signal_trace::envelope("sealed", &envelope.envelope_id);
+    Ok(Some(envelope))
 }
 fn release(_context: &SessionContext, _writer: &Writer, _id: &str) {
     // Node relay allocation is removed in U3. This pass does not hold a lease.

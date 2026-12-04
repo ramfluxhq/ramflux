@@ -63,6 +63,7 @@ pub(crate) async fn dispatch(
             next.request_answer();
         }
         "call.answer" => {
+            tracing::info!(target: "rf_diag", kind = "voice_startup", stage = "answer_requested", session_id = id);
             next.video.set_accept(video_accept);
             next.answer(now)?;
         }

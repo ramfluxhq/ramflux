@@ -18,7 +18,9 @@ mod metadata_child;
     allow(unused_imports, reason = "W0 on main and bus tests import this path")
 )]
 pub(crate) use account_work::ReceiveTurn;
-pub(crate) use account_work::{AccountWork, AckFlushReply, AckFlushResults, CompatAckPlan};
+pub(crate) use account_work::{
+    AccountWork, AckFlushReply, AckFlushResults, CompatAckPlan, WorkSender,
+};
 mod client;
 pub(crate) use client::SessionClient;
 pub(crate) mod session_host;
@@ -157,8 +159,8 @@ struct Shared {
     resync_needed: Arc<resync::ResyncState>,
     receive_wake: Arc<Notify>,
     courier_wakes: std::collections::BTreeMap<&'static str, Arc<Notify>>,
-    account_work: Option<mpsc::Sender<AccountWork>>,
-    head_completion: Option<mpsc::Sender<AccountWork>>,
+    account_work: Option<crate::bus::connection_manager::WorkSender>,
+    head_completion: Option<crate::bus::connection_manager::WorkSender>,
     call_changed: Arc<Notify>,
     receive_idle: Notify,
     stop_reason: std::sync::Mutex<Option<DisconnectReason>>,
@@ -201,8 +203,8 @@ fn new_shared(
     config: &GatewaySessionConfig,
     timeouts: &RuntimeTimeouts,
     generation: u64,
-    account_work: Option<mpsc::Sender<AccountWork>>,
-    head_completion: Option<mpsc::Sender<AccountWork>>,
+    account_work: Option<crate::bus::connection_manager::WorkSender>,
+    head_completion: Option<crate::bus::connection_manager::WorkSender>,
 ) -> Arc<Shared> {
     let (changed, _) = watch::channel(generation);
     let (events, _) = broadcast::channel(64);
@@ -339,7 +341,7 @@ pub(crate) struct SessionContext {
     pub cancel: watch::Receiver<bool>,
     connection: ConnectionHandle,
     #[cfg(test)]
-    test_account_work: Option<mpsc::Sender<AccountWork>>,
+    test_account_work: Option<crate::bus::connection_manager::WorkSender>,
 }
 
 impl SessionContext {
@@ -506,10 +508,10 @@ impl ConnectionHandle {
     #[cfg(test)]
     pub(crate) fn test_context_with_work(
         &self,
-        writer: mpsc::Sender<AccountWork>,
+        writer: impl Into<crate::bus::connection_manager::WorkSender>,
     ) -> SessionContext {
         let mut context = self.test_context();
-        context.test_account_work = Some(writer);
+        context.test_account_work = Some(writer.into());
         context
     }
 
@@ -540,8 +542,8 @@ impl ConnectionHandle {
         engine: Option<GatewaySessionEngine>,
         timeouts: RuntimeTimeouts,
         connector: Arc<dyn SessionConnector>,
-        account_work: Option<mpsc::Sender<AccountWork>>,
-        head_completion: Option<mpsc::Sender<AccountWork>>,
+        account_work: Option<crate::bus::connection_manager::WorkSender>,
+        head_completion: Option<crate::bus::connection_manager::WorkSender>,
     ) -> Self {
         let generation = new_generation();
         let shared = new_shared(&config, &timeouts, generation, account_work, head_completion);

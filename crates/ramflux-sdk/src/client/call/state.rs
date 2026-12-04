@@ -142,7 +142,7 @@ impl LiveCall {
             let body = CallAction::Invite { video_offer: call.video_offer.clone() };
             let mut control = call.control(body, now)?;
             control.callee = peer;
-            call.pending.push(control);
+            call.queue_control(control);
         }
         Ok(call)
     }
@@ -182,7 +182,7 @@ impl LiveCall {
                 call.ring_deadline.min(i64::try_from(start.body.expires_at).unwrap_or(i64::MAX));
         }
         let ringing = call.control(CallAction::Ringing, now)?;
-        call.pending.push(ringing);
+        call.queue_control(ringing);
         Ok(call)
     }
     fn new(
@@ -361,6 +361,10 @@ impl LiveCall {
             self.refresh_media();
         }
     }
+    pub(crate) fn queue_control(&mut self, control: CallControl) {
+        super::signal_trace::control("outbox_queued", &control, "");
+        self.pending.push(control);
+    }
     pub fn control(&mut self, body: CallAction, now: i64) -> Result<CallControl, SdkError> {
         if self.holds_media_for(&body) {
             let peer = self.media_peer().clone();
@@ -368,7 +372,7 @@ impl LiveCall {
         }
         let seq = self.next_seq;
         self.next_seq = seq.checked_add(1).ok_or_else(|| invalid("sequence exhausted"))?;
-        Ok(CallControl {
+        let control = CallControl {
             call_start: None,
             schema: "ramflux.call.control.v1".into(),
             call_id: self.row.call_id.clone(),
@@ -381,7 +385,9 @@ impl LiveCall {
             body,
             call_ref: self.call_ref.clone(),
             signature: String::new(),
-        })
+        };
+        super::signal_trace::control("created", &control, "");
+        Ok(control)
     }
     /// A media grant already in hand stays until its correlated decision replaces it.
     /// Continue actions must not take a ringing or answered grant back while that
@@ -421,12 +427,16 @@ impl LiveCall {
         self.answer(now)
     }
 
-    /// Signaling equality ignores a remembered answer so an in-flight resolution is still installed.
-    pub(crate) fn same_signaling(&self, other: &Self) -> bool {
+    /// Outbound preparation keeps its authority, target, generation and pending-control fences.
+    /// Receiving verified SDP/ICE only advances `seen`; it must not cancel an unchanged send.
+    /// The actual replay cursors remain owned by receive and are never restored from this snapshot.
+    pub(crate) fn same_outbound_signaling(&self, other: &Self) -> bool {
         let mut left = self.clone();
         let mut right = other.clone();
         left.held_answer = HeldAnswer::None;
         right.held_answer = HeldAnswer::None;
+        left.seen.clear();
+        right.seen.clear();
         left == right
     }
 
@@ -447,7 +457,7 @@ impl LiveCall {
         };
         let accepted = video_selection.as_ref().is_some_and(|selection| selection.accepted);
         let answer = self.control(CallAction::Answer { video_selection }, now)?;
-        self.pending.push(answer);
+        self.queue_control(answer);
         if accepted {
             self.queue_video_track(now)?;
         }
@@ -463,7 +473,7 @@ impl LiveCall {
         let body = super::video_signaling::initial_track(offer.max_rung);
         self.video.negotiate(true);
         let control = self.control(body, now)?;
-        self.pending.push(control);
+        self.queue_control(control);
         Ok(())
     }
 
@@ -503,7 +513,7 @@ impl LiveCall {
         {
             let mut other = self.control(CallAction::AnsweredElsewhere, now)?;
             other.callee = loser;
-            self.pending.push(other);
+            self.queue_control(other);
         }
         Ok(true)
     }
@@ -653,11 +663,11 @@ impl LiveCall {
             for target in targets {
                 let mut control = self.control(action.clone(), now)?;
                 control.callee = target;
-                self.pending.push(control);
+                self.queue_control(control);
             }
         } else {
             let control = self.control(action, now)?;
-            self.pending.push(control);
+            self.queue_control(control);
         }
         self.finish(
             if reject {
@@ -678,7 +688,7 @@ impl LiveCall {
         }
         self.pending.clear();
         let control = self.control(CallAction::Busy, now)?;
-        self.pending.push(control);
+        self.queue_control(control);
         self.finish("busy", now)
     }
     pub fn expire(&mut self, now: i64) -> Result<bool, SdkError> {
@@ -771,7 +781,7 @@ impl LiveCall {
         for target in targets {
             let mut control = self.control(CallAction::Hangup, source.created_at)?;
             control.callee = target;
-            self.pending.push(control);
+            self.queue_control(control);
         }
         Ok(())
     }

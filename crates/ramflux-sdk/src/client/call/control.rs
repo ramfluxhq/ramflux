@@ -410,6 +410,7 @@ impl RamfluxClient {
         c: &CallControl,
         body: &[u8],
     ) -> Result<bool, SdkError> {
+        super::signal_trace::control("decrypted", c, &entry.envelope.envelope_id);
         self.voice_transition.borrow_mut().take();
         let id = ramflux_protocol::decode_base64url(&c.call_id).map_err(|_| invalid("call id"))?;
         if c.schema != "ramflux.call.control.v1" || id.len() != 16 {
@@ -459,6 +460,7 @@ impl RamfluxClient {
             Ok::<(), SdkError>(())
         })?;
         self.voice_transition.replace(Some((transition_key(body), Box::new(next))));
+        super::signal_trace::control("applied", c, &entry.envelope.envelope_id);
         Ok(true)
     }
     pub(crate) fn retire_call_without_keys(&self, id: &str) -> Result<(), SdkError> {

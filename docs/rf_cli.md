@@ -136,6 +136,12 @@ rf group dissolve --account A --group-id G [--operation-id ID]
 rf group join --account A cancel --request-id REQUEST_ID [--operation-id ID]
 ```
 
+For an online handover to another of your own devices, use `--to ANCHOR/DEVICE_ID`.
+Using your own anchor alone selects the requesting device. The current owner device must be
+online to execute the transfer; retry a queued request with the same operation ID. Check the
+returned owner device, then remove the old device. Removing or recovering an account device
+does not itself transfer group ownership, and revoking the owner's device before the handover leaves the group without an owner able to act.
+
 `group bans list` is admin-only and reads local state. `group member unban` needs no
 operation id.
 

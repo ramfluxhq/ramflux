@@ -31,6 +31,8 @@ pub(super) async fn request(
     let group = commit::load_group(parts.store, group_id)?;
     super::ownership::require_active(&group)?;
     let before = parts.store.roster(group_id)?;
+    // A refused precondition must not create an intent that later leaves the group.
+    super::presentation::subject(parts.store, &group, &our_p(&group.owner_seed))?;
     let local = client.owned_device_identity()?;
     if our_p(&group.owner_seed) == group.owner_p
         || before.iter().any(|row| row.anchor == local.root_commitment() && row.p == group.owner_p)
@@ -121,6 +123,8 @@ async fn complete(
     if before.iter().any(|row| row.anchor == local.root_commitment() && row.p == group.owner_p) {
         return Err(fail("owner_must_transfer", "owner account"));
     }
+    // Resolve attribution before sibling removals, route deletion or the signed Leave.
+    let subject = super::presentation::subject(parts.store, &group, &our_p(&group.owner_seed))?;
     require_pacing(&group, &before, local.root_commitment(), now_ms)?;
     // A member may remove its own sibling leaves using the existing OwnSibling
     // policy. The final signed Leave then removes the calling leaf as usual.
@@ -149,7 +153,6 @@ async fn complete(
     parts.store.forget_open_grant(group_id)?;
     let receipt = commit::parse_receipt(&reply_bytes(&reply)?)?;
     let pending = parts.store.staging();
-    let subject = super::presentation::subject(&pending, &group, &p)?;
     pending.service(
         &group,
         super::presentation::ServiceRow {

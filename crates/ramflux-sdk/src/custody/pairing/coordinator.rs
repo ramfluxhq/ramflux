@@ -308,6 +308,7 @@ impl PairingActor {
         }
         self.refresh_generation().await?;
         let spec = spec_from_begin(&self.identity, &begin)?;
+        crate::custody::record_trace::issue(&spec.base_record_hash, "memory");
         let prepared = PreparedIssue::prepare(spec.clone())?;
         let mut attempt = NativeAttempt { native: Arc::clone(&native), armed: true };
         let issued = prepared.apply(native.as_ref()).await?;

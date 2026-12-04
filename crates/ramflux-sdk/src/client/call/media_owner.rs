@@ -238,12 +238,12 @@ impl OwnedMedia {
     }
 
     /// Attach the negotiated peer connection and start the PCM pump.
-    pub(crate) fn attach_transport(&self, transport: VoiceTransport) {
+    pub(crate) fn attach_transport(&self, transport: &VoiceTransport) {
         let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
         if running.gate.retired {
             return;
         }
-        let changed = running.transport.as_ref().is_some_and(|old| !old.same_instance(&transport));
+        let changed = running.transport.as_ref().is_some_and(|old| !old.same_instance(transport));
         if changed {
             self.hold_replacement_locked(&mut running);
         }
@@ -256,7 +256,11 @@ impl OwnedMedia {
             pump.task.abort();
         }
         drop(running);
-        self.ensure_pump(transport);
+        if let Err(error) = self.ensure_pump(transport.clone()) {
+            tracing::error!(target: "rf_diag", kind = "voice_startup", stage = "pump_failed", reason_code = "media_reactor_unavailable", %error);
+            transport.retire_media();
+            self.stop(GateReason::ResyncRequired);
+        }
     }
 
     fn hold_replacement(&self) {
@@ -289,19 +293,17 @@ impl OwnedMedia {
         let _ = pcm_bridge::set_generation(self.token, generation, open);
     }
 
-    fn ensure_pump(&self, transport: VoiceTransport) {
+    fn ensure_pump(&self, transport: VoiceTransport) -> Result<(), ramflux_webrtc::Error> {
         let mut slot = self.pump.lock().unwrap_or_else(PoisonError::into_inner);
         if slot.is_some() {
-            return;
+            return Ok(());
         }
         let (cancel, watch_rx) = watch::channel(false);
         let token = self.token;
-        let Ok(task) =
-            ramflux_webrtc::spawn_media(async move { pump(token, transport, watch_rx).await })
-        else {
-            return;
-        };
+        let task =
+            ramflux_webrtc::spawn_media(async move { pump(token, transport, watch_rx).await })?;
         *slot = Some(Pump { cancel, task });
+        Ok(())
     }
 
     fn stop(&self, reason: GateReason) {
@@ -512,7 +514,7 @@ impl RamfluxClient {
         let Ok(transport) = self.voice.transport(call_id) else { return };
         let Some(owned) = self.in_process_media.as_ref() else { return };
         if owned.receipt.call_id == call_id {
-            owned.attach_transport(transport);
+            owned.attach_transport(&transport);
         }
     }
 
