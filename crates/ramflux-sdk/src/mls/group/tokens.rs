@@ -290,8 +290,10 @@ pub(crate) fn quota_view(group: &GroupRow, wallet: &Wallet, now_ms: u64) -> Quot
     QuotaView {
         post_limit: limit_of(TokenBucket::Post, group, now_ms),
         post_spent: wallet.spent_post,
+        post_first_day: TokenBucket::Post.quota(OPEN_PER_DAY_PLACEHOLDER).first_day,
         commit_limit: limit_of(TokenBucket::Commit, group, now_ms),
         commit_spent: wallet.spent_commit,
+        commit_first_day: TokenBucket::Commit.quota(OPEN_PER_DAY_PLACEHOLDER).first_day,
         open_per_day: group.open_per_day,
         open_first_day: OPEN_PER_DAY_PLACEHOLDER.div_ceil(3),
     }
@@ -300,8 +302,10 @@ pub(crate) fn quota_view(group: &GroupRow, wallet: &Wallet, now_ms: u64) -> Quot
 pub(crate) struct QuotaView {
     pub post_limit: u32,
     pub post_spent: u32,
+    pub post_first_day: u32,
     pub commit_limit: u32,
     pub commit_spent: u32,
+    pub commit_first_day: u32,
     pub open_per_day: u32,
     pub open_first_day: u32,
 }

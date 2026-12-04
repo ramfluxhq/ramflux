@@ -11,7 +11,7 @@ use ramflux_protocol::domain::LG_OPEN_V1;
 
 use crate::SdkError;
 
-pub(crate) const OPEN_PER_DAY_PLACEHOLDER: u32 = 24;
+pub(crate) const OPEN_PER_DAY_PLACEHOLDER: u32 = 96;
 pub(crate) const CHUNK_BYTES: usize = 512 * 1024;
 pub(crate) const ROLE_MEMBER: u8 = 0;
 pub(crate) const ROLE_ADMIN: u8 = 1;
@@ -218,6 +218,24 @@ pub(crate) fn join_attempt_allowed(used: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_quota_matches_the_host_and_retains_other_bucket_quotas() {
+        use ramflux_crypto::large_group::TokenBucket;
+        assert_eq!(
+            OPEN_PER_DAY_PLACEHOLDER,
+            ramflux_node_core::large_group::host::HostConfig::OPEN_PER_DAY_PLACEHOLDER,
+            "SDK and host Open defaults must agree"
+        );
+        let open = TokenBucket::Open.quota(OPEN_PER_DAY_PLACEHOLDER);
+        assert_eq!(
+            (open.per_day, open.first_day),
+            (96, 32),
+            "SDK Open first-day quota is one third, rounded up"
+        );
+        let post = TokenBucket::Post.quota(OPEN_PER_DAY_PLACEHOLDER);
+        assert_eq!((post.per_day, post.first_day), (500, 20), "Post quota is independent of Open");
+    }
 
     #[test]
     fn open_bind_matches_the_spec_bytes() {

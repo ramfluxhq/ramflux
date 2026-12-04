@@ -18,6 +18,7 @@ mod ephemeral;
 mod ephemeral_forward;
 mod group_direct;
 mod group_gate;
+mod group_gate_config;
 mod group_grants;
 mod group_watch;
 mod hub_index;
@@ -99,6 +100,7 @@ fn run_service(service: &'static str) -> anyhow::Result<()> {
     }
     let shutdown = ramflux_node_core::ServiceShutdown::install(service)?;
     tracing_subscriber::fmt().with_target(false).init();
+    group_gate::configure(group_gate_config::Config::configured()?)?;
     if let Some(config) =
         ramflux_node_core::load_config_from_args_reporting(std::env::args().skip(1), service)?
     {

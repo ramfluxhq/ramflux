@@ -9,17 +9,19 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
+use crate::group_gate_config::Config;
+#[cfg(test)]
+use crate::group_gate_config::{
+    DEFAULT_LIVE_MAX as LIVE_MAX, DEFAULT_OPENS_PER_WINDOW as OPENS_PER_WINDOW,
+    DEFAULT_OPS_PER_WINDOW as OPS_PER_WINDOW,
+};
+
 /// Length of one counting window.
 const WINDOW_MS: u64 = 60_000;
-/// Group sessions one source may open per window (beta default, TBD-MEAS).
-const OPENS_PER_WINDOW: u32 = 960;
-/// Group ops one source may send per window (beta default, TBD-MEAS).
-const OPS_PER_WINDOW: u32 = 4_800;
-/// Live group sessions one source may hold (beta default, TBD-MEAS).
-const LIVE_MAX: u32 = 1_024;
+
 /// Bound aggregate group-session buffers independently of the number of sources.
 /// At most 1 GiB of partially read 1 MiB frames can be held by admitted sessions.
-const TOTAL_LIVE_MAX: u32 = 1_024;
+pub(crate) const TOTAL_LIVE_MAX: u32 = 1_024;
 /// Sources counted at once; at the bound a new source is refused until an old one is idle.
 const SOURCES_MAX: usize = 65_536;
 
@@ -49,6 +51,7 @@ impl Counter {
 #[derive(Default)]
 pub(crate) struct SourceGate {
     inner: Mutex<Inner>,
+    config: Config,
 }
 
 #[derive(Default)]
@@ -64,6 +67,10 @@ pub(crate) struct SourceGuard {
 }
 
 impl SourceGate {
+    fn new(config: Config) -> Self {
+        Self { inner: Mutex::default(), config }
+    }
+
     /// Counts one new session; the refusal is the status token for the client.
     pub(crate) fn begin(
         self: &Arc<Self>,
@@ -83,7 +90,7 @@ impl SourceGate {
         }
         let counter = sources.entry(source.to_owned()).or_default();
         counter.roll(now_ms);
-        if counter.live >= LIVE_MAX || counter.opens >= OPENS_PER_WINDOW {
+        if counter.live >= self.config.live_max || counter.opens >= self.config.opens_per_window {
             return Err("rate_limited");
         }
         counter.live += 1;
@@ -106,7 +113,7 @@ impl SourceGate {
             return false;
         };
         counter.roll(now_ms);
-        if counter.ops >= OPS_PER_WINDOW {
+        if counter.ops >= self.config.ops_per_window {
             return false;
         }
         counter.ops += 1;
@@ -127,9 +134,17 @@ impl Drop for SourceGuard {
     }
 }
 
-/// The process-wide gate.
+static GATE: OnceLock<Arc<SourceGate>> = OnceLock::new();
+
+/// Install validated limits before listeners or worker tasks start.
+pub(crate) fn configure(config: Config) -> Result<(), ramflux_node_core::NodeCoreError> {
+    GATE.set(Arc::new(SourceGate::new(config))).map_err(|_| {
+        ramflux_node_core::NodeCoreError::ItestHttp("group source gate already configured".into())
+    })
+}
+
+/// The process-wide gate. Direct transport test fixtures use the shipped defaults.
 pub(crate) fn gate() -> &'static Arc<SourceGate> {
-    static GATE: OnceLock<Arc<SourceGate>> = OnceLock::new();
     GATE.get_or_init(Arc::default)
 }
 
@@ -142,6 +157,40 @@ pub(crate) fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configured_values_are_enforced_by_the_limiter() {
+        let config = Config::from_lookup(|key| {
+            Some(std::ffi::OsString::from(if key.ends_with("OPENS_PER_SOURCE_PER_MINUTE") {
+                "2"
+            } else if key.ends_with("OPERATIONS_PER_SOURCE_PER_MINUTE") {
+                "3"
+            } else {
+                "1"
+            }))
+        })
+        .expect("test: operator settings parse");
+        let gate = Arc::new(SourceGate::new(config));
+        let first = gate.begin("a", 0).expect("test: configured live slot");
+        assert_eq!(
+            gate.begin("a", 0).err(),
+            Some("rate_limited"),
+            "configured live limit of one is enforced"
+        );
+        for _ in 0..3 {
+            assert!(first.allow_op(0), "test: operation within configured budget");
+        }
+        assert!(!first.allow_op(0), "configured fourth operation is refused");
+        assert!(gate.begin("b", 0).is_ok(), "operator limits remain per source");
+        drop(first);
+        drop(gate.begin("a", 0).expect("test: second configured open"));
+        assert_eq!(
+            gate.begin("a", 0).err(),
+            Some("rate_limited"),
+            "configured third open is refused"
+        );
+        assert!(gate.begin("a", WINDOW_MS).is_ok(), "configured open window rolls");
+    }
 
     #[test]
     fn opens_ops_and_live_sessions_are_counted_per_source_in_memory() {

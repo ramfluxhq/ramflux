@@ -1059,10 +1059,7 @@ fn info_value(
         "push": routes::mode_name(parts.store.push_mode(&group.group_id)?),
         "catch_up": catch_up_view(parts, group)?,
         "privacy_delay": privacy_view(parts, group, now_ms)?,
-        "quota": {
-            "post": bucket_json(quota.post_limit, quota.post_spent, quota.open_first_day),
-            "commit": bucket_json(quota.commit_limit, quota.commit_spent, quota.open_first_day),
-        },
+        "quota": quota_json(&quota),
         "last_log_seq": group.log_seq,
         "pending_requests": pending_requests,
         "head_commit_log_seq": head_commit_log_seq,
@@ -1092,6 +1089,13 @@ fn info_value(
     object
         .insert("readiness".to_owned(), readiness_value(parts.store, group, &roster, owner_known)?);
     Ok(value)
+}
+
+fn quota_json(quota: &QuotaView) -> Value {
+    json!({
+        "post": bucket_json(quota.post_limit, quota.post_spent, quota.post_first_day),
+        "commit": bucket_json(quota.commit_limit, quota.commit_spent, quota.commit_first_day),
+    })
 }
 
 fn bucket_json(limit: u32, spent: u32, first_day: u32) -> Value {
@@ -1286,9 +1290,9 @@ pub(super) fn state_value(state: &SendState, quota: &QuotaView) -> (String, Valu
         }
         SendState::RateLimited { bucket, .. } => {
             let (limit, first_day) = match *bucket {
-                "commit" => (quota.commit_limit, quota.open_first_day),
+                "commit" => (quota.commit_limit, quota.commit_first_day),
                 "open" => (quota.open_per_day, quota.open_first_day),
-                _ => (quota.post_limit, quota.open_first_day),
+                _ => (quota.post_limit, quota.post_first_day),
             };
             (
                 "rate_limited".to_owned(),
@@ -1476,5 +1480,43 @@ fn invalid(what: &str) -> SdkError {
         code: "InvalidArgument".to_owned(),
         message: what.to_owned(),
         body: Box::new(json!({ "field": what })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quota_display_and_refusal_details_use_each_buckets_first_day() {
+        let quota = QuotaView {
+            post_limit: 500,
+            post_spent: 0,
+            post_first_day: 20,
+            commit_limit: 96,
+            commit_spent: 0,
+            commit_first_day: 16,
+            open_per_day: 96,
+            open_first_day: 32,
+        };
+        let display = quota_json(&quota);
+        assert_eq!(
+            display.get("post").and_then(|row| row.get("first_day")),
+            Some(&json!(20)),
+            "Post display must not borrow Open's allowance"
+        );
+        assert_eq!(
+            display.get("commit").and_then(|row| row.get("first_day")),
+            Some(&json!(16)),
+            "Commit display must not borrow Open's allowance"
+        );
+        for (bucket, first_day) in [("post", 20), ("commit", 16), ("open", 32)] {
+            let (_, detail) = state_value(&SendState::RateLimited { bucket }, &quota);
+            assert_eq!(
+                detail.get("first_day"),
+                Some(&json!(first_day)),
+                "refusal detail must report the requested bucket's first-day quota"
+            );
+        }
     }
 }
