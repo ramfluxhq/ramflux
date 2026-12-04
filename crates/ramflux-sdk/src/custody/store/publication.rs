@@ -69,7 +69,9 @@ pub(crate) fn accept_publication(
     ));
     let result = (|| -> Result<(), SdkError> {
         create_private_temp(&temp, &bytes)?;
-        fs::rename(&temp, dir.join("authority.json"))?;
+        super::record_trace::write("accept_publication", root, id, &account.stored.record, || {
+            fs::rename(&temp, dir.join("authority.json"))
+        })?;
         crate::platform::fs::sync_path(&dir)?;
         Ok(())
     })();
@@ -113,7 +115,9 @@ pub(crate) fn remember_issued_layers(
     ));
     let result = (|| -> Result<(), SdkError> {
         create_private_temp(&temp, &bytes)?;
-        fs::rename(&temp, dir.join("authority.json"))?;
+        super::record_trace::write("remember_issued_layers", root, id, &stored.record, || {
+            fs::rename(&temp, dir.join("authority.json"))
+        })?;
         crate::platform::fs::sync_path(&dir)?;
         Ok(())
     })();
@@ -150,7 +154,9 @@ pub(crate) fn remember_refresh_conflict(
     ));
     let result = (|| -> Result<(), SdkError> {
         create_private_temp(&temp, &bytes)?;
-        fs::rename(&temp, dir.join("authority.json"))?;
+        super::record_trace::write("remember_refresh_conflict", root, id, &stored.record, || {
+            fs::rename(&temp, dir.join("authority.json"))
+        })?;
         crate::platform::fs::sync_path(&dir)?;
         Ok(())
     })();
@@ -187,7 +193,13 @@ pub(crate) fn remember_refresh_observation(
     ));
     let result = (|| -> Result<(), SdkError> {
         create_private_temp(&temp, &bytes)?;
-        fs::rename(&temp, dir.join("authority.json"))?;
+        super::record_trace::write(
+            "remember_refresh_observation",
+            root,
+            id,
+            &stored.record,
+            || fs::rename(&temp, dir.join("authority.json")),
+        )?;
         crate::platform::fs::sync_path(&dir)?;
         Ok(())
     })();
@@ -234,7 +246,9 @@ pub(crate) fn remember_pending_conflict(
     ));
     let result = (|| -> Result<(), SdkError> {
         create_private_temp(&temp, &bytes)?;
-        fs::rename(&temp, dir.join("authority.json"))?;
+        super::record_trace::write("remember_pending_conflict", root, id, &stored.record, || {
+            fs::rename(&temp, dir.join("authority.json"))
+        })?;
         crate::platform::fs::sync_path(&dir)?;
         Ok(())
     })();

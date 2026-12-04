@@ -556,7 +556,7 @@ fn refresh_inner(
         && authority.publication.record.body.master_certificate
             != account.record().body.master_certificate
     {
-        return Err(SdkError::PairingCode("HeadChanged"));
+        return Err(super::publication::head_changed("acknowledge_refresh_master_certificate"));
     }
     let target = target_install(root, &account, authority, owners.head.as_ref())?;
     custody::verify_pairing_local(&target, authority, vault, now)?;
