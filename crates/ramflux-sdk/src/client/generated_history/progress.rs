@@ -24,11 +24,9 @@ impl RamfluxClient {
         }
         // The receiver has no authenticated terminal notice. Its own enrollment clock
         // supplies a conservative bound; receiving visible pages cannot prove there is no tail.
-        let receiver_deadline =
-            db.load_actor_state::<u64>("history/enrollment-received")?.map(|at| {
-                at.saturating_add(ramflux_storage::PAIRING_HISTORY_LIFETIME_SECONDS)
-                    .saturating_add(crate::custody::pairing::readiness::DECLARATION_MARGIN_SECONDS)
-            });
+        let receiver_deadline = db.received_pairing_history_deadline()?.map(|deadline| {
+            deadline.saturating_add(crate::custody::pairing::readiness::DECLARATION_MARGIN_SECONDS)
+        });
         let now = crate::custody::network_now()?;
         let receiver_expired = receiver_deadline.is_some_and(|deadline| now >= deadline);
         let incomplete = receiver_expired

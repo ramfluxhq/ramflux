@@ -115,8 +115,15 @@ pub(crate) mod tests {
             publication: native.publication.clone(),
             custodian_publication: native.custodian_publication.clone(),
         };
-        crate::custody::accept_publication(&account_root, &id, &authority, now)
-            .map_err(|error| format!("layer declaration adoption: {error:?}"))?;
+        crate::custody::pairing::refresh_authority(
+            &account_root,
+            fixture.client.account_db()?,
+            fixture.vault.as_ref(),
+            &id,
+            &authority,
+            now,
+        )
+        .map_err(|error| format!("layer declaration installation: {error:?}"))?;
         fixture.manifest = crate::prekey::SdkDeviceManifestResponse::from_native(native)?;
         fixture
             .client

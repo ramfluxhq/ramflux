@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Span Brain
 
-//! Enrollment-only automatic history attempts, stored in its excluded local ledger.
+//! Enrollment history attempts and receiver observations in the excluded device-local ledger.
 use crate::{AccountDb, AdoptionRow, StorageError, TerminalRow};
 use ramflux_protocol::custody::{DeviceRef, Publication};
 use rusqlite::{OptionalExtension as _, params};
@@ -39,6 +39,8 @@ enum Phase {
     Attempted,
     Done,
     Failed,
+    /// Receiver-local enrollment observation; never selected as outgoing work.
+    Receiving,
 }
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -124,25 +126,30 @@ impl AccountDb {
         terminal: &TerminalRow,
     ) -> Result<(), StorageError> {
         let Some(head) = self.pairing_head()? else { return Ok(()) };
-        if head.kind == "enroll" && adoption.local_role == "secondary" {
-            self.persist_actor_state("history/enrollment-received", &terminal.finished_at)?;
-        }
-        if head.kind != "enroll" || adoption.local_role != "primary" {
+        let receiving = adoption.local_role == "secondary";
+        if head.kind != "enroll" || (!receiving && adoption.local_role != "primary") {
             return Ok(());
         }
-        let live = self
-            .pairing_live_rows()?
-            .into_iter()
-            .find(|row| row.operation_id == terminal.operation_id)
-            .ok_or_else(wrong)?;
-        if live.role != "initiator" || live.context.is_none() || live.transcript_hash.is_none() {
-            return Ok(());
+        if !receiving {
+            let live = self
+                .pairing_live_rows()?
+                .into_iter()
+                .find(|row| row.operation_id == terminal.operation_id)
+                .ok_or_else(wrong)?;
+            if live.role != "initiator" || live.context.is_none() || live.transcript_hash.is_none()
+            {
+                return Ok(());
+            }
         }
         if head.state != "acknowledged"
             || head.operation_id != terminal.operation_id
             || head.generation != terminal.generation
             || head.candidate_hash != adoption.record_hash
-            || head.publisher_ref != adoption.local_ref
+            || (if receiving {
+                head.recipient_ref.as_deref()
+            } else {
+                Some(head.publisher_ref.as_slice())
+            }) != Some(adoption.local_ref.as_slice())
             || terminal.outcome != "completed"
         {
             return Err(wrong());
@@ -154,7 +161,7 @@ impl AccountDb {
             operation_id: terminal.operation_id.clone(),
             record_hash: adoption.record_hash.clone(),
             record_epoch: publication.record.body.device_set_epoch,
-            source_ref: ramflux_protocol::parse_i_json(&adoption.local_ref)?,
+            source_ref: ramflux_protocol::parse_i_json(&head.publisher_ref)?,
             target_ref: ramflux_protocol::parse_i_json(target)?,
         };
         if publication.record.body.account_anchor != self.principal_commitment
@@ -173,6 +180,23 @@ impl AccountDb {
         )? {
             return Ok(());
         }
+        let queued: u64 = self.connection.query_row("SELECT count(*) FROM pairing_own_sync WHERE operation_kind=?1 AND CASE WHEN length(response_json)<=2048 AND json_valid(response_json) THEN json_extract(response_json,'$.phase') END='queued'",params![KIND],|row|row.get(0))?;
+        let phase = if receiving {
+            Phase::Receiving
+        } else if queued < 3 {
+            Phase::Queued
+        } else {
+            Phase::Failed
+        };
+        self.insert_own_sync(Stored {
+            version: 1,
+            job,
+            phase,
+            queued_at: terminal.finished_at,
+            result: (phase == Phase::Failed).then(|| "Busy".into()),
+        })
+    }
+    fn insert_own_sync(&self, stored: Stored) -> Result<(), StorageError> {
         self.connection.execute("DELETE FROM pairing_own_sync WHERE operation_kind=?1 AND operation_id IN(SELECT operation_id FROM pairing_own_sync WHERE operation_kind=?1 AND CASE WHEN length(response_json)<=2048 AND json_valid(response_json) THEN json_extract(response_json,'$.phase') END IN ('done','failed') ORDER BY operation_id LIMIT max(0,(SELECT count(*) FROM pairing_own_sync WHERE operation_kind=?1)-127))",params![KIND])?;
         let count: u64 = self.connection.query_row(
             "SELECT count(*) FROM pairing_own_sync WHERE operation_kind=?1",
@@ -185,14 +209,7 @@ impl AccountDb {
             );
             return Ok(());
         }
-        let queued: u64 = self.connection.query_row("SELECT count(*) FROM pairing_own_sync WHERE operation_kind=?1 AND CASE WHEN length(response_json)<=2048 AND json_valid(response_json) THEN json_extract(response_json,'$.phase') END='queued'",params![KIND],|row|row.get(0))?;
-        let stored = Stored {
-            version: 1,
-            job,
-            phase: if queued < 3 { Phase::Queued } else { Phase::Failed },
-            queued_at: terminal.finished_at,
-            result: (queued >= 3).then(|| "Busy".into()),
-        };
+        let operation = key(&stored.job.operation_id);
         let bytes = String::from_utf8(stored.encode(self)?).map_err(|_| wrong())?;
         let fingerprint = ramflux_crypto::blake3_256_base64url(
             "ramflux.pairing.own_sync.v1",
@@ -285,6 +302,29 @@ impl AccountDb {
                 deadline =
                     Some(deadline.map_or(row.job.deadline, |old: u64| old.min(row.job.deadline)));
             }
+        }
+        Ok(deadline)
+    }
+
+    /// Latest receiver-local enrollment deadline, excluding the SDK's clock margin.
+    /// This observation never queues a sender job and remains local across full transfers.
+    /// # Errors
+    /// Returns SQLite or malformed-ledger errors.
+    pub fn received_pairing_history_deadline(&self) -> Result<Option<u64>, StorageError> {
+        let mut statement = self.connection.prepare(
+            "SELECT operation_id FROM pairing_own_sync WHERE operation_kind=?1 AND CASE WHEN length(response_json)<=2048 AND json_valid(response_json) THEN json_extract(response_json,'$.phase') END='receiving' ORDER BY operation_id LIMIT 128")?;
+        let ids = statement
+            .query_map(params![KIND], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut deadline = None;
+        for id in ids {
+            let operation = id.strip_prefix("pairing-own-sync:").ok_or_else(wrong)?;
+            let row = self.own_sync_stored(operation)?.ok_or_else(wrong)?;
+            if row.phase != Phase::Receiving {
+                return Err(wrong());
+            }
+            deadline =
+                Some(deadline.map_or(row.job.deadline, |old: u64| old.max(row.job.deadline)));
         }
         Ok(deadline)
     }
