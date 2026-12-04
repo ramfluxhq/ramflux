@@ -35,6 +35,13 @@ pub struct VideoStatus {
     pub charged_dynamic_bytes: usize,
 }
 
+#[derive(Clone, Copy)]
+enum ReceiveBoundary {
+    Complete,
+    Partial,
+    Discarding,
+}
+
 pub(crate) struct VideoState {
     trace: Option<Arc<Trace>>,
     crypto: Option<VideoCrypto>,
@@ -42,6 +49,7 @@ pub(crate) struct VideoState {
     completed: VecDeque<VideoFrame>,
     generation: u64,
     waiting_idr: bool,
+    boundary: ReceiveBoundary,
     unknown_keys: u64,
     rejected: u64,
     wake: Arc<Notify>,
@@ -60,6 +68,7 @@ impl VideoState {
             completed: VecDeque::with_capacity(2),
             generation: 1,
             waiting_idr: true,
+            boundary: ReceiveBoundary::Complete,
             unknown_keys: 0,
             rejected: 0,
             wake: Arc::new(Notify::new()),
@@ -126,6 +135,11 @@ impl VideoState {
         if let Some(builder) = self.builder.as_mut() {
             builder.reset();
         }
+        // Pop retains lookahead from the next AU. Reset discards its prefix;
+        // drain that AU's suffix before attempting authentication again.
+        if !matches!(self.boundary, ReceiveBoundary::Complete) {
+            self.boundary = ReceiveBoundary::Discarding;
+        }
         self.completed.clear();
         self.waiting_idr = true;
         self.rejected = self.rejected.saturating_add(1);
@@ -149,10 +163,20 @@ impl VideoState {
 
     fn packet(&mut self, now: Instant, packet: &Packet) -> Result<(), Error> {
         self.service(now);
-        let builder = self.builder.as_mut().ok_or_else(profile::reject)?;
+        let builder = self.builder.as_ref().ok_or_else(profile::reject)?;
         if packet.header.ssrc != builder.ssrc() {
             return Err(profile::reject());
         }
+        if matches!(self.boundary, ReceiveBoundary::Discarding) {
+            if packet.header.marker {
+                self.boundary = ReceiveBoundary::Complete;
+            }
+            self.record(Stage::Ignored, 1);
+            return Ok(());
+        }
+        self.boundary =
+            if packet.header.marker { ReceiveBoundary::Complete } else { ReceiveBoundary::Partial };
+        let builder = self.builder.as_mut().ok_or_else(profile::reject)?;
         if !builder.push(now, packet) {
             self.record(Stage::SampleRejected, 1);
             self.loss();
@@ -256,6 +280,7 @@ impl VideoFoundation {
         state.record(Stage::Cleared, u64::try_from(state.completed.len()).unwrap_or(u64::MAX));
         state.completed.clear();
         state.waiting_idr = true;
+        state.boundary = ReceiveBoundary::Complete;
         state.builder = Some(BoundedH264::new(ssrc));
         state.wake.notify_one();
         Ok(())
@@ -271,6 +296,7 @@ impl VideoFoundation {
         state.record(Stage::Cleared, u64::try_from(state.completed.len()).unwrap_or(u64::MAX));
         state.completed.clear();
         state.waiting_idr = true;
+        state.boundary = ReceiveBoundary::Complete;
         Ok(())
     }
 
