@@ -60,7 +60,9 @@ impl AccountRuntime {
             let _ = reply.send(Err(SdkError::PairingCode("Busy")));
             return;
         }
-        let declaration = if !self.state.accounts.contains_key(&self.id) {
+        let declaration = if self.state.accounts.contains_key(&self.id) {
+            None
+        } else {
             match crate::client::device_label::pairing_declaration(
                 &command.request.method,
                 &command.request.body,
@@ -71,8 +73,6 @@ impl AccountRuntime {
                     return;
                 }
             }
-        } else {
-            None
         };
         let staged = match self.prepare_pairing_owner(&command).await {
             Ok(staged) => staged,
