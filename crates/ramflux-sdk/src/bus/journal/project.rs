@@ -131,6 +131,10 @@ fn activity_topic(key: &str) -> Option<&'static str> {
 
 fn state(client: &RamfluxClient, key: &str, events: &mut Vec<Projection>) -> Result<(), SdkError> {
     let db = client.account_db()?;
+    if let Some(progress) = client.generated_history_progress_row(key)? {
+        events.push(("device.sync.progress".into(), progress, None));
+        return Ok(());
+    }
     if let Some(topic) = activity_topic(key)
         && let Some(value) = db.load_actor_state::<Value>(key)?
     {

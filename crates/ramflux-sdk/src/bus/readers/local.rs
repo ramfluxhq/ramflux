@@ -105,6 +105,9 @@ pub(super) fn read(
 ) -> Result<Option<Value>, SdkError> {
     let value = match request.method.as_str() {
         "account.status" => status(client, view)?,
+        "device.sync.status" => {
+            super::super::dispatch::device::history_sync_status(client, request)?
+        }
         "contact.list" => contacts(client, view)?,
         "contact.requests.list" => client.contact_requests_list()?,
         "contact.requests.policy.get" => {

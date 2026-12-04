@@ -6,7 +6,53 @@
 use super::*;
 use rusqlite::OptionalExtension;
 
+/// Content-free ordered position for the bounded own-device history scan.
+#[derive(Clone, Debug)]
+pub struct HistoryMessagePosition {
+    /// Native conversation identifier.
+    pub conversation: String,
+    /// Original projection timestamp.
+    pub created_at: i64,
+    /// Native message identifier.
+    pub message: String,
+    /// An erased row advances the scan without exporting content.
+    pub deleted: bool,
+}
+
 impl AccountDb {
+    /// Read at most 256 content-free positions after an exclusive ordered cursor.
+    /// # Errors
+    /// Returns storage errors; never loads message bodies or receipts.
+    pub fn history_message_positions(
+        &self,
+        after: Option<(&str, i64, &str)>,
+    ) -> Result<Vec<HistoryMessagePosition>, StorageError> {
+        let sql = if after.is_some() {
+            "SELECT conversation_id, created_at, message_id, deleted
+             FROM direct_message_projection
+             WHERE (conversation_id, created_at, message_id) > (?1, ?2, ?3)
+             ORDER BY conversation_id, created_at, message_id LIMIT 256"
+        } else {
+            "SELECT conversation_id, created_at, message_id, deleted
+             FROM direct_message_projection
+             WHERE conversation_id >= ?1 AND created_at >= ?2 AND message_id >= ?3
+             ORDER BY conversation_id, created_at, message_id LIMIT 256"
+        };
+        let mut statement = self.connection.prepare(sql)?;
+        let (conversation, created_at, message) = after.unwrap_or(("", i64::MIN, ""));
+        statement
+            .query_map(params![conversation, created_at, message], |row| {
+                Ok(HistoryMessagePosition {
+                    conversation: row.get(0)?,
+                    created_at: row.get(1)?,
+                    message: row.get(2)?,
+                    deleted: row.get::<_, i64>(3)? != 0,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(StorageError::from)
+    }
+
     pub fn send_direct_message(
         &self,
         conversation_id: &str,
