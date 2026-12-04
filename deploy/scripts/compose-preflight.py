@@ -485,6 +485,12 @@ def validate_podman_arguments(arguments):
 def validate_rendered(environments):
     invalid = set()
     for environment in environments:
+        if environment.get("RAMFLUX_USERNAME_ROLE") == "home":
+            required = ("CENTER_URL", "CENTER_ID", "CENTER_PUBLIC_KEY", "CENTER_TLS_SERVER_NAME",
+                        "CENTER_CA_FILE", "TRUST_GENERATION", "HOME_DB", "HOME_URL",
+                        "HOME_TLS_SERVER_NAME", "LISTEN_ADDR")
+            invalid.update("RAMFLUX_USERNAME_" + suffix for suffix in required
+                           if not environment.get("RAMFLUX_USERNAME_" + suffix, "").strip())
         for key, value in environment.items():
             if value.strip() == PUBLIC_SECRET or RENDERED_EXPRESSION.search(value):
                 invalid.add(key)
