@@ -11,6 +11,8 @@ const MAX_PER_WINDOW: usize = 6;
 const RATE_WINDOW_MS: u64 = 60_000;
 /// Tracked (conversation, pair) entries; the least recently used one is evicted first.
 const MAX_ENTRIES: usize = 256;
+/// Deduplicate the bounded recent own-publication observations for each pair.
+const MAX_OUTGOING_IDS: usize = 16;
 
 /// Kind of a message author, from the MLS roster AI flag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,6 +55,7 @@ struct Entry {
     hops: u32,
     forwards: VecDeque<u64>,
     last_message: String,
+    outgoing: VecDeque<String>,
     last_used_ms: u64,
 }
 
@@ -69,6 +72,27 @@ impl LoopGuard {
         }
     }
 
+    /// Count our published side of the same exchange without spending an inbound rate slot.
+    /// Both hosts see the same group posts, so four hops bounds the entire pair's exchange.
+    pub(crate) fn outgoing(
+        &mut self,
+        conversation: &str,
+        own: &str,
+        peer: &str,
+        message_id: &str,
+        now_ms: u64,
+    ) {
+        let Some(entry) = self.entry(conversation, own, peer, now_ms) else { return };
+        if !entry.outgoing.iter().any(|id| id == message_id) {
+            entry.hops = entry.hops.saturating_add(1).min(MAX_HOPS);
+            if entry.outgoing.len() >= MAX_OUTGOING_IDS {
+                entry.outgoing.pop_front();
+            }
+            entry.outgoing.push_back(message_id.to_owned());
+        }
+        entry.last_used_ms = now_ms;
+    }
+
     /// Decides whether an agent-authored message may become an inbound turn, and counts it.
     pub(crate) fn admit(
         &mut self,
@@ -78,6 +102,41 @@ impl LoopGuard {
         message_id: &str,
         now_ms: u64,
     ) -> Admission {
+        let Some(entry) = self.entry(conversation, own, author, now_ms) else {
+            return Admission { verdict: Verdict::HopLimit, hops: 0, window: 0 };
+        };
+        entry.last_used_ms = now_ms;
+        if entry.last_message == message_id {
+            return Admission {
+                verdict: Verdict::Forward,
+                hops: entry.hops,
+                window: entry.forwards.len(),
+            };
+        }
+        while entry.forwards.front().is_some_and(|at| now_ms.saturating_sub(*at) >= RATE_WINDOW_MS)
+        {
+            entry.forwards.pop_front();
+        }
+        let verdict = if entry.hops >= MAX_HOPS {
+            Verdict::HopLimit
+        } else if entry.forwards.len() >= MAX_PER_WINDOW {
+            Verdict::RateLimit
+        } else {
+            entry.hops += 1;
+            entry.forwards.push_back(now_ms);
+            message_id.clone_into(&mut entry.last_message);
+            Verdict::Forward
+        };
+        Admission { verdict, hops: entry.hops, window: entry.forwards.len() }
+    }
+
+    fn entry(
+        &mut self,
+        conversation: &str,
+        own: &str,
+        author: &str,
+        now_ms: u64,
+    ) -> Option<&mut Entry> {
         let pair = if own <= author {
             (own.to_owned(), author.to_owned())
         } else {
@@ -106,35 +165,11 @@ impl LoopGuard {
                 hops: 0,
                 forwards: VecDeque::new(),
                 last_message: String::new(),
+                outgoing: VecDeque::new(),
                 last_used_ms: now_ms,
             });
-            self.entries.len() - 1
+            self.entries.len().checked_sub(1)?
         };
-        let Some(entry) = self.entries.get_mut(index) else {
-            return Admission { verdict: Verdict::HopLimit, hops: 0, window: 0 };
-        };
-        entry.last_used_ms = now_ms;
-        if entry.last_message == message_id {
-            return Admission {
-                verdict: Verdict::Forward,
-                hops: entry.hops,
-                window: entry.forwards.len(),
-            };
-        }
-        while entry.forwards.front().is_some_and(|at| now_ms.saturating_sub(*at) >= RATE_WINDOW_MS)
-        {
-            entry.forwards.pop_front();
-        }
-        let verdict = if entry.hops >= MAX_HOPS {
-            Verdict::HopLimit
-        } else if entry.forwards.len() >= MAX_PER_WINDOW {
-            Verdict::RateLimit
-        } else {
-            entry.hops += 1;
-            entry.forwards.push_back(now_ms);
-            message_id.clone_into(&mut entry.last_message);
-            Verdict::Forward
-        };
-        Admission { verdict, hops: entry.hops, window: entry.forwards.len() }
+        self.entries.get_mut(index)
     }
 }

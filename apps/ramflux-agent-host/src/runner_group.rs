@@ -24,9 +24,7 @@ impl<E: EngineProvider> AgentHost<E> {
         now_ms: u64,
     ) -> Result<()> {
         let post = &event.body["post"];
-        if !matches!(post["kind"].as_str(), Some("text" | "attachment"))
-            || post["author"]["is_me"] == true
-        {
+        if !matches!(post["kind"].as_str(), Some("text" | "attachment")) {
             return Ok(());
         }
         let group = participant::field(&event.body, "group_id")?;
@@ -44,6 +42,10 @@ impl<E: EngineProvider> AgentHost<E> {
             return Ok(());
         }
         let anchor = self.group_self_anchor(bus, group).await?;
+        if current["author"]["is_me"] == true || current["author"]["anchor"] == anchor {
+            self.observe_group_output(bus, group, &current, &anchor, now_ms).await?;
+            return Ok(());
+        }
         let mentioned = participant::group_mentions(&current, &anchor);
         let reply_author = participant::group_reply_author(bus, group, &current, &anchor).await?;
         let addressed =
@@ -62,6 +64,51 @@ impl<E: EngineProvider> AgentHost<E> {
             return Ok(());
         }
         self.forward_group(bus, &current, GroupForward { group, id, addressed, seq, now_ms }).await
+    }
+
+    async fn observe_group_output(
+        &mut self,
+        bus: &mut impl AgentBus,
+        group: &str,
+        post: &Value,
+        anchor: &str,
+        now_ms: u64,
+    ) -> Result<()> {
+        for peer in outgoing_agent_targets(bus, group, post).await? {
+            self.loop_guard.outgoing(
+                group,
+                anchor,
+                &peer,
+                participant::field(post, "post_id")?,
+                now_ms,
+            );
+        }
+        Ok(())
+    }
+
+    async fn group_post_state(
+        &mut self,
+        bus: &mut impl AgentBus,
+        event: &LocalBusFrame,
+        now_ms: u64,
+    ) -> Result<()> {
+        if event.body["state"] != "sent" {
+            return Ok(());
+        }
+        let group = participant::field(&event.body, "group_id")?;
+        let id = participant::field(&event.body, "post_id")?;
+        let Some(sequence) = event.body["log_seq"].as_u64() else { return Ok(()) };
+        let Some(post) = crate::group_history::at(bus, group, id, sequence).await? else {
+            return Ok(());
+        };
+        if !matches!(post["kind"].as_str(), Some("text" | "attachment")) {
+            return Ok(());
+        }
+        let anchor = self.group_self_anchor(bus, group).await?;
+        if post["author"]["is_me"] == true || post["author"]["anchor"] == anchor {
+            self.observe_group_output(bus, group, &post, &anchor, now_ms).await?;
+        }
+        Ok(())
     }
 
     async fn forward_group(
@@ -226,7 +273,8 @@ impl<E: EngineProvider> AgentHost<E> {
             Some("post_deleted" | "post_edited") => {
                 self.group_mutation(bus, event, seq, now_ms).await
             }
-            Some("read" | "post_state") => Ok(()),
+            Some("post_state") => self.group_post_state(bus, event, now_ms).await,
+            Some("read") => Ok(()),
             _ => {
                 self.group_departure(bus, event, seq, now_ms).await?;
                 self.cancel_removed_conversations(bus, seq, now_ms).await
@@ -316,6 +364,64 @@ impl<E: EngineProvider> AgentHost<E> {
             }
         }
     }
+}
+
+/// Resolve the other agent only through authenticated group projections. Self-authored posts
+/// are observed for hop accounting, but never submitted to the engine.
+async fn outgoing_agent_targets(
+    bus: &mut impl AgentBus,
+    group: &str,
+    post: &Value,
+) -> Result<Vec<String>> {
+    let mut targets = Vec::new();
+    if let Some(reply) = post["reply_to"].as_str()
+        && let Some(source) =
+            crate::group_history::find(bus, group, reply, post["log_seq"].as_u64()).await?
+        && source["author"]["ai_flag"] == true
+        && source["author"]["is_me"] == false
+    {
+        targets.push(participant::field(&source["author"], "anchor")?.to_owned());
+    }
+    let mentions = post["mentions"].as_array().ok_or(Error::State)?;
+    if mentions.is_empty() {
+        return Ok(targets);
+    }
+    if mentions.len() > 256 {
+        return Err(Error::Limit);
+    }
+    let mut cursor = Value::Null;
+    for _ in 0..10 {
+        let page = bus
+            .request(
+                "group.members",
+                serde_json::json!({"group_id":group,"limit":200,"cursor":cursor}),
+                None,
+            )
+            .await?;
+        let rows = page["rows"].as_array().ok_or(Error::State)?;
+        if rows.len() > 200 {
+            return Err(Error::Limit);
+        }
+        for row in rows {
+            if row["ai_flag"] == true && row["is_me"] == false {
+                let anchor = participant::field(row, "anchor")?;
+                if mentions.iter().any(|value| value == anchor)
+                    && !targets.iter().any(|target| target == anchor)
+                {
+                    targets.push(anchor.to_owned());
+                }
+            }
+        }
+        let next = page["cursor"].clone();
+        if next.is_null() {
+            return Ok(targets);
+        }
+        if next == cursor || !next.is_string() {
+            return Err(Error::State);
+        }
+        cursor = next;
+    }
+    Err(Error::Limit)
 }
 
 struct GroupForward<'a> {
