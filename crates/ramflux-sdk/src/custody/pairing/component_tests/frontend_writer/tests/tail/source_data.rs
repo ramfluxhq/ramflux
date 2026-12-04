@@ -190,7 +190,7 @@ async fn primary_operations(rig: &Rig, target: &mut crate::RamfluxClient) -> Tes
     );
     target.initialize_born_v3_branch(b.local_device_id()?, rig.participant_b.vault.clone()).await?;
     assert!(
-        target.account_db()?.next_pairing_own_sync()?.is_none(),
+        target.account_db()?.next_pairing_own_sync(crate::custody::network_now()?)?.is_none(),
         "test: full transfer scheduled redundant enrollment history export"
     );
     Ok(())

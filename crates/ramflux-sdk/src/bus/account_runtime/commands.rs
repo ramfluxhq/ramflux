@@ -533,12 +533,12 @@ impl AccountRuntime {
                 }
             }
         }
-        let (command, reply) = self.defer_recovery_layer(command, reply)?;
+        let (command, reply) = self.defer_pairing_layer(command, reply)?;
         self.defer_initial_receive(command, reply)
     }
 
-    fn defer_recovery_layer(
-        &self,
+    fn defer_pairing_layer(
+        &mut self,
         command: AccountCommand,
         reply: CommandReply,
     ) -> Option<(AccountCommand, CommandReply)> {
@@ -551,7 +551,7 @@ impl AccountRuntime {
         let deadline = admission.command_deadline;
         let generation = crate::custody::pairing::activate::INSTALL_GENERATION
             .load(std::sync::atomic::Ordering::Acquire);
-        match self.recovery_layer_missing() {
+        match self.pairing_layer_missing() {
             Ok(false) => return Some((command, reply)),
             Err(error) => {
                 let _ = reply.send(Err(error));
@@ -563,14 +563,20 @@ impl AccountRuntime {
             let _ = reply.send(Err(SdkError::PairingCode("PublicationPending")));
             return None;
         }
-        // Recovery creates the primary without a declaration. Its first courier install
-        // must settle before Issue freezes the head; parking releases this writer to do it.
-        tracing::debug!(reason = "recovery_initial_layer", "pairing Issue waiting for publication");
+        if let Some(account) = self.state.accounts.get_mut(&self.id) {
+            account.layer_publish.pairing_requested = true;
+        }
+        // Publication must settle before Issue freezes its head. Parking releases the
+        // writer so the existing layer courier can install a sufficient declaration.
+        tracing::debug!(
+            reason = "pairing_layer_readiness",
+            "pairing Issue waiting for publication"
+        );
         super::command_park::park(&self.id, command, reply, deadline, generation);
         None
     }
 
-    fn recovery_layer_missing(&self) -> Result<bool, SdkError> {
+    fn pairing_layer_missing(&self) -> Result<bool, SdkError> {
         let Some(native) = self
             .state
             .accounts
@@ -579,21 +585,14 @@ impl AccountRuntime {
         else {
             return Ok(false);
         };
-        let body = &native.record().body;
-        if native.branch_pending()
-            || native.authority_blocked()
-            || native.state() != crate::custody::CreationState::Live
-            || body.principal_kind != ramflux_protocol::PrincipalKind::Human
-            || body.master_certificate.body.range_index <= 1
-        {
+        let local = native.local_device_id()?;
+        if native.record().body.master_certificate.body.primary_device_ref.device_id != local {
             return Ok(false);
         }
-        let local = native.local_device_id()?;
-        Ok(body.master_certificate.body.primary_device_ref.device_id == local
-            && body
-                .devices
-                .iter()
-                .any(|device| device.device_id == local && device.message_layer.is_none()))
+        Ok(!crate::custody::pairing::readiness::layer_ready(
+            native,
+            crate::custody::network_now()?,
+        )?)
     }
 
     fn publish_live_sends(&mut self) {

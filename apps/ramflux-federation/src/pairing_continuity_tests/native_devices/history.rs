@@ -165,7 +165,7 @@ async fn run(late: bool) -> TestResult {
     );
     Box::pin(target.wait_pairing_history(&mut source, &conversation, &message, text)).await?;
     Box::pin(wait_own_history(&mut target, &mut source, (&own_conversation, &own_message))).await?;
-    Box::pin(source.settle_pairing_history()).await?;
+    Box::pin(source.settle_pairing_history(&mut target)).await?;
     assert_eq!(
         (network.objects.puts.load(Ordering::SeqCst), network.objects.gets.load(Ordering::SeqCst)),
         (0, 0),

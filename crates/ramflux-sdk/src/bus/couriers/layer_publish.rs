@@ -49,6 +49,7 @@ const BACKOFF_MAX: Duration = Duration::from_mins(15);
 pub(crate) struct LayerPublishState {
     retry_after: Option<Instant>,
     failures: u32,
+    pub(crate) pairing_requested: bool,
     #[cfg(feature = "test-support")]
     pub(crate) initial_pass_completed: bool,
 }
@@ -68,6 +69,7 @@ impl LayerPublishState {
     }
     fn succeeded(&mut self) {
         self.failures = 0;
+        self.pairing_requested = false;
         self.retry_after = None;
     }
 }
@@ -316,7 +318,8 @@ pub(crate) fn prepare(account: &mut LocalBusAccountState) -> Result<Option<Box<P
     }
     // Enrollment history is bound to the head that enrolled the device and its fetch/persist
     // steps refuse while another head is in flight: a fresh layer head waits for that job.
-    if account.client.account_db()?.next_pairing_own_sync()?.is_some() {
+    if account.client.account_db()?.next_pairing_own_sync(crate::custody::network_now()?)?.is_some()
+    {
         return Ok(None);
     }
     let born = account.client.born_v3_account.as_deref().ok_or(SdkError::NetworkingPending)?;
@@ -329,8 +332,12 @@ pub(crate) fn prepare(account: &mut LocalBusAccountState) -> Result<Option<Box<P
         .ok_or(SdkError::NetworkingPending)?;
     let certificate_expiry =
         device.branch_certificate.as_ref().ok_or(SdkError::NetworkingPending)?.body.expires_at;
-    if !renewal_due(device.message_layer.as_ref(), now) {
+    if !account.layer_publish.pairing_requested && !renewal_due(device.message_layer.as_ref(), now)
+    {
         return secondary::prepare_next(account, &config, now);
+    }
+    if account.layer_publish.pairing_requested && now <= record.body.issued_at {
+        return Ok(None);
     }
     let issued_at = now.max(record.body.issued_at.saturating_add(1));
     let expires_at = issued_at.saturating_add(DECLARATION_VALIDITY_SECONDS).min(certificate_expiry);
