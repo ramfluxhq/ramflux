@@ -21,6 +21,17 @@ pub struct NativePairingNetworkFixture {
     pub config: GatewaySessionConfig,
     pub node: NodeProfile,
 }
+impl NativePairingNetworkFixture {
+    /// Borrow only the admission capability of this fixture's actual unlocked writer.
+    /// No database, key, or strong writer reference escapes through the reader.
+    /// # Errors
+    /// Refuses a fixture client without its selected unlocked account database.
+    pub fn admission_reader(
+        client: &RamfluxClient,
+    ) -> Result<std::sync::Arc<ramflux_storage::PairingAdmissionReader>, SdkError> {
+        Ok(std::sync::Arc::new(client.account_db()?.pairing_admission_reader()))
+    }
+}
 impl AccountSessionHarness {
     /// Attach the enrolled device's actual writer to the production resident host.
     /// # Errors

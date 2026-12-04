@@ -26,7 +26,7 @@ impl Device {
         // Pre-Issue layer publication installs an adoption receipt. Later proofs must read
         // that receipt from the actual writer, including while the participant borrows it.
         let pairing_admission = if primary {
-            Some(Arc::new(client.account_db()?.pairing_admission_reader()))
+            Some(ramflux_sdk::NativePairingNetworkFixture::admission_reader(&client)?)
         } else {
             None
         };
