@@ -373,6 +373,21 @@ impl RamfluxClient {
                 self.receive_device_label(&source, label)
             })?;
         } else if let Some(g::control::Payload::OwnGroup(packet)) = control.payload.as_ref() {
+            if std::env::var_os("RAMFLUX_OWNER_CONTROL_TRACE").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+            {
+                let request = match packet.packet.as_ref() {
+                    Some(g::own_group_control::Packet::Request(request)) => Some(request),
+                    Some(g::own_group_control::Packet::Reply(reply)) => reply.request.as_ref(),
+                    _ => None,
+                };
+                if let Some(request) = request {
+                    tracing::debug!(target: "ramflux_sdk::owner_control",
+                        operation = %blake3::hash(request.operation_id.as_bytes()).to_hex().chars().take(12).collect::<String>(),
+                        group = %blake3::hash(&request.group_id).to_hex().chars().take(12).collect::<String>(),
+                        inbox_seq = entry.inbox_seq, stage = "inbox_receipt", "owner control");
+                }
+            }
             let source = self.authenticated_device_identity(HeadUse::NewAuthorization, entry)?;
             self.apply_generated_metadata_control_once(entry, identity, bytes, || {
                 crate::mls::group::receive_own_control(self, &source, packet)
