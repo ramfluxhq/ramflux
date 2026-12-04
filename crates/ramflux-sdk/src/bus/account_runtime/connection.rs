@@ -72,7 +72,8 @@ impl AccountRuntime {
         work: AccountWork,
     ) -> Result<(), SdkError> {
         #[cfg(test)]
-        let outcome = matches!(&work, AccountWork::Connected { .. } | AccountWork::Failed { .. });
+        let outcome =
+            matches!(work.peek(), AccountWork::Connected { .. } | AccountWork::Failed { .. });
         let result = self.apply_connection_work(work).await;
         #[cfg(test)]
         if outcome && let Some(gate) = &self.state.config.test_network_command_gate {
@@ -211,7 +212,7 @@ impl AccountRuntime {
         #[cfg(test)]
         if self.state.config.test_network_command_gate.is_some() {
             let outcome =
-                matches!(&work, AccountWork::Connected { .. } | AccountWork::Failed { .. });
+                matches!(work.peek(), AccountWork::Connected { .. } | AccountWork::Failed { .. });
             self.apply_connection_work(work).await?;
             if outcome && let Some(gate) = &self.state.config.test_network_command_gate {
                 gate.applied.notify_one();
@@ -230,6 +231,28 @@ impl AccountRuntime {
         &mut self,
         work: AccountWork,
     ) -> Result<(), SdkError> {
+        let (work, stamp) = work.take_stamp();
+        match &work {
+            AccountWork::ApplyPage { entry, .. } => crate::client::call::signal_trace::envelope(
+                "actor_receive_entry",
+                &entry.entry.envelope.envelope_id,
+            ),
+            AccountWork::PrepareMlsReceive { entry, .. } => {
+                crate::client::call::signal_trace::envelope(
+                    "actor_prepare_mls_entry",
+                    &entry.envelope.envelope_id,
+                );
+            }
+            AccountWork::StageIntake { entry, .. } => crate::client::call::signal_trace::envelope(
+                "actor_intake_entry",
+                &entry.envelope.envelope_id,
+            ),
+            _ => {}
+        }
+        let _work_span = match stamp {
+            Some(stamp) => crate::client::call::signal_trace::Work::from_queue(&stamp),
+            None => crate::client::call::signal_trace::Work::start(work.kind(), None),
+        };
         if self.state.accounts.get(&self.id).is_some_and(|account| {
             account
                 .client
@@ -315,6 +338,7 @@ impl AccountRuntime {
         };
         let mut publish_networking = false;
         match work {
+            AccountWork::Stamped { .. } => return Err(super::stopped()),
             AccountWork::Fatal { generation, error } => {
                 if generation == handle.generation() {
                     return Err(error);

@@ -70,6 +70,12 @@ pub(crate) fn log_refusal(code: &CustodyRefusal) {
     tracing::warn!(reason = code.reason_code(), "custody connection refused");
 }
 
+// Labels describe the failed check without exposing channel or account material.
+fn binding_refused(stage: &'static str, reason: &'static str) -> CustodyRefusal {
+    tracing::warn!(stage, reason, "custody proxy binding refused");
+    CustodyRefusal::BindingRefused
+}
+
 fn classify_custody_close(error: &anyhow::Error) -> CustodyRefusal {
     if let Some(code) = error.downcast_ref::<CustodyRefusal>() {
         return code.clone();
@@ -236,7 +242,7 @@ impl Proxy {
             return Err(CustodyRefusal::InvalidInput.into());
         };
         if mode == BindingMode::DirectExporter {
-            return Err(CustodyRefusal::BindingRefused.into());
+            return Err(binding_refused("open", "direct_exporter_at_proxy").into());
         }
         let node = rpc(context, &CustodyMeshRequest::NodeIdentity { record_hash: None })
             .await
@@ -255,11 +261,11 @@ impl Proxy {
         )
         .map_err(|_| CustodyRefusal::AuthorityUnavailable)?;
         if !node.envelope().body.channel_binding_modes.contains(&mode) {
-            return Err(CustodyRefusal::BindingRefused.into());
+            return Err(binding_refused("open", "mode_not_advertised").into());
         }
         if mode == BindingMode::NoChannelBinding {
             if !material.allow_unbound {
-                return Err(CustodyRefusal::BindingRefused.into());
+                return Err(binding_refused("open", "unbound_disabled").into());
             }
             crate::ingress_log::record(crate::ingress_log::Event::NoChannelBinding);
         }
@@ -283,7 +289,7 @@ impl Proxy {
                     && k.proxy_id == context.gateway_id
                     && k.audiences.contains(&audience)
             }) {
-                return Err(CustodyRefusal::BindingRefused.into());
+                return Err(binding_refused("open", "proxy_not_authorized").into());
             }
             Some(signer)
         } else {
@@ -341,6 +347,16 @@ impl Proxy {
         };
         let result = rpc(context, &request).await?;
         if matches!(
+            &result,
+            CustodyServerFrame::Refused { code: CustodyRefusal::BindingRefused, .. }
+        ) {
+            tracing::warn!(
+                stage = "node_rpc",
+                reason = "binding_refused",
+                "custody proxy received node refusal"
+            );
+        }
+        if matches!(
             result,
             CustodyServerFrame::Published { .. }
                 | CustodyServerFrame::Registered { .. }
@@ -383,11 +399,12 @@ impl Proxy {
             },
             CustodyClientFrame::Prove { action, proof } => {
                 if proof.body.binding_mode != self.mode {
-                    return Err(CustodyRefusal::BindingRefused.into());
+                    return Err(binding_refused("prove", "mode_changed").into());
                 }
-                let actual = observed.ok_or(CustodyRefusal::BindingRefused)?;
+                let actual =
+                    observed.ok_or_else(|| binding_refused("prove", "exporter_missing"))?;
                 if actual != proof.body.transport_binding {
-                    return Err(CustodyRefusal::BindingRefused.into());
+                    return Err(binding_refused("prove", "exporter_mismatch").into());
                 }
                 let receipt = if self.mode == BindingMode::HomeRelayReceipt {
                     Some(Box::new(sign_proxy_acceptance(
@@ -631,7 +648,7 @@ async fn tcp_drive(
                     .map(|exporter| branch_exporter_hash(&exporter))
             })
             .transpose()
-            .map_err(|_| CustodyRefusal::BindingRefused)?;
+            .map_err(|_| binding_refused("tcp", "exporter_unavailable"))?;
         let response = tokio::time::timeout_at(
             deadline,
             proxy.frame(context, frame, observed.as_deref(), capacity),
@@ -694,7 +711,7 @@ async fn quic_drive(
                     .map(|exporter| branch_exporter_hash(&exporter))
             })
             .transpose()
-            .map_err(|_| CustodyRefusal::BindingRefused)?;
+            .map_err(|_| binding_refused("quic", "exporter_unavailable"))?;
         let response = tokio::time::timeout_at(
             deadline,
             proxy.frame(context, frame, observed.as_deref(), capacity),

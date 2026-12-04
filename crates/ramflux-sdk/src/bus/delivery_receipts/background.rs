@@ -5,8 +5,8 @@
 
 use super::{
     ATTEMPTS, Duration, GATEWAY_RETRY_AT, GatewayDirectMessage, LIFETIME, LocalBusAccountState,
-    PREFIX, SCAN, SCAN_CURSOR, SdkError, Work, discard, finish, finish_with, mpsc,
-    now_unix_timestamp, postpone, receipt_message,
+    PREFIX, SCAN, SCAN_CURSOR, SdkError, Work, discard, finish, finish_with, now_unix_timestamp,
+    postpone, receipt_message,
 };
 use crate::bus::connection_manager::{AccountWork, SessionContext};
 use crate::client::routed::{SendMaterial, SendMaterialRequest};
@@ -54,7 +54,10 @@ impl ReceiptWork {
     }
 }
 
-pub(crate) async fn run(context: SessionContext, writer: mpsc::Sender<AccountWork>) {
+pub(crate) async fn run(
+    context: SessionContext,
+    writer: crate::bus::connection_manager::WorkSender,
+) {
     let mut cancel = context.cancel.clone();
     loop {
         let result = tokio::select! {
@@ -81,7 +84,7 @@ pub(crate) async fn run(context: SessionContext, writer: mpsc::Sender<AccountWor
 
 async fn pass(
     context: &SessionContext,
-    writer: &mpsc::Sender<AccountWork>,
+    writer: &crate::bus::connection_manager::WorkSender,
 ) -> Result<bool, SdkError> {
     let generation = context.generation;
     let (reply, response) = oneshot::channel();
@@ -484,7 +487,7 @@ pub(crate) async fn test_flush(account: &mut LocalBusAccountState) -> Result<usi
         handle.stop().await;
     }
     account.ensure_gateway_live().await?;
-    let (writer, mut checkpoints) = mpsc::channel(2);
+    let (writer, mut checkpoints) = crate::bus::connection_manager::WorkSender::channel(2);
     let context =
         account.connection.as_ref().ok_or_else(stopped)?.test_context_with_work(writer.clone());
     let courier = run(context, writer);

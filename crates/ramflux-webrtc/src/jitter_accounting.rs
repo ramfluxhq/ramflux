@@ -26,6 +26,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for JitterAccounting {
 
     fn handle_read(&mut self, packet: TaggedPacket) -> Result<(), Error> {
         if matches!(&packet.message.packet, Packet::Rtp(_)) {
+            self.stats.startup.record(crate::StartupStage::FirstRtp);
             Stats::add(&self.stats.rtp_before_jitter);
         }
         self.inner.handle_read(packet)

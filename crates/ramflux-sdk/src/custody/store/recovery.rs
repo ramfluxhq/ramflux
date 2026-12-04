@@ -398,7 +398,13 @@ fn persist_intent(
         }
         replace_public(&dir.join("recovery.json"), &journal)?;
         journal_written = true;
-        replace_public(&dir.join("authority.json"), &current.stored)?;
+        super::record_trace::write(
+            "recovery_replacement",
+            &ceremony.root,
+            &ceremony.account_id,
+            &current.stored.record,
+            || replace_public(&dir.join("authority.json"), &current.stored),
+        )?;
         Ok(BornAccount {
             stored: current.stored,
             verified,

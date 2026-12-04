@@ -285,6 +285,20 @@ impl AccountRuntime {
     pub(super) async fn apply(&mut self, command: AccountCommand) -> Result<bool, SdkError> {
         #[cfg(test)]
         let direct_component = command.admission.is_none() && command.private.is_none();
+        let kind = match command.private.as_ref() {
+            #[cfg(feature = "c-abi")]
+            Some(super::super::actor::PrivateCommand::MediaTick { .. }) => "private_media_tick",
+            #[cfg(feature = "c-abi")]
+            Some(super::super::actor::PrivateCommand::LiveCallProbe { .. }) => "private_call_probe",
+            Some(super::super::actor::PrivateCommand::CardSweep) => "private_card_sweep",
+            Some(super::super::actor::PrivateCommand::Media { .. }) => "private_media",
+            Some(_) => "private_command",
+            None => &command.request.method,
+        };
+        let _work = crate::client::call::signal_trace::Work::start(
+            kind,
+            command.admission.as_ref().map(|admission| admission.admitted_at),
+        );
         let method = command.request.method.clone();
         let started = tokio::time::Instant::now();
         tracing::debug!(
@@ -519,7 +533,67 @@ impl AccountRuntime {
                 }
             }
         }
+        let (command, reply) = self.defer_recovery_layer(command, reply)?;
         self.defer_initial_receive(command, reply)
+    }
+
+    fn defer_recovery_layer(
+        &self,
+        command: AccountCommand,
+        reply: CommandReply,
+    ) -> Option<(AccountCommand, CommandReply)> {
+        if command.request.method != "device.pair.begin" {
+            return Some((command, reply));
+        }
+        let Some(admission) = &command.admission else {
+            return Some((command, reply));
+        };
+        let deadline = admission.command_deadline;
+        let generation = crate::custody::pairing::activate::INSTALL_GENERATION
+            .load(std::sync::atomic::Ordering::Acquire);
+        match self.recovery_layer_missing() {
+            Ok(false) => return Some((command, reply)),
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return None;
+            }
+            Ok(true) => {}
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let _ = reply.send(Err(SdkError::PairingCode("PublicationPending")));
+            return None;
+        }
+        // Recovery creates the primary without a declaration. Its first courier install
+        // must settle before Issue freezes the head; parking releases this writer to do it.
+        tracing::debug!(reason = "recovery_initial_layer", "pairing Issue waiting for publication");
+        super::command_park::park(&self.id, command, reply, deadline, generation);
+        None
+    }
+
+    fn recovery_layer_missing(&self) -> Result<bool, SdkError> {
+        let Some(native) = self
+            .state
+            .accounts
+            .get(&self.id)
+            .and_then(|account| account.client.born_v3_account.as_deref())
+        else {
+            return Ok(false);
+        };
+        let body = &native.record().body;
+        if native.branch_pending()
+            || native.authority_blocked()
+            || native.state() != crate::custody::CreationState::Live
+            || body.principal_kind != ramflux_protocol::PrincipalKind::Human
+            || body.master_certificate.body.range_index <= 1
+        {
+            return Ok(false);
+        }
+        let local = native.local_device_id()?;
+        Ok(body.master_certificate.body.primary_device_ref.device_id == local
+            && body
+                .devices
+                .iter()
+                .any(|device| device.device_id == local && device.message_layer.is_none()))
     }
 
     fn publish_live_sends(&mut self) {
@@ -770,13 +844,21 @@ impl AccountRuntime {
             groups.request_read();
         }
         self.start_courier();
-        if let Some(courier) = &self.courier {
-            courier.signal();
-        }
-        if let Some(connection) =
-            self.state.accounts.get(&self.id).and_then(|account| account.connection.as_ref())
-        {
-            connection.wake_couriers();
+        // A read has no new outbox work. Waking every courier here turns status
+        // polling into maintenance queued ahead of the call's next writer step.
+        let read_only =
+            super::super::method_table::classify(&command.request.method).is_some_and(|method| {
+                method.class == super::super::method_table::MethodClass::LocalRead
+            });
+        if !read_only {
+            if let Some(courier) = &self.courier {
+                courier.signal();
+            }
+            if let Some(connection) =
+                self.state.accounts.get(&self.id).and_then(|account| account.connection.as_ref())
+            {
+                connection.wake_couriers();
+            }
         }
         if self.state.accounts.contains_key(&self.id) {
             self.park_completion(&command.request, result, reply);

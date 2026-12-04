@@ -120,7 +120,7 @@ async fn prepare_bootstrap(
     entry: GatewayInboxEntry,
 ) -> Result<PreparedSource, SdkError> {
     let backpressure = Box::new(Backpressure::load(&receiver.client, now_unix_timestamp())?);
-    let (sender, mut work) = tokio::sync::mpsc::channel(2);
+    let (sender, mut work) = crate::bus::connection_manager::WorkSender::channel(2);
     let writer = Writer::new(sender, 1);
     let task = prepare(
         &writer,

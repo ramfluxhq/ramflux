@@ -553,7 +553,11 @@ pub(crate) fn note_rx(token: u64, elapsed: Duration) {
 
 /// Per-session accounting, sampled independently of the real-time callbacks.
 pub(crate) fn diagnostics(token: u64) -> Option<serde_json::Value> {
-    let _control = control();
+    let _control = match CONTROL.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
     if token == 0 || SLOT.token.load(Ordering::SeqCst) != token {
         return None;
     }

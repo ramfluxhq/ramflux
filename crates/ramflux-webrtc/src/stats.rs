@@ -65,6 +65,7 @@ pub struct Meters {
 }
 
 pub(crate) struct Stats {
+    pub(crate) startup: crate::startup::StartupTiming,
     pub rtp_before_jitter: AtomicU64,
     pub encoded: AtomicU64,
     pub sealed: AtomicU64,
@@ -85,6 +86,7 @@ pub(crate) struct Stats {
 impl Stats {
     pub(crate) fn new() -> Self {
         Self {
+            startup: crate::startup::StartupTiming::new(),
             rtp_before_jitter: AtomicU64::new(0),
             encoded: AtomicU64::new(0),
             sealed: AtomicU64::new(0),

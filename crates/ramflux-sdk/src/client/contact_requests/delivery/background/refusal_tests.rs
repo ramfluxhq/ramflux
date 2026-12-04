@@ -78,7 +78,7 @@ async fn deliver_once(
     account.apply_session_metadata(session);
     let context =
         account.connection.as_ref().ok_or(SdkError::GatewaySessionNotEstablished)?.test_context();
-    let (writer, mut receive) = mpsc::channel(2);
+    let (writer, mut receive) = crate::bus::connection_manager::WorkSender::channel(2);
     let request = SendMaterialRequest { root: None, prekey: None, dm: None };
     let future = deliver(&context, &writer, recipient, request);
     tokio::pin!(future);

@@ -3,7 +3,7 @@
 
 //! Activated catch-up: real `resume_page` through `apply::apply_page`.
 
-use super::super::{AccountWork, ConnectionHandle, ReceiveTurn};
+use super::super::{ConnectionHandle, ReceiveTurn};
 use super::progress::Progress;
 use super::{
     ReceiveEntry, ReceiveTrigger, apply_entry, bind_retry_turns, catch_up_yields, entry_id,
@@ -16,7 +16,7 @@ use crate::bus::push_receiver::apply_w1;
 use crate::gateway::push_point::PointReply;
 use crate::gateway::push_resume::{PageReply, ResumePage};
 use ramflux_storage::{ACK_FLUSH_COUNT, StorageError};
-use tokio::{sync::mpsc, time::Instant};
+use tokio::time::Instant;
 
 pub(super) struct LedgerCatchUp {
     pub active: bool,
@@ -26,7 +26,7 @@ pub(super) struct LedgerCatchUp {
 
 pub(super) struct CatchUp<'a> {
     pub handle: &'a ConnectionHandle,
-    pub work: &'a mpsc::Sender<AccountWork>,
+    pub work: &'a crate::bus::connection_manager::WorkSender,
     pub generation: u64,
     pub trigger: ReceiveTrigger,
     pub call_timeout: std::time::Duration,
@@ -172,7 +172,7 @@ pub(super) async fn catch_up_ledger(job: CatchUp<'_>) -> Result<LedgerCatchUp, S
 #[allow(clippy::too_many_arguments, reason = "page drive shares the live handles")]
 async fn drive_page(
     handle: &ConnectionHandle,
-    work: &mpsc::Sender<AccountWork>,
+    work: &crate::bus::connection_manager::WorkSender,
     writer: &Writer,
     turn: &mut ReceiveTurn,
     generation: u64,
@@ -257,7 +257,7 @@ async fn drive_page(
 #[allow(clippy::too_many_arguments, reason = "catch-up leftover shares the live handles")]
 async fn apply_leftover(
     handle: &ConnectionHandle,
-    work: &mpsc::Sender<AccountWork>,
+    work: &crate::bus::connection_manager::WorkSender,
     writer: &Writer,
     turn: &mut ReceiveTurn,
     generation: u64,
@@ -293,7 +293,7 @@ async fn apply_leftover(
 #[allow(clippy::too_many_arguments, reason = "NeedStage apply shares the live handles")]
 async fn stage_page_entry(
     handle: &ConnectionHandle,
-    work: &mpsc::Sender<AccountWork>,
+    work: &crate::bus::connection_manager::WorkSender,
     writer: &Writer,
     turn: &mut ReceiveTurn,
     generation: u64,
@@ -617,7 +617,7 @@ async fn apply_resume(
 #[allow(clippy::too_many_arguments, reason = "point fetch shares the catch-up handles")]
 async fn fetch_apply_point(
     handle: &ConnectionHandle,
-    work: &mpsc::Sender<AccountWork>,
+    work: &crate::bus::connection_manager::WorkSender,
     writer: &Writer,
     turn: &mut ReceiveTurn,
     generation: u64,

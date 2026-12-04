@@ -17,6 +17,7 @@ mod ice;
 mod jitter_accounting;
 mod kid;
 mod media_task;
+mod startup;
 mod stats;
 mod tracks;
 pub mod video;
@@ -32,6 +33,7 @@ pub use factory::TransportConfig;
 pub use ice::LocalCandidate;
 pub use kid::{KidError, Stream, encode_for_epoch};
 pub use media_task::{MediaTask, spawn_media};
+pub use startup::StartupStage;
 pub use stats::Counters;
 pub use tracks::{pcm_from_bytes, pcm_to_bytes};
 

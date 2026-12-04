@@ -6,7 +6,7 @@
 use crate::SdkError;
 use crate::bus::connection_manager::AccountWork;
 use crate::prelude::LocalBusAccountState;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 type LocalStep = Box<dyn FnOnce(&mut LocalBusAccountState) + Send>;
 pub(crate) struct Checkpoint {
@@ -20,19 +20,27 @@ impl Checkpoint {
 }
 #[derive(Clone)]
 pub(crate) struct Writer {
-    sender: mpsc::Sender<AccountWork>,
+    sender: crate::bus::connection_manager::WorkSender,
     generation: u64,
+    trace_call: bool,
     #[cfg(test)]
     source_reads: bool,
 }
 impl Writer {
-    pub(crate) fn new(sender: mpsc::Sender<AccountWork>, generation: u64) -> Self {
+    pub(crate) fn new(
+        sender: impl Into<crate::bus::connection_manager::WorkSender>,
+        generation: u64,
+    ) -> Self {
         Self {
-            sender,
+            sender: sender.into(),
             generation,
+            trace_call: false,
             #[cfg(test)]
             source_reads: false,
         }
+    }
+    pub(crate) fn traced_call(&self) -> Self {
+        Self { trace_call: true, ..self.clone() }
     }
     #[cfg(test)]
     pub(crate) fn source_reads(&self) -> Self {
@@ -70,7 +78,12 @@ impl Writer {
         let (reply, response) = oneshot::channel();
         #[cfg(test)]
         let source_reads = self.source_reads;
+        let timing =
+            self.trace_call.then(|| crate::client::call::signal_trace::Wait::new("call_writer"));
         let step = Box::new(move |account: &mut LocalBusAccountState| {
+            if let Some(timing) = &timing {
+                timing.point("entered");
+            }
             #[cfg(test)]
             let _source_scope = source_reads
                 .then(|| {

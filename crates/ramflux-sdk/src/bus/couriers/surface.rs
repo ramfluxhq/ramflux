@@ -95,7 +95,7 @@ fn seal(
 #[cfg(test)]
 pub(crate) async fn drive_once(account: &mut LocalBusAccountState) -> Result<bool, SdkError> {
     let _ = account.session_client().await?;
-    let (sender, mut work) = mpsc::channel(2);
+    let (sender, mut work) = crate::bus::connection_manager::WorkSender::channel(2);
     let context = account
         .connection
         .as_ref()

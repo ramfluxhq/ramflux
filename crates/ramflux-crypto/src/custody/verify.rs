@@ -64,14 +64,36 @@ impl VerifiedRecord {
         capability: &str,
         now: u64,
     ) -> Result<&BranchCertificate, CryptoError> {
+        self.authorize_with_reason(reference, capability, now)
+            .map_err(super::branch_proof::BranchProofError::into_error)
+    }
+    pub(super) fn authorize_with_reason(
+        &self,
+        reference: &DeviceRef,
+        capability: &str,
+        now: u64,
+    ) -> Result<&BranchCertificate, super::branch_proof::BranchProofError> {
+        use super::branch_proof::BranchProofError;
+        let refused = |reason, original| BranchProofError::new(reason, reject(original));
         let record = &self.envelope.body;
         if let Some(human) = &self.human_custodian {
-            human.authorize(&record.master_certificate.body.primary_device_ref, "register", now)?;
+            human.authorize_with_reason(
+                &record.master_certificate.body.primary_device_ref,
+                "register",
+                now,
+            )?;
         }
-        if reference.account_anchor != record.account_anchor
-            || self.revoked.contains(&reference.device_id)
-        {
-            return Err(reject("custody device anchor or revocation mismatch"));
+        if reference.account_anchor != record.account_anchor {
+            return Err(refused(
+                "device_account_anchor",
+                "custody device anchor or revocation mismatch",
+            ));
+        }
+        if self.revoked.contains(&reference.device_id) {
+            return Err(refused(
+                "device_revocation",
+                "custody device anchor or revocation mismatch",
+            ));
         }
         let device = record
             .devices
@@ -79,22 +101,31 @@ impl VerifiedRecord {
             .find(|d| {
                 d.device_id == reference.device_id && d.device_epoch == reference.device_epoch
             })
-            .ok_or_else(|| reject("custody device unavailable"))?;
-        let cert = &device
+            .ok_or_else(|| refused("device_reference_unavailable", "custody device unavailable"))?;
+        let certificate = device
             .branch_certificate
             .as_ref()
-            .filter(|_| device.status == DeviceSetStatus::Active)
-            .ok_or_else(|| reject("custody device revoked"))?
-            .body;
-        if now > MAX_SAFE_JSON_INTEGER
-            || cert.not_before > now.saturating_add(CLOCK_SKEW_SECONDS)
-            || now > cert.expires_at.saturating_add(CLOCK_SKEW_SECONDS)
-            || !cert.capabilities.iter().any(|cap| cap == capability)
-        {
-            return Err(reject("custody device lease or capability unavailable"));
+            .ok_or_else(|| refused("device_certificate_missing", "custody device revoked"))?;
+        if device.status != DeviceSetStatus::Active {
+            return Err(refused("device_not_active", "custody device revoked"));
+        }
+        let cert = &certificate.body;
+        let original = "custody device lease or capability unavailable";
+        if now > MAX_SAFE_JSON_INTEGER {
+            return Err(refused("device_time_integer", original));
+        }
+        if cert.not_before > now.saturating_add(CLOCK_SKEW_SECONDS) {
+            return Err(refused("device_lease_future", original));
+        }
+        if now > cert.expires_at.saturating_add(CLOCK_SKEW_SECONDS) {
+            return Err(refused("device_lease_expired", original));
+        }
+        if !cert.capabilities.iter().any(|cap| cap == capability) {
+            return Err(refused("device_capability", original));
         }
         Ok(cert)
     }
+
     /// Latest instant [`Self::authorize`] still accepts, including clock skew.
     /// A bound human custodian contributes the same window on its register lease.
     /// # Errors
