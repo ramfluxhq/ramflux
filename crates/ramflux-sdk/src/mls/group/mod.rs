@@ -49,6 +49,7 @@ mod policy_snapshot;
 mod post;
 mod presentation;
 mod read_sync;
+mod remove_refusal;
 mod revocation;
 pub(super) mod roster;
 mod rotation;

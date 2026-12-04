@@ -802,10 +802,16 @@ impl GroupEngine<'_> {
         anchor: &str,
         ban: bool,
         now_ms: u64,
+        operation: Option<&str>,
     ) -> Result<u64, SdkError> {
         self.require_current(group_id, now_ms).await?;
         open_parts!(self, store, parts);
-        admin::remove(&parts, group_id, anchor, ban, now_ms).await
+        let mut refused = false;
+        let result = admin::remove(&parts, group_id, anchor, ban, now_ms, &mut refused).await;
+        if refused && let Some(operation) = operation {
+            self.client.account_db()?.release_pending_operation(operation)?;
+        }
+        result
     }
 
     pub(crate) async fn unban_json(

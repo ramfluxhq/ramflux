@@ -196,11 +196,16 @@ async fn invoke(
             json!({ "state": "left" })
         }
         "group.member.remove" => {
-            committed(engine.remove(&gid(body)?, req_str(body, "anchor")?, false, now_ms).await?)
+            let intent = super::super::mutation_intent::MutationIntent::new(request)?;
+            committed(
+                engine
+                    .remove(&gid(body)?, req_str(body, "anchor")?, false, now_ms, intent.key)
+                    .await?,
+            )
         }
-        "group.member.ban" => {
-            committed(engine.remove(&gid(body)?, req_str(body, "anchor")?, true, now_ms).await?)
-        }
+        "group.member.ban" => committed(
+            engine.remove(&gid(body)?, req_str(body, "anchor")?, true, now_ms, None).await?,
+        ),
         "group.member.unban" => {
             engine.unban_json(&gid(body)?, req_str(body, "anchor")?, now_ms).await?
         }
