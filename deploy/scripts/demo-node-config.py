@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 
 SERVICES = ("gateway", "router", "notify", "federation", "relay", "signaling", "retention")
 SNAPSHOT_ROOT_FILES = (
-    "compose.yml", "compose.voice.yml", "compose.admin.yml", "compose.router-admin.yml", "runtime.env",
+    "compose.yml", "compose.voice.yml", "compose.admin.yml", "compose.router-admin.yml", "compose.turn.yml", "runtime.env",
     "owner.json", "owner.token", "demo-override.json", "deploy-tree.version",
     "identity.env", ".env", "username-pin.json", "username-start.sh", "username-init.sh",
     "username-private.json",
@@ -388,6 +388,9 @@ def validate_snapshot_overlays(state, reference):
     values = snapshot_runtime_values(state, reference)
     source, _, _ = read_snapshot_manifest(state, reference)
     demo_node_username.validate_snapshot(source)
+    turn_values(values)
+    if values.get("RAMFLUX_DEMO_TURN_ENABLED", "0") == "1" and not (source / "compose.turn.yml").is_file():
+        raise SnapshotError("TURN overlay missing from snapshot")
     voice_value = values.get("RAMFLUX_RELAY_VOICE_UDP_PORT", "")
     target_voice_port = voice_value.rsplit(":", 1)[-1] if voice_value else ""
     target_admin_port = values.get("RAMFLUX_FEDERATION_ADMIN_LOOPBACK_PORT", "")
@@ -397,12 +400,14 @@ def validate_snapshot_overlays(state, reference):
         "DEMO_ADMIN_LOOPBACK_PORT": target_admin_port,
         "RAMFLUX_ROUTER_ADMIN_ENABLED": router_enabled,
         "RAMFLUX_ROUTER_ADMIN_PORT": values.get("RAMFLUX_ROUTER_ADMIN_PORT", "59488") if router_enabled else "",
+        "RAMFLUX_DEMO_TURN_ENABLED": values.get("RAMFLUX_DEMO_TURN_ENABLED", "0") == "1",
     }
     selected = {
         "RAMFLUX_DEMO_VOICE_UDP_PORT": os.environ.get("RAMFLUX_DEMO_VOICE_UDP_PORT", ""),
         "DEMO_ADMIN_LOOPBACK_PORT": os.environ.get("DEMO_ADMIN_LOOPBACK_PORT", ""),
         "RAMFLUX_ROUTER_ADMIN_ENABLED": os.environ.get("RAMFLUX_ROUTER_ADMIN_ENABLED", "0") == "1",
         "RAMFLUX_ROUTER_ADMIN_PORT": os.environ.get("RAMFLUX_ROUTER_ADMIN_PORT", "59488") if os.environ.get("RAMFLUX_ROUTER_ADMIN_ENABLED", "0") == "1" else "",
+        "RAMFLUX_DEMO_TURN_ENABLED": os.environ.get("RAMFLUX_DEMO_TURN_ENABLED", "0") == "1",
     }
     changed = [key for key in selected if selected[key] != applied[key]]
     if changed:
@@ -533,11 +538,58 @@ def append_custody_runtime(state, path):
         output.writelines(f"{key}={value}\n" for key, value in values.items())
 
 
+TURN_KEYS = ("RAMFLUX_TURN_CONFIG_DIR", "RAMFLUX_TURN_CERT_DIR", "RAMFLUX_TURN_GID", "RAMFLUX_TURN_URLS")
+
+
+def turn_values(values, check_files=True):
+    """Validate prepared external inputs without copying or printing secret material."""
+    enabled = values.get("RAMFLUX_DEMO_TURN_ENABLED", "0")
+    if enabled not in ("0", "1"):
+        raise SnapshotError("RAMFLUX_DEMO_TURN_ENABLED must be 0 or 1")
+    if enabled == "0":
+        return {}
+    result = {key: values.get(key, "") for key in TURN_KEYS}
+    for key, value in result.items():
+        if not value or any(char.isspace() or char in "$'\"\\#\x00" for char in value):
+            raise SnapshotError("TURN input missing or invalid: " + key)
+    if not re.fullmatch(r"[0-9]{1,10}", result["RAMFLUX_TURN_GID"]) or int(result["RAMFLUX_TURN_GID"]) > 4294967294:
+        raise SnapshotError("TURN input invalid: RAMFLUX_TURN_GID")
+    urls = result["RAMFLUX_TURN_URLS"].split(",")
+    host = r"([A-Za-z0-9][A-Za-z0-9.-]{0,252})"
+    first = re.fullmatch(r"turn:" + host + r":3478\?transport=udp", urls[0])
+    if not first or urls != [f"turn:{first[1]}:3478?transport=udp",
+                             f"turn:{first[1]}:3478?transport=tcp",
+                             f"turns:{first[1]}:5349?transport=tcp"]:
+        raise SnapshotError("TURN input invalid: RAMFLUX_TURN_URLS (expected the three prepared URLs)")
+    for key, files in ((TURN_KEYS[0], ("turnserver.conf", "secret")),
+                       (TURN_KEYS[1], ("fullchain.pem", "privkey.pem"))):
+        directory = Path(result[key])
+        if not directory.is_absolute():
+            raise SnapshotError("TURN directory must be absolute: " + key)
+        if not check_files:
+            continue
+        try:
+            if not directory.is_dir() or not os.access(directory, os.R_OK | os.X_OK):
+                raise OSError("unreadable directory")
+            for name in files:
+                path = directory / name
+                if not path.is_file():
+                    raise OSError("missing regular file")
+                with path.open("rb") as source:
+                    if not source.read(1):
+                        raise OSError("empty file")
+        except OSError:
+            raise SnapshotError("TURN directory missing or unreadable, or required files missing/empty: "
+                                + key + " (" + ", ".join(files) + ")") from None
+    return {"RAMFLUX_DEMO_TURN_ENABLED": "1", **result}
+
+
 def selected_overlays():
     return {
         "RAMFLUX_DEMO_VOICE_UDP_PORT": bool(os.environ.get("RAMFLUX_DEMO_VOICE_UDP_PORT")),
         "DEMO_ADMIN_LOOPBACK_PORT": bool(os.environ.get("DEMO_ADMIN_LOOPBACK_PORT")),
         "RAMFLUX_ROUTER_ADMIN_ENABLED": os.environ.get("RAMFLUX_ROUTER_ADMIN_ENABLED", "0") == "1",
+        "RAMFLUX_DEMO_TURN_ENABLED": os.environ.get("RAMFLUX_DEMO_TURN_ENABLED", "0") == "1",
     }
 
 
@@ -550,11 +602,15 @@ def validate_maintenance_overlays(state):
             and values.get("RAMFLUX_FEDERATION_ADMIN_LOOPBACK_PORT")),
         "RAMFLUX_ROUTER_ADMIN_ENABLED": bool((state / "compose.router-admin.yml").is_file()
             and values.get("RAMFLUX_ROUTER_ADMIN_ENABLED", "0") == "1"),
+        "RAMFLUX_DEMO_TURN_ENABLED": bool((state / "compose.turn.yml").is_file()
+            and values.get("RAMFLUX_DEMO_TURN_ENABLED", "0") == "1"),
     }
     selected = selected_overlays()
     changed = [key for key in selected if selected[key] != applied[key]]
     if changed:
         sys.exit("demo overlay selection changed: " + ", ".join(changed))
+    if selected["RAMFLUX_DEMO_TURN_ENABLED"] and any(values.get(key) != os.environ.get(key) for key in TURN_KEYS):
+        sys.exit("TURN configuration was not applied by the last up; run up first")
 
 
 def validate_selected_overlay_values(state):
@@ -656,6 +712,8 @@ def render_files(repo, state, owner):
         router.setdefault("volumes", []).append(f"./certs/node-identity/node-signing.key:{PAIRING_KEY_PATH}:ro")
         router["group_add"] = ["${RAMFLUX_SECRET_GID:-0}"]
     demo_node_username.render(state, override, label, record)
+    if selected["RAMFLUX_DEMO_TURN_ENABLED"]:
+        override["services"]["ramflux-turn"] = {"labels": label}
     atomic_json(state / "demo-override.json", override)
     refreshed = []
     for filename, source, enabled in (
@@ -663,6 +721,7 @@ def render_files(repo, state, owner):
         ("compose.voice.yml", "docker-compose.voice.yml", selected["RAMFLUX_DEMO_VOICE_UDP_PORT"]),
         ("compose.admin.yml", "docker-compose.admin.yml", selected["DEMO_ADMIN_LOOPBACK_PORT"]),
         ("compose.router-admin.yml", "docker-compose.router-admin.yml", selected["RAMFLUX_ROUTER_ADMIN_ENABLED"]),
+        ("compose.turn.yml", "docker-compose.turn.yml", selected["RAMFLUX_DEMO_TURN_ENABLED"]),
     ):
         frozen = state / filename
         if enabled or frozen.exists():
@@ -707,6 +766,8 @@ def check_pending(state):
 
 def prepare(repo, state, command, validate_only=False):
     public_origin()
+    if command in ("up", "upgrade"):
+        turn_values(os.environ)
     settings = {key: os.environ[key] for key in (
         "DEMO_PROJECT", "DEMO_HOST", "DEMO_NODE_ID", "DEMO_GATEWAY_PORT",
         "DEMO_RELAY_PORT", "DEMO_HTTP_PORT", "DEMO_TURN_PORT", "DEMO_MESH_PORT",
@@ -902,6 +963,9 @@ def recover(state):
         sys.exit("failed initial up has no previous snapshot to restore")
     source, _, _ = read_snapshot_manifest(state, previous)
     demo_node_username.validate_snapshot(source)
+    turn_values(snapshot_runtime_values(state, previous))
+    if snapshot_runtime_values(state, previous).get("RAMFLUX_DEMO_TURN_ENABLED", "0") == "1" and not (source / "compose.turn.yml").is_file():
+        raise SnapshotError("TURN overlay missing from snapshot")
     restore_snapshot(state, previous)
     durable_unlink(state / "owner.json.pending")
     owner = json.loads((state / "owner.json").read_text())
@@ -1149,6 +1213,9 @@ def main():
             set_node_id(state, sys.argv[4])
         elif action == "append-custody-runtime":
             append_custody_runtime(state, Path(sys.argv[4]))
+        elif action == "turn-runtime":
+            for key, value in turn_values(os.environ).items():
+                print(f"{key}={value}")
         elif action == "custody-status":
             print(custody_status(state))
         elif action == "product-version":

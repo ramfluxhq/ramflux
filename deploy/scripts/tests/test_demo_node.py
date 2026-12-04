@@ -92,6 +92,29 @@ class DemoNodeTests(unittest.TestCase):
         with self.env_file.open("a") as output:
             output.write("DEMO_PREBUILT_IMAGES=1\n")
 
+    def enable_turn(self):
+        prepared = self.root / "turn"
+        result = subprocess.run([
+            sys.executable, str(SCRIPT.parent.parent / "turn/prepare.py"),
+            "--output-dir", str(prepared), "--public-host", "turn.example.org",
+            "--realm", "turn.example.org", "--external-ip", "8.8.4.4",
+        ], capture_output=True, text=True, check=False, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        config = (prepared / "turnserver.conf").read_text()
+        self.assertNotIn("denied-peer-ip=::\n", config)
+        for denied in ("::1", "192.168.0.0-192.168.255.255", "100.64.0.0-100.127.255.255",
+                       "fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+                       "fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff"):
+            self.assertIn("denied-peer-ip=" + denied + "\n", config)
+        tls = self.root / "turn-tls"
+        tls.mkdir()
+        for name in ("fullchain.pem", "privkey.pem"):
+            (tls / name).write_text("test-only certificate fixture\n")
+        with self.env_file.open("a") as output:
+            output.write("RAMFLUX_DEMO_TURN_ENABLED=1\n" + (prepared / "public.env").read_text()
+                         + f"RAMFLUX_TURN_CERT_DIR={shlex.quote(str(tls))}\n")
+        return prepared, tls
+
     def pairing_override(self, enabled, with_record=True, static_ip="10.89.1.110",
                          origin="https://demo.example.org", success=None):
         with self.env_file.open("a") as output:
@@ -526,7 +549,7 @@ class DemoNodeTests(unittest.TestCase):
         return self.state / "version-snapshots" / owner["current_snapshot"]
 
     def managed_state(self):
-        names = ("compose.yml", "compose.voice.yml", "compose.admin.yml", "compose.router-admin.yml", "runtime.env",
+        names = ("compose.yml", "compose.voice.yml", "compose.admin.yml", "compose.router-admin.yml", "compose.turn.yml", "runtime.env",
                  "owner.json", "owner.token", "demo-override.json", "deploy-tree.version",
                  "identity.env", ".env")
         names += tuple(f"config/{service}.toml" for service in (
@@ -1586,17 +1609,22 @@ class DemoNodeTests(unittest.TestCase):
         port = self.available_tcp_port()
         with self.env_file.open("a") as output:
             output.write(f"RAMFLUX_ROUTER_ADMIN_ENABLED={int(enabled)}\nRAMFLUX_ROUTER_ADMIN_PORT={port}\n")
+        if enabled:
+            self.enable_turn()
         self.run_script("up")
         original = self.managed_state()
         runtime = (self.state / "runtime.env").read_text()
         self.assertEqual(f"RAMFLUX_ROUTER_ADMIN_PORT={port}" in runtime, enabled)
         self.assertEqual(str(self.state / "compose.router-admin.yml") in self.compose_commands()[-1], enabled)
+        self.assertEqual(str(self.state / "compose.turn.yml") in self.compose_commands()[-1], enabled)
+        self.assertEqual((self.current_snapshot() / "compose.turn.yml").is_file(), enabled)
         with self.env_file.open("a") as output:
             output.write("DEMO_VERSION=router-v2\n")
         self.run_script("upgrade")
         self.run_script("rollback")
         self.assertEqual(self.managed_state(), original)
         self.assertEqual(str(self.state / "compose.router-admin.yml") in self.compose_commands()[-1], enabled)
+        self.assertEqual(str(self.state / "compose.turn.yml") in self.compose_commands()[-1], enabled)
         # Exercise last-good recovery independently of the successful rollback.
         with self.env_file.open("a") as output:
             output.write("DEMO_VERSION=router-v3\n")
@@ -1608,6 +1636,15 @@ class DemoNodeTests(unittest.TestCase):
         self.assertEqual(self.managed_state(), original)
         self.assertEqual(str(self.state / "compose.router-admin.yml") in self.compose_commands()[-1], enabled)
         self.assertFalse((self.state / "transaction.pending").exists())
+        with self.env_file.open("a") as output:
+            output.write("DEMO_VERSION=demo-test\n")
+        status = self.run_script("status")
+        self.assertEqual("ramflux-turn: running" in status.stdout, enabled)
+        # Maintenance uses the applied TURN selection even if the env opt-in was cleared.
+        with self.env_file.open("a") as output:
+            output.write("RAMFLUX_DEMO_TURN_ENABLED=0\n")
+        self.run_script("down")
+        self.assertEqual(str(self.state / "compose.turn.yml") in self.compose_commands()[-1], enabled)
 
     def test_router_admin_enabled_snapshot_round_trip(self):
         self.router_admin_snapshot_round_trip(True)
@@ -1623,6 +1660,15 @@ class DemoNodeTests(unittest.TestCase):
         self.assertFalse((self.state / "runtime.env").exists())
 
     def test_preflight_and_up_share_all_compose_arguments(self):
+        prepared, tls = self.enable_turn()
+        for directory, missing in ((prepared, "RAMFLUX_TURN_CONFIG_DIR"), (tls, "RAMFLUX_TURN_CERT_DIR")):
+            hidden = directory.with_suffix(".hidden")
+            directory.rename(hidden)
+            refused = self.run_script("up", success=False)
+            self.assertIn(missing, refused.stderr)
+            self.assertFalse(self.state.exists())
+            self.assertEqual(self.commands(), [])
+            hidden.rename(directory)
         with self.env_file.open("a") as output:
             output.write("DEMO_ADMIN_LOOPBACK_PORT=59487\n")
         for prebuilt in (False, True):
@@ -1642,7 +1688,7 @@ class DemoNodeTests(unittest.TestCase):
                     config_arguments = config_arguments[:-2]
                 self.assertEqual(config_arguments, up["args"][:up_command])
                 self.assertEqual(up["args"][up_command:], ["up", "-d", "--no-build" if prebuilt else "--build"])
-                for overlay in ("compose.voice.yml", "compose.admin.yml", "demo-override.json"):
+                for overlay in ("compose.voice.yml", "compose.admin.yml", "compose.turn.yml", "demo-override.json"):
                     path = str(self.state / overlay)
                     self.assertIn(path, config["args"])
                     self.assertIn(path, up["args"])

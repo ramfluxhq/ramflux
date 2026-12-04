@@ -186,6 +186,24 @@ Federation header, body, timeout and connection limits are validated before ever
 local command. An invalid value therefore also blocks `status`, `logs`, `down` and
 `down --purge`; correct the operator env before retrying the maintenance command.
 
+### Optional TURN call relay
+
+For calls across NATs, prepare coturn configuration and TLS files using
+[the TURN deployment instructions](turn/README.md), then add to the operator env file:
+
+```sh
+RAMFLUX_DEMO_TURN_ENABLED=1
+. /etc/ramflux/turn/public.env
+RAMFLUX_TURN_CERT_DIR=/etc/ramflux/turn-tls
+```
+
+Run the normal `up`, `status`, `upgrade`, `rollback`, `recover` and `down` commands.
+The tool includes `compose.turn.yml` in the applied project and snapshots, checks
+coturn is running, and retains TURN control on gateway/signaling during upgrades.
+Missing prepared config or TLS files refuse startup; preparation and certificate
+renewal remain operator tasks. Open UDP/TCP 3478, TCP 5349 and UDP 49160-49259.
+The option defaults off and does not change the advertised `DEMO_TURN_PORT` field.
+
 ### Optional voice UDP overlay
 
 Set `RAMFLUX_DEMO_VOICE_UDP_PORT=59449` in the operator env file, or append

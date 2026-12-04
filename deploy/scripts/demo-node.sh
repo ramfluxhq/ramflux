@@ -74,6 +74,13 @@ export DEMO_ADMIN_LOOPBACK_PORT RAMFLUX_ROUTER_ADMIN_PORT RAMFLUX_ROUTER_ADMIN_E
 RAMFLUX_DEVICE_PAIRING_ENABLED=${RAMFLUX_DEVICE_PAIRING_ENABLED:-0}
 case "$RAMFLUX_DEVICE_PAIRING_ENABLED" in 0|1) ;; *) fail 'RAMFLUX_DEVICE_PAIRING_ENABLED must be 0 or 1' ;; esac
 export RAMFLUX_DEVICE_PAIRING_ENABLED
+RAMFLUX_DEMO_TURN_ENABLED=${RAMFLUX_DEMO_TURN_ENABLED:-0}
+case "$RAMFLUX_DEMO_TURN_ENABLED" in 0|1) ;; *) fail 'RAMFLUX_DEMO_TURN_ENABLED must be 0 or 1' ;; esac
+export RAMFLUX_DEMO_TURN_ENABLED
+# Preparation and certificate renewal remain explicit operator steps.
+case "$command" in
+  up|upgrade) python3 "$script_dir/demo-node-config.py" "$repo" "$DEMO_DATA_DIR" turn-runtime >/dev/null ;;
+esac
 DEMO_USERNAME_DIRECTORY=${DEMO_USERNAME_DIRECTORY:-0}
 case "$DEMO_USERNAME_DIRECTORY" in 0|1) ;; *) fail 'DEMO_USERNAME_DIRECTORY must be 0 or 1' ;; esac
 DEMO_USERNAME_CENTER_PORT=${DEMO_USERNAME_CENTER_PORT-59484}
@@ -460,6 +467,9 @@ compose() (
   if [ "$RAMFLUX_ROUTER_ADMIN_ENABLED" = 1 ]; then
     set -- "$@" -f "$state/compose.router-admin.yml"
   fi
+  if [ "$RAMFLUX_DEMO_TURN_ENABLED" = 1 ]; then
+    set -- "$@" -f "$state/compose.turn.yml"
+  fi
   set -- "$@" -f "$state/demo-override.json"
   clean_env python3 "$script_dir/compose-preflight.py" \
     --provider "$preflight_provider" "$@" || exit 1
@@ -469,6 +479,7 @@ compose() (
       if [ "$DEMO_USERNAME_DIRECTORY" = 1 ]; then
         set -- "$@" ramflux-gateway ramflux-router ramflux-notify ramflux-federation \
           ramflux-relay ramflux-signaling ramflux-retention ramflux-username-witness ramflux-username-center
+        if [ "$RAMFLUX_DEMO_TURN_ENABLED" = 1 ]; then set -- "$@" ramflux-turn; fi
       fi
       ;;
     health-ps|status) set -- "$@" ps ;;
@@ -507,6 +518,7 @@ compose_up() {
 inspect_services() {
   username_services=
   [ "$DEMO_USERNAME_DIRECTORY" != 1 ] || username_services="username-witness username-center"
+  if [ "$RAMFLUX_DEMO_TURN_ENABLED" = 1 ]; then username_services="$username_services turn"; fi
   health_problem=
   for service in gateway router notify federation relay signaling retention $username_services; do
     service_ids=$(runtime ps -aq \
@@ -552,6 +564,10 @@ if sys.argv[3] and state["Status"] == "running" and health.get("Status") == "hea
 print(state["Status"], health.get("Status", "missing"))
 ' "$owner" "$service" "$RAMFLUX_DEMO_VOICE_UDP_PORT" "$DEMO_HOST:$RAMFLUX_DEMO_VOICE_UDP_PORT" "$DEMO_BIND_ADDR") || { health_problem="cannot inspect ramflux-$service"; return 2; }
     case "$service_state" in
+      'running missing')
+        [ "$service" = turn ] || { health_problem="ramflux-$service: $service_state"; return 2; }
+        if [ "$health_verbose" = 1 ]; then printf 'ramflux-turn: running (no image healthcheck)\n'; fi
+        ;;
       'running healthy')
         if [ "$health_verbose" = 1 ]; then printf 'ramflux-%s: %s\n' "$service" "$service_state"; fi
         ;;
@@ -570,7 +586,7 @@ wait_for_services() {
   health_deadline=$(( $(date +%s) + DEMO_HEALTH_TIMEOUT_SECONDS ))
   while :; do
     if inspect_services; then
-      if [ "$DEMO_USERNAME_DIRECTORY" = 1 ]; then
+      if [ "$DEMO_USERNAME_DIRECTORY" = 1 ] || [ "$RAMFLUX_DEMO_TURN_ENABLED" = 1 ]; then
         printf 'all selected demo services are healthy\n'
       else
         printf 'all seven demo services are healthy\n'
@@ -606,6 +622,12 @@ load_applied_overlays() {
   RAMFLUX_ROUTER_ADMIN_ENABLED=$(sed -n 's/^RAMFLUX_ROUTER_ADMIN_ENABLED=//p' "$state/runtime.env" | tail -n 1)
   RAMFLUX_ROUTER_ADMIN_ENABLED=${RAMFLUX_ROUTER_ADMIN_ENABLED:-0}
   export RAMFLUX_DEMO_VOICE_UDP_PORT DEMO_ADMIN_LOOPBACK_PORT RAMFLUX_ROUTER_ADMIN_PORT RAMFLUX_ROUTER_ADMIN_ENABLED
+  load_applied_turn
+}
+load_applied_turn() {
+  RAMFLUX_DEMO_TURN_ENABLED=$(sed -n 's/^RAMFLUX_DEMO_TURN_ENABLED=//p' "$state/runtime.env" | tail -n 1)
+  RAMFLUX_DEMO_TURN_ENABLED=${RAMFLUX_DEMO_TURN_ENABLED:-0}
+  export RAMFLUX_DEMO_TURN_ENABLED
 }
 # Inspect the intended images before prepare/recover can write any managed state.
 case "$command" in
@@ -673,6 +695,7 @@ owner=$(cat "$state/owner.token")
 if [ "$command" = rollback ] || [ "$command" = recover ]; then
   load_applied_overlays
 fi
+case "$command" in down|status|logs) load_applied_turn ;; esac
 check_resources
 if [ -n "$state_service" ]; then
   printf 'stopping project %s for service-state operation: %s\n' "$DEMO_PROJECT" "$state_service"
@@ -771,6 +794,7 @@ RAMFLUX_RELAY_VOICE_CONTROL_ENDPOINT=ramflux-relay:17450
 ENV
       fi
       python3 "$script_dir/demo-node-config.py" "$repo" "$state" append-custody-runtime "$runtime_pending"
+      python3 "$script_dir/demo-node-config.py" "$repo" "$state" turn-runtime >> "$runtime_pending"
       python3 - "$runtime_pending" "$state/runtime.env" <<'PY'
 import os
 from pathlib import Path
