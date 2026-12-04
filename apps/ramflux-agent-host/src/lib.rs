@@ -2,6 +2,8 @@
 // Copyright (c) 2026 Span Brain
 
 //! A bounded deterministic participant; rfd owns credentials, authorization and signed delivery.
+#[cfg(test)]
+extern crate self as ramflux_agent_host;
 #[cfg(all(feature = "itest-bridge-tap", any(not(ramflux_itest), ramflux_production)))]
 compile_error!("itest-bridge-tap requires RAMFLUX_ITEST_BUILD=1 and is forbidden in production");
 mod bridge;
@@ -12,6 +14,7 @@ mod engine;
 mod group_history;
 mod loop_guard;
 mod message_input;
+mod owner_stream;
 mod participant;
 mod provisioning;
 mod prx;
@@ -43,10 +46,11 @@ pub use engine::{
     EngineEvent, EngineFailure, EngineInput, EngineProvider, InboundDisposition, Intent,
     RuleEngine,
 };
+pub use owner_stream::OwnerStream;
 pub use provisioning::{CredentialVault, import_provisioning_bundle, unlock_provisioned_account};
 pub use prx::PrxEngine;
 pub use prx_sync::SyncTask;
-pub use runner::{AgentHost, subscribe_owner};
+pub use runner::AgentHost;
 
 pub type Result<T> = std::result::Result<T, Error>;
 /// Errors intentionally omit rfd bodies, message text, paths and credentials.
