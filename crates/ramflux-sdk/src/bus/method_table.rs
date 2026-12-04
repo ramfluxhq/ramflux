@@ -222,6 +222,7 @@ methods! {
         "conversation.dm.id",
         "conversation.list",
         "device.list",
+        "device.sync.status",
         "grant.list",
         "grant.list_standing_approvals",
         "identity.directory",
