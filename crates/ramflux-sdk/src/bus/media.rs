@@ -6,8 +6,11 @@
 use super::actor::{AccountActor, PrivateCommand};
 use crate::SdkError;
 use crate::client::call::InProcessMediaStatus;
+#[cfg(feature = "c-abi")]
 use crate::client::call::media_owner::NativeVideoHandle;
+#[cfg(feature = "c-abi")]
 use ramflux_media::video::access_unit::AccessUnit;
+#[cfg(feature = "c-abi")]
 use ramflux_webrtc::video::{EncoderStatus, FrameRefusal, VideoFrame};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -29,6 +32,7 @@ pub(crate) enum MediaResult {
 #[derive(Clone, Default)]
 pub struct InProcessMediaControl {
     actors: Arc<Mutex<BTreeMap<String, AccountActor>>>,
+    #[cfg(feature = "c-abi")]
     video: Arc<Mutex<BTreeMap<String, (String, NativeVideoHandle)>>>,
 }
 
@@ -94,6 +98,7 @@ impl InProcessMediaControl {
         self.status_request(account, MediaCommand::Close { call_id: call_id.to_owned() }).await
     }
 
+    #[cfg(feature = "c-abi")]
     pub(crate) fn publish_video(&self, account: &str, call: &str, handle: NativeVideoHandle) {
         self.video
             .lock()
@@ -101,6 +106,7 @@ impl InProcessMediaControl {
             .insert(account.to_owned(), (call.to_owned(), handle));
     }
 
+    #[cfg(feature = "c-abi")]
     fn video_handle(&self, account: &str, call: &str) -> Result<NativeVideoHandle, FrameRefusal> {
         let slots = self.video.try_lock().map_err(|_| FrameRefusal::Busy)?;
         let (id, handle) = slots.get(account).ok_or(FrameRefusal::NotEnabled)?;
@@ -110,6 +116,7 @@ impl InProcessMediaControl {
         Ok(handle.clone())
     }
 
+    #[cfg(feature = "c-abi")]
     pub(crate) fn submit_video(
         &self,
         account: &str,
@@ -119,6 +126,7 @@ impl InProcessMediaControl {
         self.video_handle(account, call)?.submit(unit)
     }
 
+    #[cfg(feature = "c-abi")]
     pub(crate) fn take_video(
         &self,
         account: &str,
@@ -128,6 +136,7 @@ impl InProcessMediaControl {
         self.video_handle(account, call)?.take(capacity)
     }
 
+    #[cfg(feature = "c-abi")]
     pub(crate) fn video_status(
         &self,
         account: &str,
@@ -170,8 +179,10 @@ pub(super) fn apply(
     let client = &mut account.client;
     match command {
         MediaCommand::Open { call_id, expected_seq } => {
+            #[cfg(feature = "c-abi")]
             let id = client.active_account()?;
             let status = client.start_in_process_media(&call_id, expected_seq)?;
+            #[cfg(feature = "c-abi")]
             if let Some(control) = account
                 .native_setup
                 .as_ref()
