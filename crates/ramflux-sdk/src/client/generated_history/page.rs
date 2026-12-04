@@ -9,33 +9,22 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 
 #[derive(Clone, Default, Deserialize, Serialize)]
-pub(super) struct Transfer {
-    pub(super) id: Vec<u8>,
-    pub(super) progress_id: Vec<u8>,
-    pub(super) last_page: u64,
-    pub(super) last_digest: Vec<u8>,
-    pub(super) accepted_at: i64,
-    pub(super) started_at: i64,
-    pub(super) pages: BTreeMap<u64, Vec<u8>>,
+struct Transfer {
+    id: Vec<u8>,
+    last_page: u64,
+    last_digest: Vec<u8>,
+    accepted_at: i64,
+    pages: BTreeMap<u64, Vec<u8>>,
     #[serde(default)]
-    pub(super) retired: Vec<Retired>,
+    retired: Vec<Retired>,
     #[serde(default)]
-    pub(super) refusals: VecDeque<ItemRefusal>,
+    refusals: VecDeque<ItemRefusal>,
     #[serde(default)]
-    pub(super) first_seq: u64,
-    // Keyed by `receipt_key(transfer, page)`: a refusal of another transfer never overwrites it.
-    pub(super) receipts: BTreeMap<String, g::HistoryPageAck>,
-    pub(super) pending: Vec<super::receiver_state::Pending>,
-    pub(super) received_pages: u64,
-    pub(super) received_items: u64,
-    pub(super) refused_items: u64,
-    pub(super) prefix_refused_items: u64,
-    pub(super) refused_pages: u64,
-    pub(super) broken: Option<u64>,
+    first_seq: u64,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
-pub(super) struct ItemRefusal {
+struct ItemRefusal {
     transfer: Vec<u8>,
     page: u64,
     item: usize,
@@ -44,9 +33,9 @@ pub(super) struct ItemRefusal {
 
 // Retired ids fence replay for the wire TTL (u32 seconds). At capacity the oldest id is
 // evicted; the inbox-sequence ordering in `advance` keeps an evicted id from returning.
-pub(super) const RETIRED_CAPACITY: usize = 256;
+const RETIRED_CAPACITY: usize = 256;
 #[derive(Clone, Deserialize, Serialize)]
-pub(super) struct Retired {
+struct Retired {
     id: Vec<u8>,
     until: i64,
 }
@@ -64,8 +53,9 @@ fn refused(reason: &str) -> SdkError {
 // 1 MiB) and the inbox policy admits 8 other rows per trusted source and 64 retry rows per
 // account; 5 leaves room for the source's other deliveries (an edit or reaction that waits for
 // its target). A page at or beyond the window is refused and recorded (warn): the sender has
-// ACK channel and keeps at most five unsettled pages; a refusal also releases credit and
-// increments the durable incomplete counters.
+// no acknowledgement channel (delivery.rs complete_generated_history_delivery marks a page done
+// on gateway acceptance and sends the next one PAGE_INTERVAL_SECS later), so that page is lost
+// for good. The receiver acknowledgement is a separate card.
 const HOLD_WINDOW: u64 = 5;
 // Age bound of a not-ready hold, from the retained row's first_seen. A phone can be suspended for
 // hours after pairing. At the bound an unready item is recorded as a refusal and the page
@@ -94,26 +84,44 @@ pub(crate) fn is_history_not_ready(error: &SdkError) -> bool {
     matches!(error, SdkError::InboundPending(reason) if reason.starts_with(HISTORY_NOT_READY))
 }
 
+// Transfers whose chain broke at a page (digest mismatch with the right page number): later
+// pages of the same transfer are refused at once instead of waiting for a predecessor that
+// will never be accepted. In memory and bounded; a restart only means they are held again,
+// which the age bound limits.
+static BROKEN: std::sync::Mutex<Vec<(String, Vec<u8>, u64)>> = std::sync::Mutex::new(Vec::new());
+const BROKEN_CAPACITY: usize = 64;
+
+fn mark_broken(source: &str, transfer: &[u8], page: u64) {
+    if let Ok(mut rows) = BROKEN.lock() {
+        if rows.len() >= BROKEN_CAPACITY {
+            rows.remove(0);
+        }
+        rows.push((source.to_owned(), transfer.to_vec(), page));
+    }
+}
+
+fn clear_broken(source: &str, transfer: &[u8], accepted_page: u64) {
+    if let Ok(mut rows) = BROKEN.lock() {
+        rows.retain(|(owner, id, page)| {
+            !(owner == source && id == transfer && *page <= accepted_page)
+        });
+    }
+}
+
+fn broken_at(source: &str, transfer: &[u8]) -> Option<u64> {
+    BROKEN.lock().ok().and_then(|rows| {
+        rows.iter()
+            .filter(|(owner, id, _)| owner == source && id == transfer)
+            .map(|(_, _, page)| *page)
+            .min()
+    })
+}
+
 fn refusal_reason_is(error: &SdkError, wanted: &str) -> bool {
     matches!(error, SdkError::GeneratedRefused { reason, .. } if reason == wanted)
 }
 
-/// Receipt map key: page first (so oldest-page eviction keeps its meaning), then the full
-/// transfer id, so receipts of different transfers never share a slot.
-pub(super) fn receipt_key(transfer: &[u8], page: u64) -> String {
-    use std::fmt::Write as _;
-    let mut key = format!("{page:020}:");
-    for byte in transfer {
-        let _ = write!(key, "{byte:02x}");
-    }
-    key
-}
-
 impl Transfer {
-    pub(super) fn receipt(&self, transfer: &[u8], page: u64) -> Option<&g::HistoryPageAck> {
-        self.receipts.get(&receipt_key(transfer, page))
-    }
-
     // Only a newly accepted page refreshes the inactivity deadline. Retransmits cannot
     // hold the source's single transfer open forever or switch its active transfer id.
     // `seq` is the gateway inbox sequence of the carrying entry (0 = unknown); it is the only
@@ -151,15 +159,8 @@ impl Transfer {
                 id: self.id.clone(),
                 until: now.saturating_add(i64::from(u32::MAX)),
             });
-            self.started_at = 0;
+            self.id.clear();
             self.pages.clear();
-            // The retired transfer's pending pages and receipts go in the same state row write;
-            // receipts and pending pages of other (not yet active) transfers stay.
-            let old = std::mem::take(&mut self.id);
-            self.pending.retain(|pending| pending.ack.transfer_id != old);
-            self.receipts.retain(|_, ack| ack.transfer_id != old);
-            self.broken = None;
-            self.prefix_refused_items = 0;
         }
         if self.id.is_empty() {
             if !fresh_start {
@@ -171,13 +172,6 @@ impl Transfer {
                     Err(refused(BEYOND_WINDOW))
                 };
             }
-            self.started_at = self
-                .pending
-                .iter()
-                .filter(|pending| pending.ack.transfer_id == page.transfer_id)
-                .map(|pending| pending.first_seen)
-                .min()
-                .unwrap_or(now);
             self.id.clone_from(&page.transfer_id);
             self.first_seq = seq;
         } else {
@@ -207,9 +201,6 @@ impl Transfer {
         self.last_digest.clone_from(&page.page_digest);
         self.accepted_at = now;
         self.pages.insert(page.page, page.page_digest.clone());
-        while self.pages.len() > RETIRED_CAPACITY {
-            self.pages.pop_first();
-        }
         Ok(true)
     }
 }
@@ -301,21 +292,19 @@ impl RamfluxClient {
         // Hash the exact wire items before decoding/authorizing any nested item.
         let page = g::history_chain::verify_control(exact_control)
             .map_err(|_| refused("history page exact-item digest mismatch"))?;
-        super::receiver_state::observe(entry, source, &page);
         let key = format!("routed/history-transfer/{}", source.storage_key());
-        let mut state = self.load_history_receiver(&key)?;
-        if state.id == page.transfer_id && state.broken.is_some_and(|broken| page.page > broken) {
-            return Ok(page);
-        }
-        if let Some(ack) = state.receipt(&page.transfer_id, page.page) {
-            if ack.page_digest != page.page_digest {
-                return Err(SdkError::ReplayMismatch);
-            }
-            return Ok(page);
+        let mut state = self.account_db()?.load_actor_state::<Transfer>(&key)?.unwrap_or_default();
+        if broken_at(source.storage_key(), &page.transfer_id)
+            .is_some_and(|broken| page.page > broken)
+        {
+            return Err(refused("history chain broke at an earlier page"));
         }
         match state.advance(&page, crate::time::now_unix_timestamp(), entry.inbox_seq) {
             Ok(_) => Ok(page),
             Err(error) => {
+                if refusal_reason_is(&error, CHAIN_MISMATCH) {
+                    mark_broken(source.storage_key(), &page.transfer_id, page.page);
+                }
                 // A page past the hold window, or one still not ready at the age bound, is not
                 // an authorization failure: the receive step records it in the transfer state.
                 if self.recordable_page_refusal(entry, &error)? {
@@ -335,7 +324,6 @@ impl RamfluxClient {
         error: &SdkError,
     ) -> Result<bool, SdkError> {
         Ok(refusal_reason_is(error, BEYOND_WINDOW)
-            || refusal_reason_is(error, CHAIN_MISMATCH)
             || (is_history_not_ready(error) && self.history_hold_aged(entry)?))
     }
 
@@ -356,65 +344,79 @@ impl RamfluxClient {
         exact_control: &[u8],
     ) -> Result<(), SdkError> {
         let source = self.authenticated_device_identity(HeadUse::NewAuthorization, entry)?;
-        let page = self.authorize_generated_history_page(&source, entry, exact_control)?;
-        super::receiver_state::observe(entry, &source, &page);
         let db = self.account_db()?;
         db.write_transaction(|| {
-            let key = super::receiver_state::transfer_key(source.storage_key());
-            let mut state = self.load_history_receiver(&key)?;
-            if let Some(ack) = state.receipt(&page.transfer_id, page.page) {
-                if ack.page_digest != page.page_digest { return Err(SdkError::ReplayMismatch); }
-                return self.stage_history_ack(&source, ack);
-            }
-            Self::begin_history_progress(&mut state, &page.transfer_id);
-            let chain_broken = state.id == page.transfer_id && state.broken.is_some_and(|broken| page.page > broken);
-            let refused_page = match state.advance(&page, crate::time::now_unix_timestamp(), entry.inbox_seq) {
-                _ if chain_broken => true,
-                Ok(true) => false,
+            let page = self.authorize_generated_history_page(&source, entry, exact_control)?;
+            let key = format!("routed/history-transfer/{}", source.storage_key());
+            let mut state = db.load_actor_state::<Transfer>(&key)?.unwrap_or_default();
+            match state.advance(&page, crate::time::now_unix_timestamp(), entry.inbox_seq) {
+                Ok(true) => clear_broken(source.storage_key(), &page.transfer_id, page.page),
                 Ok(false) => return Ok(()),
                 Err(error) if self.recordable_page_refusal(entry, &error)? => {
-                    state.broken = Some(page.page);
-                    true
+                    tracing::warn!(
+                        transfer = %short(&page.transfer_id), page = page.page, %error,
+                        "own history page refused and recorded (hold window or hold bound); it is lost"
+                    );
+                    if state.refusals.len() >= RETIRED_CAPACITY {
+                        state.refusals.pop_front();
+                    }
+                    state.refusals.push_back(ItemRefusal {
+                        transfer: page.transfer_id.clone(),
+                        page: page.page,
+                        item: usize::MAX,
+                        code: crate::error::GeneratedRefusalCode::Content,
+                    });
+                    db.persist_actor_state(&key, &state)?;
+                    return Ok(());
                 }
                 Err(error) => return Err(error),
-            };
-            let mut refused_items = if refused_page { page.items.len() } else { 0 };
-            if !refused_page {
-                for (index, item) in page.items.iter().enumerate() {
-                    let imported = db.write_transaction(|| self.import_history_page_item(entry, &source, item));
-                    let code = match imported {
-                        Ok(()) => continue,
-                        Err(error) if is_history_not_ready(&error) => {
-                            if !self.history_hold_aged(entry)? { return Err(error); }
-                            crate::error::GeneratedRefusalCode::OriginCommitmentMismatch
-                        }
-                        Err(error) => item_refusal(error)?,
-                    };
-                    refused_items = refused_items.saturating_add(1);
-                    Self::record_history_item_refusal(&mut state, &page.transfer_id, page.page, index, code);
-                }
             }
-            let mut ack = super::receiver_state::ack_for(&page, refused_items, refused_page)?;
-            Self::record_history_receipt(&mut state, &mut ack);
+            for (index, item) in page.items.iter().enumerate() {
+                // Each item carries its own origin proofs. Target equality is not a dependency,
+                // and an unverified claim must not deny a later independently valid item.
+                let imported =
+                    db.write_transaction(|| self.import_history_page_item(entry, &source, item));
+                let code = match imported {
+                    Ok(()) => continue,
+                    Err(error) if is_history_not_ready(&error) => {
+                        // Not ready: the page is not advanced and waits for its prerequisite,
+                        // until the age bound; then the item is a recorded refusal and the
+                        // page (and its successors) advance.
+                        if !self.history_hold_aged(entry)? {
+                            return Err(error);
+                        }
+                        tracing::warn!(
+                            transfer = %short(&page.transfer_id), page = page.page, item = index,
+                            %error, "own history item still not ready at the hold bound; recorded as refused"
+                        );
+                        crate::error::GeneratedRefusalCode::OriginCommitmentMismatch
+                    }
+                    Err(error) => {
+                        let code = item_refusal(error)?;
+                        tracing::warn!(
+                            transfer = %short(&page.transfer_id), page = page.page, item = index,
+                            code = ?code, "own history item refused; page still advances"
+                        );
+                        code
+                    }
+                };
+                if state.refusals.len() >= RETIRED_CAPACITY {
+                    state.refusals.pop_front();
+                }
+                state.refusals.push_back(ItemRefusal {
+                    transfer: page.transfer_id.clone(),
+                    page: page.page,
+                    item: index,
+                    code,
+                });
+            }
+            tracing::debug!(
+                transfer = %short(&page.transfer_id), page = page.page, items = page.items.len(),
+                "own history page accepted"
+            );
             db.persist_actor_state(&key, &state)?;
-            self.stage_history_ack(&source, &ack)?;
-            tracing::debug!(transfer = %short(&page.transfer_id), page = page.page, items = page.items.len(), refused_items, "own history page durably settled");
             Ok(())
         })
-    }
-
-    pub(super) fn record_history_item_refusal(
-        state: &mut Transfer,
-        transfer: &[u8],
-        page: u64,
-        item: usize,
-        code: crate::error::GeneratedRefusalCode,
-    ) {
-        tracing::warn!(transfer = %short(transfer), page, item, ?code, "own history refusal recorded");
-        if state.refusals.len() >= RETIRED_CAPACITY {
-            state.refusals.pop_front();
-        }
-        state.refusals.push_back(ItemRefusal { transfer: transfer.to_vec(), page, item, code });
     }
 }
 

@@ -950,15 +950,6 @@
       "bridge_allowed": true,
       "capability": "call",
       "key_export": false,
-      "name": "call.media.set_video",
-      "secret_input": true,
-      "secret_output": true,
-      "show_once": false
-    },
-    {
-      "bridge_allowed": true,
-      "capability": "call",
-      "key_export": false,
       "name": "call.media.status",
       "secret_input": true,
       "secret_output": true,
@@ -1275,9 +1266,9 @@
       "capability": "contact.verify.cas",
       "contract": "CONTACT-VERIFY-CAS-01",
       "key_export": false,
-      "message_descriptor_blake3": "adbf09ce64a911e665bc66cab77746d1fc89a5df5291542c04adfded185e04d4",
+      "message_descriptor_blake3": "e5dde8245513c44f75a1e14e01d32cefaf8002738aea8e2543cb371fc2a3ed5c",
       "name": "contact.verify",
-      "product_pin": "d711e829ce8f26f95d98a69db1bc03e01661cf4c",
+      "product_pin": "b758e8437a916f654e941d996e01817cce959699",
       "request_type": "ramflux.message.v1.ContactSafetyVerifyRequest",
       "response_type": "ramflux.message.v1.ContactSafetyVerifyResult",
       "secret_input": true,
@@ -1542,15 +1533,6 @@
       "key_export": true,
       "name": "device.sync.export",
       "secret_input": true,
-      "secret_output": true,
-      "show_once": false
-    },
-    {
-      "bridge_allowed": true,
-      "capability": "device",
-      "key_export": false,
-      "name": "device.sync.status",
-      "secret_input": false,
       "secret_output": true,
       "show_once": false
     },

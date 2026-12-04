@@ -2,11 +2,11 @@
 // Copyright (c) 2026 Span Brain
 
 //! One negotiated video SSRC, independent of the audio reader and its key-wait budget.
+use super::diagnostics::Stage;
 use super::{
     VideoFoundation,
     transport::{Controls, lock},
 };
-use super::diagnostics::Stage;
 use rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use std::{
     sync::{Arc, Mutex},

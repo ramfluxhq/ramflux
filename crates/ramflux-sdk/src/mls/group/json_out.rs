@@ -18,7 +18,7 @@ use super::join;
 use super::members;
 use super::post::{self, Outbound};
 use super::routes;
-use super::store::{GroupFileRef, GroupRow, HistoryRow, RosterEntry};
+use super::store::{GroupFileRef, GroupRow, HistoryRow, RosterEntry, Store};
 use super::tokens::QuotaView;
 use super::{GroupEngine, Parts, SendState};
 use crate::SdkError;
@@ -99,7 +99,7 @@ impl GroupEngine<'_> {
                         %error,
                         "group.list degraded a row whose verified state is not presentable"
                     );
-                    rows.push(minimal_row(&item.row));
+                    rows.push(minimal_row(&store, &item.row)?);
                 }
                 Err(error) => return Err(error),
             }
@@ -689,8 +689,16 @@ impl GroupEngine<'_> {
             if !group.member || group.removed {
                 continue;
             }
+            let roster = store.roster(&id)?;
+            let mut owner = serde_json::Map::new();
+            if let Err(error) = super::closure::owner_fields(&store, &group, &mut owner)
+                && !degradable(&error)
+            {
+                return Err(error);
+            }
             groups.push(json!({ "group_id": b64(&id), "last_log_seq": group.log_seq,
-                "new_posts": group.log_seq.saturating_sub(group.read_log_seq) }));
+                "new_posts": group.log_seq.saturating_sub(group.read_log_seq),
+                "readiness": readiness_value(&store, &group, &roster, known_owner(&owner))? }));
         }
         Ok(json!({ "groups": groups }))
     }
@@ -771,6 +779,13 @@ impl GroupEngine<'_> {
     }
 
     pub(crate) async fn leave(&self, group_id: &[u8; 32], now_ms: u64) -> Result<(), SdkError> {
+        {
+            let store = self.store_handle()?;
+            let group = super::commit::load_group(&store, group_id)?;
+            super::ownership::require_active(&group)?;
+            // Replay may request a rejoin: reject a missing subject before that work too.
+            super::presentation::subject(&store, &group, &display::our_p(&group.owner_seed))?;
+        }
         self.push_events(self.apply(group_id, now_ms).await?);
         open_parts!(self, store, parts);
         let result = super::leave::request(self.client, &parts, group_id, now_ms).await;
@@ -956,14 +971,48 @@ fn degradable(error: &SdkError) -> bool {
     matches!(error, SdkError::Mls { code: "policy_rejected" | "not_ready", .. })
 }
 
-fn minimal_row(group: &GroupRow) -> Value {
-    json!({
+fn minimal_row(store: &Store, group: &GroupRow) -> Result<Value, SdkError> {
+    let roster = store.roster(&group.group_id)?;
+    Ok(json!({
         "group_id": b64(&group.group_id),
         "name": group.name,
         "state": if group.dissolved_seq.is_some() { "dissolved" } else { "active" },
         "owner": Value::Null,
         "roster_ready": false,
-    })
+        "readiness": readiness_value(store, group, &roster, false)?,
+    }))
+}
+
+fn known_owner(object: &serde_json::Map<String, Value>) -> bool {
+    object.get("owner").is_some_and(|owner| !owner.is_null())
+}
+
+fn readiness_value(
+    store: &Store,
+    group: &GroupRow,
+    roster: &[RosterEntry],
+    owner_known: bool,
+) -> Result<Value, SdkError> {
+    let policy_ready = match super::ban_policy::require_ready(store, &group.group_id) {
+        Ok(()) => true,
+        Err(SdkError::Mls { code: "policy_not_ready", .. }) => false,
+        Err(error) => return Err(error),
+    };
+    let own_p = display::our_p(&group.owner_seed);
+    let snapshot_pending = !policy_ready || !roster.iter().any(|row| row.p == own_p);
+    let rejoining = store.pending()?.iter().any(|row| row.group_id == group.group_id);
+    let reasons: Vec<&str> = [
+        (snapshot_pending, "snapshot_pending"),
+        (group.applied_seq < group.log_seq, "catching_up"),
+        (rejoining, "rejoin_pending"),
+        (store.outbox(&group.group_id)?.is_some(), "outbox_pending"),
+        (!owner_known, "owner_unknown"),
+    ]
+    .into_iter()
+    .filter(|(pending, _)| *pending)
+    .map(|(_, reason)| reason)
+    .collect();
+    Ok(json!({"ready": reasons.is_empty(), "reasons": reasons}))
 }
 
 fn info_value(
@@ -1026,7 +1075,7 @@ fn info_value(
     });
     let object = value.as_object_mut().ok_or_else(|| fail("internal", "group info object"))?;
     // A fresh joiner has no verified roster until its first snapshot: show no owner, never an
-    // unverified one. A non-empty roster without the owner still refuses `info`; `list` degrades.
+    // unverified one. Roster presentation also requires a resolved, verified owner.
     let mut ready = !roster.is_empty() || group.dissolved_seq.is_some();
     if ready && let Err(error) = super::closure::owner_fields(parts.store, group, object) {
         if !lenient || !degradable(&error) {
@@ -1038,7 +1087,10 @@ fn info_value(
     if !ready {
         object.insert("owner".to_owned(), Value::Null);
     }
-    object.insert("roster_ready".to_owned(), json!(ready));
+    let owner_known = known_owner(object);
+    object.insert("roster_ready".to_owned(), json!(ready && owner_known));
+    object
+        .insert("readiness".to_owned(), readiness_value(parts.store, group, &roster, owner_known)?);
     Ok(value)
 }
 

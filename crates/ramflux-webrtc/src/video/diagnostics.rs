@@ -3,7 +3,10 @@
 
 //! Opt-in numeric stage accounting; no media, identities or key material.
 
-use std::sync::{Arc, OnceLock, atomic::{AtomicU64, Ordering}};
+use std::sync::{
+    Arc, OnceLock,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::{Duration, Instant};
 
 static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -11,17 +14,55 @@ static SERIAL: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy)]
 pub(super) enum Stage {
-    Admitted, Sent, SentRtp, SendFailed, Received, Ignored, Assembled,
-    Authenticated, Queued, DroppedFull, Taken, WaitingIdr, SampleExpired,
-    SampleRejected, AuthFailed, UnknownKey, Cleared, Stale, ReceiverReset,
-    ReceiverReleased, EpochInstall, SenderFence, Closed,
+    Admitted,
+    Sent,
+    SentRtp,
+    SendFailed,
+    Received,
+    Ignored,
+    Assembled,
+    Authenticated,
+    Queued,
+    DroppedFull,
+    Taken,
+    WaitingIdr,
+    SampleExpired,
+    SampleRejected,
+    AuthFailed,
+    UnknownKey,
+    Cleared,
+    Stale,
+    ReceiverReset,
+    ReceiverReleased,
+    EpochInstall,
+    SenderFence,
+    Closed,
 }
 
 const NAMES: [&str; 23] = [
-    "admitted", "sent", "sent_rtp", "send_failed", "received", "ignored", "assembled",
-    "authenticated", "queued", "dropped_full", "taken", "waiting_idr", "sample_expired",
-    "sample_rejected", "auth_failed", "unknown_key", "cleared", "stale", "receiver_reset",
-    "receiver_released", "epoch_install", "sender_fence", "closed",
+    "admitted",
+    "sent",
+    "sent_rtp",
+    "send_failed",
+    "received",
+    "ignored",
+    "assembled",
+    "authenticated",
+    "queued",
+    "dropped_full",
+    "taken",
+    "waiting_idr",
+    "sample_expired",
+    "sample_rejected",
+    "auth_failed",
+    "unknown_key",
+    "cleared",
+    "stale",
+    "receiver_reset",
+    "receiver_released",
+    "epoch_install",
+    "sender_fence",
+    "closed",
 ];
 
 pub(super) struct Trace {
@@ -33,7 +74,9 @@ pub(super) struct Trace {
 
 impl Trace {
     pub(super) fn new() -> Option<Arc<Self>> {
-        if !*ENABLED.get_or_init(|| std::env::var("RAMFLUX_VIDEO_STAGE_TRACE").is_ok_and(|v| v == "1")) {
+        if !*ENABLED
+            .get_or_init(|| std::env::var("RAMFLUX_VIDEO_STAGE_TRACE").is_ok_and(|v| v == "1"))
+        {
             return None;
         }
         Some(Arc::new(Self {
@@ -46,7 +89,9 @@ impl Trace {
 
     pub(super) fn add(&self, stage: Stage, amount: u64) {
         if let Some(count) = self.counts.get(stage as usize) {
-            let _ = count.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_add(amount)));
+            let _ = count.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                Some(v.saturating_add(amount))
+            });
         }
     }
 
@@ -57,9 +102,18 @@ impl Trace {
     pub(super) fn report(&self, final_sample: bool) {
         let second = self.started.elapsed().as_secs();
         let next = self.next.load(Ordering::Relaxed);
-        if !final_sample && (second < next || self.next.compare_exchange(
-            next, second.saturating_add(1), Ordering::Relaxed, Ordering::Relaxed,
-        ).is_err()) {
+        if !final_sample
+            && (second < next
+                || self
+                    .next
+                    .compare_exchange(
+                        next,
+                        second.saturating_add(1),
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    )
+                    .is_err())
+        {
             return;
         }
         for (stage, count) in NAMES.iter().zip(&self.counts) {

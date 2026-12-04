@@ -3,8 +3,8 @@
 
 //! One call's video capability. Epoch installs are owned by voice; data uses its own lock.
 
-use super::{VideoCrypto, VideoFrame, profile};
 use super::diagnostics::{Stage, Trace};
+use super::{VideoCrypto, VideoFrame, profile};
 use crate::{CallMaterial, Error};
 use rtc::{media::io::sample_builder::bounded::BoundedH264, rtp::Packet};
 use std::{
@@ -91,7 +91,9 @@ impl VideoState {
     }
 
     pub(crate) fn close(&mut self) {
-        if !self.closed { self.record(Stage::Closed, 1); }
+        if !self.closed {
+            self.record(Stage::Closed, 1);
+        }
         self.closed = true;
         self.crypto = None;
         self.builder = None;
@@ -101,11 +103,15 @@ impl VideoState {
             timer.abort();
         }
         self.wake.notify_waiters();
-        if let Some(trace) = &self.trace { trace.report(true); }
+        if let Some(trace) = &self.trace {
+            trace.report(true);
+        }
     }
 
     fn service(&mut self, now: Instant) {
-        if let Some(trace) = &self.trace { trace.report(false); }
+        if let Some(trace) = &self.trace {
+            trace.report(false);
+        }
         if let Some(crypto) = self.crypto.as_mut() {
             crypto.expire(now);
         }
@@ -136,7 +142,9 @@ impl VideoState {
     }
 
     fn record(&self, stage: Stage, amount: u64) {
-        if let Some(trace) = &self.trace { trace.add(stage, amount); }
+        if let Some(trace) = &self.trace {
+            trace.add(stage, amount);
+        }
     }
 
     fn packet(&mut self, now: Instant, packet: &Packet) -> Result<(), Error> {
@@ -216,7 +224,9 @@ impl VideoFoundation {
     }
 
     pub(super) fn record(&self, stage: Stage) {
-        if let Some(trace) = &self.trace { trace.add(stage, 1); }
+        if let Some(trace) = &self.trace {
+            trace.add(stage, 1);
+        }
     }
 
     pub(crate) fn arm(shared: &Arc<Mutex<VideoState>>) -> Result<(), Error> {
@@ -396,7 +406,9 @@ impl VideoFoundation {
             return Err(Error::rejected("video buffer too small"));
         }
         let frame = guard.completed.pop_front();
-        if frame.is_some() { guard.record(Stage::Taken, 1); }
+        if frame.is_some() {
+            guard.record(Stage::Taken, 1);
+        }
         Ok(frame)
     }
 

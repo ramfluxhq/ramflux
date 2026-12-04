@@ -28,7 +28,6 @@ pub enum ControlOperation {
     ControlOwnDeviceLabel = 20,
     ControlAvatar = 21,
     ControlOwnGroup = 22,
-    ControlOwnHistoryAck = 23,
 }
 impl ControlOperation {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -57,7 +56,6 @@ impl ControlOperation {
             Self::ControlOwnDeviceLabel => "CONTROL_OWN_DEVICE_LABEL",
             Self::ControlAvatar => "CONTROL_AVATAR",
             Self::ControlOwnGroup => "CONTROL_OWN_GROUP",
-            Self::ControlOwnHistoryAck => "CONTROL_OWN_HISTORY_ACK",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -83,7 +81,6 @@ impl ControlOperation {
             "CONTROL_OWN_DEVICE_LABEL" => Some(Self::ControlOwnDeviceLabel),
             "CONTROL_AVATAR" => Some(Self::ControlAvatar),
             "CONTROL_OWN_GROUP" => Some(Self::ControlOwnGroup),
-            "CONTROL_OWN_HISTORY_ACK" => Some(Self::ControlOwnHistoryAck),
             _ => None,
         }
     }
@@ -115,7 +112,6 @@ impl serde::Serialize for ControlOperation {
             Self::ControlOwnDeviceLabel => "CONTROL_OWN_DEVICE_LABEL",
             Self::ControlAvatar => "CONTROL_AVATAR",
             Self::ControlOwnGroup => "CONTROL_OWN_GROUP",
-            Self::ControlOwnHistoryAck => "CONTROL_OWN_HISTORY_ACK",
         };
         serializer.serialize_str(variant)
     }
@@ -147,7 +143,6 @@ impl<'de> serde::Deserialize<'de> for ControlOperation {
             "CONTROL_OWN_DEVICE_LABEL",
             "CONTROL_AVATAR",
             "CONTROL_OWN_GROUP",
-            "CONTROL_OWN_HISTORY_ACK",
         ];
         struct GeneratedVisitor;
         impl serde::de::Visitor<'_> for GeneratedVisitor {
@@ -198,7 +193,6 @@ impl<'de> serde::Deserialize<'de> for ControlOperation {
                     "CONTROL_OWN_DEVICE_LABEL" => Ok(ControlOperation::ControlOwnDeviceLabel),
                     "CONTROL_AVATAR" => Ok(ControlOperation::ControlAvatar),
                     "CONTROL_OWN_GROUP" => Ok(ControlOperation::ControlOwnGroup),
-                    "CONTROL_OWN_HISTORY_ACK" => Ok(ControlOperation::ControlOwnHistoryAck),
                     _ => Err(serde::de::Error::unknown_variant(value, FIELDS)),
                 }
             }

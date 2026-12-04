@@ -2,8 +2,8 @@
 // Copyright (c) 2026 Span Brain
 
 //! Encoded video on the existing RTC payloader/packetizer and raw local track.
-use super::{FrameRefusal, VideoFoundation, VideoFrame};
 use super::diagnostics::Stage;
+use super::{FrameRefusal, VideoFoundation, VideoFrame};
 use crate::Error;
 use bytes::Bytes;
 use rtc::rtp::{self, packetizer::Packetizer};

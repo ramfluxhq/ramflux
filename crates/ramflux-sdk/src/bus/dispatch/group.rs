@@ -111,6 +111,13 @@ async fn drive(
         && let Some(groups) = body.get("groups").and_then(Value::as_array)
     {
         for row in groups {
+            if row
+                .pointer("/readiness/reasons")
+                .and_then(Value::as_array)
+                .is_some_and(|reasons| reasons.iter().any(|reason| reason == "snapshot_pending"))
+            {
+                continue;
+            }
             if let Some(id) = row.get("group_id").and_then(Value::as_str) {
                 crate::attachment_send::group_import::hydrate(account, &parse_gid(id)?, now_ms)
                     .await?;
@@ -330,6 +337,9 @@ fn refused_mls(code: &str, detail: &str) -> SdkError {
 /// Group business refusal. Parameters live only under `details`.
 fn error_body(code: &str, detail: &str) -> Value {
     let details = match code {
+        "not_ready" | "policy_not_ready" | "catch_up_running" => {
+            json!({"detail":detail,"retryable":true,"retry_after_s":2})
+        }
         "void_not_head" => u64_field(detail, "head_log_seq"),
         "paced" => u64_field(detail, "retry_at"),
         "delayed_privacy" => {
