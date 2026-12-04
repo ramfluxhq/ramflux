@@ -474,6 +474,7 @@ fn startup_config(config: &TransportConfig, video: bool) -> TransportConfig {
         video,
         ice_servers: config.ice_servers.clone(),
         relay_only: config.relay_only,
+        candidate_wake: config.candidate_wake.clone(),
         bind: config.bind.clone(),
     }
 }
