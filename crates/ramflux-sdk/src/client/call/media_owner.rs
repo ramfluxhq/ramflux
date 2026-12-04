@@ -83,6 +83,7 @@ struct Running {
     last: InProcessMediaStatus,
     transport: Option<VoiceTransport>,
     replacement_audio: Option<bool>,
+    held_audio: Option<bool>,
     video_direction: VideoDirection,
 }
 
@@ -177,6 +178,7 @@ impl OwnedMedia {
                 last: status,
                 transport: None,
                 replacement_audio: None,
+                held_audio: None,
                 video_direction: VideoDirection::default(),
             })),
             journal: Mutex::new(None),
@@ -286,6 +288,9 @@ impl OwnedMedia {
         if running.replacement_audio.is_some() {
             running.replacement_audio = Some(false);
         }
+        if running.held_audio.is_some() {
+            running.held_audio = Some(false);
+        }
         let generation = running.gate.generation;
         let open = running.gate.reason.is_none();
         drop(running);
@@ -321,6 +326,7 @@ impl OwnedMedia {
         running.video_direction = VideoDirection::default();
         running.transport = None;
         running.replacement_audio = None;
+        running.held_audio = None;
         running.gate.reason = Some(reason);
         running.gate.audio_active = false;
         running.gate.retired = true;
@@ -556,6 +562,9 @@ impl RamfluxClient {
             if !active && running.replacement_audio.is_some() {
                 running.replacement_audio = Some(false);
             }
+            if !active && running.held_audio.is_some() {
+                running.held_audio = Some(false);
+            }
             if active {
                 running.gate.reason = None;
             } else if running.gate.reason.is_none() {
@@ -706,10 +715,17 @@ impl RamfluxClient {
         };
         let mut running = owned.running.lock().unwrap_or_else(PoisonError::into_inner);
         if reason.is_none() {
-            self.restore_replacement_audio(owned, &mut running);
+            self.restore_held_audio(owned, &mut running);
         }
         if let Some(reason) = reason {
             if running.gate.reason != Some(reason) {
+                if running.held_audio.is_none() {
+                    running.held_audio =
+                        Some(running.replacement_audio.unwrap_or(running.gate.audio_active));
+                }
+                tracing::info!(target: "rf_diag", kind = "media_hold", stage = "generic_hold",
+                    active = running.held_audio.unwrap_or(false), reason_code = ?reason,
+                    generation = running.gate.generation);
                 running.gate.audio_active = false;
             }
             running.gate.reason = Some(reason);
@@ -748,7 +764,7 @@ impl RamfluxClient {
         }
     }
 
-    fn restore_replacement_audio(&self, owned: &OwnedMedia, running: &mut Running) {
+    fn restore_held_audio(&self, owned: &OwnedMedia, running: &mut Running) {
         if running.gate.retired {
             return;
         }
@@ -756,8 +772,13 @@ impl RamfluxClient {
         let installed = fresh.as_ref().is_some_and(|fresh| {
             running.transport.as_ref().is_some_and(|current| current.same_instance(fresh))
         });
-        if installed && let Some(active) = running.replacement_audio.take() {
-            running.gate.audio_active = active;
+        if installed {
+            let intent = running.held_audio.take().or(running.replacement_audio.take());
+            if let Some(active) = intent {
+                running.gate.audio_active = active;
+                tracing::info!(target: "rf_diag", kind = "media_hold", stage = "resumed",
+                    active, generation = running.gate.generation);
+            }
         }
     }
 }
