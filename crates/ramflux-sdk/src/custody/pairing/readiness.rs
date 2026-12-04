@@ -12,6 +12,17 @@ pub(crate) const CEREMONY_LIFETIME_SECONDS: u64 = 300;
 pub(crate) const DECLARATION_MARGIN_SECONDS: u64 = 600;
 pub(crate) const REQUIRED_LAYER: u32 = 7;
 
+struct LayerPublication<'a>(&'a dyn super::NodeHeadPersist);
+impl super::NodeHeadPersist for LayerPublication<'_> {
+    fn persist_head(
+        &self,
+        publication: &ramflux_protocol::custody::Publication,
+        now: u64,
+    ) -> Result<String, SdkError> {
+        self.0.persist_pre_issue_layer(publication, now)
+    }
+}
+
 pub(crate) fn layer_ready(account: &custody::BornAccount, now: u64) -> Result<bool, SdkError> {
     let local = account.local_device_id()?;
     let body = &account.record().body;
@@ -95,7 +106,7 @@ impl LocalPairingParticipant {
             &self.root,
             self.vault.as_ref(),
             &write,
-            self.persist.as_ref(),
+            &LayerPublication(self.persist.as_ref()),
         );
         let db = db.into_inner().map_err(|_| SdkError::PairingCode("Busy"))?;
         *self.db.lock().map_err(|_| SdkError::PairingCode("Busy"))? = Some(db);

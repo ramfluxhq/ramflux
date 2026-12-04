@@ -18,6 +18,13 @@ impl NodeHeadPersist for NativePairingPublication {
     fn persist_head(&self, publication: &Publication, _now: u64) -> Result<String, SdkError> {
         self.runtime.block_on(self.native.publish(publication.clone()))
     }
+    fn persist_pre_issue_layer(
+        &self,
+        publication: &Publication,
+        _now: u64,
+    ) -> Result<String, SdkError> {
+        self.runtime.block_on(self.native.publish_pre_issue_layer(publication.clone()))
+    }
     fn close_ceremony(&self) {
         self.native.close();
     }
