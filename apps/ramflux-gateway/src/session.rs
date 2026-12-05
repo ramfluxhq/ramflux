@@ -244,6 +244,10 @@ pub(crate) async fn handle_gateway_session_transport(
     context: GatewayQuicContext,
     first_frame: ramflux_node_core::GatewayClientFrame,
 ) -> anyhow::Result<()> {
+    // Group sessions are anonymous: no `Open`, no `Auth`, no device authority (spec r1.2 2.1).
+    if crate::group_direct::starts_direct_group(&first_frame) {
+        return crate::group_direct::run(send, recv, context, first_frame).await;
+    }
     Box::pin(handle_gateway_session_transport_inner(send, recv, context, first_frame, None)).await
 }
 
@@ -445,8 +449,11 @@ pub(crate) async fn validate_native_frame(
     crate::session_grant::require_live_native(&key, grant, &runtime.branch_public_key, now)?;
     let capability = match frame {
         Frame::OwnDeviceFanout { .. } => "sync",
-        Frame::VoiceLease { .. } => "call",
-        Frame::PrekeyPublish { .. } | Frame::IdentityRegister { .. } => "register",
+        Frame::VoiceLease { .. } | Frame::TurnCredential { .. } => "call",
+        Frame::PrekeyPublish { .. }
+        | Frame::IdentityRegister { .. }
+        | Frame::KeyPackagePublish { .. }
+        | Frame::KeyPackageStatus {} => "register",
         _ => "message",
     };
     anyhow::ensure!(
@@ -974,6 +981,23 @@ pub(crate) async fn run_gateway_session_loop_until_closed(
             }
             match frame {
                 ramflux_node_core::GatewayClientFrame::Submit { submit } => {
+                    // Diagnostics (C-9): the request id is the join key with the client log.
+                    // It is client-chosen, so only a short token-shaped id is logged.
+                    let request_id = submit.signed_request.request_id.as_str();
+                    let logged_id = if request_id.len() <= 64
+                        && request_id
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                    {
+                        request_id
+                    } else {
+                        "invalid"
+                    };
+                    tracing::debug!(
+                        target: "ramflux_gateway_diag",
+                        request_id = %logged_id,
+                        "gateway submit received"
+                    );
                     handle_gateway_submit(&send, &context, &runtime, &submit).await?;
                 }
                 ramflux_node_core::GatewayClientFrame::OwnDeviceFanout { fanout } => {
@@ -1030,6 +1054,9 @@ pub(crate) async fn run_gateway_session_loop_until_closed(
                     )
                     .await;
                 }
+                ramflux_node_core::GatewayClientFrame::PushRouteTest { request } => {
+                    crate::push_test::handle(&send, &context, &runtime, *request).await;
+                }
                 ramflux_node_core::GatewayClientFrame::PushRouteDeregister { request } => {
                     let queue = route_control.get_or_insert_with(|| {
                         crate::push_registration::RouteControlQueue::for_session(
@@ -1047,6 +1074,9 @@ pub(crate) async fn run_gateway_session_loop_until_closed(
                 }
                 ramflux_node_core::GatewayClientFrame::VoiceLease { request } => {
                     crate::voice::handle(&send, &context, &runtime, &request).await?;
+                }
+                ramflux_node_core::GatewayClientFrame::TurnCredential { request } => {
+                    crate::turn_credentials::handle(&send, &context, &runtime, &request).await?;
                 }
                 ramflux_node_core::GatewayClientFrame::Attachment { request } => {
                     crate::attachment::handle(&send, &context, &runtime, &request).await?;
@@ -1072,6 +1102,38 @@ pub(crate) async fn run_gateway_session_loop_until_closed(
                 ramflux_node_core::GatewayClientFrame::Nack { nack } => {
                     handle_gateway_nack(&send, &context, &runtime, &nack).await?;
                 }
+                frame @ (ramflux_node_core::GatewayClientFrame::KeyPackagePublish { .. }
+                | ramflux_node_core::GatewayClientFrame::KeyPackageStatus {}
+                | ramflux_node_core::GatewayClientFrame::KeyPackageFetch { .. }
+                | ramflux_node_core::GatewayClientFrame::DmOrder { .. }) => {
+                    crate::mls_dm::handle(&send, &context, &runtime, frame).await?;
+                }
+                ramflux_node_core::GatewayClientFrame::DevicePolicy { device_class, muted } => {
+                    if let Err(error) = crate::device_policy::handle_device_policy(
+                        &context,
+                        &runtime,
+                        device_class,
+                        muted,
+                    )
+                    .await
+                    {
+                        tracing::warn!(%error, "device policy not recorded");
+                    }
+                }
+                ramflux_node_core::GatewayClientFrame::Activity {} => {
+                    if let Err(error) =
+                        crate::device_policy::handle_activity(&context, &runtime).await
+                    {
+                        tracing::warn!(%error, "device activity not recorded");
+                    }
+                }
+                ramflux_node_core::GatewayClientFrame::NotificationsCleared {} => {
+                    if let Err(error) =
+                        crate::device_policy::handle_notifications_cleared(&context, &runtime).await
+                    {
+                        tracing::warn!(%error, "notifications cleared not recorded");
+                    }
+                }
                 ramflux_node_core::GatewayClientFrame::Heartbeat { now } => {
                     write_gateway_handle(
                         &send,
@@ -1091,7 +1153,10 @@ pub(crate) async fn run_gateway_session_loop_until_closed(
                     }
                 }
                 ramflux_node_core::GatewayClientFrame::Open { .. }
-                | ramflux_node_core::GatewayClientFrame::Auth { .. } => {
+                | ramflux_node_core::GatewayClientFrame::Auth { .. }
+                | ramflux_node_core::GatewayClientFrame::GroupOpen { .. }
+                | ramflux_node_core::GatewayClientFrame::GroupIdent { .. }
+                | ramflux_node_core::GatewayClientFrame::Group { .. } => {
                     write_gateway_handle(
                         &send,
                         &ramflux_node_core::GatewayServerFrame::Nack {

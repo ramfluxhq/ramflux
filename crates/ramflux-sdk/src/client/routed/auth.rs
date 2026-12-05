@@ -16,7 +16,6 @@ pub(crate) struct PreparedInbound {
     pub manifest: Option<crate::prekey::SdkDeviceManifestResponse>,
     pub native_prepared: bool,
 
-    pub group_directory: Option<super::ReceiveGroupDirectory>,
     pub candidate: Option<crate::prekey::SdkDeviceManifestResponse>,
 }
 
@@ -78,13 +77,11 @@ impl RamfluxClient {
         let reference = self.inbound_device_reference(entry)?;
         let (commitment, _) = ramflux_protocol::parse_qualified_device_id(&reference)?
             .ok_or_else(|| invalid("sender root address required"))?;
-        if self.observed_device_set(&commitment)?.is_some_and(|set| {
-            set.devices.iter().any(|device| {
-                device.device_id == *remote
-                    && device.status == ramflux_protocol::DeviceSetStatus::Revoked
-            })
-        }) {
-            return Err(invalid("sender device is revoked"));
+        if self
+            .custody_message_roster(&commitment, &entry.envelope.source_principal_id)?
+            .is_some_and(|roster| !roster.devices.contains(remote))
+        {
+            return Err(invalid("sender device is revoked or lacks message capability"));
         }
         if self
             .device_identity(&reference)
@@ -95,11 +92,9 @@ impl RamfluxClient {
         {
             return Ok(None);
         }
-        if !self.inbound_relationship_names_root(
-            &entry.envelope.source_principal_id,
-            &commitment,
-            remote,
-        )? {
+        if !self
+            .inbound_relationship_names_root(&entry.envelope.source_principal_id, &commitment)?
+        {
             return Err(invalid("unsolicited sender root has no accepted relationship"));
         }
         Ok(Some(commitment))
@@ -188,8 +183,7 @@ impl RamfluxClient {
             )?;
         }
         #[cfg(not(test))]
-        let _ = observation;
-        self.finish_lazy_own_group_pins(&entry.envelope.source_principal_id, &commitment, remote)?;
+        let _ = (observation, commitment);
         Ok(())
     }
 

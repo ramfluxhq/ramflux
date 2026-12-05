@@ -51,19 +51,6 @@ impl RamfluxClient {
         match surface.payload.as_ref().ok_or_else(|| invalid("Surface payload missing"))? {
             g::surface::Payload::Delivery(delivery) => {
                 let native = crate::client::surface::SurfaceControl::from_generated(delivery)?;
-                let own_group = if native.kind == crate::client::surface::ControlKind::Own {
-                    native
-                        .context
-                        .as_ref()
-                        .and_then(|context| context.group.as_ref())
-                        .map(|group| group.group_id.clone())
-                        .or(self
-                            .account_db()?
-                            .client_record("conversation", &routing.conversation_id)?
-                            .and_then(|value| value["group_id"].as_str().map(str::to_owned)))
-                } else {
-                    routing.group_id.clone()
-                };
                 self.record_surface_origin(
                     &routing.message_id,
                     entry,
@@ -73,7 +60,7 @@ impl RamfluxClient {
                 if !self.receive_surface_control_scoped(
                     entry,
                     &source,
-                    (&routing.conversation_id, own_group.as_deref(), Some(&routing.message_id)),
+                    (&routing.conversation_id, Some(&routing.message_id)),
                     &native.bytes()?,
                     Some(expires_at),
                 )? {
@@ -140,7 +127,6 @@ impl RamfluxClient {
                 if !self.receive_task_control(
                     entry,
                     &routing.conversation_id,
-                    routing.group_id.as_deref(),
                     &task.encode_to_vec(),
                 )? {
                     return Err(invalid("Task Control was not admitted"));
@@ -188,7 +174,6 @@ impl RamfluxClient {
                     if !self.receive_task_own(
                         entry,
                         &routing.conversation_id,
-                        routing.group_id.as_deref(),
                         &item.encode_to_vec(),
                     )? {
                         return Err(invalid("Task OwnHistory was not admitted"));

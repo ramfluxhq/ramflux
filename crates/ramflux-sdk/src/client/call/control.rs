@@ -103,7 +103,7 @@ impl RamfluxClient {
             (Some(start), Some(end)) => Some(end.saturating_sub(start)),
             _ => None,
         };
-        db.persist_client_record("call",&row.call_id,&json!({"kind":"call","call":row,"duration_seconds":duration,"missed":row.end_reason.as_deref()==Some("missed")}))?;
+        db.persist_client_record("call",&row.call_id,&json!({"kind":"call","call":row,"duration_seconds":duration,"missed":matches!(row.end_reason.as_deref(), Some("missed" | "identity_change_pending"))}))?;
         if row.state == "ended" {
             self.remove_call_control_receipts(&row.call_id)?;
         }
@@ -290,8 +290,16 @@ impl RamfluxClient {
     }
     fn plan_call(&self, c: &CallControl, now: i64) -> Result<LiveCall, SdkError> {
         if let Some(old) = self.voice_calls.get(&c.call_id) {
+            let signaling_admitted = old.admits_signaling(c)?;
             let mut next = old.clone();
             next.apply(c, now)?;
+            if signaling_admitted {
+                self.voice.remember(
+                    &c.call_id,
+                    &c.body,
+                    &crate::mls::SqlMlsKv::new(self.account_db()?.mls_kv()),
+                )?;
+            }
             Ok(next)
         } else {
             if self.voice_calls.len() >= 8
@@ -300,6 +308,14 @@ impl RamfluxClient {
                 return Err(invalid("call capacity or retired id"));
             }
             let mut incoming = LiveCall::incoming(c, self.call_local_endpoint()?, now)?;
+            let caller_anchor =
+                crate::identity_root_public_key_commitment(&c.caller.root_public_key)?;
+            if crate::client::trust_pins::load_pin(self, &caller_anchor)?
+                .is_some_and(|pin| pin.pending_anchor.is_some())
+            {
+                incoming.finish("identity_change_pending", now)?;
+                return Ok(incoming);
+            }
             let key = self.trusted_device(
                 HeadUse::NewAuthorization,
                 &self.call_device_identity(&c.sender)?,
@@ -321,13 +337,12 @@ impl RamfluxClient {
         &self,
         entry: &GatewayInboxEntry,
         conversation: &str,
-        group: Option<&str>,
         body: &[u8],
     ) -> Result<bool, SdkError> {
         let Some(c) = decode(body)? else {
             return Ok(false);
         };
-        self.project_native_call_control(entry, conversation, group, &c, body)
+        self.project_native_call_control(entry, conversation, &c, body)
     }
 
     /// A call that already ended still accepts the caller's hangup, which is the shared end.
@@ -356,6 +371,11 @@ impl RamfluxClient {
         if next.apply(control, now).is_err() || next.row == before {
             return Ok(true);
         }
+        self.voice.remember(
+            &control.call_id,
+            &control.body,
+            &crate::mls::SqlMlsKv::new(self.account_db()?.mls_kv()),
+        )?;
         self.account_db()?.join_write(|| self.persist_live_call(&next))?;
         self.voice_transition.replace(Some((transition_key(body), Box::new(next))));
         Ok(true)
@@ -387,17 +407,14 @@ impl RamfluxClient {
         &self,
         entry: &GatewayInboxEntry,
         conversation: &str,
-        group: Option<&str>,
         c: &CallControl,
         body: &[u8],
     ) -> Result<bool, SdkError> {
+        super::signal_trace::control("decrypted", c, &entry.envelope.envelope_id);
         self.voice_transition.borrow_mut().take();
         let id = ramflux_protocol::decode_base64url(&c.call_id).map_err(|_| invalid("call id"))?;
         if c.schema != "ramflux.call.control.v1" || id.len() != 16 {
             return Err(invalid("control schema or id"));
-        }
-        if group.is_some() {
-            return Err(invalid("group calls are unsupported"));
         }
         self.verify_call(c, entry, conversation)?;
         if self
@@ -443,6 +460,7 @@ impl RamfluxClient {
             Ok::<(), SdkError>(())
         })?;
         self.voice_transition.replace(Some((transition_key(body), Box::new(next))));
+        super::signal_trace::control("applied", c, &entry.envelope.envelope_id);
         Ok(true)
     }
     pub(crate) fn retire_call_without_keys(&self, id: &str) -> Result<(), SdkError> {
@@ -451,6 +469,7 @@ impl RamfluxClient {
             && row.state != "ended"
         {
             row.state = "ended".into();
+            row.video.retire();
             row.end_reason = Some("failed".into());
             row.failure_reason = Some(ramflux_protocol::VoiceCallFailureReason::DaemonRestarted);
             row.ended_at = Some(crate::time::now_unix_timestamp());
@@ -480,7 +499,7 @@ impl RamfluxClient {
             && key == transition_key(body)
         {
             self.voice_calls.insert(c.call_id.clone(), *next);
-            self.reconcile_in_process_media();
+            self.reconcile_in_process_media()?;
             return Ok(true);
         }
         // An already committed delivery can be retried after an ACK failure. Its cache refresh

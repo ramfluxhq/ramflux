@@ -35,12 +35,15 @@ pub(crate) struct DaemonStart {
         arg(long, default_value_os_t = crate::linux_paths::default_data_root())
     )]
     pub(crate) data_root: PathBuf,
-    /// Loopback PRX base URL. Set together with `--prx-token-file`, or set neither.
+    /// Loopback PRX base URL. Set with `--prx-token-file` and `--prx-workspace`.
     #[arg(long)]
     pub(crate) prx_base_url: Option<String>,
     /// Bearer token file for `--prx-base-url`. Mode must be `0600`.
     #[arg(long)]
     pub(crate) prx_token_file: Option<PathBuf>,
+    /// Existing PRX workspace for the external loopback runtime; independent of token location.
+    #[arg(long)]
+    pub(crate) prx_workspace: Option<PathBuf>,
     /// Read a fresh `runtime.json` and `owner.token` from this directory. Does not start PRX.
     #[arg(long)]
     pub(crate) prx_state_dir: Option<PathBuf>,

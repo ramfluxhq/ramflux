@@ -11,7 +11,7 @@ use std::{
     sync::{Arc, Weak},
     time::{Duration, Instant},
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 pub(crate) mod inbound;
 
@@ -157,14 +157,6 @@ pub(crate) fn eligible_roots(account: &LocalBusAccountState) -> Result<BTreeSet<
         if link.state == "accepted" {
             roots.insert(link.requester_id);
             roots.insert(link.target_id);
-        }
-    }
-    let db = account.client.account_db()?;
-    for group in account.client.groups()? {
-        if let Some(state) = db.shared_group_state(&group.group_id)? {
-            roots.extend(
-                state.view().members.iter().map(|member| member.identity.root_commitment.clone()),
-            );
         }
     }
     Ok(roots)
@@ -315,6 +307,7 @@ fn apply(
     fetched_after: Instant,
     outcome: Result<SdkDeviceManifestResponse, SdkError>,
 ) -> Result<bool, SdkError> {
+    let own_before = account.client.born_v3_account.as_ref().map(|native| native.record().clone());
     let result = apply_verified(account, plan, root, fetched_after, outcome);
     // A pause is not a failed fetch. Counting it would back off a root that was not applied.
     if matches!(&result, Err(SdkError::WriterPause)) {
@@ -327,6 +320,14 @@ fn apply(
         Ok(true) => {
             account.head_refresh.failures.remove(root);
             account.head_refresh.foreign_errors.remove(root);
+            // A fresh observation is not a changed own head. Foreign or unchanged refreshes
+            // must not rotate every MLS scope and evict epochs still needed by offline traffic.
+            let own_after = account.client.born_v3_account.as_ref().map(|native| native.record());
+            if root == account.principal_commitment && own_before.as_ref() != own_after {
+                crate::bus::dispatch::conversation_security::mark_custody_head_changed(
+                    &account.client,
+                )?;
+            }
             Ok(true)
         }
         Ok(false) => {
@@ -475,7 +476,7 @@ pub(crate) fn apply_work(account: &mut LocalBusAccountState, work: Work) -> Resu
 #[cfg(test)]
 pub(crate) async fn pass(
     context: SessionContext,
-    writer: mpsc::Sender<AccountWork>,
+    writer: crate::bus::connection_manager::WorkSender,
 ) -> Result<(), SdkError> {
     if *context.cancel.borrow() {
         return Ok(());
@@ -507,8 +508,8 @@ async fn fetch_unless_preempted(
 
 async fn fetch_pass(
     context: &SessionContext,
-    writer: &mpsc::Sender<AccountWork>,
-    completion: &mpsc::Sender<AccountWork>,
+    writer: &crate::bus::connection_manager::WorkSender,
+    completion: &crate::bus::connection_manager::WorkSender,
     periodic: bool,
     attempted: &mut BTreeSet<String>,
     retry_budget: &mut usize,
@@ -612,7 +613,10 @@ fn foreign_fetch_status(
     Ok(())
 }
 
-async fn send(writer: &mpsc::Sender<AccountWork>, work: Work) -> Result<(), SdkError> {
+async fn send(
+    writer: &crate::bus::connection_manager::WorkSender,
+    work: Work,
+) -> Result<(), SdkError> {
     writer
         .send(AccountWork::Directory(Box::new(super::directory::DirectoryWork::HeadRefresh(work))))
         .await
@@ -625,16 +629,16 @@ fn stopped() -> SdkError {
 /// The registered session child refreshes on connect, demand and the half-bound timer.
 pub(crate) async fn run(
     context: SessionContext,
-    writer: mpsc::Sender<AccountWork>,
-    completion: mpsc::Sender<AccountWork>,
+    writer: crate::bus::connection_manager::WorkSender,
+    completion: crate::bus::connection_manager::WorkSender,
 ) {
     run_with_triggers(context, writer, completion, true, true).await;
 }
 
 async fn cycle(
     context: &SessionContext,
-    writer: &mpsc::Sender<AccountWork>,
-    completion: &mpsc::Sender<AccountWork>,
+    writer: &crate::bus::connection_manager::WorkSender,
+    completion: &crate::bus::connection_manager::WorkSender,
     periodic: bool,
 ) -> Result<(), SdkError> {
     let mut attempted = BTreeSet::new();
@@ -667,8 +671,8 @@ fn advance_sweep(next: &mut tokio::time::Instant, now: tokio::time::Instant) -> 
 
 async fn run_with_triggers(
     context: SessionContext,
-    writer: mpsc::Sender<AccountWork>,
-    completion: mpsc::Sender<AccountWork>,
+    writer: crate::bus::connection_manager::WorkSender,
+    completion: crate::bus::connection_manager::WorkSender,
     connect: bool,
     periodic: bool,
 ) {
@@ -714,34 +718,11 @@ async fn run_with_triggers(
 #[cfg(test)]
 pub(crate) async fn run_without_timer(
     context: SessionContext,
-    writer: mpsc::Sender<AccountWork>,
-    completion: mpsc::Sender<AccountWork>,
+    writer: crate::bus::connection_manager::WorkSender,
+    completion: crate::bus::connection_manager::WorkSender,
 ) {
     run_with_triggers(context, writer, completion, true, false).await;
 }
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-pub(crate) fn test_apply(
-    account: &mut LocalBusAccountState,
-    root: &str,
-    at: Instant,
-    outcome: Result<SdkDeviceManifestResponse, SdkError>,
-) -> Result<bool, SdkError> {
-    let snapshot = account.connection.as_ref().ok_or(SdkError::NetworkingPending)?.snapshot();
-    // This hook injects a completed fetch for Apply/admission tests. Scheduling
-    // backoff is exercised through Prepare by the scheduler regressions.
-    account.head_refresh.failures.remove(root);
-    account.head_refresh.enqueue(root.to_owned());
-    let plan = prepare(
-        account,
-        Fence {
-            generation: snapshot.generation,
-            session_id: snapshot.session_id.ok_or(SdkError::NetworkingPending)?,
-        },
-    )?
-    .ok_or(SdkError::NetworkingPending)?;
-    apply(account, &plan, root, at, outcome)
-}

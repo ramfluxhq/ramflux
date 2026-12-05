@@ -99,36 +99,6 @@ async fn run_with_receive_clock(
     };
     #[cfg(not(test))]
     let contacts = 0;
-    #[cfg(test)]
-    let group_staged = match super::shared_group_sync::stage(account) {
-        Ok(count) => count,
-        Err(error) => {
-            tracing::warn!(%error, "group state recovery staging deferred");
-            0
-        }
-    };
-    #[cfg(not(test))]
-    let group_staged = 0;
-    #[cfg(test)]
-    let group_controls = match Box::pin(super::shared_group_sync::flush_requests(account)).await {
-        Ok(count) => count,
-        Err(error) => {
-            tracing::warn!(%error,"group request courier deferred");
-            0
-        }
-    };
-    #[cfg(not(test))]
-    let group_controls = 0;
-    #[cfg(test)]
-    let group_sent = match Box::pin(super::shared_group_sync::flush(account)).await {
-        Ok(count) => count,
-        Err(error) => {
-            tracing::warn!(%error, "group state delivery deferred");
-            0
-        }
-    };
-    #[cfg(not(test))]
-    let group_sent = 0;
     account.signal_task_courier();
     #[cfg(test)]
     let voice = match super::dispatch::call::drive(account).await {
@@ -140,7 +110,7 @@ async fn run_with_receive_clock(
     };
     #[cfg(not(test))]
     let voice = 0;
-    Ok(received + tasks_applied + voice + contacts + group_staged + group_sent + group_controls)
+    Ok(received + tasks_applied + voice + contacts)
 }
 
 pub(crate) async fn apply_prepared_receive(
@@ -226,15 +196,25 @@ pub(crate) fn prepare_receive(
     account: &LocalBusAccountState,
     generation: u64,
 ) -> Result<super::connection_manager::ReceivePlan, SdkError> {
-    account.client.prune_surface_resync_state()?;
+    let _work = crate::client::call::signal_trace::Work::start("prepare_receive", None);
+    {
+        let _work = crate::client::call::signal_trace::Work::start("receive_prune_history", None);
+        account.client.prune_surface_resync_state()?;
+    }
     let db = account.client.account_db()?;
     let target = account.target_delivery_id.as_str();
     let now = now_unix_timestamp();
     let turn = expire_receive_holds(db, target, generation, now)?;
-    redrive_if_state_changed(&account.client)?;
+    {
+        let _work = crate::client::call::signal_trace::Work::start("receive_redrive", None);
+        redrive_if_state_changed(&account.client)?;
+    }
     let cursor = account.client.gateway_receive_cursor(&account.target_delivery_id)?;
     let mut entries = Vec::new();
-    let mut keys = append_pending_entries(account, &mut entries, now)?;
+    let mut keys = {
+        let _work = crate::client::call::signal_trace::Work::start("receive_pending_entries", None);
+        append_pending_entries(account, &mut entries, now)?
+    };
     let retries = entries
         .into_iter()
         .map(|entry| {
@@ -278,6 +258,30 @@ pub(crate) fn project_committed_message(
 }
 
 pub(crate) async fn receive(
+    account: &mut LocalBusAccountState,
+    engine: &mut impl GatewayPushAccess,
+    now: i64,
+) -> Result<(usize, Vec<crate::client::surface::ResyncReply>), SdkError> {
+    let generation = account
+        .connection
+        .as_ref()
+        .map_or(1, super::connection_manager::ConnectionHandle::generation);
+    account.client.begin_inbox_drain(generation);
+    let result = receive_durable_inner(account, engine, now).await;
+    let mut empty = false;
+    if result.is_ok() {
+        let cursor = account.client.gateway_receive_cursor(&account.target_delivery_id)?;
+        empty = engine.resume_after(cursor, 1).await?.is_empty();
+    }
+    let pending = super::contact_backpressure::Backpressure::load(&account.client, now)?;
+    let opened = result.is_ok()
+        && pending.is_drained()
+        && account.client.durable_inbox_opened(&account.target_delivery_id)?;
+    account.client.finish_inbox_drain(generation, empty, opened);
+    result
+}
+
+async fn receive_durable_inner(
     account: &mut LocalBusAccountState,
     engine: &mut impl GatewayPushAccess,
     now: i64,
@@ -583,6 +587,11 @@ async fn process_with_prepared_source(
         return Ok(Processed::control());
     }
     let prepared_source = prepared_source.map(|prepared| *prepared).transpose()?;
+    if crate::bus::dispatch::conversation_security::receive_welcome(&account.client, engine, entry)
+        .await?
+    {
+        return Ok(Processed::control());
+    }
     crate::client::routed::decode(&entry.envelope)?;
     let delivery = if let Some(prepared) = prepared_source {
         account.client.apply_routed_prepared_entry(engine, pool, entry, Ok(prepared)).await?
@@ -855,6 +864,8 @@ fn append_pending_entries(
 
 /// Bounded local housekeeping is available even while admission is pending.
 pub(crate) fn maintain_local(account: &mut LocalBusAccountState) -> Result<usize, SdkError> {
+    let _work = crate::client::call::signal_trace::Work::start("maintain_local", None);
+    wake_due_inbox_retries(account)?;
     account.client.account_db()?.expire_backup_pairs(now_unix_timestamp())?;
     if let Err(error) = account.client.account_db().and_then(|db| {
         db.retain_delivery_receipts(now_unix_timestamp(), 128).map_err(SdkError::from)
@@ -871,6 +882,24 @@ pub(crate) fn maintain_local(account: &mut LocalBusAccountState) -> Result<usize
     }
     super::dispatch::call::expire_due(account)?;
     account.client.retry_pending_tasks(now_unix_timestamp())
+}
+
+/// Retained ciphertext has its own retry deadline, independent of the push safety sweep.
+fn wake_due_inbox_retries(account: &LocalBusAccountState) -> Result<(), SdkError> {
+    let Some(connection) = &account.connection else { return Ok(()) };
+    if connection.snapshot().state != super::connection_manager::NetworkingState::Live
+        || connection.resync_needed()
+    {
+        return Ok(());
+    }
+    redrive_if_state_changed(&account.client)?;
+    let due = account.client.account_db()?.due_inbox_retry_keys(now_unix_timestamp())?;
+    // The bounded durable page owns the backoff, lifetime and attempt budget. A parked head
+    // waits for its refresh; no maintenance tick grants it another receive attempt.
+    if due.iter().any(|key| !head_inbound::head_waiting(account, key)) {
+        connection.redrive_receive();
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -891,6 +920,7 @@ pub(crate) use ack::{AckState, PreparedAck, finish as finish_prepared_ack};
 pub(crate) fn inbound_failure_kind(error: &SdkError) -> &'static str {
     match error.directory_source() {
         SdkError::InboundPending(_)
+        | SdkError::ReceiveSnapshotChanged
         | SdkError::SenderManifestRequired { .. }
         | SdkError::FreshHeadRequired { .. } => "InboundPending",
         SdkError::InboundRejected(_) => "InboundRejected",

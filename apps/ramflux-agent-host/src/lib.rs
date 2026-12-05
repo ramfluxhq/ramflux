@@ -2,11 +2,19 @@
 // Copyright (c) 2026 Span Brain
 
 //! A bounded deterministic participant; rfd owns credentials, authorization and signed delivery.
+#[cfg(test)]
+extern crate self as ramflux_agent_host;
+#[cfg(all(feature = "itest-bridge-tap", any(not(ramflux_itest), ramflux_production)))]
+compile_error!("itest-bridge-tap requires RAMFLUX_ITEST_BUILD=1 and is forbidden in production");
+mod bridge;
 mod bus;
 mod checkpoint;
 mod config;
 mod engine;
+mod group_history;
+mod loop_guard;
 mod message_input;
+mod owner_stream;
 mod participant;
 mod provisioning;
 mod prx;
@@ -17,6 +25,7 @@ mod prx_sync;
 mod prx_test_support;
 mod runner;
 mod runner_approval;
+mod runner_group;
 mod runner_output;
 mod runner_policy;
 mod runner_poll;
@@ -25,38 +34,52 @@ mod runner_retry;
 mod runner_run_approval;
 mod runner_surface;
 mod surface_plan;
+pub use bridge::BridgeEngine;
 pub use bus::{AgentBus, RfdBus};
-pub use checkpoint::{Checkpoint, CheckpointStore, GroupRefusal, OutputRefusal};
-pub use config::{Choice, Config, EngineConfig, PrxConfig, PrxSessionScope, Rule, SurfaceRule};
-pub use engine::{
-    ActionInput, ConversationInput, EngineApproval, EngineEvent, EngineFailure, EngineInput,
-    EngineProvider, Intent, RuleEngine,
+pub use checkpoint::{Checkpoint, CheckpointStore, OutputRefusal};
+pub use config::{
+    BridgeAuthorization, BridgeConfig, Choice, Config, EngineConfig, PrxConfig, PrxSessionScope,
+    Rule, SurfaceRule,
 };
+pub use engine::{
+    ActionInput, ConversationInput, EngineApproval, EngineApprovalDecider, EngineApprovalOutcome,
+    EngineEvent, EngineFailure, EngineInput, EngineProvider, InboundDisposition, Intent,
+    RuleEngine,
+};
+pub use owner_stream::OwnerStream;
 pub use provisioning::{CredentialVault, import_provisioning_bundle, unlock_provisioned_account};
 pub use prx::PrxEngine;
 pub use prx_sync::SyncTask;
-pub use runner::{AgentHost, subscribe_owner};
+pub use runner::AgentHost;
 
 pub type Result<T> = std::result::Result<T, Error>;
 /// Errors intentionally omit rfd bodies, message text, paths and credentials.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("group output requires refreshed branch authority")]
-    GroupLeaseUnavailable,
+    #[error("PRX bridge refused the connection ({code})")]
+    BridgeRefused { code: i64 },
     #[error("surface output refused: {0:?}")]
     SurfaceRefused(ramflux_sdk::SurfaceRefusalCode),
     #[error("host identity is unavailable or revoked")]
     IdentityLost,
     #[error("rfd is restoring the configured account; retrying")]
     AccountRestorePending,
-    #[error("rfd could not restore the configured account; operator unlock is required")]
-    AccountRestoreFailed,
     #[error("durable host storage is unavailable")]
     Storage,
     #[error("malformed local row field: {0}")]
     MalformedField(&'static str),
     #[error("invalid host configuration")]
     Config,
+    #[error("PRX workspace and bridge object directory must not overlap")]
+    BridgeWorkspaceOverlap,
+    #[error("bridge object directory or its ancestors are unsafe")]
+    BridgeObjectDirectory,
+    #[error("bridge stale-object cleanup did not complete safely")]
+    BridgeObjectCleanup,
+    #[error(
+        "invalid bridge socket path ({bytes} bytes): remove any NUL and shorten the full path to fit sun_path (104 bytes on macOS, 108 bytes on Linux, including the terminator)"
+    )]
+    BridgeSocketPath { bytes: usize },
     #[error("host state could not be read or persisted")]
     State,
     #[error("rfd request or connection failed")]
@@ -82,6 +105,6 @@ impl Error {
     /// Only local identity loss and unrecoverable durable storage stop the running process.
     #[must_use]
     pub const fn stops_host(&self) -> bool {
-        matches!(self, Self::IdentityLost | Self::Storage)
+        matches!(self, Self::IdentityLost | Self::Storage | Self::BridgeRefused { .. })
     }
 }

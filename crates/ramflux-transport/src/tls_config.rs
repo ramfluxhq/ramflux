@@ -483,6 +483,9 @@ fn mesh_root_store(path: &Path) -> Result<RootCertStore, TransportError> {
     for cert in load_certs(path)? {
         roots.add(cert).map_err(|error| TransportError::Tls(error.to_string()))?;
     }
+    if roots.is_empty() {
+        return Err(TransportError::EmptyCertificateFile { file_class: "CA certificate bundle" });
+    }
     Ok(roots)
 }
 

@@ -54,6 +54,7 @@ struct Job {
 impl Job {
     fn input<'a>(&'a self, targets: &'a [crate::attachment_send::MediaDevice]) -> PublishInput<'a> {
         PublishInput {
+            media_audience: ramflux_protocol::large_attachment::MediaAudience::Device,
             journal: &self.journal,
             store: &self.store,
             plane: self.plane.as_ref(),
@@ -236,7 +237,7 @@ fn finish_content(
 
 /// Answers journal calls until the upload worker finishes. Calls are served in order on the
 /// account task, so each ACK is durable before the worker sends the next slice.
-async fn serve_journal<T>(
+pub(super) async fn serve_journal<T>(
     account: &LocalBusAccountState,
     calls: &mut tokio::sync::mpsc::Receiver<JournalCall>,
     upload: &mut tokio::task::JoinHandle<Result<T, Refusal>>,
@@ -262,7 +263,13 @@ pub(in crate::bus) fn answer(account: &LocalBusAccountState, call: JournalCall) 
         (JournalCall::Load { reply, .. }, Err(refusal)) => {
             let _ = reply.send(Err(refusal));
         }
-        (JournalCall::Save { reply, .. } | JournalCall::Emit { reply, .. }, Err(refusal)) => {
+        (
+            JournalCall::Import { reply, .. }
+            | JournalCall::Save { reply, .. }
+            | JournalCall::Emit { reply, .. }
+            | JournalCall::Pause { reply, .. },
+            Err(refusal),
+        ) => {
             let _ = reply.send(Err(refusal));
         }
         (JournalCall::Emit { source, body, reply }, Ok(db)) => {
@@ -285,10 +292,24 @@ pub(in crate::bus) fn answer(account: &LocalBusAccountState, call: JournalCall) 
                 .map_err(|_| Refusal::new(CODE_SEAL_FAILED));
             let _ = reply.send(loaded);
         }
+        (JournalCall::Import { key, record, event, reply }, Ok(db)) => {
+            let saved = crate::attachment_send::import_journal::settle_guarded(
+                db,
+                &key,
+                &record,
+                event.as_ref(),
+            );
+            let _ = reply.send(saved);
+        }
         (JournalCall::Save { key, acks, reply }, Ok(db)) => {
             let saved = db
                 .persist_actor_state(&key, &AckRecord { acks })
                 .map_err(|_| Refusal::new(CODE_SEAL_FAILED));
+            let _ = reply.send(saved);
+        }
+        (JournalCall::Pause { import_id, paused, reply }, Ok(db)) => {
+            let saved =
+                crate::attachment_send::import_journal::publish_pause(db, &import_id, paused);
             let _ = reply.send(saved);
         }
     }
@@ -407,15 +428,10 @@ fn load_rows(
     principal: &str,
     conversation: &str,
 ) -> Result<Vec<Row>, SdkError> {
-    let group = thread.get("group_id").and_then(Value::as_str);
-    let peer = if group.is_none() {
-        thread
-            .get("participants")
-            .and_then(Value::as_array)
-            .and_then(|ids| ids.iter().filter_map(Value::as_str).find(|id| *id != principal))
-    } else {
-        None
-    };
+    let peer = thread
+        .get("participants")
+        .and_then(Value::as_array)
+        .and_then(|ids| ids.iter().filter_map(Value::as_str).find(|id| *id != principal));
     let mut rows = Vec::with_capacity(prepares.len());
     for (index, id) in prepares.iter().enumerate() {
         if prepares[..index].iter().any(|earlier| earlier == id) {
@@ -423,7 +439,7 @@ fn load_rows(
         }
         let row = store.load(id)?;
         ready(&row)?;
-        if !recipient_ok(&row.recipient, group, peer, conversation) {
+        if !recipient_ok(&row.recipient, peer, conversation) {
             return Err(Refusal::new(CODE_LAYOUT_INVALID).into());
         }
         rows.push(row);
@@ -442,18 +458,10 @@ fn ready(row: &Row) -> Result<(), Refusal> {
     }
 }
 
-fn recipient_ok(
-    recipient: &Recipient,
-    group: Option<&str>,
-    peer: Option<&str>,
-    conversation: &str,
-) -> bool {
-    match (recipient, group) {
-        (Recipient::Group { group_id }, Some(group)) => group_id == group,
-        (Recipient::Dm { peer: label }, None) => {
-            Some(label.as_str()) == peer || label == conversation
-        }
-        _ => false,
+fn recipient_ok(recipient: &Recipient, peer: Option<&str>, conversation: &str) -> bool {
+    match recipient {
+        Recipient::Dm { peer: label } => Some(label.as_str()) == peer || label == conversation,
+        Recipient::Group { .. } => false,
     }
 }
 
@@ -466,7 +474,6 @@ struct Scope {
 
 enum ScopeKind {
     Dm { peer_root: String },
-    Group { group_id: String, members: Vec<(String, String)> },
 }
 
 impl Scope {
@@ -478,48 +485,6 @@ impl Scope {
     ) -> Result<Self, SdkError> {
         let own_root = account.client.own_account_anchor()?;
         let mut homes = BTreeMap::from([(own_root.clone(), pin.home.clone())]);
-        if let Some(group) = thread.get("group_id").and_then(Value::as_str) {
-            let rows = super::super::group_delivery::directory(&account.client, group)?;
-            let mut members = Vec::new();
-            for row in &rows {
-                let root = text(row, "member_principal_commitment")?;
-                let member = text(row, "member_id")?;
-                // The route row carries the principal only once its device set was observed; the
-                // contact commitment record, written when the contact's root was pinned, names it
-                // for every root this account holds a contact for.
-                let member_principal = match text(row, "principal_id") {
-                    Ok(principal) => principal,
-                    Err(_) => account
-                        .client
-                        .account_db()?
-                        .client_record("commitment", &root)?
-                        .as_ref()
-                        .and_then(|record| record.get("principal_id"))
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                        .ok_or_else(|| {
-                            crate::attachment_send::because(
-                                CODE_AUTHORITY_UNAVAILABLE,
-                                "a group member's principal is not known",
-                            )
-                        })?,
-                };
-                // This account's own home is the one its pin names; every other root needs the
-                // home pinned when that contact's card was accepted.
-                if root != own_root {
-                    homes.insert(root.clone(), home_of(&account.client, &member_principal)?);
-                }
-                members.push((root, member));
-            }
-            let mut roots: Vec<_> = members.iter().map(|(root, _)| root.clone()).collect();
-            roots.sort();
-            roots.dedup();
-            return Ok(Self {
-                roots,
-                homes,
-                kind: ScopeKind::Group { group_id: group.to_owned(), members },
-            });
-        }
         let (peer, root) = super::conversation_send::peer_root(account, thread, principal)?;
         homes.insert(root.clone(), home_of(&account.client, &peer)?);
         Ok(Self {
@@ -556,37 +521,12 @@ impl Scope {
             ScopeKind::Dm { peer_root } => {
                 account.client.plan_media_roster(&RosterScope::Dm { peer_root }, &self.homes, 0)
             }
-            ScopeKind::Group { group_id, members } => {
-                let epoch = account
-                    .client
-                    .account_db()?
-                    .shared_group_state(group_id)?
-                    .map_or(0, |state| state.view().epoch);
-                account.client.plan_media_roster(
-                    &RosterScope::Group { members },
-                    &self.homes,
-                    epoch,
-                )
-            }
         }
     }
 }
 
-fn text(row: &Value, field: &str) -> Result<String, SdkError> {
-    row.get(field)
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
-        .ok_or_else(|| {
-            crate::attachment_send::because(
-                CODE_AUTHORITY_UNAVAILABLE,
-                &format!("a group member row has no {field}"),
-            )
-        })
-}
-
 /// The home node pinned for a contact when its card was accepted. Nothing else names it: a
-/// contact with no pinned home is `authority_unavailable`, never this node by assumption.
+/// contact with no pinned home has reason `home_unpinned`, never this node by assumption.
 fn home_of(client: &RamfluxClient, principal: &str) -> Result<String, SdkError> {
     let row = client.account_db()?.client_record("identity", principal)?;
     row.as_ref()
@@ -595,10 +535,7 @@ fn home_of(client: &RamfluxClient, principal: &str) -> Result<String, SdkError> 
         .filter(|home| !home.is_empty())
         .map(str::to_owned)
         .ok_or_else(|| {
-            crate::attachment_send::because(
-                CODE_AUTHORITY_UNAVAILABLE,
-                "no home node is pinned for this contact",
-            )
+            crate::attachment_send::home_unpinned("no home node is pinned for this contact")
         })
 }
 
@@ -625,7 +562,9 @@ mod tests {
         db.persist_client_record("identity", "peer", &json!({"principal_id": "peer"}))?;
         let refused = home_of(&account.client, "peer").unwrap_err();
         assert!(
-            refused.to_string().contains("authority_unavailable"),
+            matches!(&refused, SdkError::LocalBusRefused { code, body, .. }
+                if code == CODE_AUTHORITY_UNAVAILABLE
+                    && body.get("reason_code").and_then(Value::as_str) == Some("home_unpinned")),
             "a contact without a pinned home is a typed refusal, got {refused}"
         );
         assert!(home_of(&account.client, "unknown").is_err(), "an unknown principal has no home");

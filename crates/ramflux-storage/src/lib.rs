@@ -12,6 +12,10 @@ pub use account_db::backup_database::{
 pub use account_db::backup_edit_register::PARKED_EDIT_REVIEW;
 pub use account_db::backup_media::{BackupMedia, BackupMediaSegment};
 pub use account_db::backup_merge::{BackupItemRefusal, BackupMergeReport};
+pub use account_db::block_sync::{
+    BLOCK_SYNC_WINDOW_SECS, BlockDecisionRecord, KIND_CONTACT_REQUEST, KIND_FRIEND_LINK,
+    MAX_BLOCK_DECISIONS, block_decision_supersedes,
+};
 pub use account_db::local_search;
 pub use account_db::restore_floor::{FloorPolicy, admit_floor};
 mod account_erase;
@@ -30,6 +34,7 @@ mod clock;
 mod constants;
 mod conversation_helpers;
 mod database;
+pub use database::MlsCommitOutcome;
 #[cfg(feature = "itest-work-budget")]
 mod database_work;
 pub mod writer_budget;
@@ -79,7 +84,6 @@ pub use logical_rows::{
     load_account_db_key, load_device_account_db_key, logical_table_rows, read_existing_vault_secret,
 };
 mod event_store;
-mod group_permissions;
 mod history_hash;
 mod records;
 mod row_mappers;
@@ -87,8 +91,6 @@ mod schema;
 mod schema_contact_requests;
 mod schema_device_namespace;
 mod schema_generation;
-mod schema_group_control_identity;
-mod schema_group_sender_identity;
 mod schema_identity_keys;
 mod schema_large_segments;
 mod schema_object_erasure;
@@ -97,6 +99,7 @@ mod schema_receipt_identity;
 mod sqlite_work;
 
 pub use account_db::AccountDb;
+pub use account_db::checkpoint_writer::ProjectionCheckpointWriter;
 pub use account_db::full_transfer::{
     CellRule, CodecRule, EncryptedStageChunk, FamilyRule, FamilySelector, FieldRule,
     FullAppliedDataReceipt, FullBaseSourceEncoding, FullDuplexReceipt, FullForwardReader,
@@ -124,6 +127,9 @@ pub use account_db::large_segments::{
     SegmentStore,
 };
 pub use account_db::mac_subkeys::full::FullImportedMacDomain;
+pub use account_db::mls_kv::{
+    MlsKvCommitError, MlsKvIdentity, MlsKvParam, MlsKvStats, MlsKvStore, MlsKvTx, MlsKvWrite,
+};
 pub use account_db::object_retention::{
     ObjectReferenceAdmission, ObjectReferenceOwner, ObjectResourceRetirement, ObjectRetention,
     ObjectRetirementObserver, PreSendObjectHold, PrivacyResourceRegistration,
@@ -132,13 +138,15 @@ pub use account_db::pairing::admission::PairingAdmissionReader;
 pub use account_db::pairing::full_reference::{FULL_STAGE_REFERENCE_KIND, FullStageReference};
 pub use account_db::pairing::journal::{AdoptionRow, FloorRow, HeadRow, LiveRow, TerminalRow};
 pub use account_db::pairing::own_sync::PairingOwnSyncJob;
+pub use account_db::pairing::refresh_owner::{
+    AUTHORITY_REFRESH_OWNER, AuthorityRefreshCommit, MAX_AUTHORITY_REFRESH_OWNER_BYTES,
+};
 pub use account_db::raw_inner::{
     KnownContentEvidence, RawInnerCopy, RawInnerCopyKind, RawInnerCopyWrite, RawInnerQuota,
     RawInnerQuotaScope, RawInnerReparseRow,
 };
 pub use account_db::runtime::{AccountOutboxEntry, OperationLookup};
 pub use account_db::safety_verification::LEGACY_SAFETY_VERIFICATION_MARKER;
-pub use account_db::shared_group_denials::{GroupRemovalFloor, PrunedGroupFloor};
 pub use account_db::username_candidates::UsernameRecoveryCandidate;
 pub use account_db::username_directory::{UsernameFloor, UsernameNamePin, UsernameStorageError};
 pub use account_db::{ConversationReadPosition, DirectoryTotals};
@@ -150,7 +158,7 @@ pub use clock::{AccountClock, unix_now};
 pub use constants::*;
 pub use encryption::{
     AccountDbKey, AccountKeyWrappingProvider, EncryptionMode, FileVaultSecretSource,
-    LocalVaultKeyWrappingProvider, VaultSecretSource, WrappedAccountDbKey,
+    LocalVaultKeyWrappingProvider, VaultSecretSource, WRAP_AUTH_FAILED, WrappedAccountDbKey,
     unwrap_with_vault_secret, wrap_with_vault_secret,
 };
 pub use error::StorageError;
@@ -161,7 +169,5 @@ pub use records::*;
 mod contact_request_tests;
 #[cfg(test)]
 mod tests;
-
-mod schema_shared_group;
 
 pub use account_db::{NativeGrantAssociation, PendingAttachmentRetirement};

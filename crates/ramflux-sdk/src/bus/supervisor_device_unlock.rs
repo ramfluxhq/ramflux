@@ -6,7 +6,7 @@
 //! Only accounts that were not explicitly locked and still hold a device wrap open this way;
 //! an explicit lock removes the device wrap, so the account code is needed again.
 
-use super::{AccountActor, RestoreState, Supervisor};
+use super::{RestoreState, Supervisor};
 use crate::bus::native_account::NativeUnlockSecret;
 use crate::prelude::*;
 
@@ -35,32 +35,9 @@ impl Supervisor {
     ) -> Result<crate::LocalBusCreatedAccount, SdkError> {
         self.refuse_unusable_agent(id)?;
         self.start_event_router();
-        let existing = self.accounts.borrow().get(id).cloned();
-        let (actor, started) = if let Some(actor) = existing {
-            (actor, false)
-        } else {
-            let actor = AccountActor::start(
-                id.into(),
-                self.config.clone(),
-                self.nodes.borrow().clone(),
-                self.index.clone(),
-                self.events.clone(),
-            )?;
-            self.accounts.borrow_mut().insert(id.into(), actor.clone());
-            (actor, true)
-        };
-        let result = match actor.unlock_native(NativeUnlockSecret::Device, None).await {
-            Ok(result) => result,
-            Err(error) => {
-                if started {
-                    self.accounts.borrow_mut().remove(id);
-                    if let Err(stop) = actor.stop().await {
-                        tracing::warn!(%stop, "silent unlock actor did not stop cleanly");
-                    }
-                }
-                return Err(error);
-            }
-        };
+        let (actor, started) = self.actor_for_unlock(id)?;
+        let result = actor.unlock_native(NativeUnlockSecret::Device, None).await;
+        let result = self.discard_on_failure(id, &actor, started, result).await?;
         self.set_unlocked(id, true).await?;
         self.advance_after_unlock(id).await;
         Ok(result)
@@ -87,16 +64,27 @@ impl Supervisor {
                 "account.unlock",
                 serde_json::json!({}),
             );
-            let body = match supervisor.unlock_native_silently(&account_id).await {
-                Ok(_) => serde_json::json!({"state":"unlocked"}),
+            let failure = match supervisor.unlock_native_silently(&account_id).await {
+                Ok(_) => None,
                 Err(error) => {
                     tracing::warn!(%error, "native account did not reopen silently");
-                    serde_json::json!({"state":"locked", "reason_code": local_bus_error_code(&error)})
+                    Some(local_bus_error_code(&error).to_owned())
                 }
             };
             // A failed silent reopen leaves the account locked, never blocked: its code still
-            // opens it when the device secret is present.
+            // opens it when the device secret is present. The session event follows removal of
+            // the pending mark, so `account.list` already shows the committed state.
             supervisor.restore_states.borrow_mut().remove(&account_id);
+            let body = if let Some(reason_code) = failure {
+                serde_json::json!({"state":"locked", "reason_code": reason_code})
+            } else {
+                supervisor.emit_session_changed(
+                    &account_id,
+                    crate::bus::session_event::SessionState::Unlocked,
+                    crate::bus::session_event::SessionReason::Restored,
+                );
+                serde_json::json!({"state":"unlocked"})
+            };
             supervisor.broadcast(&[local_bus_event(
                 &request,
                 &account_id,

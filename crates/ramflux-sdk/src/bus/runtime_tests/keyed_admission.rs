@@ -159,7 +159,7 @@ async fn case() -> Case {
     while connection.test_live_waiters() == 0 {
         tokio::task::yield_now().await;
     }
-    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::time::advance(Duration::from_secs(10)).await;
     let error = refused.await?.err().ok_or("offline request succeeded")?;
     assert_eq!(crate::bus::io::local_bus_error_code(&error), "NetworkingPending");
     assert!(
@@ -195,5 +195,141 @@ async fn case() -> Case {
     drop(reader);
     router.await?;
     clock.abort();
+    Ok(())
+}
+
+#[test]
+fn import_begin_reconciles_completed_receipts_before_replaying_a_missing_handle() -> Case {
+    let temp = tempfile::tempdir()?;
+    let account = crate::bus::runtime_tests::account(
+        temp.path(),
+        "import-replay",
+        None,
+        Arc::new(AtomicBool::new(false)),
+    )?;
+    let db = account.client.account_db()?;
+    let mut begin = LocalBusFrame::request(
+        "resume-import",
+        Some("import-replay".into()),
+        "attachment",
+        "attachment.import.begin",
+        json!({"message_id":"received-media","index":0,"operation_id":"resume-import"}),
+    );
+    begin.operation_id = Some("resume-import".into());
+    let intent = MutationIntent::new(&begin)?;
+    let live = intent.enter("import-replay")?;
+    assert!(
+        intent.enter("import-replay").is_err(),
+        "import reconciliation must still serialize a live frame operation key"
+    );
+    assert!(intent.reserve(db)?.is_none(), "first import admission must reserve its frame key");
+    let original = json!({"import_id":"missing-after-restart","generation":1,"state":"pending","accepted_through":0});
+    db.complete_operation("resume-import", &original)?;
+    drop(live);
+    let status = LocalBusFrame::request(
+        "status-after-restart",
+        Some("import-replay".into()),
+        "attachment",
+        "attachment.import.status",
+        json!({"import_id":"missing-after-restart"}),
+    );
+    let error = crate::attachment_send::read_import(&account.client, &status, &|| Ok(()))
+        .expect_err("a durable begin receipt alone cannot recreate an in-memory import handle");
+    assert!(
+        matches!(error, SdkError::LocalBusRefused { code, .. } if code == "not_grantee"),
+        "a missing handle must retain the existing status refusal"
+    );
+    let reader = db.open_reader()?;
+    assert!(
+        intent.lookup(&reader)?.is_none(),
+        "a completed begin receipt must reach import admission to reconcile the missing handle"
+    );
+    assert!(
+        intent.reserve(db)?.is_none(),
+        "reservation must also reach import admission instead of returning the stale begin reply"
+    );
+    let mut changed = begin.clone();
+    changed.body["index"] = json!(1);
+    assert!(
+        matches!(
+            MutationIntent::new(&changed)?.lookup(db),
+            Err(SdkError::Storage(StorageError::EventIdConflict(_)))
+        ),
+        "import replay must still reject a different intent on the same frame key"
+    );
+    db.complete_operation("resume-import", &json!({"object_erased":true}))?;
+    assert!(
+        matches!(intent.lookup(db), Err(SdkError::ObjectErased)),
+        "an erasure receipt must refuse before import reconciliation"
+    );
+    Ok(())
+}
+
+#[test]
+fn missing_import_reads_obey_only_the_callers_durable_message_fence() -> Case {
+    use crate::attachment_send::import_journal::{self, ImportPhase, ImportRecord};
+
+    let temp = tempfile::tempdir()?;
+    let account = crate::bus::runtime_tests::account(
+        temp.path(),
+        "durable-import-fence",
+        None,
+        Arc::new(AtomicBool::new(false)),
+    )?;
+    let db = account.client.account_db()?;
+    let record = ImportRecord {
+        import_id: "reaped-import-fence".into(),
+        generation: 1,
+        message_id: "deleted-import-message".into(),
+        index: 0,
+        operation_id: "durable-import-fence".into(),
+        plaintext_length: 1,
+        expires_at: u64::MAX,
+        phase: ImportPhase::Ready,
+        revision: 1,
+        verified: vec![true],
+        failure: None,
+    };
+    import_journal::save_record(db, &record)?;
+    let frames = ["attachment.import.read", "attachment.import.status"].map(|method| {
+        LocalBusFrame::request(
+            "durable-import-fence",
+            Some(db.local_account_id.clone()),
+            "attachment",
+            method,
+            json!({"import_id":record.import_id,"generation":1,"offset":0,"max_bytes":1}),
+        )
+    });
+    let read = |request: &LocalBusFrame| {
+        crate::attachment_send::read_import(&account.client, request, &|| Ok(()))
+    };
+    for request in &frames {
+        let error = read(request).expect_err("a journal record cannot replace a live handle");
+        assert!(
+            matches!(error, SdkError::LocalBusRefused { code, .. } if code == "not_grantee"),
+            "an unfenced record must not grant bytes or a status handle"
+        );
+    }
+    db.persist_client_record("attachment-tombstone", &record.message_id, &json!({"revoked_at":1}))?;
+    for mut request in frames {
+        let error = read(&request).expect_err("the durable deletion fence must refuse a cold read");
+        assert!(
+            matches!(error, SdkError::LocalBusRefused { code, .. } if code == "attachment_deleted"),
+            "reaping or restarting must not erase a known import's deletion outcome"
+        );
+        request.account_id = Some("another-account".into());
+        let error = read(&request).expect_err("another account cannot use the import record");
+        assert!(
+            matches!(error, SdkError::LocalBusRefused { code, .. } if code == "not_grantee"),
+            "a foreign account must not observe the local import's durable fence"
+        );
+        request.account_id = Some(db.local_account_id.clone());
+        request.body["import_id"] = json!("never-admitted-import");
+        let error = read(&request).expect_err("a deletion elsewhere cannot grant an import record");
+        assert!(
+            matches!(error, SdkError::LocalBusRefused { code, .. } if code == "not_grantee"),
+            "an unknown import must retain not_grantee after another message was deleted"
+        );
+    }
     Ok(())
 }

@@ -22,8 +22,9 @@ fn runtime(
     let (_, preempt) = watch::channel(0);
     let (_, shutdown) = watch::channel(false);
     let (events, batches) = mpsc::channel(8);
-    let (connection_sender, connection_work) = mpsc::channel(2);
-    let (head_completion_sender, head_rx) = mpsc::channel(1);
+    let (connection_sender, connection_work) =
+        crate::bus::connection_manager::WorkSender::channel(2);
+    let (head_completion_sender, head_rx) = crate::bus::connection_manager::WorkSender::channel(1);
     (
         AccountRuntime {
             attachment_sends:
@@ -62,6 +63,8 @@ fn runtime(
             resume_receive_until: None,
             pairing: super::super::pairing_calls::Calls::default(),
             username: super::super::username_calls::Calls::default(),
+            groups: None,
+            open_cost: crate::bus::account_runtime::open_cost_calls::Calls::default(),
             transient: TransientHost::default(),
             receive_gate_hook: None,
             courier_events: None,
@@ -230,7 +233,8 @@ async fn case(hold: bool, mut wall: tokio::sync::watch::Receiver<bool>) -> TestR
     let now = crate::time::now_unix_timestamp();
     let _wall = crate::time::FixedClock::set(now);
     let (envelope, allowed) = crate::client::routed::native_typing_delivery_fixture(&a, &b)?;
-    let before = b.client.account_db()?.test_table_fingerprints(&allowed)?;
+    let before =
+        crate::client::native_test_support::ratchet_guard::fingerprints(&b.client, &allowed)?;
     let head = b.client.account_db()?.journal_bounds()?.head_seq;
     let id = b.client.account_db()?.local_account_id.clone();
     let root = b.root.0.clone();
@@ -257,6 +261,13 @@ async fn case(hold: bool, mut wall: tokio::sync::watch::Receiver<bool>) -> TestR
     let (mut runtime, mut batches) = runtime(account, &root, id.clone());
     within(&mut wall, runtime.refresh_transient_host(), "test: transient host deadline").await?;
     assert!(runtime.transient.consumer.is_some(), "test: actor owns the transient consumer");
+    // C1 reconnect fence: typing is consumed only after a durable inbox pass finished and an
+    // empty fetch followed it. The inbox is empty here, so the pass completes cleanly.
+    {
+        let client = &runtime.state.accounts.get(&id).ok_or("account")?.client;
+        client.begin_inbox_drain(1);
+        client.finish_inbox_drain(1, true, true);
+    }
     let mut port = runtime.state.accounts.get(&id).ok_or("account")?.live_session_client()?;
     let taken =
         within(&mut wall, port.take_ephemeral_consumer(), "test: consumer takeover deadline")
@@ -297,7 +308,7 @@ async fn case(hold: bool, mut wall: tokio::sync::watch::Receiver<bool>) -> TestR
         "test: typing does not append the journal"
     );
     assert_eq!(
-        client.account_db()?.test_table_fingerprints(&allowed)?,
+        crate::client::native_test_support::ratchet_guard::fingerprints(client, &allowed)?,
         before,
         "test: typing does not write durable intake"
     );

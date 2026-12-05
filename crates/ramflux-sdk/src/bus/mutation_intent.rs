@@ -29,6 +29,9 @@ pub(crate) struct MutationIntent<'a> {
     pub key: Option<&'a str>,
     fingerprint: Option<String>,
     method: &'a str,
+    body: &'a Value,
+    identity_operation: Option<&'a str>,
+    resumes: bool,
 }
 
 impl<'a> MutationIntent<'a> {
@@ -50,7 +53,23 @@ impl<'a> MutationIntent<'a> {
                 )
             })
             .transpose()?;
-        Ok(Self { key, fingerprint, method: request.method.as_str() })
+        Ok(Self {
+            key,
+            fingerprint,
+            method: request.method.as_str(),
+            body: &request.body,
+            identity_operation: match request.method.as_str() {
+                "call.invite" => {
+                    Some(request.operation_id.as_deref().unwrap_or(request.request_id.as_str()))
+                }
+                "conversation.send" => request.operation_id.as_deref(),
+                _ => None,
+            },
+            resumes: matches!(
+                request.method.as_str(),
+                "conversation.send" | "group.message.delete"
+            ) || super::publication_wait::carries_group_media(request),
+        })
     }
     /// Claims the operation for this process. A key already live here is refused, never resumed.
     /// # Errors
@@ -69,28 +88,93 @@ impl<'a> MutationIntent<'a> {
         Ok(Some(Live(id)))
     }
 
-    /// Only a send may resume a durable Pending row: its intent fingerprint has matched, and the
-    /// caller already holds the live entry, so no other execution of this key exists here.
+    /// Only explicitly receipt-backed commands resume a matched operation. The live guard
+    /// still serializes each key; their durable SDK state reconciles effects before resubmission.
     fn resumable(&self) -> bool {
+        self.resumes || self.group_receipt() || self.method == "attachment.import.begin"
+    }
+    fn group_receipt(&self) -> bool {
+        matches!(
+            self.method,
+            "group.join"
+                | "group.join.cancel"
+                | "group.requests.decline"
+                | "group.role.set"
+                | "group.owner.transfer"
+                | "group.dissolve"
+        )
+    }
+    fn progressive(&self, body: &Value) -> bool {
+        // Import admission owns the durable binding and the volatile handle. Even a completed
+        // begin receipt must reconcile that handle, or a restart replays an unusable ID.
+        (self.method == "attachment.import.begin"
+            && body.get("object_erased").and_then(Value::as_bool) != Some(true))
+            || (matches!(self.method, "group.join" | "group.join.cancel")
+                && body.get("state").and_then(Value::as_str) == Some("pending"))
+    }
+
+    fn held_send_response(&self, body: &Value) -> bool {
         self.method == "conversation.send"
+            && body.get("delivery_state").and_then(Value::as_str) == Some("pending")
+            && body.get("message_id").is_some_and(Value::is_null)
+            && body.get("deliveries").and_then(Value::as_array).is_some_and(Vec::is_empty)
+            && matches!(
+                body.get("reason").and_then(Value::as_str),
+                Some("creating" | "orderer_unreachable" | "awaiting_welcome")
+            )
+    }
+
+    fn replay_identity(&self, db: &AccountDb) -> Result<(), SdkError> {
+        if let Some(operation) = self.identity_operation {
+            if self.method == "conversation.send" {
+                super::dispatch::conversation_send::replay_identity_refusal(
+                    db, operation, self.body,
+                )?;
+            } else {
+                crate::client::trust_pins::replay_terminal(db, operation)?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn lookup(&self, db: &AccountDb) -> Result<Option<Value>, SdkError> {
         let (Some(key), Some(fingerprint)) = (self.key, self.fingerprint.as_deref()) else {
+            self.replay_identity(db)?;
             return Ok(None);
         };
-        match db.lookup_operation(key, fingerprint)? {
+        let receipt = db.lookup_operation(key, fingerprint)?;
+        // A saved identity refusal supersedes a pending reservation or an MLS
+        // establishment hold. Final responses and mismatched inputs keep their
+        // existing precedence. A hold with no refusal still returns its cached
+        // response; its background drain owns any actual retry.
+        let replay_identity = match &receipt {
+            OperationLookup::Absent | OperationLookup::Pending => true,
+            OperationLookup::Completed(body) => self.held_send_response(body),
+            OperationLookup::Mismatch => false,
+        };
+        if replay_identity {
+            self.replay_identity(db)?;
+        }
+        match receipt {
             OperationLookup::Absent => Ok(None),
             OperationLookup::Completed(body)
                 if body.get("object_erased").and_then(Value::as_bool) == Some(true) =>
             {
                 Err(SdkError::ObjectErased)
             }
+            OperationLookup::Completed(body) if self.progressive(&body) => Ok(None),
             OperationLookup::Completed(body) => Ok(Some(body)),
             OperationLookup::Pending if self.resumable() => Ok(None),
             OperationLookup::Pending => {
                 Err(StorageError::OperationReconciliationRequired { key: key.to_owned() }.into())
             }
+            OperationLookup::Mismatch if self.group_receipt() => Err(SdkError::LocalBusRefused {
+                code: "operation_conflict".to_owned(),
+                message: "operation_id reused with different input".to_owned(),
+                body: Box::new(
+                    serde_json::json!({"reason_code":"operation_conflict","details":{}}),
+                ),
+            }),
             OperationLookup::Mismatch => Err(StorageError::EventIdConflict(key.to_owned()).into()),
         }
     }
@@ -98,10 +182,12 @@ impl<'a> MutationIntent<'a> {
         let (Some(key), Some(fingerprint)) = (self.key, self.fingerprint.as_deref()) else {
             return Ok(None);
         };
-        if self.resumable()
-            && matches!(db.lookup_operation(key, fingerprint)?, OperationLookup::Pending)
-        {
-            return Ok(None);
+        if self.resumable() {
+            match db.lookup_operation(key, fingerprint)? {
+                OperationLookup::Pending => return Ok(None),
+                OperationLookup::Completed(body) if self.progressive(&body) => return Ok(None),
+                _ => {}
+            }
         }
         db.reserve_operation(key, fingerprint, self.method).map_err(SdkError::from)
     }

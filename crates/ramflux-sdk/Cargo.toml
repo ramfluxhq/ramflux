@@ -17,6 +17,9 @@ http-connect-proxy = ["ramflux-transport/http-connect-proxy"]
 default = []
 # Integration fixture only; production provenance forbids this feature.
 itest-memory-vault = []
+# MLS-0c: hidden `debug.mls.*` bus methods (scratch store, tamper builders, pinned roster, bulk
+# members). Never enabled by production builds (scripts/check-production-features.py).
+itest-mls-debug = ["ramflux-mls/itest-mls-debug", "ramflux-webrtc/itest-mls-debug"]
 test-support = []
 # Default-off short registration-proof lifetime for integration tests only.
 itest-identity-proof = []
@@ -40,7 +43,6 @@ itest-rfd-fault = []
 # gate); marker=0 in production.
 itest-bus-fault = []
 # Default-off startup-restore gate for integration tests that pin observable state ordering.
-itest-restore-state = []
 # T25-A5 (OBJ-IPC-01): default-off object-IPC crash seam used only by mvp_s69 to abort() rfd at the
 # upload chunk d->e boundary (durable spool + journal fsync'd, before the ack) and the download
 # after-spool-write boundary. Never enabled by production binaries; requires the runtime opt-in env
@@ -61,16 +63,22 @@ prost-reflect = "=0.16.5"
 # path dep for local dev; switch to git tag dep when GitHub repos exist
 ramflux-protocol = { workspace = true }
 ramflux-media = { workspace = true }
+ramflux-webrtc = { workspace = true }
 ramflux-prx-client = { workspace = true }
 # path dep for local dev; switch to git tag dep when GitHub repos exist
 ramflux-crypto = { workspace = true }
 # path dep for local dev; switch to git tag dep when GitHub repos exist
 ramflux-storage = { workspace = true }
+ramflux-mls = { workspace = true }
+# The group engine calls `OpenMlsCrypto::hpke_seal` (the MLS KAT shape). The trait is not
+# re-exported by ramflux-mls. Same pin as that crate; no second HPKE implementation.
+openmls_traits = "=0.7.0-rc.1"
 # path dep for local dev; switch to git tag dep when GitHub repos exist
 ramflux-transport = { workspace = true }
 # path dep for local dev; switch to git tag dep when GitHub repos exist
 ramflux-sync = { workspace = true }
 reqwest = { workspace = true }
+rtc = { workspace = true }
 rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
@@ -79,12 +87,16 @@ argon2 = { workspace = true }
 fs2 = "0.4"
 getrandom = { workspace = true }
 mime = "0.3"
+base64.workspace = true
+parking_lot.workspace = true
 blake3 = { version = "1.5", features = ["zeroize"] }
+png.workspace = true
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.11"
 thiserror = "2.0"
 unicode-normalization = "0.1.26"
-time = { version = "0.3.51", features = ["formatting"] }
+time = { version = "0.3.51", features = ["formatting", "parsing"] }
 tokio = { version = "1.42", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = { workspace = true }

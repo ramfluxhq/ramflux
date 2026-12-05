@@ -370,8 +370,18 @@ pub(crate) fn mesh_body_cap(_method: &str, path: &str) -> usize {
         crate::mesh_auth::ENVELOPE_BODY_LIMIT
     } else if path == crate::attachment_renewal::PEER_PATH {
         crate::attachment_renewal::MAX_BODY
+    } else if matches!(
+        path,
+        ramflux_node_core::ATTACHMENT_READER_PEER_PATH
+            | ramflux_node_core::ATTACHMENT_READER_FORWARD_PATH
+    ) {
+        ramflux_node_core::ATTACHMENT_READER_REQUEST_MAX
     } else if path == ramflux_node_core::HOME_SUBMIT_FORWARD_PATH {
         ramflux_node_core::HOME_SUBMIT_FORWARD_MAX_BYTES
+    } else if path == ramflux_node_core::DM_ORDER_FORWARD_PATH
+        || path == ramflux_node_core::DM_ORDER_PEER_PATH
+    {
+        crate::dm_order::BODY_MAX_BYTES
     } else {
         ramflux_protocol::home_migration::MAX_FRAME_BYTES
     }
@@ -477,6 +487,25 @@ pub(crate) fn handle_mesh_request(
         ("POST", crate::attachment_renewal::PEER_PATH) => {
             serve_attachment_peer(stream, context, peer_spiffe_uri, &request.body, received)?;
         }
+        (
+            "POST",
+            ramflux_node_core::ATTACHMENT_READER_PEER_PATH
+            | ramflux_node_core::ATTACHMENT_READER_FORWARD_PATH,
+        ) => {
+            crate::attachment_reader::serve(
+                stream,
+                &crate::attachment_reader::Context {
+                    state: &context.state,
+                    store: &context.store,
+                    router: &context.router,
+                    discovery: &context.discovery,
+                },
+                peer_spiffe_uri,
+                &request.path,
+                &request.body,
+                received,
+            )?;
+        }
         ("POST", "/s8/federation/envelope") => {
             context.observability.record_inbound_s8_envelope(MeshInboundTransport::Tcp);
             handle_s8_inbound_envelope_request(
@@ -488,6 +517,17 @@ pub(crate) fn handle_mesh_request(
         }
         ("POST", ramflux_node_core::HOME_SUBMIT_FORWARD_PATH) => {
             handle_home_submit_forward(stream, &request.body, peer_spiffe_uri, context)?;
+        }
+        ("POST", ramflux_node_core::DM_ORDER_FORWARD_PATH) => {
+            handle_dm_order_forward(stream, &request.body, context)?;
+        }
+        ("POST", ramflux_node_core::DM_ORDER_PEER_PATH) => {
+            handle_dm_order_peer(
+                stream,
+                &request.body,
+                context,
+                received + std::time::Duration::from_secs(10),
+            )?;
         }
         ("POST", RETENTION_GC_SWEEP_PATH) => {
             serve_retention_sweep(stream, context, peer_service_id, &request.body)?;
@@ -562,6 +602,7 @@ fn handle_home_submit_forward(
         delivery_class: "opaque_event".into(),
         required_capability: "opaque_delivery".into(),
         envelope: request.envelope,
+        send_cost: request.send_cost,
     };
     let response = crate::flow::handle_s8_forward_envelope(
         &forward,
@@ -572,6 +613,91 @@ fn handle_home_submit_forward(
     )?;
     ramflux_transport::write_mesh_json_response(stream, "200 OK", &response)
         .map_err(|error| mesh_transport_error(&error))
+}
+
+/// Local router to this federation: sign the call and send it to the orderer node.
+fn handle_dm_order_forward(
+    stream: &mut ramflux_transport::MeshTlsServerStream,
+    body: &[u8],
+    context: &MeshServerContext,
+) -> Result<(), ramflux_node_core::NodeCoreError> {
+    let Ok(request) = ramflux_protocol::parse_i_json::<ramflux_node_core::DmOrderForward>(body)
+    else {
+        return ramflux_transport::write_mesh_text_response(
+            stream,
+            "400 Bad Request",
+            "request rejected",
+        )
+        .map_err(|error| mesh_transport_error(&error));
+    };
+    match crate::dm_order::forward(request, &context.state, &context.store, &context.discovery) {
+        Ok(response) => ramflux_transport::write_mesh_json_response(stream, "200 OK", &response),
+        Err(error) => {
+            tracing::warn!(%error, "dm_order forward failed");
+            ramflux_transport::write_mesh_text_response(
+                stream,
+                "502 Bad Gateway",
+                "orderer unreachable",
+            )
+        }
+    }
+    .map_err(|error| mesh_transport_error(&error))
+}
+
+/// Remote federation to this federation: a `dm_order` call for the local orderer. The call is
+/// authenticated by the source node's signature, not by a client certificate.
+fn handle_dm_order_peer(
+    stream: &mut ramflux_transport::MeshTlsServerStream,
+    body: &[u8],
+    context: &MeshServerContext,
+    deadline: std::time::Instant,
+) -> Result<(), ramflux_node_core::NodeCoreError> {
+    let remote_ip = stream
+        .sock
+        .peer_addr()
+        .map_err(|error| ramflux_node_core::NodeCoreError::ItestHttp(error.to_string()))?
+        .ip();
+    let Ok(request) =
+        ramflux_protocol::parse_i_json::<ramflux_node_core::FederatedDmOrderRequest>(body)
+    else {
+        return ramflux_transport::write_mesh_text_response(
+            stream,
+            "403 Forbidden",
+            "federation request authentication failed",
+        )
+        .map_err(|error| mesh_transport_error(&error));
+    };
+    match crate::dm_order::inbound(
+        &request,
+        &crate::dm_order::InboundCall {
+            state: &context.state,
+            store: &context.store,
+            discovery: &context.discovery,
+            router: &context.router,
+            remote_ip,
+            deadline,
+        },
+    ) {
+        Ok(response) => ramflux_transport::write_mesh_json_response(stream, "200 OK", &response),
+        Err(error) => {
+            tracing::debug!(%error, "dm_order peer call refused");
+            match error {
+                ramflux_node_core::NodeCoreError::Capacity { resource } => {
+                    ramflux_transport::write_mesh_json_response(
+                        stream,
+                        "429 Too Many Requests",
+                        &serde_json::json!({"error":"capacity","reason_code":"capacity","resource":resource}),
+                    )
+                }
+                _ => ramflux_transport::write_mesh_text_response(
+                    stream,
+                    "403 Forbidden",
+                    "federation request authentication failed",
+                ),
+            }
+        }
+    }
+    .map_err(|error| mesh_transport_error(&error))
 }
 
 struct MeshQuicRequestContext<'a> {

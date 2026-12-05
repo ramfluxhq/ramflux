@@ -210,7 +210,7 @@ async fn drive_spawned<F, Fut, T>(runtime: &mut super::super::AccountRuntime, st
 where
     F: FnOnce(
         crate::bus::connection_manager::ConnectionHandle,
-        tokio::sync::mpsc::Sender<crate::bus::connection_manager::AccountWork>,
+        crate::bus::connection_manager::WorkSender,
         u64,
     ) -> Fut,
     Fut: Future<Output = Result<T, SdkError>> + 'static,
@@ -731,7 +731,11 @@ async fn connected_and_sweep_real() -> Case {
     }
     let within = resume_elapsed.unwrap_or_else(|| live_at.elapsed());
     let in_100 = gateway.lock().map_err(|_| "gateway")?.resumes.len();
-    assert_eq!(in_100, 1, "Connected catch-up Resume within 100ms: {in_100} elapsed={within:?}");
+    // One empty page ends catch-up; a second authoritative page verifies the drain may open.
+    assert_eq!(
+        in_100, 2,
+        "Connected catch-up and drain probe within 100ms: {in_100} elapsed={within:?}"
+    );
     assert!(within <= catch_up, "first Resume measured at {within:?}");
     assert_eq!(
         handle.snapshot().state,
@@ -746,8 +750,8 @@ async fn connected_and_sweep_real() -> Case {
     }
     assert_eq!(
         gateway.lock().map_err(|_| "gateway")?.resumes.len(),
-        1,
-        "exactly one Resume before the virtual 100ms deadline"
+        2,
+        "only catch-up and its drain-opening probe before the virtual 100ms deadline"
     );
     assert_eq!(
         handle.test_context().keepalive_idle(),
@@ -1061,9 +1065,7 @@ async fn routed_committed_covers_and_acks_case() -> Case {
                 routing: crate::client::routed::Routing {
                     kind: crate::client::routed::Kind::Direct,
                     conversation_id: "healthy".into(),
-                    group_id: None,
                     message_id: "committed-seed".into(),
-                    group_message_id: None,
                     attachments: false,
                 },
                 entry: first,
@@ -1113,8 +1115,8 @@ async fn reorder_and_gap_case() -> Case {
     pump_anchored(&mut runtime, &handle).await?;
     assert_eq!(
         gateway.lock().map_err(|_| "gateway")?.resumes.len(),
-        1,
-        "no Resume before the sibling arrives"
+        2,
+        "no Resume beyond the completed startup probes before the sibling arrives"
     );
     publish_deliver(&handle, seq1);
     pump_anchored(&mut runtime, &handle).await?;
@@ -1712,13 +1714,15 @@ async fn compat_ack_lag_reset_case() -> Case {
     let _ = db
         .activate_receive_ledger(ReceiveMigrate { target: &target, incarnation: "compat-local" })?;
     db.mark_receive_incarnation_unverified_for_test(&target)?;
+    // Complete the empty startup drain before injecting a lost ACK. The startup
+    // helper requires a successful Connected pass; the next pass tests ACK loss.
+    let mut runtime =
+        start_runtime_default_on(&mut fixture).await.map_err(|e| format!("Compat connect: {e}"))?;
     {
         let mut gateway = fixture.gateway.lock().map_err(|_| "gateway")?;
         gateway.compat_ack_loss = Some(0);
     }
     fill_sealed(&mut fixture, 1, 1).await?;
-    let mut runtime =
-        start_runtime_default_on(&mut fixture).await.map_err(|e| format!("Compat connect: {e}"))?;
     let handle = account_of(&runtime)?.connection.clone().ok_or("handle")?;
     assert!(handle.session_is_push(), "advertised push is echoed");
     // ACK transport loss can surface as an error or a committed Uncertain result.

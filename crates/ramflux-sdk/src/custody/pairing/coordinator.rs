@@ -40,8 +40,8 @@ mod workflow;
 #[cfg(test)]
 pub(crate) use registry::settle_actor_data_for_test;
 pub(crate) use registry::{
-    PairingEventSubscription, install_actor_with_writer, pairing_event_stream, service_frontend,
-    take_installed_recipient, work_signal,
+    PairingEventSubscription, install_actor_with_writer, pairing_event_stream, rebase_idle_actor,
+    service_frontend, take_installed_recipient, work_signal,
 };
 pub use registry::{install_actor, remove_actor, remove_actor_and_drain};
 
@@ -279,6 +279,14 @@ impl PairingActor {
         self.ceremony.as_ref().map_or(0, |c| c.frames_seen)
     }
 
+    /// Adopt a newer verified head as the base of the next ceremony. A live ceremony is untouched.
+    pub(super) fn rebase_idle(&mut self, base_record_hash: String, base_epoch: u64) {
+        if self.ceremony.as_ref().is_none_or(|c| terminal(&c.phase)) {
+            self.identity.base_record_hash = base_record_hash;
+            self.identity.base_epoch = base_epoch;
+        }
+    }
+
     /// Primary begin: Prepare Issue/Create then Apply. One-shot recipient token in the result.
     /// # Errors
     /// `PrimaryRequired`, `Busy`, native refusal, or a live ceremony.
@@ -300,6 +308,7 @@ impl PairingActor {
         }
         self.refresh_generation().await?;
         let spec = spec_from_begin(&self.identity, &begin)?;
+        crate::custody::record_trace::issue(&spec.base_record_hash, "memory");
         let prepared = PreparedIssue::prepare(spec.clone())?;
         let mut attempt = NativeAttempt { native: Arc::clone(&native), armed: true };
         let issued = prepared.apply(native.as_ref()).await?;
@@ -1768,6 +1777,16 @@ pub async fn handle_bus(
         return Err(SdkError::PairingCode("Retired"));
     }
     result
+}
+
+pub(crate) async fn ceremony_role(
+    root: &std::path::Path,
+    account_id: &str,
+) -> Result<String, SdkError> {
+    let entry = registry::find(root, account_id)?;
+    let actor = entry.actor.lock().await;
+    entry.require_live()?;
+    actor.with_ceremony(|ceremony| Ok(ceremony.role.as_str().to_owned()))
 }
 
 fn bus_body<T: serde::de::DeserializeOwned>(body: serde_json::Value) -> Result<T, SdkError> {

@@ -48,10 +48,10 @@ async fn sibling_acceptance_copy_does_not_block_the_authors_surface_copies() -> 
         1
     );
     let crossed = sibling_own.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(0);
-    // Select delivery by the real session ordering, forcing both branches on every run.
-    let winner =
-        converge(&mut source.client, &mut sibling.client, &config, &receiver, first, crossed)
-            .await?;
+    // C1: both own copies travel in the one own-device MLS group, so crossed copies need no
+    // session election. Each side must apply the other's copy, in either arrival order.
+    deliver_crossed(&mut source.client, &mut sibling.client, &config, &receiver, first, crossed)
+        .await?;
     let next = append(&source.client, &create, 2)?;
     assert_eq!(
         send(&mut source, &next).await.map_err(|e| format!("author next copy: {e:?}"))?["own_device_copy_state"],
@@ -84,22 +84,11 @@ async fn sibling_acceptance_copy_does_not_block_the_authors_surface_copies() -> 
         .cloned()
         .ok_or("reverse own copy")?;
     receive_copy(&mut source.client, &config, reverse, 2).await?;
-    assert_eq!(active(&source.client, &sibling.client.owned_device_identity()?)?, winner);
-    assert_eq!(active(&sibling.client, &source.client.owned_device_identity()?)?, winner);
     directory.abort();
     drop((source, sibling, peer));
     Ok(())
 }
 
-fn active(
-    client: &RamfluxClient,
-    remote: &ramflux_crypto::RootQualifiedDeviceRef,
-) -> Result<String, SdkError> {
-    let (session, _) = client
-        .active_pair(&client.owned_device_identity()?, remote)?
-        .ok_or_else(|| SdkError::LocalBus("missing own-device active pair".into()))?;
-    Ok(session.session_id.clone())
-}
 async fn receive_copy(
     client: &mut RamfluxClient,
     config: &GatewaySessionConfig,
@@ -117,41 +106,15 @@ async fn receive_copy(
     );
     Ok(())
 }
-async fn converge(
+async fn deliver_crossed(
     source: &mut RamfluxClient,
     sibling: &mut RamfluxClient,
     config: &GatewaySessionConfig,
     receiver: &GatewaySessionConfig,
     first: ramflux_protocol::Envelope,
     crossed: ramflux_protocol::Envelope,
-) -> Result<String, Box<dyn std::error::Error>> {
-    let source_ref = source.owned_device_identity()?;
-    let sibling_ref = sibling.owned_device_identity()?;
-    let left = active(source, &sibling_ref)?;
-    let right = active(sibling, &source_ref)?;
-    assert_ne!(left, right, "independent crossed bootstraps must have distinct sessions");
-    let winner = std::cmp::min(&left, &right).clone();
-    if left < right {
-        // The larger local session receives the smaller candidate: incoming must win.
-        receive_copy(sibling, receiver, first, 1).await?;
-        assert_eq!(
-            active(sibling, &source_ref)?,
-            winner,
-            "incoming lower session must be promoted"
-        );
-        // The smaller local session receives the larger candidate: local must stay active.
-        receive_copy(source, config, crossed, 1).await?;
-        assert_eq!(active(source, &sibling_ref)?, winner, "lower local session must remain active");
-    } else {
-        receive_copy(source, config, crossed, 1).await?;
-        assert_eq!(
-            active(source, &sibling_ref)?,
-            winner,
-            "incoming lower session must be promoted"
-        );
-        receive_copy(sibling, receiver, first, 1).await?;
-        assert_eq!(active(sibling, &source_ref)?, winner, "lower local session must remain active");
-    }
-    assert_eq!(active(source, &sibling_ref)?, active(sibling, &source_ref)?);
-    Ok(winner)
+) -> TestResult {
+    receive_copy(sibling, receiver, first, 1).await?;
+    receive_copy(source, config, crossed, 1).await?;
+    Ok(())
 }

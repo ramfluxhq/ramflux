@@ -35,7 +35,6 @@ impl AccountDb {
             "object" => {
                 "SELECT object_id AS id FROM object_index WHERE tombstoned=0 UNION SELECT substr(m.state_kind,18) AS id FROM runtime_actor_state m WHERE m.state_kind GLOB 'directory/object/*' AND EXISTS(SELECT 1 FROM runtime_actor_state r WHERE r.state_kind='attachment/reference/'||substr(m.state_kind,18)) AND NOT EXISTS(SELECT 1 FROM object_index o WHERE o.object_id=substr(m.state_kind,18) AND o.tombstoned=1)"
             }
-            "group" => "SELECT group_id AS id FROM group_projection WHERE deleted_at IS NULL",
             "server" => "SELECT server_id AS id FROM mcp_server_registry",
             "approval" => {
                 "SELECT substr(state_kind,20) AS id FROM runtime_actor_state WHERE state_kind GLOB 'directory/approval/*' AND json_extract(CAST(state_json AS TEXT),'$.status')='pending'"
@@ -123,7 +122,7 @@ impl AccountDb {
         let projection = self.conversation_projection(id, reader)?;
         let reader = reader.map(ramflux_crypto::RootQualifiedDeviceRef::storage_key);
         let activity:Option<i64>=self.connection.query_row("SELECT max(created_at) FROM direct_message_projection WHERE conversation_id=?1 AND deleted=0",params![id],|row|row.get(0))?;
-        let unread:u64=self.connection.query_row("SELECT count(*) FROM direct_message_projection m WHERE m.conversation_id=?1 AND m.deleted=0 AND m.created_at>?3 AND NOT EXISTS (SELECT 1 FROM conversation_read_state r JOIN direct_message_projection last ON last.message_id=r.read_through_message_id WHERE r.conversation_id=?1 AND r.reader_id=?2 AND (m.created_at<last.created_at OR (m.created_at=last.created_at AND m.message_id<=last.message_id)))",params![id,reader,state.cleared_at.unwrap_or(i64::MIN)],|row|row.get(0))?;
+        let unread:u64=self.connection.query_row("SELECT count(*) FROM direct_message_projection m WHERE m.conversation_id=?1 AND m.deleted=0 AND m.is_own=0 AND m.created_at>?3 AND NOT EXISTS (SELECT 1 FROM conversation_read_state r JOIN direct_message_projection last ON last.message_id=r.read_through_message_id WHERE r.conversation_id=?1 AND r.reader_id=?2 AND (m.created_at<last.created_at OR (m.created_at=last.created_at AND m.message_id<=last.message_id)))",params![id,reader,state.cleared_at.unwrap_or(i64::MIN)],|row|row.get(0))?;
         let (muted, mute_until) = self.conversation_mute_fields(state.mute_until);
         let disappearing = self.disappearing_policy(id)?.map(|policy| {
             json!({"timer_seconds":policy.timer_seconds,"countdown_mode":policy.countdown_mode,"scope":policy.scope})

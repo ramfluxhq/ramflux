@@ -2,11 +2,12 @@
 // Copyright (c) 2026 Span Brain
 use clap::Parser;
 use ramflux_agent_host::{
-    AgentHost, Config, CredentialVault, EngineProvider, Error, PrxEngine, RuleEngine, SyncTask,
-    import_provisioning_bundle, unlock_provisioned_account,
+    AgentHost, BridgeEngine, Config, CredentialVault, EngineConfig, EngineProvider, Error,
+    PrxEngine, RuleEngine, SyncTask, import_provisioning_bundle, unlock_provisioned_account,
 };
 use std::path::PathBuf;
 mod reconnect;
+mod supervision;
 #[derive(Parser)]
 #[command(about = "Deterministic headless participant using an existing rfd account")]
 struct Args {
@@ -14,6 +15,9 @@ struct Args {
     config: PathBuf,
     #[arg(long)]
     provisioning_bundle: Option<PathBuf>,
+    /// rfd owns account unlock and keeps stdin open for the child's lifetime.
+    #[arg(long)]
+    supervised: bool,
     #[cfg(feature = "itest-memory-vault")]
     #[arg(long)]
     itest_memory_vault: bool,
@@ -29,39 +33,76 @@ async fn main() -> std::process::ExitCode {
     }
 }
 async fn run() -> ramflux_agent_host::Result<()> {
+    use tracing_subscriber::prelude::*;
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(std::io::stderr)
+                .with_ansi(false)
+                .with_filter(tracing_subscriber::filter::filter_fn(|metadata| {
+                    metadata.target() == "ramflux_agent_host::bridge::delivery"
+                })),
+        )
+        .try_init()
+        .map_err(|_| Error::Config)?;
     let args = Args::parse();
     let config = Config::load(&args.config)?;
-    #[cfg(feature = "itest-memory-vault")]
-    let vault = if args.itest_memory_vault {
-        CredentialVault::itest_memory()
-    } else {
-        CredentialVault::production()
-    };
-    #[cfg(not(feature = "itest-memory-vault"))]
-    let vault = CredentialVault::production();
-    if let Some(path) = &args.provisioning_bundle {
-        import_provisioning_bundle(&vault, path, &config.account_id)?;
+    if args.supervised && args.provisioning_bundle.is_some() {
+        return Err(Error::Config);
     }
-    unlock_provisioned_account(&vault, &config.socket, &config.account_id).await?;
-    if let Some(engine) = &config.engine {
-        let provider = PrxEngine::new(&engine.prx, config.max_pending_turns)?;
-        let sync =
-            SyncTask::spawn(&engine.prx, &config.state_file, &config.socket, &config.account_id);
-        let result = run_provider(config, provider).await;
-        sync.shutdown().await;
+    if !args.supervised {
+        #[cfg(feature = "itest-memory-vault")]
+        let vault = if args.itest_memory_vault {
+            CredentialVault::itest_memory()
+        } else {
+            CredentialVault::production()
+        };
+        #[cfg(not(feature = "itest-memory-vault"))]
+        let vault = CredentialVault::production();
+        if let Some(path) = &args.provisioning_bundle {
+            import_provisioning_bundle(&vault, path, &config.account_id)?;
+        }
+        unlock_provisioned_account(&vault, &config.socket, &config.account_id).await?;
+    }
+    if let Some(EngineConfig::Bridge { bridge }) = &config.engine {
+        let provider = BridgeEngine::new(bridge, &config.account_id)?;
+        let sync = bridge.sync.as_ref().map(|sync| {
+            SyncTask::spawn(sync, &config.state_file, &config.socket, &config.account_id)
+        });
+        let result = run_provider(config, provider, args.supervised).await;
+        if let Some(sync) = sync {
+            if args.supervised {
+                drop(sync);
+            } else {
+                sync.shutdown().await;
+            }
+        }
+        result
+    } else if let Some(EngineConfig::Prx { prx }) = &config.engine {
+        let provider = PrxEngine::new(prx, config.max_pending_turns)?;
+        let sync = SyncTask::spawn(prx, &config.state_file, &config.socket, &config.account_id);
+        let result = run_provider(config, provider, args.supervised).await;
+        if args.supervised {
+            drop(sync);
+        } else {
+            sync.shutdown().await;
+        }
         result
     } else {
         let provider = RuleEngine::new(&config)?;
-        run_provider(config, provider).await
+        run_provider(config, provider, args.supervised).await
     }
 }
 async fn run_provider(
     config: Config,
     provider: impl EngineProvider,
+    supervised: bool,
 ) -> ramflux_agent_host::Result<()> {
     let mut host = AgentHost::new(config.clone(), provider)?;
     let mut backoff = reconnect::ReconnectBackoff::default();
     let mut owner = None;
+    let parent = supervision::parent_closed(supervised);
+    tokio::pin!(parent);
     loop {
         let started = std::time::Instant::now();
         // The attempt future borrows `host`. Drop it before `stop_host` borrows `host` again.
@@ -69,8 +110,9 @@ async fn run_provider(
             result = reconnect::one_attempt(&config, &mut host, &mut owner) => result,
             result = tokio::signal::ctrl_c() => {
                 result.map_err(|_| Error::State)?;
-                return Ok(());
+                return finish_provider(&mut host, supervised).await;
             }
+            result = &mut parent => { result?; return finish_provider(&mut host, supervised).await; }
         };
         let error = match outcome {
             Err(error) if !error.stops_host() => error,
@@ -87,12 +129,27 @@ async fn run_provider(
                 delay.as_secs()
             );
         }
-        if reconnect::wait_and_forward(&config, &mut host, &mut owner, delay).await?
-            == reconnect::Wait::Stop
-        {
-            return Ok(());
+        let wait = tokio::select! {
+            wait = reconnect::wait_and_forward(&config, &mut host, &mut owner, delay) => wait?,
+            result = &mut parent => { result?; return finish_provider(&mut host, supervised).await; }
+        };
+        if wait == reconnect::Wait::Stop {
+            return finish_provider(&mut host, supervised).await;
         }
     }
+}
+
+async fn finish_provider(
+    host: &mut AgentHost<impl EngineProvider>,
+    supervised: bool,
+) -> ramflux_agent_host::Result<()> {
+    // Parent death may also remove the bus. Cancellation is bounded before process teardown.
+    if supervised {
+        let _ =
+            tokio::time::timeout(std::time::Duration::from_millis(400), host.cancel_live_runs())
+                .await;
+    }
+    Ok(())
 }
 
 async fn stop_host(

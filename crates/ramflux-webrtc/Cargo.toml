@@ -1,0 +1,28 @@
+[package]
+name = "ramflux-webrtc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "WebRTC voice transport: Opus, RFC 9605 SFrame, and GCC"
+
+[features]
+# Identifier snapshots for local debug builds, never raw key material.
+itest-mls-debug = []
+
+[dependencies]
+async-trait = "0.1.89"
+bytes.workspace = true
+getrandom.workspace = true
+opus = "=0.4.0"
+rtc = "=0.21.1"
+sframe = "=2.1.0"
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tracing.workspace = true
+webrtc = "=0.21.1"
+zeroize.workspace = true
+
+[lints]
+workspace = true

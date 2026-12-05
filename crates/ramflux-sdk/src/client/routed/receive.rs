@@ -5,9 +5,8 @@
 use super::committed::Committed;
 use super::{
     GatewayInboxEntry, GatewayPlaintextDelivery, GatewaySessionAccess, Kind, MessageMetadata,
-    Opened, RamfluxClient, Routing, SdkError, associated_data_from_outer, decode, invalid,
+    Opened, RamfluxClient, Routing, SdkError, decode, invalid,
 };
-use crate::client::dm::franking_report_metadata_for_delivery;
 use crate::client::identity_authority::HeadUse;
 
 pub(crate) struct Delivery {
@@ -37,10 +36,6 @@ struct Finish {
     background: bool,
 }
 
-struct PreparedGroupControls {
-    shared: Option<crate::client::shared_group::PreparedSharedGroup>,
-}
-
 struct ApplyOpts {
     prepared: Option<Result<super::PreparedInbound, SdkError>>,
 }
@@ -50,9 +45,6 @@ pub(crate) struct Commit<'a> {
     entry: &'a GatewayInboxEntry,
     body: &'a [u8],
     metadata: Option<&'a MessageMetadata>,
-    membership: Option<&'a (ramflux_protocol::GroupEvent, String)>,
-    shared_group: Option<&'a crate::client::shared_group::PreparedSharedGroup>,
-    local_target: Option<&'a str>,
     slots: &'a [crate::SdkObjectKeySlot],
     references: Vec<(
         &'a crate::dm::SdkDmAttachmentRef,
@@ -73,6 +65,11 @@ type RoutedW1Persist = (Option<Vec<u8>>, Vec<usize>, bool);
 pub(crate) enum JoinedW1<'a> {
     Project(Commit<'a>),
     Cover,
+    Welcome {
+        bytes: &'a [u8],
+        from_own: bool,
+        peers: &'a [String],
+    },
     ContactBootstrap {
         entry: &'a GatewayInboxEntry,
         manifest: &'a crate::prekey::SdkDeviceManifestResponse,
@@ -87,6 +84,10 @@ impl RamfluxClient {
         entry: &GatewayInboxEntry,
         prepared: Option<crate::prekey::SdkDeviceManifestResponse>,
     ) -> Result<crate::prekey::SdkDeviceManifestResponse, SdkError> {
+        let reference = self.inbound_device_reference(entry)?;
+        if let Some((peer, _)) = ramflux_protocol::parse_qualified_device_id(&reference)? {
+            Box::pin(crate::reach_grants::refresh_before_receive(self, config, &peer)).await?;
+        }
         if let Some(candidate) = prepared {
             self.confirm_contact_candidate_manifest(entry, &candidate)?;
             return Ok(candidate);
@@ -118,11 +119,17 @@ impl RamfluxClient {
         entry: &GatewayInboxEntry,
         native_prepared: bool,
     ) -> Result<Opened, SdkError> {
+        self.prepare_routed_mls_epoch(engine, entry).await?;
+        let reference = self.inbound_device_reference(entry)?;
+        if let Some((peer, _)) = ramflux_protocol::parse_qualified_device_id(&reference)? {
+            Box::pin(crate::reach_grants::refresh_before_receive(self, engine.config(), &peer))
+                .await?;
+        }
         let mut opened = if native_prepared {
             self.require_pair_device_active(
                 &self.local_device_identity(&engine.config().device_id)?,
             )?;
-            self.open_routed(entry, &engine.config().device_id)?
+            self.open_routed_for_apply(entry, &engine.config().device_id)?
         } else {
             self.open_routed_with_recovery(engine, entry).await?
         };
@@ -153,14 +160,14 @@ impl RamfluxClient {
                     reason: "route and generated id disagree".into(),
                 });
             }
-        } else if matches!(opened.routing.kind, Kind::Direct | Kind::GroupMessage) {
-            opened.routing.message_id = self.projection_id(entry, &opened.routing)?;
+        } else if opened.routing.kind == Kind::Direct {
+            opened.routing.message_id = self.projection_id(entry)?;
         }
         self.confirm_routed_context(&opened.routing, entry)?;
         Ok(opened)
     }
 
-    fn routed_duplicate_delivery(
+    pub(super) fn routed_duplicate_delivery(
         &self,
         entry: &GatewayInboxEntry,
     ) -> Result<Option<Delivery>, SdkError> {
@@ -257,21 +264,13 @@ impl RamfluxClient {
         apply.await
     }
 
-    #[cfg(test)]
-    pub(crate) fn persist_routed_projection_for_fixture(
-        &self,
-        write: JoinedW1<'_>,
-    ) -> Result<(Option<Vec<u8>>, Vec<usize>), SdkError> {
-        self.standalone_persist(write)
-    }
-
     fn standalone_persist(
         &self,
         write: JoinedW1<'_>,
     ) -> Result<(Option<Vec<u8>>, Vec<usize>), SdkError> {
         match write {
             JoinedW1::Project(ctx) => self.commit_routed_projection(ctx),
-            JoinedW1::Cover | JoinedW1::ContactBootstrap { .. } => {
+            JoinedW1::Cover | JoinedW1::Welcome { .. } | JoinedW1::ContactBootstrap { .. } => {
                 Err(invalid("standalone receive requires a projection commit"))
             }
         }
@@ -328,6 +327,41 @@ impl RamfluxClient {
         let fault_entry = crate::itest_rfd_fault::tamper_received_binding(entry)?;
         #[cfg(feature = "itest-rfd-fault")]
         let entry = fault_entry.as_deref().unwrap_or(entry);
+        if let Some(welcome) =
+            crate::bus::dispatch::conversation_security::prepare_welcome(self, engine, entry)
+                .await?
+        {
+            if JOINING {
+                persist(
+                    self,
+                    JoinedW1::Welcome {
+                        bytes: &welcome.bytes,
+                        from_own: welcome.from_own,
+                        peers: &welcome.peers,
+                    },
+                )?;
+            } else {
+                self.account_db()?.write_transaction(|| {
+                    crate::bus::dispatch::conversation_security::commit_welcome(
+                        self,
+                        &welcome.bytes,
+                        welcome.from_own,
+                        &welcome.peers,
+                    )
+                })?;
+            }
+            if let Err(error) =
+                crate::bus::dispatch::conversation_security::reconcile_welcomes(self, engine).await
+            {
+                tracing::warn!(%error, "MLS Welcome reconciliation deferred");
+            }
+            return Ok(Delivery {
+                routing: None,
+                plaintext: None,
+                call_control: false,
+                pair_reply: None,
+            });
+        }
         let consume_erased = CONSUME_ERASED;
         let ApplyOpts { prepared } = opts;
         if let Some(delivery) = self.routed_duplicate_delivery(entry)? {
@@ -341,22 +375,13 @@ impl RamfluxClient {
                 .apply_contact_request_for::<JOINING>(engine, entry, prepared, persist)
                 .await;
         }
-        let (native_prepared, directory) =
-            self.prepare_routed_authority(engine, entry, prepared).await?;
+        let native_prepared = self.prepare_routed_authority(engine, entry, prepared).await?;
         let commit = self.authenticated_committed_key(HeadUse::NewAuthorization, entry)?;
         if let Some(delivery) = self.committed_routed_delivery(&commit, entry)? {
             return self.joined_cover::<JOINING>(persist, delivery);
         }
         let opened = self.open_authorized_routed_entry(engine, entry, native_prepared).await?;
         let body = opened.body.clone();
-        let envelope = decode(&entry.envelope)?;
-        let aad = associated_data_from_outer(
-            &entry.envelope,
-            &entry.envelope.source_device_id,
-            opened.local_device.device_id(),
-            &opened.bundle_hash,
-        )?;
-        let metadata = routed_message_metadata(&opened, entry, &envelope, &aad)?;
         let source = self.authenticated_device_identity(HeadUse::NewAuthorization, entry)?;
         let held = opened.routing.kind == Kind::Direct
             && self.pending_contact_root(source.root_commitment())?
@@ -365,19 +390,13 @@ impl RamfluxClient {
                 &entry.envelope.source_principal_id,
             )?;
         let consumed_slots = Vec::<crate::SdkObjectKeySlot>::new();
-        let groups = self
-            .prepare_routed_group_controls(engine, &opened, entry, &body, directory.as_ref())
-            .await?;
         let (plaintext, _) = persist(
             self,
             JoinedW1::Project(Commit {
                 opened: &opened,
                 entry,
                 body: &body,
-                metadata: metadata.as_ref(),
-                membership: None,
-                shared_group: groups.shared.as_ref(),
-                local_target: Some(&engine.config().target_delivery_id),
+                metadata: None,
                 slots: &consumed_slots,
                 references: Vec::new(),
                 receipt: &commit,
@@ -459,9 +478,8 @@ impl RamfluxClient {
         &self,
         engine: &impl GatewaySessionAccess,
         entry: &GatewayInboxEntry,
-        mut prepared: Option<super::PreparedInbound>,
-    ) -> Result<(bool, Option<super::ReceiveGroupDirectory>), SdkError> {
-        let directory = prepared.as_mut().and_then(|value| value.group_directory.take());
+        prepared: Option<super::PreparedInbound>,
+    ) -> Result<bool, SdkError> {
         let native_prepared = prepared.as_ref().is_some_and(|value| value.native_prepared);
         self.ensure_prepared_inbound_device(
             engine.config(),
@@ -469,7 +487,7 @@ impl RamfluxClient {
             prepared.map(|value| Ok(value.manifest)),
         )
         .await?;
-        Ok((native_prepared, directory))
+        Ok(native_prepared)
     }
 
     fn routed_committed_content(
@@ -477,7 +495,7 @@ impl RamfluxClient {
         routing: &Routing,
         entry: &GatewayInboxEntry,
     ) -> Result<Option<GatewayPlaintextDelivery>, SdkError> {
-        if !matches!(routing.kind, Kind::Direct | Kind::GroupMessage)
+        if routing.kind != Kind::Direct
             || self
                 .direct_message_by_id(&routing.message_id)?
                 .is_some_and(|message| message.deleted)
@@ -505,15 +523,19 @@ impl RamfluxClient {
         route: &Routing,
         entry: &GatewayInboxEntry,
     ) -> Result<(), SdkError> {
-        if matches!(route.kind, Kind::GroupMessage | Kind::GroupControl) {
-            ramflux_protocol::message::dm_scope::validate_group(&route.conversation_id)
-                .map_err(|_| invalid("group uses reserved DM namespace"))?;
-        } else if route.kind == Kind::Direct && route.conversation_id.starts_with("dm:") {
+        if route.kind == Kind::Direct && route.conversation_id.starts_with("dm:") {
             let source = self.authenticated_device_identity(HeadUse::NewAuthorization, entry)?;
+            let peer = if source.root_commitment() == self.own_account_anchor()? {
+                let packet = decode(&entry.envelope)?;
+                let header = crate::mls::channel::outer_header(&packet.ciphertext.ciphertext)?;
+                self.mls_group_peer(&header.group_id)?
+            } else {
+                source.root_commitment().to_owned()
+            };
             ramflux_protocol::message::dm_scope::validate_direct(
                 &route.conversation_id,
                 &self.own_account_anchor()?,
-                source.root_commitment(),
+                &peer,
             )
             .map_err(|_| invalid("reserved DM root pair mismatch"))?;
         }
@@ -538,58 +560,13 @@ impl RamfluxClient {
                     "authenticated sender is not a direct conversation participant",
                 ));
             }
-            if (route.kind == Kind::Direct && kind == Some("group"))
-                || (matches!(route.kind, Kind::GroupMessage | Kind::GroupControl)
-                    && kind == Some("direct"))
-            {
+            if route.kind == Kind::Direct && kind == Some("group") {
                 return Err(invalid(
                     "authenticated routing kind conflicts with local conversation",
                 ));
             }
-            if matches!(route.kind, Kind::GroupMessage | Kind::GroupControl)
-                && let Some(group) =
-                    conversation.get("group_id").and_then(serde_json::Value::as_str)
-                && Some(group) != route.group_id.as_deref()
-            {
-                return Err(invalid("authenticated group conflicts with local conversation"));
-            }
-        }
-        if let Some(group) = route.group_id.as_deref()
-            && let Some(link) = self.account_db()?.client_record("group", group)?
-            && let Some(conversation) =
-                link.get("conversation_id").and_then(serde_json::Value::as_str)
-            && conversation != route.conversation_id
-        {
-            return Err(invalid("authenticated group conversation conflicts with local binding"));
         }
         Ok(())
-    }
-
-    async fn prepare_routed_group_controls(
-        &self,
-        engine: &impl GatewaySessionAccess,
-        opened: &Opened,
-        entry: &GatewayInboxEntry,
-        body: &[u8],
-        directory: Option<&super::ReceiveGroupDirectory>,
-    ) -> Result<PreparedGroupControls, SdkError> {
-        let shared = match directory {
-            Some(super::ReceiveGroupDirectory::Shared(evidence)) => {
-                self.prepare_shared_group_receive_with_directory(
-                    engine,
-                    opened,
-                    entry,
-                    body,
-                    Some(evidence),
-                )
-                .await?
-            }
-            _ => self.prepare_shared_group_receive(engine, opened, entry, body).await?,
-        };
-        if shared.is_none() && opened.routing.kind == Kind::GroupControl {
-            self.authorize_generated_group_control_body(entry, &opened.routing, body)?;
-        }
-        Ok(PreparedGroupControls { shared })
     }
 
     pub(super) fn commit_contact_request_bootstrap(
@@ -612,26 +589,7 @@ impl RamfluxClient {
         manifest: &crate::prekey::SdkDeviceManifestResponse,
         local: &str,
     ) -> Result<Delivery, SdkError> {
-        // Candidate authentication supplies receipt scope without resurrecting requester caches.
-        let source =
-            Self::device_identity_from_manifest(manifest, &entry.envelope.source_device_id)?;
-        let packet = decode(&entry.envelope)?;
-        if packet.source_principal_commitment.as_deref() != Some(source.root_commitment()) {
-            return Err(invalid("contact receipt root mismatch"));
-        }
-        let device = manifest
-            .devices
-            .iter()
-            .find(|d| d.device_id == entry.envelope.source_device_id)
-            .ok_or_else(|| invalid("contact receipt device missing"))?;
-        super::verify_sender_record(
-            entry,
-            &serde_json::json!({
-                "principal_id": manifest.principal_id,
-                "signing_public_key": device.branch_public_key
-            }),
-        )?;
-        let receipt = super::committed::committed_key(&source, &entry.envelope.envelope_id)?;
+        let receipt = Self::contact_bootstrap_receipt(entry, manifest)?;
         if let Some(committed) = self.account_db()?.load_actor_state::<Committed>(&receipt)? {
             if committed.entry.envelope.payload_hash != entry.envelope.payload_hash {
                 return Err(invalid("contact envelope id reused with another payload"));
@@ -645,35 +603,21 @@ impl RamfluxClient {
         }
         // A malformed request cannot leave a cached root or device, pair state, consent,
         // or message projection behind. Candidate authentication preceded this transaction.
-        let root = manifest.principal_commitment.as_str();
-        let (cache_existed, floor_existed, first_seen) = {
-            let db = self.account_db()?;
-            (
-                db.actor_state_exists(&format!("contact-request/cache/{root}"))?,
-                db.contact_request_authority_floor(root, crate::time::now_unix_timestamp())?
-                    .is_some(),
-                db.client_record("identity", &manifest.principal_id)?.is_none(),
-            )
-        };
+        let first_seen =
+            self.account_db()?.client_record("identity", &manifest.principal_id)?.is_none();
         self.remember_contact_request_cache(manifest)?;
         self.persist_root_verified_directory(manifest)?;
-        let opened = self.open_routed(entry, local)?;
-        if self.commit_stranger_group_invitation(&opened, entry, &receipt)? {
-            // The directory is real. The requester cache and its floor are not.
-            self.release_borrowed_contact_cache(root, cache_existed, floor_existed)?;
-            #[cfg(test)]
-            commit_fault::take(commit_fault::Kind::Bootstrap)?;
-            return Ok(Delivery {
-                routing: Some(opened.routing),
-                plaintext: None,
-                call_control: false,
-                pair_reply: None,
-            });
+        let opened = self.open_routed_for_apply(entry, local)?;
+        if let Some(delivery) =
+            self.commit_open_message_bootstrap(&opened, entry, manifest, &receipt)?
+        {
+            return Ok(delivery);
         }
         if first_seen {
             // A requester's root comes from the network, never from an imported card.
             self.mark_lookup_root(&manifest.principal_id)?;
         }
+        self.defer_admitted_contact_message(entry, &opened)?;
         let control = self.verify_contact_control(entry, &opened.routing, &opened.body)?;
         if control.body.kind != crate::client::contact_requests::Decision::Request {
             return Err(invalid("stranger envelope can only carry a contact request"));
@@ -684,9 +628,6 @@ impl RamfluxClient {
             entry,
             body: &opened.body,
             metadata: None,
-            membership: None,
-            shared_group: None,
-            local_target: None,
             slots: &[],
             references: Vec::new(),
             receipt: &receipt,
@@ -702,58 +643,6 @@ impl RamfluxClient {
             call_control: false,
             pair_reply: None,
         })
-    }
-
-    fn commit_stranger_group_invitation(
-        &self,
-        opened: &Opened,
-        entry: &GatewayInboxEntry,
-        receipt: &str,
-    ) -> Result<bool, SdkError> {
-        let Some(invitation) = self.stranger_invitation_packet(&opened.routing, &opened.body)?
-        else {
-            return Ok(false);
-        };
-        let own = self.owned_device_identity()?;
-        let trusted = self.trusted_device(HeadUse::NewAuthorization, &own)?;
-        let target = trusted
-            .get("target_delivery_id")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| invalid("group receive target is absent"))?
-            .to_owned();
-        self.confirm_routed_context(&opened.routing, entry)?;
-        self.persist_routed_projection(Commit {
-            opened,
-            entry,
-            body: &opened.body,
-            metadata: None,
-            membership: None,
-            shared_group: Some(&invitation),
-            local_target: Some(&target),
-            slots: &[],
-            references: Vec::new(),
-            receipt,
-            consume_erased: false,
-            contact_held: false,
-        })?;
-        Ok(true)
-    }
-
-    fn release_borrowed_contact_cache(
-        &self,
-        root: &str,
-        cache_existed: bool,
-        floor_existed: bool,
-    ) -> Result<(), SdkError> {
-        if cache_existed {
-            return Ok(());
-        }
-        let db = self.account_db()?;
-        db.remove_actor_state(&format!("contact-request/cache/{root}"))?;
-        if !floor_existed {
-            db.release_contact_request_authority_floor(root)?;
-        }
-        Ok(())
     }
 
     /// A content refusal still consumes its authenticated pair ciphertext. This joins the
@@ -773,50 +662,11 @@ impl RamfluxClient {
         if !code.starts_with("generated_") && code != "typing_durable" {
             return Ok(());
         }
-        let opened = match self.open_routed(entry, local) {
-            Ok(opened) => opened,
-            Err(error @ SdkError::Storage(_)) => return Err(error),
-            Err(_) => return Ok(()), // No authenticated, C-checked transport state to commit.
-        };
-        self.commit_routed_pair_context(&opened, entry, &opened.body)
-    }
-
-    fn commit_routed_pair_context(
-        &self,
-        opened: &Opened,
-        entry: &GatewayInboxEntry,
-        body: &[u8],
-    ) -> Result<(), SdkError> {
-        if self.friend_rejection_reason(opened.remote_device.root_commitment())?.is_none()
-            || matches!(opened.routing.kind, Kind::GroupMessage | Kind::GroupControl)
-        {
-            self.commit_bootstrap_sequence(
-                &opened.local_device,
-                &opened.remote_device,
-                decode(&entry.envelope)?.x3dh.as_ref(),
-                &opened.session.session_id,
-            )?;
-            self.persist_pair(
-                &opened.local_device,
-                &opened.remote_device,
-                &opened.bundle_hash,
-                &opened.session,
-            )?;
-            let reset = opened.routing.kind == Kind::Control
-                && Self::decode_generated_inner(body).is_ok_and(|(_, content)| {
-                    matches!(content.value,
-                        Some(ramflux_protocol::message::content::Value::Control(control))
-                            if matches!(control.operation, 1 | 2))
-                });
-            self.confirm_pair(
-                &opened.local_device,
-                &opened.remote_device,
-                &opened.session,
-                reset,
-                decode(&entry.envelope)?.x3dh.is_some(),
-            )?;
+        // Opening persists the MLS state of the consumed message; nothing else is committed.
+        match self.open_routed(entry, local) {
+            Err(error @ SdkError::Storage(_)) => Err(error),
+            Ok(_) | Err(_) => Ok(()), // No authenticated, C-checked transport state to commit.
         }
-        Ok(())
     }
 
     fn remember_typing_conversation(
@@ -828,7 +678,10 @@ impl RamfluxClient {
             && let Some(tag) = &entry.envelope.collapse_tag
         {
             self.account_db()?.persist_actor_state(
-                &format!("dm-pair/collapse-scope/{}/{tag}", opened.session.session_id),
+                &format!(
+                    "dm-pair/collapse-scope/{}/{tag}",
+                    ramflux_protocol::encode_base64url(&opened.group_id)
+                ),
                 &opened.routing.conversation_id,
             )?;
         }
@@ -857,41 +710,103 @@ impl RamfluxClient {
         tx.project_message(|| self.persist_routed_projection(context))
     }
 
-    fn persist_routed_projection(&self, context: Commit<'_>) -> Result<RoutedW1Persist, SdkError> {
-        let Commit {
-            opened,
+    fn contact_bootstrap_receipt(
+        entry: &GatewayInboxEntry,
+        manifest: &crate::prekey::SdkDeviceManifestResponse,
+    ) -> Result<String, SdkError> {
+        // Candidate authentication supplies receipt scope without resurrecting requester caches.
+        let source =
+            Self::device_identity_from_manifest(manifest, &entry.envelope.source_device_id)?;
+        let packet = decode(&entry.envelope)?;
+        if packet.source_principal_commitment.as_deref() != Some(source.root_commitment()) {
+            return Err(invalid("contact receipt root mismatch"));
+        }
+        let device = manifest
+            .devices
+            .iter()
+            .find(|d| d.device_id == entry.envelope.source_device_id)
+            .ok_or_else(|| invalid("contact receipt device missing"))?;
+        super::verify_sender_record(
             entry,
-            body,
-            metadata,
-            membership,
-            shared_group,
-            local_target,
-            slots,
-            receipt,
-            references,
-            consume_erased,
-            contact_held: _,
-        } = context;
-        if matches!(opened.routing.kind, Kind::Direct | Kind::GroupMessage)
-            && self.account_db()?.message_is_deleted(&opened.routing.message_id)?
+            &serde_json::json!({
+                "principal_id": manifest.principal_id,
+                "signing_public_key": device.branch_public_key
+            }),
+        )?;
+        super::committed::committed_key(&source, &entry.envelope.envelope_id)
+    }
+
+    fn commit_open_message_bootstrap(
+        &self,
+        opened: &Opened,
+        entry: &GatewayInboxEntry,
+        manifest: &crate::prekey::SdkDeviceManifestResponse,
+        receipt: &str,
+    ) -> Result<Option<Delivery>, SdkError> {
+        let root = manifest.principal_commitment.as_str();
+        if opened.routing.kind == Kind::Direct
+            && self.open_direct_allowed(root, &opened.routing.conversation_id)?
         {
-            self.persist_routed_seen(entry)?;
-            return Ok((None, Vec::new(), false));
+            let (_, content) = Self::decode_generated_inner(&opened.body)?;
+            if !matches!(content.value, Some(ramflux_protocol::message::content::Value::Message(ref value)) if value.media.is_empty())
+            {
+                return Err(invalid(
+                    "open conversation bootstrap requires an authenticated text Message",
+                ));
+            }
+            self.confirm_routed_context(&opened.routing, entry)?;
+            self.remember_open_conversation(
+                root,
+                &manifest.principal_id,
+                &opened.routing.conversation_id,
+            )?;
+            let (plaintext, _, _) = self.persist_routed_projection(Commit {
+                opened,
+                entry,
+                body: &opened.body,
+                metadata: None,
+                slots: &[],
+                references: Vec::new(),
+                receipt,
+                consume_erased: false,
+                contact_held: false,
+            })?;
+            let plaintext = plaintext.map(|body| crate::GatewayPlaintextDelivery {
+                entry: entry.clone(),
+                conversation_id: opened.routing.conversation_id.clone(),
+                message_id: opened.routing.message_id.clone(),
+                sender_id: entry.envelope.source_device_id.clone(),
+                plaintext_body_base64: ramflux_protocol::encode_base64url(&body),
+                attachments: Vec::new(),
+            });
+            return Ok(Some(Delivery {
+                routing: Some(opened.routing.clone()),
+                plaintext,
+                call_control: false,
+                pair_reply: None,
+            }));
         }
-        let mut admitted = Vec::new();
-        let deferred_group = deferred_generated_group(shared_group, body);
-        if let Some(shared) = shared_group.filter(|_| deferred_group.is_none()) {
-            self.apply_authorized_prepared_shared_group(shared, opened, entry, local_target)?;
-        }
-        if let Some((event, key)) = membership {
-            self.apply_bootstrap_group_member_join_event(
-                event,
-                &entry.envelope.source_device_id,
-                key,
+        Ok(None)
+    }
+
+    fn pending_direct_projection(
+        &self,
+        opened: &Opened,
+        entry: &GatewayInboxEntry,
+    ) -> Result<bool, SdkError> {
+        let source = self.authenticated_device_identity(HeadUse::NewAuthorization, entry)?;
+        let open_direct = opened.routing.kind == Kind::Direct
+            && self
+                .open_direct_allowed(source.root_commitment(), &opened.routing.conversation_id)?;
+        if open_direct {
+            self.remember_open_conversation(
+                source.root_commitment(),
+                &entry.envelope.source_principal_id,
+                &opened.routing.conversation_id,
             )?;
         }
-        let source = self.authenticated_device_identity(HeadUse::NewAuthorization, entry)?;
         if opened.routing.kind == Kind::Direct
+            && !open_direct
             && self.friend_rejection_reason(source.root_commitment())?.is_none()
             && !self.pending_contact_root(source.root_commitment())?
             && !self.accepted_contact_source(
@@ -902,11 +817,48 @@ impl RamfluxClient {
             return Err(invalid("direct message requires current root consent at commit"));
         }
         let pending = opened.routing.kind == Kind::Direct
+            && !open_direct
             && self.pending_contact_root(source.root_commitment())?
             && !self.accepted_contact_source(
                 source.root_commitment(),
                 &entry.envelope.source_principal_id,
             )?;
+        Ok(pending)
+    }
+
+    fn persist_routed_projection(&self, context: Commit<'_>) -> Result<RoutedW1Persist, SdkError> {
+        let Commit {
+            opened,
+            entry,
+            body,
+            metadata,
+            slots,
+            receipt,
+            references,
+            consume_erased,
+            contact_held: _,
+        } = context;
+        if opened.routing.kind == Kind::Direct
+            && self.account_db()?.message_is_deleted(&opened.routing.message_id)?
+        {
+            self.commit_prepared_mls(entry, opened)?;
+            self.persist_routed_seen(entry)?;
+            return Ok((None, Vec::new(), false));
+        }
+        let mut admitted = Vec::new();
+        let pending = match self.pending_direct_projection(opened, entry) {
+            Ok(pending) => pending,
+            Err(error) => {
+                self.defer_admitted_contact_message(entry, opened)?;
+                return Err(error);
+            }
+        };
+        self.defer_contact_rekey(entry, body)?;
+        self.commit_prepared_mls(entry, opened)?;
+        if self.commit_revoked_contact_entry(opened, entry, body, receipt)? {
+            return Ok((None, Vec::new(), false));
+        }
+        let pending = pending && !self.contact_entry_group_revoked(entry)?;
         let plaintext = if pending {
             self.hold_contact_routed_message(&opened.routing, entry, body, metadata, references)?;
             None
@@ -930,18 +882,13 @@ impl RamfluxClient {
             }
             self.project_routed(opened, entry, body, metadata)?
         };
-        // Generated control origin/identity/route authority precedes its native effect.
-        if let Some(shared) = deferred_group {
-            self.apply_authorized_prepared_shared_group(shared, opened, entry, local_target)?;
-        }
         self.finish_generated_projection(opened, entry)?;
-        self.commit_routed_pair_context(opened, entry, body)?;
         self.remember_typing_conversation(opened, entry)?;
 
         for slot in slots {
             self.persist_message_slot_receipt(&opened.routing.message_id, slot)?;
         }
-        if matches!(opened.routing.kind, Kind::Direct | Kind::GroupMessage) {
+        if opened.routing.kind == Kind::Direct {
             self.persist_projection_owner(entry, &opened.routing.message_id)?;
             self.account_db()?.persist_actor_state(
                 &format!("routed/message-metadata/{}", opened.routing.message_id),
@@ -959,19 +906,25 @@ impl RamfluxClient {
         Ok((plaintext, admitted, pending))
     }
 
-    fn apply_authorized_prepared_shared_group(
+    fn commit_revoked_contact_entry(
         &self,
-        shared: &crate::client::shared_group::PreparedSharedGroup,
         opened: &Opened,
         entry: &GatewayInboxEntry,
-        local_target: Option<&str>,
-    ) -> Result<(), SdkError> {
-        self.authorize_prepared_shared_group(shared, entry, &opened.routing)?;
-        self.apply_prepared_shared_group(
-            shared,
-            local_target.ok_or_else(|| invalid("group receive target is absent"))?,
+        body: &[u8],
+        receipt: &str,
+    ) -> Result<bool, SdkError> {
+        if !self.contact_entry_group_revoked(entry)? || Self::native_contact_root(body)?.is_some() {
+            return Ok(false);
+        }
+        self.account_db()?.reject_inbox_message(
+            &opened.routing.conversation_id,
+            &opened.routing.message_id,
+            &entry.envelope.source_principal_id,
+            "friend.capability_revoked",
+            crate::time::now_unix_timestamp(),
         )?;
-        Ok(())
+        self.persist_routed_marker(opened, entry, body, receipt)?;
+        Ok(true)
     }
 
     fn persist_routed_marker(
@@ -1046,35 +999,6 @@ impl RamfluxClient {
     }
 }
 
-fn deferred_generated_group<'a>(
-    shared: Option<&'a crate::client::shared_group::PreparedSharedGroup>,
-    body: &[u8],
-) -> Option<&'a crate::client::shared_group::PreparedSharedGroup> {
-    shared.filter(|_| {
-        ramflux_protocol::message::validation::scan_inner(body)
-            .is_ok_and(|scanned| scanned.kind == 8)
-    })
-}
-
-fn routed_message_metadata(
-    opened: &Opened,
-    entry: &GatewayInboxEntry,
-    envelope: &crate::dm::SdkDmEncryptedEnvelope,
-    aad: &[u8],
-) -> Result<Option<MessageMetadata>, SdkError> {
-    if opened.routing.kind == Kind::Direct {
-        franking_report_metadata_for_delivery(
-            &opened.routing.conversation_id,
-            entry,
-            envelope,
-            &opened.decrypted,
-            Some(aad),
-        )
-    } else {
-        Ok(None)
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod commit_fault {
     use super::SdkError;
@@ -1084,7 +1008,7 @@ pub(crate) mod commit_fault {
     pub(crate) enum Kind {
         Bootstrap,
         Pair,
-        GroupControl,
+        Receipt,
         Content,
         Control,
     }
@@ -1095,9 +1019,9 @@ pub(crate) mod commit_fault {
 
     pub(crate) fn projection(kind: &super::Kind) -> Kind {
         match kind {
-            super::Kind::Direct | super::Kind::GroupMessage => Kind::Content,
+            super::Kind::Direct => Kind::Content,
             super::Kind::Control => Kind::Control,
-            super::Kind::GroupControl | super::Kind::Receipt => Kind::GroupControl,
+            super::Kind::Receipt => Kind::Receipt,
         }
     }
 

@@ -81,7 +81,7 @@ async fn drive(account: &mut LocalBusAccountState) -> Result<bool, SdkError> {
     account.apply_session_metadata(session);
     let context =
         account.connection.as_ref().ok_or(SdkError::GatewaySessionNotEstablished)?.test_context();
-    let (writer, mut receive) = mpsc::channel(2);
+    let (writer, mut receive) = crate::bus::connection_manager::WorkSender::channel(2);
     let future = pass(&context, &writer);
     tokio::pin!(future);
     loop {
@@ -137,7 +137,6 @@ pub(super) async fn seeded(
         author: Some(author),
         device_sequence: 1,
         hlc: 1000,
-        ..Default::default()
     };
     let target = ramflux_protocol::encode_base64url(&identity.id);
     source.client.account_db()?.persist_message_actor_state(

@@ -7,11 +7,11 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use ramflux_protocol::{
     MAX_SAFE_JSON_INTEGER, PrincipalKind,
     custody::{
-        BranchCertificate, CustodyKind, DeviceRef, DeviceSet, Envelope, LayerDeclaration,
-        MASTER_SCOPES, MAX_BRANCH_LEASE_SECONDS, MAX_LAYER_DECLARATION_VALIDITY_SECONDS,
-        MAX_MESSAGE_LAYER, MAX_RECORD_BYTES, MAX_ROSTER, MESSAGE_LAYER_FLOOR, MasterCertificate,
-        MigrationState, SignedLayerDeclaration, decode_epoch, encode_epoch, object_hash,
-        section_hashes, signing_bytes,
+        BranchCertificate, CustodyKind, DeviceRef, DeviceSet, Envelope,
+        GENESIS_BRANCH_CAPABILITIES, LayerDeclaration, MASTER_SCOPES, MAX_BRANCH_LEASE_SECONDS,
+        MAX_LAYER_DECLARATION_VALIDITY_SECONDS, MAX_MESSAGE_LAYER, MAX_RECORD_BYTES, MAX_ROSTER,
+        MESSAGE_LAYER_FLOOR, MasterCertificate, MigrationState, SignedLayerDeclaration,
+        decode_epoch, encode_epoch, object_hash, section_hashes, signing_bytes,
     },
     domain,
 };
@@ -134,12 +134,9 @@ pub(super) fn branch_body(body: &BranchCertificate) -> Result<(), CryptoError> {
         return Err(reject("branch lease exceeds 30 days"));
     }
     if body.capabilities.is_empty()
-        || body.capabilities.len() > 5
+        || body.capabilities.len() > GENESIS_BRANCH_CAPABILITIES.len()
         || !body.capabilities.windows(2).all(|pair| pair[0] < pair[1])
-        || body
-            .capabilities
-            .iter()
-            .any(|cap| !["call", "group", "message", "register", "sync"].contains(&cap.as_str()))
+        || body.capabilities.iter().any(|cap| !GENESIS_BRANCH_CAPABILITIES.contains(&cap.as_str()))
     {
         return Err(reject("invalid custody branch capabilities"));
     }

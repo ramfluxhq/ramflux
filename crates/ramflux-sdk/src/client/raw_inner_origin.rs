@@ -7,11 +7,6 @@ use crate::{RamfluxClient, SdkError};
 use prost::Message as _;
 use ramflux_protocol::message::{self as g, original_header::EvidenceError};
 use serde::{Deserialize, Serialize};
-mod group;
-#[cfg(test)]
-mod group_golden_tests;
-#[cfg(test)]
-mod group_tests;
 
 /// Proves the original signer committed to these bytes; not delivery, freshness or node custody.
 #[derive(Clone, Serialize, Deserialize)]
@@ -44,22 +39,11 @@ impl RetainedOrigin {
     ) -> Result<VerifiedOrigin, SdkError> {
         let bad = EvidenceError::OriginCommitmentMismatch;
         g::validation::scan_inner(exact_inner).map_err(|_| bad)?;
-        if self.evidence.report_opening.len() != 32
-            || (identity.group_id.is_some() && self.evidence.group_opening.len() != 64)
-        {
+        if self.evidence.report_opening.len() != 32 {
             return Err(bad.into());
         }
         let decoded = g::Inner::decode(exact_inner).map_err(|_| bad)?;
         if decoded.identity.as_ref() != Some(identity) {
-            return Err(bad.into());
-        }
-        if identity.group_id.is_none()
-            && (!self.evidence.group_plaintext.is_empty()
-                || !self.evidence.group_opening.is_empty()
-                || self.evidence.group_membership.is_some()
-                || self.routing.group_id.is_some()
-                || identity.group_epoch.is_some())
-        {
             return Err(bad.into());
         }
         if decoded.kind != 7 && g::identity::verify(identity).is_err() {
@@ -86,14 +70,6 @@ impl RetainedOrigin {
             self.evidence.source_authority.as_ref().ok_or(EvidenceError::OriginEvidenceMissing)?,
             identity,
         )?;
-        if identity.group_id.is_some() {
-            if outer["delivery_mode"].as_str() != Some("durable")
-                || outer["delivery_class"].as_str() != Some("message")
-            {
-                return Err(bad.into());
-            }
-            self.verify_group_binding(identity, &decoded, &author)?;
-        }
         let mut a0_outer = outer.clone();
         a0_outer["encrypted_payload"] = serde_json::Value::String(String::new());
         // The placeholder is used for A0/header fields only. Signature verification above
@@ -121,9 +97,6 @@ impl RetainedOrigin {
         let issued = u64::try_from(envelope.created_at).map_err(|_| bad)?;
         let expires = issued.checked_add(u64::from(envelope.ttl)).ok_or(bad)?;
         g::original_header::verify_inner_extension(&envelope.ext, exact_inner, issued, expires)?;
-        if identity.group_id.is_some() {
-            self.verify_group_opening(&decoded)?;
-        }
         Ok(VerifiedOrigin { author, outer: envelope })
     }
 }
@@ -133,9 +106,6 @@ impl RamfluxClient {
         opened: &Opened,
         entry: &crate::GatewayInboxEntry,
     ) -> Result<Option<RetainedOrigin>, SdkError> {
-        if opened.routing.group_id.is_some() {
-            return Ok(None);
-        }
         self.capture_origin_material(opened, entry)
     }
 
@@ -147,7 +117,7 @@ impl RamfluxClient {
         if entry.envelope.schema != g::outer::CANDIDATE_ENVELOPE_SCHEMA {
             return Ok(None);
         }
-        let parsed = ramflux_crypto::parse_report_plaintext(&opened.decrypted.plaintext)?;
+        let parsed = ramflux_crypto::parse_report_plaintext(&opened.framed)?;
         let authority = self
             .current_custody_evidence(
                 opened.remote_device.root_commitment(),
@@ -168,7 +138,6 @@ impl RamfluxClient {
                     canonical: ramflux_protocol::canonical_json_bytes(&manifest)?,
                 }),
                 report_opening: parsed.opening().to_vec(),
-                ..Default::default()
             },
             reported_inner: if parsed.inner() == opened.body.as_slice() {
                 Vec::new()

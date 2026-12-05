@@ -152,11 +152,28 @@ async fn contact02_r4_unblock_restores_admission_and_accepted_links_are_never_fe
         .link_id;
     contact(&mut state, "bob", "contact.unblock", json!({"link_id":link})).await?;
     let receiver = account(&state, "bob")?;
-    assert!(receiver.friend_link_peer_is_accepted(&source)?);
+    assert!(
+        !receiver.friend_link_peer_is_accepted(&source)?,
+        "an unblock of a stranger request must not create consent"
+    );
+    assert!(
+        receiver
+            .account_db()?
+            .contact_request(&source, "inbound")?
+            .is_some_and(|request| request.state == "expired"),
+        "the blocked request must stay closed after the unblock"
+    );
     assert!(
         receiver.account_db()?.retained_contact_request_fence(&source)?.is_none(),
         "unblock left the block fence behind"
     );
+    assert!(
+        receiver.contact_request_admission(&entry).is_err(),
+        "the closed request must not be admitted again by an unblock"
+    );
+    // Consent given later (not by the unblock) is never fenced.
+    let restored = receiver.account_db()?.friend_link(&link)?;
+    receiver.establish_friend_link(&link, &restored.requester_id, &restored.target_id)?;
     receiver.contact_request_admission(&entry)?;
     receiver.account_db()?.fence_contact_request(
         &source,

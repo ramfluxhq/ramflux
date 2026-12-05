@@ -116,14 +116,12 @@ pub enum BatchItem {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireCounts {
     created: i64,
     touched: i64,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireForgotten {
     memories: WireCounts,
     documents: WireCounts,
@@ -149,7 +147,6 @@ where
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireAgentRuns {
     agent: String,
     runs: Vec<String>,
@@ -162,7 +159,6 @@ struct WireAgentRuns {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireDeleted {
     message_id: String,
     status: String,
@@ -170,7 +166,6 @@ struct WireDeleted {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireReplyDeleted {
     run_id: String,
     status: String,
@@ -183,7 +178,6 @@ struct WireReplyDeleted {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireItemError {
     code: String,
     #[serde(rename = "message")]
@@ -191,7 +185,6 @@ struct WireItemError {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireBatchItem {
     message_id: String,
     #[serde(default, deserialize_with = "present")]
@@ -203,7 +196,6 @@ struct WireBatchItem {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireBatch {
     results: Vec<WireBatchItem>,
 }
@@ -350,7 +342,9 @@ fn reply_body(forget: ForgetWrites) -> Option<Value> {
 impl PrxClient {
     /// Deletes one message. `agent: None` deletes it for every agent it reached in this session;
     /// `Some` deletes it for that agent only. Needs `message_delete_v1`. `ForgetWrites::Forget`
-    /// also needs `message_forget_writes_v1` and is not sent without it.
+    /// also needs `message_forget_writes_v1` and is not sent without it. A message PRX already
+    /// deleted by retention answers 404 `message_unknown`; product callers treat it as already
+    /// deleted.
     ///
     /// # Errors
     /// Returns `Unsupported`, `Api` (`message_unknown` 404 when this session has no record of the
@@ -437,7 +431,9 @@ impl PrxClient {
 
     /// Erase-for-everyone. When `message_forget_writes_v1` is advertised, the delete sends
     /// `forget_writes: true`. Without the token the delete is plain and [`EraseNotice`] tells
-    /// the caller that tool-written memory was not forgotten. `422 forget_family_too_large`
+    /// the caller that tool-written memory was not forgotten. A message PRX already deleted by
+    /// retention answers 404 `message_unknown`; product callers treat it as already deleted.
+    /// `422 forget_family_too_large`
     /// deletes nothing; the caller is told, and the same delete is retried once without the field.
     ///
     /// # Errors

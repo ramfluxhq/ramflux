@@ -22,6 +22,9 @@ pub(crate) struct TokioRouterRuntime {
     cross_node_forward: std::sync::OnceLock<crate::cross_node_forward::Client>,
     forward_semaphore: Arc<tokio::sync::Semaphore>,
     forward_timeout: Duration,
+    dm_order: ramflux_node_core::DmOrderService,
+    key_package_limits: ramflux_node_core::KeyPackageFetchLimits,
+    group_host: std::sync::OnceLock<Arc<ramflux_node_core::large_group::host::LargeGroupHost>>,
     custody: std::sync::OnceLock<Arc<ramflux_node_core::CustodyService>>,
     migration_drain: std::sync::OnceLock<crate::migration_drain::MigrationDrain>,
     migration_courier: std::sync::OnceLock<crate::migration_courier::MigrationCourier>,
@@ -83,6 +86,9 @@ impl TokioRouterRuntime {
             cross_node_forward: std::sync::OnceLock::new(),
             forward_semaphore: Arc::new(tokio::sync::Semaphore::new(concurrency.max(1))),
             forward_timeout,
+            dm_order: ramflux_node_core::DmOrderService::new(),
+            key_package_limits: ramflux_node_core::KeyPackageFetchLimits::new(),
+            group_host: std::sync::OnceLock::new(),
             custody: std::sync::OnceLock::new(),
             migration_courier: std::sync::OnceLock::new(),
             migration_drain: std::sync::OnceLock::new(),
@@ -156,6 +162,21 @@ impl RouterHandle {
         }
     }
 
+    pub(crate) fn forward_attachment_reader(
+        &self,
+        request: ramflux_node_core::AttachmentReaderEnvelope,
+        local_source: bool,
+    ) -> Result<ramflux_node_core::AttachmentMeshReply, ramflux_node_core::NodeCoreError> {
+        let Self::Tokio(runtime) = self;
+        runtime
+            .cross_node_forward
+            .get()
+            .ok_or_else(|| {
+                ramflux_node_core::NodeCoreError::ItestHttp("reader transport unavailable".into())
+            })?
+            .attachment_reader(request, local_source)
+    }
+
     pub(crate) fn install_cross_node_forward(
         &self,
         client: crate::cross_node_forward::Client,
@@ -182,6 +203,50 @@ impl RouterHandle {
                 )
             })?
             .forward(request)
+    }
+
+    /// Ordering table service of this router (limits live here, once per router).
+    pub(crate) fn dm_order(&self) -> &ramflux_node_core::DmOrderService {
+        let Self::Tokio(runtime) = self;
+        &runtime.dm_order
+    }
+
+    /// In-memory fetch limits of authenticated key package fetches.
+    pub(crate) fn key_package_limits(&self) -> &ramflux_node_core::KeyPackageFetchLimits {
+        let Self::Tokio(runtime) = self;
+        &runtime.key_package_limits
+    }
+
+    /// The group host, once `group_routes::start` installed it.
+    pub(crate) fn group_host(
+        &self,
+    ) -> Option<&ramflux_node_core::large_group::host::LargeGroupHost> {
+        let Self::Tokio(runtime) = self;
+        runtime.group_host.get().map(AsRef::as_ref)
+    }
+
+    pub(crate) fn install_group_host(
+        &self,
+        host: Arc<ramflux_node_core::large_group::host::LargeGroupHost>,
+    ) -> anyhow::Result<()> {
+        let Self::Tokio(runtime) = self;
+        runtime.group_host.set(host).map_err(|_| anyhow::anyhow!("group host already installed"))
+    }
+
+    pub(crate) fn forward_dm_order(
+        &self,
+        request: &ramflux_node_core::DmOrderForward,
+    ) -> Result<ramflux_node_core::FederatedDmOrderResponse, ramflux_node_core::NodeCoreError> {
+        let Self::Tokio(runtime) = self;
+        runtime
+            .cross_node_forward
+            .get()
+            .ok_or_else(|| {
+                ramflux_node_core::NodeCoreError::ItestHttp(
+                    "missing federation mesh endpoint".into(),
+                )
+            })?
+            .forward_dm_order(request)
     }
 
     pub(crate) fn install_gateway_client_capabilities(&self, configured: &[String]) {
@@ -325,7 +390,11 @@ impl RouterHandle {
                 },
                 envelope,
                 total_started,
-                crate::router_engine::SubmitIngress { origin, verified_source_node_id },
+                crate::router_engine::SubmitIngress {
+                    origin,
+                    verified_source_node_id,
+                    send_cost: None,
+                },
             ),
         }
     }
@@ -364,6 +433,7 @@ impl RouterHandle {
         envelope: ramflux_protocol::Envelope,
         total_started: Instant,
         origin: ramflux_node_core::RouterEnvelopeOrigin,
+        send_cost: Option<&ramflux_protocol::send_cost::SendCost>,
     ) -> anyhow::Result<ramflux_node_core::SessionPushSubmitResponse> {
         #[cfg(test)]
         self.count_submit_call();
@@ -383,7 +453,11 @@ impl RouterHandle {
                 },
                 envelope,
                 total_started,
-                origin,
+                crate::router_engine::SubmitIngress {
+                    origin,
+                    verified_source_node_id: None,
+                    send_cost,
+                },
             ),
         }
     }
@@ -394,6 +468,7 @@ impl RouterHandle {
         total_started: Instant,
         origin: ramflux_node_core::RouterEnvelopeOrigin,
         verified_source_node_id: Option<&str>,
+        send_cost: Option<&ramflux_protocol::send_cost::SendCost>,
     ) -> anyhow::Result<ramflux_node_core::SessionPushSubmitResponse> {
         #[cfg(test)]
         self.count_submit_call();
@@ -413,7 +488,7 @@ impl RouterHandle {
                 },
                 envelope,
                 total_started,
-                crate::router_engine::SubmitIngress { origin, verified_source_node_id },
+                crate::router_engine::SubmitIngress { origin, verified_source_node_id, send_cost },
             ),
         }
     }
@@ -423,6 +498,7 @@ impl RouterHandle {
         envelope: ramflux_protocol::Envelope,
         total_started: Instant,
         origin: ramflux_node_core::RouterEnvelopeOrigin,
+        send_cost: Option<ramflux_protocol::send_cost::SendCost>,
     ) -> anyhow::Result<ramflux_node_core::SessionPushSubmitResponse> {
         #[cfg(test)]
         self.count_submit_call();
@@ -443,7 +519,11 @@ impl RouterHandle {
                     },
                     envelope,
                     total_started,
-                    origin,
+                    crate::router_engine::OwnedSubmitIngress {
+                        origin,
+                        verified_source_node_id: None,
+                        send_cost,
+                    },
                 )
                 .await
             }
@@ -456,6 +536,7 @@ impl RouterHandle {
         total_started: Instant,
         origin: ramflux_node_core::RouterEnvelopeOrigin,
         verified_source_node_id: Option<String>,
+        send_cost: Option<ramflux_protocol::send_cost::SendCost>,
     ) -> anyhow::Result<ramflux_node_core::SessionPushSubmitResponse> {
         #[cfg(test)]
         self.count_submit_call();
@@ -476,7 +557,11 @@ impl RouterHandle {
                     },
                     envelope,
                     total_started,
-                    crate::router_engine::OwnedSubmitIngress { origin, verified_source_node_id },
+                    crate::router_engine::OwnedSubmitIngress {
+                        origin,
+                        verified_source_node_id,
+                        send_cost,
+                    },
                 )
                 .await
             }
@@ -613,6 +698,7 @@ impl RouterHandle {
         if let Some(migration) = migration {
             service = service.with_home_migration(migration)?;
         }
+        self.state().set_open_account_enforcement(username.is_some());
         if let Some(username) = username {
             service = service.with_username_directory(username)?;
         }

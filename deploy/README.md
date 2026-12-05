@@ -186,6 +186,175 @@ Federation header, body, timeout and connection limits are validated before ever
 local command. An invalid value therefore also blocks `status`, `logs`, `down` and
 `down --purge`; correct the operator env before retrying the maintenance command.
 
+### Optional username directory
+
+The self-hosted form remains `DEMO_USERNAME_DIRECTORY=1`: it runs a centre and
+protected witness alongside the node's home. The witness registers this node
+only and refreshes that list hourly. It publishes centre TCP/UDP 59484 and home
+TCP 59485 by default (`DEMO_USERNAME_CENTER_PORT`, `DEMO_USERNAME_HOME_PORT`).
+
+To join a separately operated centre instead, put these values from its trusted
+operator in the node's private env file (the example values are placeholders):
+
+```sh
+DEMO_USERNAME_EXTERNAL_CENTER=1
+DEMO_USERNAME_CENTER_URL=https://directory.example.org:59484
+DEMO_USERNAME_CENTER_ID=directory.example.org
+DEMO_USERNAME_CENTER_PUBLIC_KEY=<canonical-unpadded-base64url-32-byte-public-key>
+DEMO_USERNAME_CENTER_TLS_SERVER_NAME=directory.example.org
+DEMO_USERNAME_TRUST_GENERATION=1
+DEMO_USERNAME_CENTER_CA_FILE=/etc/ramflux/directory-ca.pem
+# Optional, default 59485:
+DEMO_USERNAME_HOME_PORT=59485
+```
+
+Replace the public-key placeholder before sourcing this file. Both forms require
+a canonical lowercase DNS `DEMO_NODE_ID` and the existing custody provisioning
+inputs. Selecting both forms refuses startup. External inputs are mandatory:
+the HTTPS origin needs an explicit canonical port, the id and TLS name must be
+canonical DNS, the key must decode to 32 bytes, and generation must be a positive
+safe integer. The CA must be readable nonempty PEM, at most 16384 bytes. Startup
+copies it into state as `username-center-ca.pem`; snapshots include that file.
+Only router/federation receive home settings; no centre, witness or init
+container is created. The home volume is provisioned once; a missing database
+in an already provisioned volume refuses startup rather than reconstructing it.
+
+Give the centre operator the node's public signing key from `identity.env` over
+a trusted channel. On the centre, use the registration procedure in
+[the central deployment guide](central/README.md): the witness's
+`RAMFLUX_USERNAME_REGISTERED_NODES_FILE` contains
+`{"v":1,"generated_at":<current-Unix-seconds>,"nodes":[{"node_key":"<node-public-key>","state":"active"}]}`.
+Preserve other entries and publish with tmp+rename. Refresh before 86400 seconds;
+the witness reloads every five seconds. Entries contain only `node_key` and
+`state` (`active` or `suspended`), with no node id, origin or generation fields.
+
+Home reports go outbound over mTLS TCP to the centre's supplied port. There is
+no centre/witness callback. A resolving home fetches the target home's profile:
+allow inbound TCP `DEMO_USERNAME_HOME_PORT` from resolving nodes and permit DNS.
+The node automatically signs and reports its home URL
+`https://DEMO_HOST:DEMO_USERNAME_HOME_PORT`, TLS name `ramflux-federation`, public
+node identity and its own mesh CA (`certs/federation/ca.pem`). These do not need
+manual installation at the centre. For private-address home destinations, the
+resolving home's `RAMFLUX_USERNAME_PRIVATE_PEERS_FILE` must explicitly allow the
+exact `{node,public_key,origin}` triple; it does not configure centre trust and
+is forbidden on centre/witness roles. The demo tool pins its own home only.
+
+Use `up`, `status`, `upgrade`, `rollback`, `recover` and `down` with the same env
+file. `up` can enable either form on a running stock node without changing its
+ordinary settings. An existing self-hosted selection cannot switch to external
+in place: it is refused before changing state or stopping containers. Other
+username settings are frozen too. Upgrades change only `DEMO_VERSION`; rollback
+and recovery require the target snapshot's username selection and restore its
+CA bytes. If enabling external failed and the last good snapshot was stock,
+remove the new username lines before `recover`; then re-enable with `up`.
+Keep the operator CA source available for subsequent `up`/`upgrade`; maintenance
+uses the saved copy and does not require the source file. TURN is independent.
+
+### Optional central edge
+
+This option requires Python 3.11 or newer. After the centre operator approves
+this node's signing key and generation, obtain
+their public `rfc-centre-pin-1` bundle over a trusted channel. Add to the private
+operator env file:
+
+```sh
+DEMO_CENTRE_EDGE=1
+DEMO_CENTRE_PIN_BUNDLE=/etc/ramflux/centre-pin.json
+# Optional; use the generation approved by the centre:
+DEMO_CENTRE_KEY_GEN=1
+# Optional declared region, never inferred from the address:
+# DEMO_CENTRE_REGION=US
+# DEMO_CENTRE_SUBDIVISION=US-CA
+```
+
+The bundle must contain `kind`, `centre_id`, `edge` (`host`, integer `port`,
+`transport="quic"`, `alpn`, `ca_pem`), `push_keyset_verify` and `directory_verify`.
+Each verify list has one or two distinct key ids and canonical, unpadded base64url
+32-byte public keys. The three ALPNs are exactly `rfc-node-1`, `rfc-push-1`,
+`rfc-dir-1`. Each CA is exactly one parseable PEM certificate. Unknown fields,
+duplicate JSON fields, malformed values and files over 64 KiB refuse startup
+before any container starts. An optional `username` pin object is preserved;
+this option does not select or change either username form.
+
+Federation alone reads `[node_report]` and `[node_directory]`; federation,
+gateway, notify and router read `[push_central]`. The tool writes public
+`centre-pin.json`, `centre-edge.json` and `centre-edge-ca.pem` into the private
+state directory and every version snapshot. `centre-edge.json` records the
+resolved IP socket address, approved generation, declared region and bundle
+digest. The host is resolved once per `up`/`upgrade`, within ten seconds, choosing
+the numerically first IPv4 address, otherwise IPv6. Rollback/recovery retain the
+saved address and pins without DNS or the source bundle. If DNS changes, run
+`up` with the unchanged approved bundle and settings to resolve again.
+
+All four processes inherit the supplied images' UID 0. Federation creates
+`/etc/ramflux/config/node-identity/central-push` in their existing shared
+`node-privacy` volume with mode 0700; it writes `state.json` atomically with mode
+0600 and binds `handoff.sock` there. Notify/router socket peers must have the
+same UID; gateway also needs that UID to read state. Notify publishes policy
+statistics alongside the state. Do not override these services to different
+users. The socket's own mode is umask-dependent; its private parent and the
+peer-UID check enforce access. No new volume or host listener is needed.
+
+Allow outbound UDP from federation to the bundle's edge port and stateful
+replies, plus DNS for a DNS host. The centre never dials this node for these
+sessions. Keep the ordinary node, username and TURN ports as already configured.
+Transport failures leave services running: report retries every 60–66 seconds;
+directory doubles from 2 to 300 seconds; push doubles from 2 to 300 seconds with
+20% jitter. Admission refusals use longer waits; revoked report keys stop the
+report worker until configuration/restart. Certificate-name mismatch is a
+transport failure, never a reason to disable certificate verification.
+
+Use the same env file for `up`, `upgrade`, `rollback`, `recover`, `status`, `down`.
+`up` can enable central edge on an existing node, including with external
+username and TURN. Ordinary settings and existing options must match. Once
+enabled, attempts to disable it or change bundle pins/generation/region are
+refused before changing state; restore the saved selection. For a failed
+enable, remove the new env lines before `recover` to restore the previous
+snapshot. Keep the original bundle for subsequent `up`/`upgrade`; status, down,
+rollback and recover use saved material. `up` recreates affected containers:
+expect a short session interruption. An image rollback preserves central edge;
+recover reverses an unfinished configuration transaction. A public configuration
+digest labels all four consumers, so Docker Compose also recreates them when
+the contents of their bind-mounted TOML change on enable or DNS refresh.
+
+Health is not proof of centre acceptance. Read only these public facts:
+
+* Push: select `updated_at_ms` and `ks_seq` from `central-push/state.json` in
+  federation's shared volume. A fresh timestamp proves an accepted push reply;
+  a positive sequence indicates a received keyset. Never print `ks` or the file.
+* Directory: authenticated `POST /admin/federation/directory`, selecting only
+  `enabled`, `seq`, `usable`, `expires_at`; `usable=true` proves a current verified
+  snapshot. `node directory snapshot adopted` is the corresponding info log.
+* Report: the centre operator confirms an accepted hello for this node. There
+  is currently no node-side success log, status field or admin endpoint for it.
+
+Failure log names are `node report: centre unreachable`, `push centre unreachable`,
+`node directory: centre unreachable`; admission messages include `node report:
+key not admitted; reports paused with back-off`, `push sync rejected; stopped`,
+and `node directory: centre rejected the poll`. Inspect event names without
+printing peer payloads, signing keys, tokens or complete state files.
+`push_keyset_verify` is saved for clients/operators; the node relays the signed
+push keyset and does not verify it. Directory verify keys feed the federation's
+`node_directory.verify`, with sanction mode `refuse`.
+
+### Optional TURN call relay
+
+For calls across NATs, prepare coturn configuration and TLS files using
+[the TURN deployment instructions](turn/README.md), then add to the operator env file:
+
+```sh
+RAMFLUX_DEMO_TURN_ENABLED=1
+. /etc/ramflux/turn/public.env
+RAMFLUX_TURN_CERT_DIR=/etc/ramflux/turn-tls
+```
+
+Run the normal `up`, `status`, `upgrade`, `rollback`, `recover` and `down` commands.
+The tool includes `compose.turn.yml` in the applied project and snapshots, checks
+coturn is running, and retains TURN control on gateway/signaling during upgrades.
+Missing prepared config or TLS files refuse startup; preparation and certificate
+renewal remain operator tasks. Open UDP/TCP 3478, TCP 5349 and UDP 49160-49259.
+The option defaults off and does not change the advertised `DEMO_TURN_PORT` field.
+
 ### Optional voice UDP overlay
 
 Set `RAMFLUX_DEMO_VOICE_UDP_PORT=59449` in the operator env file, or append

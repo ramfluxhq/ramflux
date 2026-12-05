@@ -6,7 +6,7 @@
 //! externally fenced authority generation, as required by grant registration.
 use super::{AttachmentReplayError as Error, AttachmentReplayProof};
 use crate::relay::attachment::{AttachmentLedgerError, store};
-use ramflux_protocol::large_attachment::QualifiedOwner;
+use ramflux_protocol::large_attachment::{AttachmentAudience, QualifiedOwner};
 use redb::{ReadableTable, ReadableTableMetadata, TableDefinition, WriteTransaction};
 pub(super) const NONCES: TableDefinition<&[u8], u64> =
     TableDefinition::new("native_attachment_consumed_proofs_v1");
@@ -179,6 +179,42 @@ pub(super) fn consume(
     now: u64,
     limits: Limits,
 ) -> Result<(), Error> {
+    consume_principal(tx, principal(source, requester), proof, now, limits)
+}
+
+pub(super) fn consume_audience(
+    tx: &WriteTransaction,
+    source: &str,
+    audience: &AttachmentAudience,
+    proof: &AttachmentReplayProof,
+    now: u64,
+    limits: Limits,
+) -> Result<(), Error> {
+    let owner = match audience {
+        AttachmentAudience::Device(device) => principal(source, device),
+        AttachmentAudience::OpaqueKey(_) => {
+            let mut owner = [0; 64];
+            let mut source_hash = blake3::Hasher::new();
+            source_hash.update(b"ramflux.attachment.replay.source.v1");
+            source_hash.update(source.as_bytes());
+            let (source_part, requester_part) =
+                owner.split_at_mut_checked(32).ok_or(Error::Invalid)?;
+            source_part.copy_from_slice(source_hash.finalize().as_bytes());
+            requester_part
+                .copy_from_slice(&audience.requester_digest().map_err(|_| Error::Invalid)?);
+            owner
+        }
+    };
+    consume_principal(tx, owner, proof, now, limits)
+}
+
+fn consume_principal(
+    tx: &WriteTransaction,
+    owner: [u8; 64],
+    proof: &AttachmentReplayProof,
+    now: u64,
+    limits: Limits,
+) -> Result<(), Error> {
     if proof.expires_at <= proof.issued_at
         || proof.expires_at - proof.issued_at > 30
         || proof.expires_at.checked_add(5).is_none()
@@ -193,7 +229,6 @@ pub(super) fn consume(
         return Err(Error::Expired);
     }
     gc(tx, now, 64)?;
-    let owner = principal(source, requester);
     let mut key = owner.to_vec();
     key.extend(proof.nonce);
     let mut rows = tx.open_table(NONCES).map_err(store)?;

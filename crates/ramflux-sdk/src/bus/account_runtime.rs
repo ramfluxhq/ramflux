@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as RoutingMutex};
 
 mod background;
+pub(crate) mod branch_lease;
 mod command_phase;
 mod commands;
 mod initial_receive;
@@ -23,6 +24,7 @@ mod agent_calls;
 mod agent_contacts;
 pub(crate) mod attachment_sends;
 mod connection;
+mod open_cost_calls;
 mod pairing_calls;
 mod pairing_data;
 mod pairing_own_sync;
@@ -86,12 +88,13 @@ struct AccountRuntime {
     events: mpsc::Sender<EventBatch>,
     shutdown: watch::Receiver<bool>,
     courier: Option<super::task_courier::TaskCourier>,
+    groups: Option<crate::mls::group::Background>,
     networking_expiry_pending: Option<i64>,
     networking_expiry_warned: bool,
     networking_observation_warned: bool,
     transfers: uploads::Transfers,
-    connection_sender: mpsc::Sender<super::connection_manager::AccountWork>,
-    head_completion_sender: mpsc::Sender<super::connection_manager::AccountWork>,
+    connection_sender: crate::bus::connection_manager::WorkSender,
+    head_completion_sender: crate::bus::connection_manager::WorkSender,
     connection_work: mpsc::Receiver<super::connection_manager::AccountWork>,
     /// Demanded head-refresh Apply. The runtime retains the sender.
     head_rx: mpsc::Receiver<super::connection_manager::AccountWork>,
@@ -107,6 +110,7 @@ struct AccountRuntime {
     attachment_sends: attachment_sends::AttachmentSends,
     pairing: pairing_calls::Calls,
     username: username_calls::Calls,
+    open_cost: open_cost_calls::Calls,
     #[cfg(test)]
     receive_gate_hook: Option<ReceiveGateHook>,
     #[cfg(test)]
@@ -168,8 +172,10 @@ pub(super) async fn run_async(bootstrap: Bootstrap) -> Result<(), SdkError> {
         attended_accounts: BTreeSet::new(),
         subscribers: BTreeMap::new(),
     };
-    let (connection_sender, connection_work) = mpsc::channel(CONNECTION_WORK_QUEUE);
-    let (head_completion_sender, head_rx) = mpsc::channel(HEAD_COMPLETION_QUEUE);
+    let (connection_sender, connection_work) =
+        crate::bus::connection_manager::WorkSender::channel(CONNECTION_WORK_QUEUE);
+    let (head_completion_sender, head_rx) =
+        crate::bus::connection_manager::WorkSender::channel(HEAD_COMPLETION_QUEUE);
     let mut account = AccountRuntime {
         timeouts,
         id: account_id,
@@ -182,6 +188,7 @@ pub(super) async fn run_async(bootstrap: Bootstrap) -> Result<(), SdkError> {
         events,
         shutdown,
         courier: None,
+        groups: None,
         networking_expiry_pending: None,
         networking_expiry_warned: false,
         networking_observation_warned: false,
@@ -199,6 +206,7 @@ pub(super) async fn run_async(bootstrap: Bootstrap) -> Result<(), SdkError> {
         attachment_sends: attachment_sends::AttachmentSends::default(),
         pairing: pairing_calls::Calls::default(),
         username: username_calls::Calls::default(),
+        open_cost: open_cost_calls::Calls::default(),
         #[cfg(test)]
         receive_gate_hook: None,
         #[cfg(test)]
@@ -215,15 +223,22 @@ type WriterBudget = ();
 
 impl AccountRuntime {
     async fn close_actor(&mut self) -> Result<(), SdkError> {
+        crate::client::surface::card_session::drop_account(&self.id, "actor_stop");
         if let Some(state) = self.state.accounts.get(&self.id) {
-            state.client.stop_in_process_media(ramflux_media::authorization::GateReason::Terminal);
+            state
+                .client
+                .stop_in_process_media(crate::client::call::media_gate::GateReason::Terminal);
         }
         self.username.stop().await;
+        self.open_cost.stop().await;
         self.pairing.stop().await;
         self.ledger = None;
         self.transfers.stop().await;
         if let Some(state) = self.state.accounts.get(&self.id) {
             let _ = state.client.recover_received_attachment_fetches();
+        }
+        if let Some(groups) = self.groups.take() {
+            groups.stop().await;
         }
         self.stop_courier().await;
         self.stop_connection().await;
@@ -512,14 +527,26 @@ impl AccountRuntime {
     async fn prepare_receive_turn(
         &mut self,
     ) -> Result<(Option<tokio::time::Instant>, Option<tokio::time::Instant>), SdkError> {
+        let _work = crate::client::call::signal_trace::Work::start("prepare_receive_turn", None);
         if let Some(account) = self.state.accounts.get(&self.id) {
+            let _work =
+                crate::client::call::signal_trace::Work::start("prepare_media_reconcile", None);
             super::media::reconcile(account);
         }
-        self.refresh_transient_host().await;
+        {
+            let _work =
+                crate::client::call::signal_trace::Work::start("prepare_transient_host", None);
+            self.refresh_transient_host().await;
+        }
         self.publish_transient_updates();
+        self.publish_cleared_updates();
         let transient = self.transient_deadline();
         let username = self.username.deadline();
-        Box::pin(self.refresh_pairing_reader_generation()).await?;
+        {
+            let _work =
+                crate::client::call::signal_trace::Work::start("prepare_pairing_readers", None);
+            Box::pin(self.refresh_pairing_reader_generation()).await?;
+        }
         Ok((transient, username))
     }
 
@@ -581,10 +608,25 @@ impl AccountRuntime {
         }
         let account = self.state.accounts.get(&self.id);
         self.attachment_sends
-            .drain(&self.id, account, None, attachment_sends::shutdown_draining)
-            .await;
+            .drain(
+                &self.id,
+                account,
+                attachment_sends::DrainScope::Join,
+                attachment_sends::shutdown_draining,
+            )
+            .await?;
+        self.attachment_sends.abandon(attachment_sends::shutdown_draining);
         command_park::cancel(&self.id, || SdkError::NetworkingPending)?;
         Ok(())
+    }
+
+    async fn prepare_poll(&mut self, next: &mut tokio::time::Instant) -> Result<bool, SdkError> {
+        self.reap_transfer_jobs();
+        if self.release_ready_holds().await? {
+            return Ok(true);
+        }
+        self.bound_native_receive_deadline(next);
+        Ok(false)
     }
 
     async fn poll_turn(
@@ -595,8 +637,11 @@ impl AccountRuntime {
         transient_deadline: Option<tokio::time::Instant>,
         username_deadline: Option<tokio::time::Instant>,
     ) -> Result<bool, SdkError> {
-        self.reap_transfer_jobs();
+        if self.prepare_poll(next).await? {
+            return Ok(true);
+        }
         let pairing = crate::custody::pairing::work_signal(&self.state.config.data_root, &self.id);
+        let open_cost_deadline = self.open_cost.deadline();
         let command = tokio::select! {
             biased;
             _ = self.shutdown.changed() => return Ok(true),
@@ -607,7 +652,7 @@ impl AccountRuntime {
             },
             () = std::future::ready(()), if head_demand::demand_active() && !self.head_rx.is_empty() => {
                 if let Ok(work) = self.head_rx.try_recv() {
-                    *checkpoints += 1;
+                    *checkpoints = checkpoints.saturating_add(1);
                     return Box::pin(self.drive_connection_work(work, checkpoints)).await;
                 }
                 return Ok(false);
@@ -623,9 +668,9 @@ impl AccountRuntime {
                 tokio::task::yield_now().await;
                 return Ok(false);
             },
-            checkpoint=self.transfers.receive.recv()=>{*checkpoints += 1;if let Some(checkpoint)=checkpoint {self.apply_transfer_checkpoint(checkpoint);}return Ok(false);},
+            checkpoint=self.transfers.receive.recv()=>{*checkpoints = checkpoints.saturating_add(1);if let Some(checkpoint)=checkpoint {self.apply_transfer_checkpoint(checkpoint);}return Ok(false);},
             work = recv(&mut self.deferred, &mut self.head_rx, &mut self.connection_work) => {
-                *checkpoints += 1;
+                *checkpoints = checkpoints.saturating_add(1);
                 if let Some(work)=work {
                     return Box::pin(self.drive_connection_work(work, checkpoints)).await;
                 }
@@ -641,6 +686,16 @@ impl AccountRuntime {
                     None => std::future::pending().await,
                 }
             } => { self.publish_transient_updates(); return Ok(false); },
+            completion = self.open_cost.receive() => {
+                if let Some(completion) = completion { Box::pin(self.finish_open_cost(completion)).await; }
+                return Ok(false);
+            },
+            () = async {
+                match open_cost_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            } => { Box::pin(self.start_open_cost()).await; return Ok(false); },
             completion = self.username.receive() => {
                 if let Some(completion) = completion && Box::pin(self.finish_username(completion)).await? { return Ok(true); }
                 return Ok(false);
@@ -723,25 +778,62 @@ impl AccountRuntime {
     }
 
     async fn sync(&mut self) -> Result<bool, SdkError> {
+        let prx_activity = {
+            let _work =
+                crate::client::call::signal_trace::Work::start("maintenance_prx_erase", None);
+            match self.state.accounts.get(&self.id) {
+                Some(account) => crate::prx_owner::resume_history_erases(
+                    self.state.config.prx_client().as_deref(),
+                    &account.client,
+                    &self.state.config.data_root,
+                )
+                .await
+                .unwrap_or(false),
+                None => false,
+            }
+        };
+        let lease_activity = {
+            let _work =
+                crate::client::call::signal_trace::Work::start("maintenance_branch_lease", None);
+            Box::pin(self.maintain_branch_lease()).await?
+        };
         let deadline = tokio::time::Instant::now() + self.timeouts.sync;
         tokio::time::timeout_at(deadline, self.sync_pass())
             .await
             .map_err(|_| SdkError::LocalBus("background sync deadline exceeded".into()))?
+            .map(|active| active || lease_activity || prx_activity)
     }
 
     async fn sync_pass(&mut self) -> Result<bool, SdkError> {
+        let _work = crate::client::call::signal_trace::Work::start("sync_pass", None);
         self.refresh_networking_expiry().await;
         self.service_waiting_commands().await?;
-        self.maintain_pairing_own_sync().await;
+        {
+            let _work = crate::client::call::signal_trace::Work::start("maintenance_pairing", None);
+            self.maintain_pairing_own_sync().await;
+        }
         self.service_waiting_commands().await?;
         self.maintain_agent_record_broadcast();
-        self.maintain_agent_owner_contact().await;
+        {
+            let _work =
+                crate::client::call::signal_trace::Work::start("maintenance_agent_contact", None);
+            self.maintain_agent_owner_contact().await;
+        }
         self.service_waiting_commands().await?;
-        let activity = self.record_local_maintenance().await?;
+        let activity = {
+            let _work = crate::client::call::signal_trace::Work::start("maintenance_local", None);
+            self.record_local_maintenance().await?
+        };
         if let Some(account) = self.state.accounts.get(&self.id)
             && let Ok(pin) = crate::attachment_send::authority(&account.client)
         {
-            crate::attachment_send::hooks::sweep(account, &pin).await;
+            {
+                let _work = crate::client::call::signal_trace::Work::start(
+                    "maintenance_attachment_sweep",
+                    None,
+                );
+                crate::attachment_send::hooks::sweep(account, &pin).await;
+            }
         }
         // The local pass may have adopted the new primary. A rebind staged before that
         // adoption stays unqueued; this tick sends it, and later ticks retry until it is.

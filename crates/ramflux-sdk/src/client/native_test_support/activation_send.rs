@@ -47,7 +47,9 @@ pub(crate) mod tests {
         let id = fixture.client.account_db()?.local_account_id.clone();
         crate::custody::tests::mark_live(&fixture.root.0, &id, now)?;
         let account = crate::custody::load_account(&fixture.root.0, &id, now)?;
-        let now = now.max(account.record().body.issued_at + 1);
+        // Native revisions and declaration sequences order endorsements. Advancing wall
+        // time here makes the fixture advertise a capability that is not usable yet.
+        let now = now.max(account.record().body.issued_at);
         let primary = primary_vault.primary_for_public_key(
             &account.record().body.master_certificate.body.self_signing_public_key,
         )?;
@@ -63,20 +65,38 @@ pub(crate) mod tests {
             .ok_or("layer publication certificate")?
             .body
             .expires_at;
-        let publication = account
-            .candidate_message_layer_publication(
-                &fixture.root.0,
-                &branch,
-                &primary,
-                ramflux_protocol::message::registry::COMPILED_LAYER,
-                crate::custody::DeclarationValidity {
-                    issued_at: now,
-                    expires_at: certificate_expiry.min(now + 600),
-                },
-            )
-            .map_err(|error| format!("layer declaration candidate: {error:?}"))?;
+        let device = account
+            .record()
+            .body
+            .devices
+            .iter()
+            .find(|row| row.device_id == fixture.config.device_id)
+            .ok_or("layer device")?;
+        let sequence = device
+            .message_layer
+            .as_ref()
+            .map_or(0, |layer| layer.declaration.declaration_sequence)
+            .checked_add(1)
+            .ok_or("layer sequence exhausted")?;
+        let signed = crate::custody::sign_layer_declaration(
+            &branch.signing,
+            ramflux_protocol::custody::DeviceRef {
+                account_anchor: account.record().body.account_anchor.clone(),
+                device_id: device.device_id.clone(),
+                device_epoch: device.device_epoch,
+            },
+            ramflux_protocol::message::registry::COMPILED_LAYER,
+            sequence,
+            now,
+            certificate_expiry.min(now + 600),
+        )?;
         let mut native = (**fixture.manifest.custody.as_ref().ok_or("native manifest")?).clone();
-        native.publication = publication;
+        native.publication.record = primary.endorse_device_layer(
+            account.verified(),
+            &fixture.config.device_id,
+            signed,
+            now,
+        )?;
         for device in &mut native.devices {
             device.message_layer = native
                 .publication
@@ -173,7 +193,7 @@ pub(crate) mod tests {
         let mut unsupported = message(&source, &target, "unsupported-media")?;
         assert!(
             matches!(
-                source.client.prepare_authored_message(&mut unsupported, None, &content),
+                source.client.prepare_authored_message(&mut unsupported, &content),
                 Err(SdkError::LocalBusRefused { code, .. }) if code == "PeerUpgradeRequired"
             ),
             "r4 media requires an endorsed layer-4 peer before allocating identity"
@@ -182,6 +202,7 @@ pub(crate) mod tests {
         publish_layer_four(&mut target).await?;
         source.client.persist_observed_identity_directory_now(&target.manifest)?;
         target.client.persist_observed_identity_directory_now(&source.manifest)?;
+        super::super::mls::ensure_dm(&source.client, &target.client, 0)?;
         Ok((source, target, content))
     }
 
@@ -202,8 +223,11 @@ pub(crate) mod tests {
                     &content.media,
                 )
                 .await?;
-            let opened = target.client.open_routed(&first, &target.config.device_id)?;
-            let (identity, exact) = RamfluxClient::decode_generated_inner(&opened.body)?;
+            let (_, preview) = target
+                .client
+                .preview_inbound_route(&first, &target.config.device_id)?
+                .ok_or("test: first media receive preview missing")?;
+            let (identity, exact) = RamfluxClient::decode_generated_inner(&preview)?;
             let Some(g::content::Value::Message(actual)) = exact.value else {
                 return Err("test: high-level send lost generated Message".into());
             };
@@ -268,7 +292,7 @@ pub(crate) mod tests {
         super::super::watchdog::within(async {
             let (mut source, mut target, content) = Box::pin(media_pair()).await?;
             let mut first = message(&source, &target, "operation-1")?;
-            let exact = source.client.prepare_authored_message(&mut first, None, &content)?;
+            let exact = source.client.prepare_authored_message(&mut first, &content)?;
             let (original, decoded) = RamfluxClient::decode_generated_inner(&exact.exact)?;
             assert_eq!(
                 decoded.value,
@@ -295,6 +319,7 @@ pub(crate) mod tests {
                         .map_err(|e| crate::SdkError::LocalBus(e.to_string()))?,
                 )?;
                 crate::dm::gateway_generated_envelope_from_sealed(
+                    &source.client,
                     &crate::bus::connection_manager::SessionMetadata::sealing_config_for(
                         &source.config,
                     )?,
@@ -341,14 +366,13 @@ pub(crate) mod tests {
                     .client
                     .prepare_authored_message(
                         &mut conflict,
-                        None,
                         &g::Message { text: "conflicting payload".into(), ..Default::default() }
                     )
                     .is_err(),
                 "operation token cannot bind two payloads"
             );
             let mut next = message(&source, &target, "operation-2")?;
-            let next = source.client.prepare_authored_message(&mut next, None, &content)?;
+            let next = source.client.prepare_authored_message(&mut next, &content)?;
             let next = RamfluxClient::decode_generated_inner(&next.exact)?.0;
             assert_eq!(
                 next.device_sequence,
@@ -356,147 +380,6 @@ pub(crate) mod tests {
                 "retry and conflict must not consume identity sequence"
             );
             assert_authored_retirement(&source, &target, &first, &content)?;
-            Ok::<_, Box<dyn std::error::Error>>(())
-        })
-        .await?
-    }
-
-    async fn media_group() -> TestResult<(Fixture, Fixture, g::Message)> {
-        let (source, mut target, content) = Box::pin(media_pair()).await?;
-        let primary = source
-            .client
-            .born_v3_account
-            .as_ref()
-            .ok_or("group account")?
-            .group_primary(source.vault.as_ref())?;
-        source.client.shared_group_create_with_primary(
-            "activation-media-group",
-            "activation-media-thread",
-            None,
-            &source.config.target_delivery_id,
-            Some(&primary),
-        )?;
-        let state = source.client.shared_group_change_with_primary(
-            "activation-media-group",
-            &source.config.target_delivery_id,
-            ramflux_protocol::GroupStateChange::Add {
-                member: target
-                    .client
-                    .owned_group_actor(&target.config.target_delivery_id)?
-                    .identity,
-                role: ramflux_protocol::SharedGroupRole::Member,
-            },
-            Some(&primary),
-        )?;
-        target.client.accept_shared_group_state(&state, &target.config.target_delivery_id)?;
-        let snapshot = source
-            .client
-            .shared_group_packet_for_recipient(&state, &target.client.owned_device_identity()?)?;
-        assert_eq!(
-            g::Inner::decode(snapshot.as_slice())?.layer,
-            g::registry::PROFILE_FLOOR,
-            "ordinary native snapshots must not demand the r4 media layer"
-        );
-        // Snapshot admission refreshes issuer authority through the real directory adapter.
-        let directory = super::super::directory::Directory::new(vec![
-            source.manifest.clone(),
-            target.manifest.clone(),
-        ])
-        .await?;
-        directory.configure(&mut target);
-        target
-            .receive(source.seal_inner_to(&target, &snapshot)?, 1)
-            .await
-            .map_err(|error| format!("native group snapshot receive: {error}"))?;
-        assert!(directory.requests() > 0, "snapshot admission must fetch genuine issuer authority");
-        Ok((source, target, content))
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn group_media_uses_one_r4_revision_through_native_group_and_pair_crypto() -> TestResult {
-        super::super::watchdog::within(async {
-            let (source, mut target, content) = Box::pin(media_group()).await?;
-            let control_keys = source.client.account_db()?.actor_state_key_page("routed/sealed-send/", 16)?;
-            let mut first = message(&source, &target, "group-media-operation")?;
-            first.conversation_id = "activation-media-thread".into();
-            let original_request = first.clone();
-            let prepared = source.client.prepare_authored_message(
-                &mut first,
-                Some("activation-media-group"),
-                &content,
-            )?;
-            assert_ne!(prepared.exact, prepared.wire, "group crypto must wrap the exact Inner");
-            let wrapper = g::Inner::decode(prepared.wire.as_slice())?;
-            assert_eq!(wrapper.layer, 4, "r4 media cannot be sent at a lower layer");
-            let mut retry = original_request;
-            retry.envelope_id = "changed-group-retry-header".into();
-            let retained = source.client.prepare_authored_message(
-                &mut retry,
-                Some("activation-media-group"),
-                &content,
-            )?;
-            assert_eq!(retained.exact, prepared.exact, "group retry must retain private revision");
-            assert_eq!(
-                retained.wire, prepared.wire,
-                "group retry must retain sender-key ciphertext"
-            );
-            assert_eq!(
-                retry.envelope_id, first.envelope_id,
-                "group transport header must be stable"
-            );
-            let envelope = source.client.account_db()?.write_transaction(|| {
-                let sealed = source.client.seal_generated_routed_prepared(
-                    &crate::bus::connection_manager::SessionMetadata::sealing_config_for(&source.config)?,
-                    &first,
-                    &prepared.wire,
-                    Route::group_message("activation-media-group"),
-                    source
-                        .material_for(&target)
-                        .map_err(|error| SdkError::LocalBus(error.to_string()))?,
-                )?;
-                crate::dm::gateway_generated_envelope_from_sealed(
-                    &crate::bus::connection_manager::SessionMetadata::sealing_config_for(&source.config)?,
-                    &mut first,
-                    sealed,
-                )
-            })?;
-            source.client.project_authored_message(&first, &prepared.exact, &prepared.wire)?;
-            target.receive(envelope.clone(), 2).await?;
-            target.receive(envelope, 2).await?;
-            assert_eq!(
-                target.client.account_db()?.message_content(&first.message_id)?,
-                Some(prepared.wire.clone()),
-                "native group receive must retain the exact authenticated sealed Inner"
-            );
-            let plaintext = g::Inner::decode(prepared.exact.as_slice())?.body;
-            assert_eq!(target.client.account_db()?.load_actor_state::<Vec<u8>>(
-                &format!("routed/group-content/{}", first.message_id))?, Some(plaintext),
-                "decrypted group content must preserve every r4 field and the exact private revision");
-            assert_eq!(
-                target.client.direct_chat_messages("activation-media-thread")?.len(),
-                1,
-                "group replay must not duplicate the media message"
-            );
-            source.client.delete_direct_message(
-                "activation-media-thread",
-                &first.message_id,
-                "local",
-                &ramflux_protocol::hash_base64url("ramflux.test.local-delete.v1", b"erase-group-media"),
-            )?;
-            assert_eq!(
-                source.client.account_db()?.actor_state_key_page("routed/sealed-send/", 16)?,
-                control_keys,
-                "group erasure must retire media ciphertext and retain unrelated snapshot control"
-            );
-            let mut erased = message(&source, &target, "group-media-operation")?;
-            erased.conversation_id = "activation-media-thread".into();
-            assert!(
-                source
-                    .client
-                    .prepare_authored_message(&mut erased, Some("activation-media-group"), &content)
-                    .is_err(),
-                "erased group operation cannot allocate a replacement revision"
-            );
             Ok::<_, Box<dyn std::error::Error>>(())
         })
         .await?
@@ -516,7 +399,7 @@ pub(crate) mod tests {
         )?;
         let mut erased = message(source, target, "operation-1")?;
         assert!(
-            source.client.prepare_authored_message(&mut erased, None, content).is_err(),
+            source.client.prepare_authored_message(&mut erased, content).is_err(),
             "erasure must retire prepared content without resurrection"
         );
         assert_eq!(
@@ -579,7 +462,7 @@ pub(crate) mod tests {
         let mut retry = message(source, target, "operation-1")?;
         retry.envelope_id = "caller-retried-with-a-different-transport-id".into();
         retry.created_at += 10;
-        let retained = source.client.prepare_authored_message(&mut retry, None, content)?;
+        let retained = source.client.prepare_authored_message(&mut retry, content)?;
         assert_eq!(
             retry.envelope_id, first.envelope_id,
             "an operation retry must retain its first transport identity"
@@ -594,6 +477,7 @@ pub(crate) mod tests {
             source.material_for(target)?,
         )?;
         let retransmitted = crate::dm::gateway_generated_envelope_from_sealed(
+            &source.client,
             &crate::bus::connection_manager::SessionMetadata::sealing_config_for(&source.config)?,
             &mut retry,
             sealed,
@@ -615,8 +499,8 @@ pub(crate) mod tests {
                 device_id: own.device_id().into(),
                 device_epoch: 1,
             },
-            encrypted_key: vec![7; 48],
-            format: 1,
+            encrypted_key: Vec::new(),
+            format: 2,
             grant_id: vec![6; 32],
             read_capability: b"capability".to_vec(),
         }];
@@ -630,7 +514,7 @@ pub(crate) mod tests {
             segment_digests: vec![[6; 32]],
             key_slots: slots.clone(),
             relay_origin: "https://relay.example".into(),
-            read_capability: Vec::new(),
+            read_capability: vec![7; 32],
             expires_at: 4_000_000_000,
             retention_class: "relay_retained.v1".into(),
         };
@@ -657,9 +541,10 @@ pub(crate) mod tests {
     ) -> TestResult<Vec<String>> {
         use crate::client::own_device_copy::{OwnMessageInput, OwnPayloadKind};
         let mut sibling = source.enroll_sibling("activation-history-one", "history-one").await?;
-        let _other = source.enroll_sibling("activation-history-other", "history-other").await?;
+        let other = source.enroll_sibling("activation-history-other", "history-other").await?;
         sibling.manifest = source.manifest.clone();
         sibling.client.persist_observed_identity_directory_now(&source.manifest)?;
+        super::super::mls::ensure_own_cohort(&source.client, &[&sibling.client, &other.client])?;
         let target = sibling.client.owned_device_identity()?;
         let audience = g::QualifiedDevice {
             account_anchor: target.root_commitment().into(),
@@ -697,7 +582,6 @@ pub(crate) mod tests {
                         id: intent["id"].as_str().ok_or("history id")?,
                         created_at: intent["created_at"].as_i64().ok_or("history time")?,
                         conversation: intent["conversation"].as_str().ok_or("history scope")?,
-                        group: None,
                         body: &bytes,
                     },
                     source.manifest.clone(),
@@ -762,11 +646,12 @@ pub(crate) mod tests {
             let mut target = Fixture::new("task-activation-target").await?;
             source.accept_peer(&target)?;
             target.accept_peer(&source)?;
+            super::super::mls::ensure_dm(&source.client, &target.client, 0)?;
             let mut outgoing = message(&source, &target, "task-start-operation")?;
             let content = task_content(&source, &target, &outgoing.conversation_id)?;
-            let prepared = source.client.prepare_authored_content(&mut outgoing, None, &content)?;
+            let prepared = source.client.prepare_authored_content(&mut outgoing, &content)?;
             let mut retry = message(&source, &target, "task-start-operation")?;
-            let retained = source.client.prepare_authored_content(&mut retry, None, &content)?;
+            let retained = source.client.prepare_authored_content(&mut retry, &content)?;
             assert_eq!(prepared.exact, retained.exact, "Task retry must retain its canonical revision");
             assert_eq!(outgoing.message_id, retry.message_id, "Task retry must retain its event identity");
             source.client.project_authored_message(&outgoing, &prepared.exact, &[])?;
@@ -783,7 +668,7 @@ pub(crate) mod tests {
                 let sealed = source.client.seal_generated_routed_prepared(&crate::bus::connection_manager::SessionMetadata::sealing_config_for(&source.config)?, &outgoing,
                     &prepared.wire, Route::direct(), source.material_for(&target)
                         .map_err(|error| SdkError::LocalBus(error.to_string()))?)?;
-                crate::dm::gateway_generated_envelope_from_sealed(&crate::bus::connection_manager::SessionMetadata::sealing_config_for(&source.config)?, &mut outgoing, sealed)
+                crate::dm::gateway_generated_envelope_from_sealed(&source.client, &crate::bus::connection_manager::SessionMetadata::sealing_config_for(&source.config)?, &mut outgoing, sealed)
             })?;
             target.receive(envelope.clone(), 1).await?;
             target.receive(envelope, 1).await?;
@@ -886,13 +771,14 @@ pub(crate) mod tests {
             for (local, remote) in [(&source, &target), (&target, &source)] {
                 local.accept_peer(remote)?;
             }
+            super::super::mls::ensure_dm(&source.client, &target.client, 0)?;
             let mut outgoing = message(&source, &target, "surface-create-operation")?;
             let (carrier, content) = surface_content(&source, &outgoing)
                 .map_err(|error| format!("surface source: {error}"))?;
             source.client.validate_user_authored_content(&content, &outgoing.conversation_id)?;
             let prepared = source
                 .client
-                .prepare_authored_content(&mut outgoing, None, &content)
+                .prepare_authored_content(&mut outgoing, &content)
                 .map_err(|error| format!("surface authored preparation: {error:?}"))?;
             source
                 .client
@@ -918,6 +804,7 @@ pub(crate) mod tests {
                         .map_err(|error| SdkError::LocalBus(error.to_string()))?,
                 )?;
                 crate::dm::gateway_generated_envelope_from_sealed(
+                    &source.client,
                     &crate::bus::connection_manager::SessionMetadata::sealing_config_for(
                         &source.config,
                     )?,

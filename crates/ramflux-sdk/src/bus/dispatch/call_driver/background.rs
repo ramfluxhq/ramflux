@@ -3,22 +3,19 @@
 
 //! Independent call signaling and lease exchanges with whole-call snapshot fences.
 
-use super::{invalid, recover, scope};
+use super::{invalid, recover};
 use crate::bus::dispatch::task_transport::{self, DirectTargetInput, Target};
 use crate::bus::{
     connection_manager::SessionContext,
     couriers::{federation, writer::Writer},
 };
-use crate::client::identity_authority::HeadUse;
 use crate::client::{
     call::{self, state::LiveCall},
     identity_authority::NativeOperation,
     routed::{SendMaterial, SendMaterialRequest},
 };
 use crate::prelude::*;
-use ramflux_protocol::{
-    VoiceCallFailureReason, VoiceLeaseConsent, VoiceLeaseRequest, VoiceLeaseResponse,
-};
+use ramflux_protocol::VoiceCallFailureReason;
 
 /// Typed refusal from `GatewaySessionEngine` when the established session carries no call
 /// resolution generation (the node has no call authority configured).
@@ -36,12 +33,7 @@ struct Prepared {
     plan: Plan,
     input: Result<DirectTargetInput, SdkError>,
 }
-struct Lease {
-    plan: Plan,
-    next: LiveCall,
-    request: VoiceLeaseRequest,
-    consent: Option<VoiceLeaseConsent>,
-}
+
 struct Control {
     plan: Plan,
     target: Target,
@@ -69,6 +61,7 @@ struct ControlOutcome {
 }
 
 pub(crate) async fn pass(context: SessionContext, writer: Writer) -> Result<bool, SdkError> {
+    let writer = writer.traced_call();
     let ids = writer
         .apply(|account| {
             recover(account)?;
@@ -82,43 +75,45 @@ pub(crate) async fn pass(context: SessionContext, writer: Writer) -> Result<bool
         writer.apply(move |account| promote_requested_answer(account, &promote_id)).await?;
         let owned_id = id.clone();
         let prepared = writer.apply(move |account| prepare(account, &owned_id)).await?;
-        let Some(prepared) = prepared else { continue };
-        let lease_due = !prepared.plan.original.media_lost()
-            && !prepared.plan.original.media_held
-            && prepared.plan.original.next_lease_refresh <= now_unix_timestamp()
-            && matches!(prepared.plan.original.row.state.as_str(), "connecting" | "active");
-        let manifest = if lease_due {
-            match prepared.input {
-                Ok(input) => {
-                    federation::manifest_for_route(
-                        &context,
-                        &writer,
-                        &prepared.plan.config,
-                        &input.root,
-                        input.federation.as_ref(),
-                    )
-                    .await
-                }
-                Err(error) => Err(error),
-            }
-        } else {
-            Err(SdkError::NetworkingPending)
-        };
-        let result =
-            writer.apply(move |account| prepare_lease(account, prepared.plan, manifest)).await;
-        match result {
-            Ok(Some(lease)) => {
-                exchange_lease(&context, &writer, lease).await?;
-                active = true;
-            }
-            Ok(None) => {}
+        if prepared.is_none() {
+            continue;
+        }
+        let voice_id = id.clone();
+        let work = writer
+            .apply(move |account| {
+                crate::client::call::voice_link::apply_bumps(&mut account.client);
+                crate::client::call::voice_link::prepare(account, &voice_id)
+            })
+            .await?;
+        let config = match ice_config(&context, &writer, &work).await {
+            Ok(config) => config,
             Err(error) => {
-                tracing::debug!(%error,"call relay lease deferred");
+                tracing::debug!(%error, "voice ice deferred");
+                let voice_id = id.clone();
+                let _ = writer.apply(move |account| refuse_ice(account, &voice_id, &work)).await;
+                continue;
+            }
+        };
+        let hub = writer.apply(|account| Ok(std::sync::Arc::clone(&account.client.voice))).await?;
+        match crate::client::call::voice_link::run(&hub, &id, work, &config).await {
+            Ok(done) => {
+                let voice_id = id.clone();
+                let result = writer
+                    .apply(move |account| {
+                        crate::client::call::voice_link::commit(account, &voice_id, done)
+                    })
+                    .await;
+                if let Err(error) = result {
+                    tracing::debug!(call_id = %id, %error, "voice completion deferred");
+                }
+            }
+            Err(error) => {
+                tracing::debug!(%error, "voice transport deferred");
             }
         }
         // Completion of the delivery attempt, including failure, always precedes release.
         let sent = Box::pin(send_controls(&context, &writer, &id)).await;
-        release(&context, &writer, &id).await?;
+        release(&context, &writer, &id);
         if let Err(error) = sent {
             tracing::debug!(%error,"call control delivery deferred");
         } else {
@@ -137,6 +132,51 @@ pub(crate) async fn pass(context: SessionContext, writer: Writer) -> Result<bool
         .await?;
     Ok(active)
 }
+fn refuse_ice(
+    account: &mut LocalBusAccountState,
+    id: &str,
+    work: &crate::client::call::voice_link::Work,
+) -> Result<(), SdkError> {
+    if let Err(error) = crate::client::call::voice_link::validate_work(&account.client, id, work) {
+        tracing::debug!(%error, "voice ICE failure publication refused");
+        return Ok(());
+    }
+    let Some(call) = account.client.voice_calls.get(id) else { return Ok(()) };
+    let mut next = call.clone();
+    next.relay_unavailable(VoiceCallFailureReason::RelayUnavailable, now_unix_timestamp())?;
+    install(account, next)
+}
+
+async fn ice_config(
+    context: &SessionContext,
+    writer: &Writer,
+    work: &crate::client::call::voice_link::Work,
+) -> Result<ramflux_webrtc::TransportConfig, SdkError> {
+    use crate::client::call::voice_link::{Work, config_of, direct_config, needs_ice};
+    if !needs_ice(work) {
+        return Ok(direct_config());
+    }
+    let restart = matches!(work, Work::Remote(_, _, _));
+    let facts = writer.apply(|account| crate::client::call::ice::ice_account(account)).await?;
+    let handle = writer.apply(|account| Ok(account.connection.clone())).await?;
+    tracing::info!(target: "rf_diag", kind = "voice_startup", stage = "ice_config_start");
+    let servers = crate::client::call::ice::ice_servers(context, &facts, restart).await;
+    tracing::info!(target: "rf_diag", kind = "voice_startup", stage = "ice_config_done");
+    match servers {
+        Ok(list) => {
+            let mut config = config_of(&list);
+            config.candidate_wake = handle.map(|handle| {
+                std::sync::Arc::new(move || handle.wake_courier("call-signaling"))
+                    as std::sync::Arc<dyn Fn() + Send + Sync>
+            });
+            Ok(config)
+        }
+        Err(crate::client::call::ice::IceServersError::RelayUnavailable) => {
+            Err(SdkError::LocalBus("relay_unavailable".into()))
+        }
+    }
+}
+
 fn prepare(account: &LocalBusAccountState, id: &str) -> Result<Option<Prepared>, SdkError> {
     let Some(call) = account.client.voice_calls.get(id) else { return Ok(None) };
     let thread = account
@@ -155,7 +195,7 @@ fn current(account: &LocalBusAccountState, plan: &Plan) -> Result<bool, SdkError
         .client
         .voice_calls
         .get(&plan.original.row.call_id)
-        .is_some_and(|live| live.same_signaling(&plan.original))
+        .is_some_and(|live| live.same_outbound_signaling(&plan.original))
         && account
             .client
             .account_db()?
@@ -198,132 +238,6 @@ fn install(account: &mut LocalBusAccountState, mut next: LiveCall) -> Result<(),
     crate::bus::media::reconcile(account);
     Ok(())
 }
-fn prepare_lease(
-    account: &mut LocalBusAccountState,
-    plan: Plan,
-    manifest: Result<crate::SdkDeviceManifestResponse, SdkError>,
-) -> Result<Option<Lease>, SdkError> {
-    if !current(account, &plan)? {
-        return Ok(None);
-    }
-    let mut next = plan.original.clone();
-    let now = now_unix_timestamp();
-    if next.media_lost()
-        || next.media_held
-        || next.next_lease_refresh > now
-        || !matches!(next.row.state.as_str(), "connecting" | "active")
-    {
-        return Ok(None);
-    }
-    let targets = match manifest.and_then(|manifest| {
-        account.client.persist_fetched_identity_directory(&manifest)?;
-        task_transport::direct_targets_from_manifest(account, &plan.thread, manifest)
-    }) {
-        Ok(targets) => targets,
-        Err(error @ (SdkError::Storage(_) | SdkError::Io(_))) => return Err(error),
-        Err(error)
-            if crate::error_policy::approval_retryable(&error)
-                && crate::error_policy::security_code(&error).is_none() =>
-        {
-            next.next_lease_refresh = now.saturating_add(5);
-            install(account, next)?;
-            return Ok(None);
-        }
-        Err(_) => {
-            next.fail(VoiceCallFailureReason::AuthorityUnavailable, now)?;
-            install(account, next)?;
-            return Ok(None);
-        }
-    };
-    let peer = if next.local == next.caller { &next.callee } else { &next.caller };
-    let record =
-        match account.client.call_device_identity(peer).and_then(|identity| {
-            account.client.trusted_device(HeadUse::NewAuthorization, &identity)
-        }) {
-            Ok(record) => record,
-            Err(error) if crate::error_policy::approval_retryable(&error) => return Err(error),
-            Err(_) => {
-                next.fail(VoiceCallFailureReason::AuthorityRefused, now)?;
-                install(account, next)?;
-                return Ok(None);
-            }
-        };
-    if !targets.iter().any(|target| target.device == peer.device_id)
-        || !record["signing_public_key"]
-            .as_str()
-            .is_some_and(|key| next.peer_key_matches(peer, key))
-    {
-        next.fail(VoiceCallFailureReason::AuthorityRefused, now)?;
-        install(account, next)?;
-        return Ok(None);
-    }
-    let (request, consent) = if next.local == next.callee {
-        let Some(offer) = next.lease_offer.clone() else { return Ok(None) };
-        if next
-            .allocation
-            .as_ref()
-            .is_some_and(|allocation| allocation.expires_at >= offer.expires_at)
-        {
-            next.next_lease_refresh = now.saturating_add(20);
-            install(account, next)?;
-            return Ok(None);
-        }
-        let mut consent = next.lease_consent.clone().unwrap_or(VoiceLeaseConsent {
-            scope: scope(&next),
-            lease_id: offer.lease_id,
-            expires_at: offer.hard_expires_at,
-            signature: String::new(),
-        });
-        if consent.signature.is_empty() {
-            consent.signature = ramflux_crypto::sign_canonical_bytes_with_device_branch(
-                &ramflux_protocol::voice_lease_consent_bytes(&consent)?,
-                account.client.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?,
-            );
-        }
-        (VoiceLeaseRequest::Accept { consent: Box::new(consent.clone()) }, Some(consent))
-    } else if next.row.state == "connecting" && next.receive_key.is_some() {
-        (VoiceLeaseRequest::Allocate { scope: scope(&next) }, None)
-    } else if next.row.state == "active" {
-        let Some(consent) = next.lease_consent.clone() else {
-            next.next_lease_refresh = now.saturating_add(2);
-            install(account, next)?;
-            return Ok(None);
-        };
-        (VoiceLeaseRequest::Renew { consent: Box::new(consent) }, None)
-    } else {
-        return Ok(None);
-    };
-    Ok(Some(Lease { plan, next, request, consent }))
-}
-async fn exchange_lease(
-    context: &SessionContext,
-    writer: &Writer,
-    lease: Lease,
-) -> Result<(), SdkError> {
-    let request = lease.request;
-    let result = context
-        .priority_call(
-            move |engine| Box::pin(async move { engine.voice_lease(request).await }),
-            context.call_deadline().saturating_duration_since(tokio::time::Instant::now()),
-        )
-        .await;
-    let refused = matches!(result, Ok(VoiceLeaseResponse::Refused { .. }));
-    let applied = writer
-        .apply(move |account| {
-            if !current(account, &lease.plan)? {
-                return Ok(false);
-            }
-            let now = now_unix_timestamp();
-            let mut next = lease.next;
-            super::lease_outcome::apply_result(&mut next, result, lease.consent, now)?;
-            install(account, next)?;
-            Ok(true)
-        })
-        .await?;
-
-    let _ = (applied, refused);
-    Ok(())
-}
 async fn send_controls(
     context: &SessionContext,
     writer: &Writer,
@@ -337,6 +251,7 @@ async fn send_controls(
     if plan.original.retry_at > now_unix_timestamp() {
         return Ok(false);
     }
+    let _timing = call::signal_trace::Wait::new("send_controls");
     let result = Box::pin(async {
         if plan.original.pending.is_empty() {
             return Ok((false, None, Vec::new()));
@@ -404,8 +319,12 @@ async fn deliver_control(
     input_root: &str,
     mut control: Control,
 ) -> Result<Delivered, SdkError> {
-    let request =
-        std::mem::replace(&mut control.request, SendMaterialRequest { root: None, prekey: None });
+    let _timing = call::signal_trace::Wait::new("deliver_control");
+    call::signal_trace::envelope("material_start", &control.message.envelope_id);
+    let request = std::mem::replace(
+        &mut control.request,
+        SendMaterialRequest { root: None, prekey: None, dm: None },
+    );
     let material = federation::material_for_route(
         context,
         &control.plan.config,
@@ -418,6 +337,7 @@ async fn deliver_control(
         },
     )
     .await?;
+    call::signal_trace::envelope("material_done", &control.message.envelope_id);
     let route = control.target.federation.clone();
     let extras = std::mem::replace(
         &mut control.extras,
@@ -493,6 +413,7 @@ fn note_control_result(
         next.last_control_error.clone_from(&outcome.error);
     }
     if outcome.success && outcome.sent {
+        note_startup_delivery(account, plan);
         // Receiving Ringing or Answer may advance the caller while this submit
         // completes. Keep that state and any controls queued after this batch.
         next.pending.retain(|control| !plan.original.pending.contains(control));
@@ -516,6 +437,27 @@ fn note_control_result(
     }
     next.queue_requested_answer(now)?;
     install(account, next)
+}
+
+fn note_startup_delivery(account: &LocalBusAccountState, plan: &Plan) {
+    use ramflux_webrtc::StartupStage;
+    let id = &plan.original.row.call_id;
+    for control in &plan.original.pending {
+        let stage = match &control.body {
+            ramflux_protocol::CallAction::Ice { .. } => Some(StartupStage::CandidateSent),
+            ramflux_protocol::CallAction::Sdp { .. } => Some(StartupStage::DescriptionSent),
+            ramflux_protocol::CallAction::Answer { .. } => {
+                tracing::info!(target: "rf_diag", kind = "voice_startup", stage = "answer_delivered", session_id = id.as_str());
+                None
+            }
+            _ => None,
+        };
+        if let Some(stage) = stage
+            && let Ok(transport) = account.client.voice.transport(id)
+        {
+            transport.note_startup(stage);
+        }
+    }
 }
 
 fn current_control_result(
@@ -623,6 +565,16 @@ fn apply_one_resolution(
         ramflux_protocol::CallResolutionState::Ended
             | ramflux_protocol::CallResolutionState::Cancelled
     ) {
+        // Each invited device has its own Start. Cancelling a losing sibling
+        // after AnsweredElsewhere must not end the selected device's call.
+        if next.local == next.caller && next.row.answered_at.is_some() && bound.peer != next.callee
+        {
+            next.hold_media_for(&bound.peer);
+            tracing::debug!(call_id = %next.row.call_id, action = ?resolved.action,
+                decision = ?resolved.decision.state,
+                "voice terminal resolution retained selected peer");
+            return Ok(());
+        }
         let reason = if next.row.answered_at.is_some() {
             "completed"
         } else if next.local == next.caller {
@@ -764,6 +716,7 @@ fn bind_pending_control(
         created_at: signed.intent_created_at.unwrap_or_else(now_unix_timestamp),
         ttl: crate::offline_retention::CALL_SIGNAL_TTL_SECS,
     };
+    call::signal_trace::control("writer_bound", &control, &message.envelope_id);
     let request = account.client.routed_send_material_request(&plan.config, &message)?;
     Ok(Control {
         plan: plan.clone(),
@@ -850,6 +803,7 @@ fn sign_control(
         call_ref: control.call_ref.clone(),
         call_terminal: call::resolution_terminal(control),
         target_node: None,
+        send_cost: None,
     };
     Ok(SignedControl { id, extras, bytes, intent_created_at })
 }
@@ -874,7 +828,6 @@ fn seal_control(
         g::Call::decode(control.bytes.as_slice()).map_err(|_| invalid("invalid typed Call"))?;
     let prepared = account.client.prepare_authored_content(
         &mut control.message,
-        None,
         &g::Content { value: Some(g::content::Value::Call(call)) },
     )?;
     let sealed = account.client.seal_routed_prepared(
@@ -884,44 +837,17 @@ fn seal_control(
         crate::client::routed::Route::control(),
         material,
     )?;
-    crate::dm::gateway_generated_envelope_from_sealed(
+    let envelope = crate::dm::gateway_generated_envelope_from_sealed(
+        &account.client,
         &control.plan.config,
         &mut control.message,
         sealed,
-    )
-    .map(Some)
+    )?;
+    call::signal_trace::envelope("sealed", &envelope.envelope_id);
+    Ok(Some(envelope))
 }
-async fn release(context: &SessionContext, writer: &Writer, id: &str) -> Result<(), SdkError> {
-    let owned_id = id.to_owned();
-    let Some(prepared) = writer.apply(move |account| prepare(account, &owned_id)).await? else {
-        return Ok(());
-    };
-    let plan = prepared.plan;
-    let now = now_unix_timestamp();
-    if plan.original.release_until <= now.unsigned_abs() || plan.original.next_lease_refresh > now {
-        return Ok(());
-    }
-    let request = VoiceLeaseRequest::Release { scope: scope(&plan.original) };
-    let result = context
-        .priority_call(
-            move |engine| Box::pin(async move { engine.voice_lease(request).await }),
-            context.call_deadline().saturating_duration_since(tokio::time::Instant::now()),
-        )
-        .await;
-    writer
-        .apply(move |account| {
-            if !current(account, &plan)? {
-                return Ok(());
-            }
-            let mut next = plan.original;
-            if result.is_ok() {
-                next.release_until = 0;
-            } else {
-                next.next_lease_refresh = now_unix_timestamp().saturating_add(5);
-            }
-            install(account, next)
-        })
-        .await
+fn release(_context: &SessionContext, _writer: &Writer, _id: &str) {
+    // Node relay allocation is removed in U3. This pass does not hold a lease.
 }
 
 #[cfg(test)]
@@ -932,16 +858,13 @@ mod tests {
     async fn transient_manifest_fetch_preserves_call_lease_and_contact_retry()
     -> Result<(), Box<dyn std::error::Error>> {
         let (root, mut state, id) =
-            crate::bus::dispatch::call::tests::fixture("call-directory-retry")?;
+            crate::bus::dispatch::call::tests::fixture("call-directory-retry").await?;
         let account = state.accounts.get_mut("alice").ok_or("account")?;
         account.client.account_db()?.persist_client_record(
             "conversation",
             "thread",
             &serde_json::json!({"id":"thread"}),
         )?;
-        let call = account.client.voice_calls.get_mut(&id).ok_or("call")?;
-        call.next_lease_refresh = 0;
-        let original = call.clone();
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         let address = listener.local_addr()?;
         drop(listener);
@@ -962,28 +885,8 @@ mod tests {
             crate::error_policy::approval_retryable(error),
             "shared manifest fetch must preserve transient classification: {error:?}"
         );
-        let thread = account
-            .client
-            .account_db()?
-            .client_record("conversation", "thread")?
-            .ok_or("thread")?;
-        assert!(
-            prepare_lease(
-                account,
-                Plan {
-                    original: original.clone(),
-                    thread,
-                    config: crate::bus::connection_manager::SessionMetadata::sealing_config_for(
-                        &config,
-                    )?,
-                },
-                outcome
-            )?
-            .is_none()
-        );
         let next = account.client.voice_calls.get(&id).ok_or("call")?;
         assert_eq!(next.row.state, "active", "directory outage must not end an active call");
-        assert!(next.next_lease_refresh >= now_unix_timestamp() + 4);
         let contact = crate::client::contact::fetch_verified_device_manifest(&config, "own-root")
             .await
             .err()

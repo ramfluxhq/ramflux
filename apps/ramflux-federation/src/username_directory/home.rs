@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Span Brain
 
 //! Ordinary home storage, autonomous reconciliation and authenticated local native dispatch.
-use super::{Result, client::CenterClient, directory, error, flag, refuse, warn_drop, wire};
+use super::{Result, client::CenterClient, directory, error, flag, refuse, wire};
 use crate::{FederationDiscoverySurface, RouterMeshClient};
 use ramflux_protocol::username_directory as w;
 use std::{
@@ -92,6 +92,7 @@ pub(crate) fn start(
         .build()?;
     ramflux_node_core::spawn_service_worker("username-home-coordinator", move |shutdown| {
         runtime.block_on(async move {
+            let projection = tokio::spawn(owner.clone().reconcile_open_accounts(shutdown.clone()));
             let renew = Arc::clone(&owner);
             let cancel = shutdown.clone();
             let heartbeat = tokio::spawn(async move {
@@ -100,6 +101,8 @@ pub(crate) fn start(
             if let Err(error) = owner.coordinator.clone().run(shutdown).await {
                 tracing::error!(%error, "username home reconciliation stopped");
             }
+            projection.abort();
+            let _ = projection.await;
             heartbeat.abort();
             let _ = heartbeat.await;
         });
@@ -132,7 +135,14 @@ pub(crate) fn local(
                 return Ok(w::NativeUsernameReply::Refused { failure: directory::failure(*code) });
             }
             tracing::warn!(%error, "username home operation unavailable");
-            warn_drop("centre_exchange", home.client.pin.url.as_str(), "exchange", &error);
+            // The peer here is the configured centre endpoint (public pin), not a client address.
+            tracing::warn!(
+                hop = "centre_exchange",
+                centre = %home.client.pin.url,
+                stage = "exchange",
+                %error,
+                "username connection dropped"
+            );
             Ok(w::NativeUsernameReply::Refused {
                 failure: directory::failure(w::DirectoryCode::DirectoryUnavailable),
             })
@@ -162,8 +172,10 @@ impl HomeService {
         self.directory.enrol(root)?;
         match call.request.action {
             action @ (w::NativeUsernameAction::ReplyAuthorize { .. }
+            | w::NativeUsernameAction::ReplyDelete { .. }
             | w::NativeUsernameAction::ReachGet
-            | w::NativeUsernameAction::ReachSet { .. }) => {
+            | w::NativeUsernameAction::ReachSet { .. }
+            | w::NativeUsernameAction::RelationshipReport { .. }) => {
                 self.execute_reach(root, &call.authority, &call.history, action)
             }
             w::NativeUsernameAction::Recover { operation, profile } => {

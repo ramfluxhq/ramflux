@@ -16,6 +16,11 @@ mod durable_ingress_registry;
 mod durable_mode;
 mod ephemeral;
 mod ephemeral_forward;
+mod group_direct;
+mod group_gate;
+mod group_gate_config;
+mod group_grants;
+mod group_watch;
 mod hub_index;
 #[cfg(all(test, feature = "itest-http"))]
 mod ijson_ingress_tests;
@@ -25,14 +30,17 @@ mod issued_probe;
 #[cfg(feature = "itest-http")]
 mod itest_http;
 mod mesh_delivery;
+mod mls_dm;
 mod notify_wake;
 mod object_issue;
 mod pre_auth;
 #[cfg(test)]
 mod pre_auth_transport_tests;
 mod principal_directory;
+mod push_central;
 mod push_queue;
 mod push_registration;
+mod push_test;
 mod quic_dispatch;
 #[cfg(test)]
 mod real_router_fixture;
@@ -51,6 +59,7 @@ mod session_response;
 mod state;
 mod submit_source;
 mod submit_target;
+mod turn_credentials;
 mod voice;
 #[cfg(test)]
 mod wake_acceptance;
@@ -91,6 +100,7 @@ fn run_service(service: &'static str) -> anyhow::Result<()> {
     }
     let shutdown = ramflux_node_core::ServiceShutdown::install(service)?;
     tracing_subscriber::fmt().with_target(false).init();
+    group_gate::configure(group_gate_config::Config::configured()?)?;
     if let Some(config) =
         ramflux_node_core::load_config_from_args_reporting(std::env::args().skip(1), service)?
     {
@@ -185,6 +195,7 @@ fn run_service(service: &'static str) -> anyhow::Result<()> {
     shutdown.wait_and_finalize(|| Ok(())).map_err(Into::into)
 }
 
+mod device_policy;
 mod device_set_limit;
 mod durable_work;
 mod startup_admission;

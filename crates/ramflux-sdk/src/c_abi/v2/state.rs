@@ -13,6 +13,22 @@ pub(super) const MAX_OPERATIONS: usize = 64;
 pub(super) const MAX_EVENTS: usize = 64;
 pub(super) const MAX_EVENT_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const MAX_FRAME_BYTES: usize = 1024 * 1024;
+/// Admits work. The client is not in a suspend drain.
+pub(super) const LIFECYCLE_ACTIVE: u8 = 0;
+/// Suspend has started and the actor may still be draining. A timed-out C ABI
+/// call stays here until the worker publishes `suspended` or `active`.
+pub(super) const LIFECYCLE_SUSPENDING: u8 = 1;
+/// Files are released, or a failed rollback left admission fenced.
+pub(super) const LIFECYCLE_SUSPENDED: u8 = 2;
+
+/// Same spellings the bus puts in a `ClientSuspended` refusal body.
+pub(super) fn lifecycle_name(phase: u8) -> &'static str {
+    match phase {
+        LIFECYCLE_SUSPENDING => "suspending",
+        LIFECYCLE_SUSPENDED => "suspended",
+        _ => "active",
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Operation {
@@ -37,6 +53,8 @@ pub(super) enum ResultSlot {
 
 #[derive(Default)]
 pub(super) struct OperationState {
+    /// Echoed in the completion as `trace_id` (C-8).
+    pub trace_id: Option<String>,
     pub admitted: bool,
     pub kind: OperationKind,
     pub cancelled: bool,
@@ -44,6 +62,8 @@ pub(super) struct OperationState {
     pub slot: ResultSlot,
     pub result: Option<Zeroizing<Vec<u8>>>,
     pub access: Option<crate::bus::app_lock_fence::Token>,
+    /// Client handle of a `call.media.open`; binds the PCM callbacks to it once.
+    pub media_client: Option<u64>,
 }
 
 pub(super) struct Event {
@@ -64,14 +84,20 @@ pub(super) struct Events {
 #[derive(Default)]
 pub(super) struct Shared {
     pub app_fences: std::sync::OnceLock<Arc<crate::bus::app_lock_fence::Fences>>,
-    pub controls: Mutex<VecDeque<Zeroizing<Vec<u8>>>>,
+    pub controls: Mutex<VecDeque<Event>>,
+    pub sessions: Mutex<super::session_events::Pending>,
     pub allow_secret_exports: std::sync::atomic::AtomicBool,
     pub allow_raw_messages: std::sync::atomic::AtomicBool,
     pub operations: Mutex<BTreeMap<u64, Arc<Operation>>>,
     pub events: Mutex<Events>,
     pub closed: std::sync::atomic::AtomicBool,
     pub suspended: std::sync::atomic::AtomicBool,
+    /// `LIFECYCLE_ACTIVE`, `LIFECYCLE_SUSPENDING`, or `LIFECYCLE_SUSPENDED`.
+    /// The words match the bus refusal body.
+    pub lifecycle: std::sync::atomic::AtomicU8,
     pub subscription: Mutex<Option<u64>>,
+    /// Weak so the worker's channel still closes when the client is dropped.
+    pub commands: std::sync::OnceLock<tokio::sync::mpsc::WeakSender<super::runtime::Command>>,
     pub host_key: Mutex<Option<HostKeyFn>>,
     pub credentials: super::credential::Bridge,
 }
@@ -85,9 +111,20 @@ pub(super) struct HostKeyFn {
 }
 
 impl Shared {
+    fn trace_of(&self, id: u64) -> Option<String> {
+        let operations = self.operations.lock().ok()?;
+        let operation = operations.get(&id)?;
+        let state = operation.state.lock().ok()?;
+        state.trace_id.clone()
+    }
     pub fn complete(&self, id: u64, mut value: serde_json::Value) {
         super::native_error::completion(&mut value);
         crate::diag::logging::refusal(&value);
+        if let Some(trace) = self.trace_of(id)
+            && let Some(map) = value.as_object_mut()
+        {
+            map.insert("trace_id".into(), serde_json::json!(trace));
+        }
         let success = value.get("code").and_then(serde_json::Value::as_i64) == Some(0);
         let encoded = Zeroizing::new(
             serde_json::to_vec(&value)
@@ -108,7 +145,11 @@ impl Shared {
                         && *subscription == Some(id))
                 {
                     *subscription = None;
+                    self.close_bus_subscription();
                     self.deactivate_generation();
+                }
+                if let Some(handle) = state.media_client.take() {
+                    super::media::bind_open(handle, &encoded);
                 }
                 state.result = Some(encoded);
                 state.detached
@@ -142,6 +183,30 @@ impl Shared {
         }
     }
 
+    /// The bus keeps its own subscription and attended mark. Whenever the slot is dropped
+    /// here, tell the bus too, or the connection stays attended with no subscription.
+    pub fn close_bus_subscription(&self) {
+        let Some(commands) = self.commands.get().and_then(tokio::sync::mpsc::WeakSender::upgrade)
+        else {
+            return;
+        };
+        let frame = crate::LocalBusFrame::request(
+            "0",
+            None,
+            "bus",
+            "subscription.close",
+            serde_json::json!({}),
+        );
+        if let Ok(bytes) = crate::bus::inprocess::encode_request(frame) {
+            let _ = commands.try_send(super::runtime::Command::carrier(
+                0,
+                Zeroizing::new(bytes),
+                Arc::new(Operation::default()),
+                None,
+            ));
+        }
+    }
+
     pub fn deactivate_generation(&self) {
         if let Ok(mut events) = self.events.lock() {
             events.active = false;
@@ -154,26 +219,63 @@ impl Shared {
     pub fn push_event(&self, bytes: Vec<u8>, generation: u64) {
         let bytes = Zeroizing::new(bytes);
         let Ok(mut events) = self.events.lock() else { return };
-        if !events.active || generation == 0 || generation != events.generation || events.resync {
+        if !events.active || generation == 0 || events.resync {
+            return;
+        }
+        if generation != events.generation {
+            crate::diag::events::abi_event("abi.event.drop", generation, "stale_generation");
             return;
         }
         if events.queue.len() >= MAX_EVENTS
             || bytes.len() > MAX_EVENT_BYTES.saturating_sub(events.bytes)
         {
-            if generation != events.generation {
-                return;
-            }
             events.queue.clear();
             events.bytes = 0;
             events.resync = true;
+            crate::diag::events::abi_event("abi.event.resync", generation, "credit_exhausted");
             return;
         }
         events.bytes += bytes.len();
         events.queue.push_back(Event { generation, bytes });
     }
 
-    pub fn cancel_for_suspend(&self) {
+    pub(super) fn lifecycle_phase(&self) -> u8 {
+        self.lifecycle.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(super) fn lifecycle_label(&self) -> &'static str {
+        lifecycle_name(self.lifecycle_phase())
+    }
+
+    /// True while a suspend drain or a finished suspend must not admit new work.
+    pub(super) fn stops_admission(&self) -> bool {
+        self.lifecycle_phase() != LIFECYCLE_ACTIVE
+    }
+
+    /// Report `suspending` and freeze operations already admitted. The client is
+    /// not `suspended` until the drain publishes that state.
+    pub(super) fn begin_suspend(&self) {
+        self.lifecycle.store(LIFECYCLE_SUSPENDING, std::sync::atomic::Ordering::Release);
+        self.freeze_for_suspend();
+    }
+
+    pub(super) fn mark_suspended(&self) {
+        self.lifecycle.store(LIFECYCLE_SUSPENDED, std::sync::atomic::Ordering::Release);
         self.suspended.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(super) fn mark_active(&self) {
+        self.lifecycle.store(LIFECYCLE_ACTIVE, std::sync::atomic::Ordering::Release);
+        self.suspended.store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Puts back the phase from before a suspend that never reached the owner.
+    pub(super) fn restore_lifecycle(&self, phase: u8) {
+        self.lifecycle.store(phase, std::sync::atomic::Ordering::Release);
+        self.suspended.store(phase == LIFECYCLE_SUSPENDED, std::sync::atomic::Ordering::Release);
+    }
+
+    fn freeze_for_suspend(&self) {
         let Ok(operations) = self.operations.lock() else { return };
         for operation in operations.values() {
             let Ok(mut state) = operation.state.lock() else { continue };

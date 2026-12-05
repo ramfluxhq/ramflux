@@ -253,6 +253,7 @@ impl RouterRedbStore {
     ) -> Result<(), NodeCoreError> {
         let CustodyAccountWrite { anchor, state, expected, is_new, source, now } = input;
         super::agent_publish::require_republish_owner(tx, anchor, state)?;
+        super::open_account_policy::initialize(tx, anchor)?;
         let bytes = serde_json::to_vec(state).map_err(error)?;
         if bytes.len() > 16 * 1024 * 1024 {
             crate::custody_budget_log::refuse(
@@ -326,6 +327,23 @@ impl RouterRedbStore {
     #[must_use]
     pub fn custody_publication_write_count(&self) -> u64 {
         self.custody_publication_writes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    pub(crate) fn custody_account_state(
+        &self,
+        anchor: &str,
+    ) -> Result<Option<CustodyAccountState>, NodeCoreError> {
+        let tx = self.db.begin_read().map_err(error)?;
+        let table = tx.open_table(ACCOUNTS).map_err(error)?;
+        table
+            .get(anchor)
+            .map_err(error)?
+            .map(|value| {
+                if value.value().len() > 16 * 1024 * 1024 {
+                    return Err(capacity());
+                }
+                ramflux_protocol::parse_i_json(value.value()).map_err(error)
+            })
+            .transpose()
     }
     pub(crate) fn load_custody_accounts(
         &self,

@@ -23,6 +23,8 @@ pub(crate) async fn dispatch_message_bus_request(
             Box::pin(super::conversation_mutation::dispatch(request, state)).await
         }
         "conversation.send" => Box::pin(super::conversation_send::send(request, state)).await,
+        "conversation.send.pending" => super::conversation_send_pending::pending(request, state),
+        "conversation.send.status" => super::conversation_send_status::status(request, state),
         "message.submit" => Box::pin(dispatch_message_submit_request(request, state)).await,
         "message.receive" => dispatch_message_receive_request(request, state, connection).await,
         "message.ack" => dispatch_message_ack_request(request, state).await,
@@ -61,7 +63,7 @@ pub(crate) async fn dispatch_message_bus_request(
         "conversation.list" => {
             let account_id = request_account_id(request)?;
             let account = local_bus_account(state, account_id)?;
-            let conversations = account.client.conversation_list()?;
+            let conversations = account.client.conversation_list_rows()?;
             Ok(local_bus_ok(serde_json::json!({ "conversations": conversations })))
         }
         "conversation.disappearing.set" => {
@@ -564,8 +566,11 @@ async fn dispatch_message_receipt_read(
         None => None,
     };
     // Replaying an already captured receipt must not rewrite or rewind the local read cursor.
+    // A cursor that moves also commits one same-root ReadThrough. A replay whose cursor
+    // does not move publishes nothing.
     if retained_at.is_none() {
         account.client.mark_read(&body.conversation_id, &actor, &body.message_id)?;
+        account.client.commit_read_through(&body.conversation_id, &body.message_id)?;
     }
     let mut response = serde_json::json!({
         "conversation_id": body.conversation_id,
@@ -654,55 +659,48 @@ fn receipt_gateway_message(
             .ok_or_else(|| {
             SdkError::InboundPending("receipt conversation root unavailable".into())
         })?;
-        if let Some(group) = thread["group_id"].as_str() {
-            account.client.group_device_reference(group, recipient_device_id)?
-        } else {
-            let local =
-                account.client.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?;
-            let root = thread
-                .pointer("/direct_route/recipient_principal_commitment")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned);
-            let own_conversation = thread["participants"].as_array().is_some_and(|ids| {
-                !ids.is_empty() && ids.iter().all(|id| id == &local.principal_id)
-            });
-            let root = if own_conversation {
-                ramflux_crypto::identity_root_commitment(
-                    &account
-                        .client
-                        .identity_root
-                        .as_ref()
-                        .ok_or(SdkError::IdentityRootMissing)?
-                        .signing_key
-                        .verifying_key(),
-                )
-            } else if let Some(root) = root {
-                root
-            } else {
-                let participants = thread["participants"].as_array().ok_or_else(|| {
-                    SdkError::InboundPending("receipt peer root unavailable".into())
-                })?;
-                let peers: Vec<_> = participants
-                    .iter()
-                    .filter_map(serde_json::Value::as_str)
-                    .filter(|id| *id != local.principal_id)
-                    .collect();
-                if peers.len() != 1 {
-                    return Err(SdkError::InboundPending("receipt peer root is ambiguous".into()));
-                }
-                account
+        let local = account.client.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?;
+        let root = thread
+            .pointer("/direct_route/recipient_principal_commitment")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let own_conversation = thread["participants"]
+            .as_array()
+            .is_some_and(|ids| !ids.is_empty() && ids.iter().all(|id| id == &local.principal_id));
+        let root = if own_conversation {
+            ramflux_crypto::identity_root_commitment(
+                &account
                     .client
-                    .account_db()?
-                    .client_record("identity", peers[0])?
-                    .and_then(|identity| {
-                        identity["contact_identity_commitment"].as_str().map(str::to_owned)
-                    })
-                    .ok_or_else(|| {
-                        SdkError::InboundPending("receipt peer root unavailable".into())
-                    })?
-            };
-            ramflux_protocol::qualified_device_id(&root, recipient_device_id)?
-        }
+                    .identity_root
+                    .as_ref()
+                    .ok_or(SdkError::IdentityRootMissing)?
+                    .signing_key
+                    .verifying_key(),
+            )
+        } else if let Some(root) = root {
+            root
+        } else {
+            let participants = thread["participants"]
+                .as_array()
+                .ok_or_else(|| SdkError::InboundPending("receipt peer root unavailable".into()))?;
+            let peers: Vec<_> = participants
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .filter(|id| *id != local.principal_id)
+                .collect();
+            if peers.len() != 1 {
+                return Err(SdkError::InboundPending("receipt peer root is ambiguous".into()));
+            }
+            account
+                .client
+                .account_db()?
+                .client_record("identity", peers[0])?
+                .and_then(|identity| {
+                    identity["contact_identity_commitment"].as_str().map(str::to_owned)
+                })
+                .ok_or_else(|| SdkError::InboundPending("receipt peer root unavailable".into()))?
+        };
+        ramflux_protocol::qualified_device_id(&root, recipient_device_id)?
     };
     let root = account.client.device_root(&reference)?;
     let raw = crate::client::identity_authority::device_namespace::wire_device_id(&reference)?;

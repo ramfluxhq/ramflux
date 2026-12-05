@@ -21,6 +21,10 @@ pub(super) async fn send(
         )
         .into());
     }
+    let peer_root = routes
+        .first()
+        .and_then(|route| route.member_principal_commitment.clone())
+        .ok_or(SdkError::IdentityRootMissing)?;
     let recipients = routes
         .iter()
         .map(|route| {
@@ -37,6 +41,11 @@ pub(super) async fn send(
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let mut siblings = if carries_no_own_copy(prepared)? {
+        sibling_messages(account, prepared, &event, &peer_root).await?
+    } else {
+        Vec::new()
+    };
     let mut deliveries = Vec::new();
     for route in routes {
         let target = route.member_id.clone();
@@ -46,7 +55,8 @@ pub(super) async fn send(
         let outcome = if accepted {
             Ok(())
         } else {
-            submit(account, prepared, &event, &recipients, route).await
+            submit(account, prepared, &event, &recipients, route, std::mem::take(&mut siblings))
+                .await
         };
         let delivery = match outcome {
             Ok(()) => json!({"target":target,"state":"submitted"}),
@@ -64,43 +74,66 @@ pub(super) async fn send(
     ))
 }
 
+/// Delete and Reaction stage their own committed sibling copy with the local mutation
+/// (`stage_authored_mutation_copy`); an Edit has none, so only it is handed off here.
+fn carries_no_own_copy(prepared: &Prepared) -> Result<bool, SdkError> {
+    let (_, content) = RamfluxClient::decode_generated_inner(&prepared.exact)?;
+    Ok(matches!(content.value, Some(ramflux_protocol::message::content::Value::Edit(_))))
+}
+
+/// Messages addressing the sender's other active devices that are non-revoked members of this DM
+/// group. They carry the identical sealed event bytes, handed over with the first peer target the
+/// moment it accepted (see `submit_conversation_event_with_siblings`). A transport act of the one
+/// authored event: delivery state stays decided by the peer targets, a failed sibling is only logged.
+async fn sibling_messages(
+    account: &mut LocalBusAccountState,
+    prepared: &Prepared,
+    event: &str,
+    peer_root: &str,
+) -> Result<Vec<GatewayDirectMessage>, SdkError> {
+    let conversation = &prepared.identity.conversation_id;
+    let own = account.client.own_account_anchor()?;
+    let (sender, principal) = {
+        let source = account.client.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?;
+        (source.device_id.clone(), source.principal_id.clone())
+    };
+    let siblings =
+        super::conversation_send::own_sibling_targets(account, &sender, conversation, peer_root)
+            .await?;
+    siblings
+        .into_iter()
+        .map(|device| {
+            Ok(GatewayDirectMessage {
+                conversation_id: conversation.clone(),
+                message_id: event.into(),
+                envelope_id: ramflux_crypto::blake3_256_base64url(
+                    "ramflux.conversation.mutation.envelope.v1",
+                    &ramflux_protocol::canonical_json_bytes(&(event, &own, &device.device_id))?,
+                ),
+                source_principal_id: principal.clone(),
+                sender_id: sender.clone(),
+                recipient_device_id: Some(device.device_id),
+                recipient_principal_commitment: Some(own.clone()),
+                target_delivery_id: device.target_delivery_id,
+                encrypted_body: Vec::new(),
+                created_at: prepared.created_at,
+                ttl: prepared.ttl,
+            })
+        })
+        .collect()
+}
+
 async fn routes(
     account: &mut LocalBusAccountState,
     prepared: &Prepared,
-) -> Result<Vec<LocalBusGroupMemberRoute>, SdkError> {
+) -> Result<Vec<LocalBusMemberRoute>, SdkError> {
     let identity = &prepared.identity;
-    if let Some(group) = identity.group_id.as_deref() {
-        account
-            .client
-            .assert_shared_group_send_capacity(group, &account.gateway_config.device_id)?;
-        let body = LocalBusGroupSendRequest {
-            group_id: group.into(),
-            conversation_id: identity.conversation_id.clone(),
-            message_id: ramflux_protocol::encode_base64url(&identity.id),
-            sender_id: account.gateway_config.device_id.clone(),
-            encrypted_body_base64: String::new(),
-            plaintext_body_base64: None,
-            content: None,
-            envelope_id: None,
-            source_principal_id: None,
-            target_delivery_id: None,
-            federation: None,
-            ttl: Some(prepared.ttl),
-        };
-        return super::super::group_delivery::resolve_current(account, &body).await;
-    }
     let thread = account
         .client
         .account_db()?
         .client_record("conversation", &identity.conversation_id)?
         .ok_or_else(|| AdapterError::new(Code::TargetNotFound, "conversation absent"))?;
-    let principal = account
-        .client
-        .device_branch
-        .as_ref()
-        .ok_or(SdkError::IdentityRootMissing)?
-        .principal_id
-        .clone();
+    let principal = account.client.direct_local_principal()?;
     let (peer, root) = super::conversation_send::peer_root(account, &thread, &principal)?;
     let engine = account.session_client().await?;
     let manifest = account
@@ -117,7 +150,7 @@ async fn routes(
     Ok(manifest
         .devices
         .into_iter()
-        .map(|device| LocalBusGroupMemberRoute {
+        .map(|device| LocalBusMemberRoute {
             member_id: device.device_id,
             member_principal_commitment: Some(root.clone()),
             device_signing_public_key: None,
@@ -132,7 +165,8 @@ async fn submit(
     prepared: &Prepared,
     event: &str,
     recipients: &[String],
-    route: LocalBusGroupMemberRoute,
+    route: LocalBusMemberRoute,
+    siblings: Vec<GatewayDirectMessage>,
 ) -> Result<(), SdkError> {
     if route.federation.is_some() {
         return Err(AdapterError::new(
@@ -165,7 +199,7 @@ async fn submit(
     let reconcile = || reconcile_accepted(&account.client, prepared, &target_key);
     let outcome = account
         .client
-        .submit_conversation_event(
+        .submit_conversation_event_with_siblings(
             &mut engine,
             crate::client::routed::ConversationEvent {
                 message,
@@ -174,13 +208,14 @@ async fn submit(
                 recipients,
                 reconcile: Some(&reconcile),
             },
+            siblings,
         )
         .await;
     account.apply_session_metadata(engine);
     outcome.map(|_| ())
 }
 
-fn route_key(route: &LocalBusGroupMemberRoute) -> Result<String, SdkError> {
+fn route_key(route: &LocalBusMemberRoute) -> Result<String, SdkError> {
     Ok(ramflux_crypto::blake3_256_base64url(
         "ramflux.conversation.delivery.v1",
         &ramflux_protocol::canonical_json_bytes(&(

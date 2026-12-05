@@ -13,7 +13,6 @@
     allow(dead_code, reason = "bind/sweep/subset callers are wired by the send path")
 )]
 
-use prost::Message as _;
 use ramflux_protocol::large_attachment::AttachmentRegistrationReceipt;
 use ramflux_protocol::message::MediaRef;
 use ramflux_storage::{AccountDb, AccountIndex, ObjectReferenceAdmission, ObjectReferenceOwner};
@@ -36,6 +35,8 @@ use super::meta::{Phase, Row};
 use super::owner_wire::{decode_hex, encode_hex};
 use super::plane::{Plane, RetireCall};
 use super::store::Store;
+
+pub(crate) mod cancelled;
 
 /// Per-message record of what was bound and what the source has retired.
 const GRANTS: &str = "attachment-grants";
@@ -97,6 +98,96 @@ pub(crate) struct Sent<'a> {
     pub media: &'a MediaRef,
 }
 
+/// A native object grant; group callers carry no invented device key slots.
+pub(super) struct NativeSent<'a> {
+    pub prepare_id: &'a str,
+    pub object_id: [u8; 32],
+    pub manifest_hash: [u8; 32],
+    pub capability: &'a [u8],
+}
+
+struct BoundInput<'a> {
+    prepare_id: &'a str,
+    object_hex: String,
+    relay_hex: String,
+    capabilities: Vec<&'a [u8]>,
+    preserve_payload: bool,
+}
+
+pub(super) fn bind_native_message(
+    ctx: &RetireCtx<'_>,
+    message_id: &str,
+    files: &[NativeSent<'_>],
+    source: &Source<'_>,
+    now: u64,
+) -> Result<(), SdkError> {
+    if let Some(record) = load_record(ctx.db, message_id)? {
+        for sent in files {
+            let signed = AttachmentRegistrationReceipt::signed_grant(sent.capability)
+                .map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?;
+            if signed.grant().object_id != sent.object_id
+                || signed.grant().manifest_hash != sent.manifest_hash
+                || !matches!(
+                    signed.grant().audience,
+                    ramflux_protocol::large_attachment::AttachmentAudience::OpaqueKey(_)
+                )
+            {
+                return Err(SdkError::ReplayMismatch);
+            }
+            let id = encode_hex(&signed.grant().grant_id);
+            let expected_reference = reference_hash(
+                message_id,
+                &encode_hex(&sent.object_id),
+                &encode_hex(&sent.manifest_hash),
+            )?;
+            if !record.files.iter().any(|file| {
+                file.preserve_payload
+                    && file.prepare_id == sent.prepare_id
+                    && file.object_id == encode_hex(&sent.object_id)
+                    && file.reference_hash == expected_reference
+                    && file.grants.iter().any(|grant| grant.grant_id == id)
+            }) {
+                return Err(SdkError::ReplayMismatch);
+            }
+        }
+        return Ok(());
+    }
+    let inputs: Vec<_> = files
+        .iter()
+        .map(|file| BoundInput {
+            prepare_id: file.prepare_id,
+            object_hex: encode_hex(&file.object_id),
+            relay_hex: encode_hex(&file.manifest_hash),
+            capabilities: vec![file.capability],
+            preserve_payload: true,
+        })
+        .collect();
+    bind_inputs(ctx, message_id, &inputs, source, now, None).map(|_| ())
+}
+
+/// Retire an audience generation without destroying files reused by its successor.
+pub(super) fn begin_native_retirement(
+    ctx: &RetireCtx<'_>,
+    message: &str,
+    now: u64,
+) -> Result<(), SdkError> {
+    let record = load_record(ctx.db, message)?.ok_or(SdkError::ReplayMismatch)?;
+    if record.files.iter().any(|file| !file.preserve_payload) {
+        return Err(Refusal::new(CODE_LAYOUT_INVALID).into());
+    }
+    begin_all(ctx, &record, None, now)?;
+    Ok(())
+}
+
+pub(super) fn native_retired(ctx: &RetireCtx<'_>, message: &str) -> Result<bool, SdkError> {
+    let record = load_record(ctx.db, message)?.ok_or(SdkError::ReplayMismatch)?;
+    let now = super::unix_now()?;
+    Ok(record
+        .files
+        .iter()
+        .all(|file| file.grants.iter().all(|grant| grant.retired || now >= grant.expires_at)))
+}
+
 /// The grants to retire before admission: `only` names a subset of the files' grants.
 pub(crate) struct Subset<'a> {
     pub message_id: &'a str,
@@ -135,6 +226,7 @@ struct FileRecord {
     reference_hash: String,
     grants: Vec<GrantRow>,
     erased: bool,
+    preserve_payload: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -142,6 +234,7 @@ struct GrantRow {
     grant_id: String,
     reference_id: String,
     retired: bool,
+    expires_at: u64,
 }
 
 #[derive(Deserialize)]
@@ -216,10 +309,10 @@ pub(crate) fn retire_grants(
     deliver(ctx, plane, source, now)
 }
 
-/// A cancel after Commit: retires every registered grant of an unadmitted prepare. The local
-/// key was already wiped by the cancel itself.
+/// Queue every durable owner-signed grant of a cancelled prepare, including interrupted
+/// wrapping and already admitted messages. The local key was wiped by the cancel itself.
 /// # Errors
-/// As [`retire_grants`]. A prepare with no stored media entry has no grant to retire.
+/// As [`retire_grants`]. Uncertain registrations remain pending until source ACK or expiry.
 pub(crate) fn cancel_registered(
     ctx: &RetireCtx<'_>,
     plane: Option<&dyn Plane>,
@@ -227,21 +320,8 @@ pub(crate) fn cancel_registered(
     source: &Source<'_>,
     now: u64,
 ) -> Result<Delivery, SdkError> {
-    let Ok(stored) = ctx.store.read_named(prepare_id, "media.bin") else {
-        return Ok(Delivery::default());
-    };
-    let media =
-        MediaRef::decode(stored.as_slice()).map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?;
-    let message_id = format!("unadmitted:{prepare_id}");
-    let files = [Sent { prepare_id, media: &media }];
-    let ids = grant_ids(&media)?;
-    retire_grants(
-        ctx,
-        plane,
-        &Subset { message_id: &message_id, files: &files, only: &ids },
-        source,
-        now,
-    )
+    cancelled::queue(ctx, prepare_id, source, now)?;
+    deliver(ctx, plane, source, now)
 }
 
 /// Revokes a sent message. The retirement intent and the terminal tombstone are durable before
@@ -317,7 +397,7 @@ pub(crate) fn sweep(
     deliver(ctx, plane, source, now)
 }
 
-/// Import and publication barrier. `attachment_deleted` once tombstoned, `retirement_pending`
+/// Import and publication barrier. `attachment_deleted` once the message or attachment is deleted, `retirement_pending`
 /// while a revoke is recorded and not yet confirmed.
 /// # Errors
 /// Returns the stable refusal above.
@@ -329,7 +409,7 @@ pub(crate) fn barrier(client: &crate::RamfluxClient, message_id: &str) -> Result
 /// # Errors
 /// As [`barrier`].
 pub(crate) fn barrier_db(db: &AccountDb, message_id: &str) -> Result<(), SdkError> {
-    if db.client_record(TOMBSTONE, message_id)?.is_some() {
+    if db.message_is_deleted(message_id)? || db.client_record(TOMBSTONE, message_id)?.is_some() {
         return Err(Refusal::new(CODE_ATTACHMENT_DELETED).into());
     }
     if let Some(row) = db.client_record(RETIREMENT, message_id)?
@@ -369,6 +449,43 @@ fn bind(
     now: u64,
     only: Option<&[[u8; 32]]>,
 ) -> Result<MessageRecord, SdkError> {
+    let mut inputs = Vec::with_capacity(files.len());
+    for sent in files {
+        let (object_hex, relay_hex) = identity(sent.media)?;
+        let mut capabilities = Vec::with_capacity(sent.media.key_slots.len());
+        for slot in &sent.media.key_slots {
+            let (grant, _) = AttachmentRegistrationReceipt::decode_capability(
+                &slot.read_capability,
+                source.authority,
+                source.generation,
+                source.public_key,
+                now,
+            )
+            .map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?;
+            if grant.grant().grant_id != hash32(&slot.grant_id)? {
+                return Err(Refusal::new(CODE_LAYOUT_INVALID).into());
+            }
+            capabilities.push(slot.read_capability.as_slice());
+        }
+        inputs.push(BoundInput {
+            prepare_id: sent.prepare_id,
+            object_hex,
+            relay_hex,
+            capabilities,
+            preserve_payload: false,
+        });
+    }
+    bind_inputs(ctx, message_id, &inputs, source, now, only)
+}
+
+fn bind_inputs(
+    ctx: &RetireCtx<'_>,
+    message_id: &str,
+    files: &[BoundInput<'_>],
+    source: &Source<'_>,
+    now: u64,
+    only: Option<&[[u8; 32]]>,
+) -> Result<MessageRecord, SdkError> {
     let outbox = AttachmentRetirementOutbox::new(ctx.db, ctx.index, ctx.account)?;
     let retirement_source = RetirementSource {
         authority: source.authority,
@@ -381,15 +498,16 @@ fn bind(
         files: Vec::new(),
     });
     for sent in files {
-        let (object_hex, relay_hex) = identity(sent.media)?;
-        let reference_hash = reference_hash(message_id, &object_hex, &relay_hex)?;
+        let object_hex = &sent.object_hex;
+        let relay_hex = &sent.relay_hex;
+        let reference_hash = reference_hash(message_id, object_hex, relay_hex)?;
         ctx.db.register_object_reference(
             ObjectReferenceAdmission::FreshMessage,
             &ObjectReferenceOwner {
                 reference_hash: &reference_hash,
-                wire_id: &object_hex,
-                manifest_hash: &relay_hex,
-                selector: &object_hex,
+                wire_id: object_hex,
+                manifest_hash: relay_hex,
+                selector: object_hex,
                 message_id,
                 reference: &json!({}),
                 metadata: &json!({}),
@@ -406,38 +524,61 @@ fn bind(
                 reference_hash: reference_hash.clone(),
                 grants: Vec::new(),
                 erased: false,
+                preserve_payload: sent.preserve_payload,
             });
             record.files.len() - 1
         };
-        for slot in &sent.media.key_slots {
-            let grant_id = hash32(&slot.grant_id)?;
-            if only.is_some_and(|ids| !ids.contains(&grant_id)) {
-                continue;
-            }
+        for capability in &sent.capabilities {
+            let verify_at = if sent.preserve_payload {
+                AttachmentRegistrationReceipt::signed_grant(capability)
+                    .map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?
+                    .grant()
+                    .issued_at
+            } else {
+                now
+            };
             let (grant, _) = AttachmentRegistrationReceipt::decode_capability(
-                &slot.read_capability,
+                capability,
                 source.authority,
                 source.generation,
                 source.public_key,
-                now,
+                verify_at,
             )
             .map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?;
-            if grant.grant().grant_id != grant_id {
+            let grant_id = grant.grant().grant_id;
+            if only.is_some_and(|ids| !ids.contains(&grant_id)) {
+                continue;
+            }
+            if encode_hex(&grant.grant().object_id) != *object_hex
+                || encode_hex(&grant.grant().manifest_hash) != *relay_hex
+            {
                 return Err(Refusal::new(CODE_LAYOUT_INVALID).into());
             }
-            outbox.bind_registered(
-                message_id,
-                &reference_hash,
-                &slot.read_capability,
-                &retirement_source,
-                now,
-            )?;
+            if sent.preserve_payload {
+                outbox.bind_opaque_retirement(
+                    message_id,
+                    &reference_hash,
+                    capability,
+                    &retirement_source,
+                    now,
+                )?;
+            } else {
+                outbox.bind_registered(
+                    message_id,
+                    &reference_hash,
+                    capability,
+                    &retirement_source,
+                    now,
+                )?;
+            }
             let id = encode_hex(&grant_id);
-            if !record.files[at].grants.iter().any(|row| row.grant_id == id) {
-                record.files[at].grants.push(GrantRow {
+            let file = record.files.get_mut(at).ok_or(SdkError::ReplayMismatch)?;
+            if !file.grants.iter().any(|row| row.grant_id == id) {
+                file.grants.push(GrantRow {
                     grant_id: id,
                     reference_id: encode_hex(&grant.grant().reference_id),
                     retired: false,
+                    expires_at: grant.grant().expires_at,
                 });
             }
         }
@@ -455,6 +596,9 @@ fn begin_all(
     let outbox = AttachmentRetirementOutbox::new(ctx.db, ctx.index, ctx.account)?;
     for file in &record.files {
         for grant in file.grants.iter().filter(|row| !row.retired) {
+            if file.preserve_payload && now >= grant.expires_at {
+                continue;
+            }
             if only
                 .is_some_and(|ids| !ids.contains(&decode_hex(&grant.grant_id).unwrap_or([0; 32])))
             {
@@ -539,14 +683,24 @@ pub(crate) fn settle(
         return Ok(());
     };
     if parsed.state == "retired" {
-        let message = ctx.db.native_reference_message(&request.reference_id)?;
-        outbox.apply_authenticated_response(
-            request,
-            &retirement_source,
-            RetirementDeliveryStatus::Retired,
-        )?;
-        if let Some(message) = message {
-            note_retired(ctx, &message, &request.grant_id, parsed.object_erased)?;
+        // The ACK may reclaim the outbox row. Commit its per-prepare confirmation in the
+        // same transaction so a crash cannot strand a cancellation as pending forever.
+        let record = ctx.db.write_transaction(|| {
+            let message = ctx.db.native_reference_message(&request.reference_id)?;
+            outbox.apply_authenticated_response(
+                request,
+                &retirement_source,
+                RetirementDeliveryStatus::Retired,
+            )?;
+            match message {
+                Some(message) => {
+                    note_retired(ctx, &message, &request.grant_id, parsed.object_erased)
+                }
+                None => Ok(None),
+            }
+        })?;
+        if let Some(record) = record {
+            finish(ctx, &record)?;
         }
         out.retired = out.retired.saturating_add(1);
     } else {
@@ -565,9 +719,9 @@ fn note_retired(
     message_id: &str,
     grant_id: &[u8; 32],
     erased: bool,
-) -> Result<(), SdkError> {
+) -> Result<Option<MessageRecord>, SdkError> {
     let Some(mut record) = load_record(ctx.db, message_id)? else {
-        return Ok(());
+        return Ok(None);
     };
     let id = encode_hex(grant_id);
     for file in &mut record.files {
@@ -579,7 +733,7 @@ fn note_retired(
         }
     }
     save_record(ctx.db, &record)?;
-    finish(ctx, &record)
+    Ok(Some(record))
 }
 
 /// ACK cleanup: once every grant of the message is retired, the capabilities kept for
@@ -591,7 +745,11 @@ fn finish(ctx: &RetireCtx<'_>, record: &MessageRecord) -> Result<(), SdkError> {
         return Ok(());
     }
     for file in &record.files {
-        ctx.store.wipe_grant_material(&file.prepare_id)?;
+        if !file.preserve_payload {
+            ctx.store.wipe_grant_material(&file.prepare_id)?;
+        } else if file.erased {
+            ctx.store.retire_and_wipe(&file.prepare_id)?;
+        }
     }
     if record.revoked && record.files.iter().all(|file| file.erased) {
         ctx.db.persist_client_record(
@@ -625,10 +783,6 @@ fn identity(media: &MediaRef) -> Result<(String, String), Refusal> {
     let manifest = media.large_manifest.as_ref().ok_or(Refusal::new(CODE_LAYOUT_INVALID))?;
     let relay = hash32(&manifest.manifest_id)?;
     Ok((encode_hex(&object), encode_hex(&relay)))
-}
-
-fn grant_ids(media: &MediaRef) -> Result<Vec<[u8; 32]>, Refusal> {
-    media.key_slots.iter().map(|slot| hash32(&slot.grant_id)).collect()
 }
 
 fn reference_hash(

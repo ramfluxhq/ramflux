@@ -24,6 +24,10 @@ pub const WEB_ENCRYPTED_BODY_LIMIT: usize = 4096;
 
 const MESSAGE_LOC_KEY: &str = "RF_PUSH_MESSAGE";
 const CALL_LOC_KEY: &str = "RF_PUSH_CALL";
+/// Localization key of a content-free clear (priority 5, no sound).
+const CLEAR_LOC_KEY: &str = "RF_PUSH_CLEAR";
+/// Localization key of the push test alert (plain alert, priority 10, no sound change).
+const TEST_LOC_KEY: &str = "RF_PUSH_TEST";
 const ALERT_SOUND: &str = "default";
 const CALL_INTERRUPTION_LEVEL: &str = "time-sensitive";
 const LOC_ARGS_NONE: &[&str] = &[];
@@ -108,6 +112,8 @@ pub struct ProviderRequestParts {
 pub const fn provider_class_for_internal(class: &NotificationDeliveryClass) -> WakeClass {
     match *class {
         NotificationDeliveryClass::CallWakeNotification => WakeClass::CallWake,
+        NotificationDeliveryClass::PushTestNotification => WakeClass::Test,
+        NotificationDeliveryClass::ClearNotification => WakeClass::Clear,
         NotificationDeliveryClass::SelfDeviceControlNotification
         | NotificationDeliveryClass::UserContentNotification
         | NotificationDeliveryClass::AiTaskNotification
@@ -126,7 +132,9 @@ pub const fn select_apns_mode(
 ) -> ProviderWireMode {
     match class {
         WakeClass::CallWake if voip_route_available && voip_enabled => ProviderWireMode::ApnsVoip,
-        WakeClass::CallWake | WakeClass::Message => ProviderWireMode::ApnsAlert,
+        WakeClass::CallWake | WakeClass::Message | WakeClass::Test | WakeClass::Clear => {
+            ProviderWireMode::ApnsAlert
+        }
     }
 }
 
@@ -175,7 +183,7 @@ pub fn build_provider_parts(
             (body, headers)
         }
         ProviderWireMode::Fcm => {
-            let body = fcm_body(input, class_name, collapse, remaining)?;
+            let body = fcm_body(input, collapse, remaining)?;
             (body, Vec::new())
         }
         ProviderWireMode::WebPush => {
@@ -207,6 +215,8 @@ fn class_name(class: WakeClass) -> &'static str {
     match class {
         WakeClass::Message => "message",
         WakeClass::CallWake => "call_wake",
+        WakeClass::Clear => "clear",
+        WakeClass::Test => "test",
     }
 }
 
@@ -235,13 +245,15 @@ fn collapse_for_class(
     collapse_key: Option<&str>,
 ) -> Result<Option<&str>, ProviderBuildError> {
     match (class, collapse_key) {
-        (WakeClass::Message, Some(key)) => {
+        (WakeClass::Message | WakeClass::Clear, Some(key)) => {
             validate_collapse(key)?;
             Ok(Some(key))
         }
         (WakeClass::Message, None) => Err(ProviderBuildError::MissingCollapseKey),
-        (WakeClass::CallWake, None) => Ok(None),
-        (WakeClass::CallWake, Some(_)) => Err(ProviderBuildError::UnexpectedCollapseKey),
+        (WakeClass::CallWake | WakeClass::Test | WakeClass::Clear, None) => Ok(None),
+        (WakeClass::CallWake | WakeClass::Test, Some(_)) => {
+            Err(ProviderBuildError::UnexpectedCollapseKey)
+        }
     }
 }
 
@@ -275,7 +287,7 @@ fn apns_headers(
     let mut headers = vec![
         ("apns-push-type".to_owned(), push_type.to_owned()),
         ("apns-topic".to_owned(), input.topic.to_owned()),
-        ("apns-priority".to_owned(), "10".to_owned()),
+        ("apns-priority".to_owned(), apns_priority(input.class).to_owned()),
         ("apns-expiration".to_owned(), expiration),
     ];
     if let Some(key) = collapse {
@@ -291,13 +303,13 @@ fn apns_alert_body(
 ) -> Result<Vec<u8>, ProviderBuildError> {
     let interruption_level = match class {
         WakeClass::CallWake => Some(CALL_INTERRUPTION_LEVEL),
-        WakeClass::Message => None,
+        WakeClass::Message | WakeClass::Test | WakeClass::Clear => None,
     };
     serde_json::to_vec(&ApnsAlertBody {
         aps: ApnsAlertAps {
             alert: ApnsLocAlert { loc_key: alert_loc_key(class), loc_args: LOC_ARGS_NONE },
             mutable_content: 1,
-            sound: ALERT_SOUND,
+            sound: alert_sound(class),
             interruption_level,
         },
         rf: rf_meta(class, wake_id, route_tag),
@@ -305,10 +317,33 @@ fn apns_alert_body(
     .map_err(|_source| ProviderBuildError::PayloadTooLarge)
 }
 
+fn apns_priority(class: WakeClass) -> &'static str {
+    match class {
+        WakeClass::Clear => "5",
+        WakeClass::Message | WakeClass::CallWake | WakeClass::Test => "10",
+    }
+}
+
+fn fcm_priority(class: WakeClass) -> &'static str {
+    match class {
+        WakeClass::Clear => "NORMAL",
+        WakeClass::Message | WakeClass::CallWake | WakeClass::Test => "HIGH",
+    }
+}
+
+fn alert_sound(class: WakeClass) -> Option<&'static str> {
+    match class {
+        WakeClass::Clear => None,
+        WakeClass::Message | WakeClass::CallWake | WakeClass::Test => Some(ALERT_SOUND),
+    }
+}
+
 fn alert_loc_key(class: WakeClass) -> &'static str {
     match class {
         WakeClass::Message => MESSAGE_LOC_KEY,
         WakeClass::CallWake => CALL_LOC_KEY,
+        WakeClass::Clear => CLEAR_LOC_KEY,
+        WakeClass::Test => TEST_LOC_KEY,
     }
 }
 
@@ -316,6 +351,8 @@ fn rf_code(class: WakeClass) -> &'static str {
     match class {
         WakeClass::Message => "m",
         WakeClass::CallWake => "call",
+        WakeClass::Clear => "x",
+        WakeClass::Test => "t",
     }
 }
 
@@ -338,7 +375,6 @@ fn apns_voip_body(wake_id: &str, route_tag: &str) -> Result<Vec<u8>, ProviderBui
 
 fn fcm_body(
     input: &ProviderBuildInput<'_>,
-    class_name: &'static str,
     collapse: Option<&str>,
     remaining: u64,
 ) -> Result<Vec<u8>, ProviderBuildError> {
@@ -347,13 +383,12 @@ fn fcm_body(
     serde_json::to_vec(&FcmEnvelope {
         message: FcmMessage {
             token: input.token,
-            data: FcmData {
-                wake_id: input.wake_id,
-                class: class_name,
+            data: FcmData { rf: &rf },
+            android: FcmAndroid {
+                priority: fcm_priority(input.class),
+                ttl,
                 collapse_key: collapse,
-                rf: &rf,
             },
-            android: FcmAndroid { priority: "HIGH", ttl, collapse_key: collapse },
         },
     })
     .map_err(|_source| ProviderBuildError::PayloadTooLarge)
@@ -372,7 +407,8 @@ struct ApnsAlertAps {
     alert: ApnsLocAlert,
     #[serde(rename = "mutable-content")]
     mutable_content: u8,
-    sound: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sound: Option<&'static str>,
     #[serde(rename = "interruption-level", skip_serializing_if = "Option::is_none")]
     interruption_level: Option<&'static str>,
 }
@@ -409,11 +445,7 @@ struct WebPlain<'a> {
 
 #[derive(Serialize)]
 struct FcmData<'a> {
-    wake_id: &'a str,
-    class: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    collapse_key: Option<&'a str>,
-    /// JSON object. FCM data values are strings.
+    /// The only data member. JSON object as a string (FCM data values are strings).
     rf: &'a str,
 }
 
@@ -529,7 +561,7 @@ mod tests {
         })?;
         let parsed = json_of(&fcm)?;
         assert!(parsed["message"].get("notification").is_none());
-        assert_eq!(parsed["message"]["data"]["class"], "message");
+        assert_eq!(parsed["message"]["data"].as_object().map(serde_json::Map::len), Some(1));
         assert_eq!(parsed["message"]["android"]["priority"], "HIGH");
         assert_eq!(parsed["message"]["android"]["ttl"], "86400s");
         assert_eq!(parsed["message"]["android"]["collapse_key"], key);

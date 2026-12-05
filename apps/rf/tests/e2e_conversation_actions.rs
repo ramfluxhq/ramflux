@@ -10,7 +10,7 @@ mod e2e;
 use e2e::{
     Account, Daemon, Stack, boot_stack, configure_node, crash_daemon, create_account, dump_logs,
     exchange_contacts, rf_json, rf_json_timeout, start_daemon, start_daemon_at, unique,
-    unlock_account, wait_dm_texts, wait_json,
+    unlock_account_without_wait, wait_dm_texts, wait_json,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -162,6 +162,10 @@ const CLIENT_EXEMPT: &[(ClientKey, &str)] = &[
         ClientKey::Exact("own-contact/last-refresh"),
         "wall-clock stamp of the contact backfill timer",
     ),
+    (
+        ClientKey::Exact("contact-request/maintenance-next"),
+        "next wall-clock run of the 60 s contact request maintenance timer",
+    ),
     (ClientKey::Exact("sync/tick"), "monotonic tick counter of the sync status timer"),
     (ClientKey::Exact("sync/status"), "published sync status snapshot, no message data"),
     (ClientKey::Exact("sync/health"), "published node health snapshot, no message data"),
@@ -204,6 +208,11 @@ const NODE_EXEMPT: &[(&str, &str, &str)] = &[
         "pre-auth admission counters bumped by every connection",
     ),
     ("ramflux-router", "router_session_entry_v1", "router session binding written on reconnect"),
+    (
+        "ramflux-router",
+        "custody_registered_v1",
+        "delivery id and wall-clock time, rewritten by the registration of every reconnect",
+    ),
     ("ramflux-router", "router_replay_tuple_v1", "router replay-guard tuples of admitted frames"),
     ("ramflux-router", "router_replay_expiry_v1", "expiry index of the router replay tuples"),
 ];
@@ -229,7 +238,7 @@ fn observe_typing(world: &mut World<'_>) -> e2e::Result<TypingObservation> {
     let before = settled_stores(world)?;
     let mut ids = explicit_stop(world)?;
     ids.push(unforced_expiry(world)?);
-    ids.push(replay_while_live(world)?);
+    ids.extend(replay_while_live(world)?);
     ids.push(offline_then_reconnect(world)?);
     let after_ids = message_ids(world, false)?;
     if after_ids != before_ids {
@@ -258,17 +267,23 @@ fn unforced_expiry(world: &World<'_>) -> e2e::Result<String> {
     Ok(operation)
 }
 
-fn replay_while_live(world: &mut World<'_>) -> e2e::Result<String> {
+fn replay_while_live(world: &mut World<'_>) -> e2e::Result<Vec<String>> {
     let operation = unique("live-typing-replay");
-    // 15s is the deadline for cadence and admission. The watch returns on the
-    // active frame, so reconnect still starts inside that frame.
+    // Reopen only the subscriber while the frame is live. A daemon restart also
+    // unlocks the account and admits its session, which can outlast the frame.
     let seen = watch_ready(world, 15, &operation, None, true)?;
-    reconnect_bob(world)?;
     let again = watch(world, 1)?;
     expect_empty_watch(&again)?;
     let restarted = again["started_at_ms"].as_u64().ok_or("restarted watch started_at_ms")?;
     assert_replay_within_frame(&seen, restarted)?;
-    Ok(operation)
+    // A daemon restart must not replay the old frame, whether it is still live
+    // or has expired. Require fresh delivery after the restarted session is live.
+    reconnect_bob(world)?;
+    expect_empty_watch(&watch(world, 1)?)?;
+    let fresh_operation = unique("live-typing-after-restart");
+    let fresh = watch_ready(world, 15, &fresh_operation, None, true)?;
+    first_active(&fresh)?;
+    Ok(vec![operation, fresh_operation])
 }
 
 fn offline_then_reconnect(world: &mut World<'_>) -> e2e::Result<String> {
@@ -282,8 +297,15 @@ fn offline_then_reconnect(world: &mut World<'_>) -> e2e::Result<String> {
         }
     };
     restore_bob(world, socket, root)?;
-    if emitted.get("ok").and_then(Value::as_bool) != Some(true) {
-        return Err(format!("typing while bob was offline: {emitted}").into());
+    match (
+        emitted.get("ok").and_then(Value::as_bool),
+        emitted.pointer("/error/code").and_then(Value::as_str),
+    ) {
+        (Some(true), _) => eprintln!("offline typing sender outcome: accepted"),
+        (Some(false), Some("ephemeral_unavailable")) => {
+            eprintln!("offline typing sender outcome: refused ephemeral_unavailable");
+        }
+        _ => return Err(format!("typing while bob was offline: {emitted}").into()),
     }
     let again = watch(world, 2)?;
     expect_empty_watch(&again)?;
@@ -341,6 +363,12 @@ fn assert_unforced_expiry(watched: &Value, secs: u64) -> e2e::Result<()> {
 fn assert_replay_within_frame(seen: &Value, restarted_at_ms: u64) -> e2e::Result<()> {
     let active = first_active(seen)?;
     let expires_ms = frame_deadline_ms(active)?;
+    let observed = active["observed_at_ms"].as_u64().ok_or("observed_at_ms")?;
+    eprintln!(
+        "typing subscriber reconnect: {} ms after observation, {} ms before expiry",
+        restarted_at_ms.saturating_sub(observed),
+        expires_ms.saturating_sub(restarted_at_ms)
+    );
     if restarted_at_ms >= expires_ms {
         return Err(format!(
             "reconnect watch started at {restarted_at_ms} after the frame deadline {expires_ms}: {active}"
@@ -587,20 +615,32 @@ fn settled_stores(world: &World<'_>) -> e2e::Result<Persistence> {
     const AGREEING_CAPTURES: u32 = 4;
     let last = std::cell::RefCell::new(None::<Persistence>);
     let agreeing = std::cell::Cell::new(0_u32);
+    let detail = std::cell::RefCell::new(String::from("no capture"));
     wait_json(world.alice_d, &["account", "status", "--account", &world.alice.id], |_| {
-        let Ok(now) = capture_stores(world) else {
-            agreeing.set(0);
-            return false;
+        let now = match capture_stores(world) {
+            Ok(now) => now,
+            Err(error) => {
+                *detail.borrow_mut() = format!("storage capture failed: {error}");
+                agreeing.set(0);
+                return false;
+            }
         };
-        let same = !delivery_receipt_pending(&now)
-            && last
-                .borrow()
-                .as_ref()
-                .is_some_and(|previous| assert_same_stores(previous, &now).is_ok());
+        let comparison = if delivery_receipt_pending(&now) {
+            Err("delivery receipt outbox rows are still pending".into())
+        } else if let Some(previous) = last.borrow().as_ref() {
+            assert_same_stores(previous, &now)
+        } else {
+            Err("waiting for a preceding storage capture".into())
+        };
+        let same = comparison.is_ok();
+        if let Err(error) = comparison {
+            *detail.borrow_mut() = error.to_string().chars().take(1024).collect();
+        }
         agreeing.set(if same { agreeing.get() + 1 } else { 0 });
         *last.borrow_mut() = Some(now);
         agreeing.get() >= AGREEING_CAPTURES
-    })?;
+    })
+    .map_err(|error| format!("{error}; storage settling: {}", detail.borrow()))?;
     last.into_inner().ok_or_else(|| "no settled store capture".into())
 }
 
@@ -681,23 +721,18 @@ fn require_regular(path: &Path) -> e2e::Result<()> {
 fn assert_same_stores(before: &Persistence, after: &Persistence) -> e2e::Result<()> {
     let left = comparable(before);
     let right = comparable(after);
-    if let Some(diff) = nested_diff("client", &left.client, &right.client) {
-        return Err(diff.into());
-    }
-    if let Some(diff) = nested_diff("node", &left.node, &right.node) {
-        return Err(diff.into());
-    }
+    let mut diffs = nested_diff("client", &left.client, &right.client);
+    diffs.extend(nested_diff("node", &left.node, &right.node));
     if left.wal != right.wal {
         let source = if left.wal.len() > right.wal.len() { &left.wal } else { &right.wal };
-        return Err(format!(
+        diffs.push(format!(
             "router wal changed: before={} after={} sample={}",
             left.wal.len(),
             right.wal.len(),
             sample(source.first().map_or("", String::as_str))
-        )
-        .into());
+        ));
     }
-    Ok(())
+    if diffs.is_empty() { Ok(()) } else { Err(diffs.join("; ").into()) }
 }
 
 fn comparable(snapshot: &Persistence) -> Persistence {
@@ -766,7 +801,8 @@ fn field(line: &str, index: usize) -> &str {
     line.split('\t').nth(index).unwrap_or("")
 }
 
-fn nested_diff(label: &str, before: &AccountTables, after: &AccountTables) -> Option<String> {
+fn nested_diff(label: &str, before: &AccountTables, after: &AccountTables) -> Vec<String> {
+    let mut diffs = Vec::new();
     let mut names = before.keys().chain(after.keys()).collect::<Vec<_>>();
     names.sort();
     names.dedup();
@@ -783,7 +819,7 @@ fn nested_diff(label: &str, before: &AccountTables, after: &AccountTables) -> Op
             if before_rows != after_rows {
                 let extra = after_rows.iter().find(|row| !before_rows.contains(row));
                 let missing = before_rows.iter().find(|row| !after_rows.contains(row));
-                return Some(format!(
+                diffs.push(format!(
                     "{label}.{name}.{table} before={} after={} sample={}",
                     before_rows.len(),
                     after_rows.len(),
@@ -792,7 +828,7 @@ fn nested_diff(label: &str, before: &AccountTables, after: &AccountTables) -> Op
             }
         }
     }
-    None
+    diffs
 }
 
 fn sample(row: &str) -> String {
@@ -1003,14 +1039,25 @@ fn take_bob(world: &mut World<'_>) -> e2e::Result<(PathBuf, PathBuf)> {
 }
 
 fn restore_bob(world: &mut World<'_>, socket: PathBuf, root: PathBuf) -> e2e::Result<()> {
+    let started = std::time::Instant::now();
     let restarted = start_daemon_at(socket, root)?;
-    unlock_account(&restarted, world.bob)?;
+    eprintln!("typing reconnect daemon start: {} ms", started.elapsed().as_millis());
+    let started = std::time::Instant::now();
+    unlock_account_without_wait(&restarted, world.bob)?;
+    eprintln!("typing reconnect account unlock: {} ms", started.elapsed().as_millis());
+    let started = std::time::Instant::now();
+    wait_json(&restarted, &["account", "status", "--account", &world.bob.id], |value| {
+        value.get("networking").and_then(Value::as_str) == Some("live")
+    })?;
+    eprintln!("typing reconnect networking live: {} ms", started.elapsed().as_millis());
     world.bob_d = Some(restarted);
     Ok(())
 }
 
 fn reconnect_bob(world: &mut World<'_>) -> e2e::Result<()> {
+    let started = std::time::Instant::now();
     let (socket, root) = take_bob(world)?;
+    eprintln!("typing reconnect daemon stop: {} ms", started.elapsed().as_millis());
     restore_bob(world, socket, root)
 }
 
@@ -1109,6 +1156,7 @@ fn only_listed_client_rows_are_exempt() {
         ("runtime_actor_state", "sync/tick\t7"),
         ("runtime_actor_state", "sync/status/event\t{}"),
         ("runtime_actor_state", "own-contact/last-refresh\t1"),
+        ("runtime_actor_state", "contact-request/maintenance-next\t1"),
         ("runtime_actor_state", "account/networking\t{}"),
         ("runtime_actor_state", "inbox/recovery-revision\t3"),
         ("runtime_outbox", "device_directory\tupdate\tx\t{}"),
@@ -1122,6 +1170,7 @@ fn only_listed_client_rows_are_exempt() {
         ("runtime_actor_state", "sync/attachment/a\t01"),
         ("runtime_actor_state", "sync/tickets\t01"),
         ("runtime_actor_state", "own-contact/last-refresh-extra\t1"),
+        ("runtime_actor_state", "contact-request/maintenance-next-extra\t1"),
         ("runtime_outbox", "runtime_actor_state\tupdate\tsync/attachment/a\t{}"),
         ("runtime_outbox", "device_directory_x\tupdate\tx\t{}"),
         ("message_projection", "dm-pair/session/abc"),

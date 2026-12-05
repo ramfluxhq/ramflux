@@ -10,6 +10,7 @@ use super::{
 use crate::client::identity_authority::HeadUse;
 use crate::prekey::sdk_fetch_prekey_bundle;
 
+#[allow(dead_code, reason = "MLS: allowance removed in D14")]
 pub(super) fn persisted_pair_snapshot(
     client: &RamfluxClient,
     local: &ramflux_crypto::RootQualifiedDeviceRef,
@@ -167,6 +168,7 @@ impl RamfluxClient {
         self.load_pair(local, remote, &id)
     }
     /// A content send: always authorizes against a freshly fetched authority.
+    #[allow(dead_code, reason = "MLS: allowance removed in D14")]
     pub(super) async fn send_pair_session(
         &self,
         engine: &mut impl GatewaySessionAccess,
@@ -176,6 +178,7 @@ impl RamfluxClient {
     }
     /// `fresh_authority` is false only for protocol maintenance sends (pair reset, own-device
     /// control) that re-use an existing authorization under the cached-authority gate.
+    #[allow(dead_code, reason = "MLS: allowance removed in D14")]
     pub(super) async fn send_pair_session_for(
         &self,
         engine: &mut impl GatewaySessionAccess,
@@ -233,6 +236,7 @@ impl RamfluxClient {
         let bundle = recipient_prekey_bundle(self, engine, message, recipient).await?;
         self.new_send_pair(&local, message, bundle)
     }
+    #[allow(dead_code, reason = "MLS: allowance removed in D14")]
     pub(crate) fn send_pair_session_from_url(
         &self,
         local: &ramflux_crypto::RootQualifiedDeviceRef,
@@ -330,6 +334,7 @@ impl RamfluxClient {
     }
 }
 
+#[allow(dead_code, reason = "MLS: allowance removed in D14")]
 async fn recipient_prekey_bundle(
     client: &RamfluxClient,
     engine: &mut impl GatewaySessionAccess,

@@ -17,6 +17,19 @@ pub(crate) struct LegacyReceive<'a> {
 }
 
 impl RamfluxClient {
+    pub fn append_gateway_delivery(&self, entry: &GatewayInboxEntry) -> Result<(), SdkError> {
+        crate::client::routed::validate_routed_ciphertext(entry)?;
+        if self.routed_seen_marker(entry)?.is_some() {
+            return Ok(());
+        }
+        let event = format!("gateway/delivery/v2/{}", self.inbox_admission_key(entry)?);
+        if self.event_body(&event)?.is_some() {
+            return Ok(());
+        }
+        let body = ramflux_protocol::canonical_json_bytes(&entry.envelope)?;
+        self.append_event(&event, "gateway.deliver.opaque", &body)
+    }
+
     pub fn send_direct_message(
         &self,
         conversation_id: &str,
@@ -169,18 +182,74 @@ impl RamfluxClient {
     ) -> Result<(String, GatewayInboxEntry), SdkError> {
         message.ttl = self.content_ttl()?;
         self.resolve_message_recipient(engine.config(), &mut message).await?;
-        let prepared = self.prepare_authored_content(&mut message, None, content)?;
+        let prepared = self.prepare_authored_content(&mut message, content)?;
         let id = message.message_id.clone();
         let entry = self
             .send_plaintext_direct_message_via_gateway_inner(
                 engine,
                 message,
                 &prepared.wire,
-                false,
                 crate::client::routed::Route::direct(),
+                None,
             )
             .await?;
         Ok((id, entry))
+    }
+
+    /// Hand the identical sealed DM bytes to another member device of the DM group.
+    pub(crate) async fn send_prepared_to_group_sibling(
+        &self,
+        engine: &mut impl GatewaySessionAccess,
+        mut message: GatewayDirectMessage,
+    ) -> Result<GatewayInboxEntry, SdkError> {
+        self.require_native_pair_device_not_revoked()?;
+        let prepared = self.prepared_for_group_sibling(&mut message)?;
+        let mut sealed = self.account_db()?.write_transaction(|| {
+            self.seal_routed_for_group_sibling(&engine.config().device_id, &message, &prepared.wire)
+        })?;
+        // The original seal owns the sender evidence; a handoff never replaces it.
+        sealed.authored_inner = None;
+        let envelope = gateway_envelope_from_sealed(
+            self,
+            &engine.sealing_config()?,
+            &mut message,
+            sealed,
+            None,
+        )?;
+        crate::client::recipient_home::submit_addressed(
+            self,
+            engine,
+            envelope,
+            message.recipient_principal_commitment.as_deref(),
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn seal_open_text_via_gateway(
+        &self,
+        engine: &mut impl GatewaySessionAccess,
+        mut message: GatewayDirectMessage,
+        text: &str,
+    ) -> Result<(GatewayDirectMessage, ramflux_protocol::Envelope), SdkError> {
+        let content = ramflux_protocol::message::Content {
+            value: Some(ramflux_protocol::message::content::Value::Message(
+                ramflux_protocol::message::Message { text: text.to_owned(), ..Default::default() },
+            )),
+        };
+        message.ttl = self.content_ttl()?;
+        self.resolve_message_recipient(engine.config(), &mut message).await?;
+        let prepared = self.prepare_authored_content(&mut message, &content)?;
+        let sealed = self.seal_open_message(engine, &message, &prepared.wire).await?;
+        let envelope = gateway_envelope_from_sealed(
+            self,
+            &engine.sealing_config()?,
+            &mut message,
+            sealed,
+            None,
+        )?;
+        self.project_authored_message(&message, &prepared.wire, &message.encrypted_body)?;
+        Ok((message, envelope))
     }
 
     pub(crate) async fn send_plaintext_direct_message_without_franking(
@@ -191,7 +260,7 @@ impl RamfluxClient {
         route: crate::client::routed::Route,
     ) -> Result<GatewayInboxEntry, SdkError> {
         self.send_plaintext_direct_message_via_gateway_inner(
-            engine, message, plaintext, false, route,
+            engine, message, plaintext, route, None,
         )
         .await
     }
@@ -201,8 +270,8 @@ impl RamfluxClient {
         engine: &mut impl GatewaySessionAccess,
         mut message: GatewayDirectMessage,
         plaintext: &[u8],
-        _include_franking_ext: bool,
         route: crate::client::routed::Route,
+        send_cost: Option<crate::send_cost_job::OpenCostJob>,
     ) -> Result<GatewayInboxEntry, SdkError> {
         use prost::Message as _;
         use ramflux_protocol::message as g;
@@ -218,20 +287,37 @@ impl RamfluxClient {
             .ok_or_else(|| SdkError::InboundRejected("generated identity required".into()))?;
         message.message_id = ramflux_protocol::encode_base64url(&identity.id);
         let sealed = self.seal_routed_as(engine, &message, plaintext, route).await?;
-        let envelope =
-            gateway_envelope_from_sealed(&engine.sealing_config()?, &mut message, sealed, None)?;
+        let envelope = gateway_envelope_from_sealed(
+            self,
+            &engine.sealing_config()?,
+            &mut message,
+            sealed,
+            None,
+        )?;
         if matches!(inner.kind, 1 | 4 | 9 | 10) {
             self.project_authored_message(&message, plaintext, &message.encrypted_body)?;
         }
         #[cfg(feature = "itest-rfd-fault")]
         crate::itest_rfd_fault::barrier(crate::itest_rfd_fault::Mode::DmSend).await?;
-        crate::client::recipient_home::submit_addressed(
+        let solved = match &send_cost {
+            Some(job) => Some(crate::send_cost_job::solve(&envelope, job).await?),
+            None => None,
+        };
+        crate::attachment_send::send_reconcile::delivery(self, &message, None)?;
+        let submitted = crate::client::recipient_home::submit_addressed(
             self,
             engine,
             envelope,
             message.recipient_principal_commitment.as_deref(),
+            solved,
         )
-        .await
+        .await;
+        crate::attachment_send::send_reconcile::delivery(
+            self,
+            &message,
+            Some(submitted.as_ref().map(|_| ())),
+        )?;
+        submitted
     }
 
     /// # Errors
@@ -271,6 +357,7 @@ impl RamfluxClient {
             )
             .await?;
         let envelope = crate::dm::gateway_generated_envelope_from_sealed(
+            self,
             &engine.sealing_config()?,
             &mut message,
             sealed,
@@ -280,6 +367,7 @@ impl RamfluxClient {
             engine,
             envelope,
             message.recipient_principal_commitment.as_deref(),
+            None,
         )
         .await
     }
@@ -645,9 +733,47 @@ impl RamfluxClient {
                     created_at: entry.envelope.created_at,
                 },
             )?;
+            self.mark_received_own_projection(message_id, entry)?;
             self.stage_delivery_receipt(conversation_id, message_id, entry)?;
             Ok(())
         })
+    }
+
+    /// A received copy of a message authored by another device of this account is owned
+    /// here too. Ownership follows the authenticated sender root of the entry, which the
+    /// generated identity check already bound to the stored author; nothing the sender
+    /// merely claims is consulted. Rows without an authenticated generated identity stay
+    /// as written.
+    fn mark_received_own_projection(
+        &self,
+        message_id: &str,
+        entry: &GatewayInboxEntry,
+    ) -> Result<(), SdkError> {
+        if !self
+            .account_db()?
+            .actor_state_exists(&format!("routed/generated-identity/{message_id}"))?
+        {
+            return Ok(());
+        }
+        let source = self.authenticated_device_identity(HeadUse::NewAuthorization, entry)?;
+        self.mark_projection_owned_by_own_author(message_id, &source)
+    }
+
+    /// The single ownership decision for a projected message: owned exactly when its
+    /// verified author belongs to this account. The storage write re-checks the stored
+    /// generated author against the runtime account identity in the same statement.
+    /// # Errors
+    /// Returns storage errors, or an authorization refusal when the stored author differs.
+    pub(crate) fn mark_projection_owned_by_own_author(
+        &self,
+        message_id: &str,
+        author: &ramflux_crypto::RootQualifiedDeviceRef,
+    ) -> Result<(), SdkError> {
+        if author.root_commitment() != self.own_account_anchor()? {
+            return Ok(());
+        }
+        self.account_db()?.mark_generated_message_owned(message_id, author)?;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -756,6 +882,7 @@ impl RamfluxClient {
     }
 }
 
+#[allow(dead_code, reason = "MLS: allowance removed in D16")]
 pub(crate) fn franking_report_metadata_for_delivery(
     conversation_id: &str,
     entry: &GatewayInboxEntry,

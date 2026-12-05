@@ -104,6 +104,12 @@ pub(super) fn fields() -> ramflux_protocol::SignedFields {
         signature: String::new(),
     }
 }
+// Fixed diagnostic labels only: never include proofs, identifiers, keys or exporter bytes.
+fn binding_refused(stage: &'static str, reason: &'static str) -> SdkError {
+    tracing::warn!(stage, reason, "custody local binding refused");
+    CustodyRefusal::BindingRefused.into()
+}
+
 impl CustodyConnection<GatewayTcpTlsStream> {
     /// Read this independently configured receiving node's signed identity over a fresh
     /// bounded TLS connection. No account, vault, proof or ordinary session is opened.
@@ -115,7 +121,7 @@ impl CustodyConnection<GatewayTcpTlsStream> {
     ) -> Result<ramflux_crypto::custody::VerifiedNodeRecord, SdkError> {
         tokio::time::timeout(Duration::from_secs(10), async {
             if config.binding_mode == BindingMode::NoChannelBinding {
-                return Err(CustodyRefusal::BindingRefused.into());
+                return Err(binding_refused("discovery", "unbound_discovery"));
             }
             let (_, tls) = ramflux_transport::TcpTlsGatewayClient::connect(
                 "0.0.0.0:0".parse().map_err(|_| invalid())?,
@@ -135,7 +141,7 @@ impl CustodyConnection<GatewayTcpTlsStream> {
         stream: GatewayTcpTlsStream,
     ) -> Result<ramflux_crypto::custody::VerifiedNodeRecord, SdkError> {
         if config.binding_mode == BindingMode::NoChannelBinding {
-            return Err(CustodyRefusal::BindingRefused.into());
+            return Err(binding_refused("discovery_stream", "unbound_discovery"));
         }
         let opened = Self::open_stream(&config, stream).await?;
         let pins = opened.pins;
@@ -305,7 +311,7 @@ impl<S: ramflux_transport::GatewaySessionTransport + Send> CustodyConnection<S> 
     {
         if config.binding_mode == BindingMode::NoChannelBinding && !config.allow_no_channel_binding
         {
-            return Err(CustodyRefusal::BindingRefused.into());
+            return Err(binding_refused("connect", "unbound_disabled"));
         }
         let capacity_key = super::capacity_backoff::key(&config);
         super::capacity_backoff::check(&capacity_key)?;
@@ -358,29 +364,63 @@ impl<S: ramflux_transport::GatewaySessionTransport + Send> CustodyConnection<S> 
             .await?;
         // A pending account retains the server's reset across daemon restarts.
         super::capacity_hint::check_account(&authority.account, now()?)?;
-        let (mut transport, opened) = Self::open_admitted(config, &mut open, budget).await?;
-        let mut connection = Self::from_authority(authority, opened, config);
+        let (transport, opened) = Self::open_admitted(config, &mut open, budget).await?;
+        let connection = Self::from_authority(authority, opened, config);
         if proof_only {
             return Ok((transport, connection));
         }
-        let actions = connection.registration_actions()?;
+        connection.finish_registration(config, &mut open, budget, transport).await
+    }
+    async fn finish_registration<T, F, Fut>(
+        mut self,
+        config: &CustodyNetworkConfig,
+        open: &mut F,
+        budget: &mut super::retry::Budget,
+        mut transport: T,
+    ) -> Result<(T, Self), SdkError>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<(T, S), SdkError>>,
+    {
+        let fingerprint = self.registration_fingerprint(config)?;
+        let mut actions = self.registration_actions()?;
+        let mut restoring = self.account.last_registration_hash() == Some(&fingerprint);
+        if restoring {
+            actions = vec![CustodyProofAction::OpenSession];
+        }
         let mut next = 0;
         loop {
-            match budget.attempt(connection.register(&actions, &mut next)).await {
+            match budget.attempt(self.register(&actions, &mut next)).await {
                 Ok(()) => {
-                    budget.attempt(connection.persist_live(&config.account_root)).await?;
-                    complete_publication(connection.publishing.clone()).await?;
-                    return Ok((transport, connection));
+                    self.account.confirm_registration(fingerprint.clone());
+                    budget.attempt(self.persist_live(&config.account_root)).await?;
+                    complete_publication(self.publishing.clone()).await?;
+                    return Ok((transport, self));
+                }
+                Err(error)
+                    if restoring
+                        && matches!(
+                            error.custody_refusal(),
+                            Some(
+                                CustodyRefusal::AuthorityUnavailable
+                                    | CustodyRefusal::UpdateRequired
+                            )
+                        ) =>
+                {
+                    // Only a definite absent/stale registration justifies publication. A Busy,
+                    // transport error or failed binding must never multiply proof demand.
+                    restoring = false;
+                    actions = self.registration_actions()?;
+                    next = 0;
                 }
                 Err(error) if super::retry::is_busy(&error) => {
-                    let authority = connection.into_authority();
+                    let authority = self.into_authority();
                     // Release the refused endpoint/stream before backoff and use a fresh exporter.
                     drop(transport);
                     budget.pause().await?;
-                    let (replacement, opened) =
-                        Self::open_admitted(config, &mut open, budget).await?;
+                    let (replacement, opened) = Self::open_admitted(config, open, budget).await?;
                     transport = replacement;
-                    connection = Self::from_authority(authority, opened, config);
+                    self = Self::from_authority(authority, opened, config);
                 }
                 Err(error) => return Err(error),
             }
@@ -423,17 +463,27 @@ impl<S: ramflux_transport::GatewaySessionTransport + Send> CustodyConnection<S> 
             || binding_mode != config.binding_mode
             || !record.body.channel_binding_modes.contains(&binding_mode)
         {
-            return Err(CustodyRefusal::BindingRefused.into());
+            return Err(binding_refused("open", "node_scope"));
         }
         if binding_mode == BindingMode::DirectExporter {
             let expected = record
                 .body
                 .client_tls_certificate_sha256
                 .as_deref()
-                .ok_or(CustodyRefusal::BindingRefused)?;
+                .ok_or_else(|| binding_refused("open", "certificate_pin_missing"))?;
             stream.verify_custody_certificate_pin(expected)?;
         }
-        let pins = super::discovery::authenticate(config, &mut stream, *record).await?;
+        let pins = super::discovery::authenticate(config, &mut stream, *record).await.inspect_err(
+            |error| {
+                if matches!(error, SdkError::CustodyNetwork(CustodyRefusal::BindingRefused)) {
+                    tracing::warn!(
+                        stage = "discovery",
+                        reason = "node_history",
+                        "custody local binding refused"
+                    );
+                }
+            },
+        )?;
         if binding_mode == BindingMode::NoChannelBinding {
             tracing::warn!(node_id=%config.node_id,"custody connection explicitly uses no_channel_binding");
             let log_root = config.account_root.clone();
@@ -477,6 +527,19 @@ impl<S: ramflux_transport::GatewaySessionTransport + Send> CustodyConnection<S> 
         Ok((self.stream, self.account, self.device, self.credentials))
     }
 
+    fn registration_fingerprint(&self, config: &CustodyNetworkConfig) -> Result<String, SdkError> {
+        // Local durable evidence only: every reconnect still proves the new TLS channel.
+        object_hash(&serde_json::json!({
+            "record_hash": object_hash(self.account.record())?,
+            "device": self.device,
+            "bundle": self.prekey_bundle()?,
+            "node_id": config.node_id,
+            "node_public_key": config.node_public_key,
+            "audience": self.audience,
+        }))
+        .map_err(Into::into)
+    }
+
     /// Publish, register, open. A headless account publishes only with its saved approval (the
     /// `AgentPublish` action); without one, registration is refused.
     fn registration_actions(&self) -> Result<Vec<CustodyProofAction>, SdkError> {
@@ -511,20 +574,30 @@ impl<S: ramflux_transport::GatewaySessionTransport + Send> CustodyConnection<S> 
                     return Err(error);
                 }
             };
-            match (*next, response) {
-                (0, CustodyServerFrame::Published { record_hash })
-                    if !publishing && record_hash == object_hash(self.account.record())? => {}
-                (0, CustodyServerFrame::AgentPublished { receipt }) if publishing => {
+            match (action, response) {
+                (
+                    CustodyProofAction::Publish { .. },
+                    CustodyServerFrame::Published { record_hash },
+                ) if !publishing && record_hash == object_hash(self.account.record())? => {}
+                (
+                    CustodyProofAction::AgentPublish { .. },
+                    CustodyServerFrame::AgentPublished { receipt },
+                ) => {
                     self.accept_receipt(*receipt).await?;
                 }
-                (1, CustodyServerFrame::Registered { device_ref, target_delivery_id })
-                    if device_ref == self.device
-                        && target_delivery_id
-                            == ramflux_protocol::qualified_device_id(
-                                &self.device.account_anchor,
-                                &self.device.device_id,
-                            )? => {}
-                (2, CustodyServerFrame::SessionEstablished { session }) => {
+                (
+                    CustodyProofAction::Register { .. },
+                    CustodyServerFrame::Registered { device_ref, target_delivery_id },
+                ) if device_ref == self.device
+                    && target_delivery_id
+                        == ramflux_protocol::qualified_device_id(
+                            &self.device.account_anchor,
+                            &self.device.device_id,
+                        )? => {}
+                (
+                    CustodyProofAction::OpenSession,
+                    CustodyServerFrame::SessionEstablished { session },
+                ) => {
                     if session.device_ref != self.device
                         || session.binding_mode != self.mode
                         || session.record_hash != object_hash(self.account.record())?
@@ -589,7 +662,21 @@ impl<S: ramflux_transport::GatewaySessionTransport + Send> CustodyConnection<S> 
         }
         Ok(())
     }
+    fn require_ordinary_data_owner(&self) -> Result<(), SdkError> {
+        self.require_open_data_owner()?;
+        if let Some(reader) = &self.pairing_admission {
+            reader.require_no_refresh()?;
+        }
+        Ok(())
+    }
     pub(crate) async fn prove(
+        &mut self,
+        action: CustodyProofAction,
+    ) -> Result<CustodyServerFrame, SdkError> {
+        self.require_ordinary_data_owner()?;
+        self.prove_admitted(action).await
+    }
+    async fn prove_admitted(
         &mut self,
         action: CustodyProofAction,
     ) -> Result<CustodyServerFrame, SdkError> {
@@ -608,7 +695,7 @@ impl<S: ramflux_transport::GatewaySessionTransport + Send> CustodyConnection<S> 
             || challenge.audience != self.audience
             || challenge.action_hash != ramflux_protocol::custody::custody_action_hash(&action)?
         {
-            return Err(CustodyRefusal::BindingRefused.into());
+            return Err(binding_refused("challenge", "challenge_scope"));
         }
         let nonce: [u8; 32] = ramflux_protocol::decode_base64url(&challenge.challenge_nonce)
             .map_err(|_| invalid())?
@@ -622,7 +709,7 @@ impl<S: ramflux_transport::GatewaySessionTransport + Send> CustodyConnection<S> 
             _ => self.account.record(),
         };
         if record.body.account_anchor != self.device.account_anchor {
-            return Err(CustodyRefusal::BindingRefused.into());
+            return Err(binding_refused("prove", "account_anchor"));
         }
         let certificate = record
             .body
@@ -639,7 +726,7 @@ impl<S: ramflux_transport::GatewaySessionTransport + Send> CustodyConnection<S> 
                 self.credentials.signing.signing_key.verifying_key().to_bytes(),
             )
         {
-            return Err(CustodyRefusal::BindingRefused.into());
+            return Err(binding_refused("prove", "branch_key"));
         }
         let issued = now()?;
         let proof = sign_branch_proof_v3(
@@ -674,7 +761,7 @@ impl<S: ramflux_transport::GatewaySessionTransport + Send> CustodyConnection<S> 
         &mut self,
         action: CustodySessionAction,
     ) -> Result<CustodyServerFrame, SdkError> {
-        self.require_open_data_owner()?;
+        self.require_ordinary_data_owner()?;
         super::capacity_backoff::check(&self.capacity_key)?;
         let session = self.session.as_ref().ok_or(CustodyRefusal::SessionRequired)?;
         let clock = now()?;
@@ -758,7 +845,10 @@ pub(super) async fn exchange<S: ramflux_transport::GatewaySessionTransport + ?Si
         let bytes = stream.recv_custody_frame().await?;
         let response: CustodyServerFrame = decode(&bytes, MAX_CUSTODY_FRAME_BYTES)?;
         if let CustodyServerFrame::Refused { code, capacity, retry } = response {
-            if matches!(code, CustodyRefusal::Capacity | CustodyRefusal::Busy) {
+            if matches!(
+                code,
+                CustodyRefusal::Capacity | CustodyRefusal::Busy | CustodyRefusal::BindingRefused
+            ) {
                 let (phase, action) = match request {
                     CustodyClientFrame::CustodyOpen { .. } => ("open", "identity"),
                     CustodyClientFrame::NodeIdentity { .. } => ("identity", "identity"),
@@ -822,3 +912,5 @@ mod dm_fs_v3_tests {
         Ok(())
     }
 }
+
+mod renewal;

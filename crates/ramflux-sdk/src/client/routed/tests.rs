@@ -37,20 +37,17 @@ impl Fixture {
         device_seed: u8,
         epoch: u64,
     ) -> Result<Self, SdkError> {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_nanos());
-        let root = ramflux_test_support::TestPath::new()
-            .expect("test: allocate fixture directory")
-            .child(format!("ramflux-routed-{id}-{}-{sequence}-{now}", std::process::id()));
-        let mut client = RamfluxClient::new();
-        client.create_identity_root(principal, [root_seed; 32]);
-        client.create_device_branch(principal, id, epoch, [device_seed; 32]);
-        client.open_account_index(&root)?;
-        client.create_account(id, id)?;
-        client.unlock_account(id, b"routed-test")?;
-        client.initialize_and_publish_prekey_bundle(principal, id, id, [device_seed; 32], None)?;
-        Ok(Self { root, client, id: id.to_owned(), native: None })
+        let _ = (root_seed, device_seed, epoch);
+        // `id` is the device label. `principal` is the account. Seeds no longer select keys.
+        let mut fixture = crate::client::native_test_support::Fixture::blocking(principal, id)
+            .map_err(|error| invalid(&format!("native routed fixture: {error}")))?;
+        let client = std::mem::take(&mut fixture.client);
+        Ok(Self {
+            root: fixture.root.0.clone(),
+            client,
+            id: id.to_owned(),
+            native: Some(Box::new(fixture)),
+        })
     }
     async fn native(id: &str, _seed: u8) -> Result<Self, SdkError> {
         let mut fixture =
@@ -91,53 +88,6 @@ impl Fixture {
             id: id.into(),
             native: Some(Box::new(fixture)),
         })
-    }
-    async fn reopen_native(&mut self) -> Result<(), SdkError> {
-        let vault = self.native.as_ref().ok_or_else(|| invalid("native fixture"))?.vault.clone();
-        self.client.active_account_db = None;
-        self.client.unlock_account(&self.id, b"native fixture data passphrase")?;
-        self.client.initialize_born_v3_branch(&self.id, vault).await?;
-        self.client.persist_observed_identity_directory_now(&self.manifest()?)?;
-        Ok(())
-    }
-    fn create_shared_group(
-        &self,
-        group: &str,
-        conversation: &str,
-    ) -> Result<ramflux_crypto::VerifiedGroupState, SdkError> {
-        let native = self.native.as_ref().ok_or_else(|| invalid("native group fixture"))?;
-        let primary = self
-            .client
-            .born_v3_account
-            .as_ref()
-            .ok_or(SdkError::CustodySetupInvalid)?
-            .group_primary(native.vault.as_ref())?;
-        self.client.shared_group_create_with_primary(
-            group,
-            conversation,
-            None,
-            &self.config()?.target_delivery_id,
-            Some(&primary),
-        )
-    }
-    fn change_shared_group(
-        &self,
-        group: &str,
-        change: ramflux_protocol::GroupStateChange,
-    ) -> Result<ramflux_crypto::VerifiedGroupState, SdkError> {
-        let native = self.native.as_ref().ok_or_else(|| invalid("native group fixture"))?;
-        let primary = self
-            .client
-            .born_v3_account
-            .as_ref()
-            .ok_or(SdkError::CustodySetupInvalid)?
-            .group_primary(native.vault.as_ref())?;
-        self.client.shared_group_change_with_primary(
-            group,
-            &self.config()?.target_delivery_id,
-            change,
-            Some(&primary),
-        )
     }
     fn manifest(&self) -> Result<SdkDeviceManifestResponse, SdkError> {
         if let Some(native) = &self.native {
@@ -198,25 +148,6 @@ fn fixture_peer_reference(client: &RamfluxClient, principal: &str) -> Result<Str
         .ok_or_else(|| invalid("fixture peer root"))?;
     Ok(ramflux_protocol::qualified_device_id(root, principal)?)
 }
-// Fixture callers name the intended member explicitly; no directory name lookup grants authority.
-fn fixture_member(client: &RamfluxClient, group: &str, member: &Fixture) -> Result<(), SdkError> {
-    let manifest = member.manifest()?;
-    client.observe_device_manifest_json(
-        serde_json::to_value(&manifest)?,
-        &manifest.principal_commitment,
-    )?;
-    client.add_group_member(group, &member.reference()?, "member")?;
-    Ok(())
-}
-fn fixture_group(client: &RamfluxClient, group: &str, owner: &Fixture) -> Result<(), SdkError> {
-    let manifest = owner.manifest()?;
-    client.observe_device_manifest_json(
-        serde_json::to_value(&manifest)?,
-        &manifest.principal_commitment,
-    )?;
-    client.create_group(group, &owner.reference()?)?;
-    Ok(())
-}
 fn message(id: &str, conversation: &str) -> GatewayDirectMessage {
     GatewayDirectMessage {
         conversation_id: conversation.to_owned(),
@@ -265,13 +196,13 @@ fn generated_delivery(
     };
     let prepared = sender.client.prepare_authored_message(
         &mut request,
-        None,
         &ramflux_protocol::message::Message { text: text.into(), ..Default::default() },
     )?;
     let message = request.message_id.clone();
     let (mut request, sealed) =
         seal_native_fixture(sender, receiver, request, &prepared.wire, Route::direct())?;
     let envelope = crate::dm::gateway_generated_envelope_from_sealed(
+        &sender.client,
         &crate::bus::connection_manager::SessionMetadata::sealing_config_for(&own)?,
         &mut request,
         sealed,
@@ -330,6 +261,8 @@ fn seal_nested(
     {
         review::trust(sender, receiver)?;
     }
+    share_custody(sender, receiver)?;
+    crate::client::native_test_support::mls::ensure_dm(&sender.client, &receiver.client, 0)?;
     message.recipient_principal_commitment = Some(receiver.client.own_account_anchor()?);
     if let Some(native) = &receiver.native {
         message.target_delivery_id = native.config.target_delivery_id.clone();
@@ -347,7 +280,7 @@ fn seal_nested(
         &message,
         None,
     );
-    let (mut session, header, hash) = if let Ok(value) = existing {
+    let (_session, _header, _hash) = if let Ok(value) = existing {
         value
     } else {
         let aad = associated_data(&message.envelope_id, &sender.id, &receiver.id, &hash)?;
@@ -364,13 +297,7 @@ fn seal_nested(
         &message,
         body,
         route,
-        SealPair {
-            local: &sender.id,
-            remote: &receiver.reference()?,
-            session: &mut session,
-            header,
-            bundle: hash,
-        },
+        SealPair { local: &sender.id, remote: &receiver.reference()? },
     )?;
     Ok((message, sealed))
 }
@@ -385,6 +312,8 @@ fn seal_native_fixture(
     if message.source_principal_id == sender.id {
         message.source_principal_id.clone_from(&config.principal_id);
     }
+    share_custody(sender, receiver)?;
+    crate::client::native_test_support::mls::ensure_dm(&sender.client, &receiver.client, 0)?;
     let recipient = receiver.client.owned_device_identity()?;
     let request = sender.client.routed_send_material_request(&config, &message)?;
     let material = SendMaterial {
@@ -400,7 +329,7 @@ fn seal_native_fixture(
         },
     };
     sender.client.account_db()?.write_transaction(|| {
-        let (mut session, header, bundle) = sender.client.prepared_send_pair(
+        sender.client.prepared_send_gate(
             &config,
             &message,
             material,
@@ -410,17 +339,21 @@ fn seal_native_fixture(
             &message,
             body,
             route,
-            SealPair {
-                local: &sender.id,
-                remote: recipient.storage_key(),
-                session: &mut session,
-                header,
-                bundle,
-            },
+            SealPair { local: &sender.id, remote: recipient.storage_key() },
         )?;
         Ok((message, sealed))
     })
 }
+fn share_custody(sender: &Fixture, receiver: &Fixture) -> Result<(), SdkError> {
+    if let Some(peer) = &receiver.native {
+        sender.client.persist_observed_identity_directory_now(&peer.manifest)?;
+    }
+    if let Some(peer) = &sender.native {
+        receiver.client.persist_observed_identity_directory_now(&peer.manifest)?;
+    }
+    Ok(())
+}
+
 fn seal_as(
     sender: &Fixture,
     receiver: &Fixture,
@@ -526,7 +459,7 @@ fn assert_compact_frame_admitted(entry: &GatewayInboxEntry) -> Result<(), SdkErr
     assert!(
         sizes.complete_frame_bytes <= ramflux_protocol::message::outer::MAX_COMPLETE_FRAME_BYTES
     );
-    assert!(sizes.bootstrap_capsule_bytes > 0);
+    assert_eq!(sizes.bootstrap_capsule_bytes, 0, "an MLS frame carries no X3DH bootstrap capsule");
     assert_ne!(entry.envelope.source_device_id, "");
     assert_ne!(entry.envelope.source_device_id, "local");
     Ok(())
@@ -614,70 +547,6 @@ impl ramflux_transport::GatewaySessionFrameSource for NoNetwork {
             Err(ramflux_transport::TransportError::Quic("unexpected network".to_owned()))
         })
     }
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn group_control_and_message_route_without_conversation_hint_and_reject_conflicting_link()
--> Result<(), SdkError> {
-    use ramflux_protocol::message as g;
-    let a = Fixture::native_named("alice", 101).await?;
-    let mut b = Fixture::native_named("bob", 111).await?;
-    let group = "private-group";
-    let conversation = "private-group-conversation";
-    effect_marker_tests::group_ready(&a, &mut b, group)?;
-    let control = effect_marker_tests::group_control_entry(&a, &b, group, conversation)?;
-    let outer = serde_json::to_string(&control)?;
-    assert!(!outer.contains(conversation));
-    assert!(!outer.contains(group));
-    let mut engine = GatewaySessionEngine::with_test_transport(b.config()?, Box::new(NoNetwork));
-    let delivery = b.client.apply_routed_entry(&mut engine, &review::pool()?, &control).await?;
-    assert_eq!(delivery.routing.ok_or_else(|| invalid("control route"))?.kind, Kind::GroupControl);
-    let identity = a.client.allocate_generated_identity(
-        conversation,
-        crate::client::generated_identity::now_ms(),
-        false,
-    )?;
-    let id = ramflux_protocol::encode_base64url(&identity.id);
-    let exact = a.client.encrypt_generated_group_inner(
-        group,
-        &a.id,
-        identity,
-        &g::Message { text: "private group text".into(), ..Default::default() },
-    )?;
-    let mut entry =
-        effect_marker_tests::generated_control_entry(&a, &b, &exact, Route::group_message(group))?;
-    entry.inbox_seq = 2;
-    let delivery = b.client.apply_routed_entry(&mut engine, &review::pool()?, &entry).await?;
-    assert_eq!(delivery.routing.ok_or_else(|| invalid("message route"))?.kind, Kind::GroupMessage);
-    assert_eq!(
-        b.client.generated_message_detail(conversation, &id)?.message.text.as_deref(),
-        Some("private group text")
-    );
-    let mut metadata = b
-        .client
-        .account_db()?
-        .client_record("group", group)?
-        .ok_or_else(|| invalid("group record"))?;
-    metadata["conversation_id"] = serde_json::json!("conflicting-conversation");
-    metadata["conversation_ids"] = serde_json::json!(["conflicting-conversation"]);
-    b.client.account_db()?.persist_client_record("group", group, &metadata)?;
-    let identity = a.client.allocate_generated_identity(
-        conversation,
-        crate::client::generated_identity::now_ms(),
-        false,
-    )?;
-    let exact = a.client.encrypt_generated_group_inner(
-        group,
-        &a.id,
-        identity,
-        &g::Message { text: "second group text".into(), ..Default::default() },
-    )?;
-    let mut next =
-        effect_marker_tests::generated_control_entry(&a, &b, &exact, Route::group_message(group))?;
-    next.inbox_seq = 3;
-    assert!(b.client.apply_routed_entry(&mut engine, &review::pool()?, &next).await.is_err());
-    assert_eq!(b.client.direct_chat_messages(conversation)?.len(), 1);
-    Ok(())
 }
 
 struct ReceivingGateway {
@@ -786,7 +655,6 @@ async fn generated_receive_acks_after_commit_and_serves_durable_reader()
         };
         let prepared = a.client.prepare_authored_message(
             &mut message,
-            None,
             &g::Message { text: "committed before native ACK".into(), ..Default::default() },
         )?;
         let envelope = a.seal_inner_to_with_id(&b, &prepared.wire, &message.envelope_id)?;
@@ -885,9 +753,6 @@ mod retirement_guard;
 #[path = "r9_tests.rs"]
 mod r9;
 
-#[path = "legacy_group_auth_tests.rs"]
-mod legacy_group_auth;
-
 #[path = "contact_resolution_tests.rs"]
 mod contact_resolution;
 #[path = "discovery_tests.rs"]
@@ -921,82 +786,6 @@ fn r5_direct_messages_cannot_preclaim_group_ids() -> Result<(), SdkError> {
     assert!(direct.starts_with("routed:"));
     Ok(())
 }
-#[test]
-fn r5_legacy_group_messages_have_a_seven_day_upgrade_window() -> Result<(), SdkError> {
-    let alice = Fixture::new("alice", 11)?;
-    let bob = Fixture::new("bob", 21)?;
-    let entry = seal(&alice, &bob, message("wire", "thread"), b"hello")?;
-    let mut route = routing(&message("legacy", "thread"), Route::group_message("g"));
-    route.group_message_id = None;
-    let legacy = entry.clone();
-    let start = legacy.envelope.created_at;
-    let installed = bob
-        .client
-        .account_db()?
-        .load_actor_state::<i64>("group-message/upgrade-start")?
-        .ok_or(SdkError::IdentityRootMissing)?;
-    assert!(installed <= start);
-    bob.client.account_db()?.persist_actor_state("group-message/upgrade-start", &start)?;
-    let actual = bob.client.projection_id(&legacy, &route)?;
-    let source = bob.client.authenticated_device_identity(HeadUse::NewAuthorization, &legacy)?;
-    assert_eq!(
-        actual,
-        ramflux_protocol::group_message_id(
-            "g",
-            source.root_commitment(),
-            source.device_id(),
-            &legacy.envelope.envelope_id
-        )?
-    );
-    bob.client
-        .account_db()?
-        .persist_actor_state("group-message/upgrade-start", &(start - 8 * 86400))?;
-    assert!(bob.client.projection_id(&legacy, &route).is_err());
-    route.group_message_id = Some("modern".into());
-    assert!(bob.client.projection_id(&legacy, &route).is_ok());
-    Ok(())
-}
-#[tokio::test]
-async fn r5_outsider_controls_are_rejected_before_directory_io() -> Result<(), SdkError> {
-    use crate::client::shared_group::{GroupControlBody, GroupControlPacket};
-    let outsider = Box::pin(Fixture::native("alice", 11)).await?;
-    let owner = Box::pin(Fixture::native("bob", 21)).await?;
-    owner.create_shared_group("g", "thread")?;
-    let entry = seal(&outsider, &owner, message("outsider", "thread"), b"hello")?;
-    let packet = GroupControlPacket::new(GroupControlBody::DeviceSet {
-        group_id: "g".into(),
-        actor: outsider.client.owned_group_actor(&outsider.config()?.target_delivery_id)?,
-        device_set_epoch: 1,
-    });
-    let engine = GatewaySessionEngine::with_test_transport(owner.config()?, Box::new(NoNetwork));
-    let route = routing(&message("outsider", "thread"), Route::group_control("g"));
-    assert!(matches!(
-        owner.client.prepare_group_control(&engine, &entry, &route, &packet).await,
-        Err(SdkError::Storage(StorageError::GroupPermissionDenied))
-    ));
-    let outsider_actor =
-        outsider.client.owned_group_actor(&outsider.config()?.target_delivery_id)?;
-    owner.change_shared_group(
-        "g",
-        ramflux_protocol::GroupStateChange::Add {
-            member: outsider_actor.identity,
-            role: ramflux_protocol::SharedGroupRole::Member,
-        },
-    )?;
-    let key =
-        format!("group-control:{}", outsider.client.owned_device_identity()?.root_commitment());
-    for _ in 0..32 {
-        assert!(owner.client.account_db()?.charge_contact_request(
-            &key,
-            32,
-            60,
-            now_unix_timestamp()
-        )?);
-    }
-    assert!(matches!(owner.client.prepare_group_control(&engine, &entry, &route, &packet).await,
-        Err(SdkError::InboundPending(reason)) if reason == "group control source rate exceeded"));
-    Ok(())
-}
 
 #[path = "candidate_nested_decode_tests.rs"]
 mod candidate_nested_decode;
@@ -1007,37 +796,12 @@ mod candidate_binding;
 #[path = "candidate_report_tests.rs"]
 mod candidate_report;
 
-#[path = "native_group_conversation_tests.rs"]
-mod native_group_conversation;
-
 #[path = "revocation_receive_tests.rs"]
 mod revocation_receive_tests;
 
 #[path = "effect_marker_tests.rs"]
 mod effect_marker_tests;
 
-#[test]
-fn legacy_override_cannot_admit_v1_with_an_active_pair() -> Result<(), SdkError> {
-    const CHILD: &str = "RAMFLUX_TEST_LEGACY_OVERRIDE_GUARD_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let status = std::process::Command::new(std::env::current_exe()?)
-            .args([
-                "--exact",
-                "client::routed::tests::legacy_override_cannot_admit_v1_with_an_active_pair",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("RAMFLUX_ALLOW_LEGACY_V1", "1")
-            .status()?;
-        assert!(status.success(), "legacy override admitted a v1 path");
-        return Ok(());
-    }
-    let alice = Fixture::new("alice", 21)?;
-    let bob = Fixture::new("bob", 31)?;
-    let _ = seal(&alice, &bob, message("current-pair", "thread"), b"current route")?;
-    assert!(alice.client.v2_blocks_legacy(&bob.reference()?)?);
-    Ok(())
-}
 #[path = "candidate_ephemeral_tests.rs"]
 pub(super) mod candidate_ephemeral;
 

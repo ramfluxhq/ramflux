@@ -82,6 +82,26 @@ impl RamfluxClient {
         }
     }
 
+    /// Fetch, verify and cache the manifest of the sender `root` of `envelope`.
+    ///
+    /// The origin is the one [`Self::sender_manifest_origin`] selects: a first message from a
+    /// foreign node carries only the verified source home stamped by this node's federation, so
+    /// the manifest comes from that home and never from this node's own directory.
+    ///
+    /// # Errors
+    /// Returns an error when the origin, the fetch, the verification or the cache write fails.
+    pub(crate) async fn cache_inbound_sender_manifest(
+        &self,
+        gateway: &GatewaySessionConfig,
+        envelope: &ramflux_protocol::Envelope,
+        root: &str,
+        source: &str,
+    ) -> Result<SdkDeviceManifestResponse, SdkError> {
+        let origin = self.sender_manifest_origin(envelope, root)?;
+        let manifest = fetch_sender_manifest(gateway, origin, root).await?;
+        self.accept_fetched_device_manifest(manifest, root, source)
+    }
+
     /// Fetch `root` from its card pin or remembered verified source.
     ///
     /// A remote origin never falls back to the local gateway.
@@ -97,7 +117,7 @@ impl RamfluxClient {
         fetch_sender_manifest(gateway, origin, root).await
     }
 
-    fn remember_source_home(
+    pub(crate) fn remember_source_home(
         &self,
         root: &str,
         home: &str,

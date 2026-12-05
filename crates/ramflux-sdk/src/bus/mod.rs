@@ -3,6 +3,8 @@
 
 mod account_local;
 pub(crate) mod account_runtime;
+mod avatar;
+pub(crate) use avatar::image::sanitize as sanitize_avatar;
 mod background;
 #[cfg(test)]
 pub(crate) use account_runtime::apply_ack_flush;
@@ -17,6 +19,7 @@ pub(crate) mod attachment_plane;
 mod attachment_scheduler;
 pub(crate) mod backup_jobs;
 pub mod client;
+mod client_prompt;
 mod command_admission;
 mod connection;
 pub(crate) mod connection_manager;
@@ -44,15 +47,16 @@ pub(crate) mod data_root_lock;
 pub(crate) mod delivery_receipts;
 pub mod dispatch;
 mod events;
+pub(crate) use events::stamp_group_event;
 #[expect(dead_code, reason = "resume fence port follows in the next integration round")]
 mod gateway_resume;
 mod generated_typing;
-pub(crate) mod group_conversation;
-mod group_delivery;
+mod group_events;
 mod host_branch;
 mod host_manage;
 pub mod io;
 mod journal;
+pub(crate) use journal::retention as retain_events;
 mod lifecycle;
 mod lifecycle_registry;
 mod metadata;
@@ -68,21 +72,22 @@ pub(crate) mod read_model;
 mod readers;
 mod requests;
 pub(crate) mod secrets;
+pub(crate) mod session_event;
 mod session_lease;
-mod shared_group_sync;
 pub use session_lease::SessionLeasePriority;
-pub mod shared_snapshot;
-mod username_directory;
-#[cfg(feature = "c-abi")]
-pub(crate) mod wake_fetch;
-pub(crate) use shared_group_sync::enqueue as enqueue_shared_group;
 pub(crate) mod push_receiver;
+pub mod shared_snapshot;
 mod socket;
 pub mod state;
 mod subscription;
+#[cfg(feature = "c-abi")]
+pub(crate) use subscription::access_revoked as subscription_access_revoked;
 mod supervisor;
 pub(crate) mod sync_driver;
 mod sync_status;
+pub(crate) mod username_directory;
+#[cfg(feature = "c-abi")]
+pub(crate) mod wake_fetch;
 
 pub use client::*;
 pub use daemon::*;

@@ -116,6 +116,9 @@ async fn run() -> TestResult {
                 ),
             transfer_profile:
                 ramflux_protocol::custody::pairing::context_v3::TransferProfile::FullAccountDataV1,
+
+            device_label: None,
+            platform: None,
         })?,
     );
     assert!(!runtime.apply(begin).await?, "test: long source begin stopped its account owner");
@@ -257,8 +260,9 @@ fn runtime(
     let (preempt_owner, preempt) = watch::channel(0);
     let (shutdown_owner, shutdown) = watch::channel(false);
     let (events, _batches) = mpsc::channel(1);
-    let (connection_sender, connection_work) = mpsc::channel(1);
-    let (head_completion_sender, head_rx) = mpsc::channel(1);
+    let (connection_sender, connection_work) =
+        crate::bus::connection_manager::WorkSender::channel(1);
+    let (head_completion_sender, head_rx) = crate::bus::connection_manager::WorkSender::channel(1);
     Ok((
         AccountRuntime {
             attachment_sends:
@@ -295,9 +299,11 @@ fn runtime(
             publications: std::collections::VecDeque::new(),
             ready_commands: crate::bus::account_runtime::ready_commands::Queue::default(),
             resume_receive_until: None,
+            groups: None,
             transient: super::super::TransientHost::default(),
             pairing: crate::bus::account_runtime::pairing_calls::Calls::default(),
             username: crate::bus::account_runtime::username_calls::Calls::default(),
+            open_cost: crate::bus::account_runtime::open_cost_calls::Calls::default(),
             receive_gate_hook: None,
             courier_events: None,
         },

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Span Brain
 
-//! The live generated own-copy worker uses the same native raw-Inner carrier as history.
+//! Pre-Add ciphertext stays unreadable; late siblings use authenticated history import.
+use super::late_history::Captured;
 use super::*;
-use crate::client::own_device_copy::OwnMessageInput;
 use ramflux_protocol::message as g;
 
 #[tokio::test(flavor = "current_thread")]
@@ -47,210 +47,107 @@ pub(crate) async fn exercise_order(erase: bool, history_first: bool) -> TestResu
             })),
         },
     )?;
-    super::authored::capture_before_enrollment(&source, &peer, &conversation, &owner, &exact)?;
-    let mut sibling = source.enroll_sibling("live-copy-sibling", "sibling").await?;
-    Box::pin(super::authored_edit::deliver_contact(&source, &peer, &mut sibling, &conversation))
-        .await?;
-    let envelope = seal_live_copy(&source, &sibling, &conversation)?;
-    assert_eq!(envelope.schema, g::outer::CANDIDATE_ENVELOPE_SCHEMA);
-    assert_eq!(envelope.delivery_class, ramflux_protocol::DeliveryClass::Message);
-    let retry = envelope.clone();
-    let historical_packet = if history_first {
-        Some(Box::pin(import_history(&source, &mut sibling, 2)).await?)
-    } else {
-        None
-    };
-    if history_first {
-        assert_eq!(
-            sibling.client.account_db()?.message_content(&owner)?,
-            Some(exact.clone()),
-            "generated history did not restore the original authored revision"
-        );
-        if erase {
-            Box::pin(erase_and_replay(&source, &mut sibling, &conversation, &owner, retry)).await?;
-            return Ok(());
-        }
-    }
-    sibling.receive(envelope, if history_first { 3 } else { 2 }).await?;
+    let captured = super::late_history::capture(&source, &peer, &conversation, &owner, &exact)?;
+    let sibling = source.enroll_sibling("live-copy-sibling", "sibling").await?;
+    captured.admit_and_refuse(&source, &peer, &sibling)?;
+    assert!(
+        sibling.client.account_db()?.message_content(&owner)?.is_none(),
+        "joining the DM must not import pre-join plaintext"
+    );
+    assert!(
+        captured.import(&source, &sibling)?,
+        "history import must install the original content"
+    );
+    captured.assert_refused(&sibling, &peer.client.own_account_anchor()?)?;
+    assert_eq!(
+        sibling.client.account_db()?.message_content(&owner)?,
+        Some(exact.clone()),
+        "history import must preserve the exact authenticated original"
+    );
     assert_eq!(
         sibling.client.account_db()?.actor_state_usage(crate::client::delivery_receipts::PREFIX)?.0,
         0,
-        "an authenticated same-root copy must not send a peer delivery receipt"
+        "same-account history must not send a peer receipt"
     );
     assert_eq!(
-        sibling.client.message_origin(&conversation, &owner)?.ok_or("own provenance")?["direction"],
-        "outgoing"
+        sibling.client.message_origin(&conversation, &owner)?.ok_or("history provenance")?["direction"],
+        "outgoing",
+        "the original author stays the owner, not the forwarding sibling"
     );
-    assert_eq!(sibling.client.account_db()?.message_content(&owner)?, Some(exact.clone()));
     assert_eq!(
         sibling
             .client
-            .account_db()?
-            .actor_state_keys(&format!("routed/own-sent-attestation/{owner}/"))?
-            .len(),
-        1
+            .export_generated_history_item(&ramflux_protocol::decode_base64url(&owner)?)?,
+        captured.item,
+        "history must retain the actual original proof without a sibling attestation"
     );
+    if erase && history_first {
+        return erase_and_replay(&source, &sibling, &peer, &conversation, &owner, &captured);
+    }
+    let before = sibling.client.generated_message_changes(&conversation, 0, 100)?.next_after;
+    source.restart_authored_source().await?;
     assert!(
-        sibling
-            .client
-            .export_generated_history_item(&ramflux_protocol::decode_base64url(&owner)?)
-            .is_err()
+        !captured.import(&source, &sibling)?,
+        "reopened-source history must import exactly once"
     );
-    Box::pin(reconcile_history_after_live_copy(
-        &source,
-        &mut sibling,
-        &conversation,
-        &owner,
-        &exact,
-        historical_packet,
-    ))
-    .await?;
+    captured.assert_refused(&sibling, &peer.client.own_account_anchor()?)?;
+    assert_eq!(
+        sibling.client.generated_message_changes(&conversation, before, 100)?.changes.len(),
+        0,
+        "a duplicate import must not publish a second message change"
+    );
     if erase {
-        erase_and_replay(&source, &mut sibling, &conversation, &owner, retry).await?;
+        erase_and_replay(&source, &sibling, &peer, &conversation, &owner, &captured)?;
     }
     Ok(())
 }
 
-async fn reconcile_history_after_live_copy(
+fn erase_and_replay(
     source: &Fixture,
-    target: &mut Fixture,
+    sibling: &Fixture,
+    peer: &Fixture,
     conversation: &str,
     owner: &str,
-    exact: &[u8],
-    historical_packet: Option<ramflux_protocol::Envelope>,
-) -> TestResult {
-    let before = target.client.generated_message_changes(conversation, 0, 100)?.next_after;
-    if let Some(packet) = historical_packet {
-        target.receive(packet, 3).await?;
-    } else {
-        Box::pin(import_history(source, target, 3)).await?;
-    }
-    assert_eq!(target.client.account_db()?.message_content(owner)?, Some(exact.to_vec()));
-    assert_eq!(
-        target.client.generated_message_changes(conversation, before, 100)?.changes.len(),
-        0
-    );
-    assert_eq!(
-        target
-            .client
-            .account_db()?
-            .actor_state_keys(&format!("routed/own-sent-attestation/{owner}/"))?
-            .len(),
-        1
-    );
-    Ok(())
-}
-
-async fn erase_and_replay(
-    source: &Fixture,
-    sibling: &mut Fixture,
-    conversation: &str,
-    owner: &str,
-    retry: ramflux_protocol::Envelope,
+    captured: &Captured,
 ) -> TestResult {
     sibling.client.delete_direct_message(
         conversation,
         owner,
         "local",
-        &ramflux_protocol::hash_base64url("ramflux.test.local-delete.v1", b"own-copy"),
+        &ramflux_protocol::hash_base64url("ramflux.test.local-delete.v1", b"history-import"),
     )?;
-    assert!(sibling.client.account_db()?.message_content(owner)?.is_none());
-    assert!(sibling.client.message_origin(conversation, owner)?.is_none());
+    assert!(
+        sibling.client.account_db()?.message_content(owner)?.is_none(),
+        "local deletion must remove imported plaintext"
+    );
+    assert!(
+        sibling.client.message_origin(conversation, owner)?.is_none(),
+        "local deletion must remove imported origin metadata"
+    );
     let before = sibling.client.generated_message_changes(conversation, 0, 100)?.next_after;
-    sibling.receive(retry, 2).await?;
+    captured.assert_refused(sibling, &peer.client.own_account_anchor()?)?;
+    assert!(!captured.import(source, sibling)?, "history replay must respect the deletion fence");
     let view = sibling.client.generated_message_detail(conversation, owner)?.message;
-    assert_eq!(view.state, "tombstone", "replayed own copy must preserve the local tombstone");
-    assert!(view.text.is_none(), "erased own-copy plaintext must stay absent");
+    assert_eq!(view.state, "tombstone", "history replay must preserve local deletion");
+    assert!(view.text.is_none(), "erased history text must stay absent");
     assert_eq!(
         sibling.client.generated_message_changes(conversation, before, 100)?.changes.len(),
         0,
-        "a committed copy replay must not publish a new row or change",
+        "refused history replay must not allocate a message change"
     );
-    assert!(sibling.client.account_db()?.message_content(owner)?.is_none());
-    assert!(sibling.client.message_origin(conversation, owner)?.is_none());
-    assert_eq!(
-        sibling.client.account_db()?.actor_state_usage("own-device/sent-event/")?.0,
-        1,
-        "one content-free private event fence must survive erasure",
-    );
-    assert_eq!(
-        sibling.client.account_db()?.actor_state_usage("own-device/sent-event-body/")?.0,
-        0,
-        "the body comparison register must be erased with its owner",
-    );
-    let private = serde_json::to_string(
-        &sibling
+    assert!(
+        sibling
             .client
             .account_db()?
-            .list_actor_states::<serde_json::Value>("own-device/sent-event/")?,
-    )?;
-    for forbidden in
-        [source.config.device_id.as_str(), source.manifest.principal_commitment.as_str(), owner]
-    {
-        assert!(!private.contains(forbidden), "private replay state retained {forbidden}");
-    }
-    assert!(!private.contains("live own-copy body"), "erased replay state retained plaintext");
+            .actor_state_keys(&format!("routed/origin-evidence/{owner}"))?
+            .is_empty(),
+        "erasure must remove the imported original proof"
+    );
+    assert!(
+        sibling.client.account_db()?.unsupported_raw_quota(None)?.raw_bytes == 0,
+        "erasure must remove imported raw proof copies"
+    );
     Ok(())
-}
-
-async fn import_history(
-    source: &Fixture,
-    target: &mut Fixture,
-    sequence: u64,
-) -> TestResult<ramflux_protocol::Envelope> {
-    let plan = source
-        .client
-        .prepare_authored_history(&source.config)?
-        .ok_or("historical copy after live delivery")?;
-    let (_, envelope) = source
-        .client
-        .seal_authored_history(
-            &crate::bus::connection_manager::SessionMetadata::sealing_config_for(&source.config)?,
-            plan,
-            source.material_for(target)?,
-        )?
-        .ok_or("historical envelope")?;
-    target.receive(envelope.clone(), sequence).await?;
-    Ok(envelope)
-}
-
-fn seal_live_copy(
-    source: &Fixture,
-    sibling: &Fixture,
-    conversation: &str,
-) -> TestResult<ramflux_protocol::Envelope> {
-    let db = source.client.account_db()?;
-    let key = db
-        .actor_state_keys("own-device/send/")?
-        .into_iter()
-        .next()
-        .ok_or("live own-copy intent")?;
-    let queued: serde_json::Value = db.load_actor_state(&key)?.ok_or("queued intent")?;
-    let intent = &queued["intent"];
-    let bytes = ramflux_protocol::decode_base64url(intent["body"].as_str().ok_or("intent bytes")?)?;
-    let draft = source
-        .client
-        .prepare_own_copy_draft(
-            &source.config,
-            OwnMessageInput {
-                payload_kind: serde_json::from_value(intent["payload_kind"].clone())?,
-                id: intent["id"].as_str().ok_or("original envelope")?,
-                created_at: intent["created_at"].as_i64().ok_or("authored time")?,
-                conversation,
-                group: None,
-                body: &bytes,
-            },
-            source.manifest.clone(),
-        )?
-        .ok_or("live draft")?;
-    let copies = source.client.seal_own_copy_generated(
-        &crate::bus::connection_manager::SessionMetadata::sealing_config_for(&source.config)?,
-        draft,
-        vec![source.material_for(sibling)?],
-    )?;
-    assert_eq!(copies.len(), 1);
-    let (_, envelope) = copies.into_iter().next().ok_or("copy")?;
-    Ok(envelope)
 }
 
 #[tokio::test(flavor = "current_thread")]

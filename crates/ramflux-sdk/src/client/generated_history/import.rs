@@ -2,9 +2,14 @@
 // Copyright (c) 2026 Span Brain
 
 //! Same-root transport authority and original Message evidence remain separate.
-use super::*;
+use super::{EvidenceError, OriginalHeader, RamfluxClient, SdkError, Value, g};
 use crate::client::identity_authority::NativeOperation;
 use crate::client::raw_inner_origin::{RetainedOrigin, VerifiedOrigin};
+
+fn scope_bad(check: &'static str) -> EvidenceError {
+    tracing::debug!(check, "history scope check failed");
+    EvidenceError::OriginCommitmentMismatch
+}
 
 impl RamfluxClient {
     pub(crate) fn import_generated_history_message(
@@ -60,36 +65,11 @@ impl RamfluxClient {
         &self,
         identity: &g::EventIdentity,
     ) -> Result<(), SdkError> {
-        let bad = EvidenceError::OriginCommitmentMismatch;
-        let db = self.account_db()?;
-        if let Some(group) = identity.group_id.as_ref() {
-            g::dm_scope::validate_group(&identity.conversation_id).map_err(|_| bad)?;
-            let local = self.owned_device_identity()?;
-            let state = db.shared_group_state(group)?.ok_or_else(|| {
-                SdkError::InboundPending("history group state is not available".into())
-            })?;
-            let joined = db.group_member_joined_epoch(group, &local)?.ok_or(bad)?;
-            if state.snapshot().genesis.conversation_id != identity.conversation_id
-                || state.view().effective_role(local.root_commitment(), local.device_id()).is_none()
-                || identity.group_epoch.is_none_or(|epoch| epoch < joined)
-            {
-                return Err(bad.into());
-            }
-            if let Some(thread) = db.client_record("conversation", &identity.conversation_id)?
-                && (thread["kind"] != "group"
-                    || thread["group_id"].as_str() != Some(group.as_str()))
-            {
-                return Err(bad.into());
-            }
-        } else {
-            self.authorize_direct_history_scope(identity)?;
-        }
-        Ok(())
+        self.authorize_direct_history_scope(identity)
     }
 
     fn authorize_direct_history_scope(&self, identity: &g::EventIdentity) -> Result<(), SdkError> {
-        let bad = EvidenceError::OriginCommitmentMismatch;
-        let author = identity.author.as_ref().ok_or(bad)?;
+        let author = identity.author.as_ref().ok_or_else(|| scope_bad("scope_author_missing"))?;
         let own = self.own_account_anchor()?;
         let thread = self.account_db()?.client_record("conversation", &identity.conversation_id)?;
         let roots = thread
@@ -103,6 +83,16 @@ impl RamfluxClient {
                     .map(str::to_owned)
                     .collect::<std::collections::BTreeSet<_>>()
             });
+        // Prerequisites that this device has not received yet are not a proof failure: contact
+        // bootstrap can land after the history page. A missing record for an own-authored item
+        // (its peer scope cannot be derived) and a record still without participant roots are
+        // not ready; the inbound retry, bounded by the inbox policy and the page's not-ready
+        // counter, asks again. A record that is present and disagrees stays terminal below.
+        let unestablished = thread.as_ref().is_some_and(|row| row["participant_roots"].is_null())
+            || (thread.is_none() && author.account_anchor == own);
+        if unestablished {
+            return Err(super::page::history_not_ready("peer conversation not established yet"));
+        }
         // A genuine original outgoing envelope has the local root as its author.
         // Its peer scope must already be established by native contact bootstrap;
         // an own-root history forwarder cannot invent a new relationship here.
@@ -112,20 +102,23 @@ impl RamfluxClient {
                 .filter(|roots| roots.len() == 2 && roots.contains(&own))
                 .and_then(|roots| roots.iter().find(|root| *root != &own))
                 .cloned()
-                .ok_or(bad)?
+                .ok_or_else(|| scope_bad("scope_peer_not_in_roots"))?
         } else {
             author.account_anchor.clone()
         };
-        g::dm_scope::validate_direct(&identity.conversation_id, &own, &peer).map_err(|_| bad)?;
+        g::dm_scope::validate_direct(&identity.conversation_id, &own, &peer)
+            .map_err(|_| scope_bad("scope_direct_id_invalid"))?;
         if let Some(thread) = thread {
             if thread["kind"] != "direct"
                 || !thread["group_id"].is_null()
                 || roots != Some(std::collections::BTreeSet::from([own, peer]))
             {
-                return Err(bad.into());
+                return Err(scope_bad("scope_thread_shape_or_roots").into());
             }
-        } else if identity.conversation_id != g::dm_scope::derive(&own, &peer).map_err(|_| bad)? {
-            return Err(bad.into());
+        } else if identity.conversation_id
+            != g::dm_scope::derive(&own, &peer).map_err(|_| scope_bad("scope_derive_failed"))?
+        {
+            return Err(scope_bad("scope_derived_id_differs").into());
         }
         Ok(())
     }
@@ -141,13 +134,7 @@ impl RamfluxClient {
         let id = ramflux_protocol::encode_base64url(&identity.id);
         let scanned = g::validation::scan_inner(&item.exact_inner)
             .map_err(|_| EvidenceError::OriginCommitmentMismatch)?;
-        let supported = scanned.outcome == g::validation::ScanOutcome::Supported
-            && (identity.group_id.is_none()
-                || g::validation::scan_message(
-                    "Message",
-                    &origin.evidence.group_plaintext,
-                    scanned.layer,
-                ) == Ok(g::validation::ScanOutcome::Supported));
+        let supported = scanned.outcome == g::validation::ScanOutcome::Supported;
         self.bind_history_message_conversation(identity, verified)?;
         db.import_direct_message_projection(ramflux_storage::DirectMessageWrite {
             conversation_id: &identity.conversation_id,
@@ -158,6 +145,7 @@ impl RamfluxClient {
             created_at: verified.outer.created_at,
         })?;
         db.persist_message_actor_state(&id, &format!("routed/generated-identity/{id}"), identity)?;
+        self.mark_projection_owned_by_own_author(&id, &verified.author.device)?;
         db.persist_message_actor_state(&id, &crate::client::delivery_receipts::origin_key(&identity.conversation_id, &id)?, &serde_json::json!({
             "sender_device_id": verified.author.device.device_id(), "sender_root_commitment": verified.author.root,
             "sender_device_display": verified.author.device.storage_key(),
@@ -185,20 +173,6 @@ impl RamfluxClient {
                 &ramflux_storage::MessageMetadata::default(),
             )?;
             self.persist_known_origin(&id, origin)?;
-            if identity.group_id.is_some() {
-                let message = g::Message::decode(origin.evidence.group_plaintext.as_slice())
-                    .map_err(|_| EvidenceError::OriginCommitmentMismatch)?;
-                db.persist_message_actor_state(
-                    &id,
-                    &format!("routed/group-projection/{id}"),
-                    &message,
-                )?;
-                db.persist_message_actor_state(
-                    &id,
-                    &format!("routed/group-content/{id}"),
-                    &origin.evidence.group_plaintext,
-                )?;
-            }
             self.resolve_generated_pending_edit(&identity.conversation_id, &id)?;
             self.resolve_generated_pending_history_edit(&id)?;
         } else {
@@ -222,7 +196,7 @@ impl RamfluxClient {
         identity: &g::EventIdentity,
         summary: &g::CallSummary,
     ) -> Result<bool, SdkError> {
-        self.admit_call_summary_item(sibling, item, identity)?;
+        self.admit_call_summary_item(sibling, item)?;
         self.account_db()?
             .write_transaction(|| self.install_call_summary_item(item, identity, summary))
     }
@@ -231,13 +205,11 @@ impl RamfluxClient {
         &self,
         sibling: &ramflux_crypto::RootQualifiedDeviceRef,
         item: &g::HistoryItem,
-        identity: &g::EventIdentity,
     ) -> Result<(), SdkError> {
         if item.tombstone.is_some()
             || item.source_evidence.is_some()
             || item.original_metadata_evidence.is_some()
             || !item.exact_original_identity.is_empty()
-            || identity.group_id.is_some()
         {
             return Err(EvidenceError::OriginCommitmentMismatch.into());
         }
@@ -337,9 +309,6 @@ impl RamfluxClient {
         identity: &g::EventIdentity,
         verified: &VerifiedOrigin,
     ) -> Result<(), SdkError> {
-        if let Some(group) = identity.group_id.as_ref() {
-            return self.merge_routed_group_link(group, &identity.conversation_id);
-        }
         let db = self.account_db()?;
         if db.client_record("conversation", &identity.conversation_id)?.is_none() {
             let local = self.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?;
@@ -366,14 +335,11 @@ impl RamfluxClient {
     ) -> Result<(), SdkError> {
         let bad = EvidenceError::OriginCommitmentMismatch;
         let scanned = g::validation::scan_inner(bytes).map_err(|_| bad)?;
-        let message = g::Message::decode(scanned.body).map_err(|_| bad)?;
         let original = OriginalHeader {
             exact_identity: g::original_header::exact_identity(bytes)?.to_vec(),
             evidence: g::HistoryOriginalMetadataEvidence {
                 canonical_sender_envelope: origin.evidence.canonical_sender_envelope.clone(),
                 source_authority: origin.evidence.source_authority.clone(),
-                group_membership: origin.evidence.group_membership.clone(),
-                group_binding: message.sealed_group.as_ref().map(g::original_header::group_binding),
                 layer: scanned.layer,
             },
         };

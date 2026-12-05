@@ -1,150 +1,214 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Span Brain
 
-//! Current own Edit stays pending on a later sibling until independent original metadata exists.
+//! Late siblings refuse pre-Add ciphertext and incomplete Edit history, then import real evidence.
 use super::*;
 use crate::GatewayInboxEntry;
-use crate::client::message_mutations::EditContext;
 use prost::Message as _;
 use ramflux_protocol::message as g;
 
 #[tokio::test(flavor = "current_thread")]
 async fn own_authored_current_edit_for_later_third_sibling_stays_pending_without_original_metadata()
 -> TestResult {
-    let mut source = Fixture::new("authored-edit-source").await?;
-    let peer = Fixture::new("authored-edit-peer").await?;
-    let mut second = source.enroll_sibling("edited-second", "second").await?;
-    let (original, exact) = prepare_current_edit(&source, &peer, &second)?;
-    let owner = ramflux_protocol::encode_base64url(&original.id);
-    Box::pin(deliver_contact(&source, &peer, &mut second, &original.conversation_id)).await?;
-    let prepared = source.client.prepare_authored_history(&source.config)?.ok_or("second plan")?;
-    let (plan, envelope) = source
-        .client
-        .seal_authored_history(
-            &crate::bus::connection_manager::SessionMetadata::sealing_config_for(&source.config)?,
-            prepared,
-            source.material_for(&second)?,
-        )?
-        .ok_or("second sealed")?;
-    second.receive(envelope, 2).await?;
-    assert_pending(&second, &owner, &exact)?;
-    source.client.complete_authored_history(&plan)?;
-    // A completed delivery to B cannot suppress later enrollment of C.
-    let mut third = source.enroll_sibling("edited-third", "third").await?;
-    Box::pin(deliver_contact(&source, &peer, &mut third, &original.conversation_id)).await?;
-    let prepared = source.client.prepare_authored_history(&source.config)?.ok_or("third plan")?;
-    assert_eq!(prepared.target.device_id, third.config.device_id);
-    let (_, envelope) = source
-        .client
-        .seal_authored_history(
-            &crate::bus::connection_manager::SessionMetadata::sealing_config_for(&source.config)?,
-            prepared,
-            source.material_for(&third)?,
-        )?
-        .ok_or("third sealed")?;
-    third.receive(envelope, 2).await?;
-    assert_pending(&third, &owner, &exact)?;
-    assert_eq!(
-        third
-            .client
-            .generated_message_view_page(&original.conversation_id, None, 10)?
-            .messages
-            .len(),
-        0
-    );
-    Box::pin(super::authored_edit_erasure::retire_and_refuse_redelivery(
-        &source, &mut third, &original,
-    ))
-    .await?;
-    Ok(())
-}
-
-fn prepare_current_edit(
-    source: &Fixture,
-    peer: &Fixture,
-    target: &Fixture,
-) -> TestResult<(g::EventIdentity, Vec<u8>)> {
-    let own = source.client.own_account_anchor()?;
-    let peer_root = peer.client.own_account_anchor()?;
-    let conversation = g::dm_scope::derive(&own, &peer_root)?;
-    source.client.persist_observed_identity_directory_now(&peer.manifest)?;
-    source.client.establish_friend_link("authored-link", &own, &peer_root)?;
-    source
-        .client
-        .receive_generated_own_contact(&super::authored::authored_contact(source, peer)?)?;
-    let original = source.client.allocate_generated_identity(
-        &conversation,
-        crate::client::generated_identity::now_ms(),
-        false,
-    )?;
-    let message = RamfluxClient::encode_generated_inner(
-        original.clone(),
-        &g::Content {
-            value: Some(g::content::Value::Message(g::Message {
-                text: "retired authored original".into(),
-                ..Default::default()
-            })),
-        },
-    )?;
-    let owner = ramflux_protocol::encode_base64url(&original.id);
-    super::authored::capture_before_enrollment(source, peer, &conversation, &owner, &message)?;
-    let db = source.client.account_db()?;
-    db.replace_generated_message_content(
-        &conversation,
-        &owner,
-        &message,
-        &ramflux_storage::MessageMetadata::default(),
-    )?;
-    db.persist_message_actor_state(
-        &owner,
-        &format!("routed/generated-identity/{owner}"),
-        &original,
-    )?;
-    let old = source.client.prepare_authored_history(&source.config)?.ok_or("queued original")?;
-    let (old, _) = source
-        .client
-        .seal_authored_history(
-            &crate::bus::connection_manager::SessionMetadata::sealing_config_for(&source.config)?,
-            old,
-            source.material_for(target)?,
-        )?
-        .ok_or("cached original")?;
-    let exact = encoded_edit(source, &original, &message)?;
-    let entry = GatewayInboxEntry {
-        envelope: source.seal_inner_to(peer, &message)?,
-        forwarded: false,
-        inbox_seq: 1,
-        target_delivery_id: peer.config.target_delivery_id.clone(),
-    };
-    // Apply the locally authored semantic change before capturing/sealing the new revision.
-    // The sibling forwarding below independently authenticates the enclosing Control's C.
-    assert!(source.client.apply_generated_edit_authorized(
-        EditContext {
-            entry: &entry,
-            source: &source.client.owned_device_identity()?,
-            imported: None,
-            own_sent: false,
-            author_submit: false,
-        },
-        &conversation,
-        &exact,
-        None
-    )?);
-    let _ = source.seal_inner_to(peer, &exact)?;
-    assert!(
+    super::watchdog::within(async {
+        let mut source = Fixture::new("authored-edit-source").await?;
+        let peer = Fixture::new("authored-edit-peer").await?;
+        let own = source.client.own_account_anchor()?;
+        let remote = peer.client.own_account_anchor()?;
+        let conversation = g::dm_scope::derive(&own, &remote)?;
+        source.client.persist_observed_identity_directory_now(&peer.manifest)?;
+        source.client.establish_friend_link("authored-link", &own, &remote)?;
         source
             .client
-            .seal_authored_history(
-                &crate::bus::connection_manager::SessionMetadata::sealing_config_for(
-                    &source.config
-                )?,
-                old,
-                crate::client::routed::SendMaterial { manifest: None, bundle: None }
-            )?
-            .is_none(),
-        "Edit invalidates the captured original's cached ciphertext"
+            .receive_generated_own_contact(&super::authored::authored_contact(&source, &peer)?)?;
+        let original = source.client.allocate_generated_identity(
+            &conversation,
+            crate::client::generated_identity::now_ms(),
+            false,
+        )?;
+        let message = RamfluxClient::encode_generated_inner(
+            original.clone(),
+            &g::Content {
+                value: Some(g::content::Value::Message(g::Message {
+                    text: "pre-enrollment original".into(),
+                    ..Default::default()
+                })),
+            },
+        )?;
+        let owner = ramflux_protocol::encode_base64url(&original.id);
+        let captured =
+            super::late_history::capture(&source, &peer, &conversation, &owner, &message)?;
+        let original_entry = GatewayInboxEntry {
+            envelope: captured.envelope.clone(),
+            forwarded: false,
+            inbox_seq: 1,
+            target_delivery_id: peer.config.target_delivery_id.clone(),
+        };
+        source.client.capture_generated_original_header(&original_entry, &message)?;
+        let exact = encoded_edit(&source, &original, &message)?;
+        let edited = super::late_history::evidence(&peer, source.seal_inner_to(&peer, &exact)?)?;
+        let proof = captured.item.source_evidence.as_ref().ok_or("original proof")?;
+        let item = g::HistoryItem {
+            exact_inner: exact.clone(),
+            source_evidence: edited.item.source_evidence.clone(),
+            exact_original_identity: g::original_header::exact_identity(&message)?.to_vec(),
+            original_metadata_evidence: Some(g::HistoryOriginalMetadataEvidence {
+                canonical_sender_envelope: proof.canonical_sender_envelope.clone(),
+                source_authority: proof.source_authority.clone(),
+                layer: g::validation::scan_inner(&message)?.layer,
+            }),
+            tombstone: None,
+        };
+        source.client.verify_generated_edited_history_item(&item)?;
+        let mut second = source.enroll_sibling("edited-second", "second").await?;
+        let _ = Box::pin(deliver_edited_history(
+            &source,
+            &peer,
+            &mut second,
+            &captured,
+            &edited,
+            &item,
+        ))
+        .await?;
+        // Completing history for B grants no pre-Add secrets to a subsequently enrolled C.
+        let mut third = source.enroll_sibling("edited-third", "third").await?;
+        let replay =
+            Box::pin(deliver_edited_history(&source, &peer, &mut third, &captured, &edited, &item))
+                .await?;
+        assert_eq!(
+            third.client.generated_message_view_page(&conversation, None, 10)?.messages.len(),
+            1,
+            "only the independently evidenced current Edit may be imported"
+        );
+        Box::pin(super::authored_edit_erasure::retire_and_refuse_redelivery(
+            &source, &mut third, &peer, &original, replay, &item,
+        ))
+        .await?;
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn accepted_own_authored_edit_retains_its_original_evidence_for_enrollment_history()
+-> TestResult {
+    super::watchdog::within(async {
+        let source = Fixture::new("authored-edit-retain-source").await?;
+        let peer = Fixture::new("authored-edit-retain-peer").await?;
+        let own = source.client.own_account_anchor()?;
+        let remote = peer.client.own_account_anchor()?;
+        let conversation = g::dm_scope::derive(&own, &remote)?;
+        source.client.persist_observed_identity_directory_now(&peer.manifest)?;
+        source.client.establish_friend_link("authored-link", &own, &remote)?;
+        source
+            .client
+            .receive_generated_own_contact(&super::authored::authored_contact(&source, &peer)?)?;
+        let original = source.client.allocate_generated_identity(
+            &conversation,
+            crate::client::generated_identity::now_ms(),
+            false,
+        )?;
+        let message = RamfluxClient::encode_generated_inner(
+            original.clone(),
+            &g::Content {
+                value: Some(g::content::Value::Message(g::Message {
+                    text: "original before an authored edit".into(),
+                    ..Default::default()
+                })),
+            },
+        )?;
+        let owner = ramflux_protocol::encode_base64url(&original.id);
+        super::late_history::capture(&source, &peer, &conversation, &owner, &message)?;
+        let exact = encoded_edit(&source, &original, &message)?;
+        let envelope = source.seal_inner_to(&peer, &exact)?;
+        let entry = GatewayInboxEntry {
+            envelope,
+            forwarded: false,
+            inbox_seq: 1,
+            target_delivery_id: peer.config.target_delivery_id.clone(),
+        };
+        let local = source.client.owned_device_identity()?;
+        assert!(source.client.apply_generated_edit_authorized(
+            crate::client::message_mutations::EditContext {
+                entry: &entry,
+                source: &local,
+                imported: None,
+                own_sent: false,
+                author_submit: true,
+            },
+            &conversation,
+            &exact,
+            None,
+        )?);
+        let item = source.client.export_generated_history_item(&original.id)?;
+        assert_eq!(item.exact_inner, exact, "the enrolled device receives the current Edit");
+        assert_eq!(
+            source.client.verify_generated_edited_history_item(&item)?.id,
+            original.id,
+            "the Edit carries the original header and its own sender evidence"
+        );
+        Ok(())
+    })
+    .await?
+}
+
+async fn deliver_edited_history(
+    source: &Fixture,
+    peer: &Fixture,
+    target: &mut Fixture,
+    original: &super::late_history::Captured,
+    edited: &super::late_history::Captured,
+    item: &g::HistoryItem,
+) -> TestResult<ramflux_protocol::Envelope> {
+    let owner = ramflux_protocol::encode_base64url(
+        &g::original_header::decode_identity(&item.exact_original_identity)?.id,
     );
-    Ok((original, exact))
+    original.admit_and_refuse(source, peer, target)?;
+    edited.assert_refused(target, &peer.client.own_account_anchor()?)?;
+    let mut missing = item.clone();
+    missing.original_metadata_evidence = None;
+    assert!(
+        matches!(
+            target.client.verify_generated_edited_history_item(&missing),
+            Err(crate::SdkError::HistoryEvidence(
+                g::original_header::EvidenceError::OriginEvidenceMissing
+            ))
+        ),
+        "a current Edit without independent original metadata must remain refused"
+    );
+    assert!(
+        target.client.account_db()?.message_content(&owner)?.is_none(),
+        "joining the DM and refusing incomplete history must not reveal the original body"
+    );
+    let envelope = Box::pin(super::late_history::deliver_page(
+        source,
+        target,
+        &g::Inner::decode(item.exact_inner.as_slice())?
+            .identity
+            .ok_or("Edit identity")?
+            .conversation_id,
+        vec![missing, item.clone()],
+    ))
+    .await?;
+    assert_eq!(
+        target.client.account_db()?.message_content(&owner)?,
+        Some(item.exact_inner.clone()),
+        "the current history path must import the evidenced Edit without the retired original body"
+    );
+    let key =
+        format!("routed/history-transfer/{}", source.client.owned_device_identity()?.storage_key());
+    let state: serde_json::Value =
+        target.client.account_db()?.load_actor_state(&key)?.ok_or("history cursor")?;
+    assert_eq!(
+        state["refusals"].as_array().ok_or("refusals")?.len(),
+        1,
+        "history must retain the incomplete item's typed refusal while importing the valid item"
+    );
+    assert_eq!(
+        state["refusals"][0]["code"], "OriginEvidenceMissing",
+        "missing original metadata must not turn into a generic or successful import"
+    );
+    Ok(envelope)
 }
 
 pub(super) async fn deliver_contact(
@@ -166,21 +230,6 @@ pub(super) async fn deliver_contact(
         &g::Content { value: Some(g::content::Value::Control(control)) },
     )?;
     target.receive(source.seal_inner_to(target, &exact)?, 1).await
-}
-
-fn assert_pending(target: &Fixture, owner: &str, exact: &[u8]) -> TestResult {
-    let db = target.client.account_db()?;
-    assert!(db.message_content(owner)?.is_none());
-    assert!(!db.actor_state_exists(&format!("routed/generated-identity/{owner}"))?);
-    assert!(!db.actor_state_exists(&format!("routed/original-header/{owner}"))?);
-    assert_eq!(db.actor_state_keys(&format!("routed/pending-edit/{owner}/"))?.len(), 1);
-    let edit = g::Inner::decode(exact)?;
-    let copy = format!(
-        "early-edit/{owner}/{}",
-        ramflux_protocol::encode_base64url(edit.identity.ok_or("Edit identity")?.id)
-    );
-    assert_eq!(db.raw_inner_copy(&copy)?.ok_or("pending exact Edit")?.bytes, exact);
-    Ok(())
 }
 
 pub(super) fn encoded_edit(

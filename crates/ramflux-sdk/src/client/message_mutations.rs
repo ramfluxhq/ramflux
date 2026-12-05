@@ -116,25 +116,9 @@ impl RamfluxClient {
                 } else {
                     target.author_anchor.clone()
                 };
-                let mut moderator = None;
                 let allowed = match scope {
                     DeleteScope::Local => source.root_commitment() == self.own_account_anchor()?,
-                    DeleteScope::Everyone if source.root_commitment() == author => true,
-                    DeleteScope::Everyone => {
-                        if let (Some(group), Some(epoch)) =
-                            (identity.group_id.as_ref(), identity.group_epoch)
-                        {
-                            self.require_generated_group_epoch(group, source, epoch, true)?;
-                            moderator = Some(crate::client::generated_delete_fence::Moderator {
-                                group: group.clone(),
-                                epoch,
-                                device: source.storage_key().into(),
-                            });
-                            true
-                        } else {
-                            false
-                        }
-                    }
+                    DeleteScope::Everyone => source.root_commitment() == author,
                     DeleteScope::Unspecified => false,
                 };
                 if !allowed {
@@ -150,7 +134,7 @@ impl RamfluxClient {
                     scope: delete.scope,
                     tombstone_id: delete.tombstone_id.clone(),
                     matched: row.is_some(),
-                    moderator,
+                    moderator: None,
                     identity: db.load_actor_state(&format!("routed/generated-identity/{id}"))?,
                 };
                 if scope == DeleteScope::Everyone {
@@ -227,7 +211,6 @@ impl RamfluxClient {
                 author.account_anchor != source.root_commitment()
                     || author.device_id != source.device_id()
             })
-            || !delete.native_group_authorization.is_empty()
             || delete.tombstone_id.as_slice()
                 != g::identity::delete_tombstone(&identity.id)
                     .map_err(|_| refused("Delete identity invalid"))?
@@ -309,28 +292,6 @@ impl RamfluxClient {
         }
     }
 
-    fn authorize_generated_edit_group(
-        &self,
-        source: &ramflux_crypto::RootQualifiedDeviceRef,
-        identity: &ramflux_protocol::message::EventIdentity,
-    ) -> Result<(), SdkError> {
-        if let Some(group) = identity.group_id.as_deref() {
-            self.require_native_operation(
-                source,
-                crate::client::identity_authority::NativeOperation::Group,
-            )?;
-            self.require_generated_group_epoch(
-                group,
-                source,
-                identity
-                    .group_epoch
-                    .ok_or_else(|| SdkError::InboundRejected("Edit group epoch missing".into()))?,
-                false,
-            )?;
-        }
-        Ok(())
-    }
-
     pub(crate) fn apply_generated_edit_authorized(
         &self,
         authorization: EditContext<'_>,
@@ -348,9 +309,6 @@ impl RamfluxClient {
         let Some(g::content::Value::Edit(edit)) = content.value else {
             return Err(refused("expected generated Edit"));
         };
-        if edit.replacement.as_ref().is_some_and(|message| message.sealed_group.is_some()) {
-            return Err(SdkError::InboundRejected("edit replacement must be plain content".into()));
-        }
         let target = edit
             .target
             .as_ref()
@@ -360,7 +318,6 @@ impl RamfluxClient {
         {
             return Err(SdkError::InboundRejected("edit requires the original author".into()));
         }
-        self.authorize_generated_edit_group(source, &identity)?;
         let target_id = ramflux_protocol::encode_base64url(&target.id);
         let db = self.account_db()?;
         db.write_transaction(|| {
@@ -379,11 +336,6 @@ impl RamfluxClient {
             if author != source.root_commitment() || row.conversation_id != conversation {
                 return Err(SdkError::InboundRejected("edit target author or conversation mismatch".into()));
             }
-            if db.load_actor_state::<g::EventIdentity>(&format!("routed/generated-identity/{target_id}"))?
-                .is_some_and(|original| original.group_id != identity.group_id)
-            {
-                return Err(SdkError::InboundRejected("Edit target group differs from event group".into()));
-            }
             let state_key = format!("routed/edit-revision/{target_id}");
             let applied = db.load_actor_state::<EditRegister>(&state_key)?;
             let incoming = (edit.revision, identity.id.as_slice());
@@ -396,9 +348,7 @@ impl RamfluxClient {
             edit.replacement.as_ref().ok_or_else(|| refused("Edit replacement missing"))?;
             let digest = if historical { [0; 32] } else {
                 let stored = stored.as_deref().ok_or_else(|| refused("Edit target content missing"))?;
-                if let Some(nested) = db.load_actor_state::<Vec<u8>>(&format!("routed/group-content/{target_id}"))? {
-                    digest_exact_content(target, &nested)?
-                } else { previous_content_digest(target, stored)? }
+                previous_content_digest(target, stored)?
             };
             let old_revision = applied.as_ref().map_or(0, |state| state.revision);
             let fork = (old_revision == edit.revision && old_pair != Some(incoming))
@@ -426,35 +376,23 @@ impl RamfluxClient {
             if edit.replacement.as_ref().is_some_and(|replacement| replacement.media.is_empty()) {
                 db.retire_message_attachment_references(&target_id)?;
             }
+            let authored_proof = if imported.is_none() && authorization.author_submit { self.authored_edit_evidence(&identity.id)? } else { None };
             self.retire_generated_edit_payloads(conversation, &target_id)?;
-            db.remove_actor_state(&format!("routed/group-content/{target_id}"))?;
-            db.remove_actor_state(&format!("routed/group-projection/{target_id}"))?;
             let mut replacement_metadata = row.metadata;
             replacement_metadata.franking_report = metadata.and_then(|metadata| metadata.franking_report.clone());
             db.replace_generated_message_content(conversation, &target_id, exact_inner, &replacement_metadata)?;
             if let Some(item) = imported { self.store_generated_edited_evidence(&target_id, item)?; }
+            if let Some(proof) = authored_proof { self.promote_authored_edit_evidence(&target_id, exact_inner, proof)?; }
             db.persist_message_actor_state(&target_id, &state_key, &EditRegister { revision: edit.revision, event_id: identity.id })?;
             Ok(true)
         })
     }
 }
 
-/// Who is applying a mutation.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum MutationActor {
-    /// Authenticated author of the target message.
-    Author,
-    /// Recipient of a DM or group member without moderator proof.
-    Recipient,
-    /// Current group moderator with signed group authorization.
-    GroupModerator,
-}
-
 /// Conversation that holds the target.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConversationKind {
     Direct,
-    Group,
     OwnCopy,
 }
 
@@ -520,7 +458,6 @@ fn edit_conflict(target: &str, stored: u64, received: u64) -> SdkError {
 /// Refuses a recipient EVERYONE delete of a peer DM, unspecified scope, or missing proof.
 pub fn authorize_delete(
     actor_root: &str,
-    actor: MutationActor,
     target: &StoredTarget,
     scope: DeleteScope,
 ) -> Result<(), SdkError> {
@@ -532,13 +469,6 @@ pub fn authorize_delete(
                     Ok(())
                 } else {
                     Err(refused("recipient cannot delete a peer DM for everyone"))
-                }
-            }
-            ConversationKind::Group => {
-                if actor_root == target.author_root || actor == MutationActor::GroupModerator {
-                    Ok(())
-                } else {
-                    Err(refused("group everyone-delete requires author or moderator"))
                 }
             }
         },
@@ -607,11 +537,10 @@ impl RamfluxClient {
     /// Refuses a recipient EVERYONE delete of a peer DM or unspecified scope.
     pub fn authorize_generated_delete(
         actor_root: &str,
-        actor: MutationActor,
         target: &StoredTarget,
         scope: DeleteScope,
     ) -> Result<(), SdkError> {
-        authorize_delete(actor_root, actor, target, scope)
+        authorize_delete(actor_root, target, scope)
     }
 
     /// Candidate Reaction authorization. Does not send or persist.

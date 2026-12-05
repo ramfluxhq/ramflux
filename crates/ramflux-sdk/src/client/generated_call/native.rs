@@ -23,32 +23,6 @@ fn native_endpoint(value: Option<g::CallEndpoint>) -> Result<n::CallEndpoint, Sd
         device_id: value.device_id,
     })
 }
-fn consent(value: &n::VoiceLeaseConsent) -> g::VoiceLeaseConsent {
-    g::VoiceLeaseConsent {
-        scope: Some(g::VoiceAllocationRequest {
-            call_id: value.scope.call_id.clone(),
-            caller: Some(endpoint(&value.scope.caller)),
-            callee: Some(endpoint(&value.scope.callee)),
-        }),
-        lease_id: value.lease_id.clone(),
-        expires_at: value.expires_at,
-        signature: value.signature.clone(),
-    }
-}
-fn native_consent(value: g::VoiceLeaseConsent) -> Result<n::VoiceLeaseConsent, SdkError> {
-    let scope = value.scope.ok_or_else(|| refused("voice lease scope missing"))?;
-    Ok(n::VoiceLeaseConsent {
-        scope: n::VoiceAllocationRequest {
-            call_id: scope.call_id,
-            caller: native_endpoint(scope.caller)?,
-            callee: native_endpoint(scope.callee)?,
-        },
-        lease_id: value.lease_id,
-        expires_at: value.expires_at,
-        signature: value.signature,
-    })
-}
-
 pub(crate) fn from_native(value: &n::CallControl) -> Result<g::Call, SdkError> {
     let call_start = value
         .call_start
@@ -98,7 +72,7 @@ pub(crate) fn to_native(value: g::Call) -> Result<n::CallControl, SdkError> {
         sender: native_endpoint(control.sender)?,
         seq: control.seq,
         created_at: control.created_at,
-        body: native_action(action)?,
+        body: native_action(action),
         signature: control.signature,
         call_ref: control.call_ref,
         call_start: control.call_start.as_deref().map(decode_start).transpose()?,
@@ -112,62 +86,100 @@ fn decode_start(bytes: &[u8]) -> Result<n::SignedCallIntentV1, SdkError> {
     Ok(n::parse_signed_call_intent_v1(bytes)?)
 }
 
+fn offer(value: &n::VideoOffer) -> g::CallVideoOffer {
+    g::CallVideoOffer {
+        version: value.version,
+        codec: value.codec.clone(),
+        profile: value.profile.clone(),
+        max_rung: value.max_rung,
+        packet_format: value.packet_format,
+        receive_enabled: value.receive_enabled,
+    }
+}
+fn native_offer(value: g::CallVideoOffer) -> n::VideoOffer {
+    n::VideoOffer {
+        version: value.version,
+        codec: value.codec,
+        profile: value.profile,
+        max_rung: value.max_rung,
+        packet_format: value.packet_format,
+        receive_enabled: value.receive_enabled,
+    }
+}
+fn selection(value: &n::VideoSelection) -> g::CallVideoSelection {
+    g::CallVideoSelection {
+        version: value.version,
+        accepted: value.accepted,
+        codec: value.codec.clone(),
+        profile: value.profile.clone(),
+        max_rung: value.max_rung,
+        packet_format: value.packet_format,
+        receive_enabled: value.receive_enabled,
+    }
+}
+fn native_selection(value: g::CallVideoSelection) -> n::VideoSelection {
+    n::VideoSelection {
+        version: value.version,
+        accepted: value.accepted,
+        codec: value.codec,
+        profile: value.profile,
+        max_rung: value.max_rung,
+        packet_format: value.packet_format,
+        receive_enabled: value.receive_enabled,
+    }
+}
+
 fn action(value: &n::CallAction) -> g::call_action::Value {
     use g::call_action::Value as G;
     use n::CallAction as N;
     match value {
-        N::Invite { base_key } => G::Invite(g::CallActionInvite { base_key: base_key.clone() }),
-        N::Ringing => G::Ringing(g::CallActionRinging {}),
-        N::Answer { base_key } => G::Answer(g::CallActionAnswer { base_key: base_key.clone() }),
-        N::Ack { allocation } => G::Ack(g::CallActionAck {
-            allocation: Some(g::VoicePeerAllocation {
-                lease_id: allocation.lease_id.clone(),
-                endpoint: allocation.endpoint.clone(),
-                expires_at: allocation.expires_at,
-                hard_expires_at: allocation.hard_expires_at,
-            }),
-        }),
-        N::Ready { consent: value } => {
-            G::Ready(g::CallActionReady { consent: Some(consent(value)) })
+        N::Invite { video_offer } => {
+            G::Invite(g::CallActionInvite { video_offer: video_offer.as_ref().map(offer) })
         }
+        N::Ringing => G::Ringing(g::CallActionRinging {}),
+        N::Answer { video_selection } => G::Answer(g::CallActionAnswer {
+            video_selection: video_selection.as_ref().map(selection),
+        }),
+        N::VideoTrack { revision, enabled, max_rung } => G::VideoTrack(g::CallActionVideoTrack {
+            revision: *revision,
+            enabled: *enabled,
+            max_rung: *max_rung,
+        }),
         N::Reject => G::Reject(g::CallActionReject {}),
         N::Busy => G::Busy(g::CallActionBusy {}),
         N::Hangup => G::Hangup(g::CallActionHangup {}),
         N::Timeout => G::Timeout(g::CallActionTimeout {}),
         N::Failed => G::Failed(g::CallActionFailed {}),
         N::AnsweredElsewhere => G::AnsweredElsewhere(g::CallActionAnsweredElsewhere {}),
-        N::Rekey { generation, base_key } => {
-            G::Rekey(g::CallActionRekey { generation: *generation, base_key: base_key.clone() })
-        }
-        N::RekeyAck { generation, base_key } => G::RekeyAck(g::CallActionRekeyAck {
+        N::Sdp { generation, sdp_type, sdp, fingerprint } => G::Sdp(g::CallActionSdp {
             generation: *generation,
-            base_key: base_key.clone(),
+            sdp_type: sdp_type.clone(),
+            sdp: sdp.clone(),
+            fingerprint: fingerprint.clone(),
         }),
+        N::Ice { generation, mid, mline_index, candidate } => G::Ice(g::CallActionIce {
+            generation: *generation,
+            mid: mid.clone(),
+            mline_index: *mline_index,
+            candidate: candidate.clone(),
+        }),
+        N::Restart { generation } => G::Restart(g::CallActionRestart { generation: *generation }),
     }
 }
 
-fn native_action(value: g::call_action::Value) -> Result<n::CallAction, SdkError> {
+fn native_action(value: g::call_action::Value) -> n::CallAction {
     use g::call_action::Value as G;
     use n::CallAction as N;
-    Ok(match value {
-        G::Invite(value) => N::Invite { base_key: value.base_key },
+    match value {
+        G::Invite(value) => N::Invite { video_offer: value.video_offer.map(native_offer) },
         G::Ringing(_) => N::Ringing,
-        G::Answer(value) => N::Answer { base_key: value.base_key },
-        G::Ack(value) => {
-            let allocation = value.allocation.ok_or_else(|| refused("voice allocation missing"))?;
-            N::Ack {
-                allocation: Box::new(n::VoicePeerAllocation {
-                    lease_id: allocation.lease_id,
-                    endpoint: allocation.endpoint,
-                    expires_at: allocation.expires_at,
-                    hard_expires_at: allocation.hard_expires_at,
-                }),
-            }
+        G::Answer(value) => {
+            N::Answer { video_selection: value.video_selection.map(native_selection) }
         }
-        G::Ready(value) => N::Ready {
-            consent: Box::new(native_consent(
-                value.consent.ok_or_else(|| refused("voice consent missing"))?,
-            )?),
+        G::VideoTrack(value) => N::VideoTrack {
+            revision: value.revision,
+            enabled: value.enabled,
+            max_rung: value.max_rung,
         },
         G::Reject(_) => N::Reject,
         G::Busy(_) => N::Busy,
@@ -175,11 +187,20 @@ fn native_action(value: g::call_action::Value) -> Result<n::CallAction, SdkError
         G::Timeout(_) => N::Timeout,
         G::Failed(_) => N::Failed,
         G::AnsweredElsewhere(_) => N::AnsweredElsewhere,
-        G::Rekey(value) => N::Rekey { generation: value.generation, base_key: value.base_key },
-        G::RekeyAck(value) => {
-            N::RekeyAck { generation: value.generation, base_key: value.base_key }
-        }
-    })
+        G::Sdp(value) => N::Sdp {
+            generation: value.generation,
+            sdp_type: value.sdp_type,
+            sdp: value.sdp,
+            fingerprint: value.fingerprint,
+        },
+        G::Ice(value) => N::Ice {
+            generation: value.generation,
+            mid: value.mid,
+            mline_index: value.mline_index,
+            candidate: value.candidate,
+        },
+        G::Restart(value) => N::Restart { generation: value.generation },
+    }
 }
 
 #[cfg(test)]

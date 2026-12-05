@@ -81,8 +81,9 @@ fn sender_runtime(
 ) -> AccountRuntime {
     let (_lifecycle_sender, lifecycle) = mpsc::channel(4);
     let (_preempt_sender, preempt) = watch::channel(0);
-    let (connection_sender, connection_work) = mpsc::channel(2);
-    let (head_completion_sender, head_rx) = mpsc::channel(1);
+    let (connection_sender, connection_work) =
+        crate::bus::connection_manager::WorkSender::channel(2);
+    let (head_completion_sender, head_rx) = crate::bus::connection_manager::WorkSender::channel(1);
     AccountRuntime {
         attachment_sends: crate::bus::account_runtime::attachment_sends::AttachmentSends::default(),
         timeouts: crate::bus::runtime_limits::RuntimeTimeouts::default(),
@@ -109,9 +110,11 @@ fn sender_runtime(
         publications: std::collections::VecDeque::new(),
         ready_commands: crate::bus::account_runtime::ready_commands::Queue::default(),
         resume_receive_until: None,
+        groups: None,
         transient: crate::bus::account_runtime::TransientHost::default(),
         pairing: crate::bus::account_runtime::pairing_calls::Calls::default(),
         username: crate::bus::account_runtime::username_calls::Calls::default(),
+        open_cost: crate::bus::account_runtime::open_cost_calls::Calls::default(),
         transfers: crate::bus::account_runtime::uploads::Transfers::start(),
         readers: Arc::new(Mutex::new(None)),
         events,

@@ -10,18 +10,31 @@ use std::cell::RefCell;
 use std::sync::Arc;
 use tokio::sync::oneshot;
 
+/// Upper bound for the push-route clear that `account.remove_local` sends before erasing.
+const REMOVE_PUSH_CLEAR_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[path = "supervisor_agent_group.rs"]
+mod agent_group;
+#[path = "supervisor_agent_host.rs"]
+mod agent_host;
 #[path = "supervisor_app_lifecycle.rs"]
 mod app_lifecycle;
 #[path = "supervisor_app_lock.rs"]
 mod app_lock;
 #[path = "supervisor_device_unlock.rs"]
 mod device_unlock;
+#[path = "supervisor_session.rs"]
+mod session;
+#[path = "supervisor_shutdown.rs"]
+mod shutdown;
+
+/// Pre-native account manifests live here. The daemon never reads them.
+const IGNORED_LEGACY_ACCOUNTS_DIR: &str = "local_bus_accounts";
 
 #[derive(Clone)]
 enum RestoreState {
     // Removing or replacing this state wakes reads waiting for startup unlock.
     Pending(watch::Sender<()>),
-    Failed(String),
 }
 
 pub(super) struct Supervisor {
@@ -29,6 +42,7 @@ pub(super) struct Supervisor {
     pub(crate) app_fences: Arc<super::app_lock_fence::Fences>,
     pub(super) controls: RefCell<BTreeMap<u64, super::outbound::LocalBusOutbound>>,
     pub(super) control_accounts: RefCell<BTreeMap<u64, BTreeSet<String>>>,
+    session_generations: RefCell<BTreeMap<String, u64>>,
     pub(super) app_control: tokio::sync::Mutex<()>,
     app_timer: RefCell<Option<tokio::task::JoinHandle<()>>>,
     app_timer_wake: Arc<tokio::sync::Notify>,
@@ -43,6 +57,12 @@ pub(super) struct Supervisor {
     backup_expiry: RefCell<Option<tokio::task::JoinHandle<()>>>,
     agent_repairs: RefCell<Option<tokio::task::JoinHandle<()>>>,
     pub(super) accounts: RefCell<BTreeMap<String, AccountActor>>,
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+    agent_hosts: RefCell<crate::prx_host::participant::Participants>,
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+    agent_host_settings: RefCell<Option<crate::prx_host::participant::Settings>>,
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+    agent_host_control: tokio::sync::Mutex<()>,
     restore_states: RefCell<BTreeMap<String, RestoreState>>,
     subscribers: Rc<RefCell<BTreeMap<u64, LocalBusSubscriber>>>,
     events: mpsc::Sender<EventBatch>,
@@ -53,10 +73,15 @@ pub(super) struct Supervisor {
     attended: RefCell<BTreeMap<u64, String>>,
     stop_requested: watch::Sender<bool>,
     stop_response: watch::Sender<bool>,
+    connections_closing: watch::Sender<bool>,
     stop_owner: RefCell<Option<(u64, String)>>,
     lifecycle_tasks: RefCell<tokio::task::JoinSet<()>>,
     lifecycle_changed: tokio::sync::Notify,
     lifecycle_registry: super::lifecycle_registry::Registry,
+    shutdown_report: tokio::sync::OnceCell<shutdown::ShutdownReport>,
+    shutdown_started: std::cell::Cell<bool>,
+    shutdown_done: watch::Sender<bool>,
+    stop_watch: shutdown::StopWatch,
 }
 
 pub(super) enum OpenJournal {
@@ -73,6 +98,7 @@ impl Supervisor {
         let nodes = crate::node::NodeStore::load(&config.data_root, &config.builtin_nodes)?;
         let (stop_requested, _) = watch::channel(false);
         let (stop_response, _) = watch::channel(false);
+        let (connections_closing, _) = watch::channel(false);
         let (events, event_receiver) = mpsc::channel::<EventBatch>(64);
         let index = AccountIndex::open(&config.data_root)?;
         let app_fences = super::app_lock_fence::Fences::for_root(&config.data_root)?;
@@ -94,20 +120,32 @@ impl Supervisor {
             installing: RefCell::new(BTreeSet::default()),
             backup_expiry: RefCell::new(None),
             agent_repairs: RefCell::new(None),
+            #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+            agent_host_settings: RefCell::new(config.agent_host.clone()),
+            #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+            agent_hosts: RefCell::new(crate::prx_host::participant::Participants::default()),
+            #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+            agent_host_control: tokio::sync::Mutex::new(()),
             config,
             app_fences,
             controls: RefCell::new(BTreeMap::new()),
             control_accounts: RefCell::new(BTreeMap::new()),
+            session_generations: RefCell::new(BTreeMap::new()),
             app_control: tokio::sync::Mutex::new(()),
             app_timer: RefCell::new(None),
             app_timer_wake: Arc::new(tokio::sync::Notify::new()),
             index,
             stop_requested,
             stop_response,
+            connections_closing,
             stop_owner: RefCell::new(None),
             lifecycle_tasks: RefCell::new(tokio::task::JoinSet::new()),
             lifecycle_changed: tokio::sync::Notify::new(),
             lifecycle_registry: super::lifecycle_registry::Registry::default(),
+            shutdown_report: tokio::sync::OnceCell::new(),
+            shutdown_started: std::cell::Cell::new(false),
+            shutdown_done: watch::channel(false).0,
+            stop_watch: shutdown::StopWatch::new(),
             events,
             event_receiver: RefCell::new(Some(event_receiver)),
             event_task: RefCell::new(None),
@@ -207,25 +245,27 @@ impl Supervisor {
         Ok(supervisor)
     }
 
-    fn hydrate_paths(&self) -> Result<BTreeMap<std::path::PathBuf, String>, SdkError> {
-        let directory = self.config.data_root.join("local_bus_accounts");
-        let mut paths = self
-            .index
-            .known_account_ids()?
-            .into_iter()
-            .map(|id| (local_bus_account_manifest_path(&self.config.data_root, &id), id))
-            .collect::<BTreeMap<_, _>>();
-        if directory.exists() {
-            for entry in std::fs::read_dir(directory)? {
-                let path = entry?.path();
-                if path.extension().and_then(std::ffi::OsStr::to_str) == Some("json")
+    /// Native custody accounts to reopen. Any other id in the index or in the old
+    /// manifest directory is an unsupported pre-native account: it is reported
+    /// once with its id only, never parsed, listed or deleted.
+    fn hydrate_paths(&self) -> Result<Vec<String>, SdkError> {
+        let mut ids = self.index.known_account_ids()?;
+        let directory = self.config.data_root.join(IGNORED_LEGACY_ACCOUNTS_DIR);
+        if directory.is_dir() {
+            for entry in std::fs::read_dir(&directory)? {
+                let entry = entry?;
+                let path = entry.path();
+                if entry.file_type()?.is_file()
+                    && path.extension().and_then(std::ffi::OsStr::to_str) == Some("json")
                     && let Some(id) = path.file_stem().and_then(std::ffi::OsStr::to_str)
                 {
-                    paths.entry(path.clone()).or_insert_with(|| id.to_owned());
+                    ids.push(id.to_owned());
                 }
             }
         }
-        Ok(paths)
+        ids.sort();
+        ids.dedup();
+        Ok(ids)
     }
 
     pub(super) fn hydrate(
@@ -234,89 +274,21 @@ impl Supervisor {
     ) -> Result<(), SdkError> {
         self.reconcile_app_lock_wraps();
         self.start_app_timer();
-        for (path, account_id) in self.hydrate_paths()? {
+        for account_id in self.hydrate_paths()? {
             if crate::custody::account_exists(&self.config.data_root, &account_id)? {
                 if let Err(error) = self.hydrate_native(account_id, tasks) {
                     tracing::warn!(%error, "native account reopen was not scheduled");
                 }
                 continue;
             }
-            let Ok(manifest) = read_local_bus_account_manifest(&path) else {
-                self.restore_states.borrow_mut().insert(
-                    account_id.clone(),
-                    RestoreState::Failed("manifest_unreadable".to_owned()),
-                );
-                tracing::warn!(
-                    %account_id,
-                    reason_code = "manifest_unreadable",
-                    "account manifest is unreadable"
-                );
-                continue;
-            };
-            if self.index.app_lock_policy(&manifest.local_account_id)?.enabled {
+            if self.index.account(&account_id).is_ok_and(|row| row.account_state == "removed") {
                 continue;
             }
-            if self
-                .index
-                .account(&manifest.local_account_id)
-                .is_ok_and(|account| account.account_state == "locked")
-            {
-                continue;
-            }
-            self.restore_states.borrow_mut().insert(
-                manifest.local_account_id.clone(),
-                RestoreState::Pending(watch::channel(()).0),
+            tracing::warn!(
+                %account_id,
+                reason_code = "legacy_account_ignored",
+                "account is not a native custody account and is ignored"
             );
-            let supervisor = Rc::clone(self);
-            tasks.spawn_local(async move {
-                #[cfg(any(test, feature = "itest-restore-state"))]
-                if let Some(gate) = &supervisor.config.startup_restore_gate {
-                    gate.wait(&manifest.local_account_id).await;
-                }
-                let (outbound, _receiver) = mpsc::channel(1);
-                let connection = LocalBusConnectionState::new(0, outbound);
-                let request = LocalBusFrame::request(
-                    "restore",
-                    Some(manifest.local_account_id.clone()),
-                    "account",
-                    "account.unlock",
-                    serde_json::json!({"passphrase":manifest.account_secret}),
-                );
-                let body = match supervisor.request(request.clone(), &connection).await {
-                    Ok(_) => {
-                        supervisor.restore_states.borrow_mut().remove(&manifest.local_account_id);
-                        serde_json::json!({"state":"unlocked"})
-                    }
-                    Err(error) => {
-                        let opened = supervisor
-                            .accounts
-                            .borrow()
-                            .get(&manifest.local_account_id)
-                            .is_some_and(AccountActor::is_open);
-                        if opened {
-                            supervisor
-                                .restore_states
-                                .borrow_mut()
-                                .remove(&manifest.local_account_id);
-                            serde_json::json!({"state":"unlocked"})
-                        } else {
-                            supervisor.restore_states.borrow_mut().insert(
-                                manifest.local_account_id.clone(),
-                                RestoreState::Failed(local_bus_error_code(&error).to_owned()),
-                            );
-                            tracing::warn!(%error, "account restore failed");
-                            serde_json::json!({"state":"failed", "error":local_bus_error(&request, &error).error})
-                        }
-                    }
-                };
-                supervisor.broadcast(&[local_bus_event(
-                    &request,
-                    &manifest.local_account_id,
-                    "account",
-                    "account.restore.finished",
-                    body,
-                )]);
-            });
         }
         Ok(())
     }
@@ -326,7 +298,7 @@ impl Supervisor {
         request: LocalBusFrame,
         connection: &LocalBusConnectionState,
     ) -> Result<ActorResponse, SdkError> {
-        let access = if super::app_lock_fence::control(&request.method) {
+        let access = if self.app_fences.open_for(&request.method, request.account_id.as_deref())? {
             None
         } else {
             Some(self.app_fences.for_method(&request.method, request.account_id.as_deref())?)
@@ -337,6 +309,9 @@ impl Supervisor {
         let attachment = (!super::app_lock_fence::redacted_view(&request.method))
             .then(|| request.account_id.clone())
             .flatten();
+        if let Some(account) = &attachment {
+            self.attach_app_control(connection.connection_id, account);
+        }
         let mut result = Box::pin(self.request_inner(request, connection)).await;
         if let Some(access) = access
             && access.check().is_err()
@@ -363,6 +338,12 @@ impl Supervisor {
     ) -> Result<ActorResponse, SdkError> {
         self.ensure_request_allowed(&request)?;
         self.admit_app_access(&request)?;
+        if request.method == "stream.read" {
+            let allowed = self.authorize_backup(request.account_id.as_deref(), connection).is_ok();
+            if let Some(fields) = request.body.as_object_mut() {
+                fields.insert("backup_jobs_authorized".into(), serde_json::json!(allowed));
+            }
+        }
         if crate::search::capability::is_method(&request.method) {
             match crate::search::capability::guard(&request.method) {
                 Ok(Some(body)) => {
@@ -413,9 +394,6 @@ impl Supervisor {
             .borrow()
             .upgrade()
             .ok_or_else(|| SdkError::LocalBus("supervisor is stopping".to_owned()))?;
-        if request.method == "account.backup.import" {
-            request.account_id = Some(super::lifecycle::import_account_id(&request).await?);
-        }
         let receipt = super::lifecycle::fingerprint(self.config.data_root.clone(), &request)
             .await?
             .ok_or_else(|| SdkError::LocalBus("missing lifecycle key".into()))?;
@@ -476,6 +454,11 @@ impl Supervisor {
             let result = self.unlock_native_silently(&id).await?;
             self.restore_states.borrow_mut().remove(&id);
             self.set_active(&id).await?;
+            self.emit_session_changed(
+                &id,
+                super::session_event::SessionState::Unlocked,
+                super::session_event::SessionReason::Unlock,
+            );
             return Ok(reply(serde_json::to_value(result)?));
         }
         // Without a registered callback the in-process carrier cannot answer
@@ -528,28 +511,21 @@ impl Supervisor {
         let secret =
             super::credentials::unlock_secret(self.config.data_root.clone(), id.to_owned()).await?;
         call.require_live()?;
-        let existing = self.accounts.borrow().get(id).cloned();
-        let actor = if let Some(actor) = existing {
-            actor
-        } else {
-            let actor = AccountActor::start(
-                id.to_owned(),
-                self.config.clone(),
-                self.nodes.borrow().clone(),
-                self.index.clone(),
-                self.events.clone(),
-            )?;
-            self.accounts.borrow_mut().insert(id.to_owned(), actor.clone());
-            actor
-        };
+        let (actor, started) = self.actor_for_unlock(id)?;
         let result = actor
             .unlock_native(super::native_account::NativeUnlockSecret::Code(secret), None)
-            .await?;
+            .await;
+        let result = self.discard_on_failure(id, &actor, started, result).await?;
         self.restore_states.borrow_mut().remove(id);
         self.set_active(id).await?;
         self.set_unlocked(id, true).await?;
         self.advance_after_unlock(id).await;
         self.app_unlocked(id)?;
+        self.emit_session_changed(
+            id,
+            super::session_event::SessionState::Unlocked,
+            super::session_event::SessionReason::Unlock,
+        );
         Ok(reply(serde_json::to_value(result)?))
     }
 
@@ -559,9 +535,6 @@ impl Supervisor {
         connection: &LocalBusConnectionState,
         prepared: Option<super::lifecycle::Receipt>,
     ) -> Result<ActorResponse, SdkError> {
-        if request.method == "account.backup.import" && prepared.is_none() {
-            request.account_id = Some(super::lifecycle::import_account_id(&request).await?);
-        }
         if let Some(body) = super::custody_setup::guard_account(&self.config.data_root, &request)? {
             return Ok(reply(body));
         }
@@ -642,30 +615,37 @@ impl Supervisor {
         if let Some(body) = super::custody_setup::guard_account(&self.config.data_root, &request)? {
             return Ok(reply(body));
         }
+        if super::media::video::handles(&request.method) {
+            return self.video_request(&request);
+        }
         if crate::backup::BACKUP_JOB_METHODS.contains(&request.method.as_str()) {
             return self.backup_request(request, connection).await;
         }
         match request.method.as_str() {
-            "account.list" => {
-                return self.account_list().await;
+            "agent.group.join" | "agent.group.leave" => {
+                return self.agent_group_change(request, connection).await;
             }
-            "account.switch" => {
-                let id = request_account_id(&request)?.to_owned();
-                self.require_restore_ready(&id, false)?;
-                if !self.accounts.borrow().contains_key(&id) {
-                    // Switching never asks for the code: an account that was not explicitly
-                    // locked opens through its device wrap first.
-                    if !self.silently_unlockable(&id)? {
-                        return Err(self.account_unavailable(&id));
-                    }
-                    self.unlock_native_silently(&id).await?;
-                }
-                self.set_active(&id).await?;
-                return Ok(reply(serde_json::json!({"active_account_id": id})));
+            "account.list" => {
+                return self.account_list(request.account_id.as_deref()).await;
+            }
+            "account.switch" => return self.switch_account(request).await,
+            "diag.export" => {
+                let since_ms = match request.body.get("since_ms") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(value) => Some(value.as_u64().ok_or_else(|| {
+                        SdkError::LocalBus(
+                            "diag.export since_ms must be an unsigned integer".into(),
+                        )
+                    })?),
+                };
+                return Ok(reply(crate::diag::export::export(&self.config.data_root, since_ms)));
+            }
+            "diag.snapshot" => {
+                return Ok(reply(crate::diag::export::snapshot(&self.config.data_root)));
             }
             "daemon.status" => {
                 return Ok(reply(
-                    serde_json::json!({"accounts": self.accounts.borrow().values().filter(|actor| actor.is_open()).count(), "socket_path": self.config.socket_path, "born_v3_creation":true, "schema_generation": ramflux_protocol::schema_profile::ACTIVE_STORAGE_GENERATION}),
+                    serde_json::json!({"accounts": self.accounts.borrow().values().filter(|actor| actor.is_open()).count(), "socket_path": self.config.socket_path, "born_v3_creation":true, "schema_generation": ramflux_protocol::schema_profile::ACTIVE_STORAGE_GENERATION, "agent_hosts": self.agent_host_status()}),
                 ));
             }
             "daemon.stop" => {
@@ -674,8 +654,7 @@ impl Supervisor {
                         Some((connection.connection_id, request.request_id.clone()));
                     self.stop_requested.send_replace(true);
                 }
-                self.shutdown().await?;
-                return Ok(reply(serde_json::json!({"stopping":true})));
+                return Ok(reply(self.stop_reply_body().await?));
             }
             "account.export_agent_credentials" => {
                 return self.export_agent_credentials(&request, connection).await;
@@ -709,12 +688,21 @@ impl Supervisor {
         Box::pin(self.route_account(request, connection)).await
     }
 
+    fn video_request(&self, request: &LocalBusFrame) -> Result<ActorResponse, SdkError> {
+        let id = request_account_id(request)?;
+        if !self.accounts.borrow().get(id).is_some_and(AccountActor::is_open) {
+            return Err(self.account_unavailable(id));
+        }
+        // The owner updates this shared gate synchronously; frame traffic never enters
+        // its account mailbox, mutation receipts, database or journal.
+        Ok(reply(super::media::video::dispatch(self.config.media_control.as_ref(), request)?))
+    }
+
     async fn route_account(
         &self,
-        mut request: LocalBusFrame,
+        request: LocalBusFrame,
         connection: &LocalBusConnectionState,
     ) -> Result<ActorResponse, SdkError> {
-        self.prepare_import(&mut request, connection).await?;
         let id = account_actor_id(&request)?;
         if request.method == "account.unlock" {
             // AGENT-IDENTITY-01 E0 unlock guard (decision r21): a passphrase unlock of a paused agent
@@ -731,9 +719,21 @@ impl Supervisor {
         if let Some(status) = self.locked_native_status(&request, &id).await? {
             return Ok(status);
         }
+        if actor.is_none()
+            && request.method == "account.sign_out"
+            && crate::custody::account_exists(&self.config.data_root, &id)?
+        {
+            crate::mls::group::mark_forget_open_grants(&self.config.data_root, &id);
+            self.clear_device_wrap(&id).await?;
+            self.announce_settled_session(&request.method, &id, false, true);
+            return Ok(reply(serde_json::json!({
+                "local_account_id": id, "locked": true, "signed_out": true,
+            })));
+        }
         let creating = opens_account(&request.method);
         let creating_pairing = super::pairing::creates_recipient(&self.config, &request)?;
         self.require_restore_ready(&id, creating)?;
+        let mut started = false;
         let actor = if let Some(actor) = actor {
             actor
         } else if creating || creating_pairing {
@@ -747,17 +747,22 @@ impl Supervisor {
                 self.events.clone(),
             )?;
             self.accounts.borrow_mut().insert(id.clone(), actor.clone());
+            started = true;
             actor
         } else {
             return Err(self.account_unavailable(&id));
         };
-        let locking = matches!(request.method.as_str(), "account.lock" | "account.sign_out");
+        let method = request.method.clone();
+        let signing_out = method == "account.sign_out";
+        let locking = matches!(method.as_str(), "account.lock" | "account.sign_out");
         if locking && self.index.app_lock_policy(&id)?.enabled {
-            self.app_fences.transition(&id, true, true, "manual")?;
+            self.close_locked_account(&id, signing_out, actor.is_open())?;
             self.close_app_subscriptions(&id);
             self.backup_jobs.app_lock_account(&id).await?;
         }
-        let unlocking = request.method == "account.unlock";
+        if locking {
+            self.stop_agent_hosts_for(&id).await?;
+        }
         let mut request = command(request, connection);
         request.attended = self.attended.borrow().values().any(|account| account == &id);
         request.nodes = Some(self.nodes.borrow().clone());
@@ -775,36 +780,128 @@ impl Supervisor {
         } else {
             actor.request(request).await
         };
-        let response = match requested {
+        self.settle_account_route(
+            AccountRoute {
+                method: &method,
+                id: &id,
+                actor: &actor,
+                started,
+                pairing: creating_pairing,
+            },
+            requested,
+        )
+        .await
+    }
+
+    async fn switch_account(&self, request: LocalBusFrame) -> Result<ActorResponse, SdkError> {
+        let id = request_account_id(&request)?.to_owned();
+        self.require_restore_ready(&id, false)?;
+        let opened = !self.accounts.borrow().contains_key(&id);
+        if opened {
+            // Switching never asks for the code: an account that was not explicitly
+            // locked opens through its device wrap first.
+            if !self.silently_unlockable(&id)? {
+                return Err(self.account_unavailable(&id));
+            }
+            self.unlock_native_silently(&id).await?;
+        }
+        self.set_active(&id).await?;
+        if opened {
+            self.emit_session_changed(
+                &id,
+                super::session_event::SessionState::Unlocked,
+                super::session_event::SessionReason::Switch,
+            );
+        }
+        Ok(reply(serde_json::json!({"active_account_id": id})))
+    }
+
+    async fn settle_account_route(
+        &self,
+        route: AccountRoute<'_>,
+        response: Result<ActorResponse, SdkError>,
+    ) -> Result<ActorResponse, SdkError> {
+        let AccountRoute { method, id, actor, started, pairing } = route;
+        let creating = opens_account(method);
+        let unlocking = method == "account.unlock";
+        let locking = matches!(method, "account.lock" | "account.sign_out");
+        let response = match response {
             Ok(mut response) => {
                 if let Some(activity) = response.owner_copy.take() {
                     self.deliver_owner_copy(*activity).await?;
                 }
                 Ok(response)
             }
-            Err(error) => Err(error),
+            Err(error) => {
+                if unlocking {
+                    self.discard_started_actor(id, actor, started).await;
+                }
+                Err(error)
+            }
         };
         if creating && response.is_ok() {
-            self.restore_states.borrow_mut().remove(&id);
-            self.set_active(&id).await?;
-            self.set_unlocked(&id, true).await?;
+            self.restore_states.borrow_mut().remove(id);
+            self.set_active(id).await?;
+            self.set_unlocked(id, true).await?;
         }
         if unlocking && response.is_ok() {
-            self.advance_after_unlock(&id).await;
-            self.app_unlocked(&id)?;
+            self.advance_after_unlock(id).await;
+            self.app_unlocked(id)?;
         }
         if locking && response.is_ok() {
-            actor.stop().await?;
-            self.set_unlocked(&id, false).await?;
-            self.clear_device_wrap(&id).await?;
-            self.accounts.borrow_mut().remove(&id);
-            self.subscribers.borrow_mut().retain(|_, subscriber| subscriber.account_id != id);
-            self.attended.borrow_mut().retain(|_, account| account != &id);
-            if self.index.app_lock_policy(&id)?.enabled {
-                self.finish_hard_app_lock(&id).await?;
-            }
+            self.finish_account_lock(id, actor).await?;
         }
+        if locking && response.is_err() {
+            self.allow_agent_hosts_for(id);
+        }
+        self.announce_settled_session(method, id, pairing, response.is_ok());
         response
+    }
+
+    /// Finish the successful explicit lock before acknowledging it or allowing another host.
+    async fn finish_account_lock(&self, id: &str, actor: &AccountActor) -> Result<(), SdkError> {
+        actor.stop().await?;
+        self.set_unlocked(id, false).await?;
+        self.clear_device_wrap(id).await?;
+        self.accounts.borrow_mut().remove(id);
+        self.subscribers.borrow_mut().retain(|_, subscriber| subscriber.account_id != id);
+        self.attended.borrow_mut().retain(|_, account| account != id);
+        if self.index.app_lock_policy(id)?.enabled {
+            self.finish_hard_app_lock(id).await?;
+        }
+        Ok(())
+    }
+
+    fn announce_settled_session(&self, method: &str, id: &str, pairing: bool, succeeded: bool) {
+        if !succeeded {
+            return;
+        }
+        let open = self.accounts.borrow().get(id).is_some_and(AccountActor::is_open);
+        if opens_account(method) && open {
+            let reason = if method == "account.create" {
+                super::session_event::SessionReason::Created
+            } else {
+                super::session_event::SessionReason::Unlock
+            };
+            self.emit_session_changed(id, super::session_event::SessionState::Unlocked, reason);
+            return;
+        }
+        if matches!(method, "account.lock" | "account.sign_out") && !open {
+            let reason = if method == "account.sign_out" {
+                super::session_event::SessionReason::SignOut
+            } else {
+                super::session_event::SessionReason::Lock
+            };
+            self.emit_session_changed(id, super::session_event::SessionState::Locked, reason);
+            return;
+        }
+        if pairing && open {
+            self.emit_session_changed(
+                id,
+                super::session_event::SessionState::Unlocked,
+                super::session_event::SessionReason::Created,
+            );
+        }
     }
 
     async fn locked_native_status(
@@ -889,32 +986,37 @@ impl Supervisor {
         passphrase: zeroize::Zeroizing<String>,
         home_node_id: Option<String>,
     ) -> Result<crate::LocalBusCreatedAccount, SdkError> {
+        self.activate_opened(
+            id,
+            passphrase,
+            home_node_id,
+            super::session_event::SessionReason::Created,
+        )
+        .await
+    }
+
+    pub(in crate::bus) async fn activate_opened(
+        &self,
+        id: &str,
+        passphrase: zeroize::Zeroizing<String>,
+        home_node_id: Option<String>,
+        reason: super::session_event::SessionReason,
+    ) -> Result<crate::LocalBusCreatedAccount, SdkError> {
         // Stage E0 (decision r20): an agent whose rebind is pending or committed is never
         // activated or unlocked; the rebind publication owns its connection.
         self.refuse_unusable_agent(id)?;
         self.start_event_router();
-        let existing = self.accounts.borrow().get(id).cloned();
-        let actor = if let Some(actor) = existing {
-            actor
-        } else {
-            let actor = AccountActor::start(
-                id.into(),
-                self.config.clone(),
-                self.nodes.borrow().clone(),
-                self.index.clone(),
-                self.events.clone(),
-            )?;
-            self.accounts.borrow_mut().insert(id.into(), actor.clone());
-            actor
-        };
+        let (actor, started) = self.actor_for_unlock(id)?;
         let result = actor
             .unlock_native(
                 super::native_account::NativeUnlockSecret::Code(passphrase),
                 home_node_id,
             )
-            .await?;
+            .await;
+        let result = self.discard_on_failure(id, &actor, started, result).await?;
         self.set_active(id).await?;
         self.set_unlocked(id, true).await?;
+        self.emit_session_changed(id, super::session_event::SessionState::Unlocked, reason);
         Ok(result)
     }
 
@@ -938,7 +1040,14 @@ impl Supervisor {
         if !present && !self.accounts.borrow().contains_key(&id) {
             return Err(super::account_local::missing());
         }
-        if self.accounts.borrow().contains_key(&id) {
+        let actor = self.accounts.borrow().get(&id).cloned();
+        if let Some(actor) = actor {
+            // Only an account that is open already holds its keys; a locked one is never opened
+            // here, and then no network call is made.
+            if actor.is_open() {
+                let _ = actor.drop_group_routes().await;
+                self.clear_push_route_for_remove(&id, &actor).await;
+            }
             self.lock_account_session(&id).await?;
             self.clear_device_wrap(&id).await?;
         }
@@ -949,10 +1058,51 @@ impl Supervisor {
         })
         .await
         .map_err(|error| SdkError::LocalBus(format!("account erase failed: {error}")))??;
+        // The erased account no longer fences other accounts or global methods.
+        self.app_fences.forget(&id)?;
+        self.control_accounts.borrow_mut().values_mut().for_each(|accounts| {
+            accounts.remove(&id);
+        });
+        self.emit_session_changed(
+            &id,
+            super::session_event::SessionState::Removed,
+            super::session_event::SessionReason::Removed,
+        );
         Ok(reply(serde_json::json!({"local_account_id": id, "removed": true})))
     }
 
-    async fn account_list(&self) -> Result<ActorResponse, SdkError> {
+    /// Asks the node to drop every push route of the account before it is erased. Best effort:
+    /// a failure or the 5 s limit never blocks the erase; the node route then lapses at expiry.
+    async fn clear_push_route_for_remove(&self, id: &str, actor: &AccountActor) {
+        let (outbound, _receiver) = mpsc::channel(1);
+        let connection = LocalBusConnectionState::new(0, outbound);
+        let clear = LocalBusFrame::request(
+            "remove-local-push-clear",
+            Some(id.to_owned()),
+            "device",
+            "device.push_route.set",
+            serde_json::json!({"registration": null}),
+        );
+        let outcome = tokio::time::timeout(
+            REMOVE_PUSH_CLEAR_LIMIT,
+            actor.request(command(clear, &connection)),
+        )
+        .await;
+        match outcome {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(reason_code = "push_clear_failed", %error, "push route clear failed before erase");
+            }
+            Err(_) => {
+                tracing::warn!(
+                    reason_code = "push_clear_failed",
+                    "push route clear timed out before erase"
+                );
+            }
+        }
+    }
+
+    async fn account_list(&self, header_account: Option<&str>) -> Result<ActorResponse, SdkError> {
         let index = self.index.clone();
         let root = self.config.data_root.clone();
         let (active, mut known) = super::lifecycle::spawn_blocking(move || {
@@ -970,7 +1120,7 @@ impl Supervisor {
         super::account_local::include_open(&mut known, &open);
         let active = active.filter(|id| open.contains(id));
         let restore_states = self.restore_states.borrow().clone();
-        for (row, manifest_unreadable) in &mut known {
+        for row in &mut known {
             if row.get("custody_v3_observed").and_then(serde_json::Value::as_bool) == Some(true) {
                 let networking = row.get("state").cloned().unwrap_or(serde_json::Value::Null);
                 if let Some(map) = row.as_object_mut() {
@@ -980,31 +1130,18 @@ impl Supervisor {
             let id = super::account_local::row_id(row).to_owned();
             let state = match restore_states.get(&id) {
                 Some(RestoreState::Pending(_)) => "restore_pending",
-                Some(RestoreState::Failed(_)) => "restore_failed",
-                None if *manifest_unreadable => "restore_failed",
                 None if open.iter().any(|account| account == &id) => "unlocked",
                 None => "locked",
             };
             if let Some(map) = row.as_object_mut() {
                 map.insert("state".to_owned(), serde_json::Value::from(state));
-                if let Some(RestoreState::Failed(reason)) = restore_states.get(&id) {
-                    map.insert(
-                        "restore_error_code".to_owned(),
-                        serde_json::Value::from(reason.clone()),
-                    );
-                } else if *manifest_unreadable {
-                    map.insert(
-                        "restore_error_code".to_owned(),
-                        serde_json::Value::from("manifest_unreadable"),
-                    );
-                }
             }
             super::account_local::attach_from_state(row);
         }
-        let mut details = known.into_iter().map(|(row, _)| row).collect::<Vec<_>>();
-        self.redact_app_accounts(&mut details, true)?;
+        let mut details = known;
+        self.redact_app_accounts(&mut details, true, header_account)?;
         let mut accounts = super::account_local::picker(&details);
-        self.redact_app_accounts(&mut accounts, false)?;
+        self.redact_app_accounts(&mut accounts, false, header_account)?;
         Ok(reply(serde_json::json!({
             "accounts": accounts,
             "account_details": details,
@@ -1012,38 +1149,90 @@ impl Supervisor {
         })))
     }
 
-    async fn prepare_import(
-        &self,
-        request: &mut LocalBusFrame,
-        connection: &LocalBusConnectionState,
-    ) -> Result<(), SdkError> {
-        if request.method == "account.backup.import" {
-            let id = request_account_id(request)?.to_owned();
-            let old = self.accounts.borrow().get(&id).cloned();
-            if let Some(actor) = old {
-                let lock = LocalBusFrame::request(
-                    "import-lock",
-                    Some(id.clone()),
-                    "account",
-                    "account.lock",
-                    serde_json::json!({}),
-                );
-                actor.request(command(lock, connection)).await?;
-                actor.stop().await?;
-                self.attended.borrow_mut().retain(|_, account| account != &id);
-                self.subscribers.borrow_mut().retain(|_, subscriber| subscriber.account_id != id);
-                self.accounts.borrow_mut().remove(&id);
-            }
-            request.account_id = Some(id);
+    /// The registered actor for `id`, or a newly started one. The flag says this call started it.
+    pub(super) fn actor_for_unlock(&self, id: &str) -> Result<(AccountActor, bool), SdkError> {
+        if let Some(actor) = self.accounts.borrow().get(id).cloned() {
+            return Ok((actor, false));
         }
-        Ok(())
+        let actor = AccountActor::start(
+            id.to_owned(),
+            self.config.clone(),
+            self.nodes.borrow().clone(),
+            self.index.clone(),
+            self.events.clone(),
+        )?;
+        self.accounts.borrow_mut().insert(id.to_owned(), actor.clone());
+        Ok((actor, true))
+    }
+
+    /// Passes `result` through; on an error discards the actor this call started.
+    pub(super) async fn discard_on_failure<T>(
+        &self,
+        id: &str,
+        actor: &AccountActor,
+        started: bool,
+        result: Result<T, SdkError>,
+    ) -> Result<T, SdkError> {
+        if result.is_err() {
+            self.discard_started_actor(id, actor, started).await;
+        }
+        result
+    }
+
+    /// Removes `actor` from the account, subscriber and attended maps once it has been stopped.
+    pub(super) fn forget_stopped_actor(&self, id: &str, actor: &AccountActor) {
+        let mut accounts = self.accounts.borrow_mut();
+        if accounts.get(id).is_some_and(|current| current.same(actor)) {
+            accounts.remove(id);
+        }
+        drop(accounts);
+        self.subscribers.borrow_mut().retain(|_, subscriber| subscriber.account_id != id);
+        self.attended.borrow_mut().retain(|_, account| account != id);
+    }
+
+    /// Reclaims the shell of a failed unlock so the next attempt starts a fresh actor. Only an
+    /// actor this call started, still the registered entry and not open, is touched; the checks
+    /// and the removal run with no await between them. A concurrent waiter that joined the
+    /// discarded actor gets the retryable `account actor stopped` error with no attempt counted.
+    pub(super) async fn discard_started_actor(
+        &self,
+        id: &str,
+        actor: &AccountActor,
+        started: bool,
+    ) {
+        if !started || actor.is_open() {
+            return;
+        }
+        {
+            let mut accounts = self.accounts.borrow_mut();
+            if !accounts.get(id).is_some_and(|current| current.same(actor)) {
+                return;
+            }
+            accounts.remove(id);
+        }
+        self.subscribers.borrow_mut().retain(|_, subscriber| subscriber.account_id != id);
+        self.attended.borrow_mut().retain(|_, account| account != id);
+        if let Err(stop) = actor.stop().await {
+            tracing::warn!(%stop, "failed unlock actor did not stop cleanly");
+        }
     }
 
     /// Closes an open account session the way the `account.lock` route does: the lock request, then
     /// stop, the index unlock flag, and the removal from the account, subscriber and attended maps.
     /// Does nothing when the account is not open. Stage D3 pauses an agent through it.
     pub(super) async fn lock_account_session(&self, id: &str) -> Result<(), SdkError> {
+        self.end_account_session(id, true).await
+    }
+
+    /// `announce` reports `locked`/`lock` when an open session actually closed.
+    pub(super) async fn end_account_session(
+        &self,
+        id: &str,
+        announce: bool,
+    ) -> Result<(), SdkError> {
+        self.stop_agent_hosts_for(id).await?;
         let Some(actor) = self.accounts.borrow().get(id).cloned() else {
+            self.allow_agent_hosts_for(id);
             return Ok(());
         };
         let (outbound, _receiver) = mpsc::channel(1);
@@ -1055,21 +1244,37 @@ impl Supervisor {
             "account.lock",
             serde_json::json!({}),
         );
-        actor.request(command(lock, &connection)).await?;
+        // A shell actor left by a failed counted attempt was never opened: the lock then finds
+        // nothing to close, which is the state a lock asks for. An open actor still fails.
+        let was_closed = !actor.is_open();
+        match actor.request(command(lock, &connection)).await {
+            Ok(_) => {}
+            Err(SdkError::AccountNotOpen(_)) if was_closed => {}
+            Err(error) => return Err(error),
+        }
         actor.stop().await?;
         self.set_unlocked(id, false).await?;
         self.accounts.borrow_mut().remove(id);
         self.subscribers.borrow_mut().retain(|_, subscriber| subscriber.account_id.as_str() != id);
         self.attended.borrow_mut().retain(|_, account| account.as_str() != id);
+        if announce && !was_closed {
+            self.emit_session_changed(
+                id,
+                super::session_event::SessionState::Locked,
+                super::session_event::SessionReason::Lock,
+            );
+        }
         Ok(())
     }
 
     async fn set_unlocked(&self, id: &str, unlocked: bool) -> Result<(), SdkError> {
         let index = self.index.clone();
-        let id = id.to_owned();
-        super::lifecycle::spawn_blocking(move || index.set_account_unlocked(&id, unlocked))
+        let writer_id = id.to_owned();
+        super::lifecycle::spawn_blocking(move || index.set_account_unlocked(&writer_id, unlocked))
             .await
             .map_err(|error| SdkError::LocalBus(format!("index writer failed: {error}")))??;
+        // The actor/index transition is now visible to maintenance; the temporary fence may lift.
+        self.allow_agent_hosts_for(id);
         Ok(())
     }
 
@@ -1103,23 +1308,6 @@ impl Supervisor {
     pub(super) fn clear_restore_state(&self, id: &str) {
         self.restore_states.borrow_mut().remove(id);
     }
-    #[cfg(test)]
-    pub(super) fn mark_restore_failed(&self, id: &str, reason: &str) {
-        self.restore_states
-            .borrow_mut()
-            .insert(id.to_owned(), RestoreState::Failed(reason.to_owned()));
-    }
-    pub(super) fn new_backup_actor(&self, id: &str) -> Result<AccountActor, SdkError> {
-        let actor = AccountActor::start(
-            id.into(),
-            self.config.clone(),
-            self.nodes.borrow().clone(),
-            self.index.clone(),
-            self.events.clone(),
-        )?;
-        self.accounts.borrow_mut().insert(id.into(), actor.clone());
-        Ok(actor)
-    }
     pub(super) fn account_actor(&self, id: &str) -> Option<AccountActor> {
         self.accounts.borrow().get(id).cloned()
     }
@@ -1127,9 +1315,6 @@ impl Supervisor {
     fn account_unavailable(&self, id: &str) -> SdkError {
         match self.restore_states.borrow().get(id) {
             Some(RestoreState::Pending(_)) => SdkError::AccountRestorePending(id.to_owned()),
-            Some(RestoreState::Failed(reason)) => {
-                SdkError::AccountRestoreFailed { account_id: id.to_owned(), reason: reason.clone() }
-            }
             None => not_open(id),
         }
     }
@@ -1160,6 +1345,14 @@ impl Supervisor {
     pub(super) fn stop_requested(&self) -> watch::Receiver<bool> {
         self.stop_requested.subscribe()
     }
+    /// Fires when the daemon begins closing its connections; each open connection then records
+    /// `shutdown` as its close reason before any socket is torn down.
+    pub(super) fn connections_closing(&self) -> watch::Receiver<bool> {
+        self.connections_closing.subscribe()
+    }
+    pub(super) fn begin_connections_closing(&self) {
+        self.connections_closing.send_replace(true);
+    }
     pub(super) fn stop_response(&self) -> watch::Receiver<bool> {
         self.stop_response.subscribe()
     }
@@ -1178,6 +1371,15 @@ impl Supervisor {
         if self.stop_owner.borrow().as_ref().is_some_and(|(owner, _)| *owner == connection) {
             self.stop_response.send_replace(true);
         }
+    }
+
+    /// Stop without a requesting connection (process signal); same flag `daemon.stop` raises.
+    pub(super) fn request_stop(&self) {
+        self.stop_requested.send_replace(true);
+    }
+
+    pub(super) fn has_stop_requester(&self) -> bool {
+        self.stop_owner.borrow().is_some()
     }
 
     pub(super) fn close_lifecycle_admission(&self) {
@@ -1203,47 +1405,6 @@ impl Supervisor {
         self.lifecycle_tasks.borrow().len()
     }
 
-    pub(super) async fn shutdown(&self) -> Result<(), SdkError> {
-        if let Some(timer) = self.app_timer.borrow_mut().take() {
-            timer.abort();
-        }
-        self.close_lifecycle_admission();
-        // Admission is closed before moving the set; no new task can escape this drain.
-        let mut tasks = std::mem::take(&mut *self.lifecycle_tasks.borrow_mut());
-        #[cfg(test)]
-        if let Some(gate) = &self.config.lifecycle_gate {
-            gate.draining.notify_one();
-        }
-        if tokio::time::timeout(Duration::from_secs(5), async {
-            while tasks.join_next().await.is_some() {}
-        })
-        .await
-        .is_err()
-        {
-            tasks.abort_all();
-            while tasks.join_next().await.is_some() {}
-        }
-        self.backup_jobs.stop().await;
-        self.start_event_router();
-        // A retained stopped handle must not reclaim a replacement daemon's staging.
-        let expiry = self.backup_expiry.borrow_mut().take();
-        if let Some(task) = expiry {
-            task.abort();
-            let _ = task.await;
-        }
-        let actors = self.accounts.borrow().values().cloned().collect::<Vec<_>>();
-        let mut result = Ok(());
-        for actor in actors {
-            if let Err(error) = actor.stop().await {
-                result = Err(error);
-            }
-        }
-        if let Err(error) = self.node_actor.stop().await {
-            result = Err(error);
-        }
-        result
-    }
-
     pub(super) async fn subscribe_stream(
         &self,
         request: LocalBusFrame,
@@ -1256,6 +1417,7 @@ impl Supervisor {
         if request.account_id.is_none() {
             return self.subscribe_backup_stream(request, connection).await;
         }
+        let backup_access = self.backup_subscription_access(&request, connection)?;
         let id = request_account_id(&request)?;
         self.require_restore_ready(id, false)?;
         let actor =
@@ -1275,7 +1437,8 @@ impl Supervisor {
         }
         self.subscribers.borrow_mut().remove(&connection.connection_id);
         if let Some(task) = super::subscription::start(
-            super::subscription::StreamReaders::new(actor, Arc::clone(&self.config.background)),
+            super::subscription::StreamReaders::new(actor, Arc::clone(&self.config.background))
+                .with_backup_access(backup_access),
             request,
             connection.outbound.clone(),
         )
@@ -1296,6 +1459,10 @@ impl Supervisor {
                 );
             }
             self.streams.borrow_mut().insert(connection.connection_id, task);
+            self.controls.borrow_mut().insert(
+                connection.connection_id,
+                connection.outbound.clone().with_group_journal(true),
+            );
         }
         Ok(())
     }
@@ -1307,6 +1474,7 @@ impl Supervisor {
         request: &LocalBusFrame,
         connection: &LocalBusConnectionState,
     ) -> Result<OpenJournal, SdkError> {
+        let backup_access = self.backup_subscription_access(request, connection)?;
         let Some(id) = request.account_id.as_deref() else {
             return Ok(OpenJournal::Unavailable);
         };
@@ -1317,7 +1485,8 @@ impl Supervisor {
             return Ok(OpenJournal::Unavailable);
         }
         let readers =
-            super::subscription::StreamReaders::new(actor, Arc::clone(&self.config.background));
+            super::subscription::StreamReaders::new(actor, Arc::clone(&self.config.background))
+                .with_backup_access(backup_access);
         match super::subscription::prepare_follow(readers, request, &connection.outbound).await? {
             None => Ok(OpenJournal::Resync),
             Some(follow) => Ok(OpenJournal::Ready(Box::new(follow))),
@@ -1327,6 +1496,10 @@ impl Supervisor {
     pub(super) fn install_stream(&self, id: u64, task: tokio::task::JoinHandle<()>) {
         self.clear_stream(id);
         self.streams.borrow_mut().insert(id, task);
+    }
+
+    pub(super) fn forget_attended(&self, id: u64) {
+        self.attended.borrow_mut().remove(&id);
     }
 
     pub(super) fn clear_stream(&self, id: u64) {
@@ -1352,7 +1525,14 @@ impl Supervisor {
             connection.connection_id,
             LocalBusSubscriber {
                 account_id,
-                topics: connection.topics.clone(),
+                topics: connection
+                    .topics
+                    .iter()
+                    .filter(|topic| {
+                        topic.as_str() != "group.event" || !connection.outbound.has_group_journal()
+                    })
+                    .cloned()
+                    .collect(),
                 outbound: connection.outbound.clone(),
             },
         );
@@ -1369,6 +1549,18 @@ impl Supervisor {
         self.subscribers.borrow_mut().remove(&id);
         self.attended.borrow_mut().remove(&id);
         self.daemon_attended.borrow_mut().remove(&id);
+        self.drop_card_sessions(id);
+    }
+
+    /// Card sessions are bound to the bus connection that opened them.
+    fn drop_card_sessions(&self, connection: u64) {
+        for account in crate::client::surface::card_session::connection_closed(connection) {
+            let actor = self.accounts.borrow().get(&account).cloned();
+            let Some(actor) = actor else { continue };
+            if let Err(error) = actor.sweep_card_sessions() {
+                tracing::warn!(%error, account_id = %account, "card session sweep not queued");
+            }
+        }
     }
 
     pub(super) fn broadcast(&self, events: &[LocalBusFrame]) {
@@ -1387,18 +1579,35 @@ impl Supervisor {
         }
         if self.backup_expiry.borrow().is_none() {
             let jobs = self.backup_jobs.clone();
+            let owner = self.owner.borrow().clone();
             *self.backup_expiry.borrow_mut() = Some(tokio::task::spawn_local(async move {
+                let Ok(changed) = jobs.changed() else { return };
                 loop {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    tokio::select! {
+                        () = changed.notified() => {},
+                        () = tokio::time::sleep(Duration::from_secs(1)) => {},
+                    }
                     jobs.expire();
+                    let Some(owner) = owner.upgrade() else { return };
+                    if owner.flush_backup_events().await.is_err() {
+                        tracing::warn!("backup event handoff deferred");
+                    }
                 }
             }));
         }
         if let Some(mut receiver) = self.event_receiver.borrow_mut().take() {
             let subscribers = Rc::clone(&self.subscribers);
+            let owner = self.owner.borrow().clone();
             *self.event_task.borrow_mut() = Some(tokio::task::spawn_local(async move {
                 while let Some(mut batch) = receiver.recv().await {
                     if batch.access.as_ref().is_none_or(|access| access.check().is_ok()) {
+                        if let Some(supervisor) = owner.upgrade() {
+                            for event in &batch.events {
+                                if event.method == "group.event" {
+                                    supervisor.broadcast_group(event);
+                                }
+                            }
+                        }
                         super::events::broadcast(&mut subscribers.borrow_mut(), &batch.events);
                     }
                     for event in &mut batch.events {
@@ -1436,13 +1645,19 @@ impl Drop for Supervisor {
 #[inline(never)]
 fn spawn_agent_repairs(owner: std::rc::Weak<Supervisor>) -> tokio::task::JoinHandle<()> {
     tokio::task::spawn_local(async move {
+        let mut tick = 0_u32;
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
+            tick = tick.wrapping_add(1);
             let Some(supervisor) = owner.upgrade() else { break };
             if *supervisor.stop_requested.borrow() {
                 break;
             }
             Box::pin(supervisor.maintain_agent_repairs()).await;
+            Box::pin(supervisor.maintain_agent_hosts()).await;
+            if tick.is_multiple_of(super::agent_advance::EXPIRY_SWEEP_SECS) {
+                Box::pin(supervisor.expire_overdue_creations()).await;
+            }
         }
     })
 }
@@ -1500,8 +1715,16 @@ fn reply(body: serde_json::Value) -> ActorResponse {
     ActorResponse { body, events: Vec::new(), nodes: None, owner_copy: None }
 }
 
+struct AccountRoute<'a> {
+    method: &'a str,
+    id: &'a str,
+    actor: &'a AccountActor,
+    started: bool,
+    pairing: bool,
+}
+
 fn opens_account(method: &str) -> bool {
-    matches!(method, "account.create" | "account.unlock" | "account.backup.import")
+    matches!(method, "account.create" | "account.unlock")
 }
 
 fn account_actor_id(request: &LocalBusFrame) -> Result<String, SdkError> {

@@ -66,7 +66,8 @@ async fn exact_delivery_ack_is_signed_by_the_owned_device_and_carries_its_root()
     let receiver = Fixture::new("alice", 11)?;
     let sender = Fixture::new("bob", 31)?;
     trust(&sender, &receiver)?;
-    let mut entry = seal(&sender, &receiver, message("same-envelope-id", "thread"), b"body")?;
+    let mut entry =
+        seal(&sender, &receiver, addressed(&sender, &receiver, "same-envelope-id")?, b"body")?;
     entry.inbox_seq = 42;
     let captured = Arc::new(Mutex::new(Vec::new()));
     let mut engine = GatewaySessionEngine::with_test_transport(
@@ -128,14 +129,28 @@ async fn copied_receiver_name_cannot_cross_an_account_root_or_rewrite_a_claim_be
     Ok(())
 }
 
+fn addressed(
+    sender: &Fixture,
+    receiver: &Fixture,
+    id: &str,
+) -> Result<GatewayDirectMessage, SdkError> {
+    let mut msg = message(id, "thread");
+    msg.source_principal_id = sender.config()?.principal_id;
+    msg.sender_id = sender.id.clone();
+    msg.recipient_device_id = Some(receiver.id.clone());
+    msg.target_delivery_id = receiver.config()?.target_delivery_id;
+    Ok(msg)
+}
+
 #[test]
 fn ack_cache_keeps_distinct_deliveries_with_the_same_envelope_id() -> Result<(), SdkError> {
     let mut receiver = Fixture::new("alice", 61)?;
     let bob = Fixture::new("bob", 71)?;
     let mallory = Fixture::owned("bob", "mallory", 81, 82)?;
-    let mut first = seal(&mallory, &receiver, message("same-id", "thread"), b"mallory")?;
+    let mut first =
+        seal(&mallory, &receiver, addressed(&mallory, &receiver, "same-id")?, b"mallory")?;
     first.inbox_seq = 1;
-    let mut second = seal(&bob, &receiver, message("same-id", "thread"), b"bob")?;
+    let mut second = seal(&bob, &receiver, addressed(&bob, &receiver, "same-id")?, b"bob")?;
     second.inbox_seq = 2;
     let config = receiver.config()?;
     let mut account = LocalBusAccountState::disconnected(

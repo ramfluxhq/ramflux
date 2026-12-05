@@ -34,6 +34,8 @@ pub struct BeginInput {
     pub profile: AgentRegisterProfile,
     /// Expiry of the current primary branch certificate; the plan never outlives it.
     pub primary_branch_expires_at: u64,
+    /// Rf agent id of the parent. Absent is top-level.
+    pub parent: Option<String>,
 }
 
 /// Result of `begin`: the exact plan that the phone reviews.
@@ -401,6 +403,7 @@ fn stage_secrets(
         previous_agent_head_hash: None,
         previous_master_certificate_hash: None,
         next_range: 1,
+        parent: input.parent.clone(),
     };
     Ok(plan)
 }
@@ -408,6 +411,26 @@ fn stage_secrets(
 /// Refuse a deadline that has passed, and a clock that moved behind the stored issue time.
 fn deadline_passed(record: &AgentCreationRecord, now: u64) -> bool {
     now < record.issued_at || now >= record.expires_at
+}
+
+/// The ids of create requests (not rebinds) still waiting for a decision or a commit whose
+/// deadline has passed. Only the owner's runtime closes them (`AgentStep::Expire`).
+///
+/// # Errors
+/// Refuses a directory that cannot be read and any record that fails to load.
+pub fn overdue_creations(store: &AgentCreationStore, now: u64) -> Result<Vec<String>, SdkError> {
+    Ok(store
+        .records()?
+        .into_iter()
+        .filter(|record| {
+            matches!(
+                record.state,
+                AgentCreationState::AuthorizationPending | AgentCreationState::Authorized
+            ) && !super::rebind_plan::is_rebind(record)
+                && deadline_passed(record, now)
+        })
+        .map(|record| record.request_id)
+        .collect())
 }
 
 /// Apply the stored deadline and finish a cleanup that a previous run left pending.

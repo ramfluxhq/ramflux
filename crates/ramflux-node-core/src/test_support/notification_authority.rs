@@ -373,6 +373,7 @@ fn agent_plan(
         previous_agent_head_hash: None,
         previous_master_certificate_hash: None,
         next_range: 1,
+        parent: None,
     })
 }
 pub struct NativeScenario {
@@ -503,7 +504,11 @@ impl NativeScenario {
                 endpoint: "https://localhost:1/push".into(),
                 webpush_p256dh: None,
                 webpush_auth: None,
-                registered_at: now,
+                registered_at_ms: now,
+                sealed: false,
+                needs_reseal: false,
+                unserved_until_ms: 0,
+                central_first_send: Vec::new(),
                 expires_at: now + 3600,
                 route_generation: 0,
                 route_tag: "AAAAAAAAAAAAAAAAAAAAAA".into(),

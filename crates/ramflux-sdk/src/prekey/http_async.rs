@@ -12,12 +12,12 @@ pub(crate) async fn get<R: DeserializeOwned>(
     path: &str,
     budget: Duration,
 ) -> Result<R, SdkError> {
-    request(base, path, None, budget).await
+    request(base, path, budget).await
 }
+
 async fn request<R: DeserializeOwned>(
     base: &str,
     path: &str,
-    body: Option<Vec<u8>>,
     budget: Duration,
 ) -> Result<R, SdkError> {
     static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
@@ -28,15 +28,7 @@ async fn request<R: DeserializeOwned>(
     let host = super::sdk_http_host_port(base)?;
     tokio::time::timeout(budget, async {
         let url = format!("http://{host}{path}");
-        let request = body.map_or_else(
-            || client.get(&url),
-            |body| {
-                client
-                    .post(&url)
-                    .header(reqwest::header::CONTENT_TYPE, "application/json")
-                    .body(body)
-            },
-        );
+        let request = client.get(&url);
         let response = request
             .header(reqwest::header::CONNECTION, "close")
             .send()

@@ -156,11 +156,12 @@ impl RamfluxClient {
     pub(crate) fn trusted_recipient_root(&self, device: &str) -> Result<String, SdkError> {
         let mut roots = std::collections::BTreeSet::new();
         let own = self.owned_device_identity()?;
-        if self.observed_device_set(own.root_commitment())?.is_some_and(|r| {
-            r.devices.iter().any(|d| {
-                d.device_id == device && d.status == ramflux_protocol::DeviceSetStatus::Active
-            })
-        }) {
+        let principal =
+            &self.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?.principal_id;
+        if self
+            .custody_message_roster(own.root_commitment(), principal)?
+            .is_some_and(|roster| roster.devices.contains(device))
+        {
             roots.insert(own.root_commitment().to_owned());
         }
         let db = self.account_db()?;
@@ -182,12 +183,9 @@ impl RamfluxClient {
                 {
                     continue;
                 }
-                if let Some(record) = self.observed_device_set(root)?
-                    && record.principal_id == *principal
-                    && record.devices.iter().any(|d| {
-                        d.device_id == device
-                            && d.status == ramflux_protocol::DeviceSetStatus::Active
-                    })
+                if self
+                    .custody_message_roster(root, principal)?
+                    .is_some_and(|roster| roster.devices.contains(device))
                 {
                     roots.insert(root.to_owned());
                 }
@@ -205,30 +203,26 @@ impl RamfluxClient {
         device: &str,
     ) -> Result<String, SdkError> {
         let own = self.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?;
-        if let Some(thread) = self.account_db()?.client_record("conversation", conversation)? {
-            if let Some(group) = thread["group_id"].as_str() {
-                return self.device_root(&self.group_device_reference(group, device)?);
+        if let Some(thread) = self.account_db()?.client_record("conversation", conversation)?
+            && thread["kind"] == "direct"
+            && let Some(ids) = thread["participants"].as_array()
+        {
+            let peers = ids
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .filter(|p| *p != own.principal_id)
+                .collect::<std::collections::BTreeSet<_>>();
+            if !ids.is_empty() && peers.is_empty() {
+                return Ok(self.owned_device_identity()?.root_commitment().into());
             }
-            if thread["kind"] == "direct"
-                && let Some(ids) = thread["participants"].as_array()
+            if peers.len() == 1
+                && let Some(peer) = peers.first()
+                && let Some(identity) = self.account_db()?.client_record("identity", peer)?
+                && let Some(root) = identity["contact_identity_commitment"].as_str()
+                && (self.friend_link_peer_is_accepted(peer)?
+                    || self.friend_link_peer_is_accepted(root)?)
             {
-                let peers = ids
-                    .iter()
-                    .filter_map(serde_json::Value::as_str)
-                    .filter(|p| *p != own.principal_id)
-                    .collect::<std::collections::BTreeSet<_>>();
-                if !ids.is_empty() && peers.is_empty() {
-                    return Ok(self.owned_device_identity()?.root_commitment().into());
-                }
-                if peers.len() == 1
-                    && let Some(peer) = peers.first()
-                    && let Some(identity) = self.account_db()?.client_record("identity", peer)?
-                    && let Some(root) = identity["contact_identity_commitment"].as_str()
-                    && (self.friend_link_peer_is_accepted(peer)?
-                        || self.friend_link_peer_is_accepted(root)?)
-                {
-                    return Ok(root.to_owned());
-                }
+                return Ok(root.to_owned());
             }
         }
         self.trusted_recipient_root(device)
@@ -315,6 +309,7 @@ impl RamfluxClient {
     ) -> Result<FriendLinkRecord, SdkError> {
         let link = self.account_db()?.write_transaction(|| -> Result<_, SdkError> {
             let link = self.account_db()?.remove_friend_link(link_id, scope, removed_at)?;
+            self.revoke_contact_channel(&link)?;
             // Removal has no row in contact_link_decision; retain its own immutable journal token.
             self.account_db()?.persist_actor_state(
                 &format!("contact/removal-event/{link_id}"),
@@ -323,6 +318,9 @@ impl RamfluxClient {
             self.remove_principal_pairs(&link.requester_id)?;
             self.remove_principal_pairs(&link.target_id)?;
             self.append_contact_control_event("friend.removed", &link)?;
+            if matches!(link.remove_scope.as_deref(), Some("own_devices" | "both")) {
+                self.stage_own_contact_removal(&link)?;
+            }
             self.cascade_object_share_revocations(&link, "friend_removed", removed_at)?;
             Ok(link)
         })?;
@@ -350,6 +348,7 @@ impl RamfluxClient {
             Ok(link)
         })?;
         self.finish_pair_retirement()?;
+        self.stage_block_decisions(blocked_at)?;
         Ok(link)
     }
 
@@ -363,6 +362,7 @@ impl RamfluxClient {
             for root in [&link.requester_id, &link.target_id] {
                 db.clear_contact_request_fence(root, None)?;
             }
+            self.stage_block_decisions(now_unix_timestamp())?;
             Ok(link)
         })
     }
@@ -380,11 +380,13 @@ impl RamfluxClient {
         unblocked_at: i64,
     ) -> Result<FriendLinkRecord, SdkError> {
         let db = self.account_db()?;
-        db.write_transaction(|| -> Result<_, SdkError> {
+        let link = db.write_transaction(|| -> Result<_, SdkError> {
             let link = db.unblock_friend_link(link_id, unblocked_at)?;
             self.append_contact_control_event("friend.unblocked", &link)?;
             Ok(link)
-        })
+        })?;
+        self.stage_block_decisions(unblocked_at)?;
+        Ok(link)
     }
 
     /// Records an inbound friend request as a pending friend link awaiting the
@@ -437,6 +439,14 @@ impl RamfluxClient {
         &self,
         sender_id: &str,
     ) -> Result<Option<String>, SdkError> {
+        self.friend_rejection_reason_inner(sender_id, false)
+    }
+
+    pub(super) fn friend_rejection_reason_inner(
+        &self,
+        sender_id: &str,
+        allow_removed_request: bool,
+    ) -> Result<Option<String>, SdkError> {
         let commitment =
             self.account_db()?.client_record("identity", sender_id)?.and_then(|record| {
                 record
@@ -449,7 +459,9 @@ impl RamfluxClient {
                 if link.blocked {
                     return Ok(Some("friend.blocked".to_owned()));
                 }
-                if link.capability_revoked_at.is_some() {
+                if link.capability_revoked_at.is_some()
+                    && !(allow_removed_request && link.state == "removed")
+                {
                     return Ok(Some("friend.capability_revoked".to_owned()));
                 }
             }
@@ -928,6 +940,8 @@ mod tests {
                 prekey_bundle,
                 branch_authorized_event_id: format!("device.branch_authorized:{device_id}:1"),
             }],
+            send_cost: None,
+            reach: None,
         };
         crate::client::identity_authority::test_support::sign_manifest(&root, &mut manifest, 1)?;
         Ok(manifest)
@@ -1085,8 +1099,13 @@ mod tests {
     }
 
     #[test]
-    fn dm_send_friend_gate_rejects_non_friend_and_allows_self() -> Result<(), SdkError> {
-        let (_root, client) = unlocked_client("dm-send-friend-gate")?;
+    fn dm_send_friend_gate_rejects_non_friend_and_allows_self()
+    -> crate::client::native_test_support::TestResult {
+        let fixture = crate::client::native_test_support::Fixture::blocking(
+            "principal_contact",
+            "device_contact",
+        )?;
+        let client = fixture.client;
 
         let rejected = client.require_accepted_friend_link_for_dm_send(
             "principal_contact",
@@ -1261,242 +1280,6 @@ mod tests {
         }))?;
         client.apply_fixture_contact_event_plaintext(&missing)?;
 
-        Ok(())
-    }
-    #[test]
-    fn a_same_principal_manifest_key_change_preserves_the_pin_and_reports_safety()
-    -> Result<(), SdkError> {
-        let (_root, client) = unlocked_client("manifest_group_rotation")?;
-        let initial = manifest_fixture(
-            "peer",
-            "peer_device",
-            [0x51; 32],
-            [0x52; 32],
-            [0x53; 32],
-            [0x54; 32],
-        )?;
-        client.persist_identity_directory(&initial)?;
-        let reference =
-            ramflux_protocol::qualified_device_id(&initial.principal_commitment, "peer_device")?;
-        client.create_group("rotation_group", &reference)?;
-        let first = initial.devices[0].branch_public_key.clone();
-        client.account_db()?.persist_group_member_device_key(
-            "rotation_group",
-            &crate::client::identity_authority::test_support::group_device(
-                &client,
-                "rotation_group",
-                &reference,
-            )?,
-            &first,
-        )?;
-        let replacement = manifest_fixture(
-            "peer",
-            "peer_device",
-            [0x51; 32],
-            [0x62; 32],
-            [0x63; 32],
-            [0x64; 32],
-        )?;
-        let new_key = replacement.devices[0].branch_public_key.clone();
-        assert!(
-            client
-                .account_db()?
-                .persist_group_member_device_key(
-                    "rotation_group",
-                    &crate::client::identity_authority::test_support::group_device(
-                        &client,
-                        "rotation_group",
-                        &reference
-                    )?,
-                    &new_key
-                )
-                .is_err()
-        );
-        RamfluxClient::verify_device_manifest_json(
-            serde_json::to_value(&replacement)?,
-            &replacement.principal_commitment,
-        )?;
-        assert!(client.persist_identity_directory(&replacement).is_err());
-        assert_eq!(
-            client.account_db()?.group_member_device_key(
-                "rotation_group",
-                &crate::client::identity_authority::test_support::group_device(
-                    &client,
-                    "rotation_group",
-                    &reference
-                )?
-            )?,
-            Some(first)
-        );
-        assert_eq!(
-            client
-                .account_db()?
-                .client_record("group", "rotation_group")?
-                .ok_or_else(|| SdkError::LocalBus("safety change missing".into()))?["safety_change"]
-                ["state"],
-            "key_changed"
-        );
-        assert!(
-            client
-                .account_db()?
-                .journal_after(0, 128)?
-                .iter()
-                .any(|event| event.topic == "safety.changed")
-        );
-        drop(client);
-        Ok(())
-    }
-    #[test]
-    fn another_roots_equal_device_name_cannot_replace_a_pin_or_raise_false_safety()
-    -> Result<(), SdkError> {
-        let (_root, client) = unlocked_client("cross-principal-key-change")?;
-        let initial = manifest_fixture(
-            "victim",
-            "victim_device",
-            [0x51; 32],
-            [0x52; 32],
-            [0x53; 32],
-            [0x54; 32],
-        )?;
-        client.persist_identity_directory(&initial)?;
-        client.create_group(
-            "pinned",
-            &ramflux_protocol::qualified_device_id(&initial.principal_commitment, "victim_device")?,
-        )?;
-        client.account_db()?.persist_group_member_device_key(
-            "pinned",
-            &crate::client::identity_authority::test_support::group_device(
-                &client,
-                "pinned",
-                &ramflux_protocol::qualified_device_id(
-                    &initial.principal_commitment,
-                    "victim_device",
-                )?,
-            )?,
-            &initial.devices[0].branch_public_key,
-        )?;
-        let impostor = manifest_fixture(
-            "mallory",
-            "victim_device",
-            [0x61; 32],
-            [0x62; 32],
-            [0x63; 32],
-            [0x64; 32],
-        )?;
-        RamfluxClient::verify_device_manifest_json(
-            serde_json::to_value(&impostor)?,
-            &impostor.principal_commitment,
-        )?;
-        client.persist_identity_directory(&impostor)?;
-        let victim =
-            ramflux_protocol::qualified_device_id(&initial.principal_commitment, "victim_device")?;
-        assert_eq!(
-            client
-                .account_db()?
-                .client_record("device", &victim)?
-                .ok_or_else(|| SdkError::LocalBus("victim missing".into()))?["signing_public_key"],
-            initial.devices[0].branch_public_key
-        );
-        assert_eq!(
-            client.account_db()?.group_member_device_key(
-                "pinned",
-                &crate::client::identity_authority::test_support::group_device(
-                    &client, "pinned", &victim
-                )?
-            )?,
-            Some(initial.devices[0].branch_public_key.clone())
-        );
-        assert!(
-            !client
-                .account_db()?
-                .journal_after(0, 128)?
-                .iter()
-                .any(|event| event.topic == "safety.changed")
-        );
-        drop(client);
-        Ok(())
-    }
-    #[test]
-    fn safety_change_floods_keep_the_first_unacknowledged_notice_and_bounded_history()
-    -> Result<(), SdkError> {
-        let (_root, client) = unlocked_client("safety-flood")?;
-        let initial =
-            manifest_fixture("peer", "device", [0x51; 32], [0x52; 32], [0x53; 32], [0x54; 32])?;
-        client.persist_identity_directory(&initial)?;
-        let reference =
-            ramflux_protocol::qualified_device_id(&initial.principal_commitment, "device")?;
-        client.create_group("group", &reference)?;
-        client.account_db()?.persist_group_member_device_key(
-            "group",
-            &crate::client::identity_authority::test_support::group_device(
-                &client, "group", &reference,
-            )?,
-            &initial.devices[0].branch_public_key,
-        )?;
-        let mut first = None;
-        for n in 0..12_u8 {
-            let claim = manifest_fixture(
-                "peer",
-                "device",
-                [0x51; 32],
-                [n + 0x80; 32],
-                [n + 0xa0; 32],
-                [n + 0xb0; 32],
-            )?;
-            let _ = client.persist_identity_directory(&claim);
-            let record = client
-                .account_db()?
-                .client_record("group", "group")?
-                .ok_or_else(|| SdkError::LocalBus("safety notice missing".into()))?;
-            if let Some(first) = &first {
-                assert_eq!(&record["safety_change"], first);
-            } else {
-                first = Some(record["safety_change"].clone());
-            }
-        }
-        assert_eq!(
-            client
-                .account_db()?
-                .journal_after(0, 128)?
-                .iter()
-                .filter(|event| event.topic == "safety.changed"
-                    && event.body["reason"] == "pinned_group_member_key_changed")
-                .count(),
-            1
-        );
-        for n in 12..24_u8 {
-            for key in client.account_db()?.actor_state_keys("safety/member/")? {
-                let mut value = client
-                    .account_db()?
-                    .load_actor_state::<serde_json::Value>(&key)?
-                    .ok_or_else(|| SdkError::LocalBus("bucket".into()))?;
-                value["at"] = serde_json::json!(now_unix_timestamp() - 60);
-                client.account_db()?.persist_actor_state(&key, &value)?;
-            }
-            let claim = manifest_fixture(
-                "peer",
-                "device",
-                [0x51; 32],
-                [n + 0x80; 32],
-                [n + 0xa0; 32],
-                [n + 0xb0; 32],
-            )?;
-            let _ = client.persist_identity_directory(&claim);
-        }
-        let record = client
-            .account_db()?
-            .client_record("group", "group")?
-            .ok_or_else(|| SdkError::LocalBus("notice".into()))?;
-        assert_eq!(Some(record["safety_change"].clone()), first);
-        assert!(record["safety_changes"].as_array().is_some_and(|items| items.len() <= 4));
-        for key in client.account_db()?.actor_state_keys("safety/member/")? {
-            let value = client
-                .account_db()?
-                .load_actor_state::<serde_json::Value>(&key)?
-                .ok_or_else(|| SdkError::LocalBus("bucket".into()))?;
-            assert!(value["history"].as_array().is_some_and(|items| items.len() <= 4));
-        }
-        drop(client);
         Ok(())
     }
 }

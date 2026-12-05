@@ -720,7 +720,7 @@ impl RouterSubmitBridge {
                 if ramflux_protocol::ephemeral::require_durable(&envelope).is_err() {
                     return Ok(crate::durable_mode::rejected_security_mesh(&envelope));
                 }
-                router.submit_envelope_mesh_async_from(envelope, total_started, origin).await
+                router.submit_envelope_mesh_async_from(envelope, total_started, origin, None).await
             }
             .await;
             sender.send(result);

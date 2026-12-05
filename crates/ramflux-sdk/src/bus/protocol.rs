@@ -49,63 +49,14 @@ pub struct LocalBusConfig {
     #[cfg(test)]
     pub(crate) test_network_command_gate:
         Option<std::sync::Arc<super::native_account_tests::local_first::NetworkGate>>,
-    #[cfg(any(test, feature = "itest-restore-state"))]
-    #[doc(hidden)]
-    pub startup_restore_gate: Option<LocalBusStartupRestoreGate>,
     /// Loopback PRX client. Absent means agent limits, history erase and purge are skipped.
-    pub(crate) prx: Option<std::sync::Arc<ramflux_prx_client::PrxClient>>,
+    pub(crate) prx:
+        tokio::sync::watch::Sender<Option<std::sync::Arc<ramflux_prx_client::PrxClient>>>,
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+    pub(crate) agent_host: Option<crate::prx_host::participant::Settings>,
     /// Fixed when this config is constructed. Not a host-supplied JSON field.
     media_ownership: MediaOwnership,
     pub(crate) media_control: Option<super::media::InProcessMediaControl>,
-}
-
-#[cfg(any(test, feature = "itest-restore-state"))]
-#[doc(hidden)]
-#[derive(Clone)]
-pub struct LocalBusStartupRestoreGate {
-    account_id: String,
-    entered: std::sync::Arc<tokio::sync::Notify>,
-    release: watch::Receiver<bool>,
-}
-
-#[cfg(any(test, feature = "itest-restore-state"))]
-#[doc(hidden)]
-pub struct LocalBusStartupRestoreGateControl {
-    entered: std::sync::Arc<tokio::sync::Notify>,
-    release: watch::Sender<bool>,
-}
-
-#[cfg(any(test, feature = "itest-restore-state"))]
-impl LocalBusStartupRestoreGate {
-    #[must_use]
-    pub fn new(account_id: impl Into<String>) -> (Self, LocalBusStartupRestoreGateControl) {
-        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
-        let (release, receiver) = watch::channel(false);
-        (
-            Self { account_id: account_id.into(), entered: entered.clone(), release: receiver },
-            LocalBusStartupRestoreGateControl { entered, release },
-        )
-    }
-
-    pub(crate) async fn wait(&self, account_id: &str) {
-        if self.account_id != account_id {
-            return;
-        }
-        self.entered.notify_one();
-        let mut release = self.release.clone();
-        while !*release.borrow() && release.changed().await.is_ok() {}
-    }
-}
-
-#[cfg(any(test, feature = "itest-restore-state"))]
-impl LocalBusStartupRestoreGateControl {
-    pub async fn entered(&self) {
-        self.entered.notified().await;
-    }
-
-    pub fn release(&self) {
-        self.release.send_replace(true);
-    }
 }
 
 #[derive(Clone, Debug, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
@@ -296,6 +247,27 @@ pub struct LocalBusDeviceRecord {
     pub target_delivery_id: String,
     pub capability_scope: Vec<String>,
     pub is_local: bool,
+    /// True only when this row is the verified roster primary device.
+    pub is_primary: bool,
+    /// Private name. Null until this account sets one.
+    #[serde(default)]
+    pub label: Option<String>,
+    /// `ios|android|macos|linux|windows|cli`. Null until set at enrolment.
+    #[serde(default)]
+    pub platform: Option<String>,
+    /// Milliseconds from the branch certificate `not_before` (unix seconds on the chain).
+    #[serde(default)]
+    pub linked_at: Option<u64>,
+    /// Local UTC-day observation. Not synced.
+    #[serde(default)]
+    pub last_active_at: Option<u64>,
+}
+
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalBusDeviceRenameRequest {
+    pub device_id: String,
+    pub label: String,
 }
 
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
@@ -323,59 +295,10 @@ pub struct LocalBusDeviceSyncExportRequest {
 }
 
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
-pub struct LocalBusAccountBackupExportRequest {
-    pub output_path: String,
-    pub passphrase: String,
-}
-
-#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
-pub struct LocalBusAccountBackupImportRequest {
-    pub input_path: String,
-    pub passphrase: String,
-}
-
-#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub struct LocalBusAccountPassphraseRotateRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub old_passphrase: Option<String>,
     pub new_passphrase: String,
-}
-
-#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
-pub(crate) struct LocalBusPersistedAccount {
-    #[serde(default)]
-    pub(crate) label: Option<String>,
-    #[serde(default)]
-    pub(crate) kind: Option<String>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub(crate) activation_pending: bool,
-    #[serde(default)]
-    pub(crate) node_id: Option<String>,
-    pub(crate) schema: String,
-    pub(crate) local_account_id: String,
-    pub(crate) principal_id: String,
-    pub(crate) principal_commitment: String,
-    pub(crate) device_id: String,
-    pub(crate) target_delivery_id: String,
-    // This manifest is local at-rest private client state. Headless daemon restart
-    // needs these recovery materials before any keychain/passphrase provider exists,
-    // so protect it like an SSH private key: data-root/accounts dir 0700, file 0600.
-    pub(crate) account_secret: String,
-    pub(crate) root_seed: [u8; 32],
-    pub(crate) device_seed: [u8; 32],
-    pub(crate) client_mode: LocalBusClientMode,
-    pub(crate) gateway: GatewayQuicEndpointConfig,
-    #[serde(default)]
-    pub(crate) node_tcp_addr: Option<SocketAddr>,
-    #[serde(default)]
-    pub(crate) node_relay: Option<NodeRelay>,
-    #[serde(default)]
-    pub(crate) devices: Vec<LocalBusDeviceRecord>,
-}
-
-#[cfg(test)]
-pub(crate) fn default_device_capability_scope() -> Vec<String> {
-    vec!["device.delivery.bind".to_owned(), "own_device.sync".to_owned()]
 }
 
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
@@ -544,87 +467,7 @@ pub struct LocalBusContactFederatedRequest {
 }
 
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
-pub struct LocalBusGroupCreateRequest {
-    pub group_id: String,
-    pub creator_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub creator_signing_public_key: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub creator_target_delivery_id: Option<String>,
-}
-
-#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
-pub struct LocalBusGroupRequest {
-    pub group_id: String,
-}
-
-#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
-pub struct LocalBusGroupNameSetRequest {
-    pub group_id: String,
-    pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub request_id: Option<String>,
-}
-
-#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
-pub struct LocalBusGroupMemberAddRequest {
-    pub group_id: String,
-    pub member_id: String,
-    pub role: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub member_signing_public_key: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub member_principal_commitment: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_delivery_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub federation: Option<LocalBusFederationRoute>,
-}
-
-#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
-pub struct LocalBusGroupMemberRemoveRequest {
-    pub group_id: String,
-    pub actor_id: String,
-    pub member_id: String,
-}
-
-#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
-pub struct LocalBusGroupRoleSetRequest {
-    pub group_id: String,
-    pub actor_id: String,
-    pub member_id: String,
-    pub role: String,
-}
-
-#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
-pub struct LocalBusGroupMemberKickRequest {
-    pub group_id: String,
-    pub actor_id: String,
-    pub member_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-}
-
-#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
-pub struct LocalBusGroupSendRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub content: Option<ramflux_protocol::message::Content>,
-    pub group_id: String,
-    pub conversation_id: String,
-    pub message_id: String,
-    pub sender_id: String,
-    pub encrypted_body_base64: String,
-    pub plaintext_body_base64: Option<String>,
-    pub envelope_id: Option<String>,
-    pub source_principal_id: Option<String>,
-    pub target_delivery_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub federation: Option<LocalBusFederationRoute>,
-    pub ttl: Option<u32>,
-}
-
-#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
-pub struct LocalBusGroupMemberRoute {
+pub struct LocalBusMemberRoute {
     pub member_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub member_principal_commitment: Option<String>,
@@ -634,24 +477,6 @@ pub struct LocalBusGroupMemberRoute {
     pub target_delivery_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub federation: Option<LocalBusFederationRoute>,
-}
-
-#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
-pub struct LocalBusGroupReceiveRequest {
-    pub group_id: String,
-    pub conversation_id: String,
-    pub limit: usize,
-}
-
-#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
-pub struct LocalBusGroupSenderKeyImportRequest {
-    pub distribution_base64: String,
-}
-
-#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
-pub struct LocalBusGroupSenderKeyExportRequest {
-    pub group_id: String,
-    pub sender_id: String,
 }
 
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
@@ -893,12 +718,18 @@ pub struct LocalBusObjectTransferResumeRequest {
 #[serde(deny_unknown_fields)]
 pub struct LocalBusCallInviteRequest {
     pub conversation_id: String,
+    /// Ask for a video offer on the invite (video calls). Absent means voice-only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub video: bool,
 }
 
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LocalBusCallAnswerRequest {
     pub call_id: String,
+    /// Accept the video offer of this call (video calls). Absent or false declines video.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub video: bool,
 }
 
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
@@ -1131,9 +962,9 @@ impl LocalBusConfig {
             test_session_connector: None,
             #[cfg(test)]
             test_network_command_gate: None,
-            #[cfg(any(test, feature = "itest-restore-state"))]
-            startup_restore_gate: None,
-            prx: None,
+            prx: tokio::sync::watch::channel(None).0,
+            #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+            agent_host: None,
             media_ownership: MediaOwnership::External,
             media_control: None,
         }
@@ -1160,8 +991,9 @@ impl LocalBusConfig {
         self.media_ownership
     }
 
-    /// Attach a loopback PRX client. Both the URL and the token file are required.
+    /// Attach a loopback PRX client and its explicitly selected workspace.
     /// The URL must be `http://127.0.0.1` or `http://[::1]`, and the token file mode must be `0600`.
+    /// The desktop bridge workspace must exist; its location is independent of the token file.
     ///
     /// # Errors
     /// Returns `PrxCall("prx_rejected")` when the URL or the token file is refused. Nothing is sent.
@@ -1169,20 +1001,64 @@ impl LocalBusConfig {
         mut self,
         base_url: &str,
         token_file: &std::path::Path,
+        workspace: &std::path::Path,
     ) -> Result<Self, crate::SdkError> {
         let settings = ramflux_prx_client::ClientConfig::new(base_url, token_file);
         let client = ramflux_prx_client::PrxClient::new(&settings)
             .map_err(|_| crate::SdkError::PrxCall("prx_rejected"))?;
-        self.prx = Some(std::sync::Arc::new(client));
+        let client = std::sync::Arc::new(client);
+        self.prx = tokio::sync::watch::channel(Some(std::sync::Arc::clone(&client))).0;
+        #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+        {
+            self.agent_host =
+                Some(crate::prx_host::participant::Settings::bridge(workspace, client)?);
+        }
+        #[cfg(not(all(unix, not(any(target_os = "android", target_os = "ios")))))]
+        let _ = workspace;
         Ok(self)
     }
 
-    #[cfg(any(test, feature = "itest-restore-state"))]
-    #[doc(hidden)]
-    #[must_use]
-    pub fn with_startup_restore_gate(mut self, gate: LocalBusStartupRestoreGate) -> Self {
-        self.startup_restore_gate = Some(gate);
-        self
+    pub(crate) fn prx_client(&self) -> Option<std::sync::Arc<ramflux_prx_client::PrxClient>> {
+        self.prx.borrow().clone()
+    }
+
+    /// Set the trusted participant executable after attaching PRX. No bus input can choose it.
+    /// # Errors
+    /// Refuses an empty path or missing PRX configuration.
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+    pub fn with_agent_host_binary(mut self, binary: PathBuf) -> Result<Self, crate::SdkError> {
+        if binary.as_os_str().is_empty() {
+            return Err(crate::prx_host::refused("field_invalid", "host binary"));
+        }
+        self.agent_host
+            .as_mut()
+            .ok_or_else(|| crate::prx_host::refused("prx_unconfigured", "host"))?
+            .binary = binary;
+        Ok(self)
+    }
+
+    /// Select the bootstrap-provided bridge socket for one hosted agent account.
+    /// # Errors
+    /// Refuses an invalid account, empty socket, over-cap map or missing PRX configuration.
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+    pub fn with_agent_host_bridge(
+        mut self,
+        account: &str,
+        socket: PathBuf,
+    ) -> Result<Self, crate::SdkError> {
+        crate::custody::valid_id(account)?;
+        let settings = self
+            .agent_host
+            .as_mut()
+            .ok_or_else(|| crate::prx_host::refused("prx_unconfigured", "host"))?;
+        if !socket.is_absolute()
+            || (!settings.bridge_sockets.contains_key(account)
+                && settings.bridge_sockets.len() >= crate::prx_host::participant::MAX_HOSTS)
+        {
+            return Err(crate::prx_host::refused("field_invalid", "bridge socket"));
+        }
+        settings.bridge_sockets.insert(account.to_owned(), socket);
+        Ok(self)
     }
 }
 

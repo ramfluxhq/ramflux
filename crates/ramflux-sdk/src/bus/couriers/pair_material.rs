@@ -26,36 +26,11 @@ pub(crate) async fn fetch(
     } else {
         None
     };
-    let bundle = if let Some(lookup) = request.prekey {
-        let response = match class {
-            crate::bus::connection_manager::CallClass::Priority => {
-                context
-                    .priority_call(
-                        move |engine| {
-                            Box::pin(async move { engine.fetch_prekey_bundle(&lookup).await })
-                        },
-                        context.network_wait(),
-                    )
-                    .await?
-            }
-            crate::bus::connection_manager::CallClass::Bulk => {
-                context
-                    .call(
-                        move |engine| {
-                            Box::pin(async move { engine.fetch_prekey_bundle(&lookup).await })
-                        },
-                        context.call_deadline(),
-                    )
-                    .await?
-            }
-        };
-        Some(
-            response
-                .bundle
-                .ok_or_else(|| SdkError::InboundPending("recipient prekey unavailable".into()))?,
-        )
-    } else {
-        None
-    };
-    Ok(SendMaterial { manifest, bundle })
+    if let Some((anchor, operation)) = request.dm {
+        context
+            .ensure_dm(anchor, operation, manifest.as_ref().map(|(_, value)| value.clone()), class)
+            .await?;
+    }
+    let _ = request.prekey;
+    Ok(SendMaterial { manifest, bundle: None })
 }

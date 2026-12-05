@@ -77,8 +77,9 @@ pub(super) fn runtime_for(
             let _ = batch.accepted.send(());
         }
     });
-    let (connection_sender, connection_work) = mpsc::channel(8);
-    let (head_completion_sender, head_rx) = mpsc::channel(1);
+    let (connection_sender, connection_work) =
+        crate::bus::connection_manager::WorkSender::channel(8);
+    let (head_completion_sender, head_rx) = crate::bus::connection_manager::WorkSender::channel(1);
     let (lifecycle_sender, lifecycle) = mpsc::channel(4);
     let (preempt_sender, preempt) = watch::channel(0_u64);
     std::mem::forget((commands, stop, lifecycle_sender, preempt_sender));
@@ -116,9 +117,11 @@ pub(super) fn runtime_for(
         publications: std::collections::VecDeque::new(),
         ready_commands: crate::bus::account_runtime::ready_commands::Queue::default(),
         resume_receive_until: None,
+        groups: None,
         transient: crate::bus::account_runtime::TransientHost::default(),
         pairing: crate::bus::account_runtime::pairing_calls::Calls::default(),
         username: crate::bus::account_runtime::username_calls::Calls::default(),
+        open_cost: crate::bus::account_runtime::open_cost_calls::Calls::default(),
         receive_gate_hook: None,
         courier_events: None,
     }

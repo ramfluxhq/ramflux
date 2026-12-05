@@ -31,12 +31,50 @@ progress; no notification result is constructed.
 
 ## Negotiation and requests
 
-Call `ramflux_v2_negotiate(2, 0, &buffer)` before opening a client. Negotiation
+Call `ramflux_v2_negotiate(2, 0, &buffer)` before opening a client, or
+`(2, 1, &buffer)` when the host needs the voice bridge. Negotiation
 returns the binding major/minor, BLAKE3 fingerprint of the message descriptor,
 carrier protocol, operation inventory and limits. Binding version and message
 schema version are independent. A major mismatch or a newer minimum minor
 returns UnsupportedVersion (3). A host must compare the descriptor with the one
 its typed message binding was built against.
+
+Minor 1 (ABI 2.1) adds `voice_media`: `{version:1, ownership:"in_process",
+pcm:{sample_format:"s16_native", sample_rate_hz:48000, channels:1,
+frame_samples:960}, max_sessions:1}`. Absent means unavailable. The methods
+`call.media.open`, `.status`, `.set_muted`, `.audio_active`, `.audio_route` and
+`.close` are execute methods of capability `call`; their bodies carry decimal
+u64 strings. `call.media.session` stays denied. Two PCM exports carry audio
+without any other path: `ramflux_v2_media_capture(client, media_token,
+io_generation, pcm, samples)` and `ramflux_v2_media_render(...)`. Each call
+takes exactly 960 samples (1,920 bytes) of native-endian signed 16-bit mono PCM
+at 48 kHz. Codes: 0 success (including underrun silence on render), 1 invalid
+shape, token or stale generation, 12 valid closed gate, 15 capture queue full,
+26 retired token or client. Callbacks take no locks, allocate nothing and log
+nothing; the host lends memory for one call and keeps no pointer.
+SPSC rule: at most one host thread calls capture at a time for a given
+`media_token`, and at most one calls render at a time; capture and render may run
+concurrently with each other. Concurrent callers of one endpoint can garble a frame
+(memory stays safe, all shared fields are atomics).
+
+Minor 2 (ABI 2.2) adds the execute method `call.media.set_video` with the closed
+body `{"call_id":"...","enabled":true}` (capability `call`, in-process media
+ownership required). It returns the call row and publishes `call.changed`.
+The row's `video` object reports `offered`, `negotiated`, `local_enabled`,
+`peer_enabled`, `local_receive_enabled`, `peer_receive_enabled`, `local_revision`,
+`peer_revision` and `max_rung`; receive flags report consent and revisions are
+JSON integers. A compatible video invitation can be accepted after a voice
+answer. Disabling affects local video only; re-enable needs a fresh SPS/PPS+IDR.
+Voice-only invitations require a new call to add video. See
+[`voice-calls.md`](../voice-calls.md#native-one-to-one-video) for consent,
+15–30 fps, codec, adaptation and recovery requirements.
+
+The three existing video exports and their frame/status layouts are unchanged.
+Submit copies one bounded AVCC AU; take yields authenticated remote AVCC only.
+Use the call row's local video revision in submitted frame metadata. The host
+owns capture/rendering and reports camera off before background or permission
+loss. Video operations block and must run off the audio callback. Their existing
+return-code and caller-owned-buffer contracts apply unchanged.
 
 `client_open` accepts I-JSON `{ "data_root": "/absolute/private/path",
 "builtin_nodes": [] }`. It creates one current-thread supervisor and acquires
@@ -79,6 +117,127 @@ empty confirmation. A null callback unregisters and drains. The host must not
 reenter the client from the callback. Close and replacement wait until the
 callback returns. `account.passphrase.rotate` stays in the wiped request body.
 
+The callback runs only for these parent methods, with these actions:
+
+| Parent method | Action |
+|---|---|
+| `device.pair.join`, `device.transfer.join` | `setup` or `unlock` |
+| `device.transfer.prepare` | `phrase` |
+| `device.transfer.status` | `unlock` |
+| `account.unlock` with no `passphrase` in the body | `unlock` |
+| `account.app_lock.configure` (weakening only: disable or a longer timeout) | `unlock` |
+
+Strengthening (enable or a shorter timeout) asks nothing. With no callback
+registered, a weakening `account.app_lock.configure` answers `reauth_required`
+and sends no prompt. Around a configure the host also sees
+`account.app_lock.changed` events on the same connection; they are not a reply
+to the prompt.
+
+After a recovery the client did not see finish (for example `account.recover.begin`
+answered `NetworkingPending`), it unlocks with `account.unlock` and the account code.
+
+`account.app_lock.state` reports the code throttle in its ready body:
+`code_retry_after_ms` (milliseconds until a code is accepted; 0 when accepted
+now or when attempts are exhausted), `code_retry_after_secs` (the same wait in
+whole seconds, integer; 0 when no wait applies), `code_attempts_exhausted`
+(boolean), `code_attempts_before_wait` (free failed attempts left before the
+next wait starts; 0 while a wait is active) and `code_attempts_before_exhausted`
+(attempts left before exhaustion; 0 once attempts are exhausted).
+
+The same ready body, and every `account.app_lock.changed` body, also carries
+`engaged` (boolean). It is `true` only when this daemon run authenticated the
+account and the app lock has since closed it (`manual` or `timeout`, including
+`account.lock` and `account.sign_out` while the policy is on). It is `false`
+when the account was never opened since daemon start (`cold_start`), and while
+the fence is `unlocked`, `armed`, or the policy is off. Fence admission is
+unchanged: `cold_start` still requires an unlock before the account opens.
+
+`reason` is informational. The lock epoch uses this closed set:
+
+| `reason` | Transition |
+|---|---|
+| `cold_start` | Daemon start while the policy is on. The account has not been authenticated in this run. |
+| `authenticated` | Daemon start while the policy is off, or a successful unlock (`account.unlock`, prompted unlock, recovery) while the policy is on. The fence is open. |
+| `manual` | `account.app_lock.lock`, or `account.lock` / `account.sign_out` while the policy is on. |
+| `timeout` | The lifecycle deadline reached 0 (background, `device_locked`, suspend, or a zero timeout). |
+
+`account.app_lock.configure` records `configured` and leaves the fence open.
+While a deadline is running and has not expired, `reason` is null and `state`
+is `armed`. An unreadable policy row reports `reason` `custody_unavailable`,
+`state` `unavailable`, and `engaged` false. That value is not an epoch reason.
+
+An app-locked `account.list` row carries `engaged` in both arrays. `accounts`
+is `{id, locked, engaged}` plus `display_name` when the request header names
+that account and the picker name is non-empty. `account_details` is
+`{id, state:"locked", locked, engaged}`. Rows that are not app-locked stay as
+they are.
+
+The `wrong_passphrase` refusal body carries those same two counters, read after
+the failed attempt has been counted. `reason_code` stays `wrong_passphrase`.
+After `n` counted failures the counters are `max(0, 5 - n)` and `max(0, 10 - n)`.
+A wait in progress forces `code_attempts_before_wait` to 0. The waits are 30,
+60, 120, 240 and 480 seconds after failures 5 through 9. Failure 10 exhausts
+the account: both counters are 0.
+
+### App lock and recovery
+
+An app-locked account has one exit besides its code. `account.recover.begin`,
+`.confirm`, `.cancel` and `account.remove_local` are admitted without an access
+token when the envelope `account_id` names an account whose app lock is closed.
+Without that header, or with the id of an account that is not locked while
+another account is, they answer `app_locked` as every other account method does.
+`account.recover.begin` with an envelope id different from the body id, and
+`confirm` or `cancel` with an id different from the ceremony's, answer
+`CustodySetupInvalid`.
+
+- Recovery needs the current account code too. A wrong phrase answers
+  `CustodyConfirmationFailed` before any code check and changes no counter.
+- A correct phrase on an exhausted account grants exactly one more code try, under
+  the existing wait (no counter reset). A wrong code answers `wrong_passphrase` and
+  exhausts the account again; a correct code resets the counter.
+- A successful recovery with app lock on reopens the fence (`account.app_lock.changed`
+  with state `unlocked`, reason `authenticated`). The policy stays on. The
+  recovering connection receives the event.
+- A forgotten code has no cryptographic exit that keeps local data: the phrase does
+  not open the database key. The exit is `account.remove_local` (typed confirmation
+  equal to the account id), then data restore from a backup and recovery. Removal
+  drops the account's lock state so other accounts and global methods such as
+  `account.restore.*` are no longer refused. `rf account remove-local --account ID`
+  asks for the account id on the controlling terminal.
+- `account.remove_local` never unlocks the account, opens its data, reads the code or
+  starts an actor. On an open account it first asks the node to clear every push route
+  (limit 5 s; a failure is logged as `push_clear_failed` and never blocks the erase). A
+  locked account makes no network call, so its node route lapses at its expiry. After the
+  reply the client drops the platform push-token association for that id and discards
+  wakes for ids it does not know.
+
+No header, enum or method-manifest change.
+
+Code refusals on `account.unlock`, `account.app_lock.configure` and activation
+use these names. Status values come from the existing enum; the header is
+unchanged.
+
+| Name | Status | `reason_code` | Retry field |
+|---|---|---|---|
+| `wrong_passphrase` | `AuthFailed` (5) | `wrong_passphrase` | none |
+| `reauth_required` | `AuthFailed` (5) | `reauth_required` | none |
+| `AccountCodeRequired` | `AuthFailed` (5) | `account_code_required` | none |
+| `UnlockRetryLater` | `RateLimited` (15) | `unlock_retry_later` | `retry_after_ms`, `retry_after_secs` |
+| `UnlockAttemptsExhausted` | `PermissionDenied` (12) | `unlock_attempts_exhausted` | none |
+
+- `retry_after_ms` is the number of milliseconds until the next code is
+  accepted (whole seconds times 1000); `retry_after_secs` carries the seconds.
+- A damaged wrapped key is cryptographically indistinguishable from a wrong
+  code. It is reported, and counted, as `wrong_passphrase`.
+- All prompted and JSON code checks share one persistent counter per account:
+  5 free failures, then a 30 s wait that doubles per failure, 10 failures is
+  `UnlockAttemptsExhausted`, and a correct code resets it. The counter survives
+  a daemon restart.
+- A throttled account answers `UnlockRetryLater` before the credential provider
+  is called; the host sees no `device.credential.request`.
+- `account.app_lock.configure` weakening asks the same provider with action
+  `"unlock"` and no `operation_id`.
+
 ## Generated method policy
 
 `crates/ramflux-sdk/include/ramflux_sdk_methods.json` is the machine-readable
@@ -113,7 +272,6 @@ methods are rejected. Operations currently cover:
 | Nodes | `node.list/add/probe/confirm/remove/set_default/set_enabled` |
 | Conversations/messages | `conversation.list/directory/mute/disappearing.*`, `message.read/submit/delete/receipt.*`, `message.franking_evidence` |
 | Contacts/requests | `contact.list/add/request/accept/block/unblock/remove`, `contact.requests.*`, `contact.request.*`, verification/card methods |
-| Groups | `group.list/create/history/members/role.set/owner.transfer`, invitations and membership methods |
 | Voice | `call.invite/answer/reject/hangup/list/media.session` |
 | Agents and permissions | `bot.list/install/revoke/trust.add`, `mcp.*`, `grant.*`, `task.*` |
 | Devices/backup/settings | `device.list/pair.*/activate/authorize/revoke/refresh/sync.*`, `account.backup.*`, `account.config.get/set` |
@@ -174,6 +332,45 @@ shutdown is unfinished. It never interrupts the supervisor or grants ownership
 to a replacement. Stop submissions and event pumps before closing; a lost reply
 still has unknown business effects.
 
+## Account session events
+
+`account.session.changed` is pushed to every live connection after the daemon
+commits the change, including this in-process connection and connections that
+never called a method on that account. It is not a journal topic. `event_poll`
+returns it before subscription frames, including when no subscription is open.
+The host does not need `bus.subscribe`.
+
+Each connection has a bounded queue of these frames, separate from the
+`account.app_lock.changed` slot. The queue holds at most one pending frame per
+account: a newer event for that account replaces the older one and leaves
+other accounts in place. When the queue is full of distinct accounts, the
+oldest account's pending frame is dropped.
+
+The body has no secrets:
+
+```json
+{
+  "local_account_id": "<id>",
+  "state": "unlocked",
+  "reason": "unlock",
+  "generation": 1
+}
+```
+
+`state` is `unlocked`, `locked`, or `removed` (the id is gone from
+`account.list`). `reason` is `lock` (`account.lock`, or a daemon close of an
+open session), `sign_out`, `unlock` (code or silent), `switch` (the silent
+open inside `account.switch`), `created` (create, or a pairing join that
+leaves the account open), `restored` (startup reopen or recovery), `removed`
+(`account.remove_local`), or `app_lock` (app-lock engage). A release that is
+part of an unlock is reported as `unlock`; `account.app_lock.changed` is
+still sent. `generation` is a decimal integer that increases by one per
+account inside this daemon process.
+
+`event_poll` returns the frame with status 0. It is not tagged as a
+subscription event, so hosts must not drop it for a subscription-generation
+mismatch.
+
 ## Events and errors
 
 The cbindgen header declares `int32_t ramflux_v2_event_reset(uint64_t handle, uint64_t subscription_generation)`.
@@ -206,7 +403,10 @@ Cancelled=25, Closed=26 and ResyncRequired=27 without changing v1. Unknown
 business error names map to Internal=16 while preserving the full typed SDK
 error frame. Attachment refusals, including `authority_unavailable`, map to
 InvalidArgument (1); the error frame still carries the stable code string.
-Native code must inspect numeric codes, not diagnostic prose.
+A missing contact or recipient home pin keeps the `authority_unavailable` family
+and reports `reason_code: "home_unpinned"`. Missing verified authority records
+remain distinct. Native code must inspect numeric codes and machine reasons,
+not diagnostic prose.
 
 Host pointers must be aligned and valid for their documented lengths. Null,
 invalid lengths, duplicate I-JSON members and invalid handles are rejected.
@@ -277,9 +477,8 @@ retired and returns Content
 (`retired conversation attachment input; use media with r4 large_manifest`)
 before route or network work. Mixing non-empty `prepares` with non-empty `media`
 returns `layout_invalid`. Routing fields are refused.
-The SDK derives the sender from its authenticated device. A group send passes
-`group_id`. Sealing, friend-link checks, TTL, own-device copies and gateway
-submission use the existing SDK delivery paths. DM and group media use the same
+The SDK derives the sender from its authenticated device. Sealing, friend-link checks, TTL, own-device copies and gateway
+submission use the existing SDK delivery paths. DM media uses the
 generated Message contract.
 
 Finish also accepts optional `width`, `height`, `duration_ms`, and `animated`.
@@ -303,6 +502,39 @@ conversation or plaintext under that logical id. The response message id is the 
 operation id select its durable retry record, so retries retain that identity. Existing operation reconciliation governs interrupted mutations;
 a failed fan-out can have partial effects and is not a no-effects cancellation.
 Before a verified route is available the operation can return the usual SDK error.
+
+`conversation.send.pending` reads unfinished sends that still name prepares.
+The body is `{limit?, cursor?}`. `limit` is 1–64 and defaults to 64. The
+reply is `{sends, next_cursor}`. Each send has `operation_id`,
+`client_message_id` (the same id `conversation.send` allocates), `phase`
+(`reserved`, `preparing`, `uploading`, `wrapping`, or `delivering`),
+`drain_paused`, `live`, `expires_at`, and `intent`
+`{conversation_id, text, prepares:[{prepare_id}], group_id?}`. Output is
+private. The call is local, bridgeable, and uses the same account app-lock
+fence as `conversation.send`. It does not start or resume an upload. A parked
+send stays parked after the app connection closes; the client replays
+`conversation.send` with the same operation id and the same intent. The
+private intent is deleted on completion, when cancel retires every prepare,
+or at expiry, which is not earlier than the prepare 24 hour hard limit.
+
+`conversation.send.status` reads that operation without replaying it. Body is
+`{operation_id}`. The response is
+`{phase, delivered, effects, cancelled, message_id, attachments}`.
+`phase` is `uncommitted`, `committed`, `granted`, `admitted`, `delivering`,
+`cleaning`, `completed`, or `failed`. `uncommitted`, `committed`, `granted`,
+and `admitted` apply while the journal is before `Delivering`. `delivering` is
+that journal phase when no target is `submitted` and no prepare is fenced or
+`cleaning`. `delivered` is `true` when a target is `submitted` and the allocated
+message id exists and no prepare is fenced, `false` when that id was never
+allocated or any prepare is fenced, and `null` when delivery is unknown.
+`message_id` is the id `prepare_authored_content` stored at
+`message-send/operation/<hash>`, or null if that alias was never written.
+`cancelled` stays readable and does not hide the record. Each attachment is
+`{index, prepare_state}` in `prepare_ids` order; `prepare_state` is the prepare
+row's `phase_name`, or null when the row is absent. An unknown operation is `not_found` (TargetNotFound). A
+journal that is not the current receipt shape is `send_receipt_shape`. The call
+does not touch the gateway, retry the send, or write the journal or prepare
+store. It uses the same account-header app-lock fence as `conversation.send`.
 
 `message.submit` is disabled in v2 by default (PermissionDenied=12 before admission).
 Trusted diagnostic hosts can open with `allow_raw_messages:true`; its generated
@@ -342,6 +574,10 @@ inside the encrypted message, before any `attachment.import.*` body fetch.
 Thumbnail bytes count toward the encoded message size before upload; a valid
 thumbnail can still produce `manifest_too_large` for an oversized message.
 Then `conversation.send` the `{prepare_id}` values.
+`attachment.prepare.cancel` takes `{prepare_id, generation, expected_phase?}`.
+`expected_phase` is optional and is a `phase_name` string. When it is present and
+the row is in a different phase, the call returns `phase_changed` with `current`
+set to that phase and does not write. A row already `cleaning` stays `cleaning`.
 
 Import the peer's bytes with `attachment.import.begin`
 `{message_id, index, operation_id}`, poll `attachment.import.status`
@@ -418,7 +654,7 @@ with `conversation_id` and the existing `message_id`:
 The SDK reads the authenticated stored target identity and derives its author,
 reference, edit revision and exact previous-content digest. It applies the shared
 author/moderator rules, allocates one durable source-qualified event identity and
-private revision entropy, and uses SDK routing/sealing and ordinary group or
+private revision entropy, and uses SDK routing/sealing and ordinary
 verified peer-device fanout. Hosts cannot supply a sender, device, envelope,
 written revision, digest or tombstone. `expected_revision` is the observed base,
 not the revision the edit will write. Unknown fields are refused. An edit replaces
@@ -536,8 +772,8 @@ both successful and failed callbacks; load buffers and decoded temporary seeds
 are zeroized on every exit. Hosts must wipe their own temporary plaintext copies.
 
 `allow_secret_exports` gates **every** method whose generated policy row declares
-`key_export:true`: agent credentials, account backups, group sender
-keys, device sync and both show-once calls. The policy column is the authority for
+`key_export:true`: agent credentials,
+device sync and both show-once calls. The policy column is the authority for
 this admission check; there is no per-method exception list.
 
 After status PanicAborted (17), stop using that client, close it off the UI thread,
@@ -574,7 +810,7 @@ when adopting this SDK commit; ABI majors remain SDK 2 and Card 4.
 ### Receipt capacity and key exports (policy version 2)
 
 The export permission applies only to `account.export_agent_credentials`,
-`account.backup.export`, `group.sender_key.export`, `device.sync.export`,
+`device.sync.export`,
 `account.create.show_once` and `account.custody.show_once`. Ordinary reads and
 conversation operations work with the default configuration; `secret_output`
 remains confidential-data handling metadata.
@@ -799,6 +1035,26 @@ Resume needs no unlock prompt. An open config may set `"resume_wait_ms"` (0 to 5
 default 250) to let resume retry the data root lock (`daemon.lock`) for that long.
 The wait only polls the kernel lock; it never asks the holder to yield, unlike
 `session_lease`. When the lock is still held after the wait, resume returns
-`AccountBusy` (18) and the client stays suspended. The worker publishes the completed lifecycle state
-even if the synchronous caller times out. Normal successful suspend still cancels
+`AccountBusy` (18) and the client stays suspended. The synchronous call waits 10
+seconds. The account actor may drain attachment workers for 30. If the call
+returns `Timeout` (`lifecycle_timed_out`), the lifecycle is `suspending`: not
+`suspended`, and not `active`. It stays `suspending` until that drain finishes.
+The worker then publishes `account.suspend` with `lifecycle` `suspended` (files
+released, or admission still fenced after a failed rollback) or `active`
+(rollback reopened the owners), even if this call already returned. The bus
+refusal `ClientSuspended` carries the same `lifecycle`: `suspending` while files
+are still open, `suspended` after they are released. A new `ramflux_v2_execute`
+during `suspending` returns `AccountBusy` (18), reason `suspending`, and is not
+admitted. During `suspended` it returns status 30, reason `suspended`. A relay
+ACK for a slice already sent is still written to the local checkpoint during the
+drain. The journal queue stays bounded. A resume issued while the state is
+`suspending` waits behind the drain; if that call also times out, the worker
+still publishes the final state. Normal successful suspend still cancels
 the subscription, releases files and stops networking; resume reopens them.
+
+A live or pending call in any account makes suspend return `AccountBusy` (18),
+reason `live_call_active`. The probe runs before anything is cancelled or parked.
+A call admitted after the probe is refused by the file release; the parked files
+are rolled back and suspend also returns 18. In that race operations and the event
+subscription were already cancelled, so after any 18 the host reopens the event
+subscription from its cursor.

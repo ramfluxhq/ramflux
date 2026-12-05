@@ -2,7 +2,9 @@
 // Copyright (c) 2026 Span Brain
 
 //! Field-ordered encoding for the schema's interleaved oneof.
-use super::{OwnMessageCopy, own_message_copy::Payload};
+use super::{
+    OwnGroupControl, OwnMessageCopy, own_group_control::Packet, own_message_copy::Payload,
+};
 use prost::{
     DecodeError, Message,
     bytes::{Buf, BufMut},
@@ -61,6 +63,52 @@ impl Message for OwnMessageCopy {
                 0
             } else {
                 encoding::int64::encoded_len(5, &self.expires_at)
+            }
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+impl Message for OwnGroupControl {
+    fn encode_raw(&self, buf: &mut impl BufMut) {
+        match &self.packet {
+            Some(Packet::Request(value)) => encoding::message::encode(1, value, buf),
+            Some(Packet::Reply(value)) => encoding::message::encode(2, value, buf),
+            _ => {}
+        }
+        if !self.delivery_nonce.is_empty() {
+            encoding::bytes::encode(3, &self.delivery_nonce, buf);
+        }
+        if let Some(Packet::DeviceExchange(value)) = &self.packet {
+            encoding::message::encode(4, value, buf);
+        }
+        if let Some(Packet::ReadThrough(value)) = &self.packet {
+            encoding::message::encode(5, value, buf);
+        }
+    }
+
+    fn merge_field(
+        &mut self,
+        tag: u32,
+        wire: WireType,
+        buf: &mut impl Buf,
+        ctx: DecodeContext,
+    ) -> Result<(), DecodeError> {
+        match tag {
+            1 | 2 | 4 | 5 => Packet::merge(&mut self.packet, tag, wire, buf, ctx),
+            3 => encoding::bytes::merge(wire, &mut self.delivery_nonce, buf, ctx),
+            _ => encoding::skip_field(wire, tag, buf, ctx),
+        }
+    }
+
+    fn encoded_len(&self) -> usize {
+        self.packet.as_ref().map_or(0, Packet::encoded_len)
+            + if self.delivery_nonce.is_empty() {
+                0
+            } else {
+                encoding::bytes::encoded_len(3, &self.delivery_nonce)
             }
     }
 

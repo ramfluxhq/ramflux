@@ -31,6 +31,7 @@ fn control(a: &Fixture, b: &Fixture, id: u8, thread: &str) -> Result<LiveCall, S
         thread.into(),
         a.client.call_local_endpoint()?,
         vec![b.client.call_local_endpoint()?],
+        false,
         now_unix_timestamp(),
     )?;
     call.pin_peer(
@@ -134,6 +135,7 @@ fn entry(
     let (mut message, sealed) =
         seal_native_fixture(sender, receiver, message, &exact, Route::control())?;
     let envelope = crate::dm::gateway_generated_envelope_from_sealed(
+        &sender.client,
         &crate::bus::connection_manager::SessionMetadata::sealing_config_for(&sender.config()?)?,
         &mut message,
         sealed,
@@ -310,7 +312,6 @@ async fn a_signed_invite_stays_held_without_a_correlated_gateway_decision() -> R
                 recipient.row.state, "incoming_ringing",
                 "refusal mutated the incoming state"
             );
-            assert!(recipient.allocation.is_none(), "held call acquired relay credentials");
             assert!(
                 !recipient.pending.iter().any(|c| matches!(c.body, CallAction::Answer { .. })),
                 "refused answer queued a control"
@@ -396,78 +397,6 @@ async fn retiring_a_call_removes_control_receipts_without_reviving_keys_on_redel
     apply(&mut bob, &retry).await?;
     assert!(bob.client.voice_calls.is_empty());
     assert_eq!(bob.client.account_db()?.actor_state_usage(&prefix)?.0, 0);
-    Ok(())
-}
-#[tokio::test]
-async fn committed_call_controls_retain_neither_ciphertext_nor_consumed_pair_message_keys()
--> Result<(), SdkError> {
-    crate::client::native_test_support::watchdog::within(
-        committed_call_controls_retain_neither_ciphertext_nor_consumed_pair_message_keys_body(),
-    )
-    .await
-    .map_err(|_| invalid("test: native contact admission exceeded its watchdog"))?
-}
-
-async fn committed_call_controls_retain_neither_ciphertext_nor_consumed_pair_message_keys_body()
--> Result<(), SdkError> {
-    let alice = Fixture::native_named("alice", 21).await?;
-    let mut bob = Fixture::native_named("bob", 31).await?;
-    contacts(&alice, &bob)?;
-    let conversation = ramflux_protocol::message::dm_scope::derive(
-        &alice.client.own_account_anchor()?,
-        &bob.client.own_account_anchor()?,
-    )
-    .map_err(|e| invalid(&e.to_string()))?;
-    let first = control(&alice, &bob, 1, &conversation)?;
-    let invite = signed(
-        &alice,
-        first.pending.first().ok_or_else(|| invalid("test: pending call missing"))?.clone(),
-    )?;
-    let packet = entry(&alice, &bob, &invite, "first-call", &conversation)?;
-    apply(&mut bob, &packet).await?;
-    let envelope = decode(&packet.envelope)?;
-    let pair = bob
-        .client
-        .account_db()?
-        .load_actor_state::<serde_json::Value>(&format!(
-            "dm-pair/session/{}",
-            envelope.ciphertext.session_id
-        ))?
-        .ok_or_else(|| invalid("pair"))?;
-    let bundle: [u8; 32] = serde_json::from_value(pair["bundle"].clone())?;
-    let mut restored = ramflux_crypto::DmSession::from_snapshot(serde_json::from_value(
-        pair["snapshot"].clone(),
-    )?)?;
-    let aad = associated_data_from_outer(&packet.envelope, "alice", "bob", &bundle)?;
-    assert!(restored.decrypt_with_franking_keys(&envelope.ciphertext, &aad).is_err());
-    // Consumed ratchet keys are gone, but retained static X3DH private prekeys can reconstruct
-    // a bootstrap packet. This is why even encrypted call controls must not remain in receipts.
-    let header = envelope.x3dh.as_ref().ok_or_else(|| invalid("bootstrap"))?;
-    let bootstrap_aad = associated_data(
-        header.bootstrap_envelope_id.as_deref().unwrap_or(&packet.envelope.envelope_id),
-        "alice",
-        "bob",
-        &bundle,
-    )?;
-    let mut reconstructed = bob.client.create_recv_dm_session_with_aad(header, &bootstrap_aad)?;
-    let recovered = reconstructed.decrypt_with_franking_keys(&envelope.ciphertext, &aad)?;
-    assert_ne!(recovered.plaintext.len(), 0);
-
-    let receipt = bob
-        .client
-        .account_db()?
-        .load_actor_state::<super::committed::Committed>(
-            &bob.client.authenticated_committed_key(HeadUse::NewAuthorization, &packet)?,
-        )?
-        .ok_or_else(|| invalid("receipt"))?;
-    assert_eq!(receipt.entry.envelope.encrypted_payload.len(), 0);
-    let stored =
-        bob.client.event_body(&packet.envelope.envelope_id)?.ok_or_else(|| invalid("event"))?;
-    assert!(!String::from_utf8_lossy(&stored).contains(&packet.envelope.encrypted_payload));
-    bob.client.retire_call_without_keys(&invite.call_id)?;
-    bob.client.voice_calls.clear();
-    apply(&mut bob, &packet).await?;
-    assert!(bob.client.voice_calls.is_empty());
     Ok(())
 }
 
@@ -604,7 +533,6 @@ async fn stripped_call_ack_retry_uses_committed_receipt_before_payload_decode_bo
     let packet = entry(&alice, &bob, &invite, "call-ack-retry", &conversation)?;
     apply(&mut bob, &packet).await?;
     let envelope_id = packet.envelope.envelope_id.as_str();
-
     let key = bob.client.inbox_admission_key(&packet)?;
     let retained = crate::bus::sync_driver::retained_inbox_entry(&packet, true);
     assert_eq!(
@@ -650,15 +578,9 @@ async fn stripped_call_ack_retry_uses_committed_receipt_before_payload_decode_bo
     let mut account =
         crate::bus::state::LocalBusAccountState::new(std::mem::take(&mut bob.client), engine, root);
     crate::bus::sync_driver::run(&mut account).await?;
-
-    assert!(
-        writes
-            .lock()
-            .map_err(|_| invalid("mutex"))?
-            .iter()
-            .any(|v| v["frame_type"] == "ack"
-                && v["ack"]["envelope_id"].as_str() == Some(envelope_id))
-    );
+    assert!(writes.lock().map_err(|_| invalid("mutex"))?.iter().any(|frame| {
+        frame["frame_type"] == "ack" && frame["ack"]["envelope_id"].as_str() == Some(envelope_id)
+    }));
     assert!(!account.client.account_db()?.has_inbox_retry(&key)?);
     let events = account.client.account_db()?.journal_after(0, 128)?;
     assert!(

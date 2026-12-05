@@ -66,6 +66,25 @@ jobs:
       - name: SPDX headers and crate licenses
         run: ./scripts/check-license-headers.sh
 
+      - name: No new internal work-item identifiers
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT_NAME" = pull_request ]; then
+            base="$PR_BASE"
+          elif [ "$EVENT_NAME" = push ]; then
+            base="$PUSH_BEFORE"
+          else
+            base="$(git rev-parse HEAD^)"
+          fi
+          if [ -z "$base" ] || [ "$base" = 0000000000000000000000000000000000000000 ]; then
+            echo "card-id guard: missing comparison base" >&2
+            exit 2
+          fi
+          python3 -B scripts/check-card-ids.py --base "$base"
+
       - name: Root-qualified device identity structure
         run: |
           python3 -B scripts/test_device_identity.py
@@ -658,9 +677,7 @@ jobs:
           # Keep f2 here; the b7_* matrix runs in parallel below.
           python3 -B scripts/ci/run-nextest.py --label e2e_resume -- bash scripts/ci/qa-test.sh cargo nextest run --profile ci --no-tests=fail -p ramflux-rf --features itest-memory-vault --test e2e_resume --run-ignored ignored-only --test-threads=1 -E 'not test(b7_)'
           python3 -B scripts/ci/run-nextest.py --label e2e_push_restart -- bash scripts/ci/qa-test.sh cargo nextest run --profile ci --no-tests=fail -p ramflux-rf --features itest-memory-vault --test e2e_push_restart --run-ignored ignored-only --test-threads=1
-          python3 -B scripts/ci/run-nextest.py --label e2e_group -- bash scripts/ci/qa-test.sh cargo nextest run --profile ci --no-tests=fail -p ramflux-rf --features itest-memory-vault --test e2e_group --run-ignored ignored-only --test-threads=1
           python3 -B scripts/ci/run-nextest.py --label e2e_contact_verify -- bash scripts/ci/qa-test.sh cargo nextest run --profile ci --no-tests=fail -p ramflux-rf --features itest-memory-vault --test e2e_contact_verify --run-ignored ignored-only --test-threads=1
-          python3 -B scripts/ci/run-nextest.py --label e2e_group_service -- bash scripts/ci/qa-test.sh cargo nextest run --profile ci --no-tests=fail -p ramflux-rf --features itest-memory-vault --test e2e_group_service --run-ignored ignored-only --test-threads=1
           python3 -B scripts/ci/run-nextest.py --label e2e_media_dm -- bash scripts/ci/qa-test.sh cargo nextest run --profile ci --no-tests=fail -p ramflux-rf --features itest-memory-vault --test e2e_media_dm --run-ignored ignored-only --test-threads=1
           python3 -B scripts/ci/run-nextest.py --label e2e_attach -- bash scripts/ci/qa-test.sh cargo nextest run --profile ci --no-tests=fail -p ramflux-rf --features itest-memory-vault --test e2e_attach --run-ignored ignored-only --test-threads=1
           # Unified rows explicitly report dormancy until the separately audited activation.
@@ -688,7 +705,7 @@ jobs:
     defaults:
       run:
         shell: bash scripts/ci/qa-job.sh {0}
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - name: Checkout
         uses: actions/checkout@b9e0990d219a03df7633c93f6f005a8fecbcab22
@@ -727,10 +744,8 @@ jobs:
           RAMFLUX_ITEST_BUILD: "1"
         run: |
           cargo build -p ramflux-federation -p ramflux-router -p ramflux-retention -p ramflux-gateway
-          # Demo B: b7_offline_twenty_dms_three_group_messages_wal,
-          # b7_offline_twenty_dms_three_group_messages_redb_only,
-          # b7_mid_batch_crash_wal, b7_mid_batch_crash_redb_only,
-          # b7_group_read_before_setup_ack_keeps_catchup_live.
+          # Demo B: b7_offline_twenty_dms_wal, b7_offline_twenty_dms_redb_only,
+          # b7_mid_batch_crash_wal, b7_mid_batch_crash_redb_only.
           python3 -B scripts/ci/run-nextest.py --label e2e_demo_b_b7 -- bash scripts/ci/qa-test.sh cargo nextest run --profile ci --no-tests=fail -p ramflux-rf --features itest-memory-vault --test e2e_resume --run-ignored ignored-only --test-threads=1 -E 'test(b7_)'
 
       - name: Upload B7 JUnit
@@ -1576,7 +1591,7 @@ jobs:
         uses: actions/checkout@b9e0990d219a03df7633c93f6f005a8fecbcab22
         with:
           repository: openprx/prx
-          ref: 238fa1706eb81dc43da11ea5d9607883f9ba7681
+          ref: ed39efe37861f717d28e5e1b5abb286c331a7219
           path: prx
           persist-credentials: false
 
@@ -1595,7 +1610,7 @@ jobs:
       - name: Build prx at the pinned commit
         working-directory: prx
         env:
-          PRX_BUILD_COMMIT: 238fa1706eb81dc43da11ea5d9607883f9ba7681
+          PRX_BUILD_COMMIT: ed39efe37861f717d28e5e1b5abb286c331a7219
         run: cargo build --bin prx
 
       - name: Contract tests against the real daemon

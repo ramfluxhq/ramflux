@@ -22,6 +22,7 @@ pub(crate) fn metadata_of(record: &StoredAgentRecord) -> g::AgentMetadata {
         identity: Some(record.identity.clone()),
         access: Some(record.access.clone()),
         role: record.role.clone(),
+        parent: record.parent.clone(),
     }
 }
 
@@ -57,8 +58,14 @@ pub(crate) fn apply_metadata(
         lifecycle: if retired { LIFECYCLE_RETIRED } else { LIFECYCLE_ACTIVE }.into(),
         identity: identity.clone(),
         change_seq: 0,
+        parent: metadata.parent.clone(),
         provider: None,
         model: None,
+        autonomy: None,
+        prompt: None,
+        tools: None,
+        enabled: None,
+        revision: None,
         max_concurrent_turns: None,
         max_cost_per_day_cents: None,
     };
@@ -74,6 +81,16 @@ pub(crate) fn apply_metadata(
     if incoming <= stored {
         return Ok(false);
     }
+    // The metadata carries no config: the desktop's mirror of the PRX config stays.
+    candidate.provider = current.provider;
+    candidate.model = current.model;
+    candidate.autonomy = current.autonomy;
+    candidate.prompt = current.prompt;
+    candidate.tools = current.tools;
+    candidate.enabled = current.enabled;
+    candidate.revision = current.revision;
+    candidate.max_concurrent_turns = current.max_concurrent_turns;
+    candidate.max_cost_per_day_cents = current.max_cost_per_day_cents;
     store.save(&mut candidate)?;
     Ok(true)
 }

@@ -240,6 +240,7 @@ pub(super) fn destination_reply(
                     retain_until,
                     floors: vec![],
                 }),
+                send_cost: None,
             },
             ramflux_node_core::now_unix_seconds(),
         )

@@ -27,6 +27,8 @@ fs2 = "0.4"
 blake3.workspace = true
 ed25519-dalek = { workspace = true }
 aes-gcm = { workspace = true }
+base64 = { workspace = true }
+ring = "0.17"
 arc-swap = { workspace = true }
 # path dep for local dev; switch to git tag dep when GitHub repos exist
 ramflux-crypto = { workspace = true }
@@ -48,6 +50,7 @@ toml = { workspace = true }
 tracing = { workspace = true }
 zeroize = { workspace = true }
 ramflux-core = { workspace = true }
+ramflux-mls = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["process"] }

@@ -2,8 +2,9 @@
 // Copyright (c) 2026 Span Brain
 
 //! Native scoped grants. Verified signatures alone never authorize relay access.
-use super::native::{Cursor, identity};
-use super::{FormatError, QualifiedOwner, digest, lp};
+use super::audience::{qualified, read_qualified};
+use super::native::Cursor;
+use super::{AttachmentAudience, FormatError, QualifiedOwner, digest, lp};
 const MAX_GRANT: usize = 4096;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopedAttachmentGrant {
@@ -12,7 +13,7 @@ pub struct ScopedAttachmentGrant {
     pub object_id: [u8; 32],
     pub manifest_hash: [u8; 32],
     pub owner: QualifiedOwner,
-    pub grantee: QualifiedOwner,
+    pub audience: AttachmentAudience,
     pub epoch: u64,
     pub rights: u32,
     pub issued_at: u64,
@@ -34,26 +35,13 @@ impl VerifiedScopedGrant {
         self.grant.signed_bytes(&self.signature)
     }
 }
-fn qualified(out: &mut Vec<u8>, q: &QualifiedOwner) -> Result<(), FormatError> {
-    identity(out, &q.account_anchor)?;
-    identity(out, &q.device_id)?;
-    if q.device_epoch == 0 {
-        return Err(FormatError("device epoch"));
-    }
-    out.extend(q.device_epoch.to_be_bytes());
-    out.extend(q.signing_public_key);
-    identity(out, &q.home_node_id)
-}
-fn read_qualified(c: &mut Cursor<'_>) -> Result<QualifiedOwner, FormatError> {
-    Ok(QualifiedOwner {
-        account_anchor: c.identity()?,
-        device_id: c.identity()?,
-        device_epoch: c.u64()?,
-        signing_public_key: c.array()?,
-        home_node_id: c.identity()?,
-    })
-}
 impl ScopedAttachmentGrant {
+    /// # Errors
+    /// Refuses an opaque-key grant on a device-home attestation path.
+    pub fn device_grantee(&self) -> Result<&QualifiedOwner, FormatError> {
+        self.audience.device()
+    }
+
     /// Exact native G bytes. Rights1..16 are GET, HEAD, Missing, Renew and Ack.
     /// # Errors
     /// Refuses reserved rights, zero epochs, invalid expiry or identities.
@@ -62,16 +50,17 @@ impl ScopedAttachmentGrant {
             || self.rights == 0
             || self.rights & !31 != 0
             || self.issued_at >= self.expires_at
+            || (matches!(self.audience, AttachmentAudience::OpaqueKey(_)) && self.rights & !15 != 0)
         {
             return Err(FormatError("grant bounds"));
         }
-        let mut out = b"RFG1".to_vec();
-        out.extend(1_u32.to_be_bytes());
+        let mut out = b"RFG2".to_vec();
+        out.extend(2_u32.to_be_bytes());
         for id in [&self.grant_id, &self.reference_id, &self.object_id, &self.manifest_hash] {
             out.extend(id);
         }
         qualified(&mut out, &self.owner)?;
-        qualified(&mut out, &self.grantee)?;
+        self.audience.encode(&mut out)?;
         out.extend(self.epoch.to_be_bytes());
         out.extend(self.rights.to_be_bytes());
         out.extend(self.issued_at.to_be_bytes());
@@ -81,19 +70,19 @@ impl ScopedAttachmentGrant {
     /// # Errors
     /// Refuses malformed fields.
     pub fn hash(&self) -> Result<[u8; 32], FormatError> {
-        digest("ramflux.attachment.grant.v1", &self.canonical_bytes()?)
+        digest("ramflux.attachment.grant.v2", &self.canonical_bytes()?)
     }
     /// # Errors
     /// Refuses malformed fields.
     pub fn signing_bytes(&self) -> Result<Vec<u8>, FormatError> {
-        signing("ramflux.attachment.grant.sign.v1", &self.canonical_bytes()?)
+        signing("ramflux.attachment.grant.sign.v2", &self.canonical_bytes()?)
     }
-    /// RFC1 prefix without a registration receipt: signature evidence only.
+    /// RFC2 prefix without a registration receipt: signature evidence only.
     /// # Errors
     /// Refuses malformed fields and invalid owner signatures.
     pub fn signed_bytes(&self, signature: &[u8; 64]) -> Result<Vec<u8>, FormatError> {
         verify(&self.owner.signing_public_key, &self.signing_bytes()?, signature)?;
-        let mut out = b"RFC1".to_vec();
+        let mut out = b"RFC2".to_vec();
         lp(&mut out, &self.canonical_bytes()?)?;
         lp(&mut out, signature)?;
         Ok(out)
@@ -106,13 +95,13 @@ impl ScopedAttachmentGrant {
             return Err(FormatError("grant cap"));
         }
         let mut c = Cursor(input);
-        if c.take(4)? != b"RFC1" {
+        if c.take(4)? != b"RFC2" {
             return Err(FormatError("grant container"));
         }
         let n = usize::try_from(c.u32()?).map_err(|_| FormatError("grant length"))?;
         let body = c.take(n)?;
         let mut g = Cursor(body);
-        if g.take(4)? != b"RFG1" || g.u32()? != 1 {
+        if g.take(4)? != b"RFG2" || g.u32()? != 2 {
             return Err(FormatError("grant version"));
         }
         let grant = Self {
@@ -121,7 +110,7 @@ impl ScopedAttachmentGrant {
             object_id: g.array()?,
             manifest_hash: g.array()?,
             owner: read_qualified(&mut g)?,
-            grantee: read_qualified(&mut g)?,
+            audience: AttachmentAudience::decode(&mut g)?,
             epoch: g.u64()?,
             rights: g.u32()?,
             issued_at: g.u64()?,

@@ -261,8 +261,12 @@ async fn pairing_registry_fresh_process_helper() -> TestResult {
             sas_out: Some(Path::new(&socket).with_extension("sas")),
             action: match action.as_str() {
                 "join" => PairingAction::Join {
+                    #[cfg(feature = "itest-memory-vault")]
+                    itest_noninteractive: false,
                     display_name: "B".into(),
                     invitation_file: std::env::var("RF_PAIRING_REGISTRY_TEST_FILE")?.into(),
+                    device_label: None,
+                    platform: None,
                 },
                 "cancel" => PairingAction::Cancel(operation),
                 _ => PairingAction::Status(operation),
@@ -296,7 +300,7 @@ async fn pairing_cli_invitation_cleanup_uses_owned_registry() -> TestResult {
         serde_json::from_str(vectors["Join"]["wire"].as_str().ok_or("join fixture missing")?)?;
     let token = join.token.to_wire_bytes().map_err(|_| invalid())?;
     for (index, action, phase, replaced, exit) in [
-        (1, "cancel", "cancelled", false, 2),
+        (1, "cancel", "cancelled", false, 0),
         (2, "status", "expired", false, 2),
         (3, "status", "cancelled", true, 1),
         (4, "join", "commitments", false, 0),

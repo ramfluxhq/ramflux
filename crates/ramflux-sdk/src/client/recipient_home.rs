@@ -218,10 +218,10 @@ pub(crate) async fn public_prekey_base(
     if crate::contact_node_fingerprint(&record.node_public_key)? != pinned_fingerprint {
         return Err(crate::ContactReason::NodeFingerprintMismatch.into());
     }
-    if record.prekey_http_url.is_empty() {
+    if record.key_package_http_url.is_empty() {
         return Err(SdkError::LocalBus("pinned home has no public prekey endpoint".into()));
     }
-    Ok(record.prekey_http_url)
+    Ok(record.key_package_http_url)
 }
 
 /// Public prekey base, or `None` when `session_directory` selects the local gateway.
@@ -314,18 +314,13 @@ pub(crate) async fn submit_addressed(
     engine: &mut impl GatewaySessionAccess,
     envelope: ramflux_protocol::Envelope,
     commitment: Option<&str>,
+    send_cost: Option<ramflux_protocol::send_cost::SendCost>,
 ) -> Result<GatewayInboxEntry, SdkError> {
     let target = match commitment {
         Some(commitment) => foreign_target(client, commitment)?,
         None => None,
     };
-    if target.is_none() {
-        return engine.submit_envelope(envelope).await;
-    }
-    match engine.submit_classified_to(envelope, target).await? {
-        Ok(entry) => Ok(entry),
-        Err(refusal) => Err(SdkError::GatewaySessionRejected(refusal.reason().to_owned())),
-    }
+    engine.submit_envelope_with_cost(envelope, send_cost, target).await
 }
 
 /// Submit target copied from the pin. An unpinned caller target is dropped.
@@ -375,7 +370,9 @@ pub(crate) async fn seal_member(
     if (foreign.is_some() || caller.is_some())
         && let Some(base) = directory_base(client, seal.commitment, caller, true).await?
     {
-        client.seal_routed_federated_as(engine, seal.message, seal.body, Some(&base), seal.route)
+        client
+            .seal_routed_federated_as(engine, seal.message, seal.body, Some(&base), seal.route)
+            .await
     } else {
         client.seal_routed_as(engine, seal.message, seal.body, seal.route).await
     }

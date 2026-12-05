@@ -21,7 +21,8 @@ pub(crate) fn verify_stored_data_secret_with(
     let vault_secret = zeroize::Zeroizing::new(source.vault_secret(id)?);
     let wrapping = zeroize::Zeroizing::new(account_db_key_encryption_key(&vault_secret, secret)?);
     let wrapped = index.load_wrapped_db_key(id)?.ok_or(SdkError::AccountDbNotUnlocked)?;
-    let _key = unwrap_with_vault_secret(&wrapping, &wrapped)?;
+    let _key = unwrap_with_vault_secret(&wrapping, &wrapped)
+        .map_err(|error| device_unlock::wrong_code(Some(&index), id, SdkError::from(error)))?;
     device_unlock::code_attempt_succeeded(&index, id)
 }
 
@@ -289,7 +290,6 @@ impl RamfluxClient {
         let mut db = AccountDb::open(self.account_index()?, local_account_id, key)?;
         self.reader_principal_id = None;
         if born.is_some() {
-            crate::bus::group_conversation::repair_on_open(&db)?;
             self.identity_root = None;
             self.device_branch = None;
             self.reader_device_identity = None;
@@ -304,7 +304,7 @@ impl RamfluxClient {
         self.active_account_db = Some(db);
         *self.self_sync_restore_clock.borrow_mut() = None;
         self.self_sync_live_generation.set(None);
-        *self.typing_receiver.borrow_mut() = super::typing::TypingReceiver::default();
+        self.reset_transient_content();
         *self.typing_sender.borrow_mut() = super::typing::sender::TypingSender::default();
         self.bind_object_retirement()?;
         if self.born_v3_account.is_some() {

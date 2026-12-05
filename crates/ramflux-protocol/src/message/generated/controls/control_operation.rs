@@ -12,8 +12,6 @@ pub enum ControlOperation {
     ControlPairReset = 1,
     ControlPairResetAck = 2,
     ControlContact = 3,
-    ControlGroupState = 4,
-    ControlGroupKey = 5,
     ControlOwnContact = 6,
     ControlOwnHistory = 7,
     ControlHomeMigration = 8,
@@ -22,11 +20,14 @@ pub enum ControlOperation {
     ControlA2i = 11,
     ControlObjectRevoke = 12,
     ControlOwnContactTombstone = 13,
-    ControlOwnGroupConsent = 14,
     ControlOwnMessageCopy = 15,
     ControlFriend = 16,
     ControlAgentSync = 17,
+    ControlBlockSync = 19,
     ControlOwnLayerRenewal = 18,
+    ControlOwnDeviceLabel = 20,
+    ControlAvatar = 21,
+    ControlOwnGroup = 22,
 }
 impl ControlOperation {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -39,8 +40,6 @@ impl ControlOperation {
             Self::ControlPairReset => "CONTROL_PAIR_RESET",
             Self::ControlPairResetAck => "CONTROL_PAIR_RESET_ACK",
             Self::ControlContact => "CONTROL_CONTACT",
-            Self::ControlGroupState => "CONTROL_GROUP_STATE",
-            Self::ControlGroupKey => "CONTROL_GROUP_KEY",
             Self::ControlOwnContact => "CONTROL_OWN_CONTACT",
             Self::ControlOwnHistory => "CONTROL_OWN_HISTORY",
             Self::ControlHomeMigration => "CONTROL_HOME_MIGRATION",
@@ -49,11 +48,14 @@ impl ControlOperation {
             Self::ControlA2i => "CONTROL_A2I",
             Self::ControlObjectRevoke => "CONTROL_OBJECT_REVOKE",
             Self::ControlOwnContactTombstone => "CONTROL_OWN_CONTACT_TOMBSTONE",
-            Self::ControlOwnGroupConsent => "CONTROL_OWN_GROUP_CONSENT",
             Self::ControlOwnMessageCopy => "CONTROL_OWN_MESSAGE_COPY",
             Self::ControlFriend => "CONTROL_FRIEND",
             Self::ControlAgentSync => "CONTROL_AGENT_SYNC",
+            Self::ControlBlockSync => "CONTROL_BLOCK_SYNC",
             Self::ControlOwnLayerRenewal => "CONTROL_OWN_LAYER_RENEWAL",
+            Self::ControlOwnDeviceLabel => "CONTROL_OWN_DEVICE_LABEL",
+            Self::ControlAvatar => "CONTROL_AVATAR",
+            Self::ControlOwnGroup => "CONTROL_OWN_GROUP",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -63,8 +65,6 @@ impl ControlOperation {
             "CONTROL_PAIR_RESET" => Some(Self::ControlPairReset),
             "CONTROL_PAIR_RESET_ACK" => Some(Self::ControlPairResetAck),
             "CONTROL_CONTACT" => Some(Self::ControlContact),
-            "CONTROL_GROUP_STATE" => Some(Self::ControlGroupState),
-            "CONTROL_GROUP_KEY" => Some(Self::ControlGroupKey),
             "CONTROL_OWN_CONTACT" => Some(Self::ControlOwnContact),
             "CONTROL_OWN_HISTORY" => Some(Self::ControlOwnHistory),
             "CONTROL_HOME_MIGRATION" => Some(Self::ControlHomeMigration),
@@ -73,11 +73,14 @@ impl ControlOperation {
             "CONTROL_A2I" => Some(Self::ControlA2i),
             "CONTROL_OBJECT_REVOKE" => Some(Self::ControlObjectRevoke),
             "CONTROL_OWN_CONTACT_TOMBSTONE" => Some(Self::ControlOwnContactTombstone),
-            "CONTROL_OWN_GROUP_CONSENT" => Some(Self::ControlOwnGroupConsent),
             "CONTROL_OWN_MESSAGE_COPY" => Some(Self::ControlOwnMessageCopy),
             "CONTROL_FRIEND" => Some(Self::ControlFriend),
             "CONTROL_AGENT_SYNC" => Some(Self::ControlAgentSync),
+            "CONTROL_BLOCK_SYNC" => Some(Self::ControlBlockSync),
             "CONTROL_OWN_LAYER_RENEWAL" => Some(Self::ControlOwnLayerRenewal),
+            "CONTROL_OWN_DEVICE_LABEL" => Some(Self::ControlOwnDeviceLabel),
+            "CONTROL_AVATAR" => Some(Self::ControlAvatar),
+            "CONTROL_OWN_GROUP" => Some(Self::ControlOwnGroup),
             _ => None,
         }
     }
@@ -93,8 +96,6 @@ impl serde::Serialize for ControlOperation {
             Self::ControlPairReset => "CONTROL_PAIR_RESET",
             Self::ControlPairResetAck => "CONTROL_PAIR_RESET_ACK",
             Self::ControlContact => "CONTROL_CONTACT",
-            Self::ControlGroupState => "CONTROL_GROUP_STATE",
-            Self::ControlGroupKey => "CONTROL_GROUP_KEY",
             Self::ControlOwnContact => "CONTROL_OWN_CONTACT",
             Self::ControlOwnHistory => "CONTROL_OWN_HISTORY",
             Self::ControlHomeMigration => "CONTROL_HOME_MIGRATION",
@@ -103,11 +104,14 @@ impl serde::Serialize for ControlOperation {
             Self::ControlA2i => "CONTROL_A2I",
             Self::ControlObjectRevoke => "CONTROL_OBJECT_REVOKE",
             Self::ControlOwnContactTombstone => "CONTROL_OWN_CONTACT_TOMBSTONE",
-            Self::ControlOwnGroupConsent => "CONTROL_OWN_GROUP_CONSENT",
             Self::ControlOwnMessageCopy => "CONTROL_OWN_MESSAGE_COPY",
             Self::ControlFriend => "CONTROL_FRIEND",
             Self::ControlAgentSync => "CONTROL_AGENT_SYNC",
+            Self::ControlBlockSync => "CONTROL_BLOCK_SYNC",
             Self::ControlOwnLayerRenewal => "CONTROL_OWN_LAYER_RENEWAL",
+            Self::ControlOwnDeviceLabel => "CONTROL_OWN_DEVICE_LABEL",
+            Self::ControlAvatar => "CONTROL_AVATAR",
+            Self::ControlOwnGroup => "CONTROL_OWN_GROUP",
         };
         serializer.serialize_str(variant)
     }
@@ -123,8 +127,6 @@ impl<'de> serde::Deserialize<'de> for ControlOperation {
             "CONTROL_PAIR_RESET",
             "CONTROL_PAIR_RESET_ACK",
             "CONTROL_CONTACT",
-            "CONTROL_GROUP_STATE",
-            "CONTROL_GROUP_KEY",
             "CONTROL_OWN_CONTACT",
             "CONTROL_OWN_HISTORY",
             "CONTROL_HOME_MIGRATION",
@@ -133,11 +135,14 @@ impl<'de> serde::Deserialize<'de> for ControlOperation {
             "CONTROL_A2I",
             "CONTROL_OBJECT_REVOKE",
             "CONTROL_OWN_CONTACT_TOMBSTONE",
-            "CONTROL_OWN_GROUP_CONSENT",
             "CONTROL_OWN_MESSAGE_COPY",
             "CONTROL_FRIEND",
             "CONTROL_AGENT_SYNC",
+            "CONTROL_BLOCK_SYNC",
             "CONTROL_OWN_LAYER_RENEWAL",
+            "CONTROL_OWN_DEVICE_LABEL",
+            "CONTROL_AVATAR",
+            "CONTROL_OWN_GROUP",
         ];
         struct GeneratedVisitor;
         impl serde::de::Visitor<'_> for GeneratedVisitor {
@@ -170,8 +175,6 @@ impl<'de> serde::Deserialize<'de> for ControlOperation {
                     "CONTROL_PAIR_RESET" => Ok(ControlOperation::ControlPairReset),
                     "CONTROL_PAIR_RESET_ACK" => Ok(ControlOperation::ControlPairResetAck),
                     "CONTROL_CONTACT" => Ok(ControlOperation::ControlContact),
-                    "CONTROL_GROUP_STATE" => Ok(ControlOperation::ControlGroupState),
-                    "CONTROL_GROUP_KEY" => Ok(ControlOperation::ControlGroupKey),
                     "CONTROL_OWN_CONTACT" => Ok(ControlOperation::ControlOwnContact),
                     "CONTROL_OWN_HISTORY" => Ok(ControlOperation::ControlOwnHistory),
                     "CONTROL_HOME_MIGRATION" => Ok(ControlOperation::ControlHomeMigration),
@@ -182,11 +185,14 @@ impl<'de> serde::Deserialize<'de> for ControlOperation {
                     "CONTROL_OWN_CONTACT_TOMBSTONE" => {
                         Ok(ControlOperation::ControlOwnContactTombstone)
                     }
-                    "CONTROL_OWN_GROUP_CONSENT" => Ok(ControlOperation::ControlOwnGroupConsent),
                     "CONTROL_OWN_MESSAGE_COPY" => Ok(ControlOperation::ControlOwnMessageCopy),
                     "CONTROL_FRIEND" => Ok(ControlOperation::ControlFriend),
                     "CONTROL_AGENT_SYNC" => Ok(ControlOperation::ControlAgentSync),
+                    "CONTROL_BLOCK_SYNC" => Ok(ControlOperation::ControlBlockSync),
                     "CONTROL_OWN_LAYER_RENEWAL" => Ok(ControlOperation::ControlOwnLayerRenewal),
+                    "CONTROL_OWN_DEVICE_LABEL" => Ok(ControlOperation::ControlOwnDeviceLabel),
+                    "CONTROL_AVATAR" => Ok(ControlOperation::ControlAvatar),
+                    "CONTROL_OWN_GROUP" => Ok(ControlOperation::ControlOwnGroup),
                     _ => Err(serde::de::Error::unknown_variant(value, FIELDS)),
                 }
             }

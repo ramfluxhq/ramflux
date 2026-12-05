@@ -43,9 +43,25 @@ pub(crate) fn local_bus_response(
     }
 }
 
+/// Builds the error reply and records it as `abi.failed`.
 pub(crate) fn local_bus_error(request: &LocalBusFrame, error: &SdkError) -> LocalBusFrame {
+    let source = lifecycle_source(error);
+    crate::diag::events::bus_failure(&request.method, request.trace_id.as_deref(), source);
+    local_bus_error_unlogged(request, source)
+}
+
+fn lifecycle_source(error: &SdkError) -> &SdkError {
+    match error {
+        SdkError::LifecycleShared(source) => lifecycle_source(source),
+        other => other,
+    }
+}
+
+/// Builds the error reply without a diagnostic record, for replies prepared before it is known
+/// that they will be sent.
+pub(crate) fn local_bus_error_unlogged(request: &LocalBusFrame, error: &SdkError) -> LocalBusFrame {
     if let SdkError::LifecycleShared(source) = error {
-        return local_bus_error(request, source);
+        return local_bus_error_unlogged(request, source);
     }
     LocalBusFrame {
         bus_protocol: "ramflux.local_bus.v1".to_owned(),
@@ -55,10 +71,24 @@ pub(crate) fn local_bus_error(request: &LocalBusFrame, error: &SdkError) -> Loca
         account_id: request.account_id.clone(),
         sdk_api: request.sdk_api.clone(),
         method: request.method.clone(),
-        body: match error {
-            SdkError::GeneratedApi(error) => serde_json::json!(error),
-            SdkError::LocalBusRefused { body, .. } => (**body).clone(),
-            _ => serde_json::Value::Null,
+        body: if crate::backup::BACKUP_JOB_METHODS.contains(&request.method.as_str()) {
+            let mut body = match error {
+                SdkError::LocalBusRefused { body, .. } => (**body).clone(),
+                _ => serde_json::json!({}),
+            };
+            if let Some(fields) = body.as_object_mut() {
+                fields.insert(
+                    "failure".into(),
+                    serde_json::json!(super::backup_jobs::failure::project(error)),
+                );
+            }
+            body
+        } else {
+            match error {
+                SdkError::GeneratedApi(error) => serde_json::json!(error),
+                SdkError::LocalBusRefused { body, .. } => (**body).clone(),
+                _ => serde_json::Value::Null,
+            }
         },
         trace_id: request.trace_id.clone(),
         seq: None,
@@ -66,7 +96,16 @@ pub(crate) fn local_bus_error(request: &LocalBusFrame, error: &SdkError) -> Loca
         deadline_ms: None,
         operation_id: None,
         ok: Some(false),
-        error: Some(local_bus_error_body(error)),
+        error: Some(if crate::backup::BACKUP_JOB_METHODS.contains(&request.method.as_str()) {
+            let mut body = local_bus_error_body(error);
+            // Storage/provider errors can include paths or key-bearing SQL in their prose.
+            // Backup callers use body.failure and the stable outer code instead.
+            "backup operation refused".clone_into(&mut body.message);
+            body.details = None;
+            body
+        } else {
+            local_bus_error_body(error)
+        }),
     }
 }
 
@@ -126,7 +165,8 @@ pub(crate) fn local_bus_error_body(error: &SdkError) -> LocalBusErrorBody {
             SdkError::CustodyAdmission { retry, .. } => {
                 Some(u64::from(retry.clamped().retry_after_ms))
             }
-            SdkError::NetworkingPendingContext { retry_after_ms, .. } => *retry_after_ms,
+            SdkError::NetworkingPendingContext { retry_after_ms, .. }
+            | SdkError::PushTestRefused { retry_after_ms, .. } => *retry_after_ms,
             SdkError::AccountCommandBackpressure
             | SdkError::Storage(StorageError::AccountWriterBusy(_)) => Some(1_000),
             SdkError::CustodyCapacity { capacity } => {
@@ -156,8 +196,14 @@ fn refused_retry_after_ms(body: &serde_json::Value) -> Option<u64> {
 
 fn bus_reason_code(error: &SdkError) -> Option<String> {
     Some(match error {
+        SdkError::OperationReconciliationRequired(_)
+        | SdkError::Storage(StorageError::OperationReconciliationRequired { .. }) => {
+            "OperationReconciliationRequired".into()
+        }
         SdkError::AccountCommandBackpressure => "account_command_backpressure".into(),
-        SdkError::PushRouteRefused(_) => "push_route_refused".into(),
+        SdkError::PushRouteRefused(_) | SdkError::PushTestRefused { .. } => {
+            "push_route_refused".into()
+        }
         SdkError::UsernameDirectoryRefused(code) => code.as_str().into(),
         SdkError::Storage(StorageError::AccountWriterBusy(_)) => "account_busy".into(),
         SdkError::ContactInput(reason) => reason.to_string(),
@@ -190,7 +236,7 @@ fn bus_error_details(error: &SdkError) -> Option<Box<serde_json::Value>> {
             Some(Box::new(serde_json::json!({"capacity": capacity})))
         }
         SdkError::CustodyVault(reason) => Some(Box::new(vault_reason_details(*reason))),
-        SdkError::PushRouteRefused(refusal) => {
+        SdkError::PushRouteRefused(refusal) | SdkError::PushTestRefused { refusal, .. } => {
             Some(Box::new(serde_json::json!({"refusal": refusal.wire_token()})))
         }
         SdkError::ContactConfirmationRequired(change) => Some(Box::new(serde_json::json!(change))),
@@ -204,11 +250,19 @@ fn bus_error_details(error: &SdkError) -> Option<Box<serde_json::Value>> {
     }
 }
 
-/// Static pairing HTTPS tokens. Other pairing codes keep their existing empty details.
+/// Static pairing transport/input tokens. Other pairing codes keep empty details.
 fn pairing_https_token(code: &str) -> Option<&'static str> {
     Some(match code {
         "UntrustedPeer" => "UntrustedPeer",
         "ResumeRequired" => "ResumeRequired",
+        "credential_input_refused" => "credential_input_refused",
+        "InvalidAccountCode" => "InvalidAccountCode",
+        "pairing_tls_required" => "pairing_tls_required",
+        "pairing_forwarded_client_invalid" => "pairing_forwarded_client_invalid",
+        "pairing_request_rejected" => "pairing_request_rejected",
+        "pairing_method_not_allowed" => "pairing_method_not_allowed",
+        "pairing_endpoint_not_found" => "pairing_endpoint_not_found",
+        "pairing_node_unavailable" => "pairing_node_unavailable",
         _ => return None,
     })
 }
@@ -248,9 +302,6 @@ fn redirected_bus_code(error: &SdkError) -> Option<&'static str> {
     if matches!(error, SdkError::LocalBusRefused { code, .. } if code == "ClientSuspended") {
         return Some("ClientSuspended");
     }
-    if let SdkError::GroupRefused { operation, .. } = error {
-        return Some(operation.error_code());
-    }
     crate::error_policy::security_code(error).or_else(|| custody_unit_code(error))
 }
 
@@ -275,7 +326,6 @@ pub(crate) fn local_bus_error_code(error: &SdkError) -> &'static str {
         ) => "SchemaResetRequired",
         SdkError::Storage(StorageError::AccountSchemaTooNew { .. }) => "AccountSchemaTooNew",
         SdkError::AttachmentDeleted => "AttachmentDeleted",
-        SdkError::Crypto(CryptoError::GroupLeaseUnavailable) => "GroupLeaseUnavailable",
         SdkError::ContactInput(crate::ContactReason::AnchorMismatch) => "AnchorMismatch",
         SdkError::AccountCommandBackpressure => "account_command_backpressure",
         SdkError::NetworkingPending
@@ -285,30 +335,15 @@ pub(crate) fn local_bus_error_code(error: &SdkError) -> &'static str {
         SdkError::RestoreSetupRequired => "restore_setup_required",
         SdkError::Storage(StorageError::AuthorizationRejected) => "authorization_rejected",
         SdkError::NoNodeSelected => "NoNodeSelected",
-        SdkError::PushRouteRefused(_) => "push_route_refused",
+        SdkError::PushRouteRefused(_) | SdkError::PushTestRefused { .. } => "push_route_refused",
+        SdkError::PushKeysetCheckpointMalformed(_) => "push_keyset_checkpoint_malformed",
         SdkError::CustodyVault(reason) => reason.wire_code(),
         SdkError::AccountNotOpen(_) => "AccountNotOpen",
         SdkError::ReplayMismatch => "ReplayMismatch",
         SdkError::AccountRestorePending(_) => "AccountRestorePending",
-        SdkError::AccountRestoreFailed { .. } => "AccountRestoreFailed",
-        SdkError::AccountManifestUnreadable => "ManifestUnreadable",
         SdkError::TaskRefused { reason, .. } => reason.as_str(),
         SdkError::InvalidOfflineRetention(_) => "InvalidOfflineRetention",
         SdkError::PassphrasePolicy(error) => error.code(),
-        SdkError::Storage(StorageError::Protocol(
-            ramflux_protocol::ProtocolError::GroupTransferRequiresSync,
-        ))
-        | SdkError::Protocol(ramflux_protocol::ProtocolError::GroupTransferRequiresSync)
-        | SdkError::Crypto(CryptoError::Protocol(
-            ramflux_protocol::ProtocolError::GroupTransferRequiresSync,
-        )) => "transfer_requires_sync",
-        SdkError::Protocol(ramflux_protocol::ProtocolError::GroupStateLimit(_))
-        | SdkError::Storage(StorageError::Protocol(
-            ramflux_protocol::ProtocolError::GroupStateLimit(_),
-        ))
-        | SdkError::Crypto(CryptoError::Protocol(
-            ramflux_protocol::ProtocolError::GroupStateLimit(_),
-        )) => "GroupStateCapacity",
         SdkError::PairingCode(code) => code,
         other => delivery_error_code(other),
     }
@@ -341,11 +376,15 @@ fn delivery_error_code(error: &SdkError) -> &'static str {
         SdkError::InboundRejected(code) if code == super::push_receiver::MANAGED_ACK_CODE => {
             super::push_receiver::MANAGED_ACK_CODE
         }
-        SdkError::GatewaySessionRejected(reason)
-            if reason.to_ascii_lowercase().contains("unreachable") =>
-        {
-            "recipient_unreachable"
-        }
+        SdkError::GatewaySessionRejected(reason) => match reason.as_str() {
+            "send_cost_required" => "send_cost_required",
+            "send_cost_rejected" => "send_cost_rejected",
+            "reach_closed" => "reach_closed",
+            "recipient_blocked" => "recipient_blocked",
+            "recipient_policy_unavailable" => "recipient_policy_unavailable",
+            _ if reason.to_ascii_lowercase().contains("unreachable") => "recipient_unreachable",
+            _ => undelivered_contact_request_code(error),
+        },
         SdkError::CustodyNetwork(code) | SdkError::CustodyAdmission { code, .. } => {
             code.reason_code()
         }
@@ -414,18 +453,6 @@ fn storage_error_code(error: &StorageError) -> &'static str {
         | E::HistoryBundleHashMismatch
         | E::AuthorizationRejected
         | E::FootprintMigrationIncomplete
-        | E::GroupMemberLimitExceeded
-        | E::InvalidGroupRole(_)
-        | E::GroupPermissionDenied
-        | E::GroupControlReplay(_)
-        | E::GroupControlEpochMismatch { .. }
-        | E::GroupControlSigningKeyMissing(_)
-        | E::GroupInviteMissing(_)
-        | E::GroupInviteInvalidState { .. }
-        | E::GroupInviteExpired(_)
-        | E::GroupInviteAcceptorMismatch(_)
-        | E::SenderKeyNotDistributed
-        | E::GroupEpochAccessDenied
         | E::MessageNotFound(_)
         | E::MessageIdConflict(_)
         | E::EventIdConflict(_)

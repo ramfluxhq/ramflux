@@ -23,7 +23,7 @@ fn association(db: &AccountDb) -> Result<NativeGrantAssociation> {
         object_id: [4; 32],
         manifest_hash: [5; 32],
         owner: owner.clone(),
-        grantee: owner,
+        audience: owner.into(),
         epoch: 1,
         rights: 31,
         issued_at: 100,

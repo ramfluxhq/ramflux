@@ -34,7 +34,7 @@ fn public_exports_contain_unwinds_and_the_client_survives() {
 #[test]
 fn c_event_poll_fences_late_zero_and_already_queued_stale_generations() {
     let fixture = Fixture::open();
-    let body = json!({"topics":["account.backup.job.changed"]});
+    let body = json!({"topics":["account.backup.job.changed"],"attended_frontend":true});
     let first = fixture.result(fixture.submit_body("subscription.open", &body, deadline()));
     let old = first["subscription_generation"]
         .as_str()
@@ -85,7 +85,6 @@ fn policy_refuses_unknown_sensitive_exports_and_oversized_operation_keys() {
         ("unknown.method", "bounded".to_owned(), 12),
         ("itest.bypass", "bounded".to_owned(), 1),
         ("account.export_agent_credentials", "bounded".to_owned(), 12),
-        ("account.backup.export", "bounded".to_owned(), 12),
         ("account.list", "x".repeat(257), 1),
     ] {
         let request=serde_json::to_vec(&json!({"sdk_api":"account","method":method,"body":{},"operation_id":operation_id,"deadline_ms":deadline()})).expect("test: request");
@@ -250,8 +249,6 @@ fn default_config_allows_ordinary_methods_and_refuses_every_key_export() {
         exports,
         std::collections::BTreeSet::from([
             "account.export_agent_credentials",
-            "account.backup.export",
-            "group.sender_key.export",
             "device.sync.export",
             "account.create.show_once",
             "account.custody.show_once",

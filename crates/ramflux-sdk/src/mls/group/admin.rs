@@ -1,0 +1,454 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) 2026 Span Brain
+
+//! Leave, remove, ban, role, settings, void, and the pending-join desk.
+//! Ident bodies are the ones `large_group` already decodes. No second op.
+
+#![allow(clippy::too_many_arguments)]
+
+use ramflux_crypto::large_group::{
+    EnvAuth, EnvHeader, EnvKind, Envelope, Removal, RemoveGround, TAG_SLOTS, TokenBucket,
+    sign_envelope, void_payload,
+};
+use ramflux_mls::CommitMeta;
+use serde_json::{Value, json};
+
+use super::Parts;
+use super::commit;
+use super::display::our_p;
+use super::host::{b64, fail, random_bytes};
+use super::join::{self, parse_opened};
+use super::session::{ident_call, reply_bytes};
+use super::store::{GroupRow, RosterEntry};
+use crate::SdkError;
+
+pub(crate) async fn remove(
+    parts: &Parts<'_>,
+    group_id: &[u8; 32],
+    anchor: &str,
+    ban: bool,
+    now_ms: u64,
+    refused: &mut bool,
+) -> Result<u64, SdkError> {
+    let mut group = commit::load_group(parts.store, group_id)?;
+    super::ownership::require_active(&group)?;
+    require_admin(&group)?;
+    if ban {
+        return super::ban::remove(parts, &mut group, anchor, now_ms).await;
+    }
+    let entry = find_anchor(parts, group_id, anchor)?;
+    if entry.p == group.owner_p {
+        return Err(fail("owner_protected", "owner"));
+    }
+    let leaf = entry.leaf.ok_or_else(|| fail("member_not_found", "missing leaf"))?;
+    remove_leaf_attempt(
+        parts,
+        &mut group,
+        entry.p,
+        leaf,
+        RemoveGround::Admin,
+        now_ms,
+        Some(refused),
+    )
+    .await
+}
+
+pub(crate) async fn set_named(
+    parts: &Parts<'_>,
+    group_id: &[u8; 32],
+    name: Option<&str>,
+    approval: Option<bool>,
+    now_ms: u64,
+) -> Result<u64, SdkError> {
+    let mut group = commit::load_group(parts.store, group_id)?;
+    super::ownership::require_active(&group)?;
+    require_admin(&group)?;
+    if name.is_none() && approval.is_none() {
+        return Err(fail("bad_request", "settings"));
+    }
+    let body = super::settings::document(parts.store, &group, name, approval, None)?;
+    let seq = admin_state(parts, &mut group, &body, now_ms).await?;
+    group.log_seq = group.log_seq.max(seq);
+    parts.store.put_group_merged(parts.mls, &group)?;
+    Ok(seq)
+}
+
+pub(crate) async fn void_head(
+    parts: &Parts<'_>,
+    group_id: &[u8; 32],
+    log_seq: u64,
+) -> Result<u64, SdkError> {
+    let group = commit::load_group(parts.store, group_id)?;
+    super::ownership::require_active(&group)?;
+    require_admin(&group)?;
+    let payload = void_payload(log_seq);
+    let mut signing = group.clone();
+    if let Some(prefix) = super::authority::corrective_void_prefix(parts.store, &group, log_seq)? {
+        signing.authority_hash = prefix;
+        signing.epoch =
+            signing.epoch.checked_add(1).ok_or_else(|| fail("internal", "void epoch"))?;
+    }
+    if let Some((hash, epoch)) =
+        super::ban_policy::corrective_void_prefix(parts.store, &group, log_seq)?
+    {
+        signing.ban_set_hash = hash;
+        signing.epoch = epoch;
+    }
+    let envelope = signed_plain(&signing, EnvKind::Void, &payload, true)?;
+    let reply =
+        ident_call(&group.host_node_id, &parts.root, group.group_id, "void", &envelope).await?;
+    if reply.status != "ok" {
+        return Err(host_error(&reply.status, reply.retry_at_ms, group.log_seq, "admin", None));
+    }
+    Ok(reply.epoch.unwrap_or(group.epoch))
+}
+
+pub(crate) async fn requests(
+    parts: &Parts<'_>,
+    group_id: &[u8; 32],
+    now_ms: u64,
+) -> Result<Vec<Value>, SdkError> {
+    let group = commit::load_group(parts.store, group_id)?;
+    super::ownership::require_active(&group)?;
+    require_admin(&group)?;
+    let queued = commit::fetch_pending(parts, &group).await?;
+    let mut out = Vec::new();
+    for row in queued {
+        if super::election::approved(parts.store, &group, &row)?
+            || super::election::withdrawn(parts.store, &group, &row)?
+        {
+            continue;
+        }
+        let id = b64(&row.p);
+        let opened = open_row(parts, &group, &row, now_ms)?;
+        let anchor = join::credential_anchor(&opened.credential)?;
+        out.push(json!({
+            "request_id": id,
+            "anchor": anchor,
+            "self_name": opened.self_name,
+            "ai_flag": opened.ai_flag == 1,
+            "requested_at": row.requested_at,
+            "expires_at": row.expires_at,
+        }));
+    }
+    Ok(out)
+}
+
+pub(crate) async fn approve(
+    client: &crate::RamfluxClient,
+    parts: &Parts<'_>,
+    group_id: &[u8; 32],
+    request_id: &str,
+    now_ms: u64,
+) -> Result<u64, SdkError> {
+    let group = commit::load_group(parts.store, group_id)?;
+    super::ownership::require_active(&group)?;
+    require_admin(&group)?;
+    let row = commit::fetch_request_receipt(parts, &group, request_id).await?;
+    if let Some(receipt) = &row.outcome {
+        if let ramflux_crypto::large_group::join_decision::JoinDecision::Joined {
+            commit_seq, ..
+        } = receipt.decision
+        {
+            return Ok(if group.applied_seq >= commit_seq { commit_seq } else { 0 });
+        }
+        return Err(fail("request_decided", "terminal"));
+    }
+    let ready = super::election::prepare(client, parts, &group, &row, now_ms)?;
+    super::ban_policy::admit(
+        parts.store,
+        &group,
+        &join::parse_opened(&ready.entry.admission.raw)?,
+    )?;
+    parts.store.project(|store| {
+        super::election::approve(store, &group, &row, now_ms)?;
+        super::fill::approved_at(store, &group, &ready, now_ms)
+    })?;
+    Ok(0)
+}
+
+fn own_removal(
+    parts: &Parts<'_>,
+    group: &GroupRow,
+    target: [u8; 32],
+    log_seq: u64,
+    appended_at: u64,
+) -> Result<(), SdkError> {
+    let roster = parts.store.roster(&group.group_id)?;
+    let Some(subject) = roster.iter().find(|row| row.p == target) else {
+        return Ok(());
+    };
+    let ours = our_p(&group.owner_seed);
+    let by =
+        roster.iter().find(|row| row.p == ours).map(|row| super::presentation::member(row, group));
+    let change = super::presentation::change(subject, group, "removed");
+    super::presentation::own_membership(
+        parts.store,
+        group,
+        log_seq,
+        appended_at,
+        &[change],
+        by.as_ref(),
+    )
+}
+
+pub(super) fn require_admin(group: &GroupRow) -> Result<(), SdkError> {
+    if group.admin || our_p(&group.owner_seed) == group.owner_p {
+        Ok(())
+    } else {
+        Err(fail("not_admin", "admin"))
+    }
+}
+
+fn find_anchor(
+    parts: &Parts<'_>,
+    group_id: &[u8; 32],
+    anchor: &str,
+) -> Result<RosterEntry, SdkError> {
+    parts
+        .store
+        .roster(group_id)?
+        .into_iter()
+        .find(|row| row.anchor == anchor)
+        .ok_or_else(|| fail("bad_request", "anchor"))
+}
+
+pub(super) fn host_error(
+    status: &str,
+    retry_at_ms: Option<u64>,
+    head: u64,
+    required: &'static str,
+    now_ms: Option<u64>,
+) -> SdkError {
+    match status {
+        "owner_unremovable" => fail("owner_protected", "owner"),
+        "forbidden" | "unauthorized" => fail("not_admin", required),
+        "stale" => fail("void_not_head", head.to_string()),
+        "paced" => match retry_at_ms {
+            Some(at) => fail("paced", at.to_string()),
+            None => fail("paced", String::new()),
+        },
+        "quota" => fail("rate_limited", quota_detail(retry_at_ms, now_ms)),
+        "leaf_cap" => fail("group_full", ramflux_crypto::large_group::LEAF_CAP.to_string()),
+        other => fail(super::session::status_code(other), other),
+    }
+}
+
+fn quota_detail(retry_at_ms: Option<u64>, now_ms: Option<u64>) -> String {
+    match (retry_at_ms, now_ms) {
+        (Some(at), Some(now)) => {
+            let secs = at.saturating_sub(now).div_ceil(1000);
+            format!("commit:{secs}")
+        }
+        _ => "commit".to_owned(),
+    }
+}
+
+pub(super) fn signed_plain(
+    group: &GroupRow,
+    kind: EnvKind,
+    payload: &[u8],
+    admin: bool,
+) -> Result<Vec<u8>, SdkError> {
+    let mut header = blank_header(group, kind, random_bytes()?);
+    let sig = sign_envelope(&group.owner_seed, &header, payload);
+    header.auth = if admin { EnvAuth::AdminSig(sig) } else { EnvAuth::PSig(sig) };
+    header.check().map_err(|error| fail("internal", error.to_string()))?;
+    Ok(Envelope { header, payload: payload.to_vec() }.encode())
+}
+
+pub(super) fn blank_header(group: &GroupRow, kind: EnvKind, post_id: [u8; 16]) -> EnvHeader {
+    EnvHeader {
+        group_id: group.group_id,
+        authority_hash: group.authority_hash,
+        ban_set_hash: group.ban_set_hash,
+        revoke_ban_ids: Vec::new(),
+        lifecycle: ramflux_crypto::large_group::Lifecycle::None,
+        kind,
+        epoch: group.epoch,
+        post_id,
+        bucket: None,
+        tags: [[0u8; 16]; TAG_SLOTS],
+        del_hash: None,
+        blob_ref: None,
+        welcome_ref: None,
+        added_p: Vec::new(),
+        added_nonces: Vec::new(),
+        removed: Vec::new(),
+        join_pk_new: None,
+        auth: EnvAuth::AdminSig([0; 64]),
+    }
+}
+
+pub(super) async fn remove_leaf(
+    parts: &Parts<'_>,
+    group: &mut GroupRow,
+    target: [u8; 32],
+    leaf: u32,
+    ground: RemoveGround,
+    now_ms: u64,
+) -> Result<u64, SdkError> {
+    remove_leaf_attempt(parts, group, target, leaf, ground, now_ms, None).await
+}
+
+async fn remove_leaf_attempt(
+    parts: &Parts<'_>,
+    group: &mut GroupRow,
+    target: [u8; 32],
+    leaf: u32,
+    ground: RemoveGround,
+    now_ms: u64,
+    refused: Option<&mut bool>,
+) -> Result<u64, SdkError> {
+    if parts.store.outbox(&group.group_id)?.is_some() {
+        return Err(fail("queued", "pending group submission"));
+    }
+    if !group.admin {
+        super::tokens::reserve(
+            parts.store,
+            group,
+            &parts.root,
+            TokenBucket::Commit,
+            4,
+            now_ms,
+            &group.owner_seed,
+        )
+        .await?;
+    }
+    let rotated = super::rotation::prepare(parts, group, now_ms)?;
+    let mut header = commit::blank_commit_header(group, random_bytes()?);
+    header.removed = vec![Removal { p: target, ground }];
+    header.join_pk_new = Some(rotated);
+    let aad = header.aad_bytes();
+    super::roster::prepare(parts.store, &header)?;
+    let staged = parts.mls.remove_with(&group.group_id, leaf, CommitMeta { aad: &aad })?;
+    let output = staged.output();
+    let pending = parts.store.staging();
+    if output.epoch != group.epoch {
+        return Err(fail("internal", "commit epoch"));
+    }
+    header.auth = if group.admin {
+        EnvAuth::AdminSig(sign_envelope(&group.owner_seed, &header, &output.message))
+    } else {
+        let secrets =
+            super::tokens::consume_reserved(&pending, group, TokenBucket::Commit, 4, now_ms)?;
+        let hash = header.bind_hash(&output.message);
+        let tokens: Vec<_> = secrets.iter().map(|secret| secret.bind(&hash)).collect();
+        EnvAuth::CommitTokens(
+            tokens.try_into().map_err(|_| fail("internal", "four removal tokens"))?,
+        )
+    };
+    if let Err(error) = header.check() {
+        return Err(fail("internal", error.to_string()));
+    }
+    let bytes = Envelope { header, payload: output.message.clone() }.encode();
+    commit::remember_outbox(&pending, group, bytes.clone(), "commit", now_ms)?;
+    pending.commit_staged(parts.mls, &group.group_id, staged)?;
+    let receipt = match commit::submit(parts, group, &bytes, "commit", now_ms).await {
+        Ok(receipt) => receipt,
+        Err(error) => {
+            if let Some(refused) = refused {
+                // Only this submission's explicit refusal and completed rollback prove
+                // no removal occurred. Later join-key publication errors are different.
+                *refused = parts.store.outbox(&group.group_id)?.is_none();
+            }
+            return Err(error);
+        }
+    };
+    let seq = receipt.log_seq;
+    commit::merge_own(parts, group, now_ms)?;
+    parts.store.clear_outbox(&group.group_id)?;
+    own_removal(parts, group, target, seq, receipt.appended_at_ms)?;
+    super::rotation::note_public(parts.store, group, rotated, receipt.appended_at_ms)?;
+    group.last_commit_ms = now_ms;
+    group.log_seq = group.log_seq.max(seq);
+    drop_roster(parts, &group.group_id, &target)?;
+    super::roster::prune(parts.store, &group.group_id, &[Removal { p: target, ground }])?;
+    parts.store.put_group_merged(parts.mls, group)?;
+    super::rotation::publish(parts, group, now_ms).await?;
+    Ok(seq)
+}
+
+pub(super) async fn admin_state(
+    parts: &Parts<'_>,
+    group: &mut GroupRow,
+    plaintext: &[u8],
+    now_ms: u64,
+) -> Result<u64, SdkError> {
+    admin_state_revoking(parts, group, plaintext, Vec::new(), now_ms).await
+}
+
+pub(super) async fn admin_state_revoking(
+    parts: &Parts<'_>,
+    group: &mut GroupRow,
+    plaintext: &[u8],
+    revoke_ban_ids: Vec<[u8; 16]>,
+    now_ms: u64,
+) -> Result<u64, SdkError> {
+    let plain = commit::padded(plaintext.to_vec())?;
+    let id = super::settings::state_id(plaintext)?;
+    let mut header = blank_header(group, EnvKind::State, id);
+    header.revoke_ban_ids = revoke_ban_ids;
+    let aad = header.aad_bytes();
+    let output = parts
+        .mls
+        .send(&group.group_id, &plain, &aad)
+        .map_err(SdkError::from)?
+        .commit_plain()
+        .map_err(super::host::kv_err)?;
+    if output.epoch != header.epoch {
+        return Err(fail("internal", "application epoch"));
+    }
+    let sig = sign_envelope(&group.owner_seed, &header, &output.message);
+    header.auth = EnvAuth::AdminSig(sig);
+    header.check().map_err(|error| fail("internal", error.to_string()))?;
+    let mut plain_key = group.group_id.to_vec();
+    plain_key.extend_from_slice(&header.post_id);
+    parts.store.write("rf/lg/own-state", &plain_key, &plaintext)?;
+    let bytes = Envelope { header, payload: output.message }.encode();
+    commit::remember_outbox(parts.store, group, bytes.clone(), "state", now_ms)?;
+    let reply =
+        ident_call(&group.host_node_id, &parts.root, group.group_id, "submit", &bytes).await?;
+    if reply.status != "ok" {
+        if commit::definitive_refusal(&reply.status) {
+            let rejected = parts.store.staging();
+            rejected.clear_outbox(&group.group_id)?;
+            rejected.remove("rf/lg/own-state", &plain_key)?;
+            rejected.commit_projection()?;
+        }
+        return Err(host_error(
+            &reply.status,
+            reply.retry_at_ms,
+            group.log_seq,
+            "admin",
+            Some(now_ms),
+        ));
+    }
+    let seq = receipt_seq(&reply_bytes(&reply)?)?;
+    parts.store.note_accepted(&group.group_id, seq, &bytes)?;
+    parts.store.clear_outbox(&group.group_id)?;
+    let _ = now_ms;
+    Ok(seq)
+}
+
+fn open_row(
+    parts: &Parts<'_>,
+    group: &GroupRow,
+    row: &commit::QueuedJoin,
+    now_ms: u64,
+) -> Result<join::OpenedRoster, SdkError> {
+    let retired = parts.store.retired(&group.group_id)?;
+    let plain = commit::open_with_keys(group, &retired, &row.sealed, now_ms)?;
+    parse_opened(&plain)
+}
+
+fn drop_roster(parts: &Parts<'_>, group_id: &[u8; 32], p: &[u8; 32]) -> Result<(), SdkError> {
+    let rows = parts.store.roster(group_id)?;
+    let kept = rows.into_iter().filter(|row| row.p != *p).collect::<Vec<_>>();
+    parts.store.put_roster(group_id, &kept)
+}
+
+fn receipt_seq(bytes: &[u8]) -> Result<u64, SdkError> {
+    let mut dec = ramflux_crypto::large_group::LgReader::new(bytes);
+    dec.u64().map_err(|error| fail("bad_request", error.to_string()))
+}

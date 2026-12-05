@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub(crate) const MAX_PLAINTEXT: u64 = 4 << 30;
+pub(crate) const MAX_PLAINTEXT: u64 = ramflux_protocol::large_attachment::MAX_FILE_BYTES;
 pub(crate) const CHUNK: u64 = 524_288;
 pub(crate) const LEASE: u64 = 3600;
 pub(crate) const HARD: u64 = 86_400;
@@ -35,12 +35,22 @@ pub(crate) enum Recipient {
     Group { group_id: String },
 }
 
+/// The public file stream or an internal account-sealed metadata snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SnapshotKind {
+    File,
+    GroupBundle,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Row {
     pub account: String,
     pub operation_id: String,
     pub prepare_id: String,
     pub recipient: Recipient,
+    pub snapshot_kind: SnapshotKind,
+    pub cache_digest: Option<[u8; 32]>,
     pub file_name: String,
     pub mime: String,
     pub generation: u64,
@@ -74,12 +84,19 @@ pub(crate) struct Row {
 
 impl Row {
     #[must_use]
-    pub(crate) fn fresh(intent: Intent<'_>, prepare_id: String, now: u64) -> Self {
+    pub(crate) fn fresh_with_kind(
+        intent: Intent<'_>,
+        prepare_id: String,
+        now: u64,
+        snapshot_kind: SnapshotKind,
+    ) -> Self {
         Self {
             account: intent.account.to_owned(),
             operation_id: intent.operation_id.to_owned(),
             prepare_id,
             recipient: intent.recipient,
+            snapshot_kind,
+            cache_digest: None,
             file_name: intent.file_name.to_owned(),
             mime: intent.mime.to_owned(),
             generation: 1,
@@ -121,6 +138,7 @@ pub(crate) struct IndexEntry {
     pub account: String,
     pub operation_id: String,
     pub recipient: Recipient,
+    pub snapshot_kind: SnapshotKind,
     pub file_name: String,
     pub mime: String,
     pub digest: Option<[u8; 32]>,

@@ -235,6 +235,7 @@ pub(in crate::bus) async fn directory_live(
     (SocketAddr, tokio::task::JoinHandle<()>, Arc<Mutex<BTreeMap<String, serde_json::Value>>>),
     Box<dyn std::error::Error>,
 > {
+    std::fs::create_dir_all(root)?;
     let certified = rcgen::generate_simple_self_signed(vec!["test-gateway".into()])?;
     std::fs::write(root.join("ca.pem"), certified.cert.pem())?;
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(

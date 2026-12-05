@@ -1,11 +1,12 @@
 [workspace]
 resolver = "3"
-exclude = ["vendor/*"]
+exclude = ["vendor/bytes-*", "vendor/quinn*", "vendor/rtc-*"]
 # Regeneration is explicit; ordinary workspace builds keep the product-only graph.
 default-members = [
     "crates/ramflux-core",
     "crates/ramflux-protocol",
     "crates/ramflux-crypto",
+    "crates/ramflux-mls",
     "crates/ramflux-storage",
     "crates/ramflux-transport",
     "crates/ramflux-sync",
@@ -30,7 +31,9 @@ members = [
     "crates/ramflux-core",
     "crates/ramflux-protocol",
     "crates/ramflux-crypto",
+    "crates/ramflux-mls",
     "crates/ramflux-media",
+    "crates/ramflux-webrtc",
     "crates/ramflux-storage",
     "crates/ramflux-transport",
     "crates/ramflux-sync",
@@ -61,7 +64,9 @@ ramflux-core = { version = "0.2.9", path = "crates/ramflux-core" }
 ramflux-protocol = { version = "0.2.9", path = "crates/ramflux-protocol" }
 ramflux-prx-client = { version = "0.2.9", path = "crates/ramflux-prx-client" }
 ramflux-crypto = { version = "0.2.9", path = "crates/ramflux-crypto" }
+ramflux-mls = { version = "0.2.9", path = "crates/ramflux-mls" }
 ramflux-media = { version = "0.2.9", path = "crates/ramflux-media" }
+ramflux-webrtc = { version = "0.2.9", path = "crates/ramflux-webrtc" }
 ramflux-storage = { version = "0.2.9", path = "crates/ramflux-storage" }
 ramflux-transport = { version = "0.2.9", path = "crates/ramflux-transport" }
 ramflux-sync = { version = "0.2.9", path = "crates/ramflux-sync" }
@@ -75,6 +80,7 @@ aes-gcm = "0.10"
 arc-swap = "1.8.2"
 argon2 = "0.5.3"
 base64 = "0.22"
+png = "0.18.1"
 blake3 = "1.8.5"
 bytes = "1.10"
 cbindgen = "0.29.3"
@@ -107,6 +113,7 @@ rcgen = "0.14"
 redb = "4.1.0"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 rmcp = "0.14"
+rtc = "=0.21.1"
 rusqlite = { version = "0.42", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-pemfile = "2.2"
@@ -179,3 +186,6 @@ opt-level = 3
 bytes = { path = "vendor/bytes-1.12.0" }
 quinn = { path = "vendor/quinn" }
 quinn-proto = { path = "vendor/quinn-proto" }
+rtc-rtp = { path = "vendor/rtc-rtp" }
+rtc-media = { path = "vendor/rtc-media" }
+rtc-interceptor = { path = "vendor/rtc-interceptor" }

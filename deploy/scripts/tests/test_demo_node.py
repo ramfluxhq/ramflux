@@ -92,6 +92,29 @@ class DemoNodeTests(unittest.TestCase):
         with self.env_file.open("a") as output:
             output.write("DEMO_PREBUILT_IMAGES=1\n")
 
+    def enable_turn(self):
+        prepared = self.root / "turn"
+        result = subprocess.run([
+            sys.executable, str(SCRIPT.parent.parent / "turn/prepare.py"),
+            "--output-dir", str(prepared), "--public-host", "turn.example.org",
+            "--realm", "turn.example.org", "--external-ip", "8.8.4.4",
+        ], capture_output=True, text=True, check=False, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        config = (prepared / "turnserver.conf").read_text()
+        self.assertNotIn("denied-peer-ip=::\n", config)
+        for denied in ("::1", "192.168.0.0-192.168.255.255", "100.64.0.0-100.127.255.255",
+                       "fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+                       "fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff"):
+            self.assertIn("denied-peer-ip=" + denied + "\n", config)
+        tls = self.root / "turn-tls"
+        tls.mkdir()
+        for name in ("fullchain.pem", "privkey.pem"):
+            (tls / name).write_text("test-only certificate fixture\n")
+        with self.env_file.open("a") as output:
+            output.write("RAMFLUX_DEMO_TURN_ENABLED=1\n" + (prepared / "public.env").read_text()
+                         + f"RAMFLUX_TURN_CERT_DIR={shlex.quote(str(tls))}\n")
+        return prepared, tls
+
     def pairing_override(self, enabled, with_record=True, static_ip="10.89.1.110",
                          origin="https://demo.example.org", success=None):
         with self.env_file.open("a") as output:
@@ -110,6 +133,190 @@ class DemoNodeTests(unittest.TestCase):
         if success is None:
             success = with_record or not enabled
         return self.run_script("up", success=success)
+
+    def enable_external_username(self):
+        import base64
+        # Use the already provisioned node's public CA as the rehearsal centre root.
+        ca = self.root / "directory-ca.pem"
+        ca.write_bytes((self.state / "certs/ca.pem").read_bytes())
+        record = self.root / "username-node-record.json"
+        record.write_text('{"signed-record":"fixture"}\n')
+        with self.env_file.open("a") as output:
+            output.write(f"RAMFLUX_CUSTODY_NODE_RECORD_FILE={record}\n"
+                         "RAMFLUX_CUSTODY_NODE_PUBLIC_KEY=test-custody-public\n"
+                         "RAMFLUX_CUSTODY_PROXY_SIGNING_SEED=test-proxy-seed\n"
+                         "DEMO_USERNAME_EXTERNAL_CENTER=1\n"
+                         "DEMO_USERNAME_CENTER_URL=https://directory.example.org:59484\n"
+                         "DEMO_USERNAME_CENTER_ID=directory.example.org\n"
+                         "DEMO_USERNAME_CENTER_PUBLIC_KEY=" + base64.urlsafe_b64encode(bytes(range(32))).decode().rstrip("=") + "\n"
+                         "DEMO_USERNAME_CENTER_TLS_SERVER_NAME=directory.example.org\n"
+                         "DEMO_USERNAME_TRUST_GENERATION=1\n"
+                         f"DEMO_USERNAME_CENTER_CA_FILE={ca}\n")
+        return ca
+
+    def test_external_username_enable_upgrade_rollback_recover_and_down(self):
+        self.enable_prebuilt_images()
+        self.run_script("up")
+        ca = self.enable_external_username()
+        self.run_script("up")
+        external = json.loads((self.state / "demo-override.json").read_text())
+        self.assertFalse(any(name.startswith("ramflux-username-") for name in external["services"]))
+        self.assertIn("username-home", external["volumes"])
+        self.assertEqual(external["services"]["ramflux-federation"]["environment"]["RAMFLUX_USERNAME_ROLE"], "home")
+        original_ca = (self.state / "username-center-ca.pem").read_bytes()
+        self.assertEqual(original_ca, ca.read_bytes())
+        self.run_script("status")
+        with self.env_file.open("a") as output:
+            output.write("DEMO_VERSION=demo-v2\n")
+        self.run_script("upgrade")
+        self.assertEqual((self.state / "username-center-ca.pem").read_bytes(), original_ca)
+        ca.unlink()
+        self.run_script("rollback")
+        self.assertEqual((self.state / "username-center-ca.pem").read_bytes(), original_ca)
+        ca.write_bytes(original_ca)
+        self.control.write_text(json.dumps({"fail_up_versions": ["demo-v2"]}))
+        self.run_script("upgrade", success=False)
+        ca.unlink()
+        self.control.write_text("{}")
+        self.run_script("recover")
+        with self.env_file.open("a") as output:
+            output.write("DEMO_VERSION=demo-test\n")
+        self.run_script("status")
+        self.run_script("down")
+        self.assertEqual((self.state / "username-center-ca.pem").read_bytes(), original_ca)
+
+    def enable_centre_edge(self):
+        import base64
+        key = base64.urlsafe_b64encode(bytes(range(32))).decode().rstrip("=")
+        bundle = {"kind": "rfc-centre-pin-1", "centre_id": "centre.example.org",
+                  "edge": {"host": "127.0.0.1", "port": 59999, "transport": "quic",
+                           "alpn": ["rfc-node-1", "rfc-push-1", "rfc-dir-1"],
+                           "ca_pem": (self.state / "certs/ca.pem").read_text()},
+                  "push_keyset_verify": [{"key_id": "push-1", "public_key": key}],
+                  "directory_verify": [{"key_id": "dir-1", "public_key": key}]}
+        path = self.root / "centre-pin.json"
+        path.write_text(json.dumps(bundle))
+        with self.env_file.open("a") as output:
+            output.write(f"DEMO_CENTRE_EDGE=1\nDEMO_CENTRE_PIN_BUNDLE={path}\n"
+                         "DEMO_CENTRE_REGION=US\nDEMO_CENTRE_SUBDIVISION=US-CA\n")
+        return path, bundle
+
+    def assert_centre_sections(self):
+        values = {}
+        for service in ("gateway", "router", "notify", "federation", "relay", "signaling", "retention"):
+            config = tomllib.loads((self.state / "config" / (service + ".toml")).read_text())
+            values[service] = {key: config[key] for key in ("node_report", "push_central", "node_directory")
+                               if key in config}
+            expected = {"node_report", "push_central", "node_directory"} if service == "federation" else (
+                {"push_central"} if service in ("gateway", "notify", "router") else set())
+            self.assertEqual(set(values[service]), expected, service)
+        report = values["federation"]["node_report"]
+        self.assertEqual(report["centre"]["addr"], "127.0.0.1:59999")
+        self.assertEqual(report["key_gen"], 1)
+        self.assertEqual(report["region"], {"country": "US", "subdivision": "US-CA"})
+        for service in ("gateway", "router", "notify"):
+            self.assertEqual(values[service]["push_central"], values["federation"]["push_central"])
+        return values
+
+    def test_centre_edge_combines_with_external_username_turn_and_survives_maintenance(self):
+        self.enable_prebuilt_images()
+        self.enable_turn()
+        self.run_script("up")
+        self.enable_external_username()
+        pin, _ = self.enable_centre_edge()
+        self.run_script("up")
+        expected = self.assert_centre_sections()
+        override = json.loads((self.state / "demo-override.json").read_text())
+        self.assertIn("ramflux-turn", override["services"])
+        self.assertIn("username-home", override["volumes"])
+        self.assertIn("./centre-edge-ca.pem:/etc/ramflux/centre-edge-ca.pem:ro",
+                      override["services"]["ramflux-federation"]["volumes"])
+        revisions = {name: value["labels"].get("org.ramflux.demo.centre-edge")
+                     for name, value in override["services"].items()}
+        for name in ("federation", "gateway", "notify", "router"):
+            self.assertRegex(revisions["ramflux-" + name], r"^[0-9a-f]{64}$")
+        self.assertEqual(len({revisions["ramflux-" + name]
+                              for name in ("federation", "gateway", "notify", "router")}), 1)
+        for name in ("relay", "signaling", "retention", "turn"):
+            self.assertIsNone(revisions["ramflux-" + name])
+        snapshot = self.current_snapshot()
+        for name in ("centre-pin.json", "centre-edge.json", "centre-edge-ca.pem"):
+            self.assertIn(name, json.loads((snapshot / "manifest.json").read_text())["files"])
+        self.run_script("status")
+        with self.env_file.open("a") as output:
+            output.write("DEMO_VERSION=demo-v2\n")
+        self.run_script("upgrade")
+        pin_bytes = pin.read_bytes()
+        pin.unlink()
+        self.run_script("rollback")
+        self.assertEqual(self.assert_centre_sections(), expected)
+        pin.write_bytes(pin_bytes)
+        self.control.write_text(json.dumps({"fail_up_versions": ["demo-v2"]}))
+        self.run_script("upgrade", success=False)
+        pin.unlink()
+        self.control.write_text("{}")
+        self.run_script("recover")
+        with self.env_file.open("a") as output:
+            output.write("DEMO_VERSION=demo-test\n")
+        self.assertEqual(self.assert_centre_sections(), expected)
+        self.run_script("status")
+        self.run_script("down")
+
+    def test_centre_edge_invalid_bundles_refuse_before_start_and_never_echo_input(self):
+        self.enable_prebuilt_images()
+        self.run_script("up")
+        pin, valid = self.enable_centre_edge()
+        for label, change in (
+            ("kind", lambda value: value.update(kind="planted-private-value")),
+            ("three keys", lambda value: value.update(directory_verify=value["directory_verify"] * 3)),
+            ("CA", lambda value: value["edge"].update(ca_pem="planted-private-value")),
+            ("port", lambda value: value["edge"].update(port=True)),
+            ("key", lambda value: value["directory_verify"][0].update(public_key="a" * 42 + "B")),
+            ("unknown", lambda value: value.update(unknown="planted-private-value")),
+        ):
+            with self.subTest(label=label):
+                value = json.loads(json.dumps(valid))
+                change(value)
+                pin.write_text(json.dumps(value))
+                before = self.commands()
+                result = self.run_script("up", success=False)
+                self.assertIn("DEMO_CENTRE_EDGE:", result.stderr)
+                self.assertNotIn("planted-private-value", result.stdout + result.stderr)
+                self.assertEqual(self.commands(), before)
+                self.assertFalse((self.state / "transaction.pending").exists())
+        pin.write_text(json.dumps(valid))
+        self.run_script("up")
+        valid["centre_id"] = "other.example.org"
+        pin.write_text(json.dumps(valid))
+        self.assertIn("pins changed", self.run_script("up", success=False).stderr)
+        with self.env_file.open("a") as output:
+            output.write("DEMO_CENTRE_EDGE=0\nDEMO_CENTRE_PIN_BUNDLE=\n"
+                         "DEMO_CENTRE_REGION=\nDEMO_CENTRE_SUBDIVISION=\n")
+        self.assertIn("demo settings changed", self.run_script("up", success=False).stderr)
+
+    def test_external_username_refuses_missing_ca_and_self_hosted_switch_before_changes(self):
+        self.enable_prebuilt_images()
+        self.run_script("up")
+        ca = self.enable_external_username()
+        original = (self.state / "owner.json").read_bytes()
+        ca.unlink()
+        self.assertIn("DEMO_USERNAME_CENTER_CA_FILE", self.run_script("up", success=False).stderr)
+        self.assertEqual((self.state / "owner.json").read_bytes(), original)
+        ca.write_bytes((self.state / "certs/ca.pem").read_bytes())
+        with self.env_file.open("a") as output:
+            output.write("DEMO_USERNAME_DIRECTORY=1\n")
+        self.assertIn("mutually exclusive", self.run_script("up", success=False).stderr)
+        self.assertEqual((self.state / "owner.json").read_bytes(), original)
+        # Frozen self-hosted ownership refuses a form switch, leaving all state untouched.
+        owner = json.loads(original)
+        owner["settings"].update(DEMO_USERNAME_DIRECTORY="1", DEMO_USERNAME_CENTER_PORT="59484",
+                                 DEMO_USERNAME_HOME_PORT="59485")
+        (self.state / "owner.json").write_text(json.dumps(owner))
+        with self.env_file.open("a") as output:
+            output.write("DEMO_USERNAME_DIRECTORY=0\n")
+        self.assertIn("demo settings changed", self.run_script("up", success=False).stderr)
+        self.assertEqual(json.loads((self.state / "owner.json").read_text()), owner)
+        self.assertFalse((self.state / "transaction.pending").exists())
 
     def test_pairing_is_off_by_default_in_generated_override(self):
         self.pairing_override(False)
@@ -145,7 +352,10 @@ class DemoNodeTests(unittest.TestCase):
         override = json.loads((self.state / "demo-override.json").read_text())
         services = override["services"]
         federation = services["ramflux-federation"]
-        self.assertEqual(federation["environment"]["RAMFLUX_FEDERATION_TRUSTED_PROXIES"], "10.89.1.110")
+        # Rootful docker (the base fixture) publishes through the bridge, so the trusted peer is the
+        # gateway; rootless podman (PodmanComposeDemoNodeTests) keeps the container's own address.
+        trusted = "10.89.1.1" if self.PROVIDER == "docker" else "10.89.1.110"
+        self.assertEqual(federation["environment"]["RAMFLUX_FEDERATION_TRUSTED_PROXIES"], trusted)
         self.assertEqual(federation["networks"], {"default": {"ipv4_address": "10.89.1.110"}})
         self.assertEqual(override["networks"]["default"]["ipam"], {"config": [{"subnet": "10.89.1.0/24", "ip_range": "10.89.1.128/25"}]})
         self.assertEqual(federation["environment"]["RAMFLUX_FEDERATION_PUBLIC_ORIGIN"],
@@ -523,7 +733,7 @@ class DemoNodeTests(unittest.TestCase):
         return self.state / "version-snapshots" / owner["current_snapshot"]
 
     def managed_state(self):
-        names = ("compose.yml", "compose.voice.yml", "compose.admin.yml", "compose.router-admin.yml", "runtime.env",
+        names = ("compose.yml", "compose.voice.yml", "compose.admin.yml", "compose.router-admin.yml", "compose.turn.yml", "runtime.env",
                  "owner.json", "owner.token", "demo-override.json", "deploy-tree.version",
                  "identity.env", ".env")
         names += tuple(f"config/{service}.toml" for service in (
@@ -1170,7 +1380,7 @@ class DemoNodeTests(unittest.TestCase):
             )
         # A valid signature over the wrong capabilities must not commit, and
         # recovery must judge the restored snapshot rather than this env file.
-        self.control.write_text(json.dumps({"public_client_capabilities": ["prekey"]}))
+        self.control.write_text(json.dumps({"public_client_capabilities": ["key_package"]}))
         failed = self.run_script("upgrade", success=False)
         self.assertIn(
             "discovery capabilities do not match the applied deployment",
@@ -1583,17 +1793,22 @@ class DemoNodeTests(unittest.TestCase):
         port = self.available_tcp_port()
         with self.env_file.open("a") as output:
             output.write(f"RAMFLUX_ROUTER_ADMIN_ENABLED={int(enabled)}\nRAMFLUX_ROUTER_ADMIN_PORT={port}\n")
+        if enabled:
+            self.enable_turn()
         self.run_script("up")
         original = self.managed_state()
         runtime = (self.state / "runtime.env").read_text()
         self.assertEqual(f"RAMFLUX_ROUTER_ADMIN_PORT={port}" in runtime, enabled)
         self.assertEqual(str(self.state / "compose.router-admin.yml") in self.compose_commands()[-1], enabled)
+        self.assertEqual(str(self.state / "compose.turn.yml") in self.compose_commands()[-1], enabled)
+        self.assertEqual((self.current_snapshot() / "compose.turn.yml").is_file(), enabled)
         with self.env_file.open("a") as output:
             output.write("DEMO_VERSION=router-v2\n")
         self.run_script("upgrade")
         self.run_script("rollback")
         self.assertEqual(self.managed_state(), original)
         self.assertEqual(str(self.state / "compose.router-admin.yml") in self.compose_commands()[-1], enabled)
+        self.assertEqual(str(self.state / "compose.turn.yml") in self.compose_commands()[-1], enabled)
         # Exercise last-good recovery independently of the successful rollback.
         with self.env_file.open("a") as output:
             output.write("DEMO_VERSION=router-v3\n")
@@ -1605,6 +1820,15 @@ class DemoNodeTests(unittest.TestCase):
         self.assertEqual(self.managed_state(), original)
         self.assertEqual(str(self.state / "compose.router-admin.yml") in self.compose_commands()[-1], enabled)
         self.assertFalse((self.state / "transaction.pending").exists())
+        with self.env_file.open("a") as output:
+            output.write("DEMO_VERSION=demo-test\n")
+        status = self.run_script("status")
+        self.assertEqual("ramflux-turn: running" in status.stdout, enabled)
+        # Maintenance uses the applied TURN selection even if the env opt-in was cleared.
+        with self.env_file.open("a") as output:
+            output.write("RAMFLUX_DEMO_TURN_ENABLED=0\n")
+        self.run_script("down")
+        self.assertEqual(str(self.state / "compose.turn.yml") in self.compose_commands()[-1], enabled)
 
     def test_router_admin_enabled_snapshot_round_trip(self):
         self.router_admin_snapshot_round_trip(True)
@@ -1620,6 +1844,15 @@ class DemoNodeTests(unittest.TestCase):
         self.assertFalse((self.state / "runtime.env").exists())
 
     def test_preflight_and_up_share_all_compose_arguments(self):
+        prepared, tls = self.enable_turn()
+        for directory, missing in ((prepared, "RAMFLUX_TURN_CONFIG_DIR"), (tls, "RAMFLUX_TURN_CERT_DIR")):
+            hidden = directory.with_suffix(".hidden")
+            directory.rename(hidden)
+            refused = self.run_script("up", success=False)
+            self.assertIn(missing, refused.stderr)
+            self.assertFalse(self.state.exists())
+            self.assertEqual(self.commands(), [])
+            hidden.rename(directory)
         with self.env_file.open("a") as output:
             output.write("DEMO_ADMIN_LOOPBACK_PORT=59487\n")
         for prebuilt in (False, True):
@@ -1639,7 +1872,7 @@ class DemoNodeTests(unittest.TestCase):
                     config_arguments = config_arguments[:-2]
                 self.assertEqual(config_arguments, up["args"][:up_command])
                 self.assertEqual(up["args"][up_command:], ["up", "-d", "--no-build" if prebuilt else "--build"])
-                for overlay in ("compose.voice.yml", "compose.admin.yml", "demo-override.json"):
+                for overlay in ("compose.voice.yml", "compose.admin.yml", "compose.turn.yml", "demo-override.json"):
                     path = str(self.state / overlay)
                     self.assertIn(path, config["args"])
                     self.assertIn(path, up["args"])
@@ -1840,10 +2073,10 @@ class DemoNodeTests(unittest.TestCase):
             "gateway_server_name": "ramflux-gateway",
             "relay_quic_addr": "demo.example.org:59447",
             "relay_server_name": "ramflux-relay",
-            "prekey_http_url": "http://demo.example.org:59482",
+            "key_package_http_url": "http://demo.example.org:59482",
             "signaling_turn_addr": "demo.example.org:59478",
             "protocol_versions": ["v1"],
-            "client_capabilities": ["prekey"],
+            "client_capabilities": ["key_package"],
             "version": "0.2.0 (abcdef123456)",
             "updated_at": 1,
             "expires_at": 9999999999,

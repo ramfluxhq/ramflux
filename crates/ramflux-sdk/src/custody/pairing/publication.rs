@@ -210,8 +210,11 @@ fn prepare_submission(
         let lock = super::activate::authority_lock(root, &write.account_id)?;
         let (built, _lease) = prepare_candidate_leased(db, root, vault, write, &lock)?;
         let mut head = journal(db, |db| db.pairing_head()?.ok_or(SdkError::PairingField("state")))?;
-        if head.operation_id != built.operation_id || head.candidate_hash != built.candidate_hash {
-            return Err(SdkError::PairingCode("HeadChanged"));
+        if head.operation_id != built.operation_id {
+            return Err(head_changed("prepare_journal_operation"));
+        }
+        if head.candidate_hash != built.candidate_hash {
+            return Err(head_changed("prepare_journal_candidate"));
         }
         if head.state == "prepared" {
             validate_head_advance("prepared", "submitted", &write.publisher_ref, &write.local_ref)?;
@@ -240,6 +243,20 @@ pub(crate) fn discard_prepared_layer(
         Err(poisoned) => poisoned.into_inner(),
     };
     let _lock = super::activate::authority_lock(root, account_id)?;
+    if let Some(head) = db.pairing_head()?
+        && head.kind == "layer_update"
+        && head.state == "prepared"
+        && head.operation_id == operation_id
+        && head.candidate_hash == candidate_hash
+    {
+        let candidate = decode_candidate(&head.candidate)?;
+        let (range, revision) = decode_epoch(candidate.record.body.device_set_epoch)?;
+        let _reserved = db.reserve_custody_revision(
+            &object_hash(&candidate.record.body.master_certificate)?,
+            range,
+            revision,
+        )?;
+    }
     Ok(db.discard_prepared_layer_head(operation_id, candidate_hash)?)
 }
 
@@ -256,15 +273,26 @@ pub(crate) fn acknowledge_ceremony_in(
     let verified = ramflux_crypto::custody::verify_publication(authority, now)?;
     let hash = object_hash(verified.envelope())?;
     let mut head = db.pairing_head()?.ok_or(SdkError::PairingField("state"))?;
-    if head.operation_id != write.operation_id
-        || head.kind != kind_label(write.kind)
-        || !matches!(head.state.as_str(), "submitted" | "acknowledged")
-        || head.candidate_hash != hash
-        || canonical_json_bytes(&authority.publication)? != head.candidate
-        || decode_ref(&head.publisher_ref)? != write.local_ref
-        || write.publisher_ref != write.local_ref
-    {
-        return Err(SdkError::PairingCode("HeadChanged"));
+    if head.operation_id != write.operation_id {
+        return Err(head_changed("acknowledge_operation"));
+    }
+    if head.kind != kind_label(write.kind) {
+        return Err(head_changed("acknowledge_kind"));
+    }
+    if !matches!(head.state.as_str(), "submitted" | "acknowledged") {
+        return Err(head_changed("acknowledge_state"));
+    }
+    if head.candidate_hash != hash {
+        return Err(head_changed("acknowledge_record"));
+    }
+    if canonical_json_bytes(&authority.publication)? != head.candidate {
+        return Err(head_changed("acknowledge_publication"));
+    }
+    if decode_ref(&head.publisher_ref)? != write.local_ref {
+        return Err(head_changed("acknowledge_stored_publisher"));
+    }
+    if write.publisher_ref != write.local_ref {
+        return Err(head_changed("acknowledge_requested_publisher"));
     }
     validate_head_advance(&head.state, "acknowledged", &write.publisher_ref, &write.local_ref)?;
     head.state = "acknowledged".into();
@@ -291,6 +319,9 @@ fn prepare_candidate_leased(
 ) -> Result<(HeadRow, Option<crate::custody::PrimarySigningLease>), SdkError> {
     let lease: Option<crate::custody::PrimarySigningLease>;
     let head = {
+        if journal(db, |db| Ok(db.authority_refresh_pending()?))? {
+            return Err(SdkError::PairingCode("PublicationPending"));
+        }
         refuse_foreign_head(db, &write.operation_id)?;
         if let Some(head) = journal(db, |db| Ok(db.pairing_head()?))? {
             if head.kind != kind_label(write.kind) {
@@ -308,15 +339,20 @@ fn prepare_candidate_leased(
                 return Err(SdkError::PairingField("revoked_ref"));
             }
             let primary = require_primary(&account, vault, &write.publisher_ref, &write.local_ref)?;
+            let (range, accepted) = decode_epoch(account.record().body.device_set_epoch)?;
+            let master = object_hash(&account.record().body.master_certificate)?;
+            let revision =
+                journal(db, |db| Ok(db.reserve_custody_revision(&master, range, accepted)?))?;
             let record = match write.kind {
-                HeadKind::Enroll => primary.enroll_device(
+                HeadKind::Enroll => primary.enroll_device_at_revision(
                     account.verified(),
                     write.certificate.clone().ok_or(SdkError::PairingField("certificate"))?,
                     write.message_layer.clone().ok_or(SdkError::PairingField("message_layer"))?,
                     write.now,
+                    revision,
                 )?,
                 HeadKind::Profile => {
-                    let mut body = next_body(account.verified(), write.now)?;
+                    let mut body = next_body(account.verified(), write.now, revision)?;
                     body.profile.display_name.clone_from(
                         write
                             .display_name
@@ -325,10 +361,11 @@ fn prepare_candidate_leased(
                     );
                     primary.sign_record(body)?
                 }
-                HeadKind::Revoke => primary.revoke_device(
+                HeadKind::Revoke => primary.revoke_device_at_revision(
                     account.verified(),
                     write.revoked_id.as_deref().ok_or(SdkError::PairingField("revoked_ref"))?,
                     write.now,
+                    revision,
                 )?,
                 HeadKind::SecondaryLayer => {
                     let declaration = write
@@ -339,11 +376,12 @@ fn prepare_candidate_leased(
                         .recipient_ref
                         .as_ref()
                         .ok_or(SdkError::PairingField("recipient_ref"))?;
-                    primary.endorse_device_layer(
+                    primary.endorse_device_layer_at_revision(
                         account.verified(),
                         &target.device_id,
                         declaration,
                         write.now,
+                        revision,
                     )?
                 }
                 HeadKind::Layer(validity) => {
@@ -356,11 +394,12 @@ fn prepare_candidate_leased(
                         account.credentials(vault, &write.local_ref.device_id, write.now)?;
                     account
                         .candidate_message_layer_publication_leased(
-                            root, &primary, &branch, validity,
+                            root, &primary, &branch, validity, revision,
                         )?
                         .record
                 }
             };
+            crate::custody::remember_issued_layers(root, &write.account_id, &record)?;
             let head = prepared_head_row(&account, write, &record)?;
             journal(db, |db| {
                 db.commit_pairing_head(&head)?;
@@ -395,10 +434,11 @@ fn require_resume_primary(
     }
     let account = load_data_account(root, &write.account_id, write.now)?;
     let current_hash = object_hash(account.record())?;
-    if account.authority_blocked()
-        || (current_hash != head.base_record_hash && current_hash != head.candidate_hash)
-    {
-        return Err(SdkError::PairingCode("HeadChanged"));
+    if account.authority_blocked() {
+        return Err(head_changed("prepare_resume_authority_fenced"));
+    }
+    if current_hash != head.base_record_hash && current_hash != head.candidate_hash {
+        return Err(head_changed("prepare_resume_record"));
     }
     if account.local_device_id()? != publisher.device_id
         || account.record().body.master_certificate.body.primary_device_ref != publisher
@@ -438,7 +478,7 @@ fn submit_and_ack(
             // No authority file lock (and no SQLite transaction) spans this call.
             let published = persist.persist_head(&publication, write.now)?;
             if published != head.candidate_hash {
-                return Err(SdkError::PairingCode("HeadChanged"));
+                return Err(head_changed("submit_sync_returned_record"));
             }
             let _lock = super::activate::authority_lock(root, &write.account_id)?;
             validate_head_advance("submitted", "acknowledged", &stored, &write.local_ref)?;
@@ -586,6 +626,12 @@ fn with_pending_head_fence<T>(
 
 fn refuse_foreign_head(db: &impl Journal, operation_id: &str) -> Result<(), SdkError> {
     journal(db, |db| {
+        if journal(db, |db| {
+            Ok(db.pairing_head()?.is_none()
+                && super::refresh_owner::operation_retired(db, operation_id)?)
+        })? {
+            return Err(head_changed("prepare_retired_operation"));
+        }
         let pending = db.pairing_head()?.map(|head| head.operation_id);
         if pending_head_fence_blocks(pending.as_deref(), operation_id) {
             Err(SdkError::PairingCode("Busy"))
@@ -593,6 +639,15 @@ fn refuse_foreign_head(db: &impl Journal, operation_id: &str) -> Result<(), SdkE
             Ok(())
         }
     })
+}
+
+pub(crate) fn head_changed(reason: &'static str) -> SdkError {
+    tracing::debug!(
+        stage = "pairing_approval_publication",
+        reason,
+        "pairing publication head changed"
+    );
+    SdkError::PairingCode("HeadChanged")
 }
 
 fn account_gate(account_id: &str) -> Arc<Mutex<()>> {
@@ -631,14 +686,13 @@ fn journal<T>(
     db.apply(body)
 }
 
-fn next_body(current: &VerifiedRecord, now: u64) -> Result<DeviceSet, SdkError> {
+fn next_body(current: &VerifiedRecord, now: u64, reserved: u64) -> Result<DeviceSet, SdkError> {
     let mut body = current.envelope().body.clone();
     let (range, revision) = decode_epoch(body.device_set_epoch)?;
-    if now < body.issued_at {
+    if now < body.issued_at || reserved <= revision {
         return Err(SdkError::PairingField("issued_at"));
     }
-    body.device_set_epoch =
-        encode_epoch(range, revision.checked_add(1).ok_or(SdkError::PairingField("epoch"))?)?;
+    body.device_set_epoch = encode_epoch(range, reserved)?;
     body.previous_record_hash = Some(object_hash(current.envelope())?);
     body.issued_at = now;
     Ok(body)

@@ -229,6 +229,8 @@ impl super::RouterCore {
                 custody: None,
                 agent_lifecycle,
                 hosted_agents,
+                send_cost: None,
+                reach: None,
             }));
         }
         if let Some(native) = self.custody_manifest(anchor, now, store)? {
@@ -248,6 +250,8 @@ impl super::RouterCore {
                 custody: Some(Box::new(native)),
                 agent_lifecycle,
                 hosted_agents,
+                send_cost: None,
+                reach: None,
             }));
         }
         let native = self

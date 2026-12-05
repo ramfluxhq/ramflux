@@ -125,7 +125,6 @@ impl NativeCallAccount {
         };
         let prepared = source.prepare_authored_content(
             &mut message,
-            None,
             &g::Content { value: Some(g::content::Value::Message(content.clone())) },
         )?;
         let sealed = source.seal_generated_routed_prepared(
@@ -139,6 +138,7 @@ impl NativeCallAccount {
             },
         )?;
         let envelope = crate::dm::gateway_generated_envelope_from_sealed(
+            source,
             &crate::SealingConfig::from_live_session(source_config)?,
             &mut message,
             sealed,
@@ -171,6 +171,9 @@ impl NativeCallAccount {
         content: &g::Message,
     ) -> Result<(String, String), SdkError> {
         self.client.persist_observed_identity_directory_now(&manifest)?;
+        // This no-network consumer fixture starts with an established native conversation.
+        // Cold group establishment is exercised by the ordinary account/session tests.
+        crate::client::mls_test_fixture::install_dm(&self.client, target_client)?;
         let reference = target_client.owned_device_identity()?;
         let mut message = GatewayDirectMessage {
             conversation_id: self.client.generated_direct_conversation_id(&reference)?,
@@ -187,7 +190,6 @@ impl NativeCallAccount {
         };
         let prepared = self.client.prepare_authored_content(
             &mut message,
-            None,
             &g::Content { value: Some(g::content::Value::Message(content.clone())) },
         )?;
         let sealed = self.client.seal_generated_routed_prepared(
@@ -201,6 +203,7 @@ impl NativeCallAccount {
             },
         )?;
         let envelope = crate::dm::gateway_generated_envelope_from_sealed(
+            &self.client,
             &crate::SealingConfig::from_live_session(&self.config)?,
             &mut message,
             sealed,
@@ -291,11 +294,11 @@ impl NativeMessageBus {
             let account = request.account_id.as_deref().ok_or(SdkError::AccountDbNotUnlocked)?;
             crate::bus::readers::read_account(&self.state, account, &request)?
         } else {
-            crate::bus::daemon::dispatch_local_bus_request(
+            Box::pin(crate::bus::daemon::dispatch_local_bus_request(
                 &request,
                 &mut self.state,
                 &mut self.connection,
-            )
+            ))
             .await?
             .response_body
         };

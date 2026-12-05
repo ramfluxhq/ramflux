@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Span Brain
 
 //! Conversation intent resolves authenticated routes before using the ordinary SDK send paths.
-use crate::attachment_send::send_journal;
+use crate::attachment_send::{send_journal, send_reconcile};
 use crate::prelude::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -19,9 +19,6 @@ struct Intent {
     media: Vec<ramflux_protocol::message::MediaRef>,
     #[serde(default)]
     prepares: Vec<PrepareId>,
-    /// Names the group when its conversation record has not been captured yet.
-    #[serde(default)]
-    group_id: Option<String>,
 }
 #[derive(Deserialize)]
 struct PrepareId {
@@ -80,11 +77,11 @@ async fn send_content(
     }
     let ids: Vec<String> = intent.prepares.iter().map(|item| item.prepare_id.clone()).collect();
     record_phase(&account.client, operation, send_journal::SendPhase::Preparing)?;
-    if take_paused(&account.client, operation)? {
-        // A drain paused this upload before a restart: it stays paused until the owner resumes.
-        for prepare in &ids {
-            crate::attachment_send::transfer::set_paused(account_id, prepare, true)?;
-        }
+    // A lock or suspend hold is released on the next admission of this operation. A user pause
+    // is not: the worker stays released until `attachment.transfer.resume`.
+    let _ = take_paused(&account.client, operation)?;
+    if user_pause_blocks(&account.client, account_id, &ids)? {
+        return Err(super::super::account_runtime::attachment_sends::shutdown_draining());
     }
     let outcome = super::attachment_prepare::publish_prepares(
         account,
@@ -112,13 +109,23 @@ async fn send_content(
     }
 }
 
+fn held_delivery(message_id: &str, conversation_id: &str, reason: &str) -> LocalBusDispatchResult {
+    local_bus_ok(json!({
+        "message_id": Value::Null,
+        "client_message_id": message_id,
+        "conversation_id": conversation_id,
+        "delivery_state": "pending",
+        "reason": reason,
+        "deliveries": []
+    }))
+}
+
 pub(in crate::bus) async fn send_account(
     request: &LocalBusFrame,
     account: &mut LocalBusAccountState,
 ) -> Result<LocalBusDispatchResult, SdkError> {
-    let mut intent: Intent = serde_json::from_value(request.body.clone())?;
+    let intent: Intent = serde_json::from_value(request.body.clone())?;
     admit_prepares(&intent)?;
-    canonicalize_group_conversation(account, &mut intent)?;
     let account_id = request_account_id(request)?;
     let operation = request
         .operation_id
@@ -127,28 +134,55 @@ pub(in crate::bus) async fn send_account(
         .ok_or_else(|| {
             invalid("conversation.send requires operation_id", "operation_id_required")
         })?;
-    let message_id = ramflux_crypto::blake3_256_base64url(
-        "ramflux.conversation.send.v1",
-        &ramflux_protocol::canonical_json_bytes(&(account_id, operation))?,
-    );
-    let thread = match account
-        .client
-        .account_db()?
-        .client_record("conversation", &intent.conversation_id)?
-    {
-        Some(thread) => thread,
-        None => group_thread(account, &intent)?,
+    replay_identity_refusal(account.client.account_db()?, operation, &request.body)?;
+    let message_id = send_reconcile::client_message_id(account_id, operation)?;
+    let Some(thread) =
+        account.client.account_db()?.client_record("conversation", &intent.conversation_id)?
+    else {
+        return Err(invalid("conversation absent", "conversation_absent"));
     };
-    let local = account.client.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?;
-    let principal = local.principal_id.clone();
-    let sender = local.device_id.clone();
+    let principal = account.client.direct_local_principal()?;
+    let sender = account.client.owned_device_identity()?.device_id().to_owned();
+    if account.client.account_db()?.message_is_deleted(&message_id)? {
+        return Err(crate::bindings::AdapterError::new(
+            crate::bindings::GeneratedErrorCode::TargetDeleted,
+            "pending conversation send was deleted",
+        )
+        .into());
+    }
     reserve_intent(&account.client, operation, &request.body)?;
+    if let Some(response) = send_reconcile::replay(&account.client, operation)? {
+        return Ok(local_bus_ok(response));
+    }
+    match super::conversation_security::prepare_dm(
+        account,
+        &intent.conversation_id,
+        &thread,
+        &principal,
+        operation,
+    )
+    .await?
+    {
+        super::conversation_security::PreparedSend::Ready => {}
+        super::conversation_security::PreparedSend::Held { reason } => {
+            super::conversation_pending::queue(
+                &account.client,
+                request,
+                &message_id,
+                &intent.conversation_id,
+            )?;
+            return Ok(held_delivery(&message_id, &intent.conversation_id, reason));
+        }
+    }
     let sending = Sending {
         operation,
         message_id: &message_id,
         thread: &thread,
         principal: &principal,
         account_id,
+    };
+    let Some(targets) = prepared_targets(account, request, &intent, &sending).await? else {
+        return Ok(held_delivery(&message_id, &intent.conversation_id, "awaiting_device_add"));
     };
     let content = send_content(account, &intent, &sending).await?;
     if !intent.prepares.is_empty() {
@@ -159,6 +193,7 @@ pub(in crate::bus) async fn send_account(
     if !intent.prepares.is_empty() {
         record_phase(&account.client, operation, send_journal::SendPhase::Delivering)?;
     }
+    let _send_guard = send_reconcile::enter(&mut account.client, operation, &message_id);
     let sent = Box::pin(deliver(
         account,
         &intent,
@@ -166,18 +201,30 @@ pub(in crate::bus) async fn send_account(
             message: &message_id,
             principal: &principal,
             sender: &sender,
-            thread: &thread,
+            targets: &targets,
             content: &content,
         },
     ))
     .await;
     account.client.attachment_binding = None;
+    account.client.conversation_send = None;
     let deliveries = sent?;
+    finish_delivery(&account.client, &intent, &sending, &deliveries)
+}
+
+fn finish_delivery(
+    client: &RamfluxClient,
+    intent: &Intent,
+    sending: &Sending<'_>,
+    deliveries: &[Value],
+) -> Result<LocalBusDispatchResult, SdkError> {
+    let (operation, message_id, account_id) =
+        (sending.operation, sending.message_id, sending.account_id);
     let submitted =
         deliveries.iter().all(|delivery| delivery.get("state") == Some(&json!("submitted")));
-    if submitted {
-        complete_intent(&account.client, operation)?;
-    }
+    let pending =
+        deliveries.iter().any(|delivery| delivery.get("state") == Some(&json!("pending")));
+    let failed = deliveries.iter().any(|delivery| delivery.get("state") == Some(&json!("failed")));
     let event_id =
         deliveries.iter().find_map(|delivery| delivery.get("message_id").and_then(Value::as_str));
     if deliveries
@@ -187,14 +234,34 @@ pub(in crate::bus) async fn send_account(
     {
         return Err(SdkError::ReplayMismatch);
     }
-    if submitted && !intent.prepares.is_empty() {
-        // The actual message id exists only now; every record the importer reads is keyed by it.
-        let ids: Vec<String> = intent.prepares.iter().map(|item| item.prepare_id.clone()).collect();
-        let actual = event_id.ok_or(SdkError::ReplayMismatch)?;
-        super::attachment_prepare::note_admitted(&account.client, account_id, &ids, actual)?;
-    }
+    client.account_db()?.write_transaction(|| {
+        if submitted {
+            complete_intent(client, operation)?;
+            super::conversation_pending::complete(client, operation, &intent.conversation_id)?;
+        } else {
+            super::conversation_pending::bind_delivery(
+                client,
+                operation,
+                &intent.conversation_id,
+                event_id,
+            )?;
+        }
+        if submitted && !intent.prepares.is_empty() {
+            // The allocated identity owns both imports and private retry material.
+            let ids: Vec<String> =
+                intent.prepares.iter().map(|item| item.prepare_id.clone()).collect();
+            let actual = event_id.ok_or(SdkError::ReplayMismatch)?;
+            super::attachment_prepare::note_admitted(client, account_id, &ids, actual)?;
+        }
+        Ok::<_, SdkError>(())
+    })?;
     let mut body = json!({"message_id":event_id,"client_message_id":message_id,"conversation_id":intent.conversation_id,
-        "delivery_state":if submitted {"submitted"} else {"failed"},"deliveries":deliveries});
+        "delivery_state":if submitted {"submitted"} else if pending && !failed {"pending"} else {"failed"},"deliveries":deliveries});
+    if pending {
+        body.as_object_mut()
+            .ok_or(SdkError::ReplayMismatch)?
+            .insert("reason".into(), json!("awaiting_device_add"));
+    }
     if !intent.prepares.is_empty() {
         let mut progress = vec!["accepted", "reserved", "sealed", "uploaded", "granted"];
         if submitted {
@@ -202,50 +269,10 @@ pub(in crate::bus) async fn send_account(
         }
         body["progress"] = json!(progress);
     }
+    if !pending {
+        send_reconcile::complete(client, operation, &body)?;
+    }
     Ok(local_bus_ok(body))
-}
-
-fn canonicalize_group_conversation(
-    account: &LocalBusAccountState,
-    intent: &mut Intent,
-) -> Result<(), SdkError> {
-    let group = if let Some(group) = intent.group_id.clone() {
-        group
-    } else if account.client.born_v3_account.is_some()
-        && account.client.account_db()?.shared_group_state(&intent.conversation_id)?.is_some()
-    {
-        intent.conversation_id.clone()
-    } else {
-        return Ok(());
-    };
-    intent.conversation_id =
-        crate::bus::group_conversation::resolve(&account.client, &group, &intent.conversation_id)?;
-    if intent.group_id.is_none() {
-        intent.group_id = Some(group);
-    }
-    Ok(())
-}
-
-/// A group that exists but has not sent yet has no conversation record. It is created from the
-/// verified group, never from the caller's word alone.
-fn group_thread(account: &LocalBusAccountState, intent: &Intent) -> Result<Value, SdkError> {
-    let group = intent
-        .group_id
-        .as_deref()
-        .ok_or_else(|| invalid("conversation absent", "conversation_absent"))?;
-    if super::super::group_delivery::directory(&account.client, group)?.is_empty() {
-        return Err(invalid("group absent", "group_absent"));
-    }
-    let record = json!({
-        "title": null, "direct_route": null, "kind": "group",
-        "group_id": group, "participants": [],
-    });
-    account.client.account_db()?.persist_client_record(
-        "conversation",
-        &intent.conversation_id,
-        &record,
-    )?;
-    Ok(record)
 }
 
 fn admit_prepares(intent: &Intent) -> Result<(), SdkError> {
@@ -270,38 +297,7 @@ async fn deliver(
     intent: &Intent,
     send: &DirectSend<'_>,
 ) -> Result<Vec<Value>, SdkError> {
-    let DirectSend { message: message_id, sender, thread, content, .. } = *send;
-    if let Some(group) = thread.get("group_id").and_then(Value::as_str) {
-        send_group(account, intent, message_id, sender, group, content).await
-    } else {
-        Box::pin(send_direct(account, intent, send)).await
-    }
-}
-
-async fn send_group(
-    account: &mut LocalBusAccountState,
-    intent: &Intent,
-    message: &str,
-    sender: &str,
-    group: &str,
-    content: &ramflux_protocol::message::Content,
-) -> Result<Vec<Value>, SdkError> {
-    let request = LocalBusFrame::request(
-        "conversation-send-group",
-        None,
-        "group",
-        "group.send",
-        json!({"group_id":group,"conversation_id":intent.conversation_id,"message_id":message,
-            "sender_id":sender,"content":content,
-            "encrypted_body_base64":""}),
-    );
-    // A group send has one outcome for the whole group: a refusal is the command's result, with
-    // its own code, never an ok reply carrying a failed row.
-    let native = account.client.born_v3_account.is_some();
-    let outcome = super::group::dispatch_group_send_request(&request, account)
-        .await
-        .map_err(|error| super::group::group_operation_error("group.send", error, native))?;
-    Ok(vec![delivery(group, Ok(outcome))])
+    Box::pin(send_direct(account, intent, send)).await
 }
 
 pub(in crate::bus) fn peer_root(
@@ -366,16 +362,45 @@ struct DirectSend<'a> {
     message: &'a str,
     principal: &'a str,
     sender: &'a str,
-    thread: &'a Value,
+    targets: &'a DirectTargets,
     content: &'a ramflux_protocol::message::Content,
 }
 
-async fn send_direct(
+struct DirectTargets {
+    root: String,
+    devices: Vec<crate::prekey::SdkDeviceManifestEntry>,
+    missing: std::collections::BTreeSet<String>,
+}
+
+/// Keep the whole intent queued only until its durable short Add deadline.
+async fn prepared_targets(
     account: &mut LocalBusAccountState,
+    request: &LocalBusFrame,
     intent: &Intent,
-    send: &DirectSend<'_>,
-) -> Result<Vec<Value>, SdkError> {
-    let (peer, root) = peer_root(account, send.thread, send.principal)?;
+    sending: &Sending<'_>,
+) -> Result<Option<DirectTargets>, SdkError> {
+    let targets =
+        direct_targets(account, sending.thread, sending.principal, &intent.conversation_id).await?;
+    if !targets.missing.is_empty()
+        && super::conversation_pending::wait_for_device_add(
+            &account.client,
+            request,
+            sending.message_id,
+            &intent.conversation_id,
+        )?
+    {
+        return Ok(None);
+    }
+    Ok(Some(targets))
+}
+
+async fn direct_targets(
+    account: &mut LocalBusAccountState,
+    thread: &Value,
+    principal: &str,
+    conversation: &str,
+) -> Result<DirectTargets, SdkError> {
+    let (peer, root) = peer_root(account, thread, principal)?;
     let engine = account.session_client().await?;
     let manifest = account
         .client
@@ -389,11 +414,51 @@ async fn send_direct(
             "direct_peer_manifest_mismatch",
         ));
     }
+    let members = dm_group_members(&account.client, conversation, &root)?.unwrap_or_default();
+    let missing = manifest
+        .devices
+        .iter()
+        .filter(|device| {
+            !members.iter().any(|member| {
+                !member.revoked
+                    && member.root_commitment.as_deref() == Some(root.as_str())
+                    && member.device_id.as_deref() == Some(device.device_id.as_str())
+            })
+        })
+        .map(|device| device.device_id.clone())
+        .collect();
+    Ok(DirectTargets { root, devices: manifest.devices, missing })
+}
+
+async fn send_direct(
+    account: &mut LocalBusAccountState,
+    intent: &Intent,
+    send: &DirectSend<'_>,
+) -> Result<Vec<Value>, SdkError> {
+    // Use exactly the roster checked before authoring; a later publication cannot introduce
+    // an unchecked target into this fan-out.
+    let root = &send.targets.root;
     let mut deliveries = Vec::new();
-    for device in manifest.devices {
+    let targets = send
+        .targets
+        .devices
+        .iter()
+        .map(|device| (Some(root.clone()), device.device_id.clone()))
+        .collect::<Vec<_>>();
+    send_reconcile::plan(&account.client, &targets)?;
+    for device in &send.targets.devices {
+        if send.targets.missing.contains(&device.device_id) {
+            deliveries.push(json!({"target":device.device_id,"state":"pending","error_code":"NetworkingPending"}));
+            continue;
+        }
+        if let Some(id) = send_reconcile::submitted(&account.client, Some(root), &device.device_id)?
+        {
+            deliveries.push(json!({"target":device.device_id,"state":"submitted","message_id":id}));
+            continue;
+        }
         let envelope = ramflux_crypto::blake3_256_base64url(
             "ramflux.conversation.envelope.v1",
-            &ramflux_protocol::canonical_json_bytes(&(send.message, &root, &device.device_id))?,
+            &ramflux_protocol::canonical_json_bytes(&(send.message, root, &device.device_id))?,
         );
         let body: LocalBusMessageSubmitRequest = serde_json::from_value(json!({
             "conversation_id":intent.conversation_id,"message_id":send.message,"envelope_id":envelope,
@@ -405,7 +470,99 @@ async fn send_direct(
         let outcome = Box::pin(super::message::submit_conversation_message(account, body)).await;
         deliveries.push(delivery(&device.device_id, outcome));
     }
+    hand_off_to_group_siblings(account, intent, send, root, &deliveries).await?;
     Ok(deliveries)
+}
+
+/// The identical sealed DM bytes also go to the sender's other devices that are active members
+/// of this DM group. This is a transport act of the one authored operation: the delivery state
+/// stays decided by the peer targets, a failed sibling is only logged and retried with the send.
+async fn hand_off_to_group_siblings(
+    account: &mut LocalBusAccountState,
+    intent: &Intent,
+    send: &DirectSend<'_>,
+    peer_root: &str,
+    deliveries: &[Value],
+) -> Result<(), SdkError> {
+    if !deliveries.iter().all(|row| row.get("state") == Some(&json!("submitted"))) {
+        return Ok(());
+    }
+    let own = account.client.own_account_anchor()?;
+    let siblings =
+        own_sibling_targets(account, send.sender, &intent.conversation_id, peer_root).await?;
+    for device in siblings {
+        let envelope = ramflux_crypto::blake3_256_base64url(
+            "ramflux.conversation.envelope.v1",
+            &ramflux_protocol::canonical_json_bytes(&(send.message, &own, &device.device_id))?,
+        );
+        let body: LocalBusMessageSubmitRequest = serde_json::from_value(json!({
+            "conversation_id":intent.conversation_id,"message_id":send.message,"envelope_id":envelope,
+            "source_principal_id":send.principal,"sender_id":send.sender,"recipient_device_id":device.device_id,
+            "recipient_principal_commitment":own,"target_delivery_id":device.target_delivery_id,
+            "content":send.content,
+            "encrypted_body_base64":"","created_at":now_unix_timestamp(),
+            "ttl":account.client.content_ttl()?}))?;
+        let message = body.into_gateway_message_with_body(Vec::new());
+        let mut engine = account.session_client().await?;
+        let result = account.client.send_prepared_to_group_sibling(&mut engine, message).await;
+        account.apply_session_metadata(engine);
+        match result {
+            Ok(_) => tracing::debug!(target = %device.device_id, "DM handed to group sibling"),
+            Err(error) => {
+                tracing::warn!(%error, target = %device.device_id, "DM sibling handoff deferred");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The sender's other active devices that are non-revoked members of this DM's MLS group.
+pub(super) async fn own_sibling_targets(
+    account: &mut LocalBusAccountState,
+    sender: &str,
+    conversation: &str,
+    peer_root: &str,
+) -> Result<Vec<crate::prekey::SdkDeviceManifestEntry>, SdkError> {
+    let own = account.client.own_account_anchor()?;
+    let engine = account.session_client().await?;
+    let manifest = account
+        .client
+        .cache_verified_device_manifest(engine.config(), &own, "conversation_own")
+        .await;
+    account.apply_session_metadata(engine);
+    let manifest = manifest?;
+    let Some(members) = dm_group_members(&account.client, conversation, peer_root)? else {
+        return Ok(Vec::new());
+    };
+    Ok(manifest
+        .devices
+        .into_iter()
+        .filter(|device| device.device_id != sender)
+        .filter(|device| {
+            members.iter().any(|member| {
+                !member.revoked
+                    && member.root_commitment.as_deref() == Some(own.as_str())
+                    && member.device_id.as_deref() == Some(device.device_id.as_str())
+            })
+        })
+        .collect())
+}
+
+fn dm_group_members(
+    client: &RamfluxClient,
+    conversation: &str,
+    peer_root: &str,
+) -> Result<Option<Vec<ramflux_mls::MemberSummary>>, SdkError> {
+    let runtime = crate::mls::MlsRuntime::open_for(client, &[peer_root])?;
+    let Some(state) =
+        crate::mls::order::ConvStore::new(runtime.mls().kv()).get(conversation.as_bytes())?
+    else {
+        return Ok(None);
+    };
+    if state.removed {
+        return Ok(None);
+    }
+    Ok(Some(runtime.mls().status(&state.group_id)?.members))
 }
 
 fn delivery(target: &str, result: Result<LocalBusDispatchResult, SdkError>) -> Value {
@@ -423,7 +580,10 @@ fn prepares_present(body: &Value) -> bool {
     body.get("prepares").and_then(Value::as_array).is_some_and(|rows| !rows.is_empty())
 }
 
-fn complete_intent(client: &RamfluxClient, operation: &str) -> Result<(), SdkError> {
+pub(in crate::bus) fn complete_intent(
+    client: &RamfluxClient,
+    operation: &str,
+) -> Result<(), SdkError> {
     let db = client.account_db()?;
     db.write_transaction(|| {
         let key = send_journal::key(operation);
@@ -433,6 +593,7 @@ fn complete_intent(client: &RamfluxClient, operation: &str) -> Result<(), SdkErr
         receipt.completed = true;
         receipt.phase = send_journal::SendPhase::Sent;
         receipt.completed_at = Some(now_unix_timestamp());
+        send_journal::wipe_intent(&mut receipt);
         db.persist_actor_state(&key, &receipt)?;
         Ok(())
     })
@@ -472,6 +633,72 @@ pub(in crate::bus) fn record_phase(
     .map(|_| ())
 }
 
+/// True when the owner pause still holds. A resume mark clears the durable row first.
+pub(in crate::bus) fn user_pause_blocks(
+    client: &RamfluxClient,
+    account_id: &str,
+    prepares: &[String],
+) -> Result<bool, SdkError> {
+    for prepare in prepares {
+        if crate::attachment_send::transfer::user_pause_held(account_id, prepare) {
+            return Ok(true);
+        }
+        if crate::attachment_send::transfer::take_user_pause_resume(account_id, prepare) {
+            set_user_pause(client, prepare, false)?;
+        }
+    }
+    user_paused_prepare(client, prepares)
+}
+
+/// Writes the owner pause for prepares whose worker has already been released.
+pub(in crate::bus) fn persist_user_pauses(
+    client: &RamfluxClient,
+    account_id: &str,
+    prepares: &[String],
+) -> Result<bool, SdkError> {
+    let mut paused = false;
+    for prepare in prepares {
+        if crate::attachment_send::transfer::user_pause_held(account_id, prepare) {
+            set_user_pause(client, prepare, true)?;
+            paused = true;
+        }
+    }
+    Ok(paused)
+}
+
+/// True when any prepare of this send was paused by the owner.
+pub(in crate::bus) fn user_paused_prepare(
+    client: &RamfluxClient,
+    prepares: &[String],
+) -> Result<bool, SdkError> {
+    let db = client.account_db()?;
+    for prepare in prepares {
+        if db
+            .load_actor_state::<send_journal::UserPause>(&send_journal::user_pause_key(prepare))?
+            .is_some_and(|row| row.paused)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Records or clears the owner's pause for one prepare. Independent of a lock or suspend hold.
+pub(in crate::bus) fn set_user_pause(
+    client: &RamfluxClient,
+    prepare: &str,
+    paused: bool,
+) -> Result<(), SdkError> {
+    let db = client.account_db()?;
+    let key = send_journal::user_pause_key(prepare);
+    if paused {
+        db.persist_actor_state(&key, &send_journal::UserPause { paused: true })?;
+    } else {
+        db.remove_actor_state(&key)?;
+    }
+    Ok(())
+}
+
 /// Persists whether a lock or suspend drain stopped this operation's upload.
 pub(in crate::bus) fn record_paused(
     client: &RamfluxClient,
@@ -485,7 +712,8 @@ pub(in crate::bus) fn record_paused(
     .map(|_| ())
 }
 
-/// Reads and clears the persisted drain pause. The replay that follows starts paused.
+/// Reads and clears a lock or suspend hold. The admission that follows runs the upload again
+/// unless a user pause is still set.
 fn take_paused(client: &RamfluxClient, operation: &str) -> Result<bool, SdkError> {
     update_record(client, operation, |record| {
         let was = record.paused;
@@ -494,7 +722,50 @@ fn take_paused(client: &RamfluxClient, operation: &str) -> Result<bool, SdkError
     })
 }
 
-fn reserve_intent(client: &RamfluxClient, operation: &str, body: &Value) -> Result<(), SdkError> {
+fn intent_fingerprint(body: &Value) -> Result<String, SdkError> {
+    let canonical = zeroize::Zeroizing::new(ramflux_protocol::canonical_json_bytes(body)?);
+    Ok(ramflux_crypto::blake3_256_base64url("ramflux.conversation.send.intent.v1", &canonical))
+}
+
+fn check_intent_fingerprint(saved: &str, incoming: &str, body: &Value) -> Result<(), SdkError> {
+    if saved == incoming {
+        return Ok(());
+    }
+    if prepares_present(body) {
+        return Err(
+            crate::attachment_send::Refusal::new(crate::attachment_send::CODE_DUPLICATE).into()
+        );
+    }
+    Err(crate::bindings::AdapterError::new(
+        crate::bindings::GeneratedErrorCode::InvalidArgument,
+        "operation_id reused",
+    )
+    .into())
+}
+
+/// Replay a saved identity refusal, preserving the independent send-intent fingerprint.
+/// Does not reserve, prune or refresh either journal.
+pub(in crate::bus) fn replay_identity_refusal(
+    db: &ramflux_storage::AccountDb,
+    operation: &str,
+    body: &Value,
+) -> Result<(), SdkError> {
+    let Some(contact) = crate::client::trust_pins::terminal_contact(db, operation)? else {
+        return Ok(());
+    };
+    if let Some(saved) =
+        db.load_actor_state::<send_journal::SendRecord>(&send_journal::key(operation))?
+    {
+        check_intent_fingerprint(&saved.fingerprint, &intent_fingerprint(body)?, body)?;
+    }
+    Err(crate::client::trust_pins::identity_pending(&contact))
+}
+
+pub(in crate::bus) fn reserve_intent(
+    client: &RamfluxClient,
+    operation: &str,
+    body: &Value,
+) -> Result<(), SdkError> {
     let key = send_journal::key(operation);
     let canonical = zeroize::Zeroizing::new(ramflux_protocol::canonical_json_bytes(body)?);
     let fingerprint =
@@ -504,26 +775,53 @@ fn reserve_intent(client: &RamfluxClient, operation: &str, body: &Value) -> Resu
     db.write_transaction(|| {
         super::conversation_journal::prune(client, now)?;
         if let Some(old) = db.load_actor_state::<send_journal::SendRecord>(&key)? {
-            if old.fingerprint != fingerprint {
-                if prepares_present(body) {
-                    return Err(crate::attachment_send::Refusal::new(
-                        crate::attachment_send::CODE_DUPLICATE,
-                    )
-                    .into());
-                }
-                return Err(crate::bindings::AdapterError::new(
-                    crate::bindings::GeneratedErrorCode::InvalidArgument,
-                    "operation_id reused",
-                )
-                .into());
-            }
+            check_intent_fingerprint(&old.fingerprint, &fingerprint, body)?;
             return Ok(());
         }
         super::conversation_journal::capacity(client, "conversation-send/")?;
-        let expires_at = super::conversation_journal::expiry(client, now)?;
-        db.persist_actor_state(&key, &send_journal::SendRecord::admitted(fingerprint, expires_at))?;
+        let expires_at = intent_expiry(client, now, prepares_present(body))?;
+        let mut record = send_journal::SendRecord::admitted(fingerprint, expires_at);
+        send_reconcile::initialize(client, operation, body, &mut record)?;
+        if prepares_present(body) {
+            record.operation_id = Some(operation.to_owned());
+            record.intent = Some(send_journal::StoredIntent { body: intent_body(&canonical)? });
+        }
+        db.persist_actor_state(&key, &record)?;
         Ok(())
     })
+}
+
+/// The allocated id `conversation.send` returns as `client_message_id`.
+pub(in crate::bus) fn client_message_id(
+    account_id: &str,
+    operation: &str,
+) -> Result<String, SdkError> {
+    Ok(ramflux_crypto::blake3_256_base64url(
+        "ramflux.conversation.send.v1",
+        &ramflux_protocol::canonical_json_bytes(&(account_id, operation))?,
+    ))
+}
+
+const INTENT_LIMIT: usize = 512 * 1024;
+
+fn intent_body(canonical: &[u8]) -> Result<String, SdkError> {
+    if canonical.len() > INTENT_LIMIT {
+        return Err(invalid("conversation.send intent is too large", "intent_too_large"));
+    }
+    std::str::from_utf8(canonical)
+        .map(str::to_owned)
+        .map_err(|_| invalid("conversation.send intent is not utf-8", "intent_encoding"))
+}
+
+/// A prepare send outlives a short content TTL. Its record is not deleted before the 24 h
+/// prepare hard limit.
+fn intent_expiry(client: &RamfluxClient, now: i64, prepares: bool) -> Result<i64, SdkError> {
+    let ttl = super::conversation_journal::expiry(client, now)?;
+    if !prepares {
+        return Ok(ttl);
+    }
+    let hard = send_journal::prepare_hard_secs();
+    Ok(ttl.max(now.saturating_add(hard)))
 }
 
 #[cfg(test)]
@@ -589,7 +887,12 @@ mod retention_tests {
                 completed: false,
                 completed_at: None,
                 phase: send_journal::SendPhase::default(),
-                paused: false,
+                client_message_id: send_reconcile::client_message_id(
+                    &db.local_account_id,
+                    "expired",
+                )?,
+                conversation_id: "retention-conversation".into(),
+                ..send_journal::SendRecord::admitted(String::new(), 0)
             },
         )?;
         super::super::conversation_journal::prune(&account.client, now)?;
@@ -607,13 +910,19 @@ mod retention_tests {
                         completed: false,
                         completed_at: None,
                         phase: send_journal::SendPhase::default(),
-                        paused: false,
+                        client_message_id: send_reconcile::client_message_id(
+                            &db.local_account_id,
+                            &format!("{n:04}"),
+                        )?,
+                        conversation_id: "retention-conversation".into(),
+                        ..send_journal::SendRecord::admitted(String::new(), 0)
                     },
                 )?;
             }
             Ok::<_, SdkError>(())
         })?;
-        let error = reserve_intent(&account.client, "new-operation", &json!({"text":"new"}))
+        let body = json!({"conversation_id":"retention-conversation","text":"new"});
+        let error = reserve_intent(&account.client, "new-operation", &body)
             .expect_err("test: full live retention window");
         assert_eq!(
             crate::bindings::AdapterError::from_sdk(&error).code,
@@ -636,11 +945,16 @@ mod retention_tests {
                     completed: true,
                     completed_at: Some(completed_at),
                     phase: send_journal::SendPhase::default(),
-                    paused: false,
+                    client_message_id: send_reconcile::client_message_id(
+                        &db.local_account_id,
+                        key,
+                    )?,
+                    conversation_id: "retention-conversation".into(),
+                    ..send_journal::SendRecord::admitted(String::new(), 0)
                 },
             )?;
         }
-        reserve_intent(&account.client, "new-operation", &json!({"text":"new"}))?;
+        reserve_intent(&account.client, "new-operation", &body)?;
         assert!(!db.actor_state_exists("conversation-send/0001")?, "oldest terminal evicted first");
         assert!(db.actor_state_exists("conversation-send/0002")?, "newer terminal retained");
         assert!(db.actor_state_exists("conversation-send/0000")?, "pending receipt retained");

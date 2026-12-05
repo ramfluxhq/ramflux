@@ -4,9 +4,9 @@
 //! Signer isolation, fair holdback and requester recovery under adversarial task churn.
 use super::*;
 use ramflux_protocol::TaskCancel;
-fn register(f: &Fixture, id: &str, seed: u8) -> Result<RamfluxClient, SdkError> {
-    let peer = client(&f.root.join(id), id, seed)?;
-    f.human.persist_identity_directory(&super::own::manifest(&peer)?)?;
+fn register(f: &Fixture, id: &str, seed: u8) -> Result<TaskClient, SdkError> {
+    let peer = client(f.root.child(id), id, seed)?;
+    f.human.persist_observed_identity_directory_now(&super::own::manifest(&peer)?)?;
     Ok(peer)
 }
 fn peer_start(id: &str, conversation: &str, source: &str, assignee: &str) -> TaskEventBody {
@@ -105,7 +105,7 @@ fn cancel_on(
 }
 fn verify_independent_requester_capacity(
     f: &Fixture,
-) -> Result<RamfluxClient, Box<dyn std::error::Error>> {
+) -> Result<TaskClient, Box<dyn std::error::Error>> {
     let other = register(f, "other", 81)?;
     f.human.account_db()?.persist_client_record(
         "conversation",
@@ -134,7 +134,7 @@ fn an_assignees_updates_beyond_the_signer_byte_budget_cannot_spend_the_requester
     // exceeding it; 288 KiB keeps the signed payload volume small. Production stays 8 MiB.
     assert_eq!(super::super::quota::SIGNER_HISTORY_BYTES, 8 * 1024 * 1024);
     let _budget = super::super::quota::small_signer_budget(288 * 1024);
-    let f = Fixture::new()?;
+    let mut f = Fixture::new()?;
     seed_large_assignee_history(&f)?;
     let mut rejected = 0;
     for index in 7..15 {
@@ -193,16 +193,13 @@ fn an_assignees_updates_beyond_the_signer_byte_budget_cannot_spend_the_requester
     f.human.maintain_task_lifecycle(crate::time::now_unix_timestamp())?;
     assert!(f.human.task_history("thread", "task-1")?.events.is_empty());
     assert_eq!(f.human.task_get(Some("thread"), "task-1")?["compacted"], true);
-    let mut reopened = RamfluxClient::new();
-    reopened.create_identity_root("human", [61; 32]);
-    reopened.create_device_branch("human", "human-device", 1, [62; 32]);
-    reopened.open_account_index(f.root.join("human"))?;
-    reopened.unlock_account("human", b"task-test-secret")?;
+    crate::client::native_test_support::bus::reopen_account(&mut f.human.0, "human")?;
+    let reopened = &f.human;
     let revision =
         reopened.task_get(Some("thread"), "task-1")?["version"].as_u64().ok_or("revision")?;
     assert!(
         project(
-            &reopened,
+            reopened,
             &sign(
                 &f.human,
                 "thread",
@@ -216,7 +213,6 @@ fn an_assignees_updates_beyond_the_signer_byte_budget_cannot_spend_the_requester
         .accepted
     );
     assert_eq!(reopened.task_get(Some("thread"), "task-1")?["state"], "cancelled");
-    drop(reopened);
     drop(other);
     Ok(())
 }
@@ -296,39 +292,6 @@ fn thirty_two_single_hold_pairs_cannot_exclude_a_new_honest_sender() -> TestResu
     assert_eq!(rows.len(), 32);
     assert!(rows.iter().any(|(_, r)| r["carrier"]["message_id"] == "honest-gap"));
     drop(peers);
-    Ok(())
-}
-#[tokio::test]
-async fn rejected_no_role_group_tasks_never_hold_their_followup_events() -> TestResult {
-    let f = Box::pin(native_group::fixture(false, "other")).await?;
-    let c = sign(
-        &f.agent,
-        "group-thread",
-        "unrelated",
-        peer_start("unrelated", "group-thread", "agent", "agent"),
-    )?;
-    assert!(!project(&f.human, &c)?.accepted);
-    for index in 0..40 {
-        let c = sign(
-            &f.agent,
-            "group-thread",
-            &format!("followup-{index}"),
-            TaskEventBody::Update(TaskUpdate {
-                result_summary: None,
-                task_id: "unrelated".into(),
-                version: 2 + index,
-                state: TaskStatus::Running,
-                steps: Vec::new(),
-                result_ref: None,
-            }),
-        )?;
-        let outcome = project(&f.human, &c)?;
-        assert!(!outcome.accepted);
-        assert!(!outcome.pending);
-    }
-    assert_eq!(f.human.account_db()?.task_state_usage("task/pending/")?.0, 0);
-    assert_eq!(f.human.account_db()?.task_state_usage("task/no_role/")?.0, 1);
-    assert!(f.human.task_get(Some("group-thread"), "unrelated")?.is_null());
     Ok(())
 }
 #[test]

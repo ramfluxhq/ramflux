@@ -37,6 +37,7 @@ pub(super) fn pair(alice: u8, bob: u8) -> PairFuture {
                 ..Default::default()
             })?;
         }
+        crate::client::native_test_support::mls::ensure_dm(&a.client, &b.client, 0)?;
         Ok((a, b))
     })
 }
@@ -50,7 +51,8 @@ fn generated_identity(sender: &Fixture, id: &str) -> Result<g::EventIdentity, Sd
     };
     let mut sequence_bytes = [0; 8];
     sequence_bytes.copy_from_slice(&blake3::hash(id.as_bytes()).as_bytes()[..8]);
-    let sequence = u64::from_be_bytes(sequence_bytes).max(1);
+    // The high bit is reserved for imported snapshot identities.
+    let sequence = (u64::from_be_bytes(sequence_bytes) & i64::MAX as u64).max(1);
     Ok(g::EventIdentity {
         id: g::identity::derive(&author, "c", sequence)
             .map_err(|_| invalid("test identity"))?
@@ -59,7 +61,6 @@ fn generated_identity(sender: &Fixture, id: &str) -> Result<g::EventIdentity, Sd
         author: Some(author),
         device_sequence: sequence,
         hlc: 1,
-        ..Default::default()
     })
 }
 
@@ -82,15 +83,41 @@ fn seal_as(
         && let Some(identity) = inner.identity
     {
         if identity.conversation_id == "c"
-            && identity.group_id.is_none()
             && b.client.account_db()?.client_record("conversation", "c")?.is_none()
             && route.kind == Kind::Direct
         {
-            b.client.account_db()?.persist_client_record("conversation", "c", &serde_json::json!({
-                "kind":"direct", "group_id":null,
-                "participants":[a.client.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?.principal_id, b.client.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?.principal_id],
-                "participant_roots":[a.client.own_account_anchor()?, b.client.own_account_anchor()?],
-            }))?;
+            let a_principal = a
+                .client
+                .device_branch
+                .as_ref()
+                .ok_or(SdkError::IdentityRootMissing)?
+                .principal_id
+                .clone();
+            let b_principal = b
+                .client
+                .device_branch
+                .as_ref()
+                .ok_or(SdkError::IdentityRootMissing)?
+                .principal_id
+                .clone();
+            let a_anchor = a.client.own_account_anchor()?;
+            let b_anchor = b.client.own_account_anchor()?;
+            b.client.account_db()?.persist_client_record(
+                "conversation",
+                "c",
+                &serde_json::json!({
+                    "kind":"direct", "group_id":null,
+                    "participants":[
+                        a_principal,
+                        b_principal,
+                        a.config()?.principal_id,
+                        b.config()?.principal_id,
+                        a_anchor,
+                        b_anchor,
+                    ],
+                    "participant_roots":[a_anchor, b_anchor],
+                }),
+            )?;
         }
         message.message_id = ramflux_protocol::encode_base64url(identity.id);
     }
@@ -287,7 +314,6 @@ async fn generated_edit_reaction_delete_preserves_exact_digest_and_erase_links()
             targets: vec![target.clone()],
             scope: g::DeleteScope::Everyone as i32,
             tombstone_id: b"delete-one".to_vec(),
-            native_group_authorization: Vec::new(),
         }),
     )
     .await?;
@@ -415,7 +441,7 @@ async fn unknown_field_entity_layer_and_signed_payload_keep_exact_bytes() -> Res
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn unknown_cannot_bypass_native_group_or_own_origin_authority() -> Result<(), SdkError> {
+async fn unknown_cannot_bypass_own_origin_authority() -> Result<(), SdkError> {
     let (a, mut b) = pair(219, 221).await?;
     let mut control = g::Control {
         operation: 15,
@@ -694,142 +720,6 @@ fn assert_schema_update_cursor(client: &RamfluxClient, id: &str) -> Result<(), S
     Ok(())
 }
 
-fn assert_group_authority_guard(
-    a: &Fixture,
-    b: &Fixture,
-    entry: &GatewayInboxEntry,
-    message: &g::Message,
-    change: &str,
-) -> Result<(), SdkError> {
-    let wrapper = message.sealed_group.as_ref().ok_or_else(|| invalid("sealed fixture"))?;
-    let source = a.client.owned_device_identity()?;
-    match change {
-        "author" | "proof" | "head" => assert!(
-            b.client.check_generated_group_source(wrapper, &source, entry).is_err(),
-            "native group source guard must reject {change}"
-        ),
-        "member" | "epoch" => assert!(
-            b.client
-                .require_generated_group_epoch("generated-group", &source, wrapper.key_epoch, false)
-                .is_err(),
-            "native current/named role guard must reject {change}"
-        ),
-        "valid" => b.client.check_generated_group_source(wrapper, &source, entry)?,
-        _ => return Err(invalid("unknown group guard case")),
-    }
-    Ok(())
-}
-
-async fn group_authority_case(change: &str) -> Result<(), SdkError> {
-    let (a, mut b) = pair(231, 233).await?;
-    for client in [&a.client, &b.client] {
-        for peer in [&a, &b] {
-            let manifest = peer.manifest()?;
-            client.persist_observed_identity_directory_now(&manifest)?;
-        }
-    }
-    b.create_shared_group("generated-group", "c")?;
-    let alice = a.client.owned_group_actor(&a.config()?.target_delivery_id)?;
-    let state = b.change_shared_group(
-        "generated-group",
-        ramflux_protocol::group_state::GroupStateChange::Add {
-            member: alice.identity,
-            role: ramflux_protocol::SharedGroupRole::Member,
-        },
-    )?;
-    a.client.accept_shared_group_state(&state, &a.config()?.target_delivery_id)?;
-    b.client.import_group_sender_key_distribution(
-        &a.client.export_group_sender_key_distribution("generated-group", "alice")?,
-    )?;
-    let mut message = a.client.encrypt_generated_group_message(
-        "generated-group",
-        "alice",
-        &g::Message {
-            text: "group content".into(),
-            erasure_nonce: vec![51; 32],
-            ..Default::default()
-        },
-    )?;
-    let group = message.sealed_group.as_mut().ok_or_else(|| invalid("group fixture missing"))?;
-    match change {
-        "author" => {
-            group.author.as_mut().ok_or_else(|| invalid("author missing"))?.account_anchor =
-                b.client.own_account_anchor()?;
-        }
-        "member" => {
-            b.change_shared_group(
-                "generated-group",
-                ramflux_protocol::group_state::GroupStateChange::Remove {
-                    root_commitment: a.client.own_account_anchor()?,
-                    device_id: "alice".into(),
-                },
-            )?;
-        }
-        "epoch" => group.key_epoch += 1,
-        "proof" => group.native_authority_proof = vec![1],
-        "head" => group.group_state_hash = vec![9; 32],
-        "valid" => (),
-        _ => return Err(invalid("unknown group test case")),
-    }
-    let mut body = message.encode_to_vec();
-    // Unknown field forces the Unsupported branch; authority still has to run first.
-    if change != "valid" {
-        body.extend_from_slice(&[0xfa, 0x07, 1, 0x42]);
-    }
-    let mut identity = generated_identity(&a, change)?;
-    identity.group_id = Some("generated-group".into());
-    identity.group_epoch = message.sealed_group.as_ref().map(|group| group.key_epoch);
-    let raw =
-        g::Inner { layer: g::registry::COMPILED_LAYER, kind: 1, identity: Some(identity), body }
-            .encode_to_vec();
-    let entry = seal_as(
-        &a,
-        &b,
-        super::super::message(change, "c"),
-        &raw,
-        Route::group_message("generated-group"),
-    )?;
-    assert_group_authority_guard(&a, &b, &entry, &message, change)?;
-    ramflux_node_core::check_entry_bound(&entry.envelope)
-        .map_err(|error| invalid(&error.to_string()))?;
-    let result = apply(&mut b, &entry).await;
-    if change == "valid" {
-        result?;
-        let updates = b.client.generated_message_page("c", None, 100)?.messages;
-        assert!(updates.iter().any(|update| matches!(update.state.as_ref(), Some(g::message_update::State::Content(g::Content { value: Some(g::content::Value::Message(message)) })) if message.text == "group content")));
-    } else {
-        assert!(result.is_err(), "{change} must be refused before retention");
-        assert_eq!(b.client.account_db()?.unsupported_raw_quota(None)?.owners, 0);
-        assert_eq!(projected(&b, "c")?, 0);
-    }
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn generated_group_author_must_equal_pair_peer() -> Result<(), SdkError> {
-    Box::pin(group_authority_case("author")).await
-}
-#[tokio::test(flavor = "current_thread")]
-async fn generated_group_author_must_be_current_member() -> Result<(), SdkError> {
-    Box::pin(group_authority_case("member")).await
-}
-#[tokio::test(flavor = "current_thread")]
-async fn generated_group_requires_pinned_key_epoch() -> Result<(), SdkError> {
-    Box::pin(group_authority_case("epoch")).await
-}
-#[tokio::test(flavor = "current_thread")]
-async fn generated_group_refuses_nonempty_authority_proof() -> Result<(), SdkError> {
-    Box::pin(group_authority_case("proof")).await
-}
-#[tokio::test(flavor = "current_thread")]
-async fn generated_group_requires_pinned_state_hash() -> Result<(), SdkError> {
-    Box::pin(group_authority_case("head")).await
-}
-#[tokio::test(flavor = "current_thread")]
-async fn generated_group_decrypts_with_outer_authority() -> Result<(), SdkError> {
-    Box::pin(group_authority_case("valid")).await
-}
-
 #[tokio::test(flavor = "current_thread")]
 async fn generated_refusals_settle_and_never_stage_locally()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -1072,8 +962,8 @@ fn edit_media_reference(target: &Fixture, index: u8) -> Result<g::MediaRef, SdkE
             device_id: recipient.device_id().into(),
             device_epoch: 1,
         },
-        encrypted_key: format!("old-key-{index}-canary").into_bytes(),
-        format: 1,
+        encrypted_key: Vec::new(),
+        format: 2,
         grant_id: vec![6; 32],
         read_capability: b"capability".to_vec(),
     }];
@@ -1087,7 +977,7 @@ fn edit_media_reference(target: &Fixture, index: u8) -> Result<g::MediaRef, SdkE
         segment_digests: vec![[8; 32]],
         key_slots: slots.clone(),
         relay_origin: "https://relay.example".into(),
-        read_capability: Vec::new(),
+        read_capability: vec![4; 32],
         expires_at: 4_000_000_000,
         retention_class: "relay_retained.v1".into(),
     };
@@ -1105,7 +995,9 @@ fn edit_media_reference(target: &Fixture, index: u8) -> Result<g::MediaRef, SdkE
             encoded_image: format!("old-thumb-{index}-canary").into_bytes(),
         }),
         object_id: ramflux_protocol::encode_base64url([index + 3; 32]),
-        manifest_digest: manifest.hash().map_err(|_| invalid("media fixture manifest"))?,
+        manifest_digest: manifest
+            .hash()
+            .map_err(|error| invalid(&format!("media fixture manifest: {error}")))?,
         size: 100,
         key_slots: slots,
         large_manifest: manifest,
@@ -1310,130 +1202,6 @@ async fn message_logical_id_refuses_changed_body_or_hlc_without_retaining_a_body
         assert!(matches!(apply(&mut b, &entry).await, Err(SdkError::ReplayMismatch)));
         assert_eq!(b.client.account_db()?.message_content(&id)?, Some(original.clone()));
     }
-    Ok(())
-}
-
-async fn moderator_group_fixture() -> Result<(Fixture, Fixture, Fixture, u64), SdkError> {
-    let (a, b) = pair(141, 143).await?;
-    let c = Box::pin(Fixture::native("carol", 145)).await?;
-    b.client.establish_friend_link(
-        "carol-link",
-        &c.client.own_account_anchor()?,
-        &b.client.own_account_anchor()?,
-    )?;
-    for client in [&a.client, &b.client, &c.client] {
-        for peer in [&a, &b, &c] {
-            let manifest = peer.manifest()?;
-            client.persist_observed_identity_directory_now(&manifest)?;
-        }
-    }
-    b.create_shared_group("moderator-group", "c")?;
-    for (peer, role) in [
-        (&a, ramflux_protocol::SharedGroupRole::Admin),
-        (&c, ramflux_protocol::SharedGroupRole::Member),
-    ] {
-        b.change_shared_group(
-            "moderator-group",
-            ramflux_protocol::group_state::GroupStateChange::Add {
-                member: peer.client.owned_group_actor(&peer.config()?.target_delivery_id)?.identity,
-                role,
-            },
-        )?;
-    }
-    let state = b
-        .client
-        .account_db()?
-        .shared_group_state("moderator-group")?
-        .ok_or_else(|| invalid("moderator group state"))?;
-    let epoch = state.snapshot().epoch;
-    a.client.accept_shared_group_state(&state, &a.config()?.target_delivery_id)?;
-    c.client.accept_shared_group_state(&state, &c.config()?.target_delivery_id)?;
-    b.client.import_group_sender_key_distribution(
-        &c.client.export_group_sender_key_distribution("moderator-group", "carol")?,
-    )?;
-    Ok((a, b, c, epoch))
-}
-
-fn moderator_delete_entry(
-    a: &Fixture,
-    b: &Fixture,
-    epoch: u64,
-    target: &g::MessageRef,
-) -> Result<GatewayInboxEntry, SdkError> {
-    let mut delete_identity = generated_identity(a, "pending-moderator-delete")?;
-    delete_identity.group_id = Some("moderator-group".into());
-    delete_identity.group_epoch = Some(epoch);
-    let delete = g::Delete {
-        targets: vec![target.clone()],
-        scope: g::DeleteScope::Everyone as i32,
-        tombstone_id: g::identity::delete_tombstone(&delete_identity.id)
-            .map_err(|_| invalid("tombstone"))?
-            .to_vec(),
-        ..Default::default()
-    };
-    let raw = RamfluxClient::encode_generated_inner(
-        delete_identity,
-        &g::Content { value: Some(g::content::Value::Delete(delete)) },
-    )?;
-    let entry = seal_as(
-        a,
-        b,
-        super::super::message("moderator-delete", "c"),
-        &raw,
-        Route::group_message("moderator-group"),
-    )?;
-    Ok(entry)
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn pending_moderator_delete_is_ignored_after_demotion_without_poisoning_target()
--> Result<(), SdkError> {
-    let (a, mut b, c, epoch) = moderator_group_fixture().await?;
-    let mut target_identity = generated_identity(&c, "late-moderated-target")?;
-    target_identity.group_id = Some("moderator-group".into());
-    target_identity.group_epoch = Some(epoch);
-    let target = g::MessageRef {
-        id: target_identity.id.clone(),
-        conversation_id: "c".into(),
-        author_anchor: c.client.own_account_anchor()?,
-    };
-    let entry = moderator_delete_entry(&a, &b, epoch, &target)?;
-    apply(&mut b, &entry)
-        .await
-        .map_err(|error| invalid(&format!("moderator fixture receive: {error:?}")))?;
-    b.change_shared_group(
-        "moderator-group",
-        ramflux_protocol::group_state::GroupStateChange::SetRole {
-            root_commitment: a.client.own_account_anchor()?,
-            device_id: "alice".into(),
-            role: ramflux_protocol::SharedGroupRole::Member,
-        },
-    )?;
-    let message = c.client.encrypt_generated_group_message(
-        "moderator-group",
-        "carol",
-        &g::Message {
-            text: "late target survives".into(),
-            erasure_nonce: vec![52; 32],
-            ..Default::default()
-        },
-    )?;
-    let raw = RamfluxClient::encode_generated_inner(
-        target_identity,
-        &g::Content { value: Some(g::content::Value::Message(message)) },
-    )?;
-    let mut draft = super::super::message("late-moderated-target", "c");
-    draft.source_principal_id = "carol".into();
-    draft.sender_id = "carol".into();
-    let entry = seal_as(&c, &b, draft, &raw, Route::group_message("moderator-group"))?;
-    apply(&mut b, &entry)
-        .await
-        .map_err(|error| invalid(&format!("post-demotion target receive: {error:?}")))?;
-    let id = ramflux_protocol::encode_base64url(&target.id);
-    assert!(!b.client.account_db()?.message_is_deleted(&id)?);
-    assert!(b.client.generated_message_page("c", None, 100)?.messages.iter().any(|update| matches!(update.state.as_ref(),
-        Some(g::message_update::State::Content(g::Content {value:Some(g::content::Value::Message(message))}))
-        if message.text=="late target survives")));
     Ok(())
 }
 
@@ -1807,12 +1575,22 @@ async fn early_edit_register_is_qualified_by_original_author_root() -> Result<()
     let mut draft = message("foreign-edit", "foreign");
     draft.source_principal_id = "carol".into();
     draft.sender_id = "carol".into();
+    let b_anchor = b.client.own_account_anchor()?;
+    let c_anchor = c.client.own_account_anchor()?;
     b.client.account_db()?.persist_client_record(
         "conversation",
         "foreign",
         &serde_json::json!({
-            "kind":"direct", "group_id":null, "participants":["bob","carol"],
-            "participant_roots":[b.client.own_account_anchor()?,c.client.own_account_anchor()?],
+            "kind":"direct", "group_id":null,
+            "participants":[
+                b.client.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?.principal_id,
+                c.client.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?.principal_id,
+                b.config()?.principal_id,
+                c.config()?.principal_id,
+                b_anchor,
+                c_anchor,
+            ],
+            "participant_roots":[b_anchor, c_anchor],
         }),
     )?;
     let incoming = seal(&c, &b, draft, &raw)?;
@@ -1848,73 +1626,6 @@ mod control_executor;
 
 #[path = "candidate_native_control_tests.rs"]
 mod native_control;
-
-#[tokio::test(flavor = "current_thread")]
-async fn floorless_self_sync_draft_refuses_before_delivery_retention() -> Result<(), SdkError> {
-    let a = Fixture::owned("alice", "sync-receipt-owner", 231, 232)?;
-    let mut b = Fixture::owned("bob", "sync-receipt-owner", 231, 234)?;
-    let value = a.client.change_self_sync(
-        "c",
-        g::SelfSync {
-            operation: 2,
-            draft: Some(g::Message { text: "obsolete private draft".into(), ..Default::default() }),
-            ..Default::default()
-        },
-    )?;
-    let identity = a.client.allocate_generated_identity(
-        "c",
-        crate::client::generated_identity::now_ms(),
-        true,
-    )?;
-    let raw = RamfluxClient::encode_generated_inner(
-        identity,
-        &g::Content { value: Some(g::content::Value::SelfSync(value.clone())) },
-    )?;
-    for _ in 0..2 {
-        b.client.change_self_sync("c", g::SelfSync { operation: 3, ..Default::default() })?;
-    }
-    let mut draft = message("stale-sync-delivery", "c");
-    draft.source_principal_id = a.config()?.principal_id;
-    let entry = seal_as(&a, &b, draft, &raw, Route::control())?;
-    assert!(matches!(apply(&mut b, &entry).await, Err(SdkError::InboundPending(_))));
-    let receipt = b.client.authenticated_committed_key(HeadUse::NewAuthorization, &entry)?;
-    assert!(!b.client.account_db()?.actor_state_exists(&receipt)?);
-    assert!(b.client.event_body(&format!("gateway/delivery/v2/{receipt}"))?.is_none());
-    let state = b.client.self_sync_state("c", &value)?.ok_or_else(|| invalid("SelfSync state"))?;
-    assert_eq!((state.value.operation, state.value.revision), (3, 2));
-    assert_eq!(b.client.account_db()?.actor_state_usage("self-sync/repair/")?.0, 0);
-    Ok(())
-}
-
-#[test]
-fn floorless_self_sync_never_prepares_courier_plan_or_ratchet() -> Result<(), SdkError> {
-    let a = Fixture::owned("alice", "sync-plan-owner", 221, 222)?;
-    let b = Fixture::owned("bob", "sync-plan-owner", 221, 224)?;
-    super::review::trust(&a, &b)?;
-    let target = b.client.owned_device_identity()?;
-    let value = a.client.change_self_sync(
-        "c",
-        g::SelfSync {
-            operation: 2,
-            draft: Some(g::Message { text: "erase queued draft".into(), ..Default::default() }),
-            ..Default::default()
-        },
-    )?;
-    assert!(matches!(a.client.bootstrap_self_sync(&target), Err(SdkError::InboundPending(_))));
-    a.client.change_self_sync("c", g::SelfSync { operation: 3, ..Default::default() })?;
-    let before = a.client.account_db()?.test_table_fingerprints(&[])?;
-    assert!(a.client.prepare_self_sync_repair(&a.config()?)?.is_none());
-    assert_eq!(a.client.account_db()?.test_table_fingerprints(&[])?, before);
-    assert!(
-        a.client
-            .self_sync_state("c", &value)?
-            .ok_or_else(|| invalid("clear"))?
-            .value
-            .draft
-            .is_none()
-    );
-    Ok(())
-}
 
 #[path = "candidate_read_model_tests.rs"]
 mod read_model;

@@ -18,11 +18,15 @@ mod metadata_child;
     allow(unused_imports, reason = "W0 on main and bus tests import this path")
 )]
 pub(crate) use account_work::ReceiveTurn;
-pub(crate) use account_work::{AccountWork, AckFlushReply, AckFlushResults, CompatAckPlan};
+pub(crate) use account_work::{
+    AccountWork, AckFlushReply, AckFlushResults, CompatAckPlan, WorkSender,
+};
 mod client;
 pub(crate) use client::SessionClient;
 pub(crate) mod session_host;
 pub(crate) mod subscriptions;
+#[cfg(test)]
+pub(crate) mod test_work;
 mod worker;
 
 use super::runtime_limits::{CALL_QUEUE, RuntimeTimeouts};
@@ -155,8 +159,8 @@ struct Shared {
     resync_needed: Arc<resync::ResyncState>,
     receive_wake: Arc<Notify>,
     courier_wakes: std::collections::BTreeMap<&'static str, Arc<Notify>>,
-    account_work: Option<mpsc::Sender<AccountWork>>,
-    head_completion: Option<mpsc::Sender<AccountWork>>,
+    account_work: Option<crate::bus::connection_manager::WorkSender>,
+    head_completion: Option<crate::bus::connection_manager::WorkSender>,
     call_changed: Arc<Notify>,
     receive_idle: Notify,
     stop_reason: std::sync::Mutex<Option<DisconnectReason>>,
@@ -199,8 +203,8 @@ fn new_shared(
     config: &GatewaySessionConfig,
     timeouts: &RuntimeTimeouts,
     generation: u64,
-    account_work: Option<mpsc::Sender<AccountWork>>,
-    head_completion: Option<mpsc::Sender<AccountWork>>,
+    account_work: Option<crate::bus::connection_manager::WorkSender>,
+    head_completion: Option<crate::bus::connection_manager::WorkSender>,
 ) -> Arc<Shared> {
     let (changed, _) = watch::channel(generation);
     let (events, _) = broadcast::channel(64);
@@ -231,9 +235,6 @@ fn new_shared(
             "contact-control",
             "surface-resync",
             "pair-reset",
-            "group-stage",
-            "group-requests",
-            "group-delivery",
             "call-signaling",
             "own-contact-backfill",
             "layer-publish",
@@ -339,9 +340,50 @@ pub(crate) struct SessionContext {
     pub generation: u64,
     pub cancel: watch::Receiver<bool>,
     connection: ConnectionHandle,
+    #[cfg(test)]
+    test_account_work: Option<crate::bus::connection_manager::WorkSender>,
 }
 
 impl SessionContext {
+    pub(crate) async fn ensure_dm(
+        &self,
+        anchor: String,
+        operation: String,
+        manifest: Option<crate::SdkDeviceManifestResponse>,
+        class: CallClass,
+    ) -> Result<(), SdkError> {
+        self.mls_lifecycle(Some((anchor, operation)), manifest, class).await
+    }
+
+    /// `class` is the scheduling class of the caller that needs the group: the writer runs the
+    /// lifecycle's network calls in that class, so a receipt is not queued behind bulk work.
+    pub(crate) async fn mls_lifecycle(
+        &self,
+        anchor: Option<(String, String)>,
+        manifest: Option<crate::SdkDeviceManifestResponse>,
+        class: CallClass,
+    ) -> Result<(), SdkError> {
+        let sender = self.connection.shared.account_work.as_ref();
+        #[cfg(test)]
+        let sender = self.test_account_work.as_ref().or(sender);
+        let sender = sender.ok_or(SdkError::NetworkingPending)?;
+        let (reply, response) = oneshot::channel();
+        sender
+            .send(AccountWork::EnsureDm {
+                generation: self.generation,
+                anchor,
+                manifest: manifest.map(Box::new),
+                class,
+                reply,
+            })
+            .await
+            .map_err(|_| SdkError::NetworkingPending)?;
+        tokio::time::timeout(self.network_wait(), response)
+            .await
+            .map_err(|_| SdkError::NetworkingPending)?
+            .map_err(|_| SdkError::NetworkingPending)?
+    }
+
     pub(crate) async fn courier_wake(&self, name: &'static str) {
         if let Some(wake) = self.connection.shared.courier_wakes.get(name) {
             wake.notified().await;
@@ -352,9 +394,6 @@ impl SessionContext {
 
     pub(crate) fn call_deadline(&self) -> Instant {
         Instant::now() + self.connection.shared.timeouts.call
-    }
-    pub(crate) fn receipt_deadline(&self) -> Instant {
-        Instant::now() + self.receipt_timeout()
     }
     pub(crate) fn receipt_timeout(&self) -> std::time::Duration {
         self.connection.shared.timeouts.receipt
@@ -462,7 +501,18 @@ impl ConnectionHandle {
             generation: self.generation(),
             cancel: self.stop.subscribe(),
             connection: self.clone(),
+            test_account_work: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_context_with_work(
+        &self,
+        writer: impl Into<crate::bus::connection_manager::WorkSender>,
+    ) -> SessionContext {
+        let mut context = self.test_context();
+        context.test_account_work = Some(writer.into());
+        context
     }
 
     #[must_use]
@@ -492,8 +542,8 @@ impl ConnectionHandle {
         engine: Option<GatewaySessionEngine>,
         timeouts: RuntimeTimeouts,
         connector: Arc<dyn SessionConnector>,
-        account_work: Option<mpsc::Sender<AccountWork>>,
-        head_completion: Option<mpsc::Sender<AccountWork>>,
+        account_work: Option<crate::bus::connection_manager::WorkSender>,
+        head_completion: Option<crate::bus::connection_manager::WorkSender>,
     ) -> Self {
         let generation = new_generation();
         let shared = new_shared(&config, &timeouts, generation, account_work, head_completion);

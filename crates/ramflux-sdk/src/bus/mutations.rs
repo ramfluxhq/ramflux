@@ -96,9 +96,7 @@ pub(super) async fn execute(
     if let (Some(snapshot), Some(account)) = (snapshot, state.accounts.get_mut(account_id)) {
         super::control_state::commit(account, snapshot)?;
     }
-    if let (Some(key), Some(account)) = (key, state.accounts.get(account_id)) {
-        account.client.account_db()?.complete_operation(key, &result.response_body)?;
-    }
+    complete_operation(state, account_id, key, &command.request, &result.response_body)?;
     let mut events = connection.drain_events();
     if let Some(event) = result.event {
         events.push(event);
@@ -112,6 +110,28 @@ pub(super) async fn execute(
         nodes: command.request.method.starts_with("node.").then(|| state.nodes.clone()),
         owner_copy: result.owner_copy,
     })
+}
+
+fn complete_operation(
+    state: &LocalBusDaemonState,
+    account_id: &str,
+    key: Option<&str>,
+    request: &LocalBusFrame,
+    body: &serde_json::Value,
+) -> Result<(), SdkError> {
+    if let (Some(key), Some(account)) = (key, state.accounts.get(account_id)) {
+        let pending_media = super::publication_wait::carries_group_media(request)
+            && !matches!(
+                body.get("state").and_then(serde_json::Value::as_str),
+                Some("sent" | "failed")
+            );
+        let pending_delete = request.method == "group.message.delete"
+            && body.get("state").and_then(serde_json::Value::as_str) != Some("deleted");
+        if !pending_media && !pending_delete {
+            account.client.account_db()?.complete_operation(key, body)?;
+        }
+    }
+    Ok(())
 }
 
 fn bind_operation_objects(

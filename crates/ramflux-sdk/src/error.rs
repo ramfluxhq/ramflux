@@ -7,39 +7,6 @@ use crate::prelude::*;
 
 pub(crate) const ATTACHMENT_DELETED: &str = "attachment deleted";
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum GroupOperation {
-    Create,
-    MemberAdd,
-    Send,
-    Rename,
-    MemberRemove,
-}
-
-impl GroupOperation {
-    #[must_use]
-    pub const fn error_code(self) -> &'static str {
-        match self {
-            Self::Create => "GroupCreateRefused",
-            Self::MemberAdd => "GroupMemberAddRefused",
-            Self::Send => "GroupSendRefused",
-            Self::Rename => "GroupRenameRefused",
-            Self::MemberRemove => "GroupMemberRemoveRefused",
-        }
-    }
-
-    pub(crate) fn for_method(method: &str) -> Option<Self> {
-        match method {
-            "group.create" => Some(Self::Create),
-            "group.member.add" => Some(Self::MemberAdd),
-            "group.send" => Some(Self::Send),
-            "group.name.set" => Some(Self::Rename),
-            "group.leave" | "group.member.remove" => Some(Self::MemberRemove),
-            _ => None,
-        }
-    }
-}
-
 /// Why a verified Push session could not reconcile its durable receive epoch.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum ReceiveEpochReconcileFailure {
@@ -288,10 +255,6 @@ pub enum SdkError {
     AccountNotOpen(String),
     #[error("account restore is pending: {0}")]
     AccountRestorePending(String),
-    #[error("account restore failed for {account_id}: {reason}")]
-    AccountRestoreFailed { account_id: String, reason: String },
-    #[error("account manifest is unreadable")]
-    AccountManifestUnreadable,
     #[error("{code}: {message}")]
     LocalBusRefused { code: String, message: String, body: Box<serde_json::Value> },
     #[error("{message}")]
@@ -300,16 +263,14 @@ pub enum SdkError {
     TaskDeliveryTooLarge { bytes: usize, limit: usize },
     #[error("{message}")]
     SurfaceRefused { reason: crate::SurfaceRefusalCode, message: String },
-    #[error("{operation:?} refused: {source}")]
-    GroupRefused {
-        operation: GroupOperation,
-        #[source]
-        source: Box<SdkError>,
-    },
     #[error("surface delivery too large: {bytes} bytes exceeds {limit}")]
     SurfaceDeliveryTooLarge { bytes: usize, limit: usize },
     #[error("surface checkpoint does not match its owning row")]
     SurfaceCheckpointMismatch,
+    /// The saved central push key set checkpoint is not the current record list format (for
+    /// example one written by an earlier pre-release build). No legacy format is read before v1.
+    #[error("push key set checkpoint gateway.push.keyset.v1 is malformed: {0}")]
+    PushKeysetCheckpointMalformed(String),
     #[error("contact root replacement requires confirmation")]
     ContactConfirmationRequired(Box<crate::ContactRootChange>),
     #[error("contact lookup unavailable: {0}")]
@@ -326,6 +287,9 @@ pub enum SdkError {
     ReplayMismatch,
     #[error("inbound state not ready: {0}")]
     InboundPending(String),
+    /// A rollback-only MLS preview lost its read-set comparison before projection.
+    #[error("inbound state not ready: MLS receive snapshot changed; prepare again")]
+    ReceiveSnapshotChanged,
     #[error("inbound state not ready: sender manifest must be prepared")]
     SenderManifestRequired { root: String },
     #[error("inbound state not ready: native current-head freshness expired; refresh directory")]
@@ -375,6 +339,9 @@ pub enum SdkError {
     /// The node refused push route control with its typed refusal (not a session fault).
     #[error("push route refused: {0:?}")]
     PushRouteRefused(crate::GatewayPushRouteRefusal),
+    /// The node refused `device.push_route.test`; same bus code as [`Self::PushRouteRefused`].
+    #[error("push test refused: {refusal:?}")]
+    PushTestRefused { refusal: crate::GatewayPushRouteRefusal, retry_after_ms: Option<u64> },
     #[error("own-device authorization refresh failed: {0}")]
     OwnDeviceAuthorizationRefreshFailed(String),
     #[error("gateway session is not established")]
@@ -383,6 +350,9 @@ pub enum SdkError {
     InvalidGatewayCursor(String),
     #[error("local bus error: {0}")]
     LocalBus(String),
+    /// MLS runtime failure; `code` is the typed `ramflux-mls` code (`credential_rejected`, ...).
+    #[error("mls {code}: {detail}")]
+    Mls { code: &'static str, detail: String },
     #[error("local bus peer credential check failed")]
     LocalBusPermissionDenied,
     #[error("capability denied: {0}")]

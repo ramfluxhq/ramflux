@@ -9,7 +9,7 @@ use super::{
 };
 use crate::bus::dispatch::task_transport::prepared::Draft;
 use crate::bus::{
-    connection_manager::{AccountWork, SessionContext},
+    connection_manager::SessionContext,
     couriers::{federation, writer::Writer},
     dispatch::{task_approval, task_approval_transport, task_transport},
 };
@@ -20,9 +20,6 @@ use std::sync::{Arc, Mutex};
 
 const QUEUED: usize = 8;
 const RUNNING: usize = 4;
-#[cfg(test)]
-#[path = "background_tests.rs"]
-mod tests;
 
 type Pending = Arc<Mutex<BTreeSet<String>>>;
 struct Ticket {
@@ -74,7 +71,7 @@ struct Plan {
 
 pub(crate) async fn run(
     context: SessionContext,
-    writer: mpsc::Sender<AccountWork>,
+    writer: crate::bus::connection_manager::WorkSender,
     queue: Arc<tokio::sync::Mutex<mpsc::Receiver<Work>>>,
 ) {
     let mut cancel = context.cancel.clone();
@@ -138,7 +135,7 @@ async fn pass(
             if applied.is_ok()
                 && let Some(completed) = &account.test_task_deliveries_applied
             {
-                completed.add_permits(1);
+                let _ = completed.try_send(failure_item.key.clone());
             }
             applied
         })
@@ -169,10 +166,7 @@ fn routing_fingerprint(
 ) -> Result<serde_json::Value, SdkError> {
     let db = account.client.account_db()?;
     let thread = db.client_record("conversation", conversation)?;
-    let group = thread.as_ref().and_then(|row| row["group_id"].as_str());
-    let state = group.map(|group| account.client.group_state(group)).transpose()?;
-    let shared = group.map(|group| db.shared_group_state(group)).transpose()?.flatten();
-    Ok(json!({"thread":thread,"group":state,"shared":shared.map(|state|state.snapshot().clone())}))
+    Ok(json!({"thread":thread}))
 }
 fn prepare(
     account: &mut LocalBusAccountState,
@@ -194,7 +188,7 @@ fn prepare(
             charge(account, &item, reason)?;
             #[cfg(test)]
             if let Some(completed) = &account.test_task_deliveries_applied {
-                completed.add_permits(1);
+                let _ = completed.try_send(item.key.clone());
             }
             return Ok(None);
         }
@@ -275,7 +269,7 @@ async fn send(context: &SessionContext, writer: &Writer, mut plan: Plan) -> Resu
     for mut draft in std::mem::take(&mut plan.drafts) {
         let request = std::mem::replace(
             &mut draft.request,
-            crate::client::routed::SendMaterialRequest { root: None, prekey: None },
+            crate::client::routed::SendMaterialRequest { root: None, prekey: None, dm: None },
         );
         let route = draft.target.federation.clone();
         let commitment = draft.target.identity.root_commitment().to_owned();

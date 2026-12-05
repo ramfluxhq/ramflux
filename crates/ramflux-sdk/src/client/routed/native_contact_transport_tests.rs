@@ -41,6 +41,13 @@ fn native_state(
     target: &mut NativeFixture,
     directory: &Directory,
 ) -> Result<LocalBusDaemonState, SdkError> {
+    if let (Some(left), Some(right)) =
+        (sender.manifest.custody.clone(), target.manifest.custody.clone())
+    {
+        sender.client.stage_candidate_pins(&right, &target.client.own_account_anchor()?)?;
+        target.client.stage_candidate_pins(&left, &sender.client.own_account_anchor()?)?;
+    }
+    crate::client::native_test_support::mls::ensure_dm(&sender.client, &target.client, 0)?;
     let mut accounts = BTreeMap::new();
     for fixture in [&mut *sender, &mut *target] {
         let mut config = fixture.config.clone();
@@ -209,6 +216,10 @@ async fn native_contact_request_crosses_body() -> TestResult {
         }),
     );
     sender.client.persist_observed_identity_directory_now(&target.manifest)?;
+    if let Some(custody) = sender.manifest.custody.clone() {
+        target.client.stage_candidate_pins(&custody, &sender.client.own_account_anchor()?)?;
+    }
+    crate::client::native_test_support::mls::ensure_dm(&sender.client, &target.client, 0)?;
     sender.client.stage_contact_request(&target.manifest, "native-transport-contact", None)?;
     let mut intent = sender
         .client
@@ -285,7 +296,6 @@ async fn first_direct_after_native_contact(
     );
     let prepared = sender.client.prepare_authored_message(
         &mut message,
-        None,
         &ramflux_protocol::message::Message { text: "first message".into(), ..Default::default() },
     )?;
     let context = sender
@@ -308,6 +318,7 @@ async fn first_direct_after_native_contact(
     let sealed =
         sender.client.seal_routed_as(engine, &message, &prepared.wire, Route::direct()).await?;
     let envelope = crate::dm::gateway_envelope_from_sealed(
+        &sender.client,
         &crate::bus::connection_manager::SessionMetadata::sealing_config_for(&sender.config)?,
         &mut message,
         sealed,

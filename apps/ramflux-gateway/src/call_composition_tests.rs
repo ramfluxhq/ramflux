@@ -13,6 +13,8 @@ use std::{
     time::Duration,
 };
 use tokio::sync::mpsc;
+#[path = "call_composition_mls.rs"]
+mod mls;
 
 #[derive(Clone, Copy)]
 enum ReplyMode {
@@ -45,7 +47,8 @@ impl GatewaySessionFrameSink for Sink {
     }
     fn send_frame<'a>(&'a mut self, body: &'a [u8]) -> GatewaySessionFrameFuture<'a, ()> {
         Box::pin(async move {
-            if body.len() > 64 * 1024 {
+            // Startup also carries MLS KeyPackage batches, not just small call controls.
+            if body.len() > ramflux_transport::MAX_GATEWAY_FRAME_BYTES {
                 return Err(TransportError::FrameTooLarge { len: body.len() });
             }
             let kind: serde_json::Value = ramflux_protocol::parse_i_json(body)?;
@@ -283,7 +286,12 @@ fn capable_page(system: &NativeScenario, path: &str) -> anyhow::Result<serde_jso
 async fn router_connection(
     connection: ramflux_transport::MeshQuicConnection,
     system: Arc<NativeScenario>,
+    mls: Arc<mls::Routes>,
 ) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        connection.peer_spiffe_uri() == Some("spiffe://node-test/ramflux-gateway/ramflux-gateway"),
+        "native router fixture requires the authenticated gateway"
+    );
     for _ in 0..64 {
         let accepted = tokio::time::timeout(
             Duration::from_secs(20),
@@ -299,7 +307,10 @@ async fn router_connection(
             ramflux_transport::MeshQuicAcceptedWireRequest::Json(accepted) => {
                 let request = &accepted.request;
                 let now = ramflux_node_core::now_unix_seconds();
-                let body = if request.path == "/mvp0/ack-bound" {
+                let body = if let Some((status, body)) = mls.route(request, &system)? {
+                    accepted.write_json_response(status, &body).await?;
+                    continue;
+                } else if request.path == "/mvp0/ack-bound" {
                     serde_json::to_value(acknowledge(
                         &system,
                         &ramflux_protocol::canonical_json_bytes(&request.body)?,
@@ -452,10 +463,11 @@ async fn run(mode: ReplyMode, follow: Option<&'static str>) -> anyhow::Result<()
         let mesh=ramflux_transport::MeshQuicServer::bind_with_pem_roots_provider("127.0.0.1:0",&router.tls,Arc::new(move||Ok(vec![gateway_ca.clone()])))?;
         context.router=crate::RouterMeshClient {endpoint:"127.0.0.1:0".into(),server_name:"ramflux-router".into(),tls:gateway.tls.clone(),client:ramflux_transport::MeshHttpClient::new(),async_mesh:Some(crate::RouterAsyncMeshClient {endpoint:mesh.local_addr()?.to_string(),server_name:"ramflux-router".into(),tls:gateway.tls,peer_ca_pems:vec![router.ca_pem]})};
         let native=Arc::clone(&system);
+        let mls=Arc::new(mls::Routes::default());
         let mut tasks=Tasks(vec![tokio::spawn(async move {
             let mut connections=tokio::task::JoinSet::new();
             loop {tokio::select! {
-                connection=mesh.accept_connection(),if connections.len()<8=>{connections.spawn(router_connection(connection?,Arc::clone(&native)));},
+                connection=mesh.accept_connection(),if connections.len()<8=>{connections.spawn(router_connection(connection?,Arc::clone(&native),Arc::clone(&mls)));},
                 result=connections.join_next(),if !connections.is_empty()=>{if let Some(result)=result {result??;}},
             }}
         })]);
@@ -472,7 +484,9 @@ async fn run(mode: ReplyMode, follow: Option<&'static str>) -> anyhow::Result<()
         bob.config.tcp_gateway_addr=alice.config.tcp_gateway_addr;
         bob.config.server_name=alice.config.server_name.clone();
         bob.config.ca_cert=alice.config.ca_cert.clone();
+        alice.prepare_call_peer(bob.manifest.clone())?;
         bob.prepare_call_peer(alice.manifest.clone())?;
+        alice.seed_dm_pair(&bob)?;
         let replies=Arc::new(Mutex::new(Replies {first:None,mode,answered_only:false,count:0,decisions:Vec::new()}));
         let mut host=Box::pin(attach_native(alice,&context,&replies,&mut tasks,&system)).await?;
         let ids=host.stage_calls(bob.manifest.clone())?;

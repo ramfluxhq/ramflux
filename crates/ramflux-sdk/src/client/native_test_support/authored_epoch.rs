@@ -1,83 +1,75 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Span Brain
 
-//! A newly certified target incarnation never exposes an older epoch's cached attestation.
+//! New target incarnations never gain pre-Add ciphertext keys; history import is the only path.
 use super::*;
-use crate::client::routed::SendMaterial;
 use ramflux_protocol::message as g;
 
 #[tokio::test(flavor = "current_thread")]
-async fn own_authored_history_target_epoch_rechecks_before_cached_exposure_and_restages()
+async fn own_authored_history_import_survives_a_target_recertification_without_duplicates()
 -> TestResult {
-    let mut source = Fixture::new("authored-epochs-source").await?;
-    let peer = Fixture::new("authored-epochs-peer").await?;
-    let conversation = g::dm_scope::derive(
-        &source.client.own_account_anchor()?,
-        &peer.client.own_account_anchor()?,
-    )?;
-    source.client.persist_observed_identity_directory_now(&peer.manifest)?;
-    source.client.establish_friend_link(
-        "authored-link",
-        &source.client.own_account_anchor()?,
-        &peer.client.own_account_anchor()?,
-    )?;
-    source
-        .client
-        .receive_generated_own_contact(&super::authored::authored_contact(&source, &peer)?)?;
-    let identity = source.client.allocate_generated_identity(
-        &conversation,
-        crate::client::generated_identity::now_ms(),
-        false,
-    )?;
-    let owner = ramflux_protocol::encode_base64url(&identity.id);
-    let exact = RamfluxClient::encode_generated_inner(
-        identity,
-        &g::Content {
-            value: Some(g::content::Value::Message(g::Message {
-                text: "epoch scoped capture".into(),
-                ..Default::default()
-            })),
-        },
-    )?;
-    super::authored::capture_before_enrollment(&source, &peer, &conversation, &owner, &exact)?;
-    let mut target = source.enroll_sibling("authored-epochs-target", "target").await?;
-    let first =
-        source.client.prepare_authored_history(&source.config)?.ok_or("first epoch plan")?;
-    let (first, old) = source
-        .client
-        .seal_authored_history(
-            &crate::bus::connection_manager::SessionMetadata::sealing_config_for(&source.config)?,
-            first,
-            source.material_for(&target)?,
-        )?
-        .ok_or("first epoch sealed")?;
-    certify_target_epoch(&mut source, &mut target, 2)?;
-    assert!(
+    super::watchdog::within(async {
+        let mut source = Fixture::new("authored-epochs-source").await?;
+        let peer = Fixture::new("authored-epochs-peer").await?;
+        let conversation = g::dm_scope::derive(
+            &source.client.own_account_anchor()?,
+            &peer.client.own_account_anchor()?,
+        )?;
+        source.client.persist_observed_identity_directory_now(&peer.manifest)?;
+        source.client.establish_friend_link(
+            "authored-link",
+            &source.client.own_account_anchor()?,
+            &peer.client.own_account_anchor()?,
+        )?;
         source
             .client
-            .seal_authored_history(
-                &crate::bus::connection_manager::SessionMetadata::sealing_config_for(
-                    &source.config
-                )?,
-                first,
-                SendMaterial { manifest: None, bundle: None }
-            )?
-            .is_none()
-    );
-    let next =
-        source.client.prepare_authored_history(&source.config)?.ok_or("second epoch plan")?;
-    let (_, fresh) = source
-        .client
-        .seal_authored_history(
-            &crate::bus::connection_manager::SessionMetadata::sealing_config_for(&source.config)?,
-            next,
-            source.material_for(&target)?,
-        )?
-        .ok_or("second epoch sealed")?;
-    assert_ne!(old.envelope_id, fresh.envelope_id);
-    assert_ne!(old.encrypted_payload, fresh.encrypted_payload);
-    assert_eq!(source.client.account_db()?.actor_state_keys("own-history/staged/")?.len(), 2);
-    Ok(())
+            .receive_generated_own_contact(&super::authored::authored_contact(&source, &peer)?)?;
+        let identity = source.client.allocate_generated_identity(
+            &conversation,
+            crate::client::generated_identity::now_ms(),
+            false,
+        )?;
+        let owner = ramflux_protocol::encode_base64url(&identity.id);
+        let identity_id = identity.id.clone();
+        let exact = RamfluxClient::encode_generated_inner(
+            identity,
+            &g::Content {
+                value: Some(g::content::Value::Message(g::Message {
+                    text: "epoch scoped capture".into(),
+                    ..Default::default()
+                })),
+            },
+        )?;
+        let captured = super::late_history::capture(&source, &peer, &conversation, &owner, &exact)?;
+        let mut target = source.enroll_sibling("authored-epochs-target", "target").await?;
+        captured.admit_and_refuse(&source, &peer, &target)?;
+        let exported = source.client.export_generated_history_item(&identity_id)?;
+        assert!(
+            target.client.import_generated_history_message(
+                &source.client.owned_device_identity()?,
+                &exported
+            )?,
+            "history import must restore pre-enrollment content"
+        );
+        captured.assert_refused(&target, &peer.client.own_account_anchor()?)?;
+        certify_target_epoch(&mut source, &mut target, 2)?;
+        assert!(
+            !captured.import(&source, &target)?,
+            "recertification must not duplicate transferred history"
+        );
+        assert_eq!(
+            source.client.export_generated_history_item(&identity_id)?,
+            exported,
+            "the retained original evidence is unchanged by a target recertification"
+        );
+        assert_eq!(
+            target.client.account_db()?.message_content(&owner)?,
+            Some(exact),
+            "the history importer, not access to the original ciphertext, preserves the content"
+        );
+        Ok(())
+    })
+    .await?
 }
 
 fn certify_target_epoch(source: &mut Fixture, target: &mut Fixture, epoch: u64) -> TestResult {

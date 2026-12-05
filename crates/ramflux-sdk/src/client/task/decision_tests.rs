@@ -329,8 +329,7 @@ fn writer_restart_preserves_committed_decision_and_global_replay_protection() ->
     )?;
     assert!(project(&f.agent, &intent)?.accepted);
     let before = f.agent.task_get(Some("thread"), "task")?;
-    drop(f.agent.active_account_db.take());
-    f.agent.unlock_account("agent", b"task-test-secret")?;
+    crate::client::native_test_support::bus::reopen_account(&mut f.agent.0, "agent")?;
     assert_eq!(f.agent.task_get(Some("thread"), "task")?, before);
     assert!(project(&f.agent, &intent)?.accepted);
     open(&f, "other")?;

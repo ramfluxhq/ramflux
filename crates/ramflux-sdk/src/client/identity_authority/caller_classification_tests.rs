@@ -44,35 +44,12 @@ const SOURCES: &[(&str, &str, [usize; 4])] = &[
             env!("CARGO_MANIFEST_DIR"),
             "/src/bus/dispatch/call_driver/background.rs"
         )),
-        [1, 0, 0, 0],
-    ),
-    (
-        "bus/dispatch/call_lease.rs",
-        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/bus/dispatch/call_lease.rs")),
-        [1, 0, 0, 0],
-    ),
-    (
-        "bus/dispatch/group/history.rs",
-        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/bus/dispatch/group/history.rs")),
-        [0, 0, 0, 0],
-    ),
-    (
-        "bus/dispatch/shared_group_transfer_tests.rs",
-        include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/src/bus/dispatch/shared_group_transfer_tests.rs"
-        )),
         [0, 0, 0, 0],
     ),
     (
         "bus/dispatch/surface_own_tests.rs",
         include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/bus/dispatch/surface_own_tests.rs")),
         [0, 1, 0, 0],
-    ),
-    (
-        "bus/group_delivery.rs",
-        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/bus/group_delivery.rs")),
-        [3, 0, 0, 0],
     ),
     (
         "bus/native_account.rs",
@@ -108,26 +85,6 @@ const SOURCES: &[(&str, &str, [usize; 4])] = &[
         [1, 0, 0, 0],
     ),
     (
-        "client/group.rs",
-        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/client/group.rs")),
-        [1, 0, 0, 0],
-    ),
-    (
-        "client/group_control_roots.rs",
-        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/client/group_control_roots.rs")),
-        [1, 0, 0, 0],
-    ),
-    (
-        "client/group_identity.rs",
-        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/client/group_identity.rs")),
-        [3, 0, 0, 0],
-    ),
-    (
-        "client/group_session.rs",
-        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/client/group_session.rs")),
-        [0, 1, 0, 0],
-    ),
-    (
         "client/identity_authority/custody_directory.rs",
         include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -160,14 +117,6 @@ const SOURCES: &[(&str, &str, [usize; 4])] = &[
         [0, 0, 0, 0],
     ),
     (
-        "client/identity_authority/group_review_r3_tests.rs",
-        include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/src/client/identity_authority/group_review_r3_tests.rs"
-        )),
-        [0, 1, 0, 0],
-    ),
-    (
         "client/identity_authority/mod.rs",
         include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/client/identity_authority/mod.rs")),
         [0, 1, 1, 0],
@@ -178,7 +127,7 @@ const SOURCES: &[(&str, &str, [usize; 4])] = &[
             env!("CARGO_MANIFEST_DIR"),
             "/src/client/identity_authority/proof_lifetime_tests.rs"
         )),
-        [5, 0, 0, 0],
+        [2, 0, 0, 0],
     ),
     (
         "client/identity_authority/review_r2_tests.rs",
@@ -186,7 +135,7 @@ const SOURCES: &[(&str, &str, [usize; 4])] = &[
             env!("CARGO_MANIFEST_DIR"),
             "/src/client/identity_authority/review_r2_tests.rs"
         )),
-        [0, 4, 0, 0],
+        [2, 0, 0, 0],
     ),
     (
         "client/identity_authority/tests.rs",
@@ -194,7 +143,7 @@ const SOURCES: &[(&str, &str, [usize; 4])] = &[
             env!("CARGO_MANIFEST_DIR"),
             "/src/client/identity_authority/tests.rs"
         )),
-        [0, 2, 0, 0],
+        [0, 0, 0, 0],
     ),
     (
         "client/identity_authority/verify.rs",
@@ -208,14 +157,6 @@ const SOURCES: &[(&str, &str, [usize; 4])] = &[
         "client/own_device_sync.rs",
         include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/client/own_device_sync.rs")),
         [0, 0, 0, 0],
-    ),
-    (
-        "client/own_group_lazy_authority.rs",
-        include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/src/client/own_group_lazy_authority.rs"
-        )),
-        [1, 0, 0, 0],
     ),
     (
         "client/own_sent_delivery.rs",
@@ -256,7 +197,7 @@ const SOURCES: &[(&str, &str, [usize; 4])] = &[
     (
         "client/routed/discovery_tests.rs",
         include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/client/routed/discovery_tests.rs")),
-        [1, 0, 0, 0],
+        [0, 0, 0, 0],
     ),
     (
         "client/routed/object_slot.rs",
@@ -282,47 +223,6 @@ const SOURCES: &[(&str, &str, [usize; 4])] = &[
         "client/routed/session.rs",
         include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/client/routed/session.rs")),
         [0, 1, 0, 0],
-    ),
-    (
-        "client/shared_group/bootstrap.rs",
-        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/client/shared_group/bootstrap.rs")),
-        [1, 0, 0, 0],
-    ),
-    (
-        "client/shared_group/controls.rs",
-        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/client/shared_group/controls.rs")),
-        [1, 0, 0, 0],
-    ),
-    (
-        "client/shared_group/invitations.rs",
-        include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/src/client/shared_group/invitations.rs"
-        )),
-        [1, 0, 0, 0],
-    ),
-    (
-        "client/shared_group/own_consent.rs",
-        include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/src/client/shared_group/own_consent.rs"
-        )),
-        [1, 1, 0, 0],
-    ),
-    (
-        "client/shared_group/requests.rs",
-        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/client/shared_group/requests.rs")),
-        [1, 1, 0, 0],
-    ),
-    (
-        "client/shared_group/routes.rs",
-        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/client/shared_group/routes.rs")),
-        [1, 0, 0, 0],
-    ),
-    (
-        "client/shared_group/transfer.rs",
-        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/client/shared_group/transfer.rs")),
-        [2, 1, 0, 0],
     ),
     (
         "client/surface/resync_request.rs",
@@ -397,6 +297,13 @@ fn scan_historical_consumers(
     Ok(())
 }
 
+const HISTORICAL_TASK_SITES: &[(&str, &str)] = &[
+    // Retained task carrier signatures use witnessed historical membership, never live admission.
+    ("client/task/historical.rs:51", "project_historical_task_event"),
+    // Historical committed certificates retain native signature checks without a network fetch-age check.
+    ("client/task/certificate.rs:161", "check_task_certificate_at"),
+];
+
 // Historical scope bypasses only the fetch-age clock. The retained-input worker
 // rechecks receipt/header/source/scope, discards ephemeral and native controls,
 // and permits only projection backed by the retained verified native origin.
@@ -407,6 +314,15 @@ fn historical_consumer_allowed(
 ) -> Result<bool, Box<dyn std::error::Error>> {
     if path.ends_with("client/raw_inner_reparse.rs") {
         return within_function(source, "install_raw_reparse", offset);
+    }
+    let source_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let relative = path.strip_prefix(&source_root).unwrap_or(path);
+    let line = source[..offset].bytes().filter(|byte| *byte == b'\n').count() + 1;
+    let site = format!("{}:{line}", relative.display());
+    for (registered, function) in HISTORICAL_TASK_SITES {
+        if &site == registered {
+            return within_function(source, function, offset);
+        }
     }
     // This terminal comparison defines the clock-only bypass, not a consumer.
     Ok(path.ends_with("client/identity_authority/custody_freshness.rs")
@@ -446,5 +362,34 @@ fn historical_reparse_scope_does_not_admit_another_authority_consumer()
         !historical_consumer_allowed(path, &planted, offset)?,
         "a new authority consumer requires its own review"
     );
+    for (path, source) in [
+        ("client/task/historical.rs", include_str!("../task/historical.rs")),
+        ("client/task/certificate.rs", include_str!("../task/certificate.rs")),
+    ] {
+        let path = std::path::Path::new(path);
+        for (offset, _) in source.match_indices(&needle) {
+            assert!(historical_consumer_allowed(path, source, offset)?);
+            assert!(
+                !historical_consumer_allowed(
+                    &path.with_file_name("unreviewed.rs"),
+                    source,
+                    offset
+                )?,
+                "a historical registration cannot authorize another source file"
+            );
+            assert!(
+                !historical_consumer_allowed(path, &format!("\n{source}"), offset + 1)?,
+                "a moved historical site requires its exact registration to be updated"
+            );
+        }
+        let planted = format!(
+            "{source}\nfn new_authority() {{ client.trusted_device({needle}, source); }}\n"
+        );
+        let offset = planted.rfind(&needle).ok_or("planted task history consumer")?;
+        assert!(
+            !historical_consumer_allowed(path, &planted, offset)?,
+            "task historical projection cannot authorize another consumer"
+        );
+    }
     Ok(())
 }

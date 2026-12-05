@@ -192,6 +192,9 @@ pub fn ordinary_session_admitted(
     account_id: &str,
 ) -> Result<bool, SdkError> {
     let root = client.account_index()?.root();
+    if client.account_db()?.authority_refresh_pending()? {
+        return Ok(false);
+    }
     let adoption = client.account_db()?.pairing_adoption()?;
     let installed = install_store::read_installed(root, account_id)?;
     if let (Some(install), Some(adoption)) = (&installed, &adoption)
@@ -657,7 +660,7 @@ fn wire(error: &WireError) -> SdkError {
 /// Unlock through the ordinary data-store path after a private provider returns a secret.
 ///
 /// # Errors
-/// `VaultUnavailable` on provider refusal; existing data-store errors on a wrong secret.
+/// `credential_input_refused` on provider refusal; data-store errors on a wrong secret.
 pub fn unlock_with_provider(
     client: &mut crate::RamfluxClient,
     account_id: &str,

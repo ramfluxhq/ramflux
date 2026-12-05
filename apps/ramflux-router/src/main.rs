@@ -1,17 +1,21 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Span Brain
 
+mod attachment_reader;
 mod attachment_renew_home;
 mod attachment_source;
 mod cross_node_forward;
 mod cross_node_submit;
 mod custody_listener;
+mod dm_routes;
 #[cfg(test)]
 mod durable_ingress_registry;
 mod durable_mode;
 #[cfg(test)]
 mod entry_admission_tests;
 mod forward_http;
+mod group_routes;
+mod group_wakes;
 mod handlers;
 mod home_migration;
 mod identity_authority;
@@ -116,6 +120,7 @@ fn run_service(service: &'static str) -> anyhow::Result<()> {
         router.enable_custody(&config)?;
         custody_listener::start(&config, Arc::clone(&router))?;
         retention::start(Arc::clone(&router));
+        group_routes::start(&config, Arc::clone(&router))?;
         serve_router_mesh_from_env(&config, &router)?;
         #[cfg(feature = "itest-http")]
         if ramflux_node_core::environment::var("RAMFLUX_ITEST_HTTP").as_deref() == Ok("1") {

@@ -4,6 +4,7 @@
 pub mod access;
 mod auto_dial;
 pub(crate) mod call_resolution;
+pub mod device_policy;
 pub mod engine;
 mod ephemeral;
 pub(crate) mod transport_opener;
@@ -29,7 +30,9 @@ mod custody;
 #[path = "submit_tests.rs"]
 mod submit_tests;
 pub use custody::GatewayCustodyConfig;
-pub(crate) use custody::{connect_proof, discover_node, proof_network_config};
+pub(crate) use custody::{
+    connect_proof, discover_node, proof_network_config, publish_branch_renewal,
+};
 
 #[cfg(all(test, feature = "http-connect-proxy", not(windows)))]
 mod proxy_tests;

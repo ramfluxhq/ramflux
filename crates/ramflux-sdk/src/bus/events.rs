@@ -95,7 +95,7 @@ fn lagged(subscriber: &LocalBusSubscriber, event: &LocalBusFrame) {
         "dropped_frame_id": event.frame_id,
         "dropped_topic": event.method,
     });
-    let _ = subscriber.outbound.try_send(frame);
+    subscriber.outbound.signal_lag(frame);
 }
 
 enum PageEnd {
@@ -243,7 +243,25 @@ fn journal_entry(
     {
         client.project_deferred_surface(conversation, message)?;
     }
-    let projected = super::journal::project(client, entry)?;
+    let mut projected = super::journal::project(client, entry)?;
+    let mut live_mls: Option<(String, serde_json::Value)> = None;
+    if entry.table_name == "runtime_actor_state"
+        && let Some(kind) = entry.keys.get("state_kind").and_then(serde_json::Value::as_str)
+        && let Some((topic, _)) = super::dispatch::conversation_security::event_kind(kind)
+        && let Some(body) = super::dispatch::conversation_security::load_event(client, kind)?
+    {
+        projected.push((topic.to_owned(), body.clone(), None));
+        live_mls = Some((topic.to_owned(), body));
+    }
+    if entry.table_name == "runtime_actor_state"
+        && let Some(key) = entry.keys.get("state_kind").and_then(serde_json::Value::as_str)
+        && key.starts_with("mls-group-event/")
+        && let Some(event) = crate::mls::group::load_event(client, key)?
+    {
+        let body = event;
+        projected.push(("group.event".to_owned(), body.clone(), None));
+        live_mls = Some(("group.event".to_owned(), body));
+    }
     db.journal_outbox(entry.sequence, &projected, now_unix_timestamp())?;
     // Expiry retries keep runtime correlation without changing command acknowledgements.
     let attribution = if let Some((_, expiry)) =
@@ -253,6 +271,13 @@ fn journal_entry(
     } else {
         request
     };
+    if let Some((topic, body)) = &live_mls
+        && topic == "group.event"
+        && let Some(stored) = db.latest_journal_event(topic)?
+        && &stored.body == body
+    {
+        return Ok(super::journal::frame(attribution, account_id, stored));
+    }
     let mut frame = local_bus_event(
         attribution,
         account_id,
@@ -261,6 +286,10 @@ fn journal_entry(
         serde_json::to_value(entry)?,
     );
     frame.frame_id = format!("outbox_{}", entry.sequence);
+    if let Some((topic, body)) = live_mls {
+        frame.method = topic;
+        frame.body = body;
+    }
     Ok(frame)
 }
 
@@ -330,6 +359,17 @@ fn handoff(
 
 fn elapsed_ms(started: tokio::time::Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Inserts `at` on a nested group event. The engine payload is not flattened.
+pub(crate) fn stamp_group_event(event: &impl serde::Serialize, at_ms: u64) -> serde_json::Value {
+    let Ok(mut body) = serde_json::to_value(event) else {
+        return serde_json::json!({ "at": at_ms });
+    };
+    if let Some(map) = body.as_object_mut() {
+        map.insert("at".to_owned(), serde_json::Value::from(at_ms));
+    }
+    body
 }
 
 #[cfg(test)]

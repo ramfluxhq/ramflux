@@ -166,7 +166,49 @@ impl IdentityRegistry {
         Ok(outcome)
     }
 }
+fn require_publish_base(
+    outcome: &PinOutcome,
+    previous: Option<&Envelope<DeviceSet>>,
+    publication: &CustodyPublication,
+) -> Result<(), NodeCoreError> {
+    // Preserve same-epoch conflict evidence before checking a newer write's base.
+    if *outcome == PinOutcome::Advanced
+        && let Some(previous) = previous
+    {
+        let same_master =
+            previous.body.master_certificate == publication.record.body.master_certificate;
+        if same_master
+            && publication.record.body.master_certificate.body.custody_kind
+                == ramflux_protocol::custody::CustodyKind::LocalHuman
+        {
+            let current_hash = ramflux_protocol::custody::object_hash(previous)
+                .map_err(|e| reject(&e.to_string()))?;
+            if publication.record.body.previous_record_hash.as_deref()
+                != Some(current_hash.as_str())
+            {
+                return Err(NodeCoreError::CustodyHeadChanged);
+            }
+            if ramflux_crypto::custody::verify_branch_extensions(previous, &publication.record)
+                .map_err(|e| crypto(&e))?
+            {
+                ramflux_crypto::custody::verify_branch_renewal_only(previous, &publication.record)
+                    .map_err(|e| crypto(&e))?;
+            }
+        }
+    }
+    Ok(())
+}
 impl RouterCore {
+    /// True when `anchor` is an account homed on this node: a custody record or a registered
+    /// root. The `dm_order` orderer of a group is the home of its smaller anchor.
+    #[must_use]
+    pub fn homes_anchor(&self, anchor: &str) -> bool {
+        let control = self.control.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let identities = &control.mvp1_identities;
+        identities.custody.records.contains_key(anchor)
+            || identities.root_public_keys_by_commitment.contains_key(anchor)
+    }
+
     pub(crate) fn custody_anchor_known(&self, anchor: &str) -> bool {
         self.control
             .lock()
@@ -213,6 +255,60 @@ impl RouterCore {
         store: &RouterRedbStore,
         source: std::net::IpAddr,
     ) -> Result<Envelope<DeviceSet>, NodeCoreError> {
+        // Share the existing logical root writer lease with home cutover. No control mutex
+        // or database transaction is retained during notification RPCs. This closes the
+        // durable-commit/cache-apply gap for competing human heads, including fork evidence.
+        let _root = if publication.record.body.master_certificate.body.custody_kind
+            == ramflux_protocol::custody::CustodyKind::LocalHuman
+        {
+            Some(store.migration_root_barrier(&publication.record.body.account_anchor).map_err(
+                |error| match error {
+                    NodeCoreError::HomeMigration(
+                        ramflux_protocol::home_migration::Refusal::MigrationInProgress,
+                    ) => NodeCoreError::Capacity { resource: "custody publication writer" },
+                    error => error,
+                },
+            )?)
+        } else {
+            None
+        };
+        for _ in 0..3 {
+            match self.publish_custody_once(publication, now, store, source) {
+                Err(NodeCoreError::SendAuthority(
+                    crate::send_authority::SendAuthorityError::Conflict,
+                )) => {
+                    if let Some(state) =
+                        store.custody_account_state(&publication.record.body.account_anchor)?
+                    {
+                        let mut control =
+                            self.control.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let registry = &mut control.mvp1_identities;
+                        let pins =
+                            registry.custody.pins_for(&publication.record.body.account_anchor);
+                        if state
+                            .pins
+                            .require_floor(&pins, &publication.record.body.account_anchor)
+                            .is_ok()
+                        {
+                            registry.apply_custody_account(
+                                publication.record.body.account_anchor.clone(),
+                                state,
+                            )?;
+                        }
+                    }
+                }
+                result => return result,
+            }
+        }
+        Err(NodeCoreError::Capacity { resource: "custody publication changed" })
+    }
+    fn publish_custody_once(
+        &self,
+        publication: &CustodyPublication,
+        now: u64,
+        store: &RouterRedbStore,
+        source: std::net::IpAddr,
+    ) -> Result<Envelope<DeviceSet>, NodeCoreError> {
         let mut control = self.control.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let registry = &mut control.mvp1_identities;
         let anchor = &publication.record.body.account_anchor;
@@ -251,6 +347,7 @@ impl RouterCore {
         let pruned_before = pins.pruned_evidence(anchor);
         let outcome =
             pins.observe_with_previous(&verified, previous).map_err(|error| crypto(&error))?;
+        require_publish_base(&outcome, previous, publication)?;
         if outcome == PinOutcome::Unchanged {
             return Ok(publication.record.clone());
         }

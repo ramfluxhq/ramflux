@@ -9,6 +9,7 @@ mod linux_paths;
 mod logging;
 #[cfg(unix)]
 mod prx;
+mod signals;
 mod utils;
 #[cfg(windows)]
 mod windows_paths;
@@ -26,6 +27,9 @@ pub(crate) enum RfError {
     #[cfg(unix)]
     #[error("Pairing command did not complete.")]
     PairingExit { code: i32 },
+    #[cfg(unix)]
+    #[error("{0}")]
+    PairingMessage(&'static str),
     #[cfg(not(unix))]
     #[error("{command} is unsupported on this platform.")]
     UnsupportedPlatform { command: &'static str },
@@ -88,11 +92,11 @@ async fn run() -> Result<(), RfError> {
         Command::Device(command) => handlers::device::handle_device(socket, command).await,
         Command::Pairing(command) => handlers::pairing::handle(socket, command).await,
         Command::Agent(command) => handlers::agent::handle_agent(socket, command).await,
-        Command::Prx(command) => handlers::prx::handle(command).await,
+        Command::Prx(command) => handlers::prx::handle(socket, command).await,
         Command::Transfer(command) => handlers::pairing::handle_transfer(socket, command).await,
         Command::Dm(command) => handlers::dm::handle_dm(socket, command).await,
         Command::Conversation(command) => handlers::conversation_ops::handle(socket, command).await,
-        Command::Group(command) => handlers::group::handle_group(socket, command).await,
+        Command::Group(command) => handlers::group::handle(socket, command).await,
         Command::Object(command) => handlers::object::handle_object(socket, command).await,
         Command::Call(command) => handlers::call::handle_call(socket, command).await,
         Command::Bot(command) => handlers::bot::handle_bot(socket, command).await,
@@ -106,5 +110,7 @@ async fn run() -> Result<(), RfError> {
         Command::Diag(command) => handlers::diag::handle(socket, command).await,
         Command::Root(command) => handlers::root::handle(&command),
         Command::Attachment(command) => handlers::attachment::handle(socket, command).await,
+        #[cfg(feature = "itest-mls-debug")]
+        Command::Debug(command) => handlers::debug::handle(socket, command).await,
     }
 }

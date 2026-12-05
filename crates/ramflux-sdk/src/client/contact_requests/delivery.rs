@@ -7,6 +7,21 @@ use crate::client::identity_authority::HeadUse;
 use crate::prelude::*;
 use serde::{Deserialize, Serialize};
 const PREFIX: &str = "contact-request/send/";
+const REFUSED_PREFIX: &str = "contact-control-refused/";
+fn refused_key(kind: Decision, peer_root: &str) -> String {
+    let label = match kind {
+        Decision::Request => "request",
+        Decision::Accept => "accept",
+        Decision::Decline => "decline",
+    };
+    format!("{REFUSED_PREFIX}{label}/{peer_root}")
+}
+fn clear_refused(db: &AccountDb, peer_root: &str) -> Result<(), SdkError> {
+    for kind in [Decision::Request, Decision::Accept, Decision::Decline] {
+        db.remove_actor_state(&refused_key(kind, peer_root))?;
+    }
+    Ok(())
+}
 #[derive(Clone, Deserialize, Serialize)]
 pub(in crate::client) struct Intent {
     pub(super) kind: Decision,
@@ -38,8 +53,15 @@ pub(super) fn key(intent: &Intent) -> String {
 fn queue(client: &RamfluxClient) -> Result<Vec<Intent>, SdkError> {
     let db = client.account_db()?;
     let now = now_unix_timestamp();
+    let signer = client.signs_contact_consent_locally()?;
     let mut retained = Vec::new();
     for intent in db.list_actor_states::<Intent>(PREFIX)? {
+        if intent.kind != Decision::Request && !signer {
+            // A sibling cannot sign consent (PrimaryRequired); the primary sends it.
+            tracing::warn!("dropping queued contact consent control on a non-signing device");
+            db.remove_actor_state(&key(&intent))?;
+            continue;
+        }
         let closed = if intent.kind == Decision::Request {
             db.contact_request(&intent.peer_root, "outbound")?
                 .is_none_or(|row| row.request_id != intent.request_id || row.state != "pending")
@@ -50,10 +72,7 @@ fn queue(client: &RamfluxClient) -> Result<Vec<Intent>, SdkError> {
                         != if intent.kind == Decision::Accept { "accepted" } else { "declined" }
             })
         };
-        if intent.expires_at <= now
-            || closed
-            || (intent.kind != Decision::Request && intent.attempts >= 8)
-        {
+        if intent.expires_at <= now || closed {
             db.remove_actor_state(&key(&intent))?;
         } else {
             retained.push(intent);
@@ -61,20 +80,41 @@ fn queue(client: &RamfluxClient) -> Result<Vec<Intent>, SdkError> {
     }
     Ok(retained)
 }
+/// Whether the decline of `peer`'s current inbound request still waits to be sent (queued with
+/// attempts left, or deferred for capacity). The stranger scope it is sealed in stays until then.
+pub(crate) fn decline_reply_queued(client: &RamfluxClient, peer: &str) -> Result<bool, SdkError> {
+    let db = client.account_db()?;
+    let Some(request) = db.contact_request(peer, "inbound")? else { return Ok(false) };
+    if request.state != "declined" {
+        return Ok(false);
+    }
+    if super::Metadata::read(&request)?.needs_reply == Some(Decision::Decline) {
+        return Ok(true);
+    }
+    let now = now_unix_timestamp();
+    Ok(db.list_actor_states::<Intent>(PREFIX)?.iter().any(|intent| {
+        intent.kind == Decision::Decline
+            && intent.peer_root == peer
+            && intent.request_id == request.request_id
+            && intent.attempts < 8
+            && intent.expires_at > now
+    }))
+}
 fn claim_send_attempt(intent: &mut Intent, now: i64) {
     if intent.attempts < 8 {
-        intent.attempts += 1;
+        intent.attempts = intent.attempts.saturating_add(1).min(8);
     }
     intent.next_at = now.saturating_add((1_i64 << intent.attempts).min(60));
 }
 fn enqueue(client: &RamfluxClient, intent: &Intent) -> Result<(), SdkError> {
     let db = client.account_db()?;
+    clear_refused(db, &intent.peer_root)?;
     let pending = queue(client)?;
     let id = key(intent);
     if db.actor_state_exists(&id)? {
         return Ok(());
     }
-    if pending.iter().filter(|row| row.attempts < 8).count() >= 128
+    if pending.len() >= 128
         || pending.iter().filter(|row| row.peer_root == intent.peer_root).count() >= 4
     {
         return Err(SdkError::InboundPending("contact delivery capacity exhausted".into()));
@@ -117,7 +157,13 @@ impl RamfluxClient {
             }
             return Ok(());
         };
-        if request.state == "accepted" {
+        // An obsolete request cannot gate a separately accepted new relationship.
+        let superseded = self.friend_link_peer_is_accepted(&root)?
+            && self
+                .account_db()?
+                .find_friend_link(&request.link_id)?
+                .is_some_and(|link| link.capability_revoked_at.is_some());
+        if request.state == "accepted" || superseded {
             return Ok(());
         }
         if request.state != "pending" || request.expires_at <= now_unix_timestamp() {
@@ -326,6 +372,22 @@ impl RamfluxClient {
         request: &ContactRequestRecord,
         kind: Decision,
     ) -> Result<(), SdkError> {
+        if !self.signs_contact_consent_locally()? {
+            // Only the primary signs consent. A sibling learns the decision through own-device
+            // sync (`replicate_contact_acceptance` / `apply_own_contact`) and the primary sends
+            // the control, so a sibling queues nothing and clears any deferred reply marker.
+            let mut metadata = super::Metadata::read(request)?;
+            if metadata.needs_reply.take().is_some() {
+                self.account_db()?.update_contact_request_metadata(
+                    &request.contact_identity_commitment,
+                    "inbound",
+                    &request.request_id,
+                    &metadata.bytes()?,
+                )?;
+            }
+            tracing::debug!("contact response not queued: this device is not the consent signer");
+            return Ok(());
+        }
         let own = self.owned_device_identity()?;
         let metadata = super::Metadata::read(request)?;
         let issued_at = now_unix_timestamp();
@@ -374,6 +436,15 @@ impl RamfluxClient {
         }
     }
 }
+/// The decline is out: the stranger scope it travelled in can go now. A failed cleanup is
+/// logged and left to the next contact-closed pass.
+fn close_declined_scope(client: &RamfluxClient, peer_root: &str) {
+    if let Err(error) =
+        crate::bus::dispatch::conversation_security::on_contact_closed(client, peer_root)
+    {
+        tracing::warn!(%error, "stranger MLS scope cleanup after a sent decline deferred");
+    }
+}
 pub(crate) async fn flush(account: &mut LocalBusAccountState) -> Result<usize, SdkError> {
     account.client.maintain_contact_requests()?;
     let db = account.client.account_db()?;
@@ -382,7 +453,13 @@ pub(crate) async fn flush(account: &mut LocalBusAccountState) -> Result<usize, S
             account.client.stage_contact_response(&request, kind)?;
         }
     }
-    db.expire_contact_requests(now_unix_timestamp())?;
+    let now = now_unix_timestamp();
+    db.expire_contact_requests(now)?;
+    for key in db.actor_state_key_page(REFUSED_PREFIX, 64)? {
+        if db.load_actor_state::<i64>(&key)?.is_some_and(|expires_at| expires_at <= now) {
+            db.remove_actor_state(&key)?;
+        }
+    }
     let pending = queue(&account.client)?;
     let mut sent = 0;
     let mut attempted = 0;
@@ -417,12 +494,6 @@ pub(crate) async fn flush(account: &mut LocalBusAccountState) -> Result<usize, S
             account.client.account_db()?.remove_actor_state(&id)?;
             continue;
         }
-        if intent.attempts >= 8 {
-            if intent.kind != Decision::Request {
-                account.client.account_db()?.remove_actor_state(&id)?;
-            }
-            continue;
-        }
         if intent.next_at > now {
             continue;
         }
@@ -430,7 +501,7 @@ pub(crate) async fn flush(account: &mut LocalBusAccountState) -> Result<usize, S
             continue;
         }
         attempted += 1;
-        intent.attempts += 1;
+        intent.attempts = intent.attempts.saturating_add(1).min(8);
         intent.next_at = now.saturating_add((1_i64 << intent.attempts).min(60));
         account.client.account_db()?.persist_actor_state(&id, &intent)?;
         let mut engine = account.session_client().await?;
@@ -440,17 +511,31 @@ pub(crate) async fn flush(account: &mut LocalBusAccountState) -> Result<usize, S
             Ok((count, complete)) => {
                 sent += count;
                 if complete {
-                    account.client.account_db()?.remove_actor_state(&id)?;
+                    let db = account.client.account_db()?;
+                    db.remove_actor_state(&id)?;
+                    clear_refused(db, &intent.peer_root)?;
+                    if intent.kind == Decision::Decline {
+                        close_declined_scope(&account.client, &intent.peer_root);
+                    }
                 }
             }
             Err(error) => {
+                if is_terminal_control_refusal(&error) {
+                    let db = account.client.account_db()?;
+                    db.persist_actor_state(
+                        &refused_key(intent.kind, &intent.peer_root),
+                        &intent.expires_at,
+                    )?;
+                    db.remove_actor_state(&id)?;
+                    continue;
+                }
                 let reason_code =
                     if crate::client::recipient_home::pinned_fingerprint_required(&error) {
                         crate::client::recipient_home::PINNED_FINGERPRINT_CODE
                     } else {
                         "contact_delivery_deferred"
                     };
-                tracing::debug!(reason_code, %error,"contact control delivery deferred");
+                tracing::warn!(reason_code, %error, "contact control delivery deferred; retry later");
             }
         }
     }
@@ -482,9 +567,18 @@ pub(in crate::client) async fn deliver(
     if peer.devices.len() > 64 {
         return Err(invalid("contact request device fanout exceeds budget"));
     }
+    if peer.devices.is_empty() {
+        // The request stays queued (never reported complete) and is retried with backoff.
+        tracing::warn!(
+            principal_id = %intent.peer_root,
+            count = intent.attempts,
+            "contact control not delivered: peer manifest lists no recipient devices; retry later"
+        );
+    }
     let mut sent = 0;
     let mut complete = !peer.devices.is_empty();
-    for device in peer.devices {
+    let mut needs_open_cost = false;
+    for device in &peer.devices {
         let recipient = (intent.peer_root.clone(), device.device_id.clone());
         if intent.delivered.contains(&recipient) {
             if intent.kind != Decision::Request {
@@ -500,10 +594,24 @@ pub(in crate::client) async fn deliver(
             }
             intent.delivered.remove(&recipient);
         }
-        let result = send_one(client, engine, intent, &device, &bytes, home.as_deref()).await;
+        let result = send_one(client, engine, intent, device, &bytes, home.as_deref()).await;
         if let Err(error) = result {
             complete = false;
-            tracing::debug!(%error,"contact control recipient deferred");
+            if matches!(&error, SdkError::GatewaySessionRejected(code) if code == "send_cost_required")
+                || matches!(
+                    error.custody_refusal(),
+                    Some(ramflux_protocol::custody::CustodyRefusal::SendCostRequired)
+                )
+            {
+                needs_open_cost = true;
+            } else if is_terminal_control_refusal(&error) {
+                return Err(error);
+            }
+            tracing::warn!(
+                principal_id = %intent.peer_root,
+                %error,
+                "contact control recipient deferred; retry later"
+            );
         } else {
             if intent.kind == Decision::Request {
                 let identity =
@@ -520,8 +628,38 @@ pub(in crate::client) async fn deliver(
             sent += 1;
         }
     }
+    if needs_open_cost {
+        crate::bus::username_directory::open_messages::enqueue_control(
+            client,
+            crate::bus::username_directory::open_messages::ControlSend {
+                source_key: key(intent),
+                request_id: intent.request_id.clone(),
+                request: intent.kind == Decision::Request,
+                peer_root: intent.peer_root.clone(),
+                principal_id: peer.principal_id,
+                conversation_id: conversation(&intent.requester_root, &intent.target_root)?,
+                body: bytes.to_vec(),
+                expires_at: intent.expires_at,
+            },
+        )?;
+    }
     Ok((sent, complete))
 }
+
+fn is_terminal_control_refusal(error: &SdkError) -> bool {
+    matches!(
+        error,
+        SdkError::GatewaySessionRejected(code)
+            if matches!(code.as_str(), "recipient_blocked" | "reach_closed")
+    ) || matches!(
+        error.custody_refusal(),
+        Some(
+            ramflux_protocol::custody::CustodyRefusal::RecipientBlocked
+                | ramflux_protocol::custody::CustodyRefusal::ReachClosed
+        )
+    )
+}
+
 async fn send_one(
     client: &RamfluxClient,
     engine: &mut impl GatewaySessionAccess,
@@ -551,8 +689,8 @@ async fn send_one(
     let sealed = client
         .seal_routed_as(engine, &message, body, crate::client::routed::Route::control())
         .await?;
-    // Control carrier; no Direct report payload.
     let envelope = crate::dm::gateway_generated_envelope_from_sealed(
+        client,
         &engine.sealing_config()?,
         &mut message,
         sealed,
@@ -568,10 +706,75 @@ async fn send_one(
     Ok(())
 }
 
+impl RamfluxClient {
+    pub(crate) fn contact_control_live(&self, source: &str) -> Result<bool, SdkError> {
+        let Some(intent) = self.account_db()?.load_actor_state::<Intent>(source)? else {
+            return Ok(false);
+        };
+        let direction = if intent.kind == Decision::Request { "outbound" } else { "inbound" };
+        let state = match intent.kind {
+            Decision::Request => "pending",
+            Decision::Accept => "accepted",
+            Decision::Decline => "declined",
+        };
+        Ok(intent.expires_at > now_unix_timestamp()
+            && self
+                .account_db()?
+                .contact_request(&intent.peer_root, direction)?
+                .is_some_and(|row| row.request_id == intent.request_id && row.state == state))
+    }
+    pub(crate) fn contact_control_material(
+        &self,
+        root: &str,
+        device: &str,
+    ) -> Result<String, SdkError> {
+        material_hash(self, &self.device_identity_for_root(root, device)?)
+    }
+    pub(crate) fn contact_control_submitted(
+        &self,
+        source: &str,
+        root: &str,
+        device: &str,
+        material: &str,
+    ) -> Result<(), SdkError> {
+        let db = self.account_db()?;
+        let Some(mut intent) = db.load_actor_state::<Intent>(source)? else {
+            return Ok(());
+        };
+        if intent.peer_root != root {
+            return Err(SdkError::LocalBusPermissionDenied);
+        }
+        db.write_transaction(|| {
+            if intent.kind == Decision::Request {
+                db.mark_contact_request_delivered(
+                    &intent.request_id,
+                    &self.device_identity_for_root(root, device)?,
+                    material,
+                    now_unix_timestamp(),
+                )?;
+            }
+            intent.delivered.insert((root.into(), device.into()));
+            db.persist_actor_state(source, &intent)?;
+            Ok(())
+        })
+    }
+}
+
 pub(crate) fn status(client: &RamfluxClient, root: &str) -> Result<&'static str, SdkError> {
-    for intent in client.account_db()?.list_actor_states::<Intent>(PREFIX)? {
+    let db = client.account_db()?;
+    for intent in db.list_actor_states::<Intent>(PREFIX)? {
         if intent.peer_root == root {
             return Ok(if intent.attempts >= 8 { "failed" } else { "queued" });
+        }
+    }
+    let now = now_unix_timestamp();
+    for kind in [Decision::Request, Decision::Accept, Decision::Decline] {
+        let key = refused_key(kind, root);
+        if let Some(expires_at) = db.load_actor_state::<i64>(&key)? {
+            if expires_at > now {
+                return Ok("failed");
+            }
+            db.remove_actor_state(&key)?;
         }
     }
     Ok("submitted")
