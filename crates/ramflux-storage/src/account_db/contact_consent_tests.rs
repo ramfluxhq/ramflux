@@ -76,3 +76,33 @@ fn a_new_block_after_an_unblock_records_the_current_consent() -> TestResult {
     assert_eq!(db.friend_link("link")?.state, "rejected");
     Ok(())
 }
+
+#[test]
+fn unblocking_without_a_pre_block_record_grants_no_consent() -> TestResult {
+    let (_root, _index, db) = account("no-record")?;
+    db.establish_friend_link("link", "own", "peer")?;
+    db.block_friend_link("link", 10)?;
+    db.remove_actor_state("contact/pre-block-state/link")?;
+
+    let link = db.unblock_friend_link("link", 11)?;
+
+    assert_eq!(link.state, "rejected");
+    assert!(!link.blocked);
+    Ok(())
+}
+
+#[test]
+fn unblocking_with_a_garbled_pre_block_record_grants_no_consent() -> TestResult {
+    let (_root, _index, db) = account("garbled-record")?;
+    db.establish_friend_link("link", "own", "peer")?;
+    db.block_friend_link("link", 10)?;
+    db.connection.execute(
+        "UPDATE runtime_actor_state SET state_json=x'7b' WHERE state_kind='contact/pre-block-state/link'",
+        [],
+    )?;
+
+    let link = db.unblock_friend_link("link", 11)?;
+
+    assert_eq!(link.state, "rejected");
+    Ok(())
+}

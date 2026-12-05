@@ -99,8 +99,9 @@ pub(super) fn remember_pre_block_state(db: &Connection, link_id: &str) -> rusqli
 
 /// Lifts a block back to the consent the link had before it: an accepted contact is accepted
 /// again; a pending or declined stranger request stays without consent (`rejected`). A link
-/// that is not blocked keeps its state. A block recorded before this rule existed has no
-/// record and lifts to `accepted`, as before.
+/// that is not blocked keeps its state. An unblock never creates consent: a missing record
+/// (lost, never written, or not carried over) and an unreadable or garbled record both lift
+/// to `rejected`, so the peer needs a new contact request.
 pub(super) fn lift_link_block(db: &Connection, link_id: &str, at: i64) -> rusqlite::Result<usize> {
     let key = pre_block_key(link_id);
     let recorded: Option<Vec<u8>> = db
@@ -111,11 +112,10 @@ pub(super) fn lift_link_block(db: &Connection, link_id: &str, at: i64) -> rusqli
         )
         .optional()?;
     let restored = match recorded {
-        None => "accepted",
         Some(bytes) if serde_json::from_slice::<String>(&bytes).is_ok_and(|s| s == "accepted") => {
             "accepted"
         }
-        Some(_) => "rejected",
+        None | Some(_) => "rejected",
     };
     let changed = db.execute(
         "UPDATE friend_link_projection SET state=CASE WHEN blocked<>0 OR state='blocked' THEN ?3 ELSE state END,blocked=0,capability_revoked_at=NULL,updated_at=?2 WHERE link_id=?1",
