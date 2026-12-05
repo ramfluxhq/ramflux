@@ -67,7 +67,17 @@ impl RamfluxClient {
         let origin = self.sender_manifest_origin(&entry.envelope, &root)?;
         let manifest =
             crate::client::foreign_manifest::fetch_sender_manifest(gateway, origin, &root).await?;
-        let own = self.accept_contact_candidate_manifest(entry, &manifest)?;
+        let conversation =
+            ramflux_protocol::message::dm_scope::derive(&self.own_account_anchor()?, &root)
+                .map_err(|_| {
+                    ramflux_protocol::username_directory::DirectoryCode::OwnershipMismatch
+                })?;
+        let own = if self.open_direct_allowed(&root, &conversation)? {
+            self.confirm_contact_candidate_manifest(entry, &manifest)?;
+            self.own_account_anchor()?
+        } else {
+            self.accept_contact_candidate_manifest(entry, &manifest)?
+        };
         self.cache_verified_device_manifest(gateway, &own, "contact-request-self").await?;
         Ok(manifest)
     }
@@ -77,6 +87,14 @@ impl RamfluxClient {
         entry: &GatewayInboxEntry,
     ) -> Result<String, SdkError> {
         let root = self.contact_candidate_root(entry)?;
+        let conversation =
+            ramflux_protocol::message::dm_scope::derive(&self.own_account_anchor()?, &root)
+                .map_err(|_| {
+                    ramflux_protocol::username_directory::DirectoryCode::OwnershipMismatch
+                })?;
+        if self.open_direct_allowed(&root, &conversation)? {
+            return Ok(root);
+        }
         let db = self.account_db()?;
         let now = now_unix_timestamp();
         for (bucket, limit) in [(format!("bootstrap:{root}"), 32), (format!("inbound:{root}"), 4)] {
@@ -89,8 +107,10 @@ impl RamfluxClient {
 
     fn contact_candidate_root(&self, entry: &GatewayInboxEntry) -> Result<String, SdkError> {
         self.maintain_contact_requests()?;
-        if entry.envelope.encrypted_payload.len() > 262_144 {
-            return Err(invalid("contact envelope exceeds its byte budget"));
+        if entry.envelope.encrypted_payload.len()
+            > ramflux_protocol::send_cost::SEND_COST_MAX_ENVELOPE_BYTES
+        {
+            return Err(SdkError::PayloadTooLarge);
         }
         let packet = crate::client::routed::decode(&entry.envelope)?;
         let root = packet
@@ -101,16 +121,28 @@ impl RamfluxClient {
         }) {
             return Err(invalid("contact requester root is malformed"));
         }
+        let conversation =
+            ramflux_protocol::message::dm_scope::derive(&self.own_account_anchor()?, &root)
+                .map_err(|_| {
+                    ramflux_protocol::username_directory::DirectoryCode::OwnershipMismatch
+                })?;
+        let open = self.open_direct_allowed(&root, &conversation)?;
+        if !open && entry.envelope.encrypted_payload.len() > 262_144 {
+            return Err(invalid("contact envelope exceeds its byte budget"));
+        }
         let db = self.account_db()?;
         // A restored device refuses strangers until a sibling has sent the block set (or the
         // bounded window ended): a stale archive must not admit a blocked requester.
         if db.block_sync_pending(now_unix_timestamp())? {
             return Err(SdkError::InboundPending("block_sync".into()));
         }
-        if db.contact_request_fence(&root, now_unix_timestamp())?.is_some()
+        if db
+            .contact_request_fence(&root, now_unix_timestamp())?
+            .is_some_and(|(state, _)| state == "blocked" || !open)
             || db.contact_request(&root, "inbound")?.is_some_and(|record| {
                 record.state == "blocked"
-                    || (record.state == "declined"
+                    || (!open
+                        && record.state == "declined"
                         && now_unix_timestamp()
                             < record.updated_at.saturating_add(super::DECLINE_COOLDOWN_SECONDS))
             })
@@ -127,6 +159,14 @@ impl RamfluxClient {
     ) -> Result<String, SdkError> {
         let root = self.contact_candidate_manifest_request(entry)?;
         self.confirm_contact_candidate_manifest(entry, manifest)?;
+        let conversation =
+            ramflux_protocol::message::dm_scope::derive(&self.own_account_anchor()?, &root)
+                .map_err(|_| {
+                    ramflux_protocol::username_directory::DirectoryCode::OwnershipMismatch
+                })?;
+        if self.open_direct_allowed(&root, &conversation)? {
+            return self.own_account_anchor();
+        }
         let db = self.account_db()?;
         let now = now_unix_timestamp();
         // Global and account pressure defer before any charge, so redriving a held request never
@@ -259,6 +299,16 @@ impl RamfluxClient {
         use crate::client::routed::Kind;
         if !matches!(route.kind, Kind::Direct | Kind::Control) {
             return Ok(());
+        }
+        let source = self.authenticated_device_identity(HeadUse::NewAuthorization, entry)?;
+        if route.kind == Kind::Direct
+            && self.open_direct_allowed(source.root_commitment(), &route.conversation_id)?
+        {
+            let (_, content) = Self::decode_generated_inner(body)?;
+            if matches!(content.value, Some(ramflux_protocol::message::content::Value::Message(_)))
+            {
+                return Ok(());
+            }
         }
         if let Err(rejection) = self.contact_request_admission(entry) {
             // A decline still fences every payload except the authenticated response to our

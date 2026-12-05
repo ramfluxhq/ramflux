@@ -85,7 +85,7 @@ pub(crate) use subscription::access_revoked as subscription_access_revoked;
 mod supervisor;
 pub(crate) mod sync_driver;
 mod sync_status;
-mod username_directory;
+pub(crate) mod username_directory;
 #[cfg(feature = "c-abi")]
 pub(crate) mod wake_fetch;
 

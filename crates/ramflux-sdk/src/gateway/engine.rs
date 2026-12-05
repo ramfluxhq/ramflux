@@ -68,7 +68,7 @@ impl GatewaySessionClientTransport {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct GatewayDirectMessage {
     pub conversation_id: String,
     pub message_id: String,
@@ -211,6 +211,8 @@ pub(crate) struct CallSubmitExtras {
     pub(crate) call_terminal: Option<String>,
     /// Recipient home. Absent keeps the submit on this node.
     pub(crate) target_node: Option<String>,
+    /// Sender work beside the sealed envelope.
+    pub(crate) send_cost: Option<ramflux_protocol::send_cost::SendCost>,
 }
 
 impl CallSubmitExtras {
@@ -231,6 +233,7 @@ impl CallSubmitExtras {
             call_ref: None,
             call_terminal: None,
             target_node: None,
+            send_cost: None,
         }
     }
 }
@@ -633,7 +636,8 @@ impl GatewaySessionEngine {
             wake_id: extras.wake_id,
             call_ref: context.as_ref().map(|c| c.call_ref.clone()),
             call_terminal: extras.call_terminal,
-            call_context: context,
+            call_context: context.map(Box::new),
+            send_cost: extras.send_cost,
         })
     }
 
@@ -649,7 +653,8 @@ impl GatewaySessionEngine {
         let submit = self.make_submit(envelope, extras)?;
         let context = submit
             .call_context
-            .clone()
+            .as_deref()
+            .cloned()
             .ok_or_else(|| SdkError::GatewaySessionRejected("call_context_missing".into()))?;
         // An already-due control must not hit the wire. The gateway would still answer,
         // and that reply would arrive after this call had stopped reading.
@@ -1378,6 +1383,7 @@ impl GatewaySessionEngine {
                 wake_id: None,
                 call_ref: None,
                 call_terminal: None,
+                send_cost: None,
             },
         })
         .await?;

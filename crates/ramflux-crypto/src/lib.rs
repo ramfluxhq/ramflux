@@ -44,6 +44,7 @@ mod prekey;
 pub mod push_keyset;
 pub mod push_token;
 mod recovery;
+pub mod send_cost;
 mod signing;
 mod voice_rebind;
 mod x3dh;

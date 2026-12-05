@@ -189,8 +189,8 @@ impl RamfluxClient {
                 engine,
                 message,
                 &prepared.wire,
-                false,
                 crate::client::routed::Route::direct(),
+                None,
             )
             .await?;
         Ok((id, entry))
@@ -221,8 +221,35 @@ impl RamfluxClient {
             engine,
             envelope,
             message.recipient_principal_commitment.as_deref(),
+            None,
         )
         .await
+    }
+
+    pub(crate) async fn seal_open_text_via_gateway(
+        &self,
+        engine: &mut impl GatewaySessionAccess,
+        mut message: GatewayDirectMessage,
+        text: &str,
+    ) -> Result<(GatewayDirectMessage, ramflux_protocol::Envelope), SdkError> {
+        let content = ramflux_protocol::message::Content {
+            value: Some(ramflux_protocol::message::content::Value::Message(
+                ramflux_protocol::message::Message { text: text.to_owned(), ..Default::default() },
+            )),
+        };
+        message.ttl = self.content_ttl()?;
+        self.resolve_message_recipient(engine.config(), &mut message).await?;
+        let prepared = self.prepare_authored_content(&mut message, &content)?;
+        let sealed = self.seal_open_message(engine, &message, &prepared.wire).await?;
+        let envelope = gateway_envelope_from_sealed(
+            self,
+            &engine.sealing_config()?,
+            &mut message,
+            sealed,
+            None,
+        )?;
+        self.project_authored_message(&message, &prepared.wire, &message.encrypted_body)?;
+        Ok((message, envelope))
     }
 
     pub(crate) async fn send_plaintext_direct_message_without_franking(
@@ -233,7 +260,7 @@ impl RamfluxClient {
         route: crate::client::routed::Route,
     ) -> Result<GatewayInboxEntry, SdkError> {
         self.send_plaintext_direct_message_via_gateway_inner(
-            engine, message, plaintext, false, route,
+            engine, message, plaintext, route, None,
         )
         .await
     }
@@ -243,8 +270,8 @@ impl RamfluxClient {
         engine: &mut impl GatewaySessionAccess,
         mut message: GatewayDirectMessage,
         plaintext: &[u8],
-        _include_franking_ext: bool,
         route: crate::client::routed::Route,
+        send_cost: Option<crate::send_cost_job::OpenCostJob>,
     ) -> Result<GatewayInboxEntry, SdkError> {
         use prost::Message as _;
         use ramflux_protocol::message as g;
@@ -272,12 +299,17 @@ impl RamfluxClient {
         }
         #[cfg(feature = "itest-rfd-fault")]
         crate::itest_rfd_fault::barrier(crate::itest_rfd_fault::Mode::DmSend).await?;
+        let solved = match &send_cost {
+            Some(job) => Some(crate::send_cost_job::solve(&envelope, job).await?),
+            None => None,
+        };
         crate::attachment_send::send_reconcile::delivery(self, &message, None)?;
         let submitted = crate::client::recipient_home::submit_addressed(
             self,
             engine,
             envelope,
             message.recipient_principal_commitment.as_deref(),
+            solved,
         )
         .await;
         crate::attachment_send::send_reconcile::delivery(
@@ -335,6 +367,7 @@ impl RamfluxClient {
             engine,
             envelope,
             message.recipient_principal_commitment.as_deref(),
+            None,
         )
         .await
     }

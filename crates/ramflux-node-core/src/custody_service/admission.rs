@@ -669,13 +669,16 @@ impl CustodyService {
                     }),
                 })
             }
-            CustodySessionAction::Submit { envelope } => crate::custody_delivery::submit(
-                router,
-                store,
-                crate::custody_delivery::DeliveryAuthority { authority, session, source },
-                *envelope,
-                now,
-            ),
+            CustodySessionAction::Submit { envelope, send_cost } => {
+                crate::custody_delivery::submit(
+                    router,
+                    store,
+                    crate::custody_delivery::DeliveryAuthority { authority, session, source },
+                    *envelope,
+                    send_cost.as_ref(),
+                    now,
+                )
+            }
             CustodySessionAction::Inbox { after_seq, limit } => {
                 if limit == 0 || limit > 100 {
                     return Err(CustodyRefusal::InvalidInput);

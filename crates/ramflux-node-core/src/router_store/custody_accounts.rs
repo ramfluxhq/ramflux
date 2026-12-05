@@ -253,6 +253,7 @@ impl RouterRedbStore {
     ) -> Result<(), NodeCoreError> {
         let CustodyAccountWrite { anchor, state, expected, is_new, source, now } = input;
         super::agent_publish::require_republish_owner(tx, anchor, state)?;
+        super::open_account_policy::initialize(tx, anchor)?;
         let bytes = serde_json::to_vec(state).map_err(error)?;
         if bytes.len() > 16 * 1024 * 1024 {
             crate::custody_budget_log::refuse(

@@ -303,6 +303,7 @@ fn ack_runtime(mut account: LocalBusAccountState) -> (super::super::AccountRunti
         transient: crate::bus::account_runtime::TransientHost::default(),
         pairing: crate::bus::account_runtime::pairing_calls::Calls::default(),
         username: crate::bus::account_runtime::username_calls::Calls::default(),
+        open_cost: crate::bus::account_runtime::open_cost_calls::Calls::default(),
         transfers: super::super::uploads::Transfers::start(),
         id: "sender".into(),
         state: crate::bus::state::LocalBusDaemonState {

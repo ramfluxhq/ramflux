@@ -390,7 +390,11 @@ impl RouterHandle {
                 },
                 envelope,
                 total_started,
-                crate::router_engine::SubmitIngress { origin, verified_source_node_id },
+                crate::router_engine::SubmitIngress {
+                    origin,
+                    verified_source_node_id,
+                    send_cost: None,
+                },
             ),
         }
     }
@@ -429,6 +433,7 @@ impl RouterHandle {
         envelope: ramflux_protocol::Envelope,
         total_started: Instant,
         origin: ramflux_node_core::RouterEnvelopeOrigin,
+        send_cost: Option<&ramflux_protocol::send_cost::SendCost>,
     ) -> anyhow::Result<ramflux_node_core::SessionPushSubmitResponse> {
         #[cfg(test)]
         self.count_submit_call();
@@ -448,7 +453,11 @@ impl RouterHandle {
                 },
                 envelope,
                 total_started,
-                origin,
+                crate::router_engine::SubmitIngress {
+                    origin,
+                    verified_source_node_id: None,
+                    send_cost,
+                },
             ),
         }
     }
@@ -459,6 +468,7 @@ impl RouterHandle {
         total_started: Instant,
         origin: ramflux_node_core::RouterEnvelopeOrigin,
         verified_source_node_id: Option<&str>,
+        send_cost: Option<&ramflux_protocol::send_cost::SendCost>,
     ) -> anyhow::Result<ramflux_node_core::SessionPushSubmitResponse> {
         #[cfg(test)]
         self.count_submit_call();
@@ -478,7 +488,7 @@ impl RouterHandle {
                 },
                 envelope,
                 total_started,
-                crate::router_engine::SubmitIngress { origin, verified_source_node_id },
+                crate::router_engine::SubmitIngress { origin, verified_source_node_id, send_cost },
             ),
         }
     }
@@ -488,6 +498,7 @@ impl RouterHandle {
         envelope: ramflux_protocol::Envelope,
         total_started: Instant,
         origin: ramflux_node_core::RouterEnvelopeOrigin,
+        send_cost: Option<ramflux_protocol::send_cost::SendCost>,
     ) -> anyhow::Result<ramflux_node_core::SessionPushSubmitResponse> {
         #[cfg(test)]
         self.count_submit_call();
@@ -508,7 +519,11 @@ impl RouterHandle {
                     },
                     envelope,
                     total_started,
-                    origin,
+                    crate::router_engine::OwnedSubmitIngress {
+                        origin,
+                        verified_source_node_id: None,
+                        send_cost,
+                    },
                 )
                 .await
             }
@@ -521,6 +536,7 @@ impl RouterHandle {
         total_started: Instant,
         origin: ramflux_node_core::RouterEnvelopeOrigin,
         verified_source_node_id: Option<String>,
+        send_cost: Option<ramflux_protocol::send_cost::SendCost>,
     ) -> anyhow::Result<ramflux_node_core::SessionPushSubmitResponse> {
         #[cfg(test)]
         self.count_submit_call();
@@ -541,7 +557,11 @@ impl RouterHandle {
                     },
                     envelope,
                     total_started,
-                    crate::router_engine::OwnedSubmitIngress { origin, verified_source_node_id },
+                    crate::router_engine::OwnedSubmitIngress {
+                        origin,
+                        verified_source_node_id,
+                        send_cost,
+                    },
                 )
                 .await
             }
@@ -678,6 +698,7 @@ impl RouterHandle {
         if let Some(migration) = migration {
             service = service.with_home_migration(migration)?;
         }
+        self.state().set_open_account_enforcement(username.is_some());
         if let Some(username) = username {
             service = service.with_username_directory(username)?;
         }

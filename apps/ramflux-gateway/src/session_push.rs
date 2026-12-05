@@ -702,6 +702,11 @@ pub(crate) fn submit_refused(outcome: &str) -> bool {
                 | "aborted_retry_safe"
                 | "idempotency_conflict"
                 | "payload_too_large"
+                | "send_cost_required"
+                | "send_cost_rejected"
+                | "reach_closed"
+                | "recipient_blocked"
+                | "recipient_policy_unavailable"
         )
 }
 

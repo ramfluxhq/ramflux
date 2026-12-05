@@ -294,11 +294,11 @@ impl NativeMessageBus {
             let account = request.account_id.as_deref().ok_or(SdkError::AccountDbNotUnlocked)?;
             crate::bus::readers::read_account(&self.state, account, &request)?
         } else {
-            crate::bus::daemon::dispatch_local_bus_request(
+            Box::pin(crate::bus::daemon::dispatch_local_bus_request(
                 &request,
                 &mut self.state,
                 &mut self.connection,
-            )
+            ))
             .await?
             .response_body
         };

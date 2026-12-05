@@ -289,9 +289,12 @@ pub(crate) fn retain_compared_manifest(
         )?;
     }
     // A fetched candidate is display material. It does not adopt the principal pin.
+    let mut stored = manifest.clone();
+    stored.send_cost = None;
+    stored.reach = None;
     db.persist_actor_state(
         &format!("identity/manifest-root/{}", manifest.principal_commitment),
-        manifest,
+        &stored,
     )?;
     if db.client_record("commitment", &manifest.principal_commitment)?.is_none() {
         db.persist_client_record(

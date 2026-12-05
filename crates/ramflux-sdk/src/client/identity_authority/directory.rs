@@ -20,16 +20,19 @@ impl RamfluxClient {
             )?;
             self.check_directory_ownership(manifest)?;
             let keep_devices = self.keeps_existing_devices(manifest)?;
+            let mut stored = manifest.clone();
+            stored.send_cost = None;
+            stored.reach = None;
             self.account_db()?.write_transaction(|| -> Result<(), SdkError> {
                 if !keep_devices {
-                    self.record_contact_directory_change(manifest)?;
+                    self.record_contact_directory_change(&stored)?;
                     self.account_db()?.persist_actor_state(
-                        &format!("identity/manifest-root/{}", manifest.principal_commitment),
-                        manifest,
+                        &format!("identity/manifest-root/{}", stored.principal_commitment),
+                        &stored,
                     )?;
                     self.account_db()?.persist_actor_state(
-                        &format!("identity/manifest/{}", manifest.principal_id),
-                        manifest,
+                        &format!("identity/manifest/{}", stored.principal_id),
+                        &stored,
                     )?;
                 }
                 Ok(())
@@ -64,17 +67,17 @@ impl RamfluxClient {
         })?;
         self.finish_pair_retirement()?;
         material?;
+        let mut stored = manifest.clone();
+        stored.send_cost = None;
+        stored.reach = None;
         db.write_transaction(|| {
-            self.preserve_cached_proof_timestamps(&manifest.principal_commitment)?;
+            self.preserve_cached_proof_timestamps(&stored.principal_commitment)?;
             self.write_directory_metadata(&ready, authority_changed)?;
+            db.persist_actor_state(&format!("identity/manifest/{}", stored.principal_id), &stored)?;
+            self.record_contact_directory_change(&stored)?;
             db.persist_actor_state(
-                &format!("identity/manifest/{}", manifest.principal_id),
-                manifest,
-            )?;
-            self.record_contact_directory_change(manifest)?;
-            db.persist_actor_state(
-                &format!("identity/manifest-root/{}", manifest.principal_commitment),
-                manifest,
+                &format!("identity/manifest-root/{}", stored.principal_commitment),
+                &stored,
             )?;
 
             Ok::<_, SdkError>(())

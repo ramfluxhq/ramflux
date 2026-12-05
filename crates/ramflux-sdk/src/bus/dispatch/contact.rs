@@ -11,6 +11,68 @@ pub(crate) async fn dispatch_contact_bus_request(
     state: &mut LocalBusDaemonState,
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let account_id = request_account_id(request)?;
+    let pin = match state.config.username_directory.clone() {
+        Some(pin) => {
+            crate::username_directory::validate_center(&pin)?;
+            local_bus_account(state, account_id)?
+                .client
+                .account_db()?
+                .persist_actor_state("reach/center", &pin)?;
+            Some(pin)
+        }
+        None => local_bus_account(state, account_id)?
+            .client
+            .account_db()?
+            .load_actor_state::<ramflux_protocol::username_directory::NativeDirectoryPin>(
+            "reach/center",
+        )?,
+    };
+
+    let result = dispatch_contact_recorded(request, state).await;
+    if matches!(
+        request.method.as_str(),
+        "contact.accept"
+            | "contact.add"
+            | "contact.card.import"
+            | "contact.remove"
+            | "contact.reject"
+            | "contact.block"
+            | "contact.unblock"
+            | "contact.decline"
+            | "contact.requests.decline"
+    ) && (result.is_ok() || matches!(result, Err(SdkError::NetworkingPending)))
+        && let Some(pin) = pin.as_ref()
+        && let Err(error) = crate::bus::username_directory::relationship::report(
+            local_bus_account(state, account_id)?,
+            pin,
+        )
+        .await
+    {
+        if matches!(
+            request.method.as_str(),
+            "contact.remove"
+                | "contact.reject"
+                | "contact.block"
+                | "contact.decline"
+                | "contact.requests.decline"
+        ) && result.is_ok()
+        {
+            return Err(error);
+        }
+        tracing::warn!(
+            method = request.method.as_str(),
+            %error,
+            "foreground relationship report deferred; background replay will retry"
+        );
+    }
+    result
+}
+
+async fn dispatch_contact_recorded(
+    request: &LocalBusFrame,
+    state: &mut LocalBusDaemonState,
+) -> Result<LocalBusDispatchResult, SdkError> {
+    let account_id = request_account_id(request)?;
     if let Some(response) = super::contact_requests::dispatch(request, state, account_id).await? {
         return Ok(response);
     }

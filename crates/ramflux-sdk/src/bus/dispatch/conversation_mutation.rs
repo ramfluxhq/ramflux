@@ -64,6 +64,20 @@ pub(super) async fn dispatch(
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let erase = everyone_conversation(request);
     let account = local_bus_account_mut(state, request_account_id(request)?)?;
+    if request.method == "conversation.delete"
+        && let Some(id) = request.body["conversation_id"].as_str()
+        && let Some(row) = account.client.open_conversation(id)?
+        && crate::reach_grants::permission(
+            account.client.account_db()?,
+            &account.principal_commitment,
+            &row.peer_root,
+        )?
+        .is_some()
+    {
+        // Validate the mutation before changing the owner's reach row.
+        prepare(&account.client, request)?;
+        super::contact_requests::grant_change(account, &row.peer_root, None, id).await?;
+    }
     let result = Box::pin(execute(request, account))
         .await
         .map_err(|error| SdkError::from(AdapterError::from_sdk(&error)))?;

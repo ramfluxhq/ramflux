@@ -126,6 +126,7 @@ fn sign_flushed_control(
         call_ref: control.call_ref.clone(),
         call_terminal: call::resolution_terminal(&control),
         target_node: None,
+        send_cost: None,
     };
     Ok(SignedFlush { control, bound, bytes, extras })
 }

@@ -645,3 +645,17 @@ pub(crate) fn status(
         serde_json::json!({ "state":state, "not_before":certificate.map(|c|c.body.not_before), "expires_at":certificate.map(|c|c.body.expires_at), "primary_device_ref":account.record().body.master_certificate.body.primary_device_ref, "retry_after_ms":saved.as_ref().map_or(0,|s|s.retry_at.saturating_sub(now.saturating_mul(1000))), "last_reason":saved.and_then(|s|s.reason) }),
     )
 }
+
+impl super::AccountRuntime {
+    pub(super) fn bound_native_receive_deadline(&self, next: &mut tokio::time::Instant) {
+        if let Some(account) = self.state.accounts.get(&self.id)
+            && account.gateway_config.custody.is_some()
+            && account.client.born_v3_account.as_deref().is_some_and(|a| {
+                a.record().body.master_certificate.body.custody_kind
+                    == ramflux_protocol::custody::CustodyKind::LocalHuman
+            })
+        {
+            *next = (*next).min(tokio::time::Instant::now() + account.branch_lease.remaining());
+        }
+    }
+}

@@ -14,7 +14,7 @@ fn request(
     envelope: ramflux_protocol::Envelope,
     nonce: u8,
 ) -> Result<CustodyMeshRequest> {
-    let action = CustodySessionAction::Submit { envelope: Box::new(envelope) };
+    let action = CustodySessionAction::Submit { envelope: Box::new(envelope), send_cost: None };
     let signed =
         signed_request(driver, session, &action, &ramflux_protocol::encode_base64url([nonce; 32]))?;
     Ok(CustodyMeshRequest::Request {

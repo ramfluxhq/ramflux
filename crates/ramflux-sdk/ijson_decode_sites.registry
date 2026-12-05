@@ -68,11 +68,6 @@ crates/ramflux-sdk/src/bus/dispatch/call_bot.rs | dispatch_bot_bus_request | 3 |
 crates/ramflux-sdk/src/bus/dispatch/call_bot.rs | hydrate_local_bot_records | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/bus/dispatch/call_bot.rs | hydrate_local_bot_records | 2 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/bus/dispatch/contact.rs | contact_safety_request | 1 | D | admitted-before-persist; stored row is not an ingress decoder
-crates/ramflux-sdk/src/bus/dispatch/contact.rs | dispatch_contact_bus_request | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
-crates/ramflux-sdk/src/bus/dispatch/contact.rs | dispatch_contact_bus_request | 2 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
-crates/ramflux-sdk/src/bus/dispatch/contact.rs | dispatch_contact_bus_request | 3 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
-crates/ramflux-sdk/src/bus/dispatch/contact.rs | dispatch_contact_bus_request | 4 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
-crates/ramflux-sdk/src/bus/dispatch/contact.rs | dispatch_contact_bus_request | 5 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/bus/dispatch/contact.rs | dispatch_contact_verify | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/bus/dispatch/contact.rs | provisional_safety | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/bus/dispatch/contact_resolution.rs | parse_selector | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
@@ -423,7 +418,6 @@ crates/ramflux-sdk/src/attachment_send/send_journal.rs | prepare_ids | 1 | E | e
 crates/ramflux-sdk/src/bus/dispatch/contact.rs | fence_avatar | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/bus/dispatch/contact.rs | fence_avatar | 2 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/prx_owner/history_retry.rs | decode_record | 1 | D | admitted-before-persist: private retry progress including the explicit request cycle is constructed by enqueue and attempt; event metadata commits in the same account writer transaction; not an ingress decoder
-
 crates/ramflux-sdk/src/attachment_send/handles.rs | begin_inner | 1 | E | excluded=local bus request body; SDK authorizes the account before any attachment admission
 crates/ramflux-sdk/src/bus/dispatch/conversation_send.rs | hand_off_to_group_siblings | 1 | E | excluded=SDK constructs outbound submit parameters from a verified sibling route; not signed-envelope ingress
 crates/ramflux-sdk/src/mls/group/apply.rs | apply_state | 2 | E | excluded=MLS-authenticated State plaintext; borrowed kind precheck bounds admission bytes before allocating the full Value
@@ -434,3 +428,10 @@ crates/ramflux-sdk/src/node/discovery.rs | fetch_client_record_once | 1 | E | ex
 crates/ramflux-sdk/src/bus/media/video.rs | submit | 1 | C | admission=crates/ramflux-sdk/src/bus/io.rs#read_local_bus_frame#1,crates/ramflux-sdk/src/bus/io.rs#read_json_after_discriminator#1
 crates/ramflux-sdk/src/bus/media/video.rs | take | 1 | C | admission=crates/ramflux-sdk/src/bus/io.rs#read_local_bus_frame#1,crates/ramflux-sdk/src/bus/io.rs#read_json_after_discriminator#1
 crates/ramflux-sdk/src/bus/media/video.rs | status | 1 | C | admission=crates/ramflux-sdk/src/bus/io.rs#read_local_bus_frame#1,crates/ramflux-sdk/src/bus/io.rs#read_json_after_discriminator#1
+crates/ramflux-sdk/src/bus/dispatch/contact.rs | dispatch_contact_recorded | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
+crates/ramflux-sdk/src/bus/dispatch/contact.rs | dispatch_contact_recorded | 2 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
+crates/ramflux-sdk/src/bus/dispatch/contact.rs | dispatch_contact_recorded | 3 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
+crates/ramflux-sdk/src/bus/dispatch/contact.rs | dispatch_contact_recorded | 4 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
+crates/ramflux-sdk/src/bus/dispatch/contact.rs | dispatch_contact_recorded | 5 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
+crates/ramflux-sdk/src/prekey/manifest.rs | deserialize | 2 | E | excluded=typed manifest metadata normalization; native signed authority is decoded strictly and verified before use; node work parameters are independently signature-checked before CPU scheduling
+crates/ramflux-sdk/src/prekey/manifest.rs | deserialize | 3 | E | excluded=typed manifest metadata normalization; native signed authority is decoded strictly and verified before use; node work parameters are independently signature-checked before CPU scheduling

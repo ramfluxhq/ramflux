@@ -314,18 +314,13 @@ pub(crate) async fn submit_addressed(
     engine: &mut impl GatewaySessionAccess,
     envelope: ramflux_protocol::Envelope,
     commitment: Option<&str>,
+    send_cost: Option<ramflux_protocol::send_cost::SendCost>,
 ) -> Result<GatewayInboxEntry, SdkError> {
     let target = match commitment {
         Some(commitment) => foreign_target(client, commitment)?,
         None => None,
     };
-    if target.is_none() {
-        return engine.submit_envelope(envelope).await;
-    }
-    match engine.submit_classified_to(envelope, target).await? {
-        Ok(entry) => Ok(entry),
-        Err(refusal) => Err(SdkError::GatewaySessionRejected(refusal.reason().to_owned())),
-    }
+    engine.submit_envelope_with_cost(envelope, send_cost, target).await
 }
 
 /// Submit target copied from the pin. An unpinned caller target is dropped.

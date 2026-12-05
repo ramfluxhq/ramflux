@@ -765,6 +765,11 @@ fn join_welcome(
                 if !from_own
                     && !client.friend_link_peer_is_accepted(peer)?
                     && client.contact_request_policy()?.as_str() != "auto_accept"
+                    && !client.open_direct_allowed(
+                        peer,
+                        &String::from_utf8(Scope::dm(&own, peer)?.conversation_id)
+                            .map_err(|_| SdkError::IdentityRootMissing)?,
+                    )?
                 {
                     if !client.admit_stranger_welcome(peer)? {
                         return Err(SdkError::NetworkingPending);
@@ -881,6 +886,7 @@ pub(crate) async fn prepare_welcome(
             entry,
         )
         .inspect_err(note)?;
+    crate::reach_grants::refresh_before_receive(client, engine.config(), &root).await?;
     verify_welcome_report(&entry.envelope).inspect_err(note)?;
     let peers = welcome_peers(client, engine, &bytes, &root).await.inspect_err(note)?;
     Ok(Some(PreparedWelcome { bytes, from_own: root == client.own_account_anchor()?, peers }))
@@ -1137,8 +1143,25 @@ async fn drain_welcomes(
     db.expire_actor_states(WELCOME_OUTBOX, now_unix_timestamp())?;
     for key in db.actor_state_key_page(WELCOME_OUTBOX, 16)? {
         if let Some(row) = db.load_actor_state::<WelcomeSend>(&key)? {
-            submit_welcome(client, engine, &row).await?;
-            db.remove_actor_state(&key)?;
+            match submit_welcome(client, engine, &row).await {
+                Ok(()) => db.remove_actor_state(&key)?,
+                Err(error)
+                    if matches!(
+                        &error,
+                        SdkError::GatewaySessionRejected(code)
+                            if matches!(code.as_str(), "recipient_blocked" | "reach_closed")
+                    ) || matches!(
+                        error.custody_refusal(),
+                        Some(
+                            ramflux_protocol::custody::CustodyRefusal::RecipientBlocked
+                                | ramflux_protocol::custody::CustodyRefusal::ReachClosed
+                        )
+                    ) =>
+                {
+                    db.remove_actor_state(&key)?;
+                }
+                Err(error) => return Err(error),
+            }
         }
     }
     Ok(())
@@ -1204,8 +1227,14 @@ async fn submit_welcome(
         )?;
         let target = ramflux_protocol::qualified_device_id(anchor, &device.device_id)?;
         let envelope = welcome_envelope(client, &target, pending)?;
-        crate::client::recipient_home::submit_addressed(client, engine, envelope, Some(anchor))
-            .await?;
+        crate::bus::username_directory::open_messages::submit_or_queue(
+            client,
+            engine,
+            envelope,
+            anchor,
+            pending.expires_at,
+        )
+        .await?;
     }
     Ok(())
 }

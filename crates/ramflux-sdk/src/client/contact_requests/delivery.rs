@@ -7,6 +7,15 @@ use crate::client::identity_authority::HeadUse;
 use crate::prelude::*;
 use serde::{Deserialize, Serialize};
 const PREFIX: &str = "contact-request/send/";
+const REFUSED_PREFIX: &str = "contact-control-refused/";
+fn refused_key(kind: Decision, peer_root: &str) -> String {
+    let label = match kind {
+        Decision::Request => "request",
+        Decision::Accept => "accept",
+        Decision::Decline => "decline",
+    };
+    format!("{REFUSED_PREFIX}{label}/{peer_root}")
+}
 #[derive(Clone, Deserialize, Serialize)]
 pub(in crate::client) struct Intent {
     pub(super) kind: Decision,
@@ -57,10 +66,7 @@ fn queue(client: &RamfluxClient) -> Result<Vec<Intent>, SdkError> {
                         != if intent.kind == Decision::Accept { "accepted" } else { "declined" }
             })
         };
-        if intent.expires_at <= now
-            || closed
-            || (intent.kind != Decision::Request && intent.attempts >= 8)
-        {
+        if intent.expires_at <= now || closed {
             db.remove_actor_state(&key(&intent))?;
         } else {
             retained.push(intent);
@@ -70,18 +76,19 @@ fn queue(client: &RamfluxClient) -> Result<Vec<Intent>, SdkError> {
 }
 fn claim_send_attempt(intent: &mut Intent, now: i64) {
     if intent.attempts < 8 {
-        intent.attempts += 1;
+        intent.attempts = intent.attempts.saturating_add(1).min(8);
     }
     intent.next_at = now.saturating_add((1_i64 << intent.attempts).min(60));
 }
 fn enqueue(client: &RamfluxClient, intent: &Intent) -> Result<(), SdkError> {
     let db = client.account_db()?;
+    db.remove_actor_state(&refused_key(intent.kind, &intent.peer_root))?;
     let pending = queue(client)?;
     let id = key(intent);
     if db.actor_state_exists(&id)? {
         return Ok(());
     }
-    if pending.iter().filter(|row| row.attempts < 8).count() >= 128
+    if pending.len() >= 128
         || pending.iter().filter(|row| row.peer_root == intent.peer_root).count() >= 4
     {
         return Err(SdkError::InboundPending("contact delivery capacity exhausted".into()));
@@ -411,7 +418,13 @@ pub(crate) async fn flush(account: &mut LocalBusAccountState) -> Result<usize, S
             account.client.stage_contact_response(&request, kind)?;
         }
     }
-    db.expire_contact_requests(now_unix_timestamp())?;
+    let now = now_unix_timestamp();
+    db.expire_contact_requests(now)?;
+    for key in db.actor_state_key_page(REFUSED_PREFIX, 64)? {
+        if db.load_actor_state::<i64>(&key)?.is_some_and(|expires_at| expires_at <= now) {
+            db.remove_actor_state(&key)?;
+        }
+    }
     let pending = queue(&account.client)?;
     let mut sent = 0;
     let mut attempted = 0;
@@ -446,12 +459,6 @@ pub(crate) async fn flush(account: &mut LocalBusAccountState) -> Result<usize, S
             account.client.account_db()?.remove_actor_state(&id)?;
             continue;
         }
-        if intent.attempts >= 8 {
-            if intent.kind != Decision::Request {
-                account.client.account_db()?.remove_actor_state(&id)?;
-            }
-            continue;
-        }
         if intent.next_at > now {
             continue;
         }
@@ -459,7 +466,7 @@ pub(crate) async fn flush(account: &mut LocalBusAccountState) -> Result<usize, S
             continue;
         }
         attempted += 1;
-        intent.attempts += 1;
+        intent.attempts = intent.attempts.saturating_add(1).min(8);
         intent.next_at = now.saturating_add((1_i64 << intent.attempts).min(60));
         account.client.account_db()?.persist_actor_state(&id, &intent)?;
         let mut engine = account.session_client().await?;
@@ -473,6 +480,15 @@ pub(crate) async fn flush(account: &mut LocalBusAccountState) -> Result<usize, S
                 }
             }
             Err(error) => {
+                if is_terminal_control_refusal(&error) {
+                    let db = account.client.account_db()?;
+                    db.persist_actor_state(
+                        &refused_key(intent.kind, &intent.peer_root),
+                        &intent.expires_at,
+                    )?;
+                    db.remove_actor_state(&id)?;
+                    continue;
+                }
                 let reason_code =
                     if crate::client::recipient_home::pinned_fingerprint_required(&error) {
                         crate::client::recipient_home::PINNED_FINGERPRINT_CODE
@@ -521,7 +537,8 @@ pub(in crate::client) async fn deliver(
     }
     let mut sent = 0;
     let mut complete = !peer.devices.is_empty();
-    for device in peer.devices {
+    let mut needs_open_cost = false;
+    for device in &peer.devices {
         let recipient = (intent.peer_root.clone(), device.device_id.clone());
         if intent.delivered.contains(&recipient) {
             if intent.kind != Decision::Request {
@@ -537,9 +554,19 @@ pub(in crate::client) async fn deliver(
             }
             intent.delivered.remove(&recipient);
         }
-        let result = send_one(client, engine, intent, &device, &bytes, home.as_deref()).await;
+        let result = send_one(client, engine, intent, device, &bytes, home.as_deref()).await;
         if let Err(error) = result {
             complete = false;
+            if matches!(&error, SdkError::GatewaySessionRejected(code) if code == "send_cost_required")
+                || matches!(
+                    error.custody_refusal(),
+                    Some(ramflux_protocol::custody::CustodyRefusal::SendCostRequired)
+                )
+            {
+                needs_open_cost = true;
+            } else if is_terminal_control_refusal(&error) {
+                return Err(error);
+            }
             tracing::warn!(
                 principal_id = %intent.peer_root,
                 %error,
@@ -561,8 +588,38 @@ pub(in crate::client) async fn deliver(
             sent += 1;
         }
     }
+    if needs_open_cost {
+        crate::bus::username_directory::open_messages::enqueue_control(
+            client,
+            crate::bus::username_directory::open_messages::ControlSend {
+                source_key: key(intent),
+                request_id: intent.request_id.clone(),
+                request: intent.kind == Decision::Request,
+                peer_root: intent.peer_root.clone(),
+                principal_id: peer.principal_id,
+                conversation_id: conversation(&intent.requester_root, &intent.target_root)?,
+                body: bytes.to_vec(),
+                expires_at: intent.expires_at,
+            },
+        )?;
+    }
     Ok((sent, complete))
 }
+
+fn is_terminal_control_refusal(error: &SdkError) -> bool {
+    matches!(
+        error,
+        SdkError::GatewaySessionRejected(code)
+            if matches!(code.as_str(), "recipient_blocked" | "reach_closed")
+    ) || matches!(
+        error.custody_refusal(),
+        Some(
+            ramflux_protocol::custody::CustodyRefusal::RecipientBlocked
+                | ramflux_protocol::custody::CustodyRefusal::ReachClosed
+        )
+    )
+}
+
 async fn send_one(
     client: &RamfluxClient,
     engine: &mut impl GatewaySessionAccess,
@@ -592,7 +649,6 @@ async fn send_one(
     let sealed = client
         .seal_routed_as(engine, &message, body, crate::client::routed::Route::control())
         .await?;
-    // Control carrier; no Direct report payload.
     let envelope = crate::dm::gateway_generated_envelope_from_sealed(
         client,
         &engine.sealing_config()?,
@@ -610,10 +666,75 @@ async fn send_one(
     Ok(())
 }
 
+impl RamfluxClient {
+    pub(crate) fn contact_control_live(&self, source: &str) -> Result<bool, SdkError> {
+        let Some(intent) = self.account_db()?.load_actor_state::<Intent>(source)? else {
+            return Ok(false);
+        };
+        let direction = if intent.kind == Decision::Request { "outbound" } else { "inbound" };
+        let state = match intent.kind {
+            Decision::Request => "pending",
+            Decision::Accept => "accepted",
+            Decision::Decline => "declined",
+        };
+        Ok(intent.expires_at > now_unix_timestamp()
+            && self
+                .account_db()?
+                .contact_request(&intent.peer_root, direction)?
+                .is_some_and(|row| row.request_id == intent.request_id && row.state == state))
+    }
+    pub(crate) fn contact_control_material(
+        &self,
+        root: &str,
+        device: &str,
+    ) -> Result<String, SdkError> {
+        material_hash(self, &self.device_identity_for_root(root, device)?)
+    }
+    pub(crate) fn contact_control_submitted(
+        &self,
+        source: &str,
+        root: &str,
+        device: &str,
+        material: &str,
+    ) -> Result<(), SdkError> {
+        let db = self.account_db()?;
+        let Some(mut intent) = db.load_actor_state::<Intent>(source)? else {
+            return Ok(());
+        };
+        if intent.peer_root != root {
+            return Err(SdkError::LocalBusPermissionDenied);
+        }
+        db.write_transaction(|| {
+            if intent.kind == Decision::Request {
+                db.mark_contact_request_delivered(
+                    &intent.request_id,
+                    &self.device_identity_for_root(root, device)?,
+                    material,
+                    now_unix_timestamp(),
+                )?;
+            }
+            intent.delivered.insert((root.into(), device.into()));
+            db.persist_actor_state(source, &intent)?;
+            Ok(())
+        })
+    }
+}
+
 pub(crate) fn status(client: &RamfluxClient, root: &str) -> Result<&'static str, SdkError> {
-    for intent in client.account_db()?.list_actor_states::<Intent>(PREFIX)? {
+    let db = client.account_db()?;
+    for intent in db.list_actor_states::<Intent>(PREFIX)? {
         if intent.peer_root == root {
             return Ok(if intent.attempts >= 8 { "failed" } else { "queued" });
+        }
+    }
+    let now = now_unix_timestamp();
+    for kind in [Decision::Request, Decision::Accept, Decision::Decline] {
+        let key = refused_key(kind, root);
+        if let Some(expires_at) = db.load_actor_state::<i64>(&key)? {
+            if expires_at > now {
+                return Ok("failed");
+            }
+            db.remove_actor_state(&key)?;
         }
     }
     Ok("submitted")

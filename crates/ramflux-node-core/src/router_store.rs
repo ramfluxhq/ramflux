@@ -35,6 +35,7 @@ pub(crate) type DurableIngressSnapshot = (u64, [u8; 32], u64, (u64, u64), usize)
 mod agent_publish;
 mod custody;
 mod custody_accounts;
+mod open_account_policy;
 pub(crate) use agent_publish::{AgentPublicationWrite, StoredAgentPublish, agent_host};
 pub(crate) mod direct_write;
 pub(crate) use custody_accounts::CustodyAccountWrite;
@@ -81,6 +82,7 @@ pub struct RouterRedbStore {
     commit_writer: Option<RouterCommitWriter>,
     pub(crate) submission_wal: Option<RouterWalStore>,
     submission_gates: submission_barrier::TargetGates,
+    open_account_gate: std::sync::RwLock<()>,
     submission_admission: Arc<tokio::sync::Semaphore>,
     migration_root_gates: submission_barrier::TargetGates,
     pub(crate) inactive_migration_roots:
@@ -640,6 +642,7 @@ impl RouterRedbStore {
             commit_writer,
             submission_wal,
             submission_gates: submission_barrier::TargetGates::default(),
+            open_account_gate: std::sync::RwLock::new(()),
             submission_admission: Arc::new(tokio::sync::Semaphore::new(
                 router_usize_env("RAMFLUX_ROUTER_WAL_QUEUE_CAPACITY", 65_536).max(1).min(
                     router_usize_env(

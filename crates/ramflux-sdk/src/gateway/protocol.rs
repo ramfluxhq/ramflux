@@ -462,7 +462,9 @@ pub struct GatewaySubmitFrame {
     /// `answer`, `reject`, or `end` from an authenticated participant.
     pub call_terminal: Option<String>,
     /// Correlation authenticated by the complete call submission body.
-    pub call_context: Option<ramflux_protocol::CallSubmitContext>,
+    pub call_context: Option<Box<ramflux_protocol::CallSubmitContext>>,
+    /// Sender work for an unaccepted direct message. Absent on authorized traffic.
+    pub send_cost: Option<ramflux_protocol::send_cost::SendCost>,
 }
 
 impl From<ramflux_protocol::CallSubmitCarrier> for GatewaySubmitFrame {
@@ -475,7 +477,8 @@ impl From<ramflux_protocol::CallSubmitCarrier> for GatewaySubmitFrame {
             wake_id: value.wake_id,
             call_ref: value.call_ref,
             call_terminal: value.call_terminal,
-            call_context: value.call_context,
+            call_context: value.call_context.map(Box::new),
+            send_cost: value.send_cost,
         }
     }
 }
@@ -490,7 +493,8 @@ impl serde::Serialize for GatewaySubmitFrame {
                 wake_id: self.wake_id.as_deref(),
                 call_ref: self.call_ref.as_deref(),
                 call_terminal: self.call_terminal.as_deref(),
-                call_context: self.call_context.as_ref(),
+                call_context: self.call_context.as_deref(),
+                send_cost: self.send_cost.as_ref(),
             },
             serializer,
         )

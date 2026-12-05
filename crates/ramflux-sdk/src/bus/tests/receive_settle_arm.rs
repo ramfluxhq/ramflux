@@ -192,6 +192,7 @@ fn runtime_with_pending(
             transient: crate::bus::account_runtime::TransientHost::default(),
             pairing: crate::bus::account_runtime::pairing_calls::Calls::default(),
             username: crate::bus::account_runtime::username_calls::Calls::default(),
+            open_cost: crate::bus::account_runtime::open_cost_calls::Calls::default(),
             transfers: super::uploads::Transfers::start(),
             id: id.into(),
             state: LocalBusDaemonState {

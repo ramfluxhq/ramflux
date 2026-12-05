@@ -24,6 +24,7 @@ mod agent_calls;
 mod agent_contacts;
 pub(crate) mod attachment_sends;
 mod connection;
+mod open_cost_calls;
 mod pairing_calls;
 mod pairing_data;
 mod pairing_own_sync;
@@ -109,6 +110,7 @@ struct AccountRuntime {
     attachment_sends: attachment_sends::AttachmentSends,
     pairing: pairing_calls::Calls,
     username: username_calls::Calls,
+    open_cost: open_cost_calls::Calls,
     #[cfg(test)]
     receive_gate_hook: Option<ReceiveGateHook>,
     #[cfg(test)]
@@ -204,6 +206,7 @@ pub(super) async fn run_async(bootstrap: Bootstrap) -> Result<(), SdkError> {
         attachment_sends: attachment_sends::AttachmentSends::default(),
         pairing: pairing_calls::Calls::default(),
         username: username_calls::Calls::default(),
+        open_cost: open_cost_calls::Calls::default(),
         #[cfg(test)]
         receive_gate_hook: None,
         #[cfg(test)]
@@ -227,6 +230,7 @@ impl AccountRuntime {
                 .stop_in_process_media(crate::client::call::media_gate::GateReason::Terminal);
         }
         self.username.stop().await;
+        self.open_cost.stop().await;
         self.pairing.stop().await;
         self.ledger = None;
         self.transfers.stop().await;
@@ -616,6 +620,15 @@ impl AccountRuntime {
         Ok(())
     }
 
+    async fn prepare_poll(&mut self, next: &mut tokio::time::Instant) -> Result<bool, SdkError> {
+        self.reap_transfer_jobs();
+        if self.release_ready_holds().await? {
+            return Ok(true);
+        }
+        self.bound_native_receive_deadline(next);
+        Ok(false)
+    }
+
     async fn poll_turn(
         &mut self,
         schedule: &mut super::sync_driver::Schedule,
@@ -624,20 +637,11 @@ impl AccountRuntime {
         transient_deadline: Option<tokio::time::Instant>,
         username_deadline: Option<tokio::time::Instant>,
     ) -> Result<bool, SdkError> {
-        self.reap_transfer_jobs();
-        if self.release_ready_holds().await? {
+        if self.prepare_poll(next).await? {
             return Ok(true);
         }
-        if let Some(account) = self.state.accounts.get(&self.id)
-            && account.gateway_config.custody.is_some()
-            && account.client.born_v3_account.as_deref().is_some_and(|a| {
-                a.record().body.master_certificate.body.custody_kind
-                    == ramflux_protocol::custody::CustodyKind::LocalHuman
-            })
-        {
-            *next = (*next).min(tokio::time::Instant::now() + account.branch_lease.remaining());
-        }
         let pairing = crate::custody::pairing::work_signal(&self.state.config.data_root, &self.id);
+        let open_cost_deadline = self.open_cost.deadline();
         let command = tokio::select! {
             biased;
             _ = self.shutdown.changed() => return Ok(true),
@@ -682,6 +686,16 @@ impl AccountRuntime {
                     None => std::future::pending().await,
                 }
             } => { self.publish_transient_updates(); return Ok(false); },
+            completion = self.open_cost.receive() => {
+                if let Some(completion) = completion { Box::pin(self.finish_open_cost(completion)).await; }
+                return Ok(false);
+            },
+            () = async {
+                match open_cost_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            } => { Box::pin(self.start_open_cost()).await; return Ok(false); },
             completion = self.username.receive() => {
                 if let Some(completion) = completion && Box::pin(self.finish_username(completion)).await? { return Ok(true); }
                 return Ok(false);

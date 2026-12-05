@@ -376,11 +376,15 @@ fn delivery_error_code(error: &SdkError) -> &'static str {
         SdkError::InboundRejected(code) if code == super::push_receiver::MANAGED_ACK_CODE => {
             super::push_receiver::MANAGED_ACK_CODE
         }
-        SdkError::GatewaySessionRejected(reason)
-            if reason.to_ascii_lowercase().contains("unreachable") =>
-        {
-            "recipient_unreachable"
-        }
+        SdkError::GatewaySessionRejected(reason) => match reason.as_str() {
+            "send_cost_required" => "send_cost_required",
+            "send_cost_rejected" => "send_cost_rejected",
+            "reach_closed" => "reach_closed",
+            "recipient_blocked" => "recipient_blocked",
+            "recipient_policy_unavailable" => "recipient_policy_unavailable",
+            _ if reason.to_ascii_lowercase().contains("unreachable") => "recipient_unreachable",
+            _ => undelivered_contact_request_code(error),
+        },
         SdkError::CustodyNetwork(code) | SdkError::CustodyAdmission { code, .. } => {
             code.reason_code()
         }

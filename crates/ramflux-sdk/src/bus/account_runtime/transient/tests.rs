@@ -64,6 +64,7 @@ fn runtime(
             pairing: super::super::pairing_calls::Calls::default(),
             username: super::super::username_calls::Calls::default(),
             groups: None,
+            open_cost: crate::bus::account_runtime::open_cost_calls::Calls::default(),
             transient: TransientHost::default(),
             receive_gate_hook: None,
             courier_events: None,

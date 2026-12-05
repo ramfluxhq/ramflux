@@ -103,6 +103,7 @@ impl RamfluxClient {
             engine,
             envelope,
             message.recipient_principal_commitment.as_deref(),
+            None,
         )
         .await?;
         for sibling in siblings {
@@ -174,6 +175,7 @@ impl RamfluxClient {
             engine,
             envelope,
             message.recipient_principal_commitment.as_deref(),
+            None,
         )
         .await
     }

@@ -34,12 +34,7 @@ pub(in crate::bus) fn delivery_status(
             state,
         )?));
     }
-    if state.config.username_directory.is_some()
-        && crate::account_reach::sync_pending(
-            account.client.account_db()?,
-            &account.principal_commitment,
-        )?
-    {
+    if reach_sync_required(state, id)? {
         return Ok(Some(prepare(
             &LocalBusFrame::request(
                 "reach-sync",
@@ -51,19 +46,10 @@ pub(in crate::bus) fn delivery_status(
             state,
         )?));
     }
-    if state.config.username_directory.is_some()
-        && account
-            .client
-            .account_db()?
-            .load_actor_state::<ramflux_protocol::account_reach::ReachRecord>(&format!(
-                "reach/floor/{}",
-                account.principal_commitment
-            ))?
-            .is_none()
-    {
+    if grants_refresh_due(state, id)? {
         return Ok(Some(prepare(
             &LocalBusFrame::request(
-                "reach-initialize",
+                "reach-grants-refresh",
                 Some(id.into()),
                 "account",
                 "account.reach.get",
@@ -71,6 +57,9 @@ pub(in crate::bus) fn delivery_status(
             ),
             state,
         )?));
+    }
+    if let Some(prepared) = super::relationship::prepare(state, id)? {
+        return Ok(Some(prepared));
     }
     if account
         .client
@@ -105,6 +94,9 @@ pub(in crate::bus) fn delivery_retry(
     id: &str,
     body: &serde_json::Value,
 ) -> Result<Option<Prepared>, SdkError> {
+    if body.get("relationship_revision").is_some() {
+        return Ok(None);
+    }
     if body.get("policy").is_some() && body.get("revision").is_some() {
         return Ok(None);
     }
@@ -134,4 +126,35 @@ pub(in crate::bus) fn delivery_retry(
         ),
         state,
     )?))
+}
+
+fn grants_refresh_due(state: &LocalBusDaemonState, id: &str) -> Result<bool, SdkError> {
+    if state.config.username_directory.is_none() {
+        return Ok(false);
+    }
+    let account = local_bus_account(state, id)?;
+    let observed = account
+        .client
+        .account_db()?
+        .load_actor_state::<i64>(&format!(
+            "reach/grants-observed/{}",
+            account.principal_commitment
+        ))?
+        .unwrap_or(0);
+    Ok(crate::time::now_unix_timestamp().saturating_sub(observed) >= 5)
+}
+
+fn reach_sync_required(state: &LocalBusDaemonState, id: &str) -> Result<bool, SdkError> {
+    if state.config.username_directory.is_none() {
+        return Ok(false);
+    }
+    let account = local_bus_account(state, id)?;
+    let db = account.client.account_db()?;
+    Ok(crate::account_reach::sync_pending(db, &account.principal_commitment)?
+        || db
+            .load_actor_state::<ramflux_protocol::account_reach::ReachRecord>(&format!(
+                "reach/floor/{}",
+                account.principal_commitment
+            ))?
+            .is_none())
 }

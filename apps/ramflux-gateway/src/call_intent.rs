@@ -26,7 +26,7 @@ pub(crate) fn complete_resolution(
     submit: &ramflux_node_core::GatewaySubmitFrame,
 ) -> Result<CallCompletion, ramflux_node_core::NodeCoreError> {
     let now = ramflux_node_core::now_unix_seconds();
-    let call_context = submit.call_context.as_ref().ok_or_else(|| {
+    let call_context = submit.call_context.as_deref().ok_or_else(|| {
         ramflux_node_core::NodeCoreError::InvalidConfiguration("call resolution refused".into())
     })?;
     let request_expires_at = u64::try_from(submit.signed_request.expires_at)
@@ -87,7 +87,7 @@ pub(crate) fn authenticated_submit_body(
         return Ok(serde_json::to_value(&submit.envelope)?);
     }
     let context =
-        submit.call_context.as_ref().ok_or_else(|| anyhow::anyhow!("call_context_missing"))?;
+        submit.call_context.as_deref().ok_or_else(|| anyhow::anyhow!("call_context_missing"))?;
     context.validate()?;
     if runtime.call_session_generation.as_ref() != Some(&context.session_generation)
         || context.session_id != runtime.session_id

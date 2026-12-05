@@ -215,6 +215,8 @@ pub struct FederatedEnvelopeForwardRequest {
     pub delivery_class: String,
     pub required_capability: String,
     pub envelope: ramflux_protocol::Envelope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_cost: Option<ramflux_protocol::send_cost::SendCost>,
 }
 
 #[must_use]
@@ -357,11 +359,15 @@ pub const HOME_SUBMIT_FORWARD_PATH: &str = "/internal/cross-node/forward";
 pub const HOME_SUBMIT_FORWARD_MAX_BYTES: usize =
     ramflux_protocol::message::outer::MAX_COMPLETE_FRAME_BYTES
         + 63
-        + br#"{"target_node":"","envelope":}"#.len();
+        + br#"{"target_node":"","envelope":}"#.len()
+        + br#","send_cost":{"cost_epoch":18446744073709551615,"work_nonce":18446744073709551615}"#
+            .len();
 
 /// Gateway submit that this node's federation must forward. Not an inter-node envelope field.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct HomeSubmitForward {
     pub target_node: String,
     pub envelope: ramflux_protocol::Envelope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_cost: Option<ramflux_protocol::send_cost::SendCost>,
 }

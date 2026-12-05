@@ -103,6 +103,7 @@ CREATE TRIGGER IF NOT EXISTS segment_reference_restored_sealed AFTER INSERT ON r
         self.install_inbox_recovery_schema()?;
         self.connection.call(|db| super::super::message_footprint::install(db))?;
         self.install_own_copy_schema()?;
+        self.install_relationship_reporting()?;
         transaction.commit()?;
         Ok(())
     }
@@ -178,7 +179,7 @@ CREATE TRIGGER IF NOT EXISTS segment_reference_restored_sealed AFTER INSERT ON r
                 // Typing may persist only the ratchet/allowance, without an outbox trail.
                 let private_pair = if table == "runtime_actor_state" {
                     format!(
-                        "{source}.state_kind NOT LIKE 'dm-pair/session/%' AND {source}.state_kind NOT LIKE 'dm-pair/ephemeral-seals/%'"
+                        "{source}.state_kind NOT LIKE 'dm-pair/session/%' AND {source}.state_kind NOT LIKE 'dm-pair/ephemeral-seals/%' AND {source}.state_kind NOT IN ('relationship/dirty','relationship/ack')"
                     )
                 } else {
                     "1".to_owned()
@@ -245,6 +246,26 @@ CREATE TRIGGER IF NOT EXISTS segment_reference_restored_sealed AFTER INSERT ON r
                 ))?;
             }
         }
+        Ok(())
+    }
+}
+
+impl AccountDb {
+    fn install_relationship_reporting(&self) -> Result<(), StorageError> {
+        for table in ["friend_link_projection", "contact_link_decision", "contact_request_decision"]
+        {
+            for event in ["INSERT", "UPDATE", "DELETE"] {
+                self.connection.execute_batch(&format!(
+                    "CREATE TRIGGER IF NOT EXISTS relationship_dirty_{table}_{event} AFTER {event} ON {table} BEGIN
+                     INSERT INTO runtime_actor_state(state_kind,state_json) VALUES('relationship/dirty',CAST('1' AS BLOB))
+                     ON CONFLICT(state_kind) DO UPDATE SET state_json=CAST(CAST(state_json AS INTEGER)+1 AS BLOB);
+                     END;"
+                ))?;
+            }
+        }
+        // Every reopened/restored account reconciles even if a backup carried an old ACK.
+        self.connection
+            .execute("DELETE FROM runtime_actor_state WHERE state_kind='relationship/ack'", [])?;
         Ok(())
     }
 }

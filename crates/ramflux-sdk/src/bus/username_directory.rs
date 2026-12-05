@@ -2,14 +2,15 @@
 // Copyright (c) 2026 Span Brain
 
 //! Ordered writer preparation and application; only owned public input crosses network waits.
-mod open_messages;
+pub(crate) mod open_messages;
 mod reach;
 mod recovery;
+pub(crate) mod relationship;
 mod retry;
 mod submission;
 use crate::prelude::{
     LocalBusDaemonState, LocalBusDispatchResult, LocalBusFrame, SdkError, local_bus_account,
-    local_bus_ok, request_account_id,
+    local_bus_account_mut, local_bus_ok, request_account_id,
 };
 use crate::username_directory::{self as directory, UsernameChange};
 use ramflux_protocol::username_directory as w;
@@ -37,6 +38,7 @@ pub(super) struct Prepared {
     purpose: Purpose,
 }
 enum Purpose {
+    Relationship { generation: u64 },
     Reply { input: open_messages::Reply },
     Reach { set: bool },
     Resolve { name: String, nonce: String, add: bool, start: Option<open_messages::Start> },
@@ -72,6 +74,7 @@ pub(super) fn prepare(
     let pin =
         state.config.username_directory.clone().ok_or(w::DirectoryCode::DirectoryUnavailable)?;
     directory::validate_center(&pin)?;
+    account.client.account_db()?.persist_actor_state("reach/center", &pin)?;
     let gateway = account.sealing_config()?;
     let root = account.principal_commitment.clone();
     let (action, purpose) = match request.method.as_str() {
@@ -170,13 +173,14 @@ pub(super) async fn apply(
     prepared: Prepared,
     result: directory::UsernameNetworkReply,
 ) -> Result<LocalBusDispatchResult, SdkError> {
-    let account = local_bus_account(state, id)?;
+    let account = local_bus_account_mut(state, id)?;
     if account.principal_commitment != prepared.root {
         return Err(w::DirectoryCode::OwnershipMismatch.into());
     }
     let db = account.client.account_db()?;
     let now = crate::custody::network_now()?;
     match prepared.purpose {
+        Purpose::Relationship { generation } => relationship::apply(account, result, generation),
         Purpose::Reach { .. } => {
             let outcome = crate::account_reach::apply(db, &result);
             if outcome.is_ok()
@@ -186,7 +190,10 @@ pub(super) async fn apply(
             }
             outcome.map(local_bus_ok)
         }
-        Purpose::Reply { input } => open_messages::reply(account, input, result),
+        Purpose::Reply { input } => {
+            crate::reach_grants::refresh(&account.client, &prepared.gateway, &prepared.pin).await?;
+            open_messages::reply(account, input, result)
+        }
         Purpose::Resolve { name, nonce, add, start } => {
             let resolved =
                 directory::observe_resolution(db, result, &prepared.pin, &name, &nonce, now)?;

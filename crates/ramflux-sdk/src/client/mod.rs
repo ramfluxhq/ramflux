@@ -75,6 +75,7 @@ pub(crate) mod native_test_support;
 #[path = "native_test_support/mls.rs"]
 pub(crate) mod mls_test_fixture;
 pub mod object;
+mod open_conversations;
 mod own_contact;
 pub(crate) mod own_device_copy;
 pub mod own_device_sync;
@@ -168,6 +169,7 @@ pub struct RamfluxClient {
     /// Set only while one attachment message is being authored; binds its grants to the id.
     pub(crate) attachment_binding: Option<crate::attachment_send::Binding>,
     pub(crate) conversation_send: Option<crate::attachment_send::send_reconcile::Context>,
+    pub(crate) username_connection: crate::username_directory::UsernameConnection,
     pub(crate) mcp_registry: McpRegistry,
     #[cfg(test)]
     pub(crate) native_bus_fixture: Option<Box<native_test_support::bus::Material>>,
@@ -218,6 +220,7 @@ impl Default for RamfluxClient {
             attachment_plane: None,
             attachment_binding: None,
             conversation_send: None,
+            username_connection: crate::username_directory::UsernameConnection::default(),
             mcp_registry: McpRegistry::new(),
         }
     }

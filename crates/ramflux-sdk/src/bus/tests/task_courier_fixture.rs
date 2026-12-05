@@ -1121,7 +1121,7 @@ async fn refuse_fixture_call(
     submit: &GatewaySubmitFrame,
     generation: Option<&str>,
 ) -> Case {
-    let Some(context) = &submit.call_context else { return Ok(()) };
+    let Some(context) = submit.call_context.as_deref() else { return Ok(()) };
     context.validate()?;
     if generation != Some(context.session_generation.as_str())
         || context.session_id != "courier-session"

@@ -12,6 +12,8 @@ use ramflux_storage::{AccountDb, UsernameFloor, UsernameNamePin};
 pub struct ResolvedUsername {
     pub name: String,
     pub node: String,
+    #[serde(skip)]
+    pub(crate) node_public_key: String,
     pub principal_id: String,
     pub root_commitment: String,
     pub binding: w::UsernameBinding,
@@ -240,6 +242,7 @@ pub(crate) fn observe_resolution(
     Ok(ResolvedUsername {
         name: name.into(),
         node: resolve.body.node,
+        node_public_key: home.home().1.to_owned(),
         principal_id: native.principal_id.clone(),
         root_commitment: native.account_anchor.clone(),
         binding: *binding,
