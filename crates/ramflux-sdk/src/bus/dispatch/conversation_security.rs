@@ -1520,6 +1520,18 @@ async fn ensure_dm_scope(
             client.rotate_revoked_contact_channel(engine, &scope).await?;
             return Ok(());
         }
+        ReconcileOutcome::WaitingForWelcome { group_id }
+            if quiet::replaceable(client, &scope, anchor, &group_id)? =>
+        {
+            let send = EstablishSend {
+                scope: &scope,
+                anchor,
+                conversation: &conversation,
+                operation,
+                kind: EstablishKind::ReEstablish,
+            };
+            return recovery::replace_forgotten(client, engine, send).await;
+        }
         ReconcileOutcome::WaitingForWelcome { .. } | ReconcileOutcome::NotYetAvailable => {
             return Err(SdkError::NetworkingPending);
         }
@@ -1589,6 +1601,18 @@ pub(crate) async fn prepare_dm(
         account.apply_session_metadata(engine);
         result?;
         return Ok(PreparedSend::Ready);
+    }
+    if quiet::is_forgotten(&account.client, &scope)? {
+        let result = recovery::prepare_forgotten(
+            &account.client,
+            &mut engine,
+            &anchor,
+            conversation,
+            operation,
+        )
+        .await;
+        account.apply_session_metadata(engine);
+        return result;
     }
     let result = establish_dm(
         &account.client,

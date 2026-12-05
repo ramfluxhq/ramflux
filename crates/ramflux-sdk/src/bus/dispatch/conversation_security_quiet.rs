@@ -8,10 +8,13 @@
 //! friend link is accepted; only receive-side reconcile and catch-up run. A decline, a block, an
 //! expired request, or no request within 24 hours of the join deletes the group, the
 //! conversation state, the scope row and the admission row locally, never with a leave commit.
+//! A declined scope is deleted only after the decline reply that travels in it has left the
+//! queue. The deleted groups are remembered so that a later send of this account, once it has
+//! consent again, replaces the orderer's group instead of waiting for a Welcome that cannot come.
 
 use super::{
-    ConvStore, SCOPE_PREFIX, STRANGER_PREFIX, ScopeRow, SdkError, StrangerWelcome, evict_forgotten,
-    hex, order, peer_of, scope_of_row,
+    ConvStore, SCOPE_PREFIX, STRANGER_PREFIX, STRANGER_TTL, ScopeRow, SdkError, StrangerWelcome,
+    evict_forgotten, hex, later, now_u64, now_unix_timestamp, order, peer_of, scope_of_row,
 };
 use crate::client::RamfluxClient;
 use serde::{Deserialize, Serialize};
@@ -20,6 +23,67 @@ use serde::{Deserialize, Serialize};
 pub(super) const NO_REQUEST_GRACE_SECS: u64 = 24 * 3600;
 /// Groups remembered per marker: a stranger cannot grow the row without bound.
 const MAX_GROUPS: usize = 8;
+/// Rows naming the groups of a silently deleted scope, keyed by scope id.
+const FORGOTTEN_PREFIX: &str = "mls-forgotten-scope/";
+/// Groups remembered per deleted scope (current group first).
+const MAX_FORGOTTEN_GROUPS: usize = 16;
+
+/// The groups a silently deleted scope left at the orderer.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Forgotten {
+    /// Base64url group ids, the scope's current group first.
+    groups: Vec<String>,
+    expires_at: i64,
+}
+
+fn forgotten_key(scope_id: &[u8]) -> String {
+    format!("{FORGOTTEN_PREFIX}{}", hex(scope_id))
+}
+
+fn load_forgotten(
+    client: &RamfluxClient,
+    scope: &order::Scope,
+) -> Result<Option<Forgotten>, SdkError> {
+    let db = client.account_db()?;
+    db.expire_actor_states(FORGOTTEN_PREFIX, now_unix_timestamp())?;
+    Ok(db.load_actor_state::<Forgotten>(&forgotten_key(&scope.conversation_id))?)
+}
+
+/// Whether this device deleted the scope silently and has not replaced its group since.
+pub(super) fn is_forgotten(client: &RamfluxClient, scope: &order::Scope) -> Result<bool, SdkError> {
+    Ok(load_forgotten(client, scope)?.is_some())
+}
+
+/// Whether the orderer's `group_id` is a group this device deleted silently (its Welcome can never
+/// arrive here) and the account has consent to talk to `peer` again: an accepted link, or its own
+/// live outbound request. Only then may a send replace the group with an ordered re-establish.
+pub(super) fn replaceable(
+    client: &RamfluxClient,
+    scope: &order::Scope,
+    peer: &str,
+    group_id: &[u8],
+) -> Result<bool, SdkError> {
+    let Some(row) = load_forgotten(client, scope)? else { return Ok(false) };
+    if !row.groups.contains(&ramflux_protocol::encode_base64url(group_id)) {
+        return Ok(false);
+    }
+    if client.friend_link_peer_is_accepted(peer)? {
+        return Ok(true);
+    }
+    Ok(client.account_db()?.contact_request(peer, "outbound")?.is_some_and(|row| {
+        matches!(row.state.as_str(), "pending" | "accepted")
+            && row.expires_at > now_unix_timestamp()
+    }))
+}
+
+/// The scope's group was replaced: forget the deleted groups.
+pub(super) fn clear_forgotten(
+    client: &RamfluxClient,
+    scope: &order::Scope,
+) -> Result<(), SdkError> {
+    client.account_db()?.remove_actor_state(&forgotten_key(&scope.conversation_id))?;
+    Ok(())
+}
 
 /// Marker of a scope joined before consent.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -149,7 +213,21 @@ fn forget_scope(
         if let Some(peer) = peer_of_row(row) {
             forget_parked(client, peer)?;
         }
-        client.account_db()?.remove_actor_state(key)?;
+        let db = client.account_db()?;
+        db.remove_actor_state(key)?;
+        if !groups.is_empty() {
+            db.persist_actor_state(
+                &forgotten_key(&scope.conversation_id),
+                &Forgotten {
+                    groups: groups
+                        .iter()
+                        .take(MAX_FORGOTTEN_GROUPS)
+                        .map(ramflux_protocol::encode_base64url)
+                        .collect(),
+                    expires_at: later(now_u64(), STRANGER_TTL),
+                },
+            )?;
+        }
         Ok(())
     })
 }
@@ -168,6 +246,11 @@ pub(super) fn sweep(client: &RamfluxClient, now: u64) -> Result<(), SdkError> {
             continue;
         }
         if let Some(reason) = close_reason(client, &peer, &marker, now)? {
+            // The decline reply is sealed in this scope: keep it until the reply left the queue.
+            if crate::client::contact_requests::decline_reply_queued(client, &peer)? {
+                tracing::debug!(reason, "stranger MLS scope kept until the decline reply is sent");
+                continue;
+            }
             forget_scope(client, &key, &row, &marker)?;
             tracing::info!(reason, "stranger MLS scope deleted silently");
         }
@@ -178,5 +261,5 @@ pub(super) fn sweep(client: &RamfluxClient, now: u64) -> Result<(), SdkError> {
 /// A request of `peer` was declined or blocked: drop its parked Welcomes and quiet scope now.
 pub(crate) fn on_contact_closed(client: &RamfluxClient, peer: &str) -> Result<(), SdkError> {
     forget_parked(client, peer)?;
-    sweep(client, super::now_u64())
+    sweep(client, now_u64())
 }

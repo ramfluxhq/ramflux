@@ -27,6 +27,7 @@ pub(crate) use delivery::background::refusal_cells;
 pub(crate) use delivery::background::{
     ContactWork, apply as apply_background, run as run_background,
 };
+pub(crate) use delivery::decline_reply_queued;
 pub(crate) use delivery::flush;
 pub(crate) use delivery::status as delivery_status;
 pub(crate) use wire::{Control, Decision, conversation};

@@ -74,6 +74,26 @@ fn queue(client: &RamfluxClient) -> Result<Vec<Intent>, SdkError> {
     }
     Ok(retained)
 }
+/// Whether the decline of `peer`'s current inbound request still waits to be sent (queued with
+/// attempts left, or deferred for capacity). The stranger scope it is sealed in stays until then.
+pub(crate) fn decline_reply_queued(client: &RamfluxClient, peer: &str) -> Result<bool, SdkError> {
+    let db = client.account_db()?;
+    let Some(request) = db.contact_request(peer, "inbound")? else { return Ok(false) };
+    if request.state != "declined" {
+        return Ok(false);
+    }
+    if super::Metadata::read(&request)?.needs_reply == Some(Decision::Decline) {
+        return Ok(true);
+    }
+    let now = now_unix_timestamp();
+    Ok(db.list_actor_states::<Intent>(PREFIX)?.iter().any(|intent| {
+        intent.kind == Decision::Decline
+            && intent.peer_root == peer
+            && intent.request_id == request.request_id
+            && intent.attempts < 8
+            && intent.expires_at > now
+    }))
+}
 fn claim_send_attempt(intent: &mut Intent, now: i64) {
     if intent.attempts < 8 {
         intent.attempts = intent.attempts.saturating_add(1).min(8);
@@ -477,6 +497,17 @@ pub(crate) async fn flush(account: &mut LocalBusAccountState) -> Result<usize, S
                 sent += count;
                 if complete {
                     account.client.account_db()?.remove_actor_state(&id)?;
+                    if intent.kind == Decision::Decline {
+                        // The reply is out: the stranger scope it travelled in can go now.
+                        if let Err(error) =
+                            crate::bus::dispatch::conversation_security::on_contact_closed(
+                                &account.client,
+                                &intent.peer_root,
+                            )
+                        {
+                            tracing::warn!(%error, "stranger MLS scope cleanup after a sent decline deferred");
+                        }
+                    }
                 }
             }
             Err(error) => {

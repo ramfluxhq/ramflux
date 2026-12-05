@@ -4,9 +4,9 @@
 //! Ordered recovery of admitted scopes and explicitly recovered content archives.
 use super::{
     ConvStore, EVENT_PREFIX, EstablishKind, EstablishSend, LocalBusAccountState, PreparedSend,
-    RamfluxClient, Scope, SdkError, Value, drain_welcomes, establish_dm, evict_forgotten,
-    gate_anchor, hex, json, load_event, mark_recovery_marker, member_json, not_member, open_kv,
-    order, scope_of_row, scopes, store_event, take_recovery_marker,
+    RamfluxClient, Scope, ScopeActivity, SdkError, Value, drain_welcomes, enqueue, establish_dm,
+    evict_forgotten, gate_anchor, hex, json, load_event, mark_recovery_marker, member_json,
+    not_member, open_kv, order, scope_of_row, scopes, store_event, take_recovery_marker,
 };
 
 pub(super) fn local_scope_lost(client: &RamfluxClient, scope: &Scope) -> Result<bool, SdkError> {
@@ -99,6 +99,50 @@ async fn establish_scope(
         PreparedSend::Held { .. } => {
             Err(SdkError::InboundPending("MLS scope recovery awaits the orderer or Welcome".into()))
         }
+    }
+}
+
+/// The orderer still names a group this device deleted silently (a declined, blocked or expired
+/// stranger scope), so its Welcome can never arrive here. With consent again, replace it through
+/// the ordered re-establish; the peer joins the new group's Welcome and its reconcile switches.
+pub(super) async fn replace_forgotten(
+    client: &RamfluxClient,
+    engine: &mut impl crate::gateway::access::GatewaySessionAccess,
+    send: EstablishSend<'_>,
+) -> Result<(), SdkError> {
+    tracing::info!("MLS scope deleted here is replaced before the send");
+    let scope = send.scope;
+    let held = establish_dm(client, engine, send).await?;
+    evict_forgotten(client, &held.forgotten)?;
+    if held.welcome.is_some() {
+        drain_welcomes(client, engine).await?;
+    }
+    match held.prepared {
+        PreparedSend::Ready => {
+            super::quiet::clear_forgotten(client, scope)?;
+            client.rotate_revoked_contact_channel(engine, scope).await
+        }
+        PreparedSend::Held { .. } => Err(SdkError::NetworkingPending),
+    }
+}
+
+/// A first send into a scope this device deleted silently: a Create would lose to the deleted
+/// group, so reconcile and replace it ([`replace_forgotten`]); without consent the send waits as
+/// `awaiting_welcome`, like any send whose group has not arrived.
+pub(super) async fn prepare_forgotten(
+    client: &RamfluxClient,
+    engine: &mut impl crate::gateway::access::GatewaySessionAccess,
+    anchor: &str,
+    conversation: &str,
+    operation: &str,
+) -> Result<PreparedSend, SdkError> {
+    match super::ensure_dm_scope(client, engine, anchor, operation, ScopeActivity::Send).await {
+        Ok(()) => Ok(PreparedSend::Ready),
+        Err(SdkError::NetworkingPending) => {
+            enqueue(client, conversation, operation, "awaiting_welcome")?;
+            Ok(PreparedSend::Held { reason: "awaiting_welcome" })
+        }
+        Err(error) => Err(error),
     }
 }
 
