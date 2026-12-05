@@ -430,6 +430,15 @@ impl RamfluxClient {
         }
     }
 }
+/// The decline is out: the stranger scope it travelled in can go now. A failed cleanup is
+/// logged and left to the next contact-closed pass.
+fn close_declined_scope(client: &RamfluxClient, peer_root: &str) {
+    if let Err(error) =
+        crate::bus::dispatch::conversation_security::on_contact_closed(client, peer_root)
+    {
+        tracing::warn!(%error, "stranger MLS scope cleanup after a sent decline deferred");
+    }
+}
 pub(crate) async fn flush(account: &mut LocalBusAccountState) -> Result<usize, SdkError> {
     account.client.maintain_contact_requests()?;
     let db = account.client.account_db()?;
@@ -498,15 +507,7 @@ pub(crate) async fn flush(account: &mut LocalBusAccountState) -> Result<usize, S
                 if complete {
                     account.client.account_db()?.remove_actor_state(&id)?;
                     if intent.kind == Decision::Decline {
-                        // The reply is out: the stranger scope it travelled in can go now.
-                        if let Err(error) =
-                            crate::bus::dispatch::conversation_security::on_contact_closed(
-                                &account.client,
-                                &intent.peer_root,
-                            )
-                        {
-                            tracing::warn!(%error, "stranger MLS scope cleanup after a sent decline deferred");
-                        }
+                        close_declined_scope(&account.client, &intent.peer_root);
                     }
                 }
             }
