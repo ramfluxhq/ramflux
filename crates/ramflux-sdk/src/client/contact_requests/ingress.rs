@@ -41,8 +41,18 @@ impl RamfluxClient {
                 // authorized group traffic. Inspect the authenticated typed body
                 // in the existing rollback-only decrypt preview.
                 let local = self.owned_device_identity()?;
-                let Some((route, body)) = self.preview_inbound_route(entry, local.device_id())?
-                else {
+                let preview = match self.preview_inbound_route(entry, local.device_id()) {
+                    // No local group opens it (block/decline deleted the scope): it is not
+                    // group traffic, so it takes the closed-request refusal below.
+                    Err(SdkError::Mls { code, .. })
+                        if crate::client::inbox_failure::mls_disposition(code)
+                            != crate::client::inbox_failure::MlsDisposition::Local =>
+                    {
+                        return Ok(true);
+                    }
+                    preview => preview?,
+                };
+                let Some((route, body)) = preview else {
                     return Ok(false);
                 };
                 if route.kind != crate::client::routed::Kind::Control {

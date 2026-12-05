@@ -12,7 +12,9 @@ use crate::bus::state::LocalBusAccountState;
 use crate::bus::sync_driver::source::PreparedSource;
 use crate::bus::sync_driver::source::failure::SourceFailure;
 use crate::client::application_outbox::{Admit, AdmitRequest, ApplicationOutbox};
-use crate::client::inbox_failure::{deterministic, verified_failure_policy, wire_signature_error};
+use crate::client::inbox_failure::{
+    MlsDisposition, deterministic, verified_failure_policy, wire_signature_error,
+};
 use crate::client::reply_outbox::{MARKER, ReplyOutbox};
 use crate::prelude::*;
 use ramflux_protocol::Envelope;
@@ -348,7 +350,12 @@ async fn apply_routed_or_defer(
             SdkError::InboundRejected("deferred contact root capacity exhausted".into()),
         );
     }
-    if account.client.contact_bootstrap_required(&prepared.entry)? {
+    // The check previews the entry; its failure is this entry's, not the pass's.
+    let bootstrap = match account.client.contact_bootstrap_required(&prepared.entry) {
+        Ok(bootstrap) => bootstrap,
+        Err(error) => return admit_mapped(account, turn, handle_generation, prepared, error),
+    };
+    if bootstrap {
         // W0 `source::request` quarantines `contact_candidate_manifest_request`
         // errors (sender rate-limit, closed root, malformed) before any fetch.
         // Global/account pressure still identifies the requester (one fetch) so
@@ -968,12 +975,110 @@ fn failure_of(
         return Ok(Some((ReceiveFailureKind::Deterministic, code)));
     }
     if crate::bus::sync_driver::inbound_failure_kind(error) == "InboundPending" {
-        if serde_json::to_vec(entry)?.len() > 1024 * 1024 {
-            return Ok(Some((ReceiveFailureKind::Deterministic, "oversized_retry")));
-        }
-        return Ok(Some((ReceiveFailureKind::Retryable, "inbound_pending")));
+        return parked(entry);
     }
-    Ok(None)
+    if let SdkError::Mls { code, .. } = error.directory_source() {
+        return match crate::client::inbox_failure::mls_disposition(code) {
+            MlsDisposition::Local => Ok(None),
+            MlsDisposition::Settle => Ok(Some(settled_mls(code, entry, "mls entry settled"))),
+            MlsDisposition::Park if *code == "no_group" && closed_sender(account, entry)? => {
+                // The same refusal the closed-request check gives this sender's entries.
+                Ok(Some(settled_mls(code, entry, "mls entry from a closed sender settled")))
+            }
+            MlsDisposition::Park => parked(entry),
+        };
+    }
+    // Only a local condition may hold the pass. Anything else came with the entry: park it
+    // under the bounded retry so the entries behind it still apply.
+    if local_condition(error) {
+        return Ok(None);
+    }
+    tracing::warn!(
+        inbox_seq = entry.inbox_seq,
+        %error,
+        "unclassified receive failure parked; the receive pass continues"
+    );
+    parked(entry)
+}
+
+fn parked(
+    entry: &GatewayInboxEntry,
+) -> Result<Option<(ReceiveFailureKind, &'static str)>, SdkError> {
+    if serde_json::to_vec(entry)?.len() > 1024 * 1024 {
+        return Ok(Some((ReceiveFailureKind::Deterministic, "oversized_retry")));
+    }
+    Ok(Some((ReceiveFailureKind::Retryable, "inbound_pending")))
+}
+
+fn settled_mls(
+    code: &str,
+    entry: &GatewayInboxEntry,
+    what: &'static str,
+) -> (ReceiveFailureKind, &'static str) {
+    tracing::info!(
+        reason_code = "routing_rejected",
+        mls_code = code,
+        inbox_seq = entry.inbox_seq,
+        "{what}"
+    );
+    (ReceiveFailureKind::Deterministic, "routing_rejected")
+}
+
+/// Blocked, declined or fenced sender: its entries are refused, never parked.
+fn closed_sender(
+    account: &LocalBusAccountState,
+    entry: &GatewayInboxEntry,
+) -> Result<bool, SdkError> {
+    let client = &account.client;
+    let root = match client
+        .inbound_device_reference(entry)
+        .and_then(|reference| Ok(ramflux_protocol::parse_qualified_device_id(&reference)?))
+    {
+        Ok(Some((root, _))) => root,
+        Ok(None) => return Ok(false),
+        Err(error @ SdkError::Storage(_)) => return Err(error),
+        Err(_) => return Ok(true),
+    };
+    if client.friend_rejection_reason(&root)?.is_some() {
+        return Ok(true);
+    }
+    match client.contact_request_admission(entry) {
+        Ok(()) | Err(SdkError::InboundPending(_)) => Ok(false),
+        Err(SdkError::InboundRejected(_)) => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+/// The device itself is not ready (session, store, lock, writer, network registration).
+fn local_condition(error: &SdkError) -> bool {
+    match error {
+        SdkError::LifecycleShared(inner) => local_condition(inner),
+        SdkError::DirectoryAuthorityUnavailable { source, .. } => local_condition(source),
+        SdkError::Crypto(ramflux_crypto::CryptoError::RandomUnavailable(_)) => true,
+        _ => matches!(
+            error,
+            SdkError::Io(_)
+                | SdkError::Sync(_)
+                | SdkError::WriterPause
+                | SdkError::PriorityWriterAccess
+                | SdkError::AccountCommandBackpressure
+                | SdkError::GatewayWriterBusy
+                | SdkError::ReceiveEpochReconcile(_)
+                | SdkError::DataRootInUse
+                | SdkError::AccountIndexNotOpen
+                | SdkError::AccountNotOpen(_)
+                | SdkError::AccountRestorePending(_)
+                | SdkError::NetworkingPending
+                | SdkError::NetworkingPendingContext { .. }
+                | SdkError::NoNodeSelected
+                | SdkError::NodeUnreachable { .. }
+                | SdkError::NodeTimeout { .. }
+                | SdkError::GatewaySessionRejected(_)
+                | SdkError::InvalidGatewayCursor(_)
+                | SdkError::CustodyVaultUnavailable
+                | SdkError::CustodyRandomUnavailable
+        ),
+    }
 }
 
 /// Whether W1 should run, and whether the admitted work row replaced the network copy.

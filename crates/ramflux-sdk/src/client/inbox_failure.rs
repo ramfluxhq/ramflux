@@ -102,6 +102,40 @@ pub(crate) fn deterministic(error: &SdkError) -> Option<&'static str> {
     }
 }
 
+/// What the receive pass does with one inbox entry whose MLS open failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MlsDisposition {
+    /// The local store or random source failed: the device is not ready, hold the pass.
+    Local,
+    /// The group, its commit log or its authority can still arrive: park under the bounded retry.
+    Park,
+    /// The entry can never open on this device: settle it with a logged reason.
+    Settle,
+}
+
+/// Maps a typed `SdkError::Mls` code. A future epoch is caught up before the open
+/// (`prepare_routed_mls_epoch`), so `wrong_epoch` reaching the open is outside the window.
+#[must_use]
+pub(crate) fn mls_disposition(code: &str) -> MlsDisposition {
+    match code {
+        "storage" | "rng_unavailable" => MlsDisposition::Local,
+        "no_group"
+        | "authority_needed"
+        | "epoch_changed"
+        | "not_ready"
+        | "policy_not_ready"
+        | "operation_pending"
+        | "queued"
+        | "host_unreachable"
+        | "rate_limited"
+        | "reconciliation_required"
+        | "internal" => MlsDisposition::Park,
+        // removed, not_member, not_found, decrypt_failed (including a consumed generation),
+        // wrong_epoch, credential_rejected, policy_rejected, too_large, mls and the rest.
+        _ => MlsDisposition::Settle,
+    }
+}
+
 /// Owned verified-sender policy; pass `.policy()` into `ReceiveFailure`.
 pub(crate) struct VerifiedInboxFailure {
     verified_source: Option<ramflux_crypto::RootQualifiedDeviceRef>,
@@ -273,6 +307,19 @@ mod tests {
             assert_eq!(deterministic(&SdkError::Protocol(error)), Some("authentication_failed"));
         }
         assert_eq!(deterministic(&SdkError::IdentityRootMissing), None);
+    }
+
+    #[test]
+    fn mls_failures_hold_the_pass_only_for_local_conditions() {
+        for code in ["storage", "rng_unavailable"] {
+            assert_eq!(mls_disposition(code), MlsDisposition::Local, "{code} is a local condition");
+        }
+        for code in ["no_group", "authority_needed", "internal"] {
+            assert_eq!(mls_disposition(code), MlsDisposition::Park, "{code} can still resolve");
+        }
+        for code in ["removed", "not_member", "not_found", "decrypt_failed", "wrong_epoch", "mls"] {
+            assert_eq!(mls_disposition(code), MlsDisposition::Settle, "{code} never opens later");
+        }
     }
 }
 
