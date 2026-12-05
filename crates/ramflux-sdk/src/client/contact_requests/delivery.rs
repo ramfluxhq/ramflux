@@ -16,6 +16,12 @@ fn refused_key(kind: Decision, peer_root: &str) -> String {
     };
     format!("{REFUSED_PREFIX}{label}/{peer_root}")
 }
+fn clear_refused(db: &AccountDb, peer_root: &str) -> Result<(), SdkError> {
+    for kind in [Decision::Request, Decision::Accept, Decision::Decline] {
+        db.remove_actor_state(&refused_key(kind, peer_root))?;
+    }
+    Ok(())
+}
 #[derive(Clone, Deserialize, Serialize)]
 pub(in crate::client) struct Intent {
     pub(super) kind: Decision,
@@ -102,7 +108,7 @@ fn claim_send_attempt(intent: &mut Intent, now: i64) {
 }
 fn enqueue(client: &RamfluxClient, intent: &Intent) -> Result<(), SdkError> {
     let db = client.account_db()?;
-    db.remove_actor_state(&refused_key(intent.kind, &intent.peer_root))?;
+    clear_refused(db, &intent.peer_root)?;
     let pending = queue(client)?;
     let id = key(intent);
     if db.actor_state_exists(&id)? {
@@ -505,7 +511,9 @@ pub(crate) async fn flush(account: &mut LocalBusAccountState) -> Result<usize, S
             Ok((count, complete)) => {
                 sent += count;
                 if complete {
-                    account.client.account_db()?.remove_actor_state(&id)?;
+                    let db = account.client.account_db()?;
+                    db.remove_actor_state(&id)?;
+                    clear_refused(db, &intent.peer_root)?;
                     if intent.kind == Decision::Decline {
                         close_declined_scope(&account.client, &intent.peer_root);
                     }

@@ -799,7 +799,18 @@ fn hierarchy_code(name: &str) -> Option<i32> {
 }
 
 pub(super) fn error_code(name: &str) -> i32 {
-    hierarchy_code(name).unwrap_or_else(|| status_code(name))
+    hierarchy_code(name).or_else(|| open_account_status(name)).unwrap_or_else(|| status_code(name))
+}
+
+fn open_account_status(name: &str) -> Option<i32> {
+    use RamfluxErrorCode as E;
+    match name {
+        "send_cost_required" | "send_cost_rejected" | "reach_closed" | "recipient_blocked" => {
+            Some(E::PermissionDenied as i32)
+        }
+        "recipient_policy_unavailable" => Some(E::TransportUnavailable as i32),
+        _ => None,
+    }
 }
 
 fn status_code(name: &str) -> i32 {
@@ -1109,4 +1120,22 @@ pub extern "C" fn ramflux_v2_diag_support_key(out: *mut *mut RamfluxBuffer) -> i
             ),
         }
     })
+}
+
+#[cfg(test)]
+mod open_account_status_tests {
+    use super::*;
+
+    #[test]
+    fn open_account_refusal_codes_do_not_collapse_to_internal() {
+        for code in
+            ["send_cost_required", "send_cost_rejected", "reach_closed", "recipient_blocked"]
+        {
+            assert_eq!(error_code(code), RamfluxErrorCode::PermissionDenied as i32, "{code}");
+        }
+        assert_eq!(
+            error_code("recipient_policy_unavailable"),
+            RamfluxErrorCode::TransportUnavailable as i32
+        );
+    }
 }
