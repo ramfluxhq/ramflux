@@ -14,6 +14,45 @@ use tokio::task::JoinSet;
 const STOP_RESPONSE_MS: u64 = 2000;
 const CONNECTIONS_MS: u64 = 250;
 const BACKGROUND_TASKS_MS: u64 = 250;
+/// Pause after a transient accept failure. The backlog still holds the failed peer, so an
+/// immediate retry would spin; stop, shutdown and the lease poll stay live during the pause.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+/// At most one warning per kind of listener warning in this window.
+const LISTENER_WARNING_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Accept failures that leave the listener usable: descriptor, buffer or memory exhaustion, and
+/// a peer that went away before the accept completed. Windows named pipes keep ending the loop on
+/// any accept error.
+fn transient_accept_error(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        use rustix::io::Errno;
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::Interrupted
+        ) || error.raw_os_error().is_some_and(|code| {
+            [Errno::MFILE, Errno::NFILE, Errno::NOBUFS, Errno::NOMEM]
+                .iter()
+                .any(|errno| errno.raw_os_error() == code)
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+/// True when the previous warning is older than [`LISTENER_WARNING_INTERVAL`]; records `now`.
+fn warning_due(last: &mut Option<std::time::Instant>) -> bool {
+    let now = std::time::Instant::now();
+    if last.is_none_or(|previous| now.duration_since(previous) >= LISTENER_WARNING_INTERVAL) {
+        *last = Some(now);
+        true
+    } else {
+        false
+    }
+}
 
 pub(super) async fn serve(
     config: LocalBusConfig,
@@ -73,6 +112,8 @@ pub(super) async fn accept<L: BusListener>(
     let mut connections = JoinSet::new();
     let mut next = 1_u64;
     let mut last_peer_warning = None;
+    let mut last_accept_warning = None;
+    let mut accept_resume: Option<tokio::time::Instant> = None;
     let mut lease_error = None;
     let mut lease_poll = tokio::time::interval(super::session_lease::POLL);
     lease_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -100,13 +141,24 @@ pub(super) async fn accept<L: BusListener>(
                     break;
                 }
             }
-            accepted = listener.accept() => {
-                let stream = accepted?;
+            () = tokio::time::sleep_until(accept_resume.unwrap_or_else(tokio::time::Instant::now)), if accept_resume.is_some() => {
+                accept_resume = None;
+            }
+            accepted = listener.accept(), if accept_resume.is_none() => {
+                let stream = match accepted {
+                    Ok(stream) => stream,
+                    Err(error) if transient_accept_error(&error) => {
+                        if warning_due(&mut last_accept_warning) {
+                            tracing::warn!(%error, backoff_ms = ACCEPT_BACKOFF.as_millis(), "local bus accept failed; retrying after a pause");
+                        }
+                        accept_resume = Some(tokio::time::Instant::now() + ACCEPT_BACKOFF);
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                };
                 if let Err(error) = stream.matches_peer(owner) {
-                    let now = std::time::Instant::now();
-                    if last_peer_warning.is_none_or(|last| now.duration_since(last) >= std::time::Duration::from_secs(60)) {
+                    if warning_due(&mut last_peer_warning) {
                         tracing::warn!(%error, "local bus peer verification failed; connection rejected");
-                        last_peer_warning = Some(now);
                     }
                     continue;
                 }
@@ -869,5 +921,65 @@ mod non_unix_seam {
         }
         let _ = core_accept::<StubListener>;
         let _ = core_socket::<StubListener>;
+    }
+
+    /// Fails every accept with `EMFILE`; the third failure also asks the daemon to stop.
+    #[cfg(unix)]
+    struct ExhaustedListener {
+        supervisor: Rc<crate::bus::supervisor::Supervisor>,
+        calls: Rc<std::cell::Cell<u32>>,
+    }
+
+    #[cfg(unix)]
+    impl BusListener for ExhaustedListener {
+        type Stream = crate::platform::listener::StubStream;
+
+        fn bind(_path: &std::path::Path) -> Result<Self, SdkError> {
+            Err(SdkError::LocalBus("test: ExhaustedListener is constructed directly".to_owned()))
+        }
+
+        fn owner(&self) -> Result<crate::platform::listener::PeerCred, SdkError> {
+            StubListener.owner()
+        }
+
+        /// Counts polled accepts only: `select!` also builds the future of a disabled branch.
+        /// The yield stands in for the socket wait of a real accept.
+        async fn accept(&self) -> std::io::Result<Self::Stream> {
+            let calls = self.calls.get() + 1;
+            self.calls.set(calls);
+            if calls == 3 {
+                self.supervisor.request_stop();
+            }
+            tokio::task::yield_now().await;
+            Err(std::io::Error::from_raw_os_error(rustix::io::Errno::MFILE.raw_os_error()))
+        }
+
+        fn endpoint(&self) -> Result<Option<crate::platform::listener::EndpointId>, SdkError> {
+            Ok(None)
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn accept_loop_survives_descriptor_exhaustion_and_still_stops()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = crate::custody::tests::Root::new()?;
+        let supervisor = crate::bus::supervisor::Supervisor::new(LocalBusConfig::new(
+            root.0.join("bus.sock"),
+            &root.0,
+        ))?;
+        let calls = Rc::new(std::cell::Cell::new(0));
+        let listener =
+            ExhaustedListener { supervisor: Rc::clone(&supervisor), calls: Rc::clone(&calls) };
+        let owner = listener.owner()?;
+        let (_shutdown, receiver) = watch::channel(false);
+        let local = tokio::task::LocalSet::new();
+        let looped = local.run_until(accept(listener, owner, supervisor, receiver));
+        let result = tokio::time::timeout(Duration::from_secs(10), Box::pin(looped))
+            .await
+            .map_err(|_| "accept loop did not honour the stop request")?;
+        assert!(result.is_ok(), "EMFILE must not end the accept loop with an error: {result:?}");
+        assert_eq!(calls.get(), 3, "the loop retried accept until the stop request");
+        Ok(())
     }
 }
