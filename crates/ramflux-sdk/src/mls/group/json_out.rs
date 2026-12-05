@@ -1348,15 +1348,25 @@ pub(super) fn enrich_service(
     Ok(value)
 }
 
+/// The account anchor of this device's own verified roster leaf; empty until the roster has it.
+fn own_anchor(roster: &[RosterEntry], mine: [u8; 32]) -> &str {
+    roster.iter().find(|entry| entry.p == mine).map_or("", |entry| entry.anchor.as_str())
+}
+
+/// A post is the account's own when this device wrote it or a sibling leaf with the same
+/// verified account anchor did. Every read surface uses this one rule.
+fn own_post(row: &HistoryRow, mine_anchor: &str) -> bool {
+    row.is_me || !mine_anchor.is_empty() && row.author_anchor == mine_anchor
+}
+
 fn history_value(
     engine: &GroupEngine<'_>,
     roster: &[RosterEntry],
     row: &HistoryRow,
     mine: [u8; 32],
 ) -> Value {
-    let mine_anchor =
-        roster.iter().find(|entry| entry.p == mine).map_or("", |entry| entry.anchor.as_str());
-    let is_me = row.is_me || !mine_anchor.is_empty() && row.author_anchor == mine_anchor;
+    let mine_anchor = own_anchor(roster, mine);
+    let is_me = own_post(row, mine_anchor);
     let author = author_value(engine, roster, &row.author_p, is_me, mine);
     json!({
         "log_seq": row.log_seq,
@@ -1447,7 +1457,7 @@ fn last_post(
     Ok(Some(json!({
         "log_seq": row.log_seq,
         "kind": "text",
-        "author": author_value(engine, roster, &row.author_p, row.is_me, mine),
+        "author": author_value(engine, roster, &row.author_p, own_post(row, own_anchor(roster, mine)), mine),
         "snippet": snippet,
         "appended_at": row.appended_at,
     })))
@@ -1462,13 +1472,21 @@ pub(super) fn unread_counts(
     let material = join::local_material(engine.client).ok();
     let anchor = material.as_ref().map_or("", |item| item.anchor.as_str());
     let history = parts.store.visible_history(&group.group_id)?;
-    let mine_posts: Vec<&str> =
-        history.iter().filter(|row| row.is_me).map(|row| row.post_id.as_str()).collect();
+    let roster = parts.store.roster(&group.group_id)?;
+    let mine_anchor = own_anchor(&roster, mine);
+    let mine_posts: Vec<&str> = history
+        .iter()
+        .filter(|row| own_post(row, mine_anchor))
+        .map(|row| row.post_id.as_str())
+        .collect();
     let mut unread = 0u64;
     let mut mentions = 0u64;
     for row in &history {
         let Some(seq) = row.log_seq else { continue };
-        if row.is_me || seq <= group.read_log_seq || history_state(&row.state) != "visible" {
+        if own_post(row, mine_anchor)
+            || seq <= group.read_log_seq
+            || history_state(&row.state) != "visible"
+        {
             continue;
         }
         unread = unread.saturating_add(1);
@@ -1492,6 +1510,35 @@ fn invalid(what: &str) -> SdkError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn post_by(author_anchor: &str, is_me: bool) -> HistoryRow {
+        HistoryRow {
+            log_seq: Some(7),
+            appended_at: Some(1),
+            post_id: "post".to_owned(),
+            kind: "text".to_owned(),
+            body: "hello".to_owned(),
+            author_p: String::new(),
+            author_anchor: author_anchor.to_owned(),
+            is_me,
+            state: "sent".to_owned(),
+            send: None,
+            attachments: Vec::new(),
+            mentions: Vec::new(),
+            reply_to: None,
+            revision: 1,
+            edited_at: None,
+            reactions: std::collections::BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn sibling_device_post_of_the_same_account_is_own() {
+        assert!(own_post(&post_by("account-x", false), "account-x"), "sibling leaf post");
+        assert!(own_post(&post_by("", true), "account-x"), "this device's post");
+        assert!(!own_post(&post_by("account-y", false), "account-x"), "another account");
+        assert!(!own_post(&post_by("", false), ""), "unknown anchors never match");
+    }
 
     #[test]
     fn quota_display_and_refusal_details_use_each_buckets_first_day() {
