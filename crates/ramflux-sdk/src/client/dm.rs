@@ -733,9 +733,47 @@ impl RamfluxClient {
                     created_at: entry.envelope.created_at,
                 },
             )?;
+            self.mark_received_own_projection(message_id, entry)?;
             self.stage_delivery_receipt(conversation_id, message_id, entry)?;
             Ok(())
         })
+    }
+
+    /// A received copy of a message authored by another device of this account is owned
+    /// here too. Ownership follows the authenticated sender root of the entry, which the
+    /// generated identity check already bound to the stored author; nothing the sender
+    /// merely claims is consulted. Rows without an authenticated generated identity stay
+    /// as written.
+    fn mark_received_own_projection(
+        &self,
+        message_id: &str,
+        entry: &GatewayInboxEntry,
+    ) -> Result<(), SdkError> {
+        if !self
+            .account_db()?
+            .actor_state_exists(&format!("routed/generated-identity/{message_id}"))?
+        {
+            return Ok(());
+        }
+        let source = self.authenticated_device_identity(HeadUse::NewAuthorization, entry)?;
+        self.mark_projection_owned_by_own_author(message_id, &source)
+    }
+
+    /// The single ownership decision for a projected message: owned exactly when its
+    /// verified author belongs to this account. The storage write re-checks the stored
+    /// generated author against the runtime account identity in the same statement.
+    /// # Errors
+    /// Returns storage errors, or an authorization refusal when the stored author differs.
+    pub(crate) fn mark_projection_owned_by_own_author(
+        &self,
+        message_id: &str,
+        author: &ramflux_crypto::RootQualifiedDeviceRef,
+    ) -> Result<(), SdkError> {
+        if author.root_commitment() != self.own_account_anchor()? {
+            return Ok(());
+        }
+        self.account_db()?.mark_generated_message_owned(message_id, author)?;
+        Ok(())
     }
 
     #[cfg(test)]
