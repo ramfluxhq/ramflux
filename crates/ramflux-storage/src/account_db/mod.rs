@@ -343,6 +343,9 @@ mod backup_contact_tests;
 mod backup_consent_tests;
 
 #[cfg(test)]
+mod contact_consent_tests;
+
+#[cfg(test)]
 mod backup_missing_tests;
 
 #[cfg(test)]

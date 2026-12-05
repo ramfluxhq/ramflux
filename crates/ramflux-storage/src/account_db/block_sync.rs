@@ -232,15 +232,22 @@ fn apply_link_decision(db: &Connection, record: &BlockDecisionRecord) -> rusqlit
     // Projection effects only; the sibling does not re-run local cascades (object-share
     // revocation, pair retirement) for a replicated decision.
     if record.state == "blocked" {
+        super::contact_consent::remember_pre_block_state(db, &record.root)?;
         db.execute(
             "UPDATE friend_link_projection SET state='blocked',blocked=1,capability_revoked_at=coalesce(capability_revoked_at,?2),updated_at=?2 WHERE link_id=?1 AND state<>'removed'",
             params![record.root, record.decided_at / 1_000],
         )?;
-    } else {
-        db.execute(
-            "UPDATE friend_link_projection SET state='accepted',blocked=0,capability_revoked_at=NULL,updated_at=?2 WHERE link_id=?1 AND state='blocked'",
-            params![record.root, record.decided_at / 1_000],
-        )?;
+    } else if db
+        .query_row(
+            "SELECT 1 FROM friend_link_projection WHERE link_id=?1 AND state='blocked'",
+            [&record.root],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some()
+    {
+        // A replicated lift restores the consent this device recorded at its block.
+        super::contact_consent::lift_link_block(db, &record.root, record.decided_at / 1_000)?;
     }
     Ok(())
 }

@@ -45,7 +45,12 @@ fn r4_merging_an_older_block_or_decline_keeps_later_explicit_consent() -> TestRe
         }
         db.clear_contact_request_fence("peer", None)?;
         db.clear_contact_request_fence("peer", Some("declined"))?;
-        db.unblock_friend_link("link", 10)?;
+        if denied == "blocked" {
+            db.unblock_friend_link("link", 10)?;
+        } else {
+            // An unblock never creates consent; a declined link is re-accepted explicitly.
+            db.establish_friend_link("link", "own", "peer")?;
+        }
         db.connection.execute_batch(
             "UPDATE contact_request_projection SET state='accepted',updated_at=10",
         )?;
