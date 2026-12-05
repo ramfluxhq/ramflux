@@ -10,6 +10,8 @@ pub(crate) async fn handle_daemon(socket: PathBuf, command: DaemonCommand) -> Re
         DaemonAction::Start(start) => {
             crate::logging::init()?;
             eprintln!("{}", ramflux_core::version::BANNER);
+            #[cfg(unix)]
+            raise_open_file_limit();
             #[cfg(target_os = "linux")]
             {
                 let state = crate::linux_paths::state_dir()?;
@@ -90,6 +92,30 @@ pub(crate) async fn handle_daemon(socket: PathBuf, command: DaemonCommand) -> Re
             print_json(&bus.request(None, "daemon", "daemon.status", serde_json::json!({})).await?)
         }
         DaemonAction::Stop => daemon_stop(socket).await,
+    }
+}
+
+/// Soft open-file limit the daemon asks for. A process started from a desktop launcher often
+/// gets 256, which a few hundred local-bus clients exhaust.
+#[cfg(unix)]
+const DAEMON_OPEN_FILES: u64 = 4096;
+
+/// Raise the soft `RLIMIT_NOFILE` to `min(hard, DAEMON_OPEN_FILES)` when it is lower. A failure
+/// is logged; the daemon still starts with the limit it has.
+#[cfg(unix)]
+fn raise_open_file_limit() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let limit = getrlimit(Resource::Nofile);
+    let target = limit.maximum.map_or(DAEMON_OPEN_FILES, |hard| hard.min(DAEMON_OPEN_FILES));
+    // `None` is RLIM_INFINITY: nothing to raise.
+    let Some(soft) = limit.current.filter(|soft| *soft < target) else {
+        return;
+    };
+    match setrlimit(Resource::Nofile, Rlimit { current: Some(target), maximum: limit.maximum }) {
+        Ok(()) => tracing::info!(from = soft, to = target, "raised the RLIMIT_NOFILE soft limit"),
+        Err(error) => {
+            tracing::warn!(%error, soft, target, "could not raise the RLIMIT_NOFILE soft limit");
+        }
     }
 }
 
