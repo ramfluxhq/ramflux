@@ -953,8 +953,13 @@ fn failure_of(
         );
         return Ok(Some((ReceiveFailureKind::Retryable, code)));
     }
-    if identity_absence(error) || local_refusal(error) {
+    if matches!(error, SdkError::IdentityRootMissing) || local_refusal(error) {
         return Ok(None);
+    }
+    // A sender authority the directory cannot establish stays typed (never dead-lettered as a
+    // wire-signature fault) but no longer holds the pass: it waits under the bounded retry.
+    if identity_absence(error) {
+        return parked(entry);
     }
     // Immutable malformed signature bytes cannot become valid after a directory refresh.
     let wire = wire_signature_error(entry);
@@ -1065,6 +1070,8 @@ fn local_condition(error: &SdkError) -> bool {
                 | SdkError::GatewayWriterBusy
                 | SdkError::ReceiveEpochReconcile(_)
                 | SdkError::DataRootInUse
+                // The erase fence refused a commit that raced a local privacy erasure.
+                | SdkError::ObjectErased
                 | SdkError::AccountIndexNotOpen
                 | SdkError::AccountNotOpen(_)
                 | SdkError::AccountRestorePending(_)
