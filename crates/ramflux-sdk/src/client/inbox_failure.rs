@@ -92,7 +92,9 @@ pub(crate) fn deterministic(error: &SdkError) -> Option<&'static str> {
         SdkError::Protocol(ramflux_protocol::ProtocolError::IJson(_)) => Some("i_json_rejected"),
         SdkError::Crypto(ramflux_crypto::CryptoError::Protocol(_))
         | SdkError::Json(_)
-        | SdkError::Protocol(_) => Some("schema_invalid"),
+        | SdkError::Protocol(_)
+        // An oversized body stays oversized on every retry.
+        | SdkError::PayloadTooLarge => Some("schema_invalid"),
         SdkError::InboundRejected(_) | SdkError::CallControlReceiptCapacity { .. } => {
             Some("routing_rejected")
         }
@@ -114,7 +116,9 @@ pub(crate) enum MlsDisposition {
 }
 
 /// Maps a typed `SdkError::Mls` code. A future epoch is caught up before the open
-/// (`prepare_routed_mls_epoch`), so `wrong_epoch` reaching the open is outside the window.
+/// (`prepare_routed_mls_epoch`), so `wrong_epoch` reaching the open is a past epoch: one
+/// outside the retained window (`MAX_PAST_EPOCHS`) never opens again and settles.
+/// `dm_order_refused` and `policy_rejected` from re-establishing a known scope settle too.
 #[must_use]
 pub(crate) fn mls_disposition(code: &str) -> MlsDisposition {
     match code {
@@ -131,7 +135,8 @@ pub(crate) fn mls_disposition(code: &str) -> MlsDisposition {
         | "reconciliation_required"
         | "internal" => MlsDisposition::Park,
         // removed, not_member, not_found, decrypt_failed (including a consumed generation),
-        // wrong_epoch, credential_rejected, policy_rejected, too_large, mls and the rest.
+        // wrong_epoch, credential_rejected, policy_rejected, dm_order_refused, too_large, mls
+        // and the rest.
         _ => MlsDisposition::Settle,
     }
 }
@@ -146,6 +151,13 @@ pub(crate) struct VerifiedInboxFailure {
 }
 
 impl VerifiedInboxFailure {
+    /// An authenticated source this account is related to (accepted contact, own device,
+    /// admitted pending contact or pending pair recovery).
+    #[must_use]
+    pub(crate) const fn trusted(&self) -> bool {
+        self.trusted
+    }
+
     #[must_use]
     pub(crate) fn policy(&self) -> ramflux_storage::InboxFailurePolicy<'_> {
         ramflux_storage::InboxFailurePolicy {
@@ -314,12 +326,36 @@ mod tests {
         for code in ["storage", "rng_unavailable"] {
             assert_eq!(mls_disposition(code), MlsDisposition::Local, "{code} is a local condition");
         }
-        for code in ["no_group", "authority_needed", "internal"] {
+        for code in [
+            "no_group",
+            "authority_needed",
+            "epoch_changed",
+            "not_ready",
+            "policy_not_ready",
+            "operation_pending",
+            "queued",
+            "host_unreachable",
+            "rate_limited",
+            "reconciliation_required",
+            "internal",
+        ] {
             assert_eq!(mls_disposition(code), MlsDisposition::Park, "{code} can still resolve");
         }
-        for code in ["removed", "not_member", "not_found", "decrypt_failed", "wrong_epoch", "mls"] {
+        for code in [
+            "removed",
+            "not_member",
+            "not_found",
+            "decrypt_failed",
+            "wrong_epoch",
+            "credential_rejected",
+            "policy_rejected",
+            "dm_order_refused",
+            "too_large",
+            "mls",
+        ] {
             assert_eq!(mls_disposition(code), MlsDisposition::Settle, "{code} never opens later");
         }
+        assert_eq!(deterministic(&SdkError::PayloadTooLarge), Some("schema_invalid"));
     }
 }
 

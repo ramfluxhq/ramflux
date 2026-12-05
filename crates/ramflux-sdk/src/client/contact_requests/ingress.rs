@@ -43,11 +43,9 @@ impl RamfluxClient {
                 let local = self.owned_device_identity()?;
                 let preview = match self.preview_inbound_route(entry, local.device_id()) {
                     // No local group opens it (block/decline deleted the scope): it is not
-                    // group traffic, so it takes the closed-request refusal below.
-                    Err(SdkError::Mls { code, .. })
-                        if crate::client::inbox_failure::mls_disposition(code)
-                            != crate::client::inbox_failure::MlsDisposition::Local =>
-                    {
+                    // group traffic, so it takes the closed-request refusal below. Every other
+                    // open failure keeps its own classification.
+                    Err(SdkError::Mls { code: "no_group" | "not_found", .. }) => {
                         return Ok(true);
                     }
                     preview => preview?,
