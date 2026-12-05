@@ -4,6 +4,7 @@
 //! Node side of the central node report (CENTRAL-SERVICE-NODE-REPORT-EXT-01 section 3, rv = 1).
 //! Only `hello` is sent. Nothing runs unless `[node_report]` is configured explicitly.
 
+use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -36,6 +37,8 @@ const ACCESS_CLOSE_REASON: &[u8] = b"access";
 const NODE_FIELD_REGISTRY: u64 = 1;
 const MAX_LABEL_LEN: usize = 64;
 const MAX_CAPS: usize = 16;
+const MAX_CAP_LEN: usize = 32;
+const CORE_REV_LEN: usize = 40;
 const MAX_JSON_INT: u64 = (1 << 53) - 1;
 /// A retry resends the same bytes only while `ts` is this close to now (section 3.3).
 const RETRY_WINDOW_MS: u64 = 50_000;
@@ -168,24 +171,46 @@ fn printable(value: &str, max_len: usize) -> bool {
     !value.is_empty() && value.len() <= max_len && value.bytes().all(|b| (0x20..=0x7E).contains(&b))
 }
 
-/// Ext members for `hello` (section 4, P0 registry entries). Region is sent only when configured.
+/// `core_rev` is a full commit: exactly 40 lowercase hex characters (amendment R1).
+fn full_commit(value: &str) -> bool {
+    value.len() == CORE_REV_LEN && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// A `caps` item: `^[a-z][a-z0-9_]{0,31}$` (amendment R2).
+fn cap_item(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    bytes.next().is_some_and(|first| first.is_ascii_lowercase())
+        && value.len() <= MAX_CAP_LEN
+        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// Capabilities the report grammar can carry, deduplicated, in ascending byte order (R2).
+/// Others stay in the discovery record but are left out of the report.
+fn report_caps(caps: &[String]) -> Result<Vec<&str>, ReportError> {
+    let kept: BTreeSet<&str> =
+        caps.iter().map(String::as_str).filter(|cap| cap_item(cap)).collect();
+    if kept.len() > MAX_CAPS {
+        return Err(ReportError::Body("caps"));
+    }
+    Ok(kept.into_iter().collect())
+}
+
+/// Ext members for `hello` (section 4, P0 registry entries, amendment R1/R2). `core_rev` is sent
+/// only for a full commit; region only when configured.
 pub(crate) fn static_facts(
     sw_version: &str,
-    core_rev: &str,
+    core_rev: Option<&str>,
     caps: &[String],
     region: Option<&NodeReportRegionConfig>,
 ) -> Result<StaticFacts, ReportError> {
     if !printable(sw_version, 64) {
         return Err(ReportError::Body("sw_version"));
     }
-    if caps.len() > MAX_CAPS || !caps.iter().all(|cap| printable(cap, 128)) {
-        return Err(ReportError::Body("caps"));
-    }
+    let caps = report_caps(caps)?;
     let mut ext = Map::new();
     ext.insert("sw_version".into(), json!(sw_version));
-    let rev_ok = core_rev.len() == 12 && core_rev.bytes().all(|b| b.is_ascii_hexdigit());
-    if rev_ok {
-        ext.insert("core_rev".into(), json!(core_rev.to_ascii_lowercase()));
+    if let Some(core_rev) = core_rev.filter(|rev| full_commit(rev)) {
+        ext.insert("core_rev".into(), json!(core_rev));
     }
     ext.insert("reg".into(), json!(NODE_FIELD_REGISTRY));
     ext.insert("rv_max".into(), json!(RV));
@@ -642,7 +667,7 @@ fn spawn(
 ) -> Result<(), String> {
     let facts = static_facts(
         ramflux_node_core::version::VERSION,
-        ramflux_node_core::version::GIT_SHA,
+        ramflux_node_core::version::git_commit(),
         &discovery.node_capabilities,
         report.region.as_ref(),
     )
@@ -758,6 +783,63 @@ mod tests {
             "over the L limit is refused"
         );
         assert!(encode_frame(&seed, "rfc-qa", b"{").is_err(), "n below 2 is refused");
+    }
+
+    const FULL: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn caps(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_owned()).collect()
+    }
+
+    #[test]
+    fn core_rev_is_sent_only_for_a_full_commit() {
+        let ext = |rev: Option<&str>| {
+            static_facts("0.2.0", rev, &[], None).expect("test: facts build").ext
+        };
+        assert_eq!(ext(Some(FULL)).get("core_rev"), Some(&json!(FULL)), "full commit is sent");
+        let upper = FULL.to_ascii_uppercase();
+        for rev in [None, Some("0123456789ab"), Some("unknown"), Some(""), Some(upper.as_str())] {
+            assert!(!ext(rev).contains_key("core_rev"), "core_rev must be omitted for {rev:?}");
+        }
+    }
+
+    #[test]
+    fn caps_are_filtered_deduplicated_and_ascending() {
+        let beta = caps(&[
+            "opaque_delivery",
+            "federation_relay",
+            "friend_request",
+            "home_migration_v1",
+            "device_pairing_v2",
+            "primary_transfer_full_v1",
+            "friend_request",
+            "attachment-read.v1",
+            "attachment-renewal.v1",
+            "Upper",
+            "",
+            "a23456789012345678901234567890123",
+        ]);
+        let facts = static_facts("0.2.0", None, &beta, None).expect("test: facts build");
+        assert_eq!(
+            facts.ext.get("caps"),
+            Some(&json!([
+                "device_pairing_v2",
+                "federation_relay",
+                "friend_request",
+                "home_migration_v1",
+                "opaque_delivery",
+                "primary_transfer_full_v1"
+            ])),
+            "grammar items only, once each, ascending byte order"
+        );
+        let many: Vec<String> = (0..17).map(|i| format!("cap_{i:02}")).collect();
+        assert_eq!(
+            static_facts("0.2.0", None, &many, None).err(),
+            Some(ReportError::Body("caps")),
+            "more than 16 grammar items stay an error"
+        );
+        let max: Vec<String> = (0..16).map(|i| format!("cap_{i:02}")).collect();
+        assert!(static_facts("0.2.0", None, &max, None).is_ok(), "16 items fit");
     }
 
     #[test]
