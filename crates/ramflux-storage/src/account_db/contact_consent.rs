@@ -111,12 +111,10 @@ pub(super) fn lift_link_block(db: &Connection, link_id: &str, at: i64) -> rusqli
             |row| row.get(0),
         )
         .optional()?;
-    let restored = match recorded {
-        Some(bytes) if serde_json::from_slice::<String>(&bytes).is_ok_and(|s| s == "accepted") => {
-            "accepted"
-        }
-        None | Some(_) => "rejected",
-    };
+    // The record is the JSON string `remember_pre_block_state` wrote; only its exact
+    // `"accepted"` form restores consent.
+    let accepted = recorded.as_deref() == Some(br#""accepted""#.as_slice());
+    let restored = if accepted { "accepted" } else { "rejected" };
     let changed = db.execute(
         "UPDATE friend_link_projection SET state=CASE WHEN blocked<>0 OR state='blocked' THEN ?3 ELSE state END,blocked=0,capability_revoked_at=NULL,updated_at=?2 WHERE link_id=?1",
         params![link_id, at, restored],
