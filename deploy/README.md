@@ -352,7 +352,7 @@ Run the normal `up`, `status`, `upgrade`, `rollback`, `recover` and `down` comma
 The tool includes `compose.turn.yml` in the applied project and snapshots, checks
 coturn is running, and retains TURN control on gateway/signaling during upgrades.
 Missing prepared config or TLS files refuse startup; preparation and certificate
-renewal remain operator tasks. Open UDP/TCP 3478, TCP 5349 and UDP 49160-49259.
+renewal remain operator tasks. Open UDP/TCP 3478, TCP 5349 and UDP 49160-49659.
 The option defaults off and does not change the advertised `DEMO_TURN_PORT` field.
 
 ### Optional voice UDP overlay

@@ -45,12 +45,11 @@ no-tlsv1_1
 no-dtls
 no-tcp-relay
 min-port=49160
-max-port=49259
+max-port=49659
 max-allocate-lifetime=3600
 user-quota=4
 total-quota=500
-max-bps=4000000
-bps-capacity=100000000
+max-bps=500000
 no-multicast-peers
 denied-peer-ip=0.0.0.0-0.255.255.255
 denied-peer-ip=10.0.0.0-10.255.255.255

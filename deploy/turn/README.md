@@ -53,8 +53,11 @@ join `RAMFLUX_TURN_GID`. Use a dedicated private group on the deployment host.
 Install the TLS directory as 0750 and its two files as 0440 for that group.
 Certificate renewal and replacing these files are the operator's responsibility;
 restart/recreate coturn after renewal and verify the served certificate's expiry.
-Allow public UDP/TCP 3478, TCP 5349 and UDP 49160–49259. Host networking follows the upstream
-container recommendation; NAT must preserve the relay port mapping. TCP/TLS denotes the
+Allow public UDP/TCP 3478, TCP 5349 and UDP 49160–49659. The 500 relay ports match
+`total-quota=500`: the node holds 500 relay allocations, about 125 relayed calls at four
+allocations each. `max-bps=500000` caps each session at 500000 bytes per second (4 Mbit/s;
+coturn counts bytes per second); there is no server-wide `bps-capacity`. Host networking
+follows the upstream container recommendation; NAT must preserve the relay port mapping. TCP/TLS denotes the
 client-to-TURN connection; relay media sockets remain UDP (`no-tcp-relay` disables RFC 6062,
 not TCP client connections). Network changes/restart and encrypted media require voice call transport.
 Coturn logging is disabled to keep even random credential usernames out of logs. Diagnose with
