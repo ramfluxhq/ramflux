@@ -10,6 +10,7 @@
 
 mod hub;
 mod recovery;
+mod restart;
 pub(crate) use hub::VoiceHub;
 #[cfg(feature = "itest-mls-debug")]
 pub(crate) use hub::key_state::read as debug_key_state;
@@ -164,7 +165,9 @@ pub(crate) fn prepare(account: &mut LocalBusAccountState, id: &str) -> Result<Wo
     }
     let actions = inbox.drain(..).collect::<Vec<_>>();
     if actions.is_empty() {
-        return Ok(Work::Idle);
+        // Nothing from the peer this pass: check whether the local ICE link was lost.
+        let Some(current) = established else { return Ok(Work::Idle) };
+        return restart::prepare(account, id, &current, caller);
     }
     let current = established.ok_or_else(|| invalid("active voice snapshot missing"))?;
     Ok(Work::Remote(current, actions, caller))

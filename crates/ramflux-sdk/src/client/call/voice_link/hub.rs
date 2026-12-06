@@ -7,7 +7,9 @@ mod completion;
 #[cfg(feature = "itest-mls-debug")]
 pub(super) mod key_state;
 mod recovery;
+mod restart;
 pub(crate) use completion::Established;
+pub(super) use restart::Decision;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -53,6 +55,7 @@ struct Session {
     recovering: bool,
     members: Vec<(String, String, u32)>,
     previous_receive: Option<ramflux_webrtc::ReceiveGrace>,
+    restarts: restart::Track,
     #[cfg(feature = "itest-mls-debug")]
     base_key_b3: [u8; 8],
 }
@@ -233,6 +236,8 @@ impl VoiceHub {
             && current_group.as_ref() == Some(&session.source.group_id)
         {
             session.round = *generation;
+            // A peer restart is a recovery round too: defer this device's own attempt.
+            session.restarts.peer_round();
         }
         let queue = guard.inbox.entry(call_id.to_owned()).or_default();
         if queue.len() < INBOX_CAP {
@@ -336,6 +341,7 @@ impl VoiceHub {
                 recovering: false,
                 members: Self::member_ids(keying),
                 previous_receive: None,
+                restarts: restart::Track::default(),
                 #[cfg(feature = "itest-mls-debug")]
                 base_key_b3: key_state::digest(keying),
             },

@@ -30,7 +30,7 @@ pub use crypto::KeyState;
 pub use crypto::{CallMaterial, MAX_FRAME, ReceiveGrace};
 pub use error::Error;
 pub use factory::TransportConfig;
-pub use ice::LocalCandidate;
+pub use ice::{ICE_DISCONNECT_GRACE, IceHealth, IceLink, LocalCandidate};
 pub use kid::{KidError, Stream, encode_for_epoch};
 pub use media_task::{MediaTask, spawn_media};
 pub use startup::StartupStage;

@@ -113,6 +113,17 @@ recover the same live call through a fresh transport and signed restart round; s
 [group replacement recovery](voice-group-recovery.md). Installation and uncertain
 publication failures still require a fresh call ID.
 
+A local network change (a VPN switched on or off, Wi-Fi to cellular) is
+recovered on the same transport. When the local ICE link of a call that was
+connected becomes `failed`, or stays `disconnected` for 3 s, that device sends
+the signed `Restart` control for the next signaling round; either side may.
+The caller restarts ICE and sends the new offer, the callee answers it, and
+both sides replace their UDP sockets and TURN allocations on the interfaces
+that exist now. Group, keys, endpoints and pins are unchanged. A device starts
+at most three rounds per outage, 6 s, 12 s and 24 s apart; if the link is
+still down after that, the call ends as `failed` with `relay_unavailable`.
+A stable call sends no restart.
+
 ## UDP source binding and HMAC rebinding
 
 Ordinary datagrams are `u32be(token byte length) || decoded token || RTP/SFrame`.

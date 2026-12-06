@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Span Brain
 
-//! Local ICE candidates gathered by one voice peer connection.
+//! Local ICE candidates gathered by one voice peer connection, and its ICE link health.
 //!
 //! `client::call::ice::ice_servers_from_turn` is the only builder of ICE servers.
 //! This module does not fetch, cache, or log a username or credential.
@@ -15,4 +15,41 @@ pub struct LocalCandidate {
     pub mline_index: u32,
     /// The `candidate:` line.
     pub candidate: String,
+}
+
+/// How long the local ICE link may stay `disconnected` before the owner restarts ICE.
+///
+/// The ICE agent reports `disconnected` after 5 s without a response and `failed` only after
+/// 25 s. A lost interface never comes back on its own, so waiting for `failed` costs 20 s of
+/// silence; 3 s more keeps a short radio fade from causing a restart.
+pub const ICE_DISCONNECT_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The local ICE connection state, reduced to what call recovery reads.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IceLink {
+    /// `connected` or `completed`.
+    Connected,
+    /// `disconnected`: no response for a while; it may still recover.
+    Disconnected,
+    /// `failed`: every pair failed.
+    Failed,
+    /// `new`, `checking` or `closed`.
+    Other,
+}
+
+/// The local ICE link of one peer connection and when it last changed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IceHealth {
+    /// The current state.
+    pub link: IceLink,
+    /// When the state last changed.
+    pub since: std::time::Instant,
+    /// The link reached `connected` at least once on this peer connection.
+    pub connected_once: bool,
+}
+
+impl IceHealth {
+    pub(crate) fn new() -> Self {
+        Self { link: IceLink::Other, since: std::time::Instant::now(), connected_once: false }
+    }
 }

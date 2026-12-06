@@ -17,6 +17,7 @@ use rtc::peer_connection::configuration::interceptor_registry::{
     CongestionFeedback, Registry, configure_congestion_control, register_default_interceptors,
 };
 use rtc::peer_connection::configuration::media_engine::MediaEngine;
+use rtc::peer_connection::configuration::setting_engine::SettingEngineBuilder;
 use rtc::peer_connection::configuration::{RTCConfigurationBuilder, RTCIceTransportPolicy};
 use rtc::rtp_transceiver::rtp_sender::{
     RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters,
@@ -37,7 +38,7 @@ use zeroize::Zeroize;
 
 use crate::audio::INITIAL_BITRATE;
 use crate::error::Error;
-use crate::ice::LocalCandidate;
+use crate::ice::{ICE_DISCONNECT_GRACE, IceHealth, IceLink, LocalCandidate};
 
 /// Opus payload type both sides register before negotiation.
 pub const OPUS_PAYLOAD_TYPE: u8 = 111;
@@ -58,7 +59,8 @@ pub struct TransportConfig {
     pub relay_only: bool,
     /// Local UDP addresses. Empty selects every interface plus loopback.
     pub bind: Vec<String>,
-    /// Wake the signaling owner when a newly gathered candidate is queued.
+    /// Wake the signaling owner when a newly gathered candidate is queued, and when the ICE
+    /// link becomes `disconnected` or `failed` (again once [`ICE_DISCONNECT_GRACE`] later).
     pub candidate_wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -94,6 +96,7 @@ pub struct Built {
     pub connection: Arc<Mutex<String>>,
     pub gathering: Arc<Mutex<String>>,
     pub ice: Arc<Mutex<String>>,
+    pub ice_health: Arc<Mutex<IceHealth>>,
     pub target_bits: Arc<AtomicU64>,
     pub video: Option<crate::video::transport::VideoTrack>,
     pub video_rx: tokio::sync::mpsc::Receiver<Arc<dyn TrackRemote>>,
@@ -144,6 +147,48 @@ struct Handler {
     connection: Arc<Mutex<String>>,
     gathering: Arc<Mutex<String>>,
     ice: Arc<Mutex<String>>,
+    ice_health: Arc<Mutex<IceHealth>>,
+}
+
+impl Handler {
+    /// Record the reduced ICE link and wake the signaling owner when recovery may be due.
+    fn note_link(&self, state: webrtc::peer_connection::RTCIceConnectionState) {
+        use webrtc::peer_connection::RTCIceConnectionState;
+        let link = match state {
+            RTCIceConnectionState::Connected | RTCIceConnectionState::Completed => {
+                IceLink::Connected
+            }
+            RTCIceConnectionState::Disconnected => IceLink::Disconnected,
+            RTCIceConnectionState::Failed => IceLink::Failed,
+            _ => IceLink::Other,
+        };
+        let watched = if let Ok(mut health) = self.ice_health.lock() {
+            if health.link != link {
+                health.link = link;
+                health.since = std::time::Instant::now();
+            }
+            health.connected_once |= link == IceLink::Connected;
+            health.connected_once && matches!(link, IceLink::Disconnected | IceLink::Failed)
+        } else {
+            false
+        };
+        if !watched {
+            return;
+        }
+        let Some(wake) = self.candidate_wake.clone() else { return };
+        wake();
+        if link == IceLink::Disconnected
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            // One bounded timer per transition: the owner re-reads the link after the grace.
+            drop(runtime.spawn(async move {
+                let grace =
+                    ICE_DISCONNECT_GRACE.saturating_add(std::time::Duration::from_millis(100));
+                tokio::time::sleep(grace).await;
+                wake();
+            }));
+        }
+    }
 }
 
 #[async_trait]
@@ -187,6 +232,7 @@ impl PeerConnectionEventHandler for Handler {
         if let Ok(mut slot) = self.ice.lock() {
             *slot = state.to_string();
         }
+        self.note_link(state);
     }
 
     async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
@@ -248,6 +294,7 @@ pub(crate) async fn build(
     let connection = Arc::new(Mutex::new("new".to_owned()));
     let gathering = Arc::new(Mutex::new("new".to_owned()));
     let ice_state = Arc::new(Mutex::new("new".to_owned()));
+    let ice_health = Arc::new(Mutex::new(IceHealth::new()));
     let handler = Arc::new(Handler {
         stats,
         candidate_wake: config.candidate_wake.clone(),
@@ -257,15 +304,22 @@ pub(crate) async fn build(
         connection: Arc::clone(&connection),
         gathering: Arc::clone(&gathering),
         ice: Arc::clone(&ice_state),
+        ice_health: Arc::clone(&ice_health),
     });
     let binds = if config.bind.is_empty() {
         TransportConfig::default().bind.clone()
     } else {
         config.bind.clone()
     };
+    // A restart replaces the sockets and drops the candidates that named them, so a call
+    // moves onto the interfaces that exist now (VPN switched, Wi-Fi to cellular). Without
+    // this the restarted generation checks over the dead sockets and never connects.
+    let settings =
+        SettingEngineBuilder::new().with_discard_local_candidates_during_ice_restart(true).build();
     let peer = Box::pin(
         PeerConnectionBuilder::new()
             .with_configuration(configuration)
+            .with_setting_engine(settings)
             .with_media_engine(media)
             .with_interceptor_registry(registry)
             .with_handler(handler)
@@ -306,6 +360,7 @@ pub(crate) async fn build(
         connection,
         gathering,
         ice: ice_state,
+        ice_health,
         target_bits,
         video,
         video_rx,

@@ -18,7 +18,7 @@ use crate::audio::{Decoder, Encoder, PcmFrame, encoder_bitrate};
 use crate::crypto::{CallMaterial, FrameCrypto, MAX_FRAME};
 use crate::error::Error;
 use crate::factory::{TransportConfig, build, load_bps};
-use crate::ice::LocalCandidate;
+use crate::ice::{IceHealth, LocalCandidate};
 use crate::stats::{Counters, Meters, Stats};
 use crate::tracks::{self, RemoteReader};
 
@@ -88,6 +88,7 @@ struct Inner {
     connection: Arc<Mutex<String>>,
     gathering: Arc<Mutex<String>>,
     ice: Arc<Mutex<String>>,
+    ice_health: Arc<Mutex<IceHealth>>,
     candidates: Mutex<mpsc::Receiver<LocalCandidate>>,
     rtt_ms: AtomicU64,
     lost: AtomicU64,
@@ -286,6 +287,14 @@ impl VoiceTransport {
             pcm_queued: lock(&self.inner.pcm)?.len(),
             counters: self.counters(),
         })
+    }
+
+    /// The local ICE link and when it last changed. Call recovery reads this.
+    ///
+    /// # Errors
+    /// The state lock is poisoned.
+    pub fn ice_health(&self) -> Result<IceHealth, Error> {
+        Ok(*lock(&self.inner.ice_health)?)
     }
 
     /// The next local trickle candidate, if one is queued.
@@ -541,6 +550,7 @@ impl VoiceTransport {
                 connection: built.connection,
                 gathering: built.gathering,
                 ice: built.ice,
+                ice_health: built.ice_health,
                 candidates: Mutex::new(built.candidate_rx),
                 target_bits: built.target_bits,
                 stats,
