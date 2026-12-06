@@ -102,6 +102,8 @@ class DemoNodeTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         config = (prepared / "turnserver.conf").read_text()
         self.assertNotIn("denied-peer-ip=::\n", config)
+        self.assertIn("\nuser-quota=20\n", config)
+        self.assertIn("\ntotal-quota=500\n", config)
         for denied in ("::1", "192.168.0.0-192.168.255.255", "100.64.0.0-100.127.255.255",
                        "fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
                        "fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff"):
