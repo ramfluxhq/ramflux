@@ -112,6 +112,8 @@ fn run_service(service: &'static str) -> Result<(), ramflux_node_core::NodeCoreE
         }
         let node_signing_seed = load_mounted_identity(&mut store, &mut state, &redb_path)?;
         tracing::info!(service, node_id = config.node_id, "federation trust store initialized");
+        let ingress_limits = ingress_policy::load(&store)?;
+        tracing::info!(?ingress_limits, "federation ingress limits in force");
         let state = Arc::new(SharedFederationTrustState::new(state));
         let store = Arc::new(store);
         let router = Arc::new(router_mesh_client(&config)?);

@@ -225,6 +225,9 @@ fn admin_response(
         ("POST", "/admin/federation/node-block") => {
             handle_admin_node_block(&request.body, context)?
         }
+        ("POST", "/admin/federation/ingress-limits") => {
+            handle_admin_ingress_limits(&request.body, context)?
+        }
         ("POST", "/admin/federation/peer") => {
             let request: FederationAdminPeerRequest = serde_json::from_slice(&request.body)
                 .map_err(|source| {
@@ -514,6 +517,55 @@ fn handle_admin_node_block(
     })?;
     tracing::info!(%peer_node_id, blocked, "federation admin node block stored");
     HttpResponse::json(&FederationAdminNodeBlockResponse { peer_node_id, blocked })
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FederationAdminIngressLimitsRequest {
+    admin_token: String,
+    /// Absent: read only. Present: replaces the stored record; an absent or `null` field is unlimited.
+    #[serde(default)]
+    limits: Option<ramflux_node_core::FederationIngressLimits>,
+}
+
+#[derive(serde::Serialize)]
+struct FederationAdminIngressLimitsResponse {
+    /// False while no operator record exists and the service defaults are in force.
+    stored: bool,
+    /// Limits in force; `null` is unlimited.
+    limits: ramflux_node_core::FederationIngressLimits,
+}
+
+fn handle_admin_ingress_limits(
+    body: &[u8],
+    context: &FederationAdminHttpContext,
+) -> Result<HttpResponse, ramflux_node_core::NodeCoreError> {
+    let request: FederationAdminIngressLimitsRequest = match serde_json::from_slice(body) {
+        Ok(request) => request,
+        Err(source) => {
+            tracing::info!(%source, "federation admin ingress limits request rejected");
+            return Ok(HttpResponse::text(
+                "400 Bad Request",
+                "ingress limits: expected admin_token and optional limits with non-negative integer or null fields",
+            ));
+        }
+    };
+    require_admin_token(context.admin_token.as_deref(), &request.admin_token)?;
+    if let Some(limits) = request.limits {
+        if let Err(field) = crate::ingress_policy::validate(&limits) {
+            return Ok(HttpResponse::text(
+                "400 Bad Request",
+                &format!(
+                    "ingress limits: {field} must be positive or null (unlimited); use node-block to refuse a node"
+                ),
+            ));
+        }
+        crate::ingress_policy::store_and_apply(context.store.as_ref(), limits)?;
+        tracing::info!(?limits, "federation admin ingress limits stored");
+    }
+    let stored = context.store.load_ingress_limits()?.is_some();
+    let limits = crate::ingress_policy::effective()?;
+    HttpResponse::json(&FederationAdminIngressLimitsResponse { stored, limits })
 }
 
 pub(crate) fn require_admin_token(
