@@ -134,6 +134,38 @@ impl RamfluxClient {
         }
         Ok(())
     }
+    /// Whether the call holds the most receipts it may keep. At the cap, the receipts of
+    /// signaling rounds older than the live call's current round are removed first: those
+    /// rounds can no longer be admitted, so their receipts guard nothing.
+    fn control_receipts_full(&self, id: &str) -> Result<bool, SdkError> {
+        let db = self.account_db()?;
+        let prefix = format!("voice/control/{id}/");
+        if db.actor_state_usage(&prefix)?.0 < MAX_CONTROL_RECEIPTS_PER_CALL {
+            return Ok(false);
+        }
+        let Some(current) = self.voice_calls.get(id).map(|call| call.signaling_generation) else {
+            return Ok(true);
+        };
+        let bound = receipt_round_prefix(id, current);
+        let mut after = String::new();
+        loop {
+            let keys = db.actor_state_key_page_after(&prefix, &after, 128)?;
+            let Some(last) = keys.last() else { break };
+            after.clone_from(last);
+            let mut reached = false;
+            for key in &keys {
+                if key.as_str() >= bound.as_str() {
+                    reached = true;
+                    break;
+                }
+                db.remove_actor_state(key)?;
+            }
+            if reached {
+                break;
+            }
+        }
+        Ok(db.actor_state_usage(&prefix)?.0 >= MAX_CONTROL_RECEIPTS_PER_CALL)
+    }
     fn verify_call(
         &self,
         c: &CallControl,
@@ -442,9 +474,9 @@ impl RamfluxClient {
             tracing::debug!(seq = c.seq, action = control_kind(c), "call control receipt hit");
             return Ok(true);
         }
-        let receipt_prefix = format!("voice/control/{}/", c.call_id);
-        if self.account_db()?.actor_state_usage(&receipt_prefix)?.0 >= MAX_CONTROL_RECEIPTS_PER_CALL
-        {
+        let full = self.control_receipts_full(&c.call_id)?;
+        // A control that ends the call is never refused by the cap; it stores no receipt.
+        if full && !ends_call(c) {
             return Err(SdkError::CallControlReceiptCapacity {
                 limit: MAX_CONTROL_RECEIPTS_PER_CALL,
             });
@@ -456,7 +488,7 @@ impl RamfluxClient {
         }
         db.join_write(|| {
             self.persist_live_call(&next)?;
-            if next.row.state != "ended" {
+            if next.row.state != "ended" && !full {
                 db.persist_actor_state(&receipt, &hash)?;
             }
             Ok::<(), SdkError>(())
@@ -555,11 +587,36 @@ fn stored_accepts_end(row: &CallRow, control: &CallControl, local: &CallEndpoint
         )
 }
 
+/// Whether a control ends the call; the receipt cap never refuses it.
+fn ends_call(c: &CallControl) -> bool {
+    matches!(
+        c.body,
+        ramflux_protocol::CallAction::Reject
+            | ramflux_protocol::CallAction::Busy
+            | ramflux_protocol::CallAction::Hangup
+            | ramflux_protocol::CallAction::Timeout
+            | ramflux_protocol::CallAction::Failed
+            | ramflux_protocol::CallAction::AnsweredElsewhere
+    )
+}
+
+/// Receipt namespace of one signaling round. The fixed width keeps rounds in numeric order.
+fn receipt_round_prefix(call_id: &str, round: u64) -> String {
+    format!("voice/control/{call_id}/{round:020}/")
+}
+
 /// Durable receipt of one signed (sender, sequence) projected for a call that was not ended.
+/// Media controls are filed under the round they name; every other control under round 0.
 fn control_receipt(c: &CallControl) -> Result<String, SdkError> {
+    let round = match &c.body {
+        ramflux_protocol::CallAction::Sdp { generation, .. }
+        | ramflux_protocol::CallAction::Ice { generation, .. }
+        | ramflux_protocol::CallAction::Restart { generation } => *generation,
+        _ => 0,
+    };
     Ok(format!(
-        "voice/control/{}/{}",
-        c.call_id,
+        "{}{}",
+        receipt_round_prefix(&c.call_id, round),
         ramflux_protocol::hash_base64url(
             "ramflux.call.sequence.v1",
             &ramflux_protocol::canonical_json_bytes(&(&c.sender, c.seq))?

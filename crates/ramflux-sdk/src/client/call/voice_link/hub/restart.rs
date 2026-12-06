@@ -11,7 +11,8 @@ use crate::SdkError;
 
 /// Restart rounds this device starts for one outage before the call ends.
 const ATTEMPTS: u32 = 3;
-/// Wait after the first round before the next one; it doubles per round (6 s, 12 s, 24 s).
+/// Wait after the first round before the next one; it doubles per round. Rounds run at t0,
+/// t0 + 6 s and t0 + 18 s; the call gives up at t0 + 42 s.
 const FIRST_WAIT: Duration = Duration::from_secs(6);
 
 /// Restart rounds of the current outage. Reset when the ICE link is connected again.
@@ -117,5 +118,76 @@ impl VoiceHub {
         session.round = generation;
         session.restarts.local_round();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn health(link: IceLink, since: Instant) -> IceHealth {
+        IceHealth { link, since, connected_once: true }
+    }
+
+    fn at(track: &mut Track, link: &IceHealth, now: Instant) -> &'static str {
+        match track.decide(link, now) {
+            Decision::Hold => "hold",
+            Decision::Restart => {
+                // The owner records every round it starts, at the time it starts it.
+                track.attempts = track.attempts.saturating_add(1);
+                track.last = Some(now);
+                "restart"
+            }
+            Decision::GiveUp => "give_up",
+        }
+    }
+
+    #[test]
+    fn rounds_run_at_t0_plus_6_plus_18_and_give_up_at_plus_42() {
+        let base = Instant::now();
+        let secs = |s: u64| base + Duration::from_secs(s);
+        let lost = health(IceLink::Failed, base);
+        let mut track = Track::default();
+        let observed: Vec<(u64, &str)> = [0, 5, 6, 17, 18, 41, 42]
+            .into_iter()
+            .map(|s| (s, at(&mut track, &lost, secs(s))))
+            .collect();
+        assert_eq!(
+            observed,
+            vec![
+                (0, "restart"),
+                (5, "hold"),
+                (6, "restart"),
+                (17, "hold"),
+                (18, "restart"),
+                (41, "hold"),
+                (42, "give_up"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_disconnect_restarts_only_after_the_grace_and_a_reconnect_resets_the_count() {
+        let base = Instant::now();
+        let down = health(IceLink::Disconnected, base);
+        let mut track = Track::default();
+        assert_eq!(at(&mut track, &down, base + ICE_DISCONNECT_GRACE / 2), "hold");
+        assert_eq!(at(&mut track, &down, base + ICE_DISCONNECT_GRACE), "restart");
+        assert_eq!(at(&mut track, &down, base + Duration::from_secs(9)), "restart");
+        let up = health(IceLink::Connected, base + Duration::from_secs(10));
+        assert_eq!(at(&mut track, &up, base + Duration::from_secs(10)), "hold");
+        assert_eq!(track.attempts, 0);
+        // The next outage starts a fresh schedule of three rounds.
+        let again = health(IceLink::Failed, base + Duration::from_secs(20));
+        assert_eq!(at(&mut track, &again, base + Duration::from_secs(20)), "restart");
+        assert_eq!(track.attempts, 1);
+    }
+
+    #[test]
+    fn a_link_that_never_connected_is_not_restarted() {
+        let base = Instant::now();
+        let never = IceHealth { link: IceLink::Failed, since: base, connected_once: false };
+        let mut track = Track::default();
+        assert_eq!(at(&mut track, &never, base + Duration::from_secs(60)), "hold");
     }
 }

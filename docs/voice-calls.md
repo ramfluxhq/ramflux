@@ -120,14 +120,22 @@ the signed `Restart` control for the next signaling round; either side may.
 The caller restarts ICE and sends the new offer, the callee answers it, and
 both sides replace their UDP sockets and TURN allocations on the interfaces
 that exist now. Group, keys, endpoints and pins are unchanged. A device starts
-at most three rounds per outage, 6 s, 12 s and 24 s apart; if the link is
-still down after that, the call ends as `failed` with `relay_unavailable`.
+at most three rounds per outage: when the link is lost (t0), at t0 + 6 s and
+at t0 + 18 s. If the link is still down at t0 + 42 s, the call ends as
+`failed` with `relay_unavailable`. The count starts again once the link is
+connected.
 A stable call sends no restart. When both sides lose the link together, both
 send `Restart` for the same round; each refuses the other's as stale and the
 caller's offer settles the round. A refused control that arrives again (a
 resubmitted envelope) is a no-op and never ends the live call. A call that is
 retired without its keys (after a daemon restart) also closes its peer
 connection, releasing its TURN allocations and relay streams.
+
+A call keeps at most 128 control receipts. Receipts are grouped by signaling
+round; when the limit is reached, the receipts of rounds older than the
+current one are removed first, because those rounds can no longer be admitted.
+A control that ends the call (hangup, reject, busy, timeout, failed, answered
+elsewhere) is never refused by the limit.
 
 ## UDP source binding and HMAC rebinding
 

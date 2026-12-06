@@ -55,9 +55,11 @@ fn start(
     next.signaling_generation = round;
     next.row.media_generation = next.row.media_generation.saturating_add(1);
     next.queue_control(restart);
+    // The hub admits the round first: if it refuses (the group is being replaced), the
+    // stored row keeps its generation.
+    account.client.voice.note_local_restart(id, round)?;
     // The public row's media generation advances on every restart round, as on the peer.
     account.client.account_db()?.write_transaction(|| account.client.persist_live_call(&next))?;
-    account.client.voice.note_local_restart(id, round)?;
     account.client.voice_calls.insert(id.to_owned(), next);
     tracing::info!(target: "rf_diag", kind = "voice_recovery", stage = "restart_queued", session_id = id, round, caller);
     if !caller {

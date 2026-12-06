@@ -516,3 +516,125 @@ async fn retiring_a_live_call_closes_its_transport() -> TestResult {
     })
     .await?
 }
+
+/// Bob holds an active incoming call from Alice at `generation`; Alice's side is returned.
+async fn active_callee(
+    tag: &str,
+    id_byte: u8,
+    generation: u64,
+) -> TestResult<(Fixture, Fixture, LiveCall, String, String)> {
+    let alice = Fixture::new(&format!("{tag}-alice")).await?;
+    let mut bob = Fixture::new(&format!("{tag}-bob")).await?;
+    alice.client.persist_observed_identity_directory_now(&bob.manifest)?;
+    bob.client.persist_observed_identity_directory_now(&alice.manifest)?;
+    let thread = format!("{tag}-thread");
+    for fixture in [&alice, &bob] {
+        fixture.client.establish_friend_link(
+            &format!("{tag}-friend"),
+            &alice.manifest.principal_commitment,
+            &bob.manifest.principal_commitment,
+        )?;
+        fixture.client.account_db()?.persist_client_record(
+            "conversation",
+            &thread,
+            &json!({
+                "kind":"direct", "group_id":null,
+                "participants":[alice.manifest.principal_id,bob.manifest.principal_id],
+            }),
+        )?;
+    }
+    let peer = bob.client.call_local_endpoint()?;
+    let id = ramflux_protocol::encode_base64url([id_byte; 16]);
+    let mut outgoing = LiveCall::outgoing(
+        id.clone(),
+        thread.clone(),
+        alice.client.call_local_endpoint()?,
+        vec![peer.clone()],
+        false,
+        crate::time::now_unix_timestamp(),
+    )?;
+    let peer_key =
+        bob.manifest.devices.first().ok_or("test: peer device")?.branch_public_key.clone();
+    outgoing.pin_peer(peer, peer_key)?;
+    let invite = outgoing.pending.first().ok_or("test: invite")?.clone();
+    let (entry, body) = signed_control(&alice, &bob, &invite)?;
+    assert!(bob.client.project_call_control(&entry, &thread, &body)?);
+    assert!(bob.client.refresh_call_control(&body)?);
+    let call = bob.client.voice_calls.get_mut(&id).ok_or("test: incoming call")?;
+    call.pending.clear();
+    call.row.state = "active".into();
+    call.row.answered_at = Some(crate::time::now_unix_timestamp());
+    call.signaling_generation = generation;
+    let row = call.row.clone();
+    bob.client.persist_call_row(&row)?;
+    outgoing.row.state = "active".into();
+    outgoing.signaling_generation = generation;
+    Ok((alice, bob, outgoing, id, thread))
+}
+
+/// The caller's controls carry the Start reference `signed_control` gave the invite.
+fn referenced(mut control: CallControl) -> CallControl {
+    control.call_ref = Some(ramflux_protocol::encode_base64url([43; 16]));
+    control
+}
+
+fn fill_receipts(bob: &Fixture, id: &str, rounds: &[u64]) -> TestResult {
+    let db = bob.client.account_db()?;
+    let mut index = 0_usize;
+    while db.actor_state_usage(&format!("voice/control/{id}/"))?.0 < 128 {
+        let round = rounds.get(index % rounds.len()).ok_or("test: rounds")?;
+        db.persist_actor_state(&format!("voice/control/{id}/{round:020}/filler{index:03}"), &"r")?;
+        index += 1;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_hangup_ends_the_call_when_the_receipt_cap_is_full() -> TestResult {
+    crate::client::native_test_support::watchdog::within(async {
+        let (alice, mut bob, mut outgoing, id, thread) = active_callee("cap-hangup", 44, 0).await?;
+        fill_receipts(&bob, &id, &[0])?;
+        let now = crate::time::now_unix_timestamp();
+        // Receipts of the current round are not pruned: other controls stay refused.
+        let ringing = referenced(outgoing.control(CallAction::Ringing, now)?);
+        let (entry, body) = signed_control(&alice, &bob, &ringing)?;
+        assert!(matches!(
+            bob.client.project_call_control(&entry, &thread, &body),
+            Err(SdkError::CallControlReceiptCapacity { limit: 128 })
+        ));
+        let hangup = referenced(outgoing.control(CallAction::Hangup, now)?);
+        let (entry, body) = signed_control(&alice, &bob, &hangup)?;
+        assert!(bob.client.project_call_control(&entry, &thread, &body)?);
+        assert!(bob.client.refresh_call_control(&body)?);
+        let stored = bob
+            .client
+            .account_db()?
+            .load_actor_state::<CallRow>(&format!("voice/public/{id}"))?
+            .ok_or("test: stored row")?;
+        assert_eq!(stored.state, "ended");
+        assert_eq!(stored.end_reason.as_deref(), Some("completed"));
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn restart_rounds_past_the_receipt_cap_drop_old_round_receipts() -> TestResult {
+    crate::client::native_test_support::watchdog::within(async {
+        let (alice, mut bob, mut outgoing, id, thread) = active_callee("cap-rounds", 45, 2).await?;
+        // Earlier rounds filled the cap; none of them can be admitted any more.
+        fill_receipts(&bob, &id, &[0, 1])?;
+        let now = crate::time::now_unix_timestamp();
+        let restart = referenced(outgoing.control(CallAction::Restart { generation: 3 }, now)?);
+        let (entry, body) = signed_control(&alice, &bob, &restart)?;
+        assert!(bob.client.project_call_control(&entry, &thread, &body)?);
+        assert!(bob.client.refresh_call_control(&body)?);
+        let live = bob.client.voice_calls.get(&id).ok_or("test: live call")?;
+        assert_eq!(live.row.state, "active");
+        assert_eq!(live.signaling_generation, 3);
+        let usage = bob.client.account_db()?.actor_state_usage(&format!("voice/control/{id}/"))?;
+        assert_eq!(usage.0, 1, "only the admitted round's receipt remains");
+        Ok(())
+    })
+    .await?
+}
