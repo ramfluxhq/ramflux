@@ -66,7 +66,35 @@ pub(crate) async fn handle(socket: PathBuf, command: GroupCommand) -> Result<(),
         output.insert("guidance".into(), guidance);
     }
     super::print_json(&response)?;
+    // A refused post keeps its JSON on stdout and also fails the process.
+    if let Some(reason) = post_refusal(method, &response) {
+        return Err(RfError::Message(reason));
+    }
     Ok(())
+}
+
+/// The commands whose success means a post was submitted to the group log.
+fn submits_post(method: &str) -> bool {
+    matches!(
+        method,
+        "group.send" | "group.message.edit" | "group.message.react" | "group.message.delete"
+    )
+}
+
+/// A post the client or host refused (`rate_limited`, `failed`) fails the command. Sent,
+/// deleted, reacted, durably queued and privacy-delayed posts are accepted.
+fn post_refusal(method: &str, response: &Value) -> Option<String> {
+    if !submits_post(method) {
+        return None;
+    }
+    let detail = |key: &str| {
+        response.pointer(&format!("/params/{key}")).and_then(Value::as_str).unwrap_or("unknown")
+    };
+    match response.get("state").and_then(Value::as_str)? {
+        "rate_limited" => Some(format!("rate_limited: {} quota exhausted", detail("bucket"))),
+        "failed" => Some(format!("failed: {}", detail("reason"))),
+        _ => None,
+    }
 }
 
 fn guidance(state: &str, next: &str, message: &str) -> Value {
@@ -351,5 +379,60 @@ fn message_body(action: MessageAction) -> (String, &'static str, Value) {
         MessageAction::Delete(delete) => {
             scoped(delete.group, "group.message.delete", json!({ "post_id": delete.post_id }))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::post_refusal;
+    use serde_json::json;
+
+    #[test]
+    fn refused_posts_fail_the_command() {
+        let limited = json!({"post_id": "p1", "state": "rate_limited",
+            "params": {"bucket": "post", "limit": 20, "remaining": 0, "first_day": 20}});
+        let failed =
+            json!({"post_id": "p1", "state": "failed", "params": {"reason": "not_member"}});
+        for method in
+            ["group.send", "group.message.edit", "group.message.react", "group.message.delete"]
+        {
+            assert_eq!(
+                post_refusal(method, &limited).as_deref(),
+                Some("rate_limited: post quota exhausted"),
+                "a quota refusal of {method} must fail the command"
+            );
+            assert_eq!(
+                post_refusal(method, &failed).as_deref(),
+                Some("failed: not_member"),
+                "a failed post of {method} must fail the command"
+            );
+        }
+    }
+
+    #[test]
+    fn accepted_and_queued_posts_pass() {
+        let accepted = [
+            json!({"post_id": "p1", "state": "sent", "params": {"log_seq": 14}}),
+            json!({"post_id": "p1", "state": "queued", "params": {"reason": "catching_up"}}),
+            json!({"post_id": "p1", "state": "delayed_privacy",
+                "params": {"send_after": 1, "delay_s": 3}}),
+            json!({"post_id": "p1", "state": "deleted", "log_seq": 15}),
+            json!({"post_id": "p1", "state": "reacted", "changed": false}),
+        ];
+        for response in &accepted {
+            assert!(
+                post_refusal("group.send", response).is_none(),
+                "an accepted or queued post must exit 0: {response}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_post_commands_keep_their_exit_code() {
+        let refused = json!({"state": "failed", "params": {"reason": "x"}});
+        assert!(
+            post_refusal("group.info", &refused).is_none(),
+            "only post submissions are judged by their state"
+        );
     }
 }
