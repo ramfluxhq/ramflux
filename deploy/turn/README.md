@@ -55,7 +55,10 @@ Certificate renewal and replacing these files are the operator's responsibility;
 restart/recreate coturn after renewal and verify the served certificate's expiry.
 Allow public UDP/TCP 3478, TCP 5349 and UDP 49160–49659. The 500 relay ports match
 `total-quota=500`: the node holds 500 relay allocations, about 125 relayed calls at four
-allocations each. `max-bps=500000` caps each session at 500000 bytes per second (4 Mbit/s;
+allocations each. `user-quota=12` caps the concurrent allocations of one TURN
+credential: a device opens one allocation per usable local interface and TURN transport
+(UDP, TCP, TLS), so three interfaces need nine, and the rest covers the allocations a crashed
+call leaves until their lifetime ends. `max-bps=500000` caps each session at 500000 bytes per second (4 Mbit/s;
 coturn counts bytes per second); there is no server-wide `bps-capacity`. Host networking
 follows the upstream container recommendation; NAT must preserve the relay port mapping. TCP/TLS denotes the
 client-to-TURN connection; relay media sockets remain UDP (`no-tcp-relay` disables RFC 6062,

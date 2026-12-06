@@ -47,7 +47,7 @@ no-tcp-relay
 min-port=49160
 max-port=49659
 max-allocate-lifetime=3600
-user-quota=4
+user-quota=12
 total-quota=500
 max-bps=500000
 no-multicast-peers
