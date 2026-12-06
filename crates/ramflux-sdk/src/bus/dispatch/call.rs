@@ -21,6 +21,9 @@ pub(crate) async fn dispatch(
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let account_id = request_account_id(request)?;
     let account = local_bus_account_mut(state, account_id)?;
+    if request.method.starts_with("call.settings.") {
+        return call_settings::dispatch(account, request);
+    }
     if request.method == "call.invite" {
         let operation = request.operation_id.as_deref().unwrap_or(request.request_id.as_str());
         crate::client::trust_pins::replay_terminal(account.client.account_db()?, operation)?;
@@ -205,6 +208,8 @@ pub(crate) fn recover(account: &mut LocalBusAccountState) -> Result<(), SdkError
 }
 #[path = "call_media.rs"]
 mod call_media;
+#[path = "call_settings.rs"]
+mod call_settings;
 #[path = "call_transport.rs"]
 mod call_transport;
 #[path = "call_driver.rs"]

@@ -272,7 +272,7 @@ methods are rejected. Operations currently cover:
 | Nodes | `node.list/add/probe/confirm/remove/set_default/set_enabled` |
 | Conversations/messages | `conversation.list/directory/mute/disappearing.*`, `message.read/submit/delete/receipt.*`, `message.franking_evidence` |
 | Contacts/requests | `contact.list/add/request/accept/block/unblock/remove`, `contact.requests.*`, `contact.request.*`, verification/card methods |
-| Voice | `call.invite/answer/reject/hangup/list/media.session` |
+| Voice | `call.invite/answer/reject/hangup/list/media.session`, `call.settings.get/set` (relay-only ICE policy, see `voice-calls.md`) |
 | Agents and permissions | `bot.list/install/revoke/trust.add`, `mcp.*`, `grant.*`, `task.*` |
 | Devices/backup/settings | `device.list/pair.*/activate/authorize/revoke/refresh/sync.*`, `account.backup.*`, `account.config.get/set` |
 | Objects | `object.*` |

@@ -48,6 +48,26 @@ pub(crate) async fn handle_call(socket: PathBuf, command: CallCommand) -> Result
             &bus.request(Some(selector.account), "call", "call.list", serde_json::json!({}))
                 .await?,
         ),
+        CallAction::Settings(settings) => match settings.action {
+            CallSettingsAction::Get(selector) => print_json(
+                &bus.request(
+                    Some(selector.account),
+                    "call",
+                    "call.settings.get",
+                    serde_json::json!({}),
+                )
+                .await?,
+            ),
+            CallSettingsAction::Set(set) => print_json(
+                &bus.request(
+                    Some(set.account),
+                    "call",
+                    "call.settings.set",
+                    serde_json::json!({"always_relay": set.always_relay}),
+                )
+                .await?,
+            ),
+        },
         CallAction::Transport(transport) => {
             super::call_transport::handle(&mut bus, transport).await
         }

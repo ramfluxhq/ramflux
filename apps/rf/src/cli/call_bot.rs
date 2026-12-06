@@ -22,6 +22,29 @@ pub(crate) enum CallAction {
     List(AccountSelector),
     /// Encrypted Opus over a peer connection. SDP stays on this local socket.
     Transport(CallTransport),
+    /// Account call settings, such as relay-only ICE.
+    Settings(CallSettings),
+}
+
+#[derive(Args)]
+pub(crate) struct CallSettings {
+    #[command(subcommand)]
+    pub(crate) action: CallSettingsAction,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum CallSettingsAction {
+    Get(AccountSelector),
+    Set(CallSettingsSet),
+}
+
+#[derive(Args)]
+pub(crate) struct CallSettingsSet {
+    #[arg(allow_hyphen_values = true, long)]
+    pub(crate) account: String,
+    /// Route every new call through the relay, so the peer never sees this device's address.
+    #[arg(long = "always-relay", action = clap::ArgAction::Set, required = true)]
+    pub(crate) always_relay: bool,
 }
 
 #[derive(Args)]

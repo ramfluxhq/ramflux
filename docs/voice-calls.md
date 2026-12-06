@@ -74,6 +74,17 @@ When `end_reason` is `failed`, `failure_reason` identifies the source as
 `authority_unavailable`, `authority_refused`, `relay_unavailable`,
 `media_lease_expired`, `daemon_restarted`, or `signaling_unavailable`.
 
+`call.settings.get {}` returns `{always_relay}`. `call.settings.set {always_relay}`
+stores the account's relay-only ICE policy and returns the stored `{always_relay}`;
+a missing or non-boolean value is refused as invalid params (`ValidationFailed`).
+When `always_relay` is true, every new peer connection uses relay candidates only,
+so the peer never learns this device's address; if no TURN credential is available
+the call fails with `relay_unavailable` instead of falling back to direct candidates.
+Setting the policy drops the account's cached TURN credentials, so the next call
+uses it without a restart; a call already in progress keeps its transport. The CLI
+forms are `rf call settings get --account <id>` and
+`rf call settings set --account <id> --always-relay <true|false>`.
+
 `call.list` uses the account reader pool and returns at most 128 public records.
 `message.read` contains `kind: "call"` records with duration and missed status.
 Public rows, timeline entries and journal bodies never contain media keys, tokens,

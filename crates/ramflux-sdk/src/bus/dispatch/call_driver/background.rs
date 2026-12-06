@@ -161,7 +161,7 @@ async fn ice_config(
     let handle = writer.apply(|account| Ok(account.connection.clone())).await?;
     tracing::info!(target: "rf_diag", kind = "voice_startup", stage = "ice_config_start");
     let servers = crate::client::call::ice::ice_servers(context, &facts, restart).await;
-    tracing::info!(target: "rf_diag", kind = "voice_startup", stage = "ice_config_done");
+    tracing::info!(target: "rf_diag", kind = "voice_startup", stage = "ice_config_done", relay_only = servers.as_ref().is_ok_and(|list| list.relay_only), relay_unavailable = servers.is_err());
     match servers {
         Ok(list) => {
             let mut config = config_of(&list);

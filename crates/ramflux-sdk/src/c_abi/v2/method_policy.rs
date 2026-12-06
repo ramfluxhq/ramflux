@@ -136,6 +136,8 @@ policies! {
     "call.media.status" => ("call", true, true, false, false),
 
     "call.reject" => ("call", true, true, false, false),
+    "call.settings.get" => ("call", false, true, false, false),
+    "call.settings.set" => ("call", true, true, false, false),
 
     "call.transport.close" => ("call", true, false, false, false),
 

@@ -64,7 +64,8 @@ methods! {
     LocalMutation(Always) => Actor: ["search.index.rebuild"];
     LocalRead(Always) => Actor: ["account.config.get", "diag.residue", "call.media.status", "conversation.send.status"];
     LocalMutation(Always) => Actor: ["call.media.open", "call.media.set_muted", "call.media.set_video", "call.media.audio_active", "call.media.audio_route", "call.media.close"];
-    LocalRead(Always) => Actor: ["call.transport.status"];
+    LocalRead(Always) => Actor: ["call.transport.status", "call.settings.get"];
+    LocalMutation(Always) => Actor: ["call.settings.set"];
     LocalMutation(Always) => Supervisor: ["call.transport.video_submit", "call.transport.video_take"];
     LocalRead(Always) => Supervisor: ["call.transport.video_status"];
     LocalMutation(Always) => Actor: ["call.transport.push_pcm", "call.transport.push_frame", "call.transport.take_pcm", "call.transport.close"];
