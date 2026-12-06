@@ -1,0 +1,19 @@
+{
+  "name": "webrtc",
+  "version": "0.21.1",
+  "registry_checksum": "b621e736302bef784948cc8d8099fd0a8fdb5757693c80a344ffbe38c49387d2",
+  "upstream": "https://github.com/webrtc-rs/webrtc",
+  "upstream_base": "d658b5a803dd8dc389547450e245877310c9cbed",
+  "fork": null,
+  "fork_commit": null,
+  "upstream_pr": null,
+  "source_path": "",
+  "modified_source": [
+    "src/peer_connection/driver.rs",
+    "src/peer_connection/transport/mod.rs",
+    "src/peer_connection/transport/turn_relayer.rs",
+    "src/peer_connection/transport/turn_tcp.rs"
+  ],
+  "resolution": "crates.io 0.21.1 package with TURN-over-TCP client patch; repository tooling dot-directories of the package omitted; licenses kept",
+  "retirement": "remove the path patch when a compatible upstream release reaches TURN servers over TCP"
+}
