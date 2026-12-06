@@ -10,7 +10,7 @@
 //! supplied in the same place without changing the framing or the driver wiring.
 
 use crate::peer_connection::driver::PeerConnectionDriverEvent;
-use crate::peer_connection::transport::{TcpReadResult, is_retryable_socket_recv_error};
+use crate::peer_connection::transport::TcpReadResult;
 use crate::runtime::{AsyncTcpStream, Runtime, Sender};
 use bytes::BytesMut;
 use futures::FutureExt;
@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 pub(crate) const TURN_TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Deadline for handing one message to the stream. A server that stops reading must not stall
-/// the driver, which awaits every write.
+/// the driver, which awaits every write; a write that misses it drops the stream.
 pub(crate) const TURN_TCP_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Bytes requested from the stream per read.
@@ -315,7 +315,12 @@ impl RTCTurnTcpStreams {
                 if !self.streams.contains_key(&four_tuple) {
                     return (out, None);
                 }
-                if is_retryable_socket_recv_error(&err) {
+                // Only a read that was merely interrupted is retried. Any other error ends the
+                // stream: some platforms keep returning a reset, and re-arming on it would spin.
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) {
                     trace!("Transient TURN TCP read error on {four_tuple:?}: {err}");
                     if let Some(stream) = self.streams.get(&four_tuple).cloned() {
                         self.arm_read(four_tuple, stream);
@@ -329,31 +334,37 @@ impl RTCTurnTcpStreams {
         }
     }
 
-    /// The stream with this four-tuple, if a TURN client uses it.
-    pub(crate) fn stream_for(&self, four_tuple: &FourTuple) -> Option<Arc<dyn AsyncTcpStream>> {
-        self.streams.get(four_tuple).cloned()
+    /// Writes one TURN message on the stream with the message's four-tuple, within the deadline
+    /// `deadline` builds. Returns `None` when no TURN stream has that four-tuple.
+    ///
+    /// A failed or late write drops the stream at once: the messages still queued for it then
+    /// find no stream and do not wait again, and the caller drops the TURN client that used it.
+    pub(crate) async fn write<D>(
+        &mut self,
+        msg: &mut TaggedBytesMut,
+        deadline: D,
+    ) -> Option<Result<usize>>
+    where
+        D: FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send>>,
+    {
+        let four_tuple = FourTuple::from(&msg.transport);
+        let stream = self.streams.get(&four_tuple).cloned()?;
+        let len = msg.message.len();
+        pad_channel_data(&mut msg.message);
+        match with_deadline(stream.write_all(&msg.message), deadline()).await {
+            Ok(()) => Some(Ok(len)),
+            Err(err) => {
+                warn!("TURN TCP write on {four_tuple:?} failed: {err}");
+                self.remove(&four_tuple);
+                Some(Err(err.into()))
+            }
+        }
     }
-}
 
-/// Writes one TURN message to `stream` within [`TURN_TCP_WRITE_TIMEOUT`].
-///
-/// # Errors
-///
-/// Fails when the write fails or the deadline elapses; the caller treats that like a socket
-/// write failure and drops the TURN client.
-pub(crate) async fn write_message(
-    stream: Arc<dyn AsyncTcpStream>,
-    runtime: Arc<dyn Runtime>,
-    mut msg: TaggedBytesMut,
-) -> Result<usize> {
-    let len = msg.message.len();
-    pad_channel_data(&mut msg.message);
-    with_deadline(
-        stream.write_all(&msg.message),
-        runtime.sleep(TURN_TCP_WRITE_TIMEOUT),
-    )
-    .await?;
-    Ok(len)
+    #[cfg(test)]
+    fn contains(&self, four_tuple: &FourTuple) -> bool {
+        self.streams.contains_key(four_tuple)
+    }
 }
 
 #[cfg(test)]
@@ -505,5 +516,199 @@ mod tests {
             .expect("the operation completed first");
 
         assert_eq!(value, 7);
+    }
+
+    #[derive(Debug)]
+    struct ScriptedStream {
+        write_error: Option<io::ErrorKind>,
+    }
+
+    impl AsyncTcpStream for ScriptedStream {
+        fn read<'a, 'b>(
+            &'a self,
+            _buf: &'b mut [u8],
+        ) -> Pin<Box<dyn Future<Output = io::Result<usize>> + Send + 'b>>
+        where
+            'a: 'b,
+        {
+            Box::pin(futures::future::pending())
+        }
+
+        fn write_all<'a, 'b>(
+            &'a self,
+            _buf: &'b [u8],
+        ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'b>>
+        where
+            'a: 'b,
+        {
+            let result = match self.write_error {
+                Some(kind) => Err(io::Error::from(kind)),
+                None => Ok(()),
+            };
+            Box::pin(futures::future::ready(result))
+        }
+
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok(SocketAddr::from(([127, 0, 0, 1], 40000)))
+        }
+
+        fn peer_addr(&self) -> io::Result<SocketAddr> {
+            Ok(SocketAddr::from(([127, 0, 0, 1], 3478)))
+        }
+    }
+
+    fn four_tuple() -> FourTuple {
+        FourTuple {
+            local_addr: SocketAddr::from(([127, 0, 0, 1], 40000)),
+            peer_addr: SocketAddr::from(([127, 0, 0, 1], 3478)),
+        }
+    }
+
+    fn streams_with(write_error: Option<io::ErrorKind>) -> RTCTurnTcpStreams {
+        let mut streams = RTCTurnTcpStreams::new();
+        streams.register(four_tuple(), Arc::new(ScriptedStream { write_error }));
+        streams
+    }
+
+    fn outgoing(message: &[u8]) -> TaggedBytesMut {
+        TaggedBytesMut {
+            now: Instant::now(),
+            transport: TransportContext {
+                local_addr: four_tuple().local_addr,
+                peer_addr: four_tuple().peer_addr,
+                ecn: None,
+                transport_protocol: TransportProtocol::TCP,
+            },
+            message: BytesMut::from(message),
+        }
+    }
+
+    fn never() -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        Box::pin(futures::future::pending())
+    }
+
+    #[test]
+    fn failed_write_drops_the_stream_so_the_next_write_does_not_wait() {
+        let mut streams = streams_with(Some(io::ErrorKind::BrokenPipe));
+        let mut first = outgoing(&stun_message(4));
+        let mut second = outgoing(&stun_message(4));
+
+        let failed = futures::executor::block_on(streams.write(&mut first, never));
+        let deadline_built = std::cell::Cell::new(false);
+        let next = futures::executor::block_on(streams.write(&mut second, || {
+            deadline_built.set(true);
+            never()
+        }));
+
+        assert!(matches!(failed, Some(Err(_))));
+        assert!(!streams.contains(&four_tuple()));
+        assert!(next.is_none());
+        assert!(!deadline_built.get());
+    }
+
+    #[test]
+    fn written_channel_data_reports_its_unpadded_length() {
+        let mut streams = streams_with(None);
+        let mut msg = outgoing(&channel_data(&[1, 2, 3, 4, 5], false));
+
+        let written = futures::executor::block_on(streams.write(&mut msg, never));
+
+        assert!(matches!(written, Some(Ok(9))));
+        assert_eq!(msg.message.len(), 12);
+        assert!(streams.contains(&four_tuple()));
+    }
+
+    #[test]
+    fn reset_read_error_ends_the_stream() {
+        let mut streams = streams_with(None);
+
+        let (packets, closed) = streams.on_read(
+            Instant::now(),
+            TcpReadResult::Error {
+                four_tuple: four_tuple(),
+                err: io::Error::from(io::ErrorKind::ConnectionReset),
+                buf: Vec::new(),
+            },
+        );
+
+        assert!(packets.is_empty());
+        assert_eq!(closed, Some(four_tuple()));
+        assert!(!streams.contains(&four_tuple()));
+    }
+
+    #[test]
+    fn interrupted_read_keeps_the_stream() {
+        let mut streams = streams_with(None);
+
+        let (_, closed) = streams.on_read(
+            Instant::now(),
+            TcpReadResult::Error {
+                four_tuple: four_tuple(),
+                err: io::Error::from(io::ErrorKind::Interrupted),
+                buf: Vec::new(),
+            },
+        );
+
+        assert_eq!(closed, None);
+        assert!(streams.contains(&four_tuple()));
+    }
+
+    #[test]
+    fn end_of_stream_ends_the_stream() {
+        let mut streams = streams_with(None);
+
+        let (_, closed) = streams.on_read(
+            Instant::now(),
+            TcpReadResult::Packet {
+                four_tuple: four_tuple(),
+                n: 0,
+                buf: vec![0u8; 16],
+            },
+        );
+
+        assert_eq!(closed, Some(four_tuple()));
+        assert!(!streams.contains(&four_tuple()));
+    }
+
+    #[test]
+    fn framing_error_after_a_valid_message_ends_the_stream() {
+        let mut streams = streams_with(None);
+        let mut bytes = stun_message(4);
+        bytes.extend_from_slice(&[0xc0, 0, 0, 0]);
+        let n = bytes.len();
+
+        let (packets, closed) = streams.on_read(
+            Instant::now(),
+            TcpReadResult::Packet {
+                four_tuple: four_tuple(),
+                n,
+                buf: bytes,
+            },
+        );
+
+        assert!(packets.is_empty());
+        assert_eq!(closed, Some(four_tuple()));
+        assert!(!streams.contains(&four_tuple()));
+    }
+
+    #[test]
+    fn frames_up_to_the_limit_are_accepted_and_the_next_size_is_refused() {
+        let largest_stun = stun_message(8172);
+        let largest_channel_data = [0x40, 0x01, 0x1f, 0xfc];
+        let first_oversize_channel_data = [0x40, 0x01, 0x1f, 0xfd];
+
+        assert_eq!(frame_len(&largest_stun), Ok(Some(MAX_TURN_TCP_FRAME_LEN)));
+        assert_eq!(
+            frame_len(&largest_channel_data),
+            Ok(Some(MAX_TURN_TCP_FRAME_LEN))
+        );
+        assert_eq!(
+            frame_len(&stun_message(8176)),
+            Err(TurnFrameError::Oversize(MAX_TURN_TCP_FRAME_LEN + 4))
+        );
+        assert_eq!(
+            frame_len(&first_oversize_channel_data),
+            Err(TurnFrameError::Oversize(MAX_TURN_TCP_FRAME_LEN + 4))
+        );
     }
 }

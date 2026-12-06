@@ -1237,15 +1237,13 @@ where
         }
     }
 
-    async fn handle_write(&mut self, msg: TaggedBytesMut) -> Result<usize> {
-        let turn_stream = if msg.transport.transport_protocol == TransportProtocol::TCP {
-            self.turn_tcp.stream_for(&FourTuple::from(&msg.transport))
-        } else {
-            None
-        };
-        if let Some(stream) = turn_stream {
-            turn_tcp::write_message(stream, Arc::clone(&self.inner.runtime), msg).await
-        } else if msg.transport.transport_protocol == TransportProtocol::TCP {
+    async fn handle_write(&mut self, mut msg: TaggedBytesMut) -> Result<usize> {
+        if msg.transport.transport_protocol == TransportProtocol::TCP {
+            let runtime = Arc::clone(&self.inner.runtime);
+            let deadline = move || runtime.sleep(turn_tcp::TURN_TCP_WRITE_TIMEOUT);
+            if let Some(res) = self.turn_tcp.write(&mut msg, deadline).await {
+                return res;
+            }
             self.tcp_transport.write(&msg).await
         } else if msg.transport.peer_addr.port() == MDNS_PORT {
             if let Some(socket) = &self.mdns_socket {

@@ -30,8 +30,11 @@ Patch inventory:
    padded to four bytes on write. One incomplete message of at most
    `MAX_TURN_TCP_FRAME_LEN` (8192) bytes is buffered; a larger announced
    length, an unknown frame type or a misaligned STUN length drops the
-   stream. Connect and every write have a 5 s deadline; a stream's pending
-   read is aborted when the stream is dropped. Streams are
+   stream. Connect and every write have a 5 s deadline; a write that fails or
+   misses it drops the stream at once, so messages still queued for it do not
+   wait again. A read error other than `Interrupted`/`WouldBlock` (for
+   example a reset) ends the stream instead of re-arming the read. A stream's
+   pending read is aborted when the stream is dropped. Streams are
    `AsyncTcpStream` trait objects, so a TLS stream can be supplied later.
    RFC 6062 TCP allocations are not used: the relayed transport stays UDP.
 2. `src/peer_connection/transport/turn_relayer.rs`: a `turn:` URL with
@@ -54,8 +57,11 @@ Patch inventory:
    streams on a transport rebind.
 4. `src/peer_connection/transport/mod.rs`: declares the new module.
 
-Tests added: framing (split messages, several per read, padding, oversize,
-unknown type, misaligned length), write padding, deadline, and relayer tests
+Tests added: framing (split messages, several per read, padding, oversize
+and the exact 8192-byte limit, unknown type, misaligned length), write padding,
+deadline, a failed write dropping the stream without a second wait, a reset or
+end of stream or framing error ending the stream, an interrupted read keeping
+it, and relayer tests
 for the TCP allocation, stale attempt, failed connect, `turns:` skip and
 candidate priority. The upstream TURN relayer tests are unchanged.
 
