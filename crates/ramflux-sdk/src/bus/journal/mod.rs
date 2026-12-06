@@ -31,15 +31,46 @@ pub(super) fn metadata(value: &Value, fields: &[&str]) -> Value {
     Value::Object(result)
 }
 pub(crate) fn retention(db: &AccountDb) -> Result<(), SdkError> {
+    retention_at(
+        db,
+        std::time::Instant::now(),
+        now_unix_timestamp(),
+        WhenNotDue::DropPublishedOutbox,
+    )
+    .map(|_| ())
+}
+
+/// Runs a journal retention pass from periodic local maintenance when one is due, so the count
+/// and age bounds hold on an idle or offline client that publishes nothing. A call that is not
+/// due executes one read of the journal bounds (the singleton row and the lowest sequence by
+/// primary key) and no write. Returns whether a pass ran.
+pub(crate) fn retention_if_due(db: &AccountDb) -> Result<bool, SdkError> {
+    retention_at(db, std::time::Instant::now(), now_unix_timestamp(), WhenNotDue::Nothing)
+}
+
+/// What a call does when no full pass is due.
+#[derive(Clone, Copy)]
+enum WhenNotDue {
+    /// A publication just marked outbox receipts; drop them as a full pass would.
+    DropPublishedOutbox,
+    /// Periodic maintenance published nothing; touch nothing.
+    Nothing,
+}
+
+fn retention_at(
+    db: &AccountDb,
+    now: std::time::Instant,
+    now_unix: i64,
+    when_not_due: WhenNotDue,
+) -> Result<bool, SdkError> {
     let count = env_u64("RAMFLUX_EVENT_MAX_COUNT", 10_000)?.clamp(1, 1_000_000);
     let age = env_u64("RAMFLUX_EVENT_MAX_AGE_SECONDS", 604_800)?;
     let count = u32::try_from(count)
         .map_err(|_| SdkError::LocalBus("journal count out of range".to_owned()))?;
     // A pass reads the whole retained journal (count floor, age predicate). Run it when the
     // journal grew by a sixteenth of its budget, when it grew at all and the last pass is 30 s
-    // old, or hourly for the age bound; otherwise only drop published outbox receipts.
+    // old, or when the last pass is an hour old (the age bound on a client that stays idle).
     let head_seq = db.journal_bounds()?.head_seq;
-    let now = std::time::Instant::now();
     let due = retention_marks()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -52,15 +83,17 @@ pub(crate) fn retention(db: &AccountDb) -> Result<(), SdkError> {
                 || elapsed >= RETENTION_IDLE_REPASS
         });
     if !due {
-        db.drop_published_outbox()?;
-        return Ok(());
+        if matches!(when_not_due, WhenNotDue::DropPublishedOutbox) {
+            db.drop_published_outbox()?;
+        }
+        return Ok(false);
     }
-    db.retain_journal(now_unix_timestamp(), count, age)?;
+    db.retain_journal(now_unix, count, age)?;
     retention_marks()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(db.path.clone(), (head_seq, now));
-    Ok(())
+    Ok(true)
 }
 
 const RETENTION_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
@@ -238,3 +271,5 @@ mod receipt_topics {
 
 #[cfg(test)]
 mod home_migration_tests;
+#[cfg(test)]
+mod retention_tests;

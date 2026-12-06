@@ -872,6 +872,12 @@ pub(crate) fn maintain_local(account: &mut LocalBusAccountState) -> Result<usize
     }) {
         tracing::warn!(%error, "receipt retention failed; continuing sync");
     }
+    // Journal bounds run on their own clock; a pass that is not due reads one row and writes
+    // nothing, so an idle client keeps a quiet database.
+    match account.client.account_db().and_then(super::journal::retention_if_due) {
+        Ok(ran) => tracing::debug!(ran, "journal retention check from local maintenance"),
+        Err(error) => tracing::warn!(%error, "journal retention failed; continuing sync"),
+    }
     account.client.finish_pair_retirement()?;
     // The account actor is the sole worker; restore installation owns an exclusive writer
     // lease and cannot overlap this client. Local decoder failure never stalls receive.
