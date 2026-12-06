@@ -802,9 +802,11 @@ receipt; only an all-pending window refuses new operations. Private pending
 rows have the same expiry. After expiry or terminal eviction, old keys have no retry guarantee; hosts
 must reconcile history and use fresh operation keys.
 
-The bundled SDK Card release is epoch/version 1/2 on the current catalog. Hosts
-must refresh their independently pinned trust-index and exact-descriptor digests
-when adopting this SDK commit; ABI majors remain SDK 2 and Card 4.
+The bundled SDK Card release is epoch/version 1/4 on the current catalog
+(descriptor `08d7a320300221428e029c1b170faee9b5c38c13007e9065da44d04d11530391`);
+release 1/3 is no longer admitted. Hosts must refresh their independently pinned
+trust-index and exact-descriptor digests when adopting this SDK commit; ABI majors
+remain SDK 2 and Card 4.
 
 
 ### Receipt capacity and key exports (policy version 2)

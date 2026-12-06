@@ -6,6 +6,8 @@ export const render: KindRenderer = (n, c) => {
     const a = n.attrs, exclusive = a.variant === 'mutuallyExclusive', chips = a.displayStyle === 'chips', options = a.options as {
         label: string;
         value: string;
+        description?: string;
+        variant?: string;
     }[], values = Array.isArray(a.value) ? a.value : [];
     const group = el('div', 'rf-choice' + (chips ? ' rf-choice--chips' : ''));
     group.setAttribute('role', exclusive ? 'radiogroup' : 'group');
@@ -17,7 +19,7 @@ export const render: KindRenderer = (n, c) => {
         const checked = values.includes(o.value);
         const b = button('', () => { c.event(n.key, { kind: 'input', value: exclusive ? [o.value] : checked ? values.filter(v => v !== o.value) : [...values, o.value] }); }, 'borderless');
         b.dataset.controlKey=n.key+'-choice-'+o.value;
-                b.className = 'rf-choice__option' + (chips ? ' rf-choice__option--chip' : '');
+                b.className = 'rf-choice__option' + (chips ? ' rf-choice__option--chip' : '') + (o.variant === 'primary' || o.variant === 'danger' ? ' rf-choice__option--' + o.variant : '');
         b.setAttribute('role', exclusive ? 'radio' : 'checkbox');
         b.setAttribute('aria-checked', String(checked));
         b.disabled = !!a.disabled || c.readOnly;
@@ -25,7 +27,13 @@ export const render: KindRenderer = (n, c) => {
         const mark = el('span', exclusive ? 'rf-choice__radio' : 'rf-check__box');
         if (checked)
             mark.append(exclusive ? el('span', 'rf-choice__dot') : icon('check'));
-        b.append(mark, document.createTextNode(o.label));
+        if (typeof o.description === 'string' && o.description) {
+            const text = el('span', 'rf-choice__text');
+            text.append(el('span', '', o.label), el('span', 'rf-choice__description', o.description));
+            b.append(mark, text);
+        }
+        else
+            b.append(mark, document.createTextNode(o.label));
         if (exclusive)
             b.onkeydown = e => { const delta = (e.key === 'ArrowDown' || e.key === 'ArrowRight' ? 1 : e.key === 'ArrowUp' || e.key === 'ArrowLeft' ? -1 : 0) * (c.presentation.direction === 'rtl' && e.key.startsWith('Arrow') && !['ArrowDown', 'ArrowUp'].includes(e.key) ? -1 : 1); if (delta) {
                 e.preventDefault();

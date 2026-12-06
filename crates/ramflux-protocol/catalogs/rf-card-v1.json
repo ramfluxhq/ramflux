@@ -385,11 +385,12 @@
             },
             "variant": {
               "type": "string",
-              "description": "A hint for the button style. If omitted, a default button style is used. 'primary' indicates this is the main call-to-action button. 'borderless' means the button has no visual border or background, making its child content appear like a clickable link.",
+              "description": "A hint for the button style. If omitted, a default button style is used. 'primary' indicates this is the main call-to-action button. 'borderless' means the button has no visual border or background, making its child content appear like a clickable link. 'danger' marks a destructive action; it is a display hint only.",
               "enum": [
                 "default",
                 "primary",
-                "borderless"
+                "borderless",
+                "danger"
               ],
               "default": "default"
             },
@@ -475,6 +476,15 @@
               "$ref": "common_types.json#/$defs/DynamicBoolean",
               "description": "The current state of the checkbox (true for checked, false for unchecked)."
             },
+            "variant": {
+              "type": "string",
+              "description": "A display hint: a check box or a toggle switch. Behaviour is identical.",
+              "enum": [
+                "checkbox",
+                "toggle"
+              ],
+              "default": "checkbox"
+            },
             "weight": {
               "$ref": "#/$defs/Weight"
             }
@@ -526,6 +536,20 @@
                   "value": {
                     "type": "string",
                     "description": "The stable value associated with this option."
+                  },
+                  "description": {
+                    "description": "Optional secondary text shown under the option label.",
+                    "$ref": "common_types.json#/$defs/DynamicString"
+                  },
+                  "variant": {
+                    "type": "string",
+                    "description": "A display hint for this option; it has no effect on selection or checks.",
+                    "enum": [
+                      "default",
+                      "primary",
+                      "danger"
+                    ],
+                    "default": "default"
                   }
                 },
                 "required": [
@@ -862,6 +886,9 @@
                   "refused",
                   "cancelled"
                 ]
+              },
+              "detail": {
+                "type": "string"
               }
             },
             "required": [
@@ -892,7 +919,9 @@
         "kind": {
           "enum": [
             "line",
-            "bar"
+            "bar",
+            "pie",
+            "donut"
           ]
         },
         "unit": {
@@ -906,7 +935,7 @@
         "series": {
           "type": "array",
           "minItems": 1,
-          "maxItems": 2,
+          "maxItems": 6,
           "items": {
             "type": "object",
             "properties": {
@@ -916,9 +945,14 @@
               "label": {
                 "type": "string"
               },
+              "tone": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 6
+              },
               "points": {
                 "type": "array",
-                "maxItems": 16,
+                "maxItems": 32,
                 "items": {
                   "type": "object",
                   "properties": {
@@ -965,7 +999,7 @@
         "columns": {
           "type": "array",
           "minItems": 1,
-          "maxItems": 4,
+          "maxItems": 6,
           "items": {
             "type": "object",
             "properties": {
@@ -974,6 +1008,13 @@
               },
               "label": {
                 "type": "string"
+              },
+              "align": {
+                "enum": [
+                  "start",
+                  "center",
+                  "end"
+                ]
               }
             },
             "required": [
@@ -995,7 +1036,7 @@
               "cells": {
                 "type": "array",
                 "minItems": 1,
-                "maxItems": 4,
+                "maxItems": 6,
                 "items": {
                   "anyOf": [
                     {

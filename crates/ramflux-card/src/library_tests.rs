@@ -253,7 +253,7 @@ fn real_component_maxima_and_256_257_expansion_boundary() {
     assert!(base.validate().is_err(), "Table must be rectangular");
     let mut base = spec("chart");
     base.snapshot.components[0]["series"][0]["points"] =
-        json!(vec![json!({"label":"p","value":0}); 17]);
+        json!(vec![json!({"label":"p","value":0}); 33]);
     rehash(&mut base);
     assert!(base.validate().is_err(), "Chart points stay bounded");
 }
