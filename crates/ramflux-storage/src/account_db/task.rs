@@ -15,15 +15,15 @@ impl AccountDb {
         excluded: &str,
     ) -> Result<(u64, u64, Option<String>), StorageError> {
         use rusqlite::OptionalExtension;
-        let (bytes,events)=self.connection.query_row("SELECT coalesce(sum(json_extract(u.value,'$.bytes')),0),coalesce(sum(json_extract(u.value,'$.events')),0) FROM runtime_actor_state l,json_each(CAST(l.state_json AS TEXT),'$.usage') u WHERE substr(l.state_kind,1,15)='task/lifecycle/' AND l.state_kind!=?1",params![excluded],|r|Ok((r.get(0)?,r.get(1)?)))?;
-        let largest=self.connection.query_row("SELECT u.key FROM runtime_actor_state l,json_each(CAST(l.state_json AS TEXT),'$.usage') u WHERE substr(l.state_kind,1,15)='task/lifecycle/' AND l.state_kind!=?1 GROUP BY u.key HAVING sum(json_extract(u.value,'$.bytes'))>0 OR sum(json_extract(u.value,'$.events'))>0 ORDER BY sum(json_extract(u.value,'$.bytes')) DESC,u.key LIMIT 1",params![excluded],|r|r.get(0)).optional()?;
+        let (bytes,events)=self.connection.query_row("SELECT coalesce(sum(json_extract(u.value,'$.bytes')),0),coalesce(sum(json_extract(u.value,'$.events')),0) FROM runtime_actor_state l,json_each(CAST(l.state_json AS TEXT),'$.usage') u WHERE l.state_kind>='task/lifecycle/' AND l.state_kind<'task/lifecycle0' AND l.state_kind!=?1",params![excluded],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        let largest=self.connection.query_row("SELECT u.key FROM runtime_actor_state l,json_each(CAST(l.state_json AS TEXT),'$.usage') u WHERE l.state_kind>='task/lifecycle/' AND l.state_kind<'task/lifecycle0' AND l.state_kind!=?1 GROUP BY u.key HAVING sum(json_extract(u.value,'$.bytes'))>0 OR sum(json_extract(u.value,'$.events'))>0 ORDER BY sum(json_extract(u.value,'$.bytes')) DESC,u.key LIMIT 1",params![excluded],|r|r.get(0)).optional()?;
         Ok((bytes, events, largest))
     }
     /// Reads bounded pending-resolution metadata, selecting no event wire or grant payload.
     /// # Errors
     /// Returns database or metadata JSON errors.
     pub fn task_pending_metadata(&self) -> Result<Vec<serde_json::Value>, StorageError> {
-        let mut query=self.connection.prepare("SELECT json_object('task_id',json_extract(CAST(state_json AS TEXT),'$.task_id'),'step_id',json_extract(CAST(state_json AS TEXT),'$.step_id'),'conversation_id',coalesce(json_extract(CAST(state_json AS TEXT),'$.conversation_id'),json_extract(CAST(state_json AS TEXT),'$.conversation')),'message_id',json_extract(CAST(state_json AS TEXT),'$.message'),'executor_device_id',json_extract(CAST(state_json AS TEXT),'$.executor'),'queued_at',json_extract(CAST(state_json AS TEXT),'$.at'),'state',CASE WHEN substr(state_kind,1,19)='task/local_pending/' THEN 'awaiting_executor' ELSE 'executor_timeout' END) FROM runtime_actor_state WHERE substr(state_kind,1,19)='task/local_pending/' OR substr(state_kind,1,25)='task/local_intent_status/' ORDER BY coalesce(json_extract(CAST(state_json AS TEXT),'$.start'),json_extract(CAST(state_json AS TEXT),'$.at')) DESC LIMIT 1024")?;
+        let mut query=self.connection.prepare("SELECT json_object('task_id',json_extract(CAST(state_json AS TEXT),'$.task_id'),'step_id',json_extract(CAST(state_json AS TEXT),'$.step_id'),'conversation_id',coalesce(json_extract(CAST(state_json AS TEXT),'$.conversation_id'),json_extract(CAST(state_json AS TEXT),'$.conversation')),'message_id',json_extract(CAST(state_json AS TEXT),'$.message'),'executor_device_id',json_extract(CAST(state_json AS TEXT),'$.executor'),'queued_at',json_extract(CAST(state_json AS TEXT),'$.at'),'state',CASE WHEN state_kind>='task/local_pending/' AND state_kind<'task/local_pending0' THEN 'awaiting_executor' ELSE 'executor_timeout' END) FROM runtime_actor_state WHERE state_kind>='task/local_pending/' AND state_kind<'task/local_pending0' OR state_kind>='task/local_intent_status/' AND state_kind<'task/local_intent_status0' ORDER BY coalesce(json_extract(CAST(state_json AS TEXT),'$.start'),json_extract(CAST(state_json AS TEXT),'$.at')) DESC LIMIT 1024")?;
         let rows = query.query_map([], |row| row.get::<_, String>(0))?;
         rows.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
     }
@@ -87,7 +87,7 @@ impl AccountDb {
     /// # Errors
     /// Returns database errors.
     pub fn prune_task_no_role(&self, now: i64) -> Result<(), StorageError> {
-        self.connection.execute("DELETE FROM runtime_actor_state WHERE state_kind IN (SELECT state_kind FROM (SELECT state_kind,json_extract(CAST(state_json AS TEXT),'$.at') at,row_number() OVER (PARTITION BY json_extract(CAST(state_json AS TEXT),'$.source') ORDER BY rowid DESC) sender_rank,row_number() OVER (ORDER BY rowid DESC) account_rank FROM runtime_actor_state WHERE substr(state_kind,1,13)='task/no_role/') WHERE sender_rank>64 OR account_rank>512 OR at<?1)",params![now.saturating_sub(7*86400)])?;
+        self.connection.execute("DELETE FROM runtime_actor_state WHERE state_kind IN (SELECT state_kind FROM (SELECT state_kind,json_extract(CAST(state_json AS TEXT),'$.at') at,row_number() OVER (PARTITION BY json_extract(CAST(state_json AS TEXT),'$.source') ORDER BY rowid DESC) sender_rank,row_number() OVER (ORDER BY rowid DESC) account_rank FROM runtime_actor_state WHERE state_kind>='task/no_role/' AND state_kind<'task/no_role0') WHERE sender_rank>64 OR account_rank>512 OR at<?1)",params![now.saturating_sub(7*86400)])?;
         Ok(())
     }
     /// Bounds compact pending-status records separately from active local decision slots.
@@ -95,7 +95,7 @@ impl AccountDb {
     /// Returns database errors.
     pub fn prune_local_task_intent_status(&self, now: i64) -> Result<(), StorageError> {
         self.connection.execute(
-            "DELETE FROM runtime_actor_state WHERE state_kind IN (SELECT state_kind FROM (SELECT state_kind,json_extract(CAST(state_json AS TEXT),'$.start') start,row_number() OVER (PARTITION BY json_extract(CAST(state_json AS TEXT),'$.executor') ORDER BY rowid DESC) peer_rank,row_number() OVER (ORDER BY rowid DESC) account_rank FROM runtime_actor_state WHERE substr(state_kind,1,25)='task/local_intent_status/') WHERE peer_rank>64 OR account_rank>512 OR start<?1)",
+            "DELETE FROM runtime_actor_state WHERE state_kind IN (SELECT state_kind FROM (SELECT state_kind,json_extract(CAST(state_json AS TEXT),'$.start') start,row_number() OVER (PARTITION BY json_extract(CAST(state_json AS TEXT),'$.executor') ORDER BY rowid DESC) peer_rank,row_number() OVER (ORDER BY rowid DESC) account_rank FROM runtime_actor_state WHERE state_kind>='task/local_intent_status/' AND state_kind<'task/local_intent_status0') WHERE peer_rank>64 OR account_rank>512 OR start<?1)",
             params![now.saturating_sub(30 * 24 * 60 * 60)],
         )?;
         Ok(())
@@ -106,7 +106,7 @@ impl AccountDb {
     pub fn unindexed_task_histories<T: serde::de::DeserializeOwned>(
         &self,
     ) -> Result<Vec<T>, StorageError> {
-        let mut query = self.connection.prepare("SELECT h.state_json FROM runtime_actor_state h WHERE substr(h.state_kind,1,13)='task/history/' AND NOT EXISTS(SELECT 1 FROM runtime_actor_state l WHERE l.state_kind=replace(h.state_kind,'task/history/','task/lifecycle/') AND json_type(CAST(l.state_json AS TEXT),'$.usage') IS NOT NULL) ORDER BY h.state_kind LIMIT 32")?;
+        let mut query = self.connection.prepare("SELECT h.state_json FROM runtime_actor_state h WHERE h.state_kind>='task/history/' AND h.state_kind<'task/history0' AND NOT EXISTS(SELECT 1 FROM runtime_actor_state l WHERE l.state_kind=replace(h.state_kind,'task/history/','task/lifecycle/') AND json_type(CAST(l.state_json AS TEXT),'$.usage') IS NOT NULL) ORDER BY h.state_kind LIMIT 32")?;
         let rows = query.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
         rows.map(|r| Ok(serde_json::from_slice(&r?)?)).collect()
     }
@@ -120,11 +120,11 @@ impl AccountDb {
         conversation: Option<&str>,
         excluded_lifecycle: &str,
     ) -> Result<Option<[u64; 4]>, StorageError> {
-        let legacy: bool = self.connection.query_row("SELECT EXISTS(SELECT 1 FROM runtime_actor_state h LEFT JOIN runtime_actor_state l ON l.state_kind=replace(h.state_kind,'task/history/','task/lifecycle/') WHERE substr(h.state_kind,1,13)='task/history/' AND replace(h.state_kind,'task/history/','task/lifecycle/')!=?3 AND (l.state_kind IS NULL OR json_type(CAST(l.state_json AS TEXT),'$.usage') IS NULL) AND EXISTS(SELECT 1 FROM json_each(CAST(h.state_json AS TEXT),'$.events') e WHERE json_extract(e.value,'$.carrier.principal_id')=?1))",params![signer,conversation,excluded_lifecycle],|r|r.get(0))?;
+        let legacy: bool = self.connection.query_row("SELECT EXISTS(SELECT 1 FROM runtime_actor_state h LEFT JOIN runtime_actor_state l ON l.state_kind=replace(h.state_kind,'task/history/','task/lifecycle/') WHERE h.state_kind>='task/history/' AND h.state_kind<'task/history0' AND replace(h.state_kind,'task/history/','task/lifecycle/')!=?3 AND (l.state_kind IS NULL OR json_type(CAST(l.state_json AS TEXT),'$.usage') IS NULL) AND EXISTS(SELECT 1 FROM json_each(CAST(h.state_json AS TEXT),'$.events') e WHERE json_extract(e.value,'$.carrier.principal_id')=?1))",params![signer,conversation,excluded_lifecycle],|r|r.get(0))?;
         if legacy {
             return Ok(None);
         }
-        Ok(Some(self.connection.query_row("SELECT coalesce(sum(json_extract(u.value,'$.bytes')),0),coalesce(sum(json_extract(u.value,'$.events')),0),coalesce(sum(json_extract(u.value,'$.decisions')),0),coalesce(sum(json_extract(u.value,'$.decision_bytes')),0) FROM runtime_actor_state l,json_each(CAST(l.state_json AS TEXT),'$.usage') u WHERE substr(l.state_kind,1,15)='task/lifecycle/' AND u.key=?1 AND (?2 IS NULL OR json_extract(CAST(l.state_json AS TEXT),'$.conversation_id')=?2) AND l.state_kind!=?3",params![signer,conversation,excluded_lifecycle],|r|Ok([r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?]))?))
+        Ok(Some(self.connection.query_row("SELECT coalesce(sum(json_extract(u.value,'$.bytes')),0),coalesce(sum(json_extract(u.value,'$.events')),0),coalesce(sum(json_extract(u.value,'$.decisions')),0),coalesce(sum(json_extract(u.value,'$.decision_bytes')),0) FROM runtime_actor_state l,json_each(CAST(l.state_json AS TEXT),'$.usage') u WHERE l.state_kind>='task/lifecycle/' AND l.state_kind<'task/lifecycle0' AND u.key=?1 AND (?2 IS NULL OR json_extract(CAST(l.state_json AS TEXT),'$.conversation_id')=?2) AND l.state_kind!=?3",params![signer,conversation,excluded_lifecycle],|r|Ok([r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?]))?))
     }
     /// Reads lifecycle rows for one source, conversation, or a bounded terminal maintenance page.
     /// # Errors
@@ -155,7 +155,7 @@ impl AccountDb {
         retention: bool,
     ) -> Result<Vec<serde_json::Value>, StorageError> {
         let mut query = self.connection.prepare(
-            "SELECT state_json FROM runtime_actor_state WHERE substr(state_kind,1,15)='task/lifecycle/' AND (?1 IS NULL OR CASE WHEN ?4 THEN coalesce(json_extract(CAST(state_json AS TEXT),'$.retention_source'),json_extract(CAST(state_json AS TEXT),'$.source')) ELSE json_extract(CAST(state_json AS TEXT),'$.source') END=?1) AND (?2 IS NULL OR json_extract(CAST(state_json AS TEXT),'$.conversation_id')=?2) AND (?3=0 OR json_extract(CAST(state_json AS TEXT),'$.terminal')=1) ORDER BY json_extract(CAST(state_json AS TEXT),'$.updated_at') DESC,state_kind LIMIT 2048",
+            "SELECT state_json FROM runtime_actor_state WHERE state_kind>='task/lifecycle/' AND state_kind<'task/lifecycle0' AND (?1 IS NULL OR CASE WHEN ?4 THEN coalesce(json_extract(CAST(state_json AS TEXT),'$.retention_source'),json_extract(CAST(state_json AS TEXT),'$.source')) ELSE json_extract(CAST(state_json AS TEXT),'$.source') END=?1) AND (?2 IS NULL OR json_extract(CAST(state_json AS TEXT),'$.conversation_id')=?2) AND (?3=0 OR json_extract(CAST(state_json AS TEXT),'$.terminal')=1) ORDER BY json_extract(CAST(state_json AS TEXT),'$.updated_at') DESC,state_kind LIMIT 2048",
         )?;
         let rows = query
             .query_map(params![source, conversation, terminal_only, retention], |r| {
@@ -168,7 +168,7 @@ impl AccountDb {
     /// Returns database errors.
     pub fn prune_task_certificates(&self, now: i64) -> Result<(), StorageError> {
         self.connection.execute(
-            "DELETE FROM runtime_actor_state WHERE state_kind IN (SELECT state_kind FROM (SELECT state_kind,json_extract(CAST(state_json AS TEXT),'$.issued_at') issued_at,json_extract(CAST(state_json AS TEXT),'$.conversation_id') conversation_id,json_extract(CAST(state_json AS TEXT),'$.resolution.task_id') task_id,row_number() OVER (PARTITION BY json_extract(CAST(state_json AS TEXT),'$.assignee') ORDER BY rowid DESC) peer_rank,row_number() OVER (PARTITION BY json_extract(CAST(state_json AS TEXT),'$.conversation_id') ORDER BY rowid DESC) conversation_rank,row_number() OVER (ORDER BY rowid DESC) account_rank FROM runtime_actor_state WHERE substr(state_kind,1,24)='task/committed_decision/') ranked WHERE peer_rank>32 OR conversation_rank>64 OR account_rank>256 OR issued_at<?1 OR EXISTS(SELECT 1 FROM runtime_actor_state l WHERE substr(l.state_kind,1,15)='task/lifecycle/' AND json_extract(CAST(l.state_json AS TEXT),'$.conversation_id')=ranked.conversation_id AND json_extract(CAST(l.state_json AS TEXT),'$.task_id')=ranked.task_id AND json_extract(CAST(l.state_json AS TEXT),'$.compacted')=1))",
+            "DELETE FROM runtime_actor_state WHERE state_kind IN (SELECT state_kind FROM (SELECT state_kind,json_extract(CAST(state_json AS TEXT),'$.issued_at') issued_at,json_extract(CAST(state_json AS TEXT),'$.conversation_id') conversation_id,json_extract(CAST(state_json AS TEXT),'$.resolution.task_id') task_id,row_number() OVER (PARTITION BY json_extract(CAST(state_json AS TEXT),'$.assignee') ORDER BY rowid DESC) peer_rank,row_number() OVER (PARTITION BY json_extract(CAST(state_json AS TEXT),'$.conversation_id') ORDER BY rowid DESC) conversation_rank,row_number() OVER (ORDER BY rowid DESC) account_rank FROM runtime_actor_state WHERE state_kind>='task/committed_decision/' AND state_kind<'task/committed_decision0') ranked WHERE peer_rank>32 OR conversation_rank>64 OR account_rank>256 OR issued_at<?1 OR EXISTS(SELECT 1 FROM runtime_actor_state l WHERE l.state_kind>='task/lifecycle/' AND l.state_kind<'task/lifecycle0' AND json_extract(CAST(l.state_json AS TEXT),'$.conversation_id')=ranked.conversation_id AND json_extract(CAST(l.state_json AS TEXT),'$.task_id')=ranked.task_id AND json_extract(CAST(l.state_json AS TEXT),'$.compacted')=1))",
             params![now.saturating_sub(7 * 24 * 60 * 60)],
         )?;
         Ok(())
@@ -194,7 +194,9 @@ impl AccountDb {
         ) {
             return Err(StorageError::AuthorizationRejected);
         }
-        self.connection.execute("DELETE FROM runtime_actor_state WHERE state_kind IN (SELECT state_kind FROM runtime_actor_state WHERE substr(state_kind,1,length(?1))=?1 ORDER BY coalesce(json_extract(CAST(state_json AS TEXT),'$.start'),rowid) DESC,state_kind DESC LIMIT -1 OFFSET ?2)",params![prefix,retain.clamp(1,2048)])?;
+        // Every allowed prefix ends in `/`; `0` is the next byte, so this is the key range.
+        let end = format!("{}0", prefix.trim_end_matches('/'));
+        self.connection.execute("DELETE FROM runtime_actor_state WHERE state_kind IN (SELECT state_kind FROM runtime_actor_state WHERE state_kind>=?1 AND state_kind<?3 ORDER BY coalesce(json_extract(CAST(state_json AS TEXT),'$.start'),rowid) DESC,state_kind DESC LIMIT -1 OFFSET ?2)",params![prefix,retain.clamp(1,2048),end])?;
         Ok(())
     }
 }

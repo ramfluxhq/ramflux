@@ -33,14 +33,48 @@ pub(super) fn metadata(value: &Value, fields: &[&str]) -> Value {
 pub(crate) fn retention(db: &AccountDb) -> Result<(), SdkError> {
     let count = env_u64("RAMFLUX_EVENT_MAX_COUNT", 10_000)?.clamp(1, 1_000_000);
     let age = env_u64("RAMFLUX_EVENT_MAX_AGE_SECONDS", 604_800)?;
-    db.retain_journal(
-        now_unix_timestamp(),
-        u32::try_from(count)
-            .map_err(|_| SdkError::LocalBus("journal count out of range".to_owned()))?,
-        age,
-    )?;
+    let count = u32::try_from(count)
+        .map_err(|_| SdkError::LocalBus("journal count out of range".to_owned()))?;
+    // A pass reads the whole retained journal (count floor, age predicate). Run it when the
+    // journal grew by a sixteenth of its budget, when it grew at all and the last pass is 30 s
+    // old, or hourly for the age bound; otherwise only drop published outbox receipts.
+    let head_seq = db.journal_bounds()?.head_seq;
+    let now = std::time::Instant::now();
+    let due = retention_marks()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&db.path)
+        .is_none_or(|(head, at)| {
+            let grown = head_seq.saturating_sub(*head);
+            let elapsed = now.saturating_duration_since(*at);
+            grown >= u64::from(count / 16).max(1)
+                || (grown > 0 && elapsed >= RETENTION_MIN_INTERVAL)
+                || elapsed >= RETENTION_IDLE_REPASS
+        });
+    if !due {
+        db.drop_published_outbox()?;
+        return Ok(());
+    }
+    db.retain_journal(now_unix_timestamp(), count, age)?;
+    retention_marks()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(db.path.clone(), (head_seq, now));
     Ok(())
 }
+
+const RETENTION_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+const RETENTION_IDLE_REPASS: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Journal head and time of the last completed retention pass per account database file.
+type RetentionMarks = std::collections::BTreeMap<std::path::PathBuf, (u64, std::time::Instant)>;
+
+fn retention_marks() -> &'static std::sync::Mutex<RetentionMarks> {
+    static MARKS: std::sync::OnceLock<std::sync::Mutex<RetentionMarks>> =
+        std::sync::OnceLock::new();
+    MARKS.get_or_init(Default::default)
+}
+
 fn env_u64(key: &str, default: u64) -> Result<u64, SdkError> {
     std::env::var(key).map_or(Ok(default), |value| {
         value.parse().map_err(|_| SdkError::LocalBus(format!("invalid {key}")))
