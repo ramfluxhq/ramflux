@@ -291,6 +291,14 @@ impl RamfluxClient {
     fn plan_call(&self, c: &CallControl, now: i64) -> Result<LiveCall, SdkError> {
         if let Some(old) = self.voice_calls.get(&c.call_id) {
             let signaling_admitted = old.admits_signaling(c)?;
+            if !signaling_admitted {
+                tracing::debug!(
+                    seq = c.seq,
+                    action = control_kind(c),
+                    generation = old.signaling_generation,
+                    "call control not admitted"
+                );
+            }
             let mut next = old.clone();
             next.apply(c, now)?;
             if signaling_admitted {
@@ -424,20 +432,14 @@ impl RamfluxClient {
         {
             return self.revise_ended_call(c, body);
         }
-        let receipt = format!(
-            "voice/control/{}/{}",
-            c.call_id,
-            ramflux_protocol::hash_base64url(
-                "ramflux.call.sequence.v1",
-                &ramflux_protocol::canonical_json_bytes(&(&c.sender, c.seq))?
-            )
-        );
+        let receipt = control_receipt(c)?;
         let hash =
             ramflux_protocol::hash_base64url("ramflux.call.signed-control.v1", &signing_bytes(c)?);
         if let Some(old) = self.account_db()?.load_actor_state::<String>(&receipt)? {
             if old != hash {
                 return Err(invalid("signed sequence equivocation"));
             }
+            tracing::debug!(seq = c.seq, action = control_kind(c), "call control receipt hit");
             return Ok(true);
         }
         let receipt_prefix = format!("voice/control/{}/", c.call_id);
@@ -480,6 +482,8 @@ impl RamfluxClient {
                 Ok::<(), SdkError>(())
             })?;
         }
+        // A retired call keeps no peer connection, relay allocation or relay stream.
+        self.voice.release(id);
         Ok(())
     }
     #[cfg(test)]
@@ -517,7 +521,23 @@ impl RamfluxClient {
             if old.has_seen(&c.sender, c.seq) {
                 return Ok(true);
             }
+            // A control this live call refused as another round (crossed restarts) has a
+            // receipt but no `seen` entry. Delivered again, it is the same no-op.
+            if self.account_db()?.actor_state_exists(&control_receipt(c)?)? {
+                tracing::debug!(
+                    seq = c.seq,
+                    action = control_kind(c),
+                    "refused control redelivered"
+                );
+                return Ok(true);
+            }
         }
+        tracing::debug!(
+            seq = c.seq,
+            action = control_kind(c),
+            live = self.voice_calls.contains_key(&c.call_id),
+            "call refresh retires call"
+        );
         self.retire_call_without_keys(&c.call_id)?;
         self.voice_calls.remove(&c.call_id);
         Ok(true)
@@ -533,6 +553,27 @@ fn stored_accepts_end(row: &CallRow, control: &CallControl, local: &CallEndpoint
             control.body,
             ramflux_protocol::CallAction::Hangup | ramflux_protocol::CallAction::Timeout
         )
+}
+
+/// Durable receipt of one signed (sender, sequence) projected for a call that was not ended.
+fn control_receipt(c: &CallControl) -> Result<String, SdkError> {
+    Ok(format!(
+        "voice/control/{}/{}",
+        c.call_id,
+        ramflux_protocol::hash_base64url(
+            "ramflux.call.sequence.v1",
+            &ramflux_protocol::canonical_json_bytes(&(&c.sender, c.seq))?
+        )
+    ))
+}
+
+fn control_kind(c: &CallControl) -> &'static str {
+    match &c.body {
+        ramflux_protocol::CallAction::Restart { .. } => "restart",
+        ramflux_protocol::CallAction::Sdp { .. } => "sdp",
+        ramflux_protocol::CallAction::Ice { .. } => "ice",
+        _ => "other",
+    }
 }
 
 pub(crate) fn transition_key(body: &[u8]) -> String {

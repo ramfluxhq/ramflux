@@ -278,6 +278,59 @@ impl VoiceHub {
         }
     }
 
+    /// Drop the call's session and close its peer connection, so a retired call keeps no
+    /// relay allocation or relay stream. No-op for a call without a session.
+    pub(crate) fn release(&self, call_id: &str) {
+        let session = {
+            let mut guard = self.lock();
+            let _ = guard.inbox.remove(call_id);
+            guard.sessions.remove(call_id)
+        };
+        let Some(mut session) = session else { return };
+        Self::fail_session(&mut session);
+        let State::Failed(Some(transport)) =
+            std::mem::replace(&mut session.state, State::Failed(None))
+        else {
+            return;
+        };
+        // Without a runtime the last clone's drop closes the peer connection.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            drop(handle.spawn(async move {
+                if let Err(error) = transport.close().await {
+                    tracing::debug!(%error, "retired voice transport close failed");
+                }
+            }));
+        }
+    }
+
+    /// Installs an open transport as the call's active session.
+    #[cfg(test)]
+    pub(crate) fn install_test_transport(
+        &self,
+        call_id: &str,
+        database: &MlsKvStore,
+        peer: ramflux_crypto::RootQualifiedDeviceRef,
+        transport: VoiceTransport,
+    ) {
+        let session = Session {
+            state: State::Active(transport),
+            database: database.identity(),
+            source: KeySource { scope_id: Vec::new(), group_id: Vec::new(), peer },
+            epoch: 1,
+            call_id: call_id.to_owned(),
+            ticket: 0,
+            bumps: 0,
+            round: 0,
+            recovering: false,
+            members: Vec::new(),
+            previous_receive: None,
+            restarts: restart::Track::default(),
+            #[cfg(feature = "itest-mls-debug")]
+            base_key_b3: [0; 8],
+        };
+        let _ = self.lock().sessions.insert(call_id.to_owned(), session);
+    }
+
     pub(super) fn take_inbox(&self, call_id: &str) -> VecDeque<ramflux_protocol::CallAction> {
         self.lock().inbox.remove(call_id).unwrap_or_default()
     }

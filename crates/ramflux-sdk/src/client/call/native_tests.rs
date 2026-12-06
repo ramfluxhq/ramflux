@@ -377,3 +377,142 @@ async fn native_call_invite_crosses_sealed_receive_and_replays_without_reringing
     })
     .await?
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_crossed_restart_delivered_twice_keeps_the_live_call() -> TestResult {
+    crate::client::native_test_support::watchdog::within(async {
+        let mut alice = Fixture::new("crossed-restart-alice").await?;
+        let mut bob = Fixture::new("crossed-restart-bob").await?;
+        alice.client.persist_observed_identity_directory_now(&bob.manifest)?;
+        bob.client.persist_observed_identity_directory_now(&alice.manifest)?;
+        let thread = "crossed-restart-thread";
+        for fixture in [&alice, &bob] {
+            fixture.client.establish_friend_link(
+                "crossed-restart-friend",
+                &alice.manifest.principal_commitment,
+                &bob.manifest.principal_commitment,
+            )?;
+            fixture.client.account_db()?.persist_client_record(
+                "conversation",
+                thread,
+                &json!({
+                    "kind":"direct", "group_id":null,
+                    "participants":[alice.manifest.principal_id,bob.manifest.principal_id],
+                }),
+            )?;
+        }
+        let peer = bob.client.call_local_endpoint()?;
+        let id = ramflux_protocol::encode_base64url([41; 16]);
+        let now = crate::time::now_unix_timestamp();
+        let mut outgoing = LiveCall::outgoing(
+            id.clone(),
+            thread.into(),
+            alice.client.call_local_endpoint()?,
+            vec![peer.clone()],
+            false,
+            now,
+        )?;
+        let peer_key =
+            bob.manifest.devices.first().ok_or("test: peer device")?.branch_public_key.clone();
+        outgoing.pin_peer(peer, peer_key)?;
+        let invite = outgoing.pending.first().ok_or("test: invite")?.clone();
+        let (entry, body) = signed_control(&alice, &bob, &invite)?;
+        assert!(bob.client.project_call_control(&entry, thread, &body)?);
+        assert!(bob.client.refresh_call_control(&body)?);
+        // Both sides lost the link together: the callee already started round 1 itself.
+        let call = bob.client.voice_calls.get_mut(&id).ok_or("test: incoming call")?;
+        call.pending.clear();
+        call.row.state = "active".into();
+        call.signaling_generation = 1;
+        let row = call.row.clone();
+        bob.client.persist_call_row(&row)?;
+        let mut restart = outgoing.control(CallAction::Restart { generation: 1 }, now)?;
+        restart.call_ref = Some(ramflux_protocol::encode_base64url([43; 16]));
+        alice.client.voice_calls.insert(id.clone(), outgoing);
+        // The caller's crossed Restart{1} arrives in two envelopes (a resubmitted batch).
+        for delivery in ["first", "second"] {
+            let (entry, body) = signed_control(&alice, &bob, &restart)?;
+            assert!(bob.client.project_call_control(&entry, thread, &body)?);
+            assert!(bob.client.refresh_call_control(&body)?);
+            let live = bob.client.voice_calls.get(&id);
+            assert!(
+                live.is_some_and(
+                    |call| call.row.state == "active" && call.signaling_generation == 1
+                ),
+                "the {delivery} delivery of a refused Restart changed the live call"
+            );
+        }
+        let stored = bob
+            .client
+            .account_db()?
+            .load_actor_state::<CallRow>(&format!("voice/public/{id}"))?
+            .ok_or("test: stored row")?;
+        assert_eq!(stored.state, "active", "a refused Restart retired the stored call");
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn retiring_a_live_call_closes_its_transport() -> TestResult {
+    crate::client::native_test_support::watchdog::within(async {
+        let alice = Fixture::new("retire-transport-alice").await?;
+        let id = ramflux_protocol::encode_base64url([42; 16]);
+        let peer = CallEndpoint {
+            principal_id: "peer".into(),
+            device_id: "peer-device".into(),
+            root_public_key: "peer-root".into(),
+        };
+        let mut call = LiveCall::outgoing(
+            id.clone(),
+            "retire-transport-thread".into(),
+            alice.client.call_local_endpoint()?,
+            vec![peer],
+            false,
+            crate::time::now_unix_timestamp(),
+        )?;
+        call.row.state = "active".into();
+        alice.client.persist_call_row(&call.row)?;
+        // The transport's socket is the observable: it is free again once the connection closes.
+        let port = std::net::UdpSocket::bind("127.0.0.1:0")?.local_addr()?.port();
+        let address = format!("127.0.0.1:{port}");
+        let mut config = ramflux_webrtc::TransportConfig::default();
+        config.bind = vec![address.clone()];
+        let material = ramflux_webrtc::CallMaterial {
+            epoch: 1,
+            own_leaf: 0,
+            base_key: zeroize::Zeroizing::new([7; 32]),
+            member_leaves: vec![0, 1],
+        };
+        let (transport, _) = ramflux_webrtc::VoiceTransport::offer(&material, &config).await?;
+        assert!(
+            std::net::UdpSocket::bind(&address).is_err(),
+            "test: the open transport must hold its socket"
+        );
+        alice.client.voice.install_test_transport(
+            &id,
+            &alice.client.account_db()?.mls_kv(),
+            alice.client.owned_device_identity()?,
+            transport,
+        );
+        alice.client.retire_call_without_keys(&id)?;
+        assert!(alice.client.voice.transport(&id).is_err(), "a retired call kept its session");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::net::UdpSocket::bind(&address).is_err() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "a retired call left its peer connection open"
+            );
+            // The spawned close runs on this runtime; yielding lets it reach the socket.
+            tokio::task::yield_now().await;
+        }
+        let stored = alice
+            .client
+            .account_db()?
+            .load_actor_state::<CallRow>(&format!("voice/public/{id}"))?
+            .ok_or("test: stored row")?;
+        assert_eq!(stored.state, "ended");
+        Ok(())
+    })
+    .await?
+}

@@ -122,7 +122,12 @@ both sides replace their UDP sockets and TURN allocations on the interfaces
 that exist now. Group, keys, endpoints and pins are unchanged. A device starts
 at most three rounds per outage, 6 s, 12 s and 24 s apart; if the link is
 still down after that, the call ends as `failed` with `relay_unavailable`.
-A stable call sends no restart.
+A stable call sends no restart. When both sides lose the link together, both
+send `Restart` for the same round; each refuses the other's as stale and the
+caller's offer settles the round. A refused control that arrives again (a
+resubmitted envelope) is a no-op and never ends the live call. A call that is
+retired without its keys (after a daemon restart) also closes its peer
+connection, releasing its TURN allocations and relay streams.
 
 ## UDP source binding and HMAC rebinding
 
