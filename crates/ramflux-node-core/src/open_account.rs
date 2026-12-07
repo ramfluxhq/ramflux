@@ -35,18 +35,22 @@ pub enum OpenAdmit {
     Refuse(&'static str),
 }
 
+/// `sender_is_custodian` is true only when the authenticated sender root is the verified
+/// human custodian of the recipient agent. Blocks still refuse such a sender.
 #[must_use]
 pub fn decide(
     policy: &OpenAccountPolicy,
     sender_ids: &[&str],
     recipient_root: &str,
+    sender_is_custodian: bool,
     work_ok: Option<bool>,
     envelope_bytes: usize,
 ) -> OpenAdmit {
     if sender_ids.iter().any(|id| policy.blocked.contains(*id)) {
         return OpenAdmit::Refuse(RECIPIENT_BLOCKED);
     }
-    if sender_ids.contains(&recipient_root)
+    if sender_is_custodian
+        || sender_ids.contains(&recipient_root)
         || sender_ids.iter().any(|id| policy.accepted.contains(*id) || policy.reply.contains(*id))
     {
         return OpenAdmit::Pass;
