@@ -95,6 +95,9 @@ async fn dispatch_message_submit_request(
     submit_message(account, body).await
 }
 
+/// Submits one device copy with the fetching submit gate. Production conversation sends use
+/// [`submit_verified_conversation_message`]; tests drive the gate itself through this.
+#[cfg(test)]
 pub(crate) async fn submit_conversation_message(
     account: &mut LocalBusAccountState,
     body: LocalBusMessageSubmitRequest,
@@ -102,9 +105,34 @@ pub(crate) async fn submit_conversation_message(
     submit_message(account, body).await
 }
 
+/// A recipient device the calling send took from the manifest it fetched and verified for
+/// `principal_commitment` earlier in the same send.
+pub(crate) struct VerifiedRecipient<'a> {
+    pub(crate) principal_commitment: &'a str,
+    pub(crate) device: &'a crate::prekey::SdkDeviceManifestEntry,
+}
+
+/// Submits one device copy of a direct send whose recipient manifest that send already fetched
+/// and verified. The submit gate checks the device against that manifest and fetches nothing.
+pub(crate) async fn submit_verified_conversation_message(
+    account: &mut LocalBusAccountState,
+    body: LocalBusMessageSubmitRequest,
+    verified: VerifiedRecipient<'_>,
+) -> Result<LocalBusDispatchResult, SdkError> {
+    Box::pin(submit_message_with(account, body, Some(verified))).await
+}
+
 pub(super) async fn submit_message(
     account: &mut LocalBusAccountState,
+    body: LocalBusMessageSubmitRequest,
+) -> Result<LocalBusDispatchResult, SdkError> {
+    Box::pin(submit_message_with(account, body, None)).await
+}
+
+async fn submit_message_with(
+    account: &mut LocalBusAccountState,
     mut body: LocalBusMessageSubmitRequest,
+    verified: Option<VerifiedRecipient<'_>>,
 ) -> Result<LocalBusDispatchResult, SdkError> {
     if !body.attachments.is_empty() {
         return Err(SdkError::GeneratedRefused {
@@ -143,23 +171,33 @@ pub(super) async fn submit_message(
     if let Some(federation) = body.federation.clone() {
         return submit_federated(account, body, &[], Some(&content), &federation).await;
     }
-    submit_content(account, body, &content).await
+    submit_content(account, body, &content, verified).await
 }
 
 async fn submit_content(
     account: &mut LocalBusAccountState,
     body: LocalBusMessageSubmitRequest,
     content: &ramflux_protocol::message::Content,
+    verified: Option<VerifiedRecipient<'_>>,
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let mut engine = account.session_client().await?;
     let result = async {
-        let recipient = resolve_local_message_recipient_principal_commitment(
-            account,
-            &engine.config,
-            body.recipient_principal_commitment.as_deref(),
-            body.recipient_device_id.as_deref(),
-        )
-        .await?;
+        let recipient = match verified {
+            Some(verified) => verified_message_recipient(
+                &verified,
+                body.recipient_principal_commitment.as_deref(),
+                body.recipient_device_id.as_deref(),
+            )?,
+            None => {
+                resolve_local_message_recipient_principal_commitment(
+                    account,
+                    &engine.config,
+                    body.recipient_principal_commitment.as_deref(),
+                    body.recipient_device_id.as_deref(),
+                )
+                .await?
+            }
+        };
         require_message_submit_friend_link_accepted(account, &recipient)?;
         let (id, entry) = account
             .client
@@ -194,6 +232,26 @@ fn normalize_message_recipient(
             Some(crate::client::identity_authority::device_namespace::wire_device_id(device)?);
     }
     Ok(())
+}
+
+/// The submit gate for a device the same send took from a manifest it already verified. The
+/// submitted root and device must be exactly the verified ones; a mismatch is refused.
+fn verified_message_recipient(
+    verified: &VerifiedRecipient<'_>,
+    principal_commitment: Option<&str>,
+    recipient_device_id: Option<&str>,
+) -> Result<ResolvedMessageRecipient, SdkError> {
+    if principal_commitment != Some(verified.principal_commitment)
+        || recipient_device_id != Some(verified.device.device_id.as_str())
+    {
+        return Err(SdkError::LocalBus(
+            "message.submit recipient differs from the device verified for this send".to_owned(),
+        ));
+    }
+    Ok(ResolvedMessageRecipient {
+        principal_id: Some(verified.device.principal_id.clone()),
+        principal_commitment: verified.principal_commitment.to_owned(),
+    })
 }
 
 async fn resolve_local_message_recipient_principal_commitment(

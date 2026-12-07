@@ -17,6 +17,7 @@ pub(crate) struct Directory {
     root: tempfile::TempDir,
     address: SocketAddr,
     requests: Arc<AtomicUsize>,
+    roots: Arc<std::sync::Mutex<Vec<String>>>,
     server: tokio::task::JoinHandle<Result<(), crate::SdkError>>,
 }
 impl Drop for Directory {
@@ -42,6 +43,8 @@ impl Directory {
         let address = listener.local_addr()?;
         let requests = Arc::new(AtomicUsize::new(0));
         let observed = requests.clone();
+        let roots = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let fetched = roots.clone();
         let server = tokio::spawn(async move {
             let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
             for _ in 0..MAX_REQUESTS {
@@ -55,6 +58,12 @@ impl Directory {
                 let manifest =
                     manifests.iter().find(|row| Some(row.principal_commitment.as_str()) == root);
                 observed.fetch_add(1, Ordering::SeqCst);
+                if let Some(root) = root {
+                    fetched
+                        .lock()
+                        .map_err(|_| crate::SdkError::LocalBus("test: roots poisoned".into()))?
+                        .push(root.to_owned());
+                }
                 let response = if request.method == "GET" {
                     ramflux_transport::GatewayQuicResponse {
                         status: if manifest.is_some() { 200 } else { 404 },
@@ -73,7 +82,7 @@ impl Directory {
             }
             Ok(())
         });
-        Ok(Self { root, address, requests, server })
+        Ok(Self { root, address, requests, roots, server })
     }
     pub(crate) fn configure(&self, fixture: &mut Fixture) {
         self.configure_session(&mut fixture.config);
@@ -87,6 +96,11 @@ impl Directory {
     }
     pub(crate) fn requests(&self) -> usize {
         self.requests.load(Ordering::SeqCst)
+    }
+    /// Manifest fetches served so far for `root`.
+    pub(crate) fn requests_for(&self, root: &str) -> TestResult<usize> {
+        let roots = self.roots.lock().map_err(|_| "test: roots poisoned")?;
+        Ok(roots.iter().filter(|fetched| fetched.as_str() == root).count())
     }
 }
 async fn bounded<F: std::future::Future>(future: F) -> Result<F::Output, crate::SdkError> {
