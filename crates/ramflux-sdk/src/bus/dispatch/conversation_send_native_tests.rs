@@ -190,3 +190,51 @@ async fn native_conversation_media_send_returns_real_event_and_replays_stored_re
         Ok(())
     }).await?
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn direct_send_reuses_the_targets_manifest_in_the_submit_gate() -> TestResult {
+    watchdog::within(async {
+        let (mut source, target, _) = Box::pin(media_pair()).await?;
+        // Production seals a content send against a freshly fetched authority; keep that fetch.
+        source.client.scaffold_seal_without_fetch.set(false);
+        let own = source.client.own_account_anchor()?;
+        let root = target.client.own_account_anchor()?;
+        let scope = g::dm_scope::derive(&own, &root)?;
+        let directory =
+            Directory::new(vec![source.manifest.clone(), target.manifest.clone()]).await?;
+        let (mut engine, captured) = peer_control_send::engine_capture(&source, &target, false)?;
+        directory.configure_session(&mut engine.config);
+        source.client.account_db()?.persist_client_record(
+            "conversation",
+            &scope,
+            &json!({
+                "id":scope,"kind":"direct","group_id":null,
+                "participants":[source.config.principal_id,target.config.principal_id],
+                "participant_roots":[own,root],
+            }),
+        )?;
+        let mut account =
+            LocalBusAccountState::new(std::mem::take(&mut source.client), engine, own);
+        account.client.account_db()?.install_receive_ledger_schema()?;
+        let mut request = LocalBusFrame::request(
+            "manifest-reuse",
+            Some("activation-source".into()),
+            "conversation",
+            "conversation.send",
+            json!({"conversation_id":scope,"text":"one fetch for the gate"}),
+        );
+        request.operation_id = Some("manifest-reuse-operation".into());
+        let reply = Box::pin(send_account(&request, &mut account)).await?.response_body;
+        assert_eq!(reply["delivery_state"], "submitted", "{reply}");
+        assert_eq!(captured.lock().map_err(|_| "capture poisoned")?.len(), 1);
+        // One fetch is the send's target roster, the other the seal's fresh authority gate. The
+        // submit gate checks the roster's device and opens no connection of its own.
+        assert_eq!(
+            directory.requests_for(&root)?,
+            2,
+            "the submit gate must reuse the manifest the send already verified"
+        );
+        Ok(())
+    })
+    .await?
+}

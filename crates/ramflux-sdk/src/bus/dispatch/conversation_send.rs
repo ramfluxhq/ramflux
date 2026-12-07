@@ -467,7 +467,12 @@ async fn send_direct(
             "content":send.content,
             "encrypted_body_base64":"","created_at":now_unix_timestamp(),
             "ttl":account.client.content_ttl()?}))?;
-        let outcome = Box::pin(super::message::submit_conversation_message(account, body)).await;
+        // `direct_targets` fetched and verified this device's manifest in this send; the submit
+        // gate checks against it instead of opening another gateway connection for it.
+        let verified = super::message::VerifiedRecipient { principal_commitment: root, device };
+        let outcome =
+            Box::pin(super::message::submit_verified_conversation_message(account, body, verified))
+                .await;
         deliveries.push(delivery(&device.device_id, outcome));
     }
     hand_off_to_group_siblings(account, intent, send, root, &deliveries).await?;
@@ -571,7 +576,10 @@ fn delivery(target: &str, result: Result<LocalBusDispatchResult, SdkError>) -> V
             json!({"target":target,"state":"submitted","message_id":result.response_body.get("message_id")})
         }
         Err(error) => {
-            json!({"target":target,"state":"failed", "error_code":super::super::io::local_bus_error_code(&error)})
+            let code = super::super::io::local_bus_error_code(&error);
+            // Same level as the sibling handoff failure above: the row only keeps the code.
+            tracing::warn!(%error, error_code = %code, step = "direct_device_submit", "direct delivery failed");
+            json!({"target":target,"state":"failed", "error_code":code})
         }
     }
 }
