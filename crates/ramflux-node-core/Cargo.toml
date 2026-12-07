@@ -37,7 +37,7 @@ ramflux-protocol = { workspace = true }
 crc32fast = { workspace = true }
 redb = { workspace = true }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = "1.0.157"
 hmac = { workspace = true }
 postcard = { workspace = true }
 sha2 = { workspace = true }
