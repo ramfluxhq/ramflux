@@ -35,18 +35,22 @@ pub enum OpenAdmit {
     Refuse(&'static str),
 }
 
+/// `sender_is_custodian` is true only when the authenticated sender root is the verified
+/// human custodian of the recipient agent. Blocks still refuse such a sender.
 #[must_use]
 pub fn decide(
     policy: &OpenAccountPolicy,
     sender_ids: &[&str],
     recipient_root: &str,
+    sender_is_custodian: bool,
     work_ok: Option<bool>,
     envelope_bytes: usize,
 ) -> OpenAdmit {
     if sender_ids.iter().any(|id| policy.blocked.contains(*id)) {
         return OpenAdmit::Refuse(RECIPIENT_BLOCKED);
     }
-    if sender_ids.contains(&recipient_root)
+    if sender_is_custodian
+        || sender_ids.contains(&recipient_root)
         || sender_ids.iter().any(|id| policy.accepted.contains(*id) || policy.reply.contains(*id))
     {
         return OpenAdmit::Pass;
@@ -65,4 +69,49 @@ pub fn decide(
         return OpenAdmit::Refuse(REACH_CLOSED);
     }
     OpenAdmit::Pass
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const AGENT: &str = "agent-root";
+    const CUSTODIAN: &str = "custodian-root";
+    const STRANGER: &str = "stranger-root";
+    const ENVELOPE_BYTES: usize = 256;
+
+    fn agent_policy() -> OpenAccountPolicy {
+        OpenAccountPolicy { mode: Some(ReachMode::ContactsOnly), ..Default::default() }
+    }
+
+    #[test]
+    fn admits_agent_custodian_without_accepted_entry() {
+        let policy = agent_policy();
+        assert_eq!(
+            decide(&policy, &[CUSTODIAN], AGENT, true, None, ENVELOPE_BYTES),
+            OpenAdmit::Pass,
+            "the verified custodian must reach its agent without an accepted entry or work"
+        );
+    }
+
+    #[test]
+    fn refuses_blocked_agent_custodian() {
+        let mut policy = agent_policy();
+        policy.blocked.insert(CUSTODIAN.to_owned());
+        assert_eq!(
+            decide(&policy, &[CUSTODIAN], AGENT, true, None, ENVELOPE_BYTES),
+            OpenAdmit::Refuse(RECIPIENT_BLOCKED),
+            "a block must win over the custodian exemption"
+        );
+    }
+
+    #[test]
+    fn refuses_stranger_to_agent_without_work() {
+        let policy = agent_policy();
+        assert_eq!(
+            decide(&policy, &[STRANGER], AGENT, false, None, ENVELOPE_BYTES),
+            OpenAdmit::Refuse(SEND_COST_REQUIRED),
+            "the exemption is custodian-only; a stranger still needs work"
+        );
+    }
 }

@@ -484,7 +484,7 @@ impl RouterCore {
         send_cost: Option<&ramflux_protocol::send_cost::SendCost>,
         now: u64,
     ) -> Result<Option<&'static str>, NodeCoreError> {
-        let recipient = {
+        let (recipient, custodian) = {
             let control = lock_unpoisoned(&self.control);
             let registry = &control.mvp1_identities;
             let Some(device) = registry.resolve_device_selector(&envelope.target_delivery_id)
@@ -521,7 +521,14 @@ impl RouterCore {
             if authority.authorize(&reference, "message", now).is_err() {
                 return Ok(Some("recipient_policy_unavailable"));
             }
-            device.root_commitment().to_owned()
+            // A hosted agent cannot publish its own accepted set; its verified current
+            // custodian (the human primary's account) is admitted, after blocks.
+            let body = &authority.envelope().body;
+            let master = &body.master_certificate.body;
+            let custodian = (body.principal_kind == ramflux_protocol::PrincipalKind::HeadlessAi
+                && master.custody_kind == ramflux_protocol::custody::CustodyKind::ExternalHuman)
+                .then(|| master.primary_device_ref.account_anchor.clone());
+            (device.root_commitment().to_owned(), custodian)
         };
         if source.root_commitment() == recipient {
             return Ok(None);
@@ -537,6 +544,7 @@ impl RouterCore {
                 &policy,
                 &ids,
                 &recipient,
+                custodian.as_deref() == Some(source.root_commitment()),
                 work_ok,
                 ramflux_crypto::send_cost::sealed_envelope_preimage(envelope)
                     .map_err(|error| NodeCoreError::InvalidConfiguration(error.to_string()))?
