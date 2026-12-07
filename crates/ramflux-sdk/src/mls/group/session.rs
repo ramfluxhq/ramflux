@@ -52,7 +52,7 @@ async fn connect(endpoint: &str, data_root: &Path) -> Result<GroupSocket, SdkErr
 }
 
 async fn connect_once(endpoint: &str, data_root: &Path) -> Result<GroupSocket, SdkError> {
-    let record = crate::node::fetch_client_record(endpoint).await?;
+    let record = crate::node::fetch_node_client_record(data_root, endpoint).await?;
     let profile = crate::node::NodeProfile::from_record(record, 0);
     let quic = profile
         .gateway_config(

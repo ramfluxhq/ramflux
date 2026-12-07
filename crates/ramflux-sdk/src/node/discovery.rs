@@ -29,6 +29,34 @@ pub(crate) async fn fetch_client_record(input: &str) -> Result<WellKnownClientRe
     fetch_client_record_once(input).await
 }
 
+/// Signed client record of the node `node_id`, reached through the origin `root` stores for it.
+///
+/// A node this data root has added or confirmed is fetched from its stored `discovery_url`,
+/// port included; the record must then name `node_id`. A node with no stored origin is fetched
+/// by its id, as before.
+///
+/// # Errors
+/// An unreadable node store, a discovery failure, or a record that names another node.
+pub(crate) async fn fetch_node_client_record(
+    root: &std::path::Path,
+    node_id: &str,
+) -> Result<WellKnownClientRecord, SdkError> {
+    // Harness `.test` names keep their explicit loopback map.
+    let mapped = ramflux_transport::test_node_discovery_origin(node_id)?.is_some();
+    let stored =
+        if mapped { None } else { super::NodeStore::stored_discovery_origin(root, node_id)? };
+    let Some(origin) = stored else {
+        tracing::debug!(node_id, "node discovery by node id; no stored origin");
+        return fetch_client_record(node_id).await;
+    };
+    tracing::debug!(node_id, origin = %origin, "node discovery through stored origin");
+    let record = fetch_client_record(&origin).await?;
+    if record.node_id != node_id {
+        return Err(node_error("discovery node_id mismatch"));
+    }
+    Ok(record)
+}
+
 async fn fetch_client_record_once(input: &str) -> Result<WellKnownClientRecord, SdkError> {
     let mut url = reqwest::Url::parse(&record_origin(input)?)
         .map_err(|_| node_error("invalid discovery origin"))?;

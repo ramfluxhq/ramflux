@@ -10,7 +10,9 @@ pub(crate) mod probe;
 pub use probe::{GatewayProbe, probe_gateway_pre_account};
 mod profile;
 mod store;
-pub(crate) use discovery::{discovery_origin, fetch_builtin_key_rotation, fetch_client_record};
+pub(crate) use discovery::{
+    discovery_origin, fetch_builtin_key_rotation, fetch_client_record, fetch_node_client_record,
+};
 pub use profile::{NodeGateway, NodePinSource, NodeProfile, NodeRelay};
 pub(crate) use store::{NodeStore, PendingNode};
 pub(crate) const NODE_RETRY_AFTER_MS: u64 = 5_000;

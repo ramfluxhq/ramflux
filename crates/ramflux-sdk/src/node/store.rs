@@ -66,6 +66,31 @@ impl NodeStore {
         Ok(store)
     }
 
+    /// The discovery origin (port included) this data root stores for `node_id`.
+    ///
+    /// Read-only: it neither adds built-in profiles nor writes the store back.
+    /// `None` when the node is not stored or its profile carries no discovery URL.
+    ///
+    /// # Errors
+    /// An unreadable or malformed node store, or a stored URL that is not an HTTP(S) origin.
+    pub(crate) fn stored_discovery_origin(
+        root: &Path,
+        node_id: &str,
+    ) -> Result<Option<String>, SdkError> {
+        let bytes = match std::fs::read(root.join("nodes.json")) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let store: Self = serde_json::from_slice(&bytes)?;
+        store
+            .profiles
+            .get(node_id)
+            .filter(|profile| !profile.discovery_url.is_empty())
+            .map(NodeProfile::discovery_origin)
+            .transpose()
+    }
+
     pub(crate) fn save(&self, root: &Path) -> Result<(), SdkError> {
         std::fs::create_dir_all(root)?;
         let path = root.join("nodes.json");
