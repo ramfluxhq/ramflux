@@ -46,6 +46,11 @@ pub(in crate::bus) fn delivery_status(
             state,
         )?));
     }
+    // An unacknowledged relationship generation is pending work and goes before the periodic
+    // grants read: that read is due on every idle tick and would otherwise starve the report.
+    if let Some(prepared) = super::relationship::prepare(state, id)? {
+        return Ok(Some(prepared));
+    }
     if grants_refresh_due(state, id)? {
         return Ok(Some(prepare(
             &LocalBusFrame::request(
@@ -57,9 +62,6 @@ pub(in crate::bus) fn delivery_status(
             ),
             state,
         )?));
-    }
-    if let Some(prepared) = super::relationship::prepare(state, id)? {
-        return Ok(Some(prepared));
     }
     if account
         .client

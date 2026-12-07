@@ -541,7 +541,14 @@ impl AccountRuntime {
         self.publish_transient_updates();
         self.publish_cleared_updates();
         let transient = self.transient_deadline();
-        let username = self.username.deadline();
+        // Username delivery belongs to an open account. The node actor and a not yet unlocked
+        // actor have none, so they keep no timer; the first open turn starts delivery.
+        let username = if self.state.accounts.contains_key(&self.id) {
+            self.wake_username_for_relationship();
+            self.username.deadline()
+        } else {
+            None
+        };
         {
             let _work =
                 crate::client::call::signal_trace::Work::start("prepare_pairing_readers", None);

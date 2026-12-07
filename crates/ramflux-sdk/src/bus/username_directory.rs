@@ -149,6 +149,20 @@ pub(super) fn prepare(
 }
 
 impl Prepared {
+    /// Stable name of the prepared step for diagnostics; carries no account data.
+    pub(super) fn step(&self) -> &'static str {
+        match &self.purpose {
+            Purpose::Relationship { .. } => "relationship_report",
+            Purpose::Reply { .. } => "reply",
+            Purpose::Reach { set: true } => "reach_set",
+            Purpose::Reach { set: false } => "reach_get",
+            Purpose::Resolve { .. } => "resolve",
+            Purpose::Status { .. } => "status",
+            Purpose::Draft { .. } => "draft",
+            Purpose::Submit => "submit",
+        }
+    }
+
     pub(super) async fn exchange(
         &self,
         deadline: tokio::time::Instant,

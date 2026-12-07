@@ -43,6 +43,25 @@ pub(super) fn prepare(
     }))
 }
 
+/// The relationship generation the home has not acknowledged, when a centre pin can carry it.
+pub(in crate::bus) fn pending_generation(
+    state: &crate::prelude::LocalBusDaemonState,
+    id: &str,
+) -> Result<Option<u64>, SdkError> {
+    if !w::enabled() {
+        return Ok(None);
+    }
+    let db = crate::prelude::local_bus_account(state, id)?.client.account_db()?;
+    let generation = db.load_actor_state::<u64>(DIRTY)?.unwrap_or(1);
+    if db.load_actor_state::<u64>(ACK)? == Some(generation)
+        || (state.config.username_directory.is_none()
+            && db.load_actor_state::<w::NativeDirectoryPin>("reach/center")?.is_none())
+    {
+        return Ok(None);
+    }
+    Ok(Some(generation))
+}
+
 pub(super) fn apply(
     account: &LocalBusAccountState,
     result: crate::username_directory::UsernameNetworkReply,
@@ -55,9 +74,11 @@ pub(super) fn apply(
     merge(account, &decisions)?;
     store_revision(account, revision)?;
     let db = account.client.account_db()?;
-    if !conflict && db.load_actor_state::<u64>(DIRTY)?.unwrap_or(1) == generation {
+    let acknowledged = !conflict && db.load_actor_state::<u64>(DIRTY)?.unwrap_or(1) == generation;
+    if acknowledged {
         db.persist_actor_state(ACK, &generation)?;
     }
+    tracing::debug!(generation, revision, conflict, acknowledged, "relationship report applied");
     Ok(crate::prelude::local_bus_ok(
         serde_json::json!({"relationship_revision":revision,"conflict":conflict}),
     ))
