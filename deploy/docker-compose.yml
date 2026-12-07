@@ -251,6 +251,8 @@ services:
       - ./secrets/federation:/etc/ramflux/federation:ro
     ports:
       - "${RAMFLUX_RELAY_CLIENT_QUIC_PORT:-17447}:17447/udp"
+      # TCP-TLS fallback for clients without a UDP path; same port and variable as QUIC.
+      - "${RAMFLUX_RELAY_CLIENT_QUIC_PORT:-17447}:17447/tcp"
     healthcheck:
       test: ["CMD", "/usr/local/bin/ramflux-relay", "--health-check"]
       interval: 10s

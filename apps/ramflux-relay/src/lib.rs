@@ -262,6 +262,7 @@ mod client_quic;
 mod media;
 
 mod quic_service;
+mod tcp_service;
 
 mod trust_keyring;
 

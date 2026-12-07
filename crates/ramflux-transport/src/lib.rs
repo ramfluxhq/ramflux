@@ -39,7 +39,9 @@ mod quic_gateway;
 pub mod rawq_budget;
 #[cfg(test)]
 mod rawq_budget_tests;
+mod relay_carrier;
 mod relay_quic_pool;
+mod tcp_tls_server;
 mod test_node_endpoints;
 mod tls_config;
 mod types;
@@ -134,10 +136,12 @@ pub use quic_gateway::{
     relay_client_quic_health, write_gateway_session_json, write_quic_json_frame,
     write_quic_json_message,
 };
+pub use relay_carrier::{RelayCarrierHint, RelayCarrierHintSource};
 pub use relay_quic_pool::{
     RelayQuicBindFamily, RelayQuicCapacity, RelayQuicPool, RelayQuicPoolConfig, RelayQuicPoolKey,
     RelayQuicPoolMetricsSnapshot, RelayQuicRequestError, RelayQuicTimeouts,
 };
+pub use tcp_tls_server::{TcpTlsFrameHandshake, TcpTlsFrameIncoming, TcpTlsFrameListener};
 pub use tls_config::{
     mesh_server_config, quic_gateway_client_config, quic_gateway_server_config,
     quic_gateway_session_client_config, tcp_gateway_client_config, tcp_gateway_server_config,

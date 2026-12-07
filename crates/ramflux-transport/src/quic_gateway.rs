@@ -710,6 +710,18 @@ impl QuicGatewayBidiStream {
 }
 
 impl TcpTlsGatewayBidiStream {
+    /// Frame an accepted server-side TLS stream with the same reader and deadlines as a client.
+    pub(crate) fn from_server(
+        stream: tokio_rustls::server::TlsStream<TcpStream>,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            frame_reader: crate::gateway_frame_reader::GatewayFrameReader::default(),
+            stream: tokio_rustls::TlsStream::Server(stream),
+            timeout,
+        }
+    }
+
     /// Read-only progress for a deterministic partial-frame integration barrier.
     #[cfg(feature = "itest-fingerprint")]
     #[doc(hidden)]
