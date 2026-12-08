@@ -931,7 +931,7 @@ mod live_tests {
         RelayQuicRequestError, RelayQuicTimeouts,
     };
     use crate::quic_gateway::{read_quic_raw_frame, write_quic_raw_frame};
-    use crate::tls_config::ensure_ring_crypto_provider_installed;
+    use crate::tls_provider::ensure_tls_crypto_provider_installed;
     use crate::{GatewayQuicRequest, GatewayQuicResponse, RelayClientQuicConfig};
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     use std::io::Write as _;
@@ -1016,7 +1016,7 @@ mod live_tests {
         cert: &TestCert,
         behavior: EchoBehavior,
     ) -> Result<(SocketAddr, Arc<AtomicUsize>), Box<dyn std::error::Error>> {
-        ensure_ring_crypto_provider_installed();
+        ensure_tls_crypto_provider_installed();
         let server_config = quinn::ServerConfig::with_single_cert(
             vec![cert.cert_der.clone()],
             cert.key_der.clone_key(),
@@ -1400,7 +1400,7 @@ mod live_tests {
         cert: &TestCert,
         gate: Arc<ServerGate>,
     ) -> Result<SocketAddr, Box<dyn std::error::Error>> {
-        ensure_ring_crypto_provider_installed();
+        ensure_tls_crypto_provider_installed();
         let server_config = quinn::ServerConfig::with_single_cert(
             vec![cert.cert_der.clone()],
             cert.key_der.clone_key(),

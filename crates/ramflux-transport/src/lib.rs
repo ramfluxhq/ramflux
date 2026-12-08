@@ -44,6 +44,7 @@ mod relay_quic_pool;
 mod tcp_tls_server;
 mod test_node_endpoints;
 mod tls_config;
+mod tls_provider;
 mod types;
 
 pub use admitted_mesh_request::{
@@ -146,6 +147,10 @@ pub use tls_config::{
     mesh_server_config, quic_gateway_client_config, quic_gateway_server_config,
     quic_gateway_session_client_config, tcp_gateway_client_config, tcp_gateway_server_config,
 };
+pub use tls_provider::{
+    TLS_KX_LOG_TARGET, ensure_tls_crypto_provider_installed, tls_client_config_builder,
+    tls_crypto_provider, tls_server_config_builder,
+};
 pub use types::{
     AckFrame, AuthRequest, BackendKind, BackendProductionStatus, CursorFrame, DeliveryFrame,
     EnvelopeBatch, GatewayQuicRequest, GatewayQuicResponse, MeshHttpRequest, MeshTlsConfig,
@@ -170,12 +175,12 @@ const _: () =
 mod tests {
     use rustls::{ClientConfig, ServerConfig};
 
-    use crate::tls_config::ensure_ring_crypto_provider_installed;
+    use crate::tls_provider::ensure_tls_crypto_provider_installed;
     use crate::{BackendKind, BackendProductionStatus};
 
     #[test]
-    fn rustls_ring_provider_allows_mesh_config_builders() {
-        ensure_ring_crypto_provider_installed();
+    fn installed_tls_provider_allows_mesh_config_builders() {
+        ensure_tls_crypto_provider_installed();
         drop(ServerConfig::builder());
         drop(ClientConfig::builder());
     }

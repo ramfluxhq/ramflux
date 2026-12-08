@@ -70,7 +70,7 @@ impl Peer {
         close_first: bool,
         token_action: Option<Arc<TokenAction>>,
     ) -> TestResult<Self> {
-        ensure_ring_crypto_provider_installed();
+        ramflux_transport::ensure_tls_crypto_provider_installed();
         let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
         let ca_pem = cert.pem();

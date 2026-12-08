@@ -75,6 +75,7 @@ async fn directory(
 )> {
     let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
     let manifest = owner.manifest.clone();
+    ramflux_transport::ensure_tls_crypto_provider_installed();
     let tls = rustls::ServerConfig::builder().with_no_client_auth().with_single_cert(
         vec![certificate.cert.der().clone()],
         rustls::pki_types::PrivateKeyDer::Pkcs8(certificate.signing_key.serialize_der().into()),

@@ -37,7 +37,7 @@ impl Directory {
         root: &Path,
         manifests: Vec<crate::prekey::SdkDeviceManifestResponse>,
     ) -> Result<Self, SdkError> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let cert = rcgen::generate_simple_self_signed(vec!["directory.test".into()])
             .map_err(|e| invalid(&e.to_string()))?;
         let ca = root.join("directory.pem");

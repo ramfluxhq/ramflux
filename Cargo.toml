@@ -106,7 +106,7 @@ quinn = { version = "0.11.9", default-features = false, features = [
     "bloom",
     "log",
     "runtime-tokio",
-    "rustls-ring",
+    "rustls-aws-lc-rs",
 ] }
 rand = "0.10"
 rcgen = "0.14"
@@ -115,7 +115,7 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 rmcp = "0.14"
 rtc = "=0.21.1"
 rusqlite = { version = "0.42", default-features = false }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
 rustls-pemfile = "2.2"
 rustls-pki-types = "1.14"
 secrecy = "0.8"

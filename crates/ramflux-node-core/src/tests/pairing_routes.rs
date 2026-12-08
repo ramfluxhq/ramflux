@@ -233,7 +233,7 @@ fn rustls_server_config(
 ) -> TestResult<Arc<rustls::ServerConfig>> {
     let mut cert_pem = std::io::BufReader::new(std::fs::File::open(cert)?);
     let mut key_pem = std::io::BufReader::new(std::fs::File::open(key)?);
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let certs = rustls_pemfile::certs(&mut cert_pem).collect::<Result<Vec<_>, _>>()?;
     let key = rustls_pemfile::private_key(&mut key_pem)?.ok_or("missing key")?;
     Ok(Arc::new(

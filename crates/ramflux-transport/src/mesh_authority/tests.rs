@@ -12,7 +12,7 @@ use std::{
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 fn certificates(root: &Path) -> TestResult<(MeshTlsConfig, MeshTlsConfig)> {
-    crate::tls_config::ensure_ring_crypto_provider_installed();
+    crate::tls_provider::ensure_tls_crypto_provider_installed();
     let mut params = rcgen::CertificateParams::new(Vec::<String>::new())?;
     params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];

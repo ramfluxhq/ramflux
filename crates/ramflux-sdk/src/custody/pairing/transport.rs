@@ -520,6 +520,8 @@ impl HttpRelay {
     /// # Errors
     /// Rejects a malformed extra root CA or a client that cannot be built.
     pub fn from_config(config: &PairingConfig) -> Result<Self, SdkError> {
+        // reqwest reads the process-default rustls provider when the client is built.
+        ramflux_transport::ensure_tls_crypto_provider_installed();
         let mut builder = reqwest::Client::builder()
             .no_proxy()
             .https_only(true)
