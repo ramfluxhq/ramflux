@@ -54,10 +54,10 @@ pub use group::{
     key_package_signature_key,
 };
 pub use provider::{CryptoHandle, RfMlsProvider};
-pub use storage::kv::{MlsKv, MlsKvError, RowStats, Staged, WriteBatch, WriteOp};
-pub use storage::message_secrets_row_key;
 #[cfg(feature = "itest-mls-debug")]
 pub use storage::epoch_key_pairs_row;
+pub use storage::kv::{MlsKv, MlsKvError, RowStats, Staged, WriteBatch, WriteOp};
+pub use storage::message_secrets_row_key;
 
 use openmls::prelude::Ciphersuite;
 
