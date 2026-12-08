@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! SDK card session. The runtime renders; this module admits, signs and dispatches.
 //! Approval decisions stay on the SDK task APIs. Image bytes stay on the native callback.

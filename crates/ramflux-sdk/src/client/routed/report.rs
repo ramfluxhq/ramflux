@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Direct routed report commitment, collapse tag, and receiver C check (S10a P07b1).
 

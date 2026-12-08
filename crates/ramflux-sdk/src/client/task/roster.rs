@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Locally validated group epochs take precedence over same-root membership claims.
 use super::{carrier::Carrier, invalid, scoped};

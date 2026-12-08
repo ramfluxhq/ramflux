@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Generic restore floors: unsigned counters never move backwards and newer schemas never merge.
 use super::AccountDb;

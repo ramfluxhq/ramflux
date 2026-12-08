@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 //! Opt-in mesh QUIC listener for the relay authority (P25 N5b). A `MeshQuicServer` is
 //! bound only when [`AuthorityListenerConfig::bind_addr`] is set; the transport
 //! authenticates the peer with mTLS, and [`AuthorityListener`] admits only the router

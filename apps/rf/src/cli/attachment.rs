@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! `rf attachment import` streams one received file to a path. `rf attachment enable` pins the
 //! home relay's attachment authority for one account.

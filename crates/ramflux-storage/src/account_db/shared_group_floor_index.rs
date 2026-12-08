@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Indexed monotonic receiver fences, with lazy migration from the legacy actor-state blob.
 use super::shared_group_removals::{DeviceFloor, Floors};

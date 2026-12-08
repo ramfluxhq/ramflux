@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Explicit connection-local phrase recovery never enters replay journals or network prompts.
 use super::{custody_response, supervisor::Supervisor};

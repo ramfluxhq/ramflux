@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Win32 calls for owner-only files and directories: creation with an explicit security
 //! descriptor, access-list reset, file identity, moves, known folders, and long paths.

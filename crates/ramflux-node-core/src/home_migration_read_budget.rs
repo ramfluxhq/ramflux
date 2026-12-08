@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Authenticated read quotas are transient and bounded independently of custody registry allocation.
 use crate::{MigrationNode, NodeCoreError};

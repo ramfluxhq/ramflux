@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Root-free pairing HTTPS routes. Federation forwards to the node-owned store.
 use ramflux_node_core::pairing_relay::{

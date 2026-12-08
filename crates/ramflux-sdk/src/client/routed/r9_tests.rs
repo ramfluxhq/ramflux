@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Group data-plane key ownership and automatic restore/upgrade recovery regressions.
 use super::r5::{fresh, outgoing};

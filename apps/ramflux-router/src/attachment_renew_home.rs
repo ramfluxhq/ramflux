@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 //! Dormant B-router routes `/s9/attachments/renew/{challenge,forward}` (P25 N6b). The
 //! home router routes a renewal only by a pin-verified registration receipt: the
 //! candidate source is read from the receipt, the pin for that source comes from the

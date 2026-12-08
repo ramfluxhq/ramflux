@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! One shared OV-GROUP-OPENING verifier. Authority remains with the original signed wrapper.
 use crate::double_ratchet::DmHeader;

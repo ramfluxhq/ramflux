@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! PRX follow-up for the desktop daemon. The account writer does not call PRX.
 //! Limits are published after `agent.create` returns a plan anchor. Purge runs

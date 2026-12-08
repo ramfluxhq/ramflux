@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! The D7 capability check. The home node advertises `agent_custody_authorization_v1` in its
 //! signed client discovery record. Agent creation refuses with a typed unsupported error,

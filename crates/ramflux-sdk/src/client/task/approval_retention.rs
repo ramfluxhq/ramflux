@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Receiver-owned approval lifetimes, fair courier capacity, and compact replay/delivery receipts.
 use super::{

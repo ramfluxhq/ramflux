@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Provider-contract acceptance rows. Each test calls the production builder or ingress.
 use super::provider_outcome::{

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Negotiated client frames. A frame can only be built through a validating constructor: the
 //! wire enum and the field holding it are private to this module, so no other module can

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Receiver-owned removal floors survive snapshot pruning and creator branch switches.
 use super::AccountDb;

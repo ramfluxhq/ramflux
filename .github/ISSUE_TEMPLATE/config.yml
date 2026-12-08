@@ -4,5 +4,5 @@ contact_links:
     url: https://github.com/ramfluxhq/ramflux/security/advisories/new
     about: Report security issues privately through GitHub Security Advisories.
   - name: Security email
-    url: mailto:security@spanbrain.org
-    about: Email coordinated disclosure reports to Span Brain.
+    url: mailto:info@sylvode.org
+    about: Email coordinated disclosure reports to Sylvode LLC.

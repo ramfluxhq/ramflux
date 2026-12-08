@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Incremental response accounting: each candidate row is encoded once before insertion.
 use super::{LocalBusFrame, SdkError, Value, body, local_bus_response};

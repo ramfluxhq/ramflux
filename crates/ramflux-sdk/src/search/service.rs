@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Scoped search execution, authoritative hydration and volatile reply ownership.
 use super::{admission::Admission, cursor::Cursors, hydration};

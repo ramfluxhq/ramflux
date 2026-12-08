@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Root-qualified group control replay; historical name-only rows never grant a new identity.
 use crate::{StorageError, database::Connection};

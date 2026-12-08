@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Shared cancellation is atomic and never waits behind the SQLite worker queue.
 use super::{MAX_VM_STEPS, SearchError, SearchResult, VM_CALLBACK_STEPS};

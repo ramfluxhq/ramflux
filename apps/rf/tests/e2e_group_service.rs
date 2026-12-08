@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Three real accounts see one group rename as the same service row between two messages.
 #![cfg(all(unix, feature = "itest-memory-vault"))]

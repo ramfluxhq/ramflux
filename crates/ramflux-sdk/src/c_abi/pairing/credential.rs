@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Host callbacks own no SDK secret buffer; replacement/close drains their outstanding uses.
 use crate::{

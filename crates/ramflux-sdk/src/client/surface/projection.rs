@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Signature/author guards, atomic state transitions and durable single-use decisions.
 use super::{Carrier, Outcome, Payload, invalid, key};

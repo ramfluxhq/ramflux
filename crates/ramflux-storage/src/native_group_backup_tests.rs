@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Native data-only group restore preserves verified snapshots without certifying a local actor.
 use super::{create, person, test_db};

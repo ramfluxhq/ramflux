@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Isolated occupancy, D4 priority, expiry and retirement rows for the transient FIFO.
 use super::{EMPTY, Next, PushQueue, TRANSIENT_BYTE_CAP, TRANSIENT_FRAME_CAP, TransientAdmission};

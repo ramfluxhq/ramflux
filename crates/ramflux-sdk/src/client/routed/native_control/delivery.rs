@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Explicit peer-control sends; builders never submit or accept a guardian invitation.
 use super::{authority, content};

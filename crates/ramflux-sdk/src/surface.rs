@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Typed egress builders with durable-retry-friendly, unpredictable logical message identifiers.
 use crate::SdkError;

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Root-owned public profile, independently signed and bound into complete device-set v2.
 use crate::identity_name::normalize_profile_display_name;

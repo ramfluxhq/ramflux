@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Owner reserve, bind, upload, commit and pending-retire transcripts.
 //! Reader [`super::AttachmentOperation`] does not accept these kinds.

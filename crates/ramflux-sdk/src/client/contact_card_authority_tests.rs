@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! CARD-HEAD-PIN-01: a native contact card is an account introduction bound to the account, the
 //! master certificate and a signed issuance-epoch floor. Real custody records, real signers and

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Local bus methods for live agent progress and a single-tap run approval.
 //! The host publishes. The owner's client decides. The first stored decision wins.

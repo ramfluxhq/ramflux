@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Real generated own copies for the W1 receive tests: native source, peer and sibling
 //! accounts; the entry is sealed by the sibling exactly as production seals it.

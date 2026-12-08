@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Read one committed account snapshot without starting a supervisor.
 use super::super::{CAbiError, RamfluxBuffer, RamfluxErrorCode};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Accept ownership and bounded handshake work are separate so a slow peer cannot serialize ingress.
 use super::{CompioMeshQuicConnection, CompioMeshQuicServer};

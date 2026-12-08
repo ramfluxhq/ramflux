@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Independent ACK progress and bounded retry parking for prepared sibling targets.
 use serde::{Deserialize, Serialize};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! §7.1 receive-entrypoint classification. Fixture-only sites are allow-listed;
 //! every other production match must be a named live writer P25 migrates.

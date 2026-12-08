@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Draft lifecycle: a sent draft is cleared on every own device by an explicit clear.
 use super::{RamfluxClient, SdkError, g};

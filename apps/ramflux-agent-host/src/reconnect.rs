@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Bound retry traffic across socket reconnects, including validated authentication races.
 //! An owner decision is posted during the backoff, before the agent socket is up again.

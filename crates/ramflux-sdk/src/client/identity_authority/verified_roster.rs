@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! P04-verified custody roster. Layer declarations exist only after `verify_native_authority`.
 use super::invalid;

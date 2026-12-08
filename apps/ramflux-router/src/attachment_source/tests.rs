@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 #![allow(clippy::unwrap_used, clippy::panic)]
 use super::*;
 use ramflux_protocol::large_attachment::{ForwardAttestation, QualifiedOwner};

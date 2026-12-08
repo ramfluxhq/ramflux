@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Consent, held-message erasure and authority floors remain monotonic through restore merge.
 use super::{AccountDb, backup_database::BackupDatabase};

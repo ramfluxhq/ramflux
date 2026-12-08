@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! A malicious source changes its own signed manifest before the real epoch seals it.
 use super::{PairingActor, Phase, SdkError, SourceManifest, wrong};

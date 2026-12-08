@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! F1: two born-v3 accounts, contact cards, DM A→B, exact text, ACK visible to A.
 #![cfg(all(any(unix, windows), feature = "itest-memory-vault"))]

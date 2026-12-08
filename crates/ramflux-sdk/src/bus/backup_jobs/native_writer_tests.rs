@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Native restore retains public-evidence checks while refusing real writer faults.
 use super::{AccountDbKey, BackupJobs, DataIdentity, Identity, Metadata, RamfluxClient};

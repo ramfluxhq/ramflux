@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Native application history uses typed Surface/Task payloads in the existing own courier.
 use crate::client::own_device_copy::{OwnMessageInput, OwnPayloadKind};

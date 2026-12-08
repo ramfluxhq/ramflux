@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Poll the bounded inbox and provider work without per-conversation pacing.
 use crate::{AgentBus, AgentHost, EngineProvider, Error, OutputRefusal, Result};

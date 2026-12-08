@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Authenticated device references at the registry's wire and persistence boundaries.
 use crate::{IdentityRegistry, mvp1_registry::IdentityDeviceRecord};

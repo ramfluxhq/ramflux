@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Original-source-only Rebind drafts and independently observed durable head bindings.
 use super::{FullLocalAction, FullLocalIoPort, FullLocalIoScope, FullLocalResult, SdkError, wrong};

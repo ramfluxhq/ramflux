@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Durable bounded reordering buffer for authenticated future surface events.
 use super::{Carrier, SurfaceSender, invalid, key};

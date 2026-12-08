@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 //! Source-authoritative replay restrictions. SDK backups never import this server state.
 #[cfg(test)]
 mod capacity_tests;

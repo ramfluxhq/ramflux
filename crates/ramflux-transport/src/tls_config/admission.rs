@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Explicit candidate server policy; the production constructors are unchanged.
 use super::{MeshRootPemProvider, mesh_server_config_with_dynamic_pem_roots};

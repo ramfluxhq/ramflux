@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Explicit prefix quotas and the backwards-compatible unset fair-share policy.
 use crate::NodeCoreError;

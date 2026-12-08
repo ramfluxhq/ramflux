@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! One bounded account worker. Decoder attempts and projection share the writer commit.
 use crate::client::identity_authority::HeadUse;

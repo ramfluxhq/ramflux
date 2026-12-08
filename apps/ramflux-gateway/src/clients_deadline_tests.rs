@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! The router POST fallback honours the caller's absolute deadline and keeps admission until
 //! its blocking worker has actually exited.

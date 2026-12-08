@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Generated Typing requests take no durable operation receipt or response capture path.
 use crate::EphemeralSendOutcome;

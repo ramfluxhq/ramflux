@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Reclaim only interrupted, unkeyed source-copy names while the exact stage lock is held.
 use super::{Connection, StorageError, wrong};

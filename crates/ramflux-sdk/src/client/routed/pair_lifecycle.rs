@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Pair erasure and retry eligibility driven by verified device and relationship lifecycle.
 use super::{RamfluxClient, SdkError, now_unix_timestamp};

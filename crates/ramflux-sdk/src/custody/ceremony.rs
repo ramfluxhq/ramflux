@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! One-use, expiring phrase display and backup confirmation; no durable secret state.
 use super::{BornAccount, PrimaryVault, account_exists, invalid, random, valid_id};

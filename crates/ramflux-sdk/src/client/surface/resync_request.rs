@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Peer resync requests use authenticated controls; the original author device answers once per window.
 use super::{Carrier, invalid, key};

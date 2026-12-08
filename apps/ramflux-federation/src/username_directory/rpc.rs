@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Fresh pinned TLS exchanges. Resolve once, validate those addresses, then dial those exact IPs.
 use super::{Result, directory, dns, error, refuse, tls, wire};

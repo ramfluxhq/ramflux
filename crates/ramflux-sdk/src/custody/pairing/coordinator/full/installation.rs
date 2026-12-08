@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Existing B retains its ordinary writer through copy/G1, then hands back only completed G3.
 use super::{PairingActor, SdkError};

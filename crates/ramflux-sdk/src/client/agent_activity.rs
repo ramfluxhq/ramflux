@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Owner-visible agent progress and run approvals.
 //! A row is an actor-state record plus one journal event. The same source key is inserted once.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Routes one sealed own-device envelope through the real `RouterCore` and `RouterRedbStore`, so a
 //! test can deliver it to a receiver as the node would (shared by the task-courier and agent tests).

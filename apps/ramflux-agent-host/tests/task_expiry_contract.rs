@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Signed task authority does not allow an agent to resolve a human intervention.
 use ed25519_dalek::{Signer, SigningKey};

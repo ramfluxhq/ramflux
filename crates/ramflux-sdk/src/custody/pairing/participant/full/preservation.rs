@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Original A primary signs only the same live actor's exact data-bound preservation.
 use super::{LocalPairingParticipant, custody, wrong};

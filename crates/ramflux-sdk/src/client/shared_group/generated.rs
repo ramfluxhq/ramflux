@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Fixed native group adapters; a generated arm selects one concrete native type.
 use super::{GroupControlBody, GroupControlPacket, TransferBody, TransferControl, invalid};

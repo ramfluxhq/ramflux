@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Native attachment calls. The requester is taken only from the authenticated session and
 //! forwarded to the home relay over the gateway-only mesh surface. A client never names it.

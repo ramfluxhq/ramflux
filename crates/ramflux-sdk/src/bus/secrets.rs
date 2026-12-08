@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Erases owned request values immediately after encoding, including seeds encoded as arrays.
 use serde_json::Value;

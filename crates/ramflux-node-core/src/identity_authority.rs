@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Root-authorized registry transitions and exact key-chain validation; no SDK policy here.
 use crate::mvp1_registry::IdentityDeviceRecord;

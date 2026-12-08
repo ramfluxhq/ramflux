@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! The minimal RTP header (RFC 3550 §5.1) CALL-01 §4 uses: version 2, no
 //! padding, no extension, no CSRC; the marker, payload type, sequence

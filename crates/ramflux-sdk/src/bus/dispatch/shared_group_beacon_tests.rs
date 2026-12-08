@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! A small authenticated hint refreshes implicit siblings at the unchanged signed group epoch.
 use super::*;

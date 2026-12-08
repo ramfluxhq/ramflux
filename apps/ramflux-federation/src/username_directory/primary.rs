@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Private primary process: reconciles/fsyncs, then acknowledges exact heads to the witness.
 use super::{Result, directory, error, flag, ipc, primary_peer::Peer, refuse, wire};

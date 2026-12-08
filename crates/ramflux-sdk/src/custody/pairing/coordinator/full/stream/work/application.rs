@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Original recipient applies one retained input before signing its durable receipt.
 use super::{FullStreamWork, SdkError, SourceManifest, hash};

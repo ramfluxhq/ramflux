@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Roll back a stranger's speculative decrypt before resolving delayed public evidence.
 use super::{GatewayInboxEntry, RamfluxClient, Routing, SdkError};

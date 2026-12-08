@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Pure receive checks for an agent creation custody packet (contract §7.3, decision D8). They
 //! take the authenticated sender and this device as plain fields, so the same rules run in the

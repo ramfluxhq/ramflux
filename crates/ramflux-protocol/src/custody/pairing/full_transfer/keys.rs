@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Compiled owners choose key columns; this codec supplies only the frozen OVP-10 grammar.
 //! A contribution reference is stored separately and is never confused with native authorship.

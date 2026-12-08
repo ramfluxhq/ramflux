@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Process-wide worker scheduler for import bodies. Four workers, a queue of 64 for the
 //! process and 16 per account, and at most two large bodies at a time so small ones still

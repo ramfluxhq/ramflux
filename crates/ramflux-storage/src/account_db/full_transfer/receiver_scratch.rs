@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Transient receiver workspace ownership. Retained stage/publication files are untouched.
 use crate::StorageError;

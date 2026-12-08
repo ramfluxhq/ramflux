@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Original-B actual pinned read cut stays frozen across ordinary writes and data-only retries.
 use super::*;

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Review r1 M3 and M7 on the import side, and the group-of-three, lost-export-reply and
 //! missing-entry requirements, against the real ledger, backend and key slots.

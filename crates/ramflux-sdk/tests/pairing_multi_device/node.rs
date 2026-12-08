@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Real node custody service with serialized direct frames; no HTTP/Fedwire claim.
 use super::{ResultOf, vault::Vault};

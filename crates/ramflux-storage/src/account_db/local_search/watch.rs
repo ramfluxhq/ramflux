@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Commit-before-reply invalidation. Callbacks must never re-enter a database worker.
 use super::{SearchError, SearchResult};

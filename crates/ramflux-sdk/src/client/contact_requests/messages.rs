@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Authenticated message requests remain private until explicit consent; no live ratchets are retained.
 use crate::client::identity_authority::HeadUse;

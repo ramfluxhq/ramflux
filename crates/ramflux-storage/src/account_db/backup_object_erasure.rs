@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Merge portable fences before any incoming object, private reference or archive copy.
 use super::backup_database::BackupDatabase;

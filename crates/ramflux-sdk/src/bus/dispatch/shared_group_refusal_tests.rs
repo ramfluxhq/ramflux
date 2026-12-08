@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 #![allow(clippy::too_many_lines)]
 //! `sender_refusal_policy_group_sync`: typed gateway refusals on the two durable group-sync

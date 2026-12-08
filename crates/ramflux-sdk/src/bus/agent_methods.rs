@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Connection-level entry of the agent methods (AGENT-IDENTITY-01 C3 and E4). Like `account.create.*`,
 //! these frames never enter the method table: the connection layer decodes the `ProtoJSON` body, the

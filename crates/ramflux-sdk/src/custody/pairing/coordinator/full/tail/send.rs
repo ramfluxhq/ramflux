@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Original A's one saved tail, bounded credit and original B's semantic acknowledgement.
 use super::{DataPacket, Phase, SdkError, TailJob, hash, wrong};

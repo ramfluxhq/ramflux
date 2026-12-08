@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Outgoing own-root history producer: durable transfer rows and exact-byte page chains.
 //! A page carries only first-hand retained evidence; nothing is re-signed or fabricated.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Parked Edits whose target arrived through a restore or copy merge apply on the next pass.
 use crate::{RamfluxClient, SdkError};

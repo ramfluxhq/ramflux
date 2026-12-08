@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Full-profile SAS bootstrap: local grant validation precedes the real branch signer.
 use super::{PairingNative, transport::wire};

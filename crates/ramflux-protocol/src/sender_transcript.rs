@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! One checked v2 sender transcript for live ciphertext and ciphertext-free origin evidence.
 use crate::{ProtocolError, canonical_json_bytes, decode_base64url, domain, encode_base64url};

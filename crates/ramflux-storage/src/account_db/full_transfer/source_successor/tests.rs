@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Source work lifetime and exact local cut replay; no SAS/native admission shortcut claim.
 use super::*;

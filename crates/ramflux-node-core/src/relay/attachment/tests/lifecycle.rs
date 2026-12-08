@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 //! ATTACH-LARGE-01 §4 integration: a real ledger and `LocalAttachmentBackend` share one
 //! redb file. Terminal object ids are never reused and the terminal budget stays charged.
 #![allow(clippy::unwrap_used, clippy::too_many_lines)]

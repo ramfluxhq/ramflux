@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! OVP-01: four v3-only encrypted bootstrap controls, never accepted by the v2 decoder.
 use super::super::{

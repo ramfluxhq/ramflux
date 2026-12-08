@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Same-node mTLS handoff to the federation's ordinary outbound envelope flow.
 use ramflux_node_core::{FederatedEnvelopeForwardResponse, HomeSubmitForward, NodeCoreError};

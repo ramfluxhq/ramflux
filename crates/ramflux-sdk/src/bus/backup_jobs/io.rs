@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Cooperative cancellation, space checks and failure-safe partial-file ownership.
 use crate::backup::{BackupFailure, BackupFailureCode};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Durable migration metadata. Debug and progress never disclose admission evidence.
 use ramflux_protocol::{custody::DeviceRef, home_migration as wire};

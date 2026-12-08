@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Task links to existing surface decisions without issuing executable surface actions.
 use super::{Carrier, Payload, invalid, key};

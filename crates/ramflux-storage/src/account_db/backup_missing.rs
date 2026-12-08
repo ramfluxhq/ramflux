@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Paged unavailable-reference diagnostics and the authenticated source-omission manifest.
 use super::{AccountDb, backup_database::BackupDatabase};

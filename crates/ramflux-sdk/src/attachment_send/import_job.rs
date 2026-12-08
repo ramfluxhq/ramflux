@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Select one entry, check it against the reference, and stream the plaintext out. Nothing
 //! reaches the staging file unless its segment digest matches the manifest, and nothing is

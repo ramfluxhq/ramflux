@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Shared SDK search values and fixed resource ceilings. Payloads redact Debug and erase on drop.
 use serde::{Deserialize, Serialize};

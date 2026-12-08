@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! MEDIA-LAYER-DECL-01 against the real account runtime: the real `apply_connection_work` arm
 //! serves every courier checkpoint, so the generation fence, writer ordering and cancellation are

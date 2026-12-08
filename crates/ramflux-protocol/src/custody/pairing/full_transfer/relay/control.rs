@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Addendum A1: one bounded, role-authenticated Auth-HPKE confirmation per epoch.
 use super::super::{PROFILE, PairingWire, Result, SecretBase64, WireError, b32, require};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Activated Deliver/Resync intake: durable W0, then RAM reorder, then contiguous `ApplyPage`.
 

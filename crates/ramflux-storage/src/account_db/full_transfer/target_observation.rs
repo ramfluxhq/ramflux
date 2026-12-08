@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Optimistic target-copy observation, never a generation lease or native approval.
 use super::super::backup::FullTransferCut;

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Preserve unattributed historical retry buckets without granting live root authority.
 use crate::{StorageError, database::Connection};

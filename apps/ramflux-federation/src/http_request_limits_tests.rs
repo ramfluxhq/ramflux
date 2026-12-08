@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Anonymous request framing and slow-client bounds on the real public worker path.
 use crate::public_http::{FederationPublicHttpContext, handle_public_connection_with_limits};

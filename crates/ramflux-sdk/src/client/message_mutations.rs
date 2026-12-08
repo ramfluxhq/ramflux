@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Edit/Delete/Reaction authorization and active layer admission.
 //! This module neither sends a carrier nor admits a stored event.

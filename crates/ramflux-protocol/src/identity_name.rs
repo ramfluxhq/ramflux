@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Bounded public-name normalization and warning-only UTS #39 analysis.
 use unicode_general_category::{GeneralCategory as C, get_general_category};

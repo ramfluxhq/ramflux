@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Local-bus listener and client over a Windows named pipe. Same seam as the Unix listener:
 //! the frame codec and its limits are the callers', only the byte stream and the peer check

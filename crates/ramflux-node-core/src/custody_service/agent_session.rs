@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Close an agent's custody leases and router sessions when its host fence fails.
 //! The router session is marked closed so the gateway drops that live channel, and

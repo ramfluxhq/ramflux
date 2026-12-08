@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Archive boundaries, fresh generation installation and bounded foreign authority.
 use super::tests::{assert_deleted, seed_deleted};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Real async ingress attaches retries across allocation and durable-index windows.
 #![allow(clippy::expect_used, reason = "cancellation assertions")]

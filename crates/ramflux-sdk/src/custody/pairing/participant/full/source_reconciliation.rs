@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Source-only native reconciliation can retire a published primary without reviving DATA.
 use super::{LocalPairingParticipant, custody, wrong};

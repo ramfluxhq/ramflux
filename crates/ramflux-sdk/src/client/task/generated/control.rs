@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Candidate control authentication without importing manifests or committing decisions.
 use super::{carrier, g, invalid, typed_transcript};

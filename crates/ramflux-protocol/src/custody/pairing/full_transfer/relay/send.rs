@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! One retained HTTP-body allocation. The node borrows ciphertext rather than decoding/copying it.
 use super::{EncryptedPacket, PairingWire, Result, U64, WireError, b32, budget, require};

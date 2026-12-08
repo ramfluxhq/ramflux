@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Candidate certificates use the approved typed executor signing transcript.
 use super::super::certificate::{Certificate, Phase};

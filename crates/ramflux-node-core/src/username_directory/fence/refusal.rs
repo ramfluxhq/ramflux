@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Anonymous contexts can emit only their fixed non-name refusal through the ordinary fence.
 use super::{CALL_MILLIS, Call, ServingFence, ServingState, random_id};

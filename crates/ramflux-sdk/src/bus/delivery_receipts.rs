@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Account-owned bounded receipt courier; retries reuse the committed ciphertext.
 use crate::client::delivery_receipts::{PREFIX, Work};

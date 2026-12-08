@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Restore signed observation restrictions before generic actor arbitration; no live intent import.
 use super::backup_database::BackupDatabase;

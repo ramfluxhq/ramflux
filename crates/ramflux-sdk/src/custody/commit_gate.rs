@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Linearize durable setup against disconnect, shutdown and the ceremony deadline.
 use crate::SdkError;

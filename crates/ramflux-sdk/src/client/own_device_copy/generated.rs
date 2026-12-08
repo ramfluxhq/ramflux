@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Pair-sealed `CONTROL_OWN_MESSAGE_COPY` envelopes, one per sibling (S10a P07b2 / audit M2).
 

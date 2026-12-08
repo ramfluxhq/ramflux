@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Independent immutable snapshot keys stay solely in encrypted device-local metadata.
 use super::source_owner::SourceContext;

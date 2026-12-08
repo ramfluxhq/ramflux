@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Group authorization adversaries over generated wrappers and authenticated native pairs.
 use crate::client::native_test_support::{Fixture, TestResult, directory::Directory, watchdog};

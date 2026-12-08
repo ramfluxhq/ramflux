@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Cutover covers acknowledged WAL submissions and excludes subsequent old-home writes.
 use super::*;

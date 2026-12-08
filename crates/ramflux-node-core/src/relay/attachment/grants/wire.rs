@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 //! Wire envelopes of the attachment renewal route, shared by the home gateway, the home
 //! router and the source relay so the three never drift. JSON carries byte arrays only;
 //! signed native bytes are never reserialized.

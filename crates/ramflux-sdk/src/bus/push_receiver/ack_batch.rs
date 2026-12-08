@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! WA executor (S6b P21), driven by the actor ACK flush of the anchored receive
 //! loop. One sorted positive max-64 batch

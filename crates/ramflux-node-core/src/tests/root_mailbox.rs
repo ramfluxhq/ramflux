@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Independent root-qualified senders retain distinct mailbox deliveries across restart.
 use super::federation::root_bound_forward;

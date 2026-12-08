@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! DORMANT WS adapter for below-C local redrive (S6b P06). No production caller reaches it:
 //! the live `Writer::apply` path is unchanged. P20 (the actor contract) supplies the

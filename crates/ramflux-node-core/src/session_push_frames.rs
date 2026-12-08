@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Negotiated session frames, separate from the legacy public literal types.
 use serde::{Deserialize, Serialize};

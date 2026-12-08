@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Resource ownership only. A budget permit is never a lease, branch proof or role token.
 use super::PairingRelayError;

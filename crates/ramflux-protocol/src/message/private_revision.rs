@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Erased revision entropy is private body material, never renderer state.
 use super::{Content, MessageUpdate, content, message_update};

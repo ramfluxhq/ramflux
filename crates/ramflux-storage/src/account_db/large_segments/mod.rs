@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Dormant segment-file persistence with local retirement and restore fences.
 //! Call from bounded I/O workers, never the account actor. Endpoint activation

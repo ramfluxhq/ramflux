@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Allocation inventory and certificate schema, not certificates for upstream runtimes.
 //! Every entry needs per-runtime, per-platform evidence before candidate construction.

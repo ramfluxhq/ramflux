@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Candidate CLI/C ABI/`UniFFI`/WASM adapters for generated request/update types (S10a P23).
 //! Field names come from the descriptor. This module does not send or persist.

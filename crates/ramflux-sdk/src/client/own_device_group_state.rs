@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Native signed group-state admission from authenticated same-root controls.
 use crate::own_device_sync::SdkOwnDeviceGroupSnapshot;

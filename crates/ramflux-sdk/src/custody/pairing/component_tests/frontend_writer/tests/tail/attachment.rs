@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Live local ciphertext pauses data completion and stays present; no upload or absence is invented.
 //! Portable object owners remain separately closed until their typed codecs are implemented.

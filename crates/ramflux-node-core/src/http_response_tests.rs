@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Socket-level bounds for HTTP response delivery and rejection cleanup.
 use crate::{finish_http_response, write_http_response_with_deadline};

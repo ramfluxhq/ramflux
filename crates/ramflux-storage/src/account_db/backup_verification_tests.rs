@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Incoming archives cannot populate private verification-import bookkeeping.
 use super::{AccountDb, backup_database::BackupDatabase};

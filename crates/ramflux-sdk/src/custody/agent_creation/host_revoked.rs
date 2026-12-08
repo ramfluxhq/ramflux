@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Durable note that this device learned its own branch is revoked.
 //! The file is absent until that proof is stored. It is not a field of the

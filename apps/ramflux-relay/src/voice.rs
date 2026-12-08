@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Production opaque UDP data plane and gateway-only mTLS allocation leases.
 use ramflux_node_core::{NodeServiceConfig, VoiceRelayState, VoiceRoute};

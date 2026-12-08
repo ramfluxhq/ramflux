@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 //! Server backup classification: NONCES and META.clock are authority restrictions.
 //! EXPIRY, PRINCIPALS and META.rows/bytes/blocked are derived and rebuilt on normal open.
 //! SDK backups import none of these tables; server rollback needs a fresh,

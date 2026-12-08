@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Durable mailbox row keys use node-assigned delivery coordinates, never sender-chosen IDs.
 use crate::{NodeCoreError, ROUTER_INBOX_ENTRY_TABLE};

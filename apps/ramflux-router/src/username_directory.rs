@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Existing native custody sessions dispatch username work to the local authenticated home.
 use ramflux_node_core::{HomeMigrationService, NodeCoreError, username_directory as directory};

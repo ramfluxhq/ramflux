@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Forwards one owner decision to PRX, then publishes the receipt.
 //! A `prx` event is not posted again. `409` does not overwrite the winner.

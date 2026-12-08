@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! One owner-signed grant per target, then one HPKE wrap. The manifest capability stays empty.
 //! Every step is durable and idempotent: the grant ids and signed bytes are written before the

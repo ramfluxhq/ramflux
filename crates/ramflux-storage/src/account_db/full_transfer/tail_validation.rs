@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Complete tail root/codec admission off-loan, before any selected-B mutation or receipt.
 use super::receiver_read::{OwnedReceiverInput, ReceiverInput};

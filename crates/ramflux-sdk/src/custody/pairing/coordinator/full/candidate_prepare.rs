@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! B's attended candidate is prepared off-loan, then committed through its actual frontend.
 use super::{PairingActor, SdkError};

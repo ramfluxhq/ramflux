@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Pre-import deletion fences survive writes, encrypted snapshots and stale restores.
 use super::{AccountDb, backup_database::BackupDatabase};

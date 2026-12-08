@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Root-owned completion of blocking work, including a caller dropped before its reply.
 use super::FullRuntimeCancel;

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Local-bus listener. The Unix implementation binds a pathname socket and sets mode 0o600.
 //! Peer credentials and endpoint identity stay inside this module.

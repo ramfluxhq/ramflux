@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Argument parsing and body shaping of `rf agent` (AGENT-IDENTITY-01 E5). The bus is not opened.
 use super::request_of;

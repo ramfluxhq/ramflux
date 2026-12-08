@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Ordinary standalone SDK drivers wait without borrowing a database or polling sleeps.
 use super::PairingActor;

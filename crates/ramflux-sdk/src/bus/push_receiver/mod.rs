@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Session-push receive executor. `connection_manager::background_children` runs it
 //! (anchored catch-up plus intake) for every session that advertises session push.

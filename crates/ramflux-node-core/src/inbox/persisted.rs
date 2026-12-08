@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Persisted inboxes require the server deadline of every pending delivery.
 use super::{BTreeMap, CursorAckState, Deserialize, InboxEntry, OpaqueDeviceInbox, pending_rows};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Atomic highest-record persistence, root-authorized rotation and peer retirement.
 use super::{invalid, record_key, verify_manifest};

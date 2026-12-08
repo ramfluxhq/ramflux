@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Version 2: bounded asynchronous requests through the process supervisor.
 //! See docs/design/c-abi-v2.md for ownership, cancellation and wire contracts.

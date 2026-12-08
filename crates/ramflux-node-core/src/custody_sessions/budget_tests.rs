@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Each lease saturation reports exactly the exhausted budget and keeps its typed category.
 use super::tests::{intent, issue};

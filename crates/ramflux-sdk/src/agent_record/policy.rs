@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Closed validation of the agent persona and access policy (AGENT-IDENTITY-01 D11). Refusals use
 //! the typed tokens of `SdkError::AgentCreationRefused`; no text of the user is echoed.

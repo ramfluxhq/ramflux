@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Resolve placeholder identity on unfiltered inputs before exclusion or wire arbitration.
 use super::super::object_retention::selector_admission::{

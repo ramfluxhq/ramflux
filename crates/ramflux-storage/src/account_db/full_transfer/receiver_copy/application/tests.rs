@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Real encrypted private application precedes any signed receiver DV or verified bit.
 use super::super::super::receiver_projection::tests::{db, input, seed};

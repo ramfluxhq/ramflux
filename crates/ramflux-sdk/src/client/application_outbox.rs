@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Durable application projection joined to the active W1 receive transaction.
 //! The projected flag and outbox row commit together before RAM publication and ACK.

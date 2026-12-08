@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Full authenticated group state, local actor certificates and root-qualified projections.
 use crate::client::identity_authority::HeadUse;

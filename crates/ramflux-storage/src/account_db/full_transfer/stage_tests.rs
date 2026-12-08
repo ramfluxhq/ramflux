@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 use ramflux_crypto::custody::pairing::{FullResumeRecord, PairingRole};
 use ramflux_protocol::{

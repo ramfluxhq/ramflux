@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Read-only ephemeral route authority (C1). No store write, no foreign-head apply.
 //! Volatile replay set (D3) lives on `RouterCore` outside snapshot/save.

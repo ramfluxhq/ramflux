@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! `ProtoJSON` bodies of the agent creation bus methods (AGENT-IDENTITY-01 C3, contract 2). They
 //! decode through the generated serde implementations and refuse unknown or reserved fields.

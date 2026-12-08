@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Original reverse cut/bytes/input-validation/actual-merge requests; no approval or native authority.
 use super::{FullLocalIoScope, FullTransferStage, PairingRole, SdkError, Zeroizing, wrong};

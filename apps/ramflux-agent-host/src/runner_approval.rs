@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Human-authenticated Ramflux task bridge for remote PRX approval decisions.
 use crate::checkpoint::{ApprovalBridge, ApprovalPhase};

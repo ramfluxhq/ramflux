@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Small authenticated controls share pair delivery without impersonating group snapshots.
 use crate::client::identity_authority::HeadUse;

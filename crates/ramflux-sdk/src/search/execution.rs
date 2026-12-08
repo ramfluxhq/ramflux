@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Candidate keyset traversal, full-query source verification and page byte accounting.
 use super::{Admission, LocalSearch, SearchCompletion, hydration};

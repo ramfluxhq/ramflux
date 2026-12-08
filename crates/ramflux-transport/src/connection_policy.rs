@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Client connection policy shared by every native host: which gateway carriers are dialed,
 //! in which order, with which start offsets, and what is remembered per network.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Overlapping, delayed, evicted and offline device-pair session regressions.
 use super::r5::{fresh, native_outgoing as outgoing, seal, settle};

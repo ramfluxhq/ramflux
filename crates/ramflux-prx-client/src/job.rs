@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! `GET /api/jobs/{job_id}`: the status of a turn admitted by `post_turn` (`run_id` is set for
 //! an rf-shaped turn). A job is kept in memory for one hour after it ends, so a missing job is

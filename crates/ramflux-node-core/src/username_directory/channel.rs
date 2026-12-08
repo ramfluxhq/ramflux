@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Channel identity proves node-key possession on this TLS session; it is not a serving permit.
 use super::{CheckpointError, Result, canonical, config::validate_node, fixed, require};

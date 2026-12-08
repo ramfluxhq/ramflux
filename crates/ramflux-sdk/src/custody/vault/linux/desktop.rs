@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Daemon device-secret store. Items live in the session default Secret Service collection.
 //! No file is written. The collection is never created or unlocked. Prompt timeout is zero.

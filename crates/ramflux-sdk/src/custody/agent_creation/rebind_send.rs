@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Stage D R1 (contract 7.5): once the desktop's own human authority names a new primary, the
 //! desktop freezes the rebind plan for that primary and hands its bytes to the custody transport.

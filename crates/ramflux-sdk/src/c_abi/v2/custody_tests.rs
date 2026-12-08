@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Tests use host callbacks through the public ABI and the real account dispatcher.
 use super::custody::{HostVault, RamfluxV2CustodyOperation as Op, RamfluxV2CustodyProvider};

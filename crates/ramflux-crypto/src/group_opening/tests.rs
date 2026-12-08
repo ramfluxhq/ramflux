@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 use super::*;
 
 const MESSAGE: &[u8] = b"\x0a\x05hello\x8a\x01\x20*******************************\x2a";

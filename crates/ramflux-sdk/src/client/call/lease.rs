@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Public lease offers and participant-private credentials never share a peer control message.
 use super::state::{LiveCall, invalid};

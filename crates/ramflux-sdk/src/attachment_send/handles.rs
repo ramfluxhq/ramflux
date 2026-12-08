@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Import handles. `begin` runs the local checks, reserves disk, and returns while a bounded
 //! worker streams the body to a staging file. Nothing is readable until the worker has

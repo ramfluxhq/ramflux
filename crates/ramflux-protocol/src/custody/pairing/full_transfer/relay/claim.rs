@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Closed pre-token claim/proof unions. Kind preflight never builds a secret-bearing Value.
 use super::super::{PairingWire, Result, WireError, require};

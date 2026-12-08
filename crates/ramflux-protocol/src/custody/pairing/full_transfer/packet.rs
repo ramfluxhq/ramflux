@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Encrypted full-profile packets. Secret cell bytes never enter a serde Value or Debug output.
 use super::{DeviceRef, PairingWire, Result, U64, WireError, b32, budget, reference, require};

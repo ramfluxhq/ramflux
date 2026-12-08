@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Windows primary vault: each credential is a DPAPI blob bound to the current user, kept in
 //! an owner-only file next to the database.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 //! N6a: capability admission, pin history (M8), record encoding (L1) and capacity (L2),
 //! driven through fresh signed records and the node's real negotiated-capability state.
 use super::*;

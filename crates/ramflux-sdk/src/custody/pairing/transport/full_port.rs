@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Closed full-profile transport port shared by the actor and the actual HTTPS relay.
 use super::{HttpRelay, SdkError};

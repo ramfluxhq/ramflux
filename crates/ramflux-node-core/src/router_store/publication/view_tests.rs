@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Publication/read/control-save ordering on the real router and both stores.
 #![allow(clippy::expect_used, clippy::panic, reason = "regression fixture assertions")]

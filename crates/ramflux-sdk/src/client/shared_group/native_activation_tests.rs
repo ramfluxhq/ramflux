@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 #![cfg(test)]
 //! Group convergence and key continuity through generated snapshots and native pair delivery.

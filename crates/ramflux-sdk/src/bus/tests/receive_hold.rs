@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! P20d complete: hold quotas through [`SourceHold::admit_in`]. Storage first-leg stays in `hold_tests`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

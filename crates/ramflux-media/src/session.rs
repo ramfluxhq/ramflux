@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! What the engine needs to carry one call: where to send (the relay
 //! allocation), how to present itself there (this side's opaque allocation

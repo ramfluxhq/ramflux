@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Derived tables live in the keyed account database; nothing installs them at ordinary startup.
 use super::{SearchError, SearchResult};

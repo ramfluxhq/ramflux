@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! A crash reservation delays listening; graceful shutdown releases it at the exact floor.
 use ramflux_node_core::{GatewayRedbStore, GatewayState, NodeCoreError};

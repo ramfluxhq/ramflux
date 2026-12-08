@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Pairing TLS evidence: the listener itself, or a trusted proxy asserting https.
 use std::net::IpAddr;

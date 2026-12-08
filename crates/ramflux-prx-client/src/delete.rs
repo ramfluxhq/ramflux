@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Message deletes (`message_delete_v1`): one message, a batch of messages, or the reply of one
 //! run. A delete tombstones the content; the id stays. A deleted key replays `409 message_deleted`.

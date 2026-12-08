@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Revision values. The config revision and the catalog revision are distinct types, so one
 //! cannot be passed where the other is expected.

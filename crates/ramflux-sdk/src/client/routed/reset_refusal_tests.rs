@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 #![allow(clippy::too_many_lines, clippy::unwrap_used, clippy::panic)]
 //! `sender_refusal_policy_reset`: typed gateway refusals of a pair reset submit (S7), at the

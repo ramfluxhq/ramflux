@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Real-handler oracle for D6 W1/W2 and C1.
 #![allow(clippy::needless_pass_by_value, reason = "owned JSON test requests")]

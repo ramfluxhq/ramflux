@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Authored structural events use the generated carrier and existing native projection rules.
 use super::{Kind, RamfluxClient, Route, SealPair, invalid};

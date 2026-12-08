@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Owner job inventory. Cron rows are the full stored job plus the contract fields, so this module
 //! copies only `{id, kind, creator_agent, schedule, next_run_at, enabled, version}` and drops the

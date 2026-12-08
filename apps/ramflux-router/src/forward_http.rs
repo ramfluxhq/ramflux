@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Bounded local federation HTTP forwarding, used only for migrated destinations.
 use ramflux_node_core::NodeCoreError;

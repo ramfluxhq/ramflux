@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Review r2 follow-ups that need new APIs: checkpoint retry and explicit deregistration.
 use super::*;

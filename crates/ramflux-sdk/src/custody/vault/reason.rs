@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Bounded, secret-free reasons for a refused Linux vault operation. Built on every target
 //! because `SdkError` carries it; only the Linux provider constructs it.

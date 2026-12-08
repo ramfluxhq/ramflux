@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! `CONTROL_GROUP_KEY` (operation 5): a member device hands its sender key to this device.
 //! The typed distribution converts to the native distribution and enters the native importer.

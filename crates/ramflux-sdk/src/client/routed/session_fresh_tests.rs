@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! The explicit-root SDK send authorizes against the CURRENT authority: a cached pair never stands
 //! in for a fetch. Real accounts, a real pair, a real directory over TLS.

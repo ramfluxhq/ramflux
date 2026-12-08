@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Stable JSON for conversation and typing commands.
 //! A daemon error frame keeps its code, message and details unchanged.

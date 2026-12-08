@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Immutable client-supplied media hints accepted with the plaintext commitment.
 use super::codes::{CODE_LAYOUT_INVALID, Refusal};

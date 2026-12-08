@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Group authorization and additive conversation-link projection after authentication.
 use super::{GatewayInboxEntry, RamfluxClient, SdkError, invalid};

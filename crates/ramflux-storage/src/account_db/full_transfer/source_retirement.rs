@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Source role handback releases only its installed head, retaining its one tail opportunity.
 use crate::{AccountDb, AdoptionRow, StorageError};

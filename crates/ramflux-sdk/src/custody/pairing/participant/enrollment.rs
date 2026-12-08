@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Source add-device publication with short frontend writer operations around native I/O.
 use super::{HeadWrite, LocalPairingParticipant, ParticipantContext, PublishedHead, SdkError};

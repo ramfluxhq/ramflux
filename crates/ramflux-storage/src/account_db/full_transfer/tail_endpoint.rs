@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Separate data-only tail admission after local J6/G3, never a prepublication shortcut.
 use super::{FullSourceDeltaDraft, FullTransferStage, full_transfer_catalog};

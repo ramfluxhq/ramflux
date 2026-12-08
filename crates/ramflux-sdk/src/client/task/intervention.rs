@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Identifies the assignee device and revision that opened the current intervention.
 use super::{TaskHistory, invalid};

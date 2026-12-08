@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Boot-scoped in-memory pairing relay allocator. Dormant: no HTTP or native route.
 use super::bytes::{

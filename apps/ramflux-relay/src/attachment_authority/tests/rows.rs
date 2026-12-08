@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 //! Isolated exact-error rows: every operand of the relay validation chain, one change each.
 #![allow(
     clippy::unwrap_used,

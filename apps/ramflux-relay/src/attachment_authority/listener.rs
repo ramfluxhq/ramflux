@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 //! Dormant relay authority request router (P25 N5b). A source router, and only a
 //! source router, may reach `/s9/attachment-authority/{challenge,renew}`. The peer is
 //! authorized from the transport SPIFFE identity before the body is read; the

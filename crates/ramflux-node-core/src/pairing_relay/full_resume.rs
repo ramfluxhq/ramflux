@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Fresh original-branch possession, data-only tokens and bounded reconnect ownership.
 use super::limits::{constant_time_eq, wire};

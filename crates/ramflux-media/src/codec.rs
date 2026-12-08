@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Opus (RFC 6716) at 48 kHz, mono, 20 ms frames, through the reference
 //! libopus.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! SDK driver gates with actual confirmed bootstrap trusts; no real HTTP/Fedwire claim.
 use super::*;

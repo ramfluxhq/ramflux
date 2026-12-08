@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Agent creation and rebind authorization objects: the public plan, the primary phone's signed
 //! decision, the cancel message and the publication receipt. Every object is closed: unknown or

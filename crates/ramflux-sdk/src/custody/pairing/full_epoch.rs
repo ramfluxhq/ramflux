@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Memory-only A3 driver. No SAS approval, native authority, database loan or persisted token.
 use super::{FullPairingTransport, HttpRelay, transport::wire};

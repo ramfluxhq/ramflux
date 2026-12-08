@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Offline, immutable upstream schemas plus the closed rf-card profile.
 use super::wire::validate_identifier;

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Prints inline thumbnail metadata from an existing message read.
 //! Raw image bytes stay off stdout unless the caller names `--out`.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! S3 storage orchestration over an injected authenticated operator client.
 //! The client must enforce finite deadlines, bounded streaming, TLS/issuer policy,

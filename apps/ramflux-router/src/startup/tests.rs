@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Pending legacy requests cannot cross the production startup recovery completion.
 #![allow(clippy::expect_used, reason = "fixture worker assertions")]

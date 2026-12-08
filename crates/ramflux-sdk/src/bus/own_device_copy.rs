@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Bounded durable per-message `OwnDeviceFanout` retries, independent of peer delivery status.
 use crate::client::own_device_copy::OwnMessageInput;

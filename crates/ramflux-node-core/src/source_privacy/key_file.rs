@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Publish one complete private source-pseudonym key per configured node identity.
 use crate::{NodeCoreError, NodeSecret};

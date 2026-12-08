@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Restore and merge union of erased-input tombstones, with the generic merge skipping the table.
 #![allow(clippy::expect_used, clippy::panic)]

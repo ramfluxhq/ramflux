@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Recover root-qualified sender context from existing signed device authority and possession.
 use crate::{DeviceAuthKeyResponse, NodeCoreError};

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026 Span Brain
+# Copyright (c) 2026 Sylvode LLC
 """Independent public vector: cryptography 50.0.2, blake3 1.0.11, mnemonic 0.21.
 
 Run with the packages above installed; all object strings are ASCII and all numbers

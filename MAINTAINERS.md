@@ -3,7 +3,7 @@
 This file lists the maintainers of the ramflux core repository, as referenced
 by [GOVERNANCE.md](GOVERNANCE.md) and [CODEOWNERS](CODEOWNERS).
 
-Ramflux is stewarded by **Span Brain**. Day-to-day maintenance and the review
+Ramflux is stewarded by **Sylvode LLC** ([sylvode.org](https://sylvode.org)). Day-to-day maintenance and the review
 routing in [CODEOWNERS](CODEOWNERS) are handled through GitHub teams under the
 `ramfluxhq` organization.
 
@@ -18,9 +18,9 @@ routing in [CODEOWNERS](CODEOWNERS) are handled through GitHub teams under the
 
 | Maintainer | Org | Scope |
 |------------|-----|-------|
-| Span Brain | Span Brain | Core / crypto / protocol / release |
+| Sylvode LLC | Sylvode LLC | Core / crypto / protocol / release |
 
-Contact for maintenance and governance questions: **maintainers@spanbrain.org**.
+Contact for maintenance and governance questions: **info@sylvode.org**.
 Security reports must go through the process in [SECURITY.md](SECURITY.md), not
 to individual maintainers.
 

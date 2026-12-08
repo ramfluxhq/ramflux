@@ -11,7 +11,7 @@ Report privately through either:
 
 - **GitHub Security Advisories** — "Report a vulnerability" on the repository's
   Security tab (preferred), or
-- **Email** — security@spanbrain.org. Machine-readable contact metadata is
+- **Email** — info@sylvode.org. Machine-readable contact metadata is
   published at [`/.well-known/security.txt`](.well-known/security.txt) (RFC 9116).
   A PGP key for encrypted reports will be linked from that file when published.
 

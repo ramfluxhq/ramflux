@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Crash cleanup uses only secret-free ownership markers and the committed generation pointer.
 use crate::SdkError;

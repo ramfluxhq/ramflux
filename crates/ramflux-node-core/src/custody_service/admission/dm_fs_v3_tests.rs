@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 use crate::{CustodyService, RouterCore, RouterRedbStore, tests::custody_sessions::Driver};
 use ed25519_dalek::{Signer, SigningKey};

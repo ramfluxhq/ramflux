@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Crash reopen for pairing journal writers that exist on main (P04).
 //! Vault, [`crate::AccountIndex`], `authority.json` and node persistence cuts are later parts.

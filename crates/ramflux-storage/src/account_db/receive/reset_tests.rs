@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Incarnation reset, same-E freeze and the 64-value retired fence.
 #![allow(clippy::expect_used, clippy::panic)]

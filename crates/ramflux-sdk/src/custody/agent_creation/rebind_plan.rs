@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Rebind request of a bound agent after a human primary transfer (AGENT-IDENTITY-01 stage D3,
 //! contract 7.5). The desktop freezes a `purpose = rebind` plan for the new primary: the agent

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026 Span Brain
+# Copyright (c) 2026 Sylvode LLC
 """Ratchet test timing syntax using expiring, occurrence-counted exceptions.
 
 This is a conservative source guard, not a Rust compiler or a proof of determinism.

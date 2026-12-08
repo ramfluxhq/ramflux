@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Actor-owned pairing coordinator. Two local confirmations precede approval.
 //! Dormant and default-off; a peer `confirmed` flag never stands for the local user.

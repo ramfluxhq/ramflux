@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Async delivery workers. A row with nothing to send waits for its next due
 //! time or for a queue, route, credential, or cancel pulse. It does not commit.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Test-only helpers: an offline client (no request is ever sent through it) and a
 //! capability set built from literal tokens.

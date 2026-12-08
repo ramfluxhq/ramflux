@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026 Span Brain
+# Copyright (c) 2026 Sylvode LLC
 """Prove per-crate registries preserve every row of an immutable Git baseline.
 
 Run with --base <commit-before-split>. Git is needed only for this one-time

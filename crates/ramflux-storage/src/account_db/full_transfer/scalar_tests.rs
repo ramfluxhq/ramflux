@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 use super::{catalog::*, scalar::copy_full_scalar_record};
 use ramflux_protocol::custody::pairing::full_transfer::{CellType, *};

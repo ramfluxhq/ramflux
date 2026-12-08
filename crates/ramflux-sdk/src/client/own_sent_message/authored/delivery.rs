@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Per-incarnation Sent attestations; a prepared plan is rechecked inside the writer.
 use super::super::authored::{CAPTURE, Captured};

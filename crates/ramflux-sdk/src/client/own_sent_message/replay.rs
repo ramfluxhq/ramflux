@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Logical own-sent replay has an erasable body register and a content-free private fence.
 use crate::{RamfluxClient, SdkError};

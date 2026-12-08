@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Archive hints can repair only an already committed fresh tuple at the current native home.
 use super::{Prepared, directory, w};

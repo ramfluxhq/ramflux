@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! One fixed native contact-consent leaf; primary consent and encrypted transport stay separate.
 use crate::{GatewayInboxEntry, RamfluxClient, SdkError};

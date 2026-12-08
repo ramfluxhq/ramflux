@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Refresh only B's changed qualified records; A's frozen ledger is never replayed.
 use super::{Contributions, Header, invalid, open};

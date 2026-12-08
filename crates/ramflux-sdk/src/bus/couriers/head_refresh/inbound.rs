@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Process-local eligibility for durable inbox retries blocked on current authority.
 //! The durable row remains the source of truth. A verified refresh grants one attempt

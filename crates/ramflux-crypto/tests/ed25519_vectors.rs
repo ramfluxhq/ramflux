@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! RFC 8032 section 7.1 Ed25519 vectors exercised through product signing APIs.
 //! Reference: <https://www.rfc-editor.org/rfc/rfc8032.html#section-7.1>

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Ceremony reservation beside one revoked same-owner account.
 //! A live account for the anchor is left in place. An unpublished leftover with

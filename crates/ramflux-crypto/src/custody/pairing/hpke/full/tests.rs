@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 use super::*;
 use crate::X25519KeyPair;
 use ramflux_protocol::{custody::DeviceRef, encode_base64url};

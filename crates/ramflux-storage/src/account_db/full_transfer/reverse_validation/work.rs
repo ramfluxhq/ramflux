@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Original-A reverse validation with independent stage bytes/key and weak ordinary unlock.
 use super::super::read_work::{self as reader, Reader};

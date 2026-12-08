@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Card session bus methods. Submit is the only call that touches the network.
 use crate::client::surface::card_session::{self, SubmitPrep};

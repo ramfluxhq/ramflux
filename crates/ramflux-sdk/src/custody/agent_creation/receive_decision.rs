@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Desktop side of a received decision (contract 7.2 steps 3 and 4). The decision is checked
 //! against the stored plan and the current primary branch of the human authority before it is

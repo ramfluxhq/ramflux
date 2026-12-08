@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Actual A commits precede stage progress; restart replay cannot lose vetoes or issue early DV.
 use super::super::reverse_validation::tests::staged_with_vetoes;

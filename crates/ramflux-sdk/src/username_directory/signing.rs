@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Closed local master ceremony. Recovery words and master material never enter a bus payload.
 use super::{UsernameChange, UsernameDraft};

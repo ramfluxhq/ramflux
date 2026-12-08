@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! WS below-C settlement. Indexed local redrive: terminal intent+cleanup or a preserved
 //! hold, never a C write. Above-C delegates to ordered W2 (`cover`). A retired incarnation

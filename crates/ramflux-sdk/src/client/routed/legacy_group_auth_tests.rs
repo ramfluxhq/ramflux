@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Native replacements for the retired group JSON authorization and bootstrap regressions.
 #[path = "legacy_bootstrap_retry_tests.rs"]

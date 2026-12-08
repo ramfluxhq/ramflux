@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Private source I/O view shared by preparation and a separately authenticated data stage.
 use super::source_scalar::SourceGuard;

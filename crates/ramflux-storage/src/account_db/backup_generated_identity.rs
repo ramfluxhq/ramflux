@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Durable event sequence and HLC high-water marks merge by exact unsigned maximum.
 use super::backup_database::BackupDatabase;

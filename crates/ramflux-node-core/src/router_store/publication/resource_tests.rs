@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Live publication metadata must depend on unresolved work, not historical traffic.
 #![allow(clippy::expect_used, reason = "regression fixture assertions")]

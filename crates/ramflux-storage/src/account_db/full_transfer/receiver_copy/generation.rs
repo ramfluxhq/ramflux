@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! G1 database preparation. Object metadata and G2/G3 still belong to the SDK installer.
 use super::{FullReceiverBaseCopy, FullTransferStage, wrong};

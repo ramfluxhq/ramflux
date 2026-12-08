@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause AND Unicode-3.0
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 // Unicode data: Copyright Unicode, Inc. See unicode_data_license.txt.
 
 //! Unicode 16 `script/Script_Extensions` union for Han, Hiragana, Katakana and Hangul.

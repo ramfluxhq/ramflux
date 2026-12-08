@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Forward data retention only. Publication/J6/tail and native freshness are separate gates.
 use super::stage::{FullTransferStage, create_file, open_regular, raw32};

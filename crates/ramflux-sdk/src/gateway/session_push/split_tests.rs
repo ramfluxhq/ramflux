@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::too_many_lines)]
 //! `capable_reply_event_split`: on a Push session the submit reply is `submit_accepted` and the
 //! recipient `deliver` is an event, even for the sender's own target.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Seed original A/B dependency provenance in B's private G1, never from merged row equality.
 use super::super::FullReceiverBaseCopy;

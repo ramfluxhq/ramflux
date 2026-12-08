@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Win32 calls for the named-pipe carrier: SIDs, token facts, security descriptors, pipe
 //! instances, owner lookups, and the privilege required to assign the user as owner. Every

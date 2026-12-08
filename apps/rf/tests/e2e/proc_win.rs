@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Bounded process helpers for the Windows CLI e2e. There is no POSIX process group:
 //! `taskkill /T` ends the process tree, and waits use `WaitForSingleObject` with the caller's

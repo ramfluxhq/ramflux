@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Validated startup configuration for pre-authentication work and optional node capacity.
 use crate::NodeCoreError;

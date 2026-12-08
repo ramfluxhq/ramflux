@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! W0 admission. A durable receipt reserves one terminal slot until settlement.
 use super::ReceiveTransaction;

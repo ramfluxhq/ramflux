@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Gateway dialing against loopback peers: UDP dropped, QUIC available, and CONNECT. Every case checks the TLS exporter on both ends of
 //! the winning connection, because the device binding depends on it.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! B's own native-query receipt can finish one retained install, never restore pairing approval.
 use super::{LocalPairingParticipant, custody, wrong};

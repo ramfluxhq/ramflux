@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 use super::grant::{signing, verify};
 use super::native::{Cursor, identity};
 use super::{FormatError, ScopedAttachmentGrant, VerifiedScopedGrant, lp};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Source-side cancellation of an already escaped exact candidate, without claiming B resume.
 use super::{ClockHold, TestResult, bootstrap_full_rig, finish_owned_stream, prepare_candidate};

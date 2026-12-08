@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Public test vectors from RFC 8291 section 5 / Appendix A and RFC 5903 section 8.1.
 use super::{encrypt_webpush_aes128gcm, encrypt_webpush_aes128gcm_with};

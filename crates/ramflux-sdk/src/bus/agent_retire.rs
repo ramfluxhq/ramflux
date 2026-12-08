@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Node proof for `agent.retire` (the current primary) and the node half of `agent.delete`
 //! (the agent device, while the host fence still passes). One connect attempt. The retirement

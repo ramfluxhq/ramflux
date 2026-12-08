@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Keep content-free attribution and replay state while retiring every indexed old payload copy.
 use super::routed::Committed;

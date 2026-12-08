@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! B8: `rf contact verify --mark-verified --expected-safety <stamp>` is compare-and-set through
 //! real daemons, a real node and the real `rf` process.

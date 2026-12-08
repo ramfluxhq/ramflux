@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Own-device replication of the agent record (AGENT-IDENTITY-01 E3, contract 4 and D8). A change
 //! made on this device is broadcast to the other devices of the owner root as

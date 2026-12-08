@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Transient pair encryption. Only ratchet metadata persists; Typing never enters W0/W1 or history.
 use super::{

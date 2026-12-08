@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Compare-and-record discovery refuses unknown contracts before any verify write.
 use super::RamfluxV2Status;

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Unknown groups stay outside joined projections until contact consent or explicit acceptance.
 use crate::client::identity_authority::HeadUse;

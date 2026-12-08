@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Authenticated logical delivery, receipts and replay, before any decision consumption.
 use super::{Carrier, Outcome, Payload, PayloadKind, Receipt, SurfaceSender, key};

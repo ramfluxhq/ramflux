@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Scripted wire responses make authentication races independent of scheduler timing.
 use super::support::{Fixture, TestResult};

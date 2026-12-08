@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Pure exclusive-deadline arithmetic. Authority, signatures, public-SPK selection
 //! expiry and monotone clock trust must be established separately by the caller.

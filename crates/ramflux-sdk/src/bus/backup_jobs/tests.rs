@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Production job workflow against real encrypted account databases, without containers.
 use crate::backup::{BackupFailureCode, BackupJob, BackupJobState};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Keep live sinks while expiring disconnected session metadata and resume checkpoints.
 pub(crate) fn checkpoint_once_at(

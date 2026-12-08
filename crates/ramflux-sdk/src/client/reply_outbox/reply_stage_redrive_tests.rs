@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! `reply_stage_redrive` folded into `receive_stage_redrive` (P13 is on main).
 //! Do not edit `routed/receive.rs` / `sync_driver.rs`.

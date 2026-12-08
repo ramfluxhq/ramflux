@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Ordinary home storage, autonomous reconciliation and authenticated local native dispatch.
 use super::{Result, client::CenterClient, directory, error, flag, refuse, warn_drop, wire};

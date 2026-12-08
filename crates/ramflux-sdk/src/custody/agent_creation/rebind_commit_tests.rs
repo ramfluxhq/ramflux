@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Stage D4 tests of the rebind commit (contract 7.5): the next master range, the recertified
 //! branch, the new `DeviceSet` and profile, the refusals, and the replay after a crash.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! ConPTY session for `rf account create` on Windows. The child sees a real console, so the
 //! ceremony's terminal check passes, and the parent writes the prompts' answers.

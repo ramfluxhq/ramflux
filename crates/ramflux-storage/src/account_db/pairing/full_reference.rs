@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Bounded account-journal reference to separately encrypted full-transfer stage metadata.
 //! A reference alone never restores SAS consent, data-resume trust or native authority.

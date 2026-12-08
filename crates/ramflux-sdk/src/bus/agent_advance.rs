@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Supervisor-level advance of agent creations (controller decision r10 item 1). The human account's
 //! runtime performs the store steps; the supervisor activates the agent account through the normal

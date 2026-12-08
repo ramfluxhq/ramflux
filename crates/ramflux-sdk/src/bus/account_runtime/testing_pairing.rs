@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Enrolled native owners exercise the ordinary history writer and authenticated transport.
 use super::{AccountSessionHarness, FixtureCapabilities};

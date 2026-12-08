@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Enrollment followed by ordinary encrypted existing-DM object delivery between independent SDKs.
 use super::super::process_stack;

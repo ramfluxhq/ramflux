@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Restart creates a fresh data-only tail epoch only from authenticated local pending state.
 use super::{PairingActor, PairingRole, Phase, SdkError, TailIo, TailJob, wrong};

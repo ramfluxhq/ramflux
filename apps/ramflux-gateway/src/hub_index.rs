@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Sorted immutable hub snapshots. Search <= ceil(log2(n)) + 1 comparisons.
 //! Churn copies O(n) entries outside the publication mutex before a short CAS.

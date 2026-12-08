@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026 Span Brain
+# Copyright (c) 2026 Sylvode LLC
 """Check the locked descriptor and generated protobuf/ProtoJSON artifacts offline."""
 from pathlib import Path
 import subprocess

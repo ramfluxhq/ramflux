@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! The redb-only leg of P2; WAL/restore identity coverage is added with the WAL association.
 #![allow(clippy::expect_used, reason = "storage fixture assertions")]

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Actual writer acknowledgement channels, including pipeline fsync handoff.
 #![allow(clippy::expect_used, reason = "test assertions and worker joins")]

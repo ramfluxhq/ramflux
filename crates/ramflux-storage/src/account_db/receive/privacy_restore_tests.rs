@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! `ledger_privacy_restore`: published backups, merged generations and restore installs carry
 //! tombstones and bindings, never the five gateway tables, receive C/E or receive-work footprints.

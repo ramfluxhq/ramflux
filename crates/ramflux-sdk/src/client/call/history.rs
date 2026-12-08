@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! One public call summary per call, stored as a generated conversation row.
 //! The row carries no media key, lease, signature or control, and writing it does not ring.

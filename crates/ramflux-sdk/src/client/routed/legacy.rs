@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Legacy routing accepts only an existing exact device-pair and ratchet-session binding.
 use super::{GatewayInboxEntry, RamfluxClient, SdkError};

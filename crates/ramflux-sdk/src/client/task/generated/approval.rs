@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Candidate approval verification preserves the native grant signing body.
 use super::{g, invalid, typed_transcript, value_json};

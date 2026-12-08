@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Stage B exit tests: the vault operations and the creation state machine, driven by the real
 //! `MemoryPrimaryVault`, real key generation and a `TempDir` store. Time is always an argument.

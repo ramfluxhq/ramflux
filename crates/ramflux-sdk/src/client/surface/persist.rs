@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! One atomic writer for current surface state and retained signed history.
 use super::{Carrier, StoredSurface, invalid, key};

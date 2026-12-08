@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Preserve typed QUIC TLS alerts instead of reducing trust failures to availability strings.
 use crate::TransportError;

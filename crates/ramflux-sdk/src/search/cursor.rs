@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Volatile unpredictable cursors contain only keysets and scope fingerprints.
 use ramflux_storage::local_search::{

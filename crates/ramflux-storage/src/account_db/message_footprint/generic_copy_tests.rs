@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! T11 generic absence across active/archive/restore and history-container any-owner invalidation.
 use super::generic_copy::collect_message_ids;

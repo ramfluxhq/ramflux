@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! `rf agent` drivers (AGENT-IDENTITY-01 E5). Each subcommand is one thin call of an agent bus
 //! method on the desktop; the SDK decides every refusal. Shaped like the pairing group.

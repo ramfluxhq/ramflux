@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Separate native proof connections carry only signed username documents and public state.
 use crate::{SdkError, custody::PrimaryVault, gateway::GatewaySessionConfig};

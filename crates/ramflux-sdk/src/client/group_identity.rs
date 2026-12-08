@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Group membership binds principal, commitment and device to an immutable signing-key pin.
 use crate::client::identity_authority::HeadUse;

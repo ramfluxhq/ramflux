@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! The receive transaction fence under a source effect: staged input is required, a cut
 //! before commit rolls the effect back, and a changed generation, incarnation, cursor or

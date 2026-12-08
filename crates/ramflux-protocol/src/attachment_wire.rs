@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Wire contract of the native attachment plane: the gateway session frame a client sends.
 //! The mesh body the gateway forwards to the home relay lives in `ramflux-node-core`. The gateway fills `requester`

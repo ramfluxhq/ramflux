@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Update retained G1 by local row differences instead of another physical database copy.
 use super::{FullPreparedReceiverDatabase, FullTransferStage, StorageError, wrong};

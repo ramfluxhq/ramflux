@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Named P22 cells: durable-before-reorder, 500 ms gap, coalesced catch-up, router retirement.
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]

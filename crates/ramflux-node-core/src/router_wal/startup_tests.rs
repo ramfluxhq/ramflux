@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Re-exec recovery matrix: each physical completion is independently held and failed.
 #![allow(clippy::expect_used, clippy::panic, reason = "crash fixture assertions and watchdog")]

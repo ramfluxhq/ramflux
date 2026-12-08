@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Refresh a ready data epoch while this task is inside a local section.
 //! The relay drops the epoch after 10s without a touch. The first probe waits

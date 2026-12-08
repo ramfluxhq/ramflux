@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! A malformed directory reply must not consume the generated snapshot's pair ratchet.
 use crate::SdkError;

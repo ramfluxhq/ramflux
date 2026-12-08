@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Complete base stream only when every actual nonempty family has a compiled owner.
 use super::source_owner::SourceContext;

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026 Span Brain
+# Copyright (c) 2026 Sylvode LLC
 """Independent public consent vector using the existing nonproduction custody fixture.
 
 Uses the Python cryptography/blake3 packages documented in custody_v3_reference.py.

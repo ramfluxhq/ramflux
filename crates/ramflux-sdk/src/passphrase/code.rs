@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Admission for the account code when it is set or changed: exactly six ASCII digits, and not
 //! one of a small closed list of trivial codes: all six digits equal (000000 ... 999999) and the

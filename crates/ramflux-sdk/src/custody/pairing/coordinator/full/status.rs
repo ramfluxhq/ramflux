@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Public totals only. A disk receipt never advances semantic or authority phases.
 use super::super::{PairingActor, PairingWire, SdkError, wire};

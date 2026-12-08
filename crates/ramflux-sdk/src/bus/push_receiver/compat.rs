@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Compatibility executor (S6b P18) for a session-push account whose session is not
 //! in push mode (`SweepMode::Compat`). Sequence equality alone never authorizes a

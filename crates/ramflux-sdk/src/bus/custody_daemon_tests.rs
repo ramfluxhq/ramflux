@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Startup isolation for active and inconsistent custody accounts.
 use super::custody_setup_tests::{Shutdown, connect};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! W2 cover. One expected-(E,C) transaction writes loss, unpublished gap outbox,
 //! terminal intent, cleanup and C. Dormant until the actor wires it in P20.

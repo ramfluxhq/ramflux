@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 //! Reference binding and indexed per-owner metadata admission in the grant transaction.
 use super::{
     AttachmentAuthority, AttachmentLedgerError, AttachmentRegistrationReceipt, CONFIG, GRANTS,

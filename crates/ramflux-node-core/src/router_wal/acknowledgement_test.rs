@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Deterministically pause a durable append before recovery-index application and ACK.
 use super::{Arc, Mutex, RouterWalState, RouterWalStore, mpsc};

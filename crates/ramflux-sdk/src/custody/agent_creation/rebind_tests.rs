@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Stage D tests of the rebind inventory and the primary observation. Real creation store on a
 //! temporary data root; the primary transfer is produced by the real cooperative transfer in

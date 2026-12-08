@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Generated Control Inner conversion and native payload checks.
 //! Native adapters retain their authority checks; all receive effects join W1.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! One read-modify-write that installs admission limits on a named agent.
 //! Callers that have no bound set do not call this.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! RFC 9605 suite 5: minimal headers, metadata authentication and per-key replay admission.
 //! Independently implemented from <https://www.rfc-editor.org/rfc/rfc9605.html#section-4.4>.

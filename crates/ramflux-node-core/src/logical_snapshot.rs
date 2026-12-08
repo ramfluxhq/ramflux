@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Read-only logical snapshots of node redb stores and the router WAL.
 //! The live service keeps the writable database. redb rows are read from a

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Original branch signatures admitted only by the current local installed tail endpoint.
 use crate::{SdkError, custody::pairing::LocalPairingParticipant};

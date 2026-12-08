@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! State ordering, sender namespace and confirmed-session recovery regressions.
 use super::review::{Inbox, pool, trust};

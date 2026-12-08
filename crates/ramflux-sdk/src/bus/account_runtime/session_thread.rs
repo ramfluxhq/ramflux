@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Per-account session thread. The gateway session host, its children and the receive tasks run
 //! here, so synchronous account work (database commits) on the account thread cannot delay their

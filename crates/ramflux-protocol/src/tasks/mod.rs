@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Signed task lifecycle inside encrypted conversation messages. Identity,
 //! conversation membership and external grant/surface decision verification belong to the

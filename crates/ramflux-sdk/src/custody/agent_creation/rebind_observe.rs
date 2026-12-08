@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Primary observation (stage D2): compare every complete agent's binding with the human's
 //! current primary and pause the agents whose binding was approved for another primary.

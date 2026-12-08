@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! DORMANT W0 adapter for source preparation (S6b P12 / P20b). No production caller reaches
 //! the live `Writer::apply` path: that body is unchanged until P24/P25. The actor

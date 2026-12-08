@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Same-actor v3 SAS and real pre-Issue source owner; no complete transfer/Fedwire claim.
 use super::super::assemble_chunks;

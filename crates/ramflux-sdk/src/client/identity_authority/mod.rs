@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Root-authenticated device authority, monotonic observation and local root publication.
 /// Distinguish display of admitted data from decisions that authorize new work.

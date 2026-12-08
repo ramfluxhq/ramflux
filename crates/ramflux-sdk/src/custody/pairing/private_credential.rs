@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Private credential framing and connection-owned correlation. Secret bytes have no JSON arm.
 use super::{CredentialOutcome, SecretUtf8};

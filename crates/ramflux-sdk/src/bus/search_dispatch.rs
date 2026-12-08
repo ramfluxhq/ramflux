@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Shared search dispatch owns account/client scope and final reply publication.
 use super::{actor::ActorResponse, state::LocalBusConnectionState, supervisor::Supervisor};

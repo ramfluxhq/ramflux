@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Closed creation states and failure tokens of an agent creation request (contract §7.3).
 //! Stage B drives the local subset; the wire tokens are fixed here so later stages cannot drift.

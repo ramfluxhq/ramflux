@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! An owned pre-body admission follows exact raw mesh bytes through cancellation and dispatch.
 use crate::{MeshHttpRequest, TransportError};

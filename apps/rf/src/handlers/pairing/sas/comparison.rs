@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Private out-of-band comparison record; a role or transcript from another ceremony refuses.
 use super::{RfError, invalid};

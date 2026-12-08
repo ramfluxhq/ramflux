@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 use super::{
     DeviceTarget, KeySlotBinding, KeySlotError, KeySlotParties, open_file_key, wrap_file_key,

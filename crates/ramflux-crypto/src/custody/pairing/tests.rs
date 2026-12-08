@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 use super::{
     EstablishedSas, HpkeReceiver, HpkeSecrets, HpkeSender, MAX_HPKE_AEAD_TAG, MAX_HPKE_PLAINTEXT,

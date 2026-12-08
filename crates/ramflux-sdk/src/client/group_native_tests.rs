@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Native authority runs the ordinary group invitation, sender-key and removal paths.
 use crate::client::native_test_support::{Fixture, TestResult};

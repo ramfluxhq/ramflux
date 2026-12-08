@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Node side of the central node report (CENTRAL-SERVICE-NODE-REPORT-EXT-01 section 3, rv = 1).
 //! Only `hello` is sent. Nothing runs unless `[node_report]` is configured explicitly.

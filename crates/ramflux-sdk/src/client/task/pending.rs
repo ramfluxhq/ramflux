@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Bounded durable task holdback; future revisions never become permanent rejection receipts.
 use super::{Delivery, carrier::Carrier, projection::Outcome, scoped};

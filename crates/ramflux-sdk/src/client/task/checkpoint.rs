@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Trusted local reduction checkpoints; these are never a peer or own-device ingress format.
 use super::{TaskHistory, invalid};

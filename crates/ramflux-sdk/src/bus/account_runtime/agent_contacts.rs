@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Creating an agent makes it its owner's contact. The agent's account on the device that hosts
 //! it sends the ordinary contact request to its custodian once (signed with the agent's own key,

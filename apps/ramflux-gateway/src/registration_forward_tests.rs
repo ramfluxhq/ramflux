@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Registration preserves signed v2 authority across gateway ingress and the real mTLS hop.
 use crate::clients::tests::{issue_test_ca_and_service_cert, temp_cert_root};

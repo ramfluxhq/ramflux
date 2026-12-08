@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! A recording gateway transport for real-send tests: the account seals and submits for real, and
 //! the test inspects exactly which recipient copies were sealed and handed to the gateway.

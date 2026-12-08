@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! G2 metadata comparison only. Actual union verification and generation selection are separate.
 use super::install_store::{FullInstall, Install};

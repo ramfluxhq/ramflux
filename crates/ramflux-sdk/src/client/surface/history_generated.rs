@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Same-root Surface history retains the authenticated transport entry for every item.
 use super::{ControlKind, OwnedSurfaceCheckpoint, StoredSurface, SurfaceControl, invalid};

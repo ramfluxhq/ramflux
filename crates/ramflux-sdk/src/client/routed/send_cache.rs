@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Exact sealed retry packets commit atomically with the pair ratchet and retire with content.
 use super::{GatewayDirectMessage, RamfluxClient, SdkError, SealedRouted, invalid};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! One Auth-HPKE confirmation plus RFC9180 Export; bulk data never uses repeated HPKE Seal.
 use super::{

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Signed version-two group controls bind literal device names to explicit identity roots.
 use crate::{GroupEvent, GroupEventBody, ProtocolError, validate_device_name};

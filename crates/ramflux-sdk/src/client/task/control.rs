@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Requester intents and executor acknowledgements inside authenticated pair controls.
 use super::{Delivery, carrier::Carrier, certificate::Certificate, invalid, key};

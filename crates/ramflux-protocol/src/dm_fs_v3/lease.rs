@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Public lease/status documents. Canonical codecs do not establish signatures,
 //! current authority, operation-hash validity or lease-directory admission.

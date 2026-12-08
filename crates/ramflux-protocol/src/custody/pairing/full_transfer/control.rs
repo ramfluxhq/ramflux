@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Audit-r2 M3 full-channel carriers. Native approvals are checked by the separate publication owner.
 use super::{DeviceRef, PairingWire, PreservationFull, Result, b32, budget, reference, require};

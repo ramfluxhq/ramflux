@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Ordinary unlock plus original node/branch proofs restore data trust only.
 use super::{LocalPairingParticipant, custody, wrong};

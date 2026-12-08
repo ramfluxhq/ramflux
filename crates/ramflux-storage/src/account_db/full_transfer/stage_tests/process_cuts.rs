@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Kill the real chunk writer at file/receipt boundaries and reopen its encrypted stage.
 use super::{CHUNK_BYTES, PairingRole, TestResult, fixture};

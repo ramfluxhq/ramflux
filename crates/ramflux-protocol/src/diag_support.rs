@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Bounded public-only diagnostic support keys. The empty catalog disables uploads.
 use serde::{Deserialize, Serialize};

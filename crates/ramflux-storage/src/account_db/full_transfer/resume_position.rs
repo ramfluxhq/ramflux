@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! First position derives only from this endpoint's retained manifest and signed-DV ledger.
 use super::FullTransferStage;

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Scoped RFC 5869 HKDF with an owned scalar SHA-256/HMAC backend.
 //! SHA-256 follows FIPS 180-4 / RFC 6234; all owned secret storage is explicit.

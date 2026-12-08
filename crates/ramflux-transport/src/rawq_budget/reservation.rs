@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! One controller-provisioned, stable file per host; never unlink/replace a live ledger.
 //! Every transaction locks the file and verifies its checksum. A crash leaves its

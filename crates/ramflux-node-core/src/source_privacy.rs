@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Node-keyed source pseudonyms retain IPv6 prefix admission without exposing an address hash.
 use crate::{NodeCoreError, NodeSecret};

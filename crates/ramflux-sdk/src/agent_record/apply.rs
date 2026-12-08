@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Replication of the agent record (AGENT-IDENTITY-01 E3, contract 4). A change made on one owner
 //! device is broadcast as `AgentHostPacket.metadata`; a receiver applies it only when its native

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Commit of an approved agent creation (contract 7.2 step 4, controller decision r6 answer 2).
 //! After the phone's approval is verified and consumed, the complete local bundle is written once

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 //! Portable generation restrictions and local, lease-drained physical cleanup debt.
 use super::{
     SegmentDirection, SegmentStore, StorageError, VerifiedContentManifest, files, integer, lease,

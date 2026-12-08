@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Legacy projection and generated eight-field conversion, aliases and restore fences (S10a P18).
 #![allow(clippy::too_many_lines, clippy::expect_used)]

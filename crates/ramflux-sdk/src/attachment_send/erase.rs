@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Terminal local erase. The account-sealed file key, the plaintext snapshot and the segment
 //! cache are removed only after the fence record that authorizes it is durable on disk,

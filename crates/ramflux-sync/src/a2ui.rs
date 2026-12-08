@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! A2I control DTO and the single Surface v3 protocol contract.
 use serde::{Deserialize, Serialize};

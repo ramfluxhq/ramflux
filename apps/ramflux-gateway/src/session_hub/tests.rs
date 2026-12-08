@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 use super::*;
 use crate::session_push::tests::support::{ID, sink};
 const NEW: &str = "fedcba9876543210fedcba9876543210";

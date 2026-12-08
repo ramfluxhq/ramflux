@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Root-owned enrollment and explicit complete-set migration; never endorse unbound server keys.
 use super::{invalid, record_key};

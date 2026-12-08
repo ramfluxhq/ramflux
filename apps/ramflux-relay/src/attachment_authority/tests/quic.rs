@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 //! The authority listener over a real in-process mesh QUIC connection (P25 N5b).
 #![allow(clippy::expect_used)]
 use super::*;

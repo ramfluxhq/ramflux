@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Actual immutable cuts and encrypted indexed spools; not endpoint/DV/retirement proof.
 use super::{

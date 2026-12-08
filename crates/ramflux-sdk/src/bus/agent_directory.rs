@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Agents hosted for this owner, read from the public device manifest.
 //! The fence store already scans `agent_hosts_of`. This is that scan on the owner's

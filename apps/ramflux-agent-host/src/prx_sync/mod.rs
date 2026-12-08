@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Cold snapshot, then a durable WebSocket, into `<state_file>.prx-mirror`.
 //! Live frames are published and not acked. Approval rows are stored and published.

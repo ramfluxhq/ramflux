@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Bounded, expiring, content-free operation reconciliation, independent of payload erasure.
 use crate::bindings::{AdapterError, GeneratedErrorCode as Code};

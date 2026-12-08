@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Data merge and live-chain preservation regressions against encrypted generations.
 use super::{AccountDb, backup_database::BackupDatabase};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! The per-owner agent record (AGENT-IDENTITY-01 E2, contract 1 and 4). One JSON file per agent under
 //! `custody_accounts/<owner>/agent_record/`, written when the agent creation completes (lifecycle

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Bounded creator request courier and device-set hints on existing encrypted pair transport.
 use crate::client::shared_group::maintenance;

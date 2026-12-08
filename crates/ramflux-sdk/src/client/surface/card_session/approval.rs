@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Resolve an approval sheet against the SDK's own task request.
 //! Card `requestRef` and `taskBinding` are hints. They never become the decision ids.

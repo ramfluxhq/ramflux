@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Size- and time-bounded mesh QUIC ingress. The caller authenticates the peer from the
 //! connection first; this reader then enforces a byte cap on the received frame before it

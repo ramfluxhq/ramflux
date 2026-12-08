@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 //! Dormant source-router route `/s9/attachments/renew/source` (P25 N5b). Only the local
 //! federation service may call it: `peer_node` is stamped there from the verified TLS
 //! node id, so it is trusted solely because of the transport identity checked here.

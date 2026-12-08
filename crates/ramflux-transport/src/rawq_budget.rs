@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Dormant resource planning. No listener, socket, task or dependency is constructed here.
 //! Runtime integration must obtain all allocation certificates before using these ceilings.

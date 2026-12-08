@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! History erase (`history_erase_v1`): one agent's partition, or every agent that has a row in
 //! a caller-keyed session plus Main. Each call checks its token before any request.

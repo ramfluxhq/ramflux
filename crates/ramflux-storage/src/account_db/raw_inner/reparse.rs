@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Fair, bounded reparse snapshots. A snapshot never grants permission to write.
 use super::RawInnerCopy;

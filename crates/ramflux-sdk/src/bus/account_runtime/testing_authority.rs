@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Root-owned fixture directory for the real account writer's durable calibration.
 use crate::{RamfluxClient, SdkError, prekey::SdkDeviceManifestResponse};

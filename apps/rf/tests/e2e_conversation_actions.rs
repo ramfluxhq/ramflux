@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Reply, edit, reaction, delete and typing through the rf binary, a real daemon and a real router.
 #![cfg(all(unix, feature = "itest-memory-vault"))]

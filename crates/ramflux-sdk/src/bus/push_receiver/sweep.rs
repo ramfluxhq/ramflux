@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Connected catch-up and anchored safety sweep (S6b P23), the planner of
 //! `connection_manager::receive::run_anchored`. Accounts without session push keep

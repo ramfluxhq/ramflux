@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Backup-path exclusion for the S6b P17 reply-outbox row kind (`gateway/reply-outbox/`
 //! and `gateway/reply-transferred/`). Existing policy already excludes `gateway/%`.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! A native archive never reinstalls contact-safety evidence or its origin bytes.
 use super::native_tests::{self, ARCHIVE_SECRET, LOCAL_SECRET};

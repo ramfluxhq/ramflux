@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Startup state remains private until recovery durability has completed.
 use ramflux_node_core::{RouterCore, RouterRedbStore};

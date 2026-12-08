@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! F3: three real accounts receive one generated group Message and its exact retryable Delete.
 #![cfg(all(unix, feature = "itest-memory-vault"))]

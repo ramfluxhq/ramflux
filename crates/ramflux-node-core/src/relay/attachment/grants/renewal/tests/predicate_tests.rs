@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 //! One isolated, exact-error row per predicate operand of the renewal admission.
 #![allow(clippy::unwrap_used, clippy::too_many_lines)]
 use super::*;

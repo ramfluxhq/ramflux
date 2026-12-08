@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! P20d complete: WS through [`SourceWs::settle_in`]. Storage first-leg stays in `settle_tests`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

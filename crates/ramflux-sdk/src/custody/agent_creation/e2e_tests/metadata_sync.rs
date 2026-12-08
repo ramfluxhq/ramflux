@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Replication of the agent record between the two roots of one human (AGENT-IDENTITY-01 E3, E6,
 //! `agent_record_metadata_sync`). Real: the phone and the paired desktop native fixtures with their

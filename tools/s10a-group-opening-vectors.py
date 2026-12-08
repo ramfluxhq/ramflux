@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026 Span Brain
+# Copyright (c) 2026 Sylvode LLC
 """Independent public fixture commitments; requires Python blake3 on the QA host.
 
 Preserves the existing native franking grammar, including its historical domain

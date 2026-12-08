@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 use super::*;
 mod full_resume;
 use ramflux_protocol::custody::pairing::context_v3::{RoleContextV3, TranscriptV3};

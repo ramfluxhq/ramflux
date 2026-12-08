@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Reorder admission: durable W0 first, then RAM refs, one gap timer, coalesced catch-up.
 use ramflux_storage::ReceiveStageResult;

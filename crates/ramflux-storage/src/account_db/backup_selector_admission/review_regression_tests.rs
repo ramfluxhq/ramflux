@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Restore regressions for actor authority and fences added after classification.
 use super::super::backup_merge::BackupMergeMode;

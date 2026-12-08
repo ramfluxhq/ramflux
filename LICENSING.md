@@ -18,7 +18,7 @@ Every source file carries an SPDX identifier on the first lines:
 
 ```rust
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 ```
 
 Client repositories use `AGPL-3.0-or-later` instead. CI and the PR checklist

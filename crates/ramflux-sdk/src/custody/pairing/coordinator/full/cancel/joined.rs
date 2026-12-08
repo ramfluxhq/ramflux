@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Root-owned worker completion publishes a private reply before its readiness notification.
 use super::{AtomicBool, FullRuntimeCancel, Ordering};

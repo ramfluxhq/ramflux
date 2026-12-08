@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Live push, abrupt process death, offline sends, and durable resume with exact node ACKs.
 #![cfg(all(unix, feature = "itest-memory-vault"))]

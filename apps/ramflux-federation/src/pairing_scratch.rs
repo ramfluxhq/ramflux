@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Listener payload accounting only. All role tokens, permits and account slots stay on the node.
 use ramflux_node_core::pairing_relay::PairingRelayError;

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026 Span Brain
+# Copyright (c) 2026 Sylvode LLC
 """Independent scalar and keyless-row framing vectors; no product code or Rust crypto.
 
 Uses the repository's vendored pure Python BLAKE3 reference port. --write regenerates

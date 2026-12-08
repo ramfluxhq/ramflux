@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! A3 discovery. The lease is confidential; authority requires both SAS-pinned branch proofs.
 use super::super::{

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! `CONTROL_A2I` (operation 11): a signed control event between two participants.
 //! The typed event converts to the native signed document and its signature is checked against

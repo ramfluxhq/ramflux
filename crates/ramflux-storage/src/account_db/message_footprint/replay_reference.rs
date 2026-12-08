@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Indexed replay aliases become honest deleted references at the projection erasure boundary.
 use super::AccountDb;

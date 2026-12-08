@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Present source ciphertext needs an ordinary durable remote-upload receipt, never absence.
 use crate::{StorageError, database::Connection};

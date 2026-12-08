@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Real keyed `AccountDb` fixtures; replacement work stays paused across privacy mutations.
 use super::*;

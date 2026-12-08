@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Explicit topic mapping and K11 metadata row construction; no arbitrary payload serialization.
 use super::{A2iControlEvent, RamfluxClient, SdkError, Value, field, json, metadata};

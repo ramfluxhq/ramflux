@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! One checkpoint transaction owns the aborted reason and its durable counter in
 //! both WAL and redb-only modes. No tentative content or replay tuple is encoded.

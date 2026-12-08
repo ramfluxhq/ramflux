@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Keep the initiating private input window alive until the recipient actually stages.
 use super::{Join, LocalResult, PairingActor, SdkError, terminal};

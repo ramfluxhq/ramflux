@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Device pairing capability and node opt-in, shared by pairing HTTP/native admission and
 //! capability discovery. A node enables pairing with `RAMFLUX_DEVICE_PAIRING_ENABLED=1`; only an

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 //! Dormant publication guard shared by local and S3 data paths after operation admission.
 //! Native token/PoP verification and nonce consumption must precede this helper.
 use ramflux_node_core::attachment::{

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Listener descriptor reservation and recoverable accept failures.
 use crate::{CustodyPoolSettings, NodeCoreError};

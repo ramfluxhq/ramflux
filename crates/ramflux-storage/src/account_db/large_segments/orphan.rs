@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 //! Bounded discovery of file generations whose metadata was lost before resource registration.
 use super::{SegmentStore, StorageError, lease};
 use rusqlite::params;

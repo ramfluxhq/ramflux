@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Commit of an authorized rebind (AGENT-IDENTITY-01 stage D4, contract 7.5). The agent master
 //! certifies the next range against the stored certificate; the agent's self-signing key recertifies

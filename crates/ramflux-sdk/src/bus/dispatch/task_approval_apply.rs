@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Isolated decision application uses the executor's own immutable approval source.
 use super::{Packet, Payload, invalid, key};

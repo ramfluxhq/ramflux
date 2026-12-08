@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Fixed-owner PRIVATE base projection only. No live selection, receipt or native authority.
 use super::{FamilyRule, copy_full_scalar_record, full_transfer_catalog};

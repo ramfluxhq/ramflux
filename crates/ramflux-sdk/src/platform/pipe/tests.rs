@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Carrier tests for the M2 acceptance: a second user is refused, a pre-created pipe name is
 //! refused by the daemon and by the client, and a low-integrity token is refused.

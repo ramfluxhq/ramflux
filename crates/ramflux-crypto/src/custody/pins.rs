@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Durable authenticated mode, certificate, head and denial floors.
 use super::{VerifiedRecord, validate::reject};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Bounded source-row encoding for explicit fixed-width SQL owners only.
 use super::{CodecRule, FamilyRule, FamilySelector, copy_full_scalar_record};

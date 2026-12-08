@@ -99,6 +99,6 @@ Ramflux is open-core:
 - Official interactive client repositories, including the terminal UI client,
   are licensed under AGPL-3.0-or-later with the project exception described in
   their repositories.
-- The Ramflux name and logo are trademarks of Span Brain; see `TRADEMARKS.md`.
+- The Ramflux name and logo are trademarks of Sylvode LLC; see `TRADEMARKS.md`.
 
-Ramflux is part of Span Brain.
+Ramflux is part of Sylvode LLC ([sylvode.org](https://sylvode.org)).

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Candidate-bound approval after lost SAS flags. Actual cold actor reconstruction is separate.
 #[cfg(test)]

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 use ramflux_agent_host::{AgentBus, Config, Error, Result, Rule};
 use ramflux_sdk::{LocalBusFrame, LocalBusFrameKind};
 use serde_json::{Value, json};

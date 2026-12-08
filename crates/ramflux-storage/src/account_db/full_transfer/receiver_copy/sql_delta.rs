@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Local B-to-B row differences. This never accepts a peer database or wire schema.
 use crate::{AccountDbKey, StorageError};

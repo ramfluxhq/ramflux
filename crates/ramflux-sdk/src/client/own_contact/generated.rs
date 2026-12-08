@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Named same-root Sync adapters reuse native contact import and sticky restrictions.
 use super::{Contact, OwnContactReceiveMode};

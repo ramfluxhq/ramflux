@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! `rf root snapshot` and `rf root commit` for one shared data root.
 #![allow(clippy::wildcard_imports)]

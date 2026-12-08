@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Explicit Move primary intent. The old selected-key DTO cannot become a full-copy request.
 use super::{DeviceRef, PairingWire, Result, budget, name, reference, require, rights};

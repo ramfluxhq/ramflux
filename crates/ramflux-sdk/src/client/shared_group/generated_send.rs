@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Typed group controls preserve native signed proof leaves without a JSON carrier.
 use super::{GroupControlBody, GroupControlPacket, TransferBody, TransferControl};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Conversation intent resolves authenticated routes before using the ordinary SDK send paths.
 use crate::attachment_send::send_journal;

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 use super::{
     AttachmentBackend, BackendCommit, BackendEntry, BackendError, BackendSegment, OBJECTS, Object,
     ReadableDatabase, ReadableTable, Record, SEGMENTS, chunk_length, decode, encode, hex, range,

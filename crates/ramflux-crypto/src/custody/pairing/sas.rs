@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Committed X25519 SAS: full-context SHA-256 commitments, TH-salted HKDF, role MACs, channel AEAD.
 use super::cleanup::PairingSecrets;

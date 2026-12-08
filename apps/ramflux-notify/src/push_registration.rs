@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Node-owned provider configuration and current device authority protect production routes.
 use ramflux_node_core::{NodeCoreError, NotifyRedbStore};

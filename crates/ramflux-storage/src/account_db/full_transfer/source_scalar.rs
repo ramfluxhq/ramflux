@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Encrypted, fixed-owner base-row spool. SQLite key order is the protocol's encoded order.
 use super::source_owner::SourceContext;

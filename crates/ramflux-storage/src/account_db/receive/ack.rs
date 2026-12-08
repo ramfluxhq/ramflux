@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! WA: one sorted positive max-64 ACK-intent batch with an exact result set.
 //! A terminal outcome settles in ONE transaction: the intent is deleted and its

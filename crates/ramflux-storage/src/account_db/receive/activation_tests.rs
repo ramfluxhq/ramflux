@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! First-leg `activation_revert_preserves_ledger`: discriminator, guards, crash cuts.
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]

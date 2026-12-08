@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Native home-relay proof fixture using real TLS exporters and signed proxy receipts.
 use ramflux_crypto::custody::*;

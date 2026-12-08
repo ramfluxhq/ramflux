@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Conditional private-register courier plans; the writer owns every ratchet/store change.
 use super::{RamfluxClient, Reference, SdkError, State, g, refresh::Generation, refused};

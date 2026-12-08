@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! The same root authority signs both the public profile and its device-set publication.
 use crate::{CryptoError, IdentityRoot, identity_binding::invalid};

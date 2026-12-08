@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Typed native error projection at SDK envelope fields; business objects are never scanned.
 use crate::bindings::ErrorDetails;

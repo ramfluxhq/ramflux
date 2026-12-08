@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 //! Durable scoped registration; operation admission and retirement are separate owners.
 mod admission;
 #[cfg(any(test, feature = "test-support"))]

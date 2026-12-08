@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Direct old-DB migration preserves C and classifies (C,S] as `legacy_unverified`.
 #![allow(clippy::expect_used, clippy::panic)]

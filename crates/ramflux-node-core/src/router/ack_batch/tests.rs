@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! T5/T6/T19: durable equivalence, failure atomicity and guard-bound ACK capacity.
 #![allow(clippy::expect_used, clippy::panic, reason = "regression assertions")]

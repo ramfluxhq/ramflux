@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Historical name-only group counters never satisfy root-qualified replay lookups.
 use crate::{StorageError, database::Connection};

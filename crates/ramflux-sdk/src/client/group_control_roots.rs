@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Signed group root context and bounded provenance for legacy invite/accept resolution.
 use crate::client::identity_authority::HeadUse;

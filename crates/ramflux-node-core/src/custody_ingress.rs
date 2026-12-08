@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Pre-authentication listener bounds and optional authenticated node capacity; no eviction.
 use crate::custody_budget_log::{CustodyAdmissionRefusal, node_retry, refuse};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! The Windows tick-count call of the app-lock clock. It counts through system sleep and
 //! hibernation, which `std::time::Instant` may not. Only this private FFI boundary permits

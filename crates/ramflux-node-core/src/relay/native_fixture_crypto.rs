@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 //! Shared native-service authenticated test fixtures, excluded from production features.
 use crate::{
     FEDERATED_ISSUER_TRUST_SNAPSHOT_SCHEMA, FederatedIssuerTrustSnapshot,

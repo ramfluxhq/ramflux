@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Real encrypted backup merge: an archive cannot undo content-free erase floors.
 use super::{AccountDb, backup_database::BackupDatabase};

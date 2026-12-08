@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Bounded public display snapshots. Tokens and private inputs have no event variant.
 use super::{Arc, Entry, PairingActor, Path, SdkError};

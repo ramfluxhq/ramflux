@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Content-free diagnostics for raw quota holds; ledger/native bounds own retained work.
 use crate::client::identity_authority::HeadUse;

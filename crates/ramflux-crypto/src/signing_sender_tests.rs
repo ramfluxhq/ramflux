@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 use super::*;
 #[test]
 fn generic_v2_senders_use_checked_transcript() -> Result<(), Box<dyn std::error::Error>> {

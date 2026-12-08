@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026 Span Brain
+# Copyright (c) 2026 Sylvode LLC
 """Independent complete signed group HistoryItem vectors, using PUBLIC fixture seeds only.
 
 Run on QA with blake3 and cryptography. The custody fixture already pins its

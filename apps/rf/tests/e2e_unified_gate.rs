@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Whole-module gate for unified messages: real router, gateway and node services, two daemons
 //! with separate stores. Three read-model rows need active message schema v1 and report dormancy

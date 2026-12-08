@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Lossless historical metadata fields; conversion grants no membership authority.
 use super::super::{historical::Membership, own_history::TaskExportMetadata};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Same-root task history forwarding, with causal-prefix and original-signer verification.
 use super::{AcceptedEvent, TaskHistory, carrier::Carrier, invalid};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! SQL / inbox-request / outgoing-ACK / hold-delete hooks. The authority on each
 //! event is the real token the executor minted, never a caller-supplied label.

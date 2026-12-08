@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Root-sized registration candidates and reversible admission deltas.
 use super::{IdentityDeviceRecord, RegistrationPolicy, RegistrationTrustTier};

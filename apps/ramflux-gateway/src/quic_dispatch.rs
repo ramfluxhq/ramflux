@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 use crate::{RouterMeshClient, router_get_json_async, router_post_json, router_post_json_async};
 use std::time::Instant;

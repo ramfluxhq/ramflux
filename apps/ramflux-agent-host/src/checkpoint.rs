@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 //! Crash-safe cursor plus one write-ahead reply. No account keys are stored here.
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};

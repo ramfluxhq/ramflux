@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Durable local record of each agent creation request. One JSON file per request id, written
 //! with a temporary file, `sync_all` and an atomic rename. The record holds public bytes and

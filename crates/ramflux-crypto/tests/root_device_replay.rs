@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Revocation and proof replay cannot cross accounts that reuse a device name.
 use ramflux_crypto::*;

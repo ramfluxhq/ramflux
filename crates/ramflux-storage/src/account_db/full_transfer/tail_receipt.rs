@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Tail semantic receipts require both actual B application passes and durable local progress.
 use super::{FullTailEndpoint, FullTransferStage};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Request paths for default-level logs. Several routes carry a principal, device or delivery id
 //! as their last segment, so logs keep the route shape and hide that segment.

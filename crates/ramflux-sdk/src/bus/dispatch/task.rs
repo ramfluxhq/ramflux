@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Account-authorized task authoring; ingress is a typed local request, never a peer event map.
 use crate::client::task::invalid;

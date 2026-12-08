@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Registration proof receipts expire with their signed proof; live receipts are never evicted.
 use serde::{Deserialize, Deserializer, Serialize};

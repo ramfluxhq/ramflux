@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Client-local adapter ownership; ceremony decisions remain in the daemon's SDK actor.
 use super::super::{CAbiError, CAbiResult, RamfluxErrorCode};

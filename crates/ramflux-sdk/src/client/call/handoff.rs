@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! One-shot move of a live call's media session into this account's in-process slot.
 //! Credentials are wiped from the call record, never serialized, and never logged.

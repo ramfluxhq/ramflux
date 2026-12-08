@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Lossless typed Call/native bridge. Native signatures and lease consent keep their owners.
 use super::{g, refused};

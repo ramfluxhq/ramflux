@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Canonically escaped RFC 6901 pointers; streaming additionally forbids array traversal.
 use super::Reject;

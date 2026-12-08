@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Cold original-A tail display and rollback pins use retained J6/cleanup evidence.
 use super::{FullInstalledTailScope, FullTransferStage};

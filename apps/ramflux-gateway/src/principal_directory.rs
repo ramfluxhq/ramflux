@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Directory lookups run only after gateway authentication and node-wide quota admission.
 use crate::{GatewayQuicContext, GatewaySendHandle, GatewaySessionRuntime, router_post_json_async};

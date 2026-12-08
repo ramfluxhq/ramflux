@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 //! Account-qualified native reference associations and immutable retirement delivery work.
 use super::AccountDb;
 use crate::StorageError;

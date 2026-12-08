@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026 Span Brain
+# Copyright (c) 2026 Sylvode LLC
 
 # Fetch/build with the runner's public egress, then run the unchanged test
 # selection with private loopback and no route to QA or its other workloads.

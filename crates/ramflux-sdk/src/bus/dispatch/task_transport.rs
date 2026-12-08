@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Complete verified task fan-out, sealed once and submitted through the ordinary gateway delivery paths.
 use crate::bus::task_delivery::{Delivery as SealedDelivery, Destination};

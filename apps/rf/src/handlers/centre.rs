@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Offline node key helpers for the central beta allowlist (NN-CENTRAL-NODE-ALLOWLIST-01 sections 2 and 8.1).
 //! Reads the node signing seed like custody provisioning does and never prints a private key.

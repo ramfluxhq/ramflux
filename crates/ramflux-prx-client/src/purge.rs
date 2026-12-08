@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Agent memory purge (`agent_memory_purge_v1`). Purge is never part of `DELETE`.
 //! A purge of an agent that is still active is `409 agent_not_retired`.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Explicit local fixtures for reserved `.test` names; production DNS and TLS stay unchanged.
 use crate::TransportError;

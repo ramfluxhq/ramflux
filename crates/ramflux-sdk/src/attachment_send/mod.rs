@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Account-scoped file prepare, one authored Inner, and import.
 //! `large_attachments` stays off until an account record enables it.

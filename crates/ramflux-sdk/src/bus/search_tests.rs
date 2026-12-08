@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Real supervisor ingress must refuse before even looking up the requested account.
 use super::{state::LocalBusConnectionState, supervisor::Supervisor};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Receipt-subtracted page coverage. W1 done, crash before W2, router expires.
 #![allow(clippy::expect_used, clippy::panic)]

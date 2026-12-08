@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! The actual SDK/RfdBus exchange classifies error codes, never words inside error messages.
 use super::support::{Fixture, TestResult};

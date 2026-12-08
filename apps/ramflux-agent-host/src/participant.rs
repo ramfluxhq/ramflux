@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 //! Revalidate current rfd projections before reading content and immediately before sending.
 use crate::{AgentBus, Checkpoint, Error, Result};
 use serde_json::{Value, json};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! The Snapshot arm selects the existing native snapshot and seed codecs explicitly.
 use super::{bootstrap::SharedGroupPacket, invalid};
