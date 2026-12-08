@@ -13,6 +13,9 @@ pub enum MlsError {
     /// Suite, kind, proposal type, sender type, kind limit, commit right or roster check failed.
     #[error("policy rejected: {0}")]
     PolicyRejected(String),
+    /// A peer's `KeyPackage` uses a ciphersuite outside [`crate::SUPPORTED_SUITES`].
+    #[error("peer ciphersuite unsupported")]
+    PeerSuiteUnsupported,
     /// An input exceeded its byte bound before parsing.
     #[error("too large: {0}")]
     TooLarge(String),
@@ -64,6 +67,7 @@ impl MlsError {
         match self {
             Self::CredentialRejected(_) => "credential_rejected",
             Self::PolicyRejected(_) => "policy_rejected",
+            Self::PeerSuiteUnsupported => "peer_suite_unsupported",
             Self::TooLarge(_) => "too_large",
             Self::WrongEpoch => "wrong_epoch",
             Self::DecryptFailed => "decrypt_failed",

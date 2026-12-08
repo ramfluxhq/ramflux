@@ -14,8 +14,10 @@
 //!   and the directory-path [`DeviceAuthority`] (`credential::authority`).
 //! * `group`: group configuration, the facade and the single gate that owns every merge.
 //!
-//! Suite: only `MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519` (0x0001). The provider also accepts
-//! 0x0002 and 0x0003, so the pin is enforced by the gate, not by the provider.
+//! Suite: only `MLS_128_MLKEM768X25519_AES256GCM_SHA384_Ed25519` (0x0011, hybrid X-Wing KEM,
+//! draft-ietf-mls-pq-ciphersuites-08). The provider also accepts other suites, so the pin is
+//! enforced by the gate ([`SUPPORTED_SUITES`]), not by the provider. The large-group join seal and
+//! join results use the same suite's HPKE configuration.
 //!
 //! Past epochs: groups keep the receive secrets of the last [`MAX_PAST_EPOCHS`] (3) epochs so that
 //! delayed application messages still decrypt. The cost is that a compromise of the device exposes
@@ -29,7 +31,6 @@
 pub mod credential;
 mod error;
 pub mod group;
-pub mod kat;
 pub mod provider;
 pub mod signer;
 pub mod storage;
@@ -58,10 +59,28 @@ pub use storage::message_secrets_row_key;
 
 use openmls::prelude::Ciphersuite;
 
-/// The only accepted ciphersuite, `MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519` (RFC 9420 17.1).
-pub const MLS_SUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
-/// Wire code point of [`MLS_SUITE`].
-pub const MLS_SUITE_CODE: u16 = 0x0001;
+/// The ciphersuite of every new group and own `KeyPackage`:
+/// `MLS_128_MLKEM768X25519_AES256GCM_SHA384_Ed25519` (X-Wing / HKDF-SHA384 / AES-256-GCM /
+/// Ed25519, draft-ietf-mls-pq-ciphersuites-08). The code point is a draft one: a change of code
+/// point or of the X-Wing key derivation is a data wipe before v1.
+pub const DEFAULT_SUITE: Ciphersuite = Ciphersuite::MLS_128_MLKEM768X25519_AES256GCM_SHA384_Ed25519;
+/// Wire code point of [`DEFAULT_SUITE`].
+pub const DEFAULT_SUITE_CODE: u16 = 0x0011;
+/// Every suite a group, `KeyPackage` or Welcome may use. Leaves advertise this list; creation picks
+/// the first entry every invitee supports. The beta lists only [`DEFAULT_SUITE`].
+pub const SUPPORTED_SUITES: &[Ciphersuite] = &[DEFAULT_SUITE];
+
+/// Whether `suite` is one of [`SUPPORTED_SUITES`].
+#[must_use]
+pub fn suite_supported(suite: Ciphersuite) -> bool {
+    SUPPORTED_SUITES.contains(&suite)
+}
+
+/// Whether the wire code point `code` is one of [`SUPPORTED_SUITES`].
+#[must_use]
+pub fn suite_code_supported(code: u16) -> bool {
+    SUPPORTED_SUITES.iter().any(|suite| u16::from(*suite) == code)
+}
 /// Credential type of a device credential (direct-message groups).
 pub const CREDENTIAL_TYPE_DEVICE: u16 = 0xF0D1;
 /// Credential type of a pseudonym credential (groups).

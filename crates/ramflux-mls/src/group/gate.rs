@@ -34,7 +34,9 @@ use crate::credential::{self, CredentialPolicy, DeviceAuthority, GroupKind, Memb
 use crate::provider::RfMlsProvider;
 use crate::signer::LeafSigner;
 use crate::storage::kv::{MlsKv, MlsKvError};
-use crate::{CREDENTIAL_TYPE_DEVICE, CREDENTIAL_TYPE_PSEUDONYM, LEAF_CAP, MLS_SUITE, MlsError};
+use crate::{
+    CREDENTIAL_TYPE_DEVICE, CREDENTIAL_TYPE_PSEUDONYM, LEAF_CAP, MlsError, suite_supported,
+};
 use ramflux_crypto::large_group::Genesis;
 
 /// What a successful Welcome produced.
@@ -149,8 +151,8 @@ impl<K: MlsKv> Gate<'_, '_, K> {
         key_package: &KeyPackage,
         directory: bool,
     ) -> Result<MemberIdentity, MlsError> {
-        if key_package.ciphersuite() != MLS_SUITE {
-            return Err(policy("key package ciphersuite is not 0x0001"));
+        if !suite_supported(key_package.ciphersuite()) {
+            return Err(MlsError::PeerSuiteUnsupported);
         }
         let leaf = key_package.leaf_node();
         let mut identity = if directory {
@@ -176,8 +178,10 @@ impl<K: MlsKv> Gate<'_, '_, K> {
         leaf_cap: usize,
         ctx: &CommitCtx<'_>,
     ) -> Result<super::AuthenticatedCommit, MlsError> {
-        if staged.group_context().ciphersuite() != MLS_SUITE || group.ciphersuite() != MLS_SUITE {
-            return Err(policy("group ciphersuite is not 0x0001"));
+        if staged.group_context().ciphersuite() != group.ciphersuite()
+            || !suite_supported(group.ciphersuite())
+        {
+            return Err(policy("group ciphersuite is not supported"));
         }
         let current = leaf_count(group);
         let adds = staged.add_proposals().count();
@@ -427,7 +431,7 @@ impl<K: MlsKv> Gate<'_, '_, K> {
                 .propose_adds(key_packages.iter().cloned())
                 .load_psks(self.provider.storage())
                 .map_err(MlsError::mls)?
-                .build(self.provider.rand(), self.provider.crypto(), signer, |_| true)
+                .build(self.provider.crypto(), signer, |_| true)
                 .map_err(MlsError::mls)?
                 .stage_commit(self.provider)
                 .map_err(MlsError::mls)?;
@@ -464,7 +468,7 @@ impl<K: MlsKv> Gate<'_, '_, K> {
             .propose_adds([key_package])
             .load_psks(self.provider.storage())
             .map_err(MlsError::mls)?
-            .build(self.provider.rand(), self.provider.crypto(), signer, |_| true)
+            .build(self.provider.crypto(), signer, |_| true)
             .map_err(MlsError::mls)?
             .stage_commit(self.provider)
             .map_err(MlsError::mls)?;
@@ -516,7 +520,7 @@ impl<K: MlsKv> Gate<'_, '_, K> {
                 .propose_removals(leaves.iter().copied())
                 .load_psks(self.provider.storage())
                 .map_err(MlsError::mls)?
-                .build(self.provider.rand(), self.provider.crypto(), signer, |_| true)
+                .build(self.provider.crypto(), signer, |_| true)
                 .map_err(MlsError::mls)?
                 .stage_commit(self.provider)
                 .map_err(MlsError::mls)?;
@@ -614,8 +618,8 @@ impl<K: MlsKv> Gate<'_, '_, K> {
         .build()
         .map_err(MlsError::mls)?;
         let context = staged.group_context();
-        if context.ciphersuite() != MLS_SUITE {
-            return Err(policy("welcome ciphersuite is not 0x0001"));
+        if !suite_supported(context.ciphersuite()) {
+            return Err(policy("welcome ciphersuite is not supported"));
         }
         let binding = RfConversation::from_extensions(context.extensions())?;
         let kind = kind_from_context(context.extensions(), binding.as_ref())?;
@@ -698,8 +702,8 @@ impl<K: MlsKv> Gate<'_, '_, K> {
         message: ProtocolMessage,
         leaf_cap: usize,
     ) -> Result<ReceivedMessage, MlsError> {
-        if group.ciphersuite() != MLS_SUITE {
-            return Err(policy("group ciphersuite is not 0x0001"));
+        if !suite_supported(group.ciphersuite()) {
+            return Err(policy("group ciphersuite is not supported"));
         }
         // Rule V (W1): no wall clock in commit validity, so the lifetime check is skipped.
         let processed = group

@@ -95,10 +95,9 @@ impl GroupEngine<'_> {
         now: u64,
     ) -> Result<(), SdkError> {
         let id = group_id(&record.packet)?;
-        let join_pk: [u8; 32] =
-            record.packet.join_pk.as_slice().try_into().map_err(|_| refused("join key"))?;
+        let join_pk = record.packet.join_pk.clone();
         match record.packet.phase {
-            OFFER => self.prepare_exchange(store, record, &id, join_pk, now),
+            OFFER => self.prepare_exchange(store, record, &id, &join_pk, now),
             PREPARED => {
                 let opened = target_roster(self.client, &record.packet)?;
                 let group = commit::load_group(store, &id)?;
@@ -188,7 +187,7 @@ impl GroupEngine<'_> {
         store: &Store,
         record: &mut Exchange,
         id: &[u8; 32],
-        join_pk: [u8; 32],
+        join_pk: &[u8],
         now: u64,
     ) -> Result<(), SdkError> {
         let pending_rows = store.pending()?;

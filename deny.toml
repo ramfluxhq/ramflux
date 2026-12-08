@@ -62,4 +62,6 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = [
     "https://github.com/unicode-rs/unicode-normalization",
     "https://github.com/unicode-rs/unicode-segmentation",
+    # openmls fork pinned at one commit (draft-08 PQ code points) until upstream releases it.
+    "https://github.com/ramfluxhq/openmls",
 ]

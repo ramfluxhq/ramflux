@@ -251,7 +251,7 @@ impl LargeGroupHost {
                 held_admin: Vec::new(),
                 held_leave: Vec::new(),
                 held_leave_since_ms: 0,
-                join_pk: genesis.join_pk_0,
+                join_pk: genesis.join_pk_0.clone(),
                 pending_member: 0,
                 pending_outsider: 0,
                 voidable_seq: 0,

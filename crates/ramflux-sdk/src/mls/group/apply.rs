@@ -580,7 +580,7 @@ fn project_commit(
         super::ban::clear_projection_undo(parts.store, &group.group_id)?;
     }
     super::ban_policy::accept(parts.store, group, entry, &before)?;
-    if let Some(public) = header.join_pk_new {
+    if let Some(public) = &header.join_pk_new {
         super::rotation::note_public(parts.store, group, public, entry.appended_at_ms)?;
     }
     group.last_commit_ms = now_ms;
@@ -983,7 +983,7 @@ async fn resubmit(
         commit::merge_own(parts, group, now_ms)?;
         let envelope = ramflux_crypto::large_group::Envelope::decode(&out.bytes)
             .map_err(|error| fail("bad_request", error.to_string()))?;
-        if let Some(public) = envelope.header.join_pk_new {
+        if let Some(public) = &envelope.header.join_pk_new {
             super::rotation::note_public(parts.store, group, public, receipt.appended_at_ms)?;
         }
     }

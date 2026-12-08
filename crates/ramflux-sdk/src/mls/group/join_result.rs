@@ -7,10 +7,10 @@ use super::{
     store::{JoinPhase, PendingRow, Store},
 };
 use crate::SdkError;
-use openmls_traits::{crypto::OpenMlsCrypto, types::HpkeCiphertext};
+use openmls_traits::types::HpkeCiphertext;
 use ramflux_crypto::large_group::join_decision::{
     JOIN_RESULT_INFO, JoinDecision, JoinNoteBody, JoinNotePlain, JoinOutcomeReceipt, JoinPollReply,
-    NOTE_BYTES, NOTE_PLAIN_BYTES, PrivateJoinResult,
+    NOTE_BYTES, NOTE_PLAIN_BYTES, PrivateJoinResult, RESULT_KEM_BYTES, RESULT_TAG_BYTES,
 };
 use ramflux_crypto::large_group::{
     AuthorityLink, AuthorityState, EnvAuth, EnvKind, Genesis, LgReader, LgWriter, Lifecycle,
@@ -141,18 +141,10 @@ pub(super) fn aad(gid: &[u8; 32], p: &[u8; 32], nonce: &[u8; 16], id: &[u8; 16])
     e.fixed(gid).fixed(p).fixed(nonce).fixed(id);
     e.finish()
 }
-pub(super) fn seal(pk: &[u8; 32], aad: &[u8], plain: &[u8]) -> Result<Vec<u8>, SdkError> {
-    let crypto = crate::mls::process_crypto()?;
-    let sealed = OpenMlsCrypto::hpke_seal(
-        crypto.crypto(),
-        join::hpke_config(),
-        pk,
-        JOIN_RESULT_INFO,
-        aad,
-        plain,
-    )
-    .map_err(|_| invalid("private result seal"))?;
-    if sealed.kem_output.as_slice().len() != 32 {
+pub(super) fn seal(pk: &[u8], aad: &[u8], plain: &[u8]) -> Result<Vec<u8>, SdkError> {
+    let sealed = super::join_key::seal(pk, JOIN_RESULT_INFO, aad, plain)
+        .map_err(|_| invalid("private result seal"))?;
+    if sealed.kem_output.as_slice().len() != RESULT_KEM_BYTES {
         return Err(invalid("private result KEM size"));
     }
     let mut result = sealed.kem_output.as_slice().to_vec();
@@ -160,23 +152,15 @@ pub(super) fn seal(pk: &[u8; 32], aad: &[u8], plain: &[u8]) -> Result<Vec<u8>, S
     Ok(result)
 }
 fn open(sk: &[u8; 32], aad: &[u8], bytes: &[u8]) -> Result<Vec<u8>, SdkError> {
-    if bytes.len() < 48 || bytes.len() > NOTE_BYTES {
+    if bytes.len() < RESULT_KEM_BYTES + RESULT_TAG_BYTES || bytes.len() > NOTE_BYTES {
         return Err(invalid("private result size"));
     }
-    let input = HpkeCiphertext {
-        kem_output: bytes.get(..32).ok_or_else(|| invalid("KEM"))?.to_vec().into(),
-        ciphertext: bytes.get(32..).ok_or_else(|| invalid("ciphertext"))?.to_vec().into(),
-    };
-    let crypto = crate::mls::process_crypto()?;
-    OpenMlsCrypto::hpke_open(
-        crypto.crypto(),
-        join::hpke_config(),
-        &input,
-        sk,
-        JOIN_RESULT_INFO,
-        aad,
-    )
-    .map_err(|_| invalid("private result authentication"))
+    let (kem, ciphertext) =
+        bytes.split_at_checked(RESULT_KEM_BYTES).ok_or_else(|| invalid("KEM"))?;
+    let input =
+        HpkeCiphertext { kem_output: kem.to_vec().into(), ciphertext: ciphertext.to_vec().into() };
+    super::join_key::open(sk, JOIN_RESULT_INFO, aad, &input)
+        .map_err(|_| invalid("private result authentication"))
 }
 fn verify_receipt(
     row: &PendingRow,

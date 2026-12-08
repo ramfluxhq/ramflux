@@ -82,8 +82,6 @@ pub(crate) enum MlsAction {
     Status(MlsStatusArgs),
     /// Print the BLAKE3 digest of an exporter secret.
     Export(MlsExportArgs),
-    /// Run the crypto-basics known-answer vectors of a JSON file.
-    Kat(MlsKatArgs),
     /// Pin one signature key (interop peer or group roster).
     Trust(MlsTrustArgs),
 }
@@ -199,12 +197,6 @@ pub(crate) struct MlsExportArgs {
     pub(crate) context_hex: String,
     #[arg(long)]
     pub(crate) len: u32,
-}
-
-#[derive(Args)]
-pub(crate) struct MlsKatArgs {
-    #[arg(long)]
-    pub(crate) path: PathBuf,
 }
 
 #[derive(Args)]

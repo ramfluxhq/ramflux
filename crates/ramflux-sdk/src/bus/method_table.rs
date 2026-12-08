@@ -159,7 +159,6 @@ methods! {
         "debug.mls.status",
         "debug.mls.observe",
         "debug.mls.export",
-        "debug.mls.kat",
         "debug.mls.trust_pinned",
         "debug.mls.welcome",
         "debug.mls.check_leaf",

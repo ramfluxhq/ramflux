@@ -36,8 +36,9 @@ pub(crate) async fn debug_dispatch(
             schedule(&account.client, &engine, &account_id, &id, body)?
         }
         "debug.mls.group.device_prepare" => {
-            let join_pk = host::b64_fixed(text(body, "join_pk")?)?;
-            let prepared = engine.join_own_device(id, text(body, "host_node")?, join_pk, now_ms)?;
+            let join_pk = host::b64_bytes(text(body, "join_pk")?)?;
+            let prepared =
+                engine.join_own_device(id, text(body, "host_node")?, &join_pk, now_ms)?;
             if let Some(raw) = body.get("roster").and_then(Value::as_str) {
                 join::sign_device_request(
                     &account.client,

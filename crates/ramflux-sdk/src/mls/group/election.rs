@@ -282,7 +282,7 @@ pub(super) fn reject_ready(
         requested_at: 0,
         expires_at: ready.expires,
         request_nonce: ready.entry.nonce,
-        reply_hpke_pk: [0; 32],
+        reply_hpke_pk: Vec::new(),
         request_hash: ready.request_hash,
         outcome: None,
     };

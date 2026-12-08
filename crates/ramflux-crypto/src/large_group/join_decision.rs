@@ -7,7 +7,16 @@ use super::{ActiveBanSet, LgError, LgReader as Dec, LgWriter as Enc};
 use ed25519_dalek::{Signature, Signer as _, SigningKey, Verifier as _, VerifyingKey};
 
 pub const NOTE_BYTES: usize = 65_536;
-pub const NOTE_PLAIN_BYTES: usize = NOTE_BYTES - 32 - 16;
+/// HPKE encapsulated-key size of the group suite 0x0011 (X-Wing): the fixed prefix of every
+/// sealed private result.
+pub const RESULT_KEM_BYTES: usize = 1_120;
+/// AEAD tag size of the group suite's HPKE (AES-256-GCM).
+pub const RESULT_TAG_BYTES: usize = 16;
+pub const NOTE_PLAIN_BYTES: usize = NOTE_BYTES - RESULT_KEM_BYTES - RESULT_TAG_BYTES;
+/// Largest sealed private decline or ban result (`encrypted_reply`).
+pub const MAX_REFUSAL_REPLY_BYTES: usize = 4_096;
+/// Largest encoded outcome receipt (a refusal carries its sealed reply).
+pub const MAX_RECEIPT_BYTES: usize = 8_192;
 pub const NOTE_SLOTS: usize = 4;
 pub const MAILBOX_BYTES: usize = 8 * 1024 * 1024;
 pub const JOIN_POLL_BYTES: usize = 512 * 1024;
@@ -116,7 +125,7 @@ impl JoinOutcomeReceipt {
             2 => JoinDecision::Refused {
                 issuer_p: d.fixed()?,
                 authority_hash: d.fixed()?,
-                encrypted_reply: d.var(1024)?.to_vec(),
+                encrypted_reply: d.var(MAX_REFUSAL_REPLY_BYTES)?.to_vec(),
             },
             3 => JoinDecision::Cancelled { cancel_id: d.fixed()? },
             4 => JoinDecision::Expired { expired_at: d.u64()? },
@@ -192,7 +201,7 @@ impl JoinPollReply {
             authority.push(d.var(16 * 1024)?.to_vec());
         }
         let active = ActiveBanSet::decode(d.var(NOTE_BYTES + 256)?)?;
-        let raw = d.var(2048)?;
+        let raw = d.var(MAX_RECEIPT_BYTES)?;
         let receipt = if raw.is_empty() { None } else { Some(JoinOutcomeReceipt::decode(raw)?) };
         let welcome = d.var(32 * 1024)?.to_vec();
         let count = d.u8()?;

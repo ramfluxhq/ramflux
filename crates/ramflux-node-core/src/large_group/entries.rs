@@ -346,8 +346,8 @@ impl Cx<'_> {
             self.welcome_store(gid, seq, &welcome_ref, &header.added_p)?;
         }
         let admin_removal = self.apply_commit_roster(gid, head, header, &found, row.appended_ms)?;
-        if let Some(join_pk) = header.join_pk_new {
-            head.join_pk = join_pk;
+        if let Some(join_pk) = &header.join_pk_new {
+            head.join_pk.clone_from(join_pk);
         }
         head.voidable_seq = seq;
         head.voidable_epoch = head.epoch;

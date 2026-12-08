@@ -30,7 +30,7 @@ struct Undo {
     previous_hash: [u8; 32],
     roster: Vec<RosterEntry>,
     admissions: Vec<roster::Admission>,
-    join_pk: [u8; 32],
+    join_pk: Vec<u8>,
     join_sk: [u8; 32],
 }
 
@@ -53,7 +53,7 @@ pub(super) fn remember_undo(
         previous_hash: header.ban_set_hash,
         roster: removed,
         admissions,
-        join_pk: group.join_pk,
+        join_pk: group.join_pk.clone(),
         join_sk: group.join_sk,
     })
     .map_err(reject)?;

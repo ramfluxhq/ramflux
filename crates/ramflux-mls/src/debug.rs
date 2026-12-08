@@ -30,8 +30,8 @@ use crate::provider::RfMlsProvider;
 use crate::signer::LeafSigner;
 use crate::storage::kv::{MlsKv, MlsKvError, RowStats, RowStore, Staged, WriteBatch, WriteOp};
 use crate::{
-    CREDENTIAL_TYPE_DEVICE, CREDENTIAL_TYPE_PSEUDONYM, KEY_PACKAGE_LIFETIME_SECS, LEAF_CAP,
-    MAX_MLS_MESSAGE_BYTES, MLS_SUITE, MlsError,
+    CREDENTIAL_TYPE_DEVICE, CREDENTIAL_TYPE_PSEUDONYM, DEFAULT_SUITE, KEY_PACKAGE_LIFETIME_SECS,
+    LEAF_CAP, MAX_MLS_MESSAGE_BYTES, MlsError,
 };
 
 /// Largest `count` of one bulk add.
@@ -398,7 +398,7 @@ impl<K: MlsKv> Mls<K> {
                     .build(),
             )
         } else {
-            (MLS_SUITE, config::capabilities())
+            (DEFAULT_SUITE, config::capabilities())
         };
         let bundle = KeyPackage::builder()
             .key_package_lifetime(config::key_package_lifetime())
@@ -465,7 +465,7 @@ impl<K: MlsKv> Mls<K> {
             let bundle = KeyPackage::builder()
                 .key_package_lifetime(config::key_package_lifetime())
                 .leaf_node_capabilities(config::capabilities())
-                .build(MLS_SUITE, provider, &signer, credential_with_key)
+                .build(DEFAULT_SUITE, provider, &signer, credential_with_key)
                 .map_err(MlsError::mls)?;
             let kept = if keep {
                 let batch = provider.mls_storage().rows().take_batch()?;

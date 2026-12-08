@@ -337,7 +337,7 @@ fn pending_reply(rows: &[crate::large_group::join::PendingJoin]) -> LgResult<Vec
             .u64(row.requested_at)
             .u64(row.expires_at)
             .fixed(&row.request_nonce)
-            .fixed(&row.reply_hpke_pk)
+            .var(&row.reply_hpke_pk)
             .fixed(&row.request_signature)
             .fixed(&row.request_hash)
             .var(row.receipt.as_deref().unwrap_or_default());
@@ -351,7 +351,7 @@ mod tests {
 
     #[test]
     fn join_key_stale_reply_carries_the_current_key() {
-        let reply = refusal_reply(&LgRefusal::JoinKeyStale { join_pk: [7; 32] });
+        let reply = refusal_reply(&LgRefusal::JoinKeyStale { join_pk: vec![7; 32] });
         assert_eq!(reply.status, "join_key_stale");
         assert_eq!(
             reply.join_pk.as_deref().and_then(decode_b64::<32>),

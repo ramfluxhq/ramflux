@@ -145,17 +145,18 @@ pub(crate) fn split_key_ack(plain: &[u8]) -> Option<(&[u8], &[u8; 64])> {
     Some((body, ack))
 }
 
+/// The invite link payload. It carries no join key: the joiner learns the current key from the
+/// host after the invite proof verifies (`join_key_stale`).
 pub(crate) fn invite_link_bytes(
     host_node_id: &str,
     group_id: &[u8; 32],
     invite_id: &[u8; 16],
     invite_sk: &[u8; 32],
     expires_at: u64,
-    join_pk: &[u8; 32],
 ) -> Vec<u8> {
     let mut enc = LgWriter::default();
     put_var(&mut enc, host_node_id.as_bytes());
-    enc.fixed(group_id).fixed(invite_id).fixed(invite_sk).u64(expires_at).fixed(join_pk);
+    enc.fixed(group_id).fixed(invite_id).fixed(invite_sk).u64(expires_at);
     enc.finish()
 }
 
@@ -173,7 +174,6 @@ pub(crate) struct InviteParts {
     pub invite_id: [u8; 16],
     pub invite_sk: [u8; 32],
     pub expires_at: u64,
-    pub join_pk: [u8; 32],
 }
 
 pub(crate) fn parse_invite_link(link: &str) -> Result<InviteParts, SdkError> {
@@ -194,7 +194,6 @@ pub(crate) fn parse_invite_link(link: &str) -> Result<InviteParts, SdkError> {
         invite_id: read_fixed(&mut dec)?,
         invite_sk: read_fixed(&mut dec)?,
         expires_at: dec.u64().map_err(|error| fail("link_invalid", error.to_string()))?,
-        join_pk: read_fixed(&mut dec)?,
     };
     finish_dec(&dec)?;
     Ok(parts)
@@ -254,7 +253,7 @@ mod tests {
     #[test]
     fn invite_link_round_trip_holds_the_seed_and_rejects_over_512() {
         let sk = [0xAB; 32];
-        let payload = invite_link_bytes("node-a", &[1; 32], &[2; 16], &sk, 90, &[3; 32]);
+        let payload = invite_link_bytes("node-a", &[1; 32], &[2; 16], &sk, 90);
         let link = format_invite_link(&payload).expect("test: invite link fits in 512 bytes");
         let parsed = parse_invite_link(&link).expect("test: invite link parses");
         assert_eq!(parsed.invite_sk, sk, "test: invite link carries the seed");

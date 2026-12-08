@@ -47,7 +47,7 @@ pub struct PendingJoin {
     /// Host expiry time of the queued request, in milliseconds.
     pub expires_at: u64,
     pub request_nonce: [u8; 16],
-    pub reply_hpke_pk: [u8; 32],
+    pub reply_hpke_pk: Vec<u8>,
     pub request_signature: [u8; 64],
     pub request_hash: [u8; 32],
     pub receipt: Option<Vec<u8>>,
@@ -73,11 +73,11 @@ pub struct WelcomeInfo {
 /// The request names the group's current join key, else `join_key_stale` carrying the current key.
 /// Callers run it only after the invite row and proof were verified (an `invite` request), so a
 /// link holder learns the key only with a live link; `own_device` and `rejoin` get it at once.
-pub(super) fn join_key_check(head_join_pk: &[u8; 32], join_pk_id: &[u8; 32]) -> LgResult<()> {
+pub(super) fn join_key_check(head_join_pk: &[u8], join_pk_id: &[u8; 32]) -> LgResult<()> {
     if blake3::hash(head_join_pk).as_bytes() == join_pk_id {
         Ok(())
     } else {
-        Err(LgRefusal::JoinKeyStale { join_pk: *head_join_pk })
+        Err(LgRefusal::JoinKeyStale { join_pk: head_join_pk.to_vec() })
     }
 }
 
@@ -164,7 +164,7 @@ impl LargeGroupHost {
                 key_package: req.key_package.clone(),
                 sealed: req.sealed.clone(),
                 request_nonce: req.request_nonce,
-                reply_hpke_pk: req.reply_hpke_pk,
+                reply_hpke_pk: req.reply_hpke_pk.clone(),
                 request_signature: req.request_signature,
                 request_hash: req.request_hash(gid),
                 receipt: None,
@@ -434,7 +434,7 @@ mod tests {
         let old_id = *blake3::hash(&[6_u8; 32]).as_bytes();
         assert_eq!(
             join_key_check(&current, &old_id),
-            Err(LgRefusal::JoinKeyStale { join_pk: current }),
+            Err(LgRefusal::JoinKeyStale { join_pk: current.to_vec() }),
             "a retired key id gets the current join key"
         );
         assert_eq!(

@@ -90,7 +90,7 @@ pub enum LgRefusal {
     #[error("join_key_stale")]
     JoinKeyStale {
         /// The group's current join public key.
-        join_pk: [u8; 32],
+        join_pk: Vec<u8>,
     },
     /// The group's join bucket (1/s, burst 10) is empty.
     #[error("join_rate_limited")]

@@ -269,7 +269,7 @@ pub(super) async fn publish_snapshot(
     }
     // A received removal can precede its encrypted join-key State. Keep this work due while
     // that key is unavailable; ordinary current-member sends may continue.
-    if ramflux_crypto::X25519KeyPair::from_seed(group.join_sk).public != group.join_pk {
+    if super::join_key::public_of(&group.join_sk)? != group.join_pk {
         return Ok(());
     }
     let body = snapshot_body(parts.store, group)?;
@@ -351,12 +351,15 @@ pub(super) fn apply_snapshot(
     group.admin = admins.contains(&super::display::our_p(&group.owner_seed));
     parts.store.write(ADMISSIONS, &group.group_id, &admissions)?;
     parts.store.put_roster(&group.group_id, &roster)?;
-    let public = host::b64_fixed(
+    let public = host::b64_bytes(
         value
             .get("join_pk")
             .and_then(Value::as_str)
             .ok_or_else(|| host::fail("bad_request", "snapshot join key"))?,
     )?;
+    if public.is_empty() || public.len() > ramflux_crypto::large_group::MAX_JOIN_PK_BYTES {
+        return Err(host::fail("bad_request", "snapshot join key length"));
+    }
     let own_p = super::display::our_p(&group.owner_seed);
     let own_entry = admissions
         .iter()

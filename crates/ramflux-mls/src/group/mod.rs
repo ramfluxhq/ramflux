@@ -25,7 +25,7 @@ use openmls::prelude::{
     MlsMessageBodyIn, MlsMessageIn, MlsMessageOut, ProtocolMessage, ProtocolVersion,
 };
 use openmls_traits::OpenMlsProvider as _;
-use openmls_traits::random::OpenMlsRand as _;
+use openmls_traits::crypto::OpenMlsCrypto as _;
 use tls_codec::Deserialize as _;
 use zeroize::Zeroizing;
 
@@ -42,9 +42,8 @@ use crate::provider::{CryptoHandle, RfMlsProvider};
 use crate::signer::LeafSigner;
 use crate::storage::kv::{MlsKv, RowStats, Staged};
 use crate::{
-    GROUP_ID_BYTES, KEY_PACKAGE_LIFETIME_SECS, LEAF_CAP, MAX_KEY_PACKAGE_BYTES,
-    MAX_MLS_MESSAGE_BYTES, MLS_SUITE, MlsError, RF_LABEL_GROUP_KIND, RF_LABEL_GROUP_TIER,
-    RF_LABEL_LEAF_SIG,
+    DEFAULT_SUITE, GROUP_ID_BYTES, KEY_PACKAGE_LIFETIME_SECS, LEAF_CAP, MAX_KEY_PACKAGE_BYTES,
+    MAX_MLS_MESSAGE_BYTES, MlsError, RF_LABEL_GROUP_KIND, RF_LABEL_GROUP_TIER, RF_LABEL_LEAF_SIG,
 };
 use ramflux_crypto::large_group::TIER_1000;
 
@@ -332,16 +331,24 @@ pub(crate) fn parse_key_package(
 /// The leaf signature key (the pseudonym `P` of a group joiner) of a TLS-encoded `MLSMessage`
 /// carrying a `KeyPackage`, read without verifying signatures or lifetime: the node host only needs
 /// the key to tie a join request to a commit's added pseudonyms, and only the adding member
-/// validates the `KeyPackage` (rule V). The message is parsed with the openmls types; the eight
-/// fixed bytes (MLS 1.0, `mls_key_package`, MLS 1.0, the ramflux suite) must match.
+/// validates the `KeyPackage` (rule V). The message is parsed with the openmls types; the six fixed
+/// bytes (MLS 1.0, `mls_key_package`, MLS 1.0) must match and the next two bytes must name one of
+/// [`crate::SUPPORTED_SUITES`].
 ///
 /// # Errors
 /// [`MlsError::TooLarge`] over the `KeyPackage` bound, [`MlsError::Mls`] for a malformed message,
 /// [`MlsError::PolicyRejected`] for another version, wire format, suite or key length.
 pub fn key_package_signature_key(bytes: &[u8]) -> Result<[u8; 32], MlsError> {
-    const FIXED: [u8; 8] = [0, 1, 0, 5, 0, 1, 0, 1];
+    const FIXED: [u8; 6] = [0, 1, 0, 5, 0, 1];
     if bytes.get(..FIXED.len()) != Some(&FIXED[..]) {
         return Err(MlsError::PolicyRejected("not an MLS 1.0 KeyPackage message".to_owned()));
+    }
+    let suite = match bytes.get(FIXED.len()..FIXED.len() + 2) {
+        Some(&[high, low]) => u16::from_be_bytes([high, low]),
+        _ => return Err(MlsError::PolicyRejected("KeyPackage message truncated".to_owned())),
+    };
+    if !crate::suite_code_supported(suite) {
+        return Err(MlsError::PeerSuiteUnsupported);
     }
     match parse_message(bytes, MAX_KEY_PACKAGE_BYTES)?.extract() {
         MlsMessageBodyIn::KeyPackage(key_package) => {
@@ -463,9 +470,9 @@ impl<K: MlsKv> Mls<K> {
             .rf_get(RF_LABEL_GROUP_KIND, group_id)?
             .and_then(|raw| std::str::from_utf8(&raw).ok().and_then(GroupKind::parse))
             .ok_or_else(|| MlsError::NotFound("group kind".to_owned()))?;
-        if group.ciphersuite() != MLS_SUITE {
+        if !crate::suite_supported(group.ciphersuite()) {
             return Err(MlsError::PolicyRejected(
-                "loaded group ciphersuite is not 0x0001".to_owned(),
+                "loaded group ciphersuite is not supported".to_owned(),
             ));
         }
         // The tier row is written on create and on join (from the genesis); a group without one
@@ -540,7 +547,7 @@ impl<K: MlsKv> Mls<K> {
             builder = builder.mark_as_last_resort();
         }
         let bundle = builder
-            .build(MLS_SUITE, &op.provider, &signer, credential_with_key)
+            .build(DEFAULT_SUITE, &op.provider, &signer, credential_with_key)
             .map_err(MlsError::mls)?;
         let hash_ref =
             bundle.key_package().hash_ref(self.crypto.crypto()).map_err(MlsError::mls)?;

@@ -9,8 +9,8 @@ use super::{
 };
 use crate::{RouterRedbStore, router_store::lg_store::LgTable};
 use ramflux_crypto::large_group::join_decision::{
-    JOIN_POLL_BYTES, JoinDecision, JoinOutcomeReceipt, JoinPollReply, MAILBOX_BYTES, NOTE_BYTES,
-    NOTE_SLOTS,
+    JOIN_POLL_BYTES, JoinDecision, JoinOutcomeReceipt, JoinPollReply, MAILBOX_BYTES,
+    MAX_REFUSAL_REPLY_BYTES, NOTE_BYTES, NOTE_SLOTS, RESULT_KEM_BYTES, RESULT_TAG_BYTES,
 };
 use ramflux_crypto::large_group::{
     ActiveBanSet, LgReader as Dec, LgWriter as Enc, SignedReq, Token, TokenBucket, op_bind,
@@ -222,9 +222,9 @@ impl LargeGroupHost {
         let nonce = d.fixed()?;
         let authority_hash = d.fixed()?;
         let decision_id = d.fixed()?;
-        let cipher = d.var(1024)?;
+        let cipher = d.var(MAX_REFUSAL_REPLY_BYTES)?;
         d.finish()?;
-        if cipher.len() < 48 {
+        if cipher.len() < RESULT_KEM_BYTES + RESULT_TAG_BYTES {
             return Err(LgRefusal::BadRequest);
         }
         self.run(store, now, |cx| {

@@ -28,7 +28,10 @@ pub use ban_set::{ACTIVE_BAN_SET_BYTES, ACTIVE_BAN_SLOT_BYTES, ActiveBanSet, act
 pub use codec::{Dec as LgReader, Enc as LgWriter};
 pub use error::LgError;
 pub use head::{Seen, SeenVerdict, classify_seen, host_head_sign, host_head_verify, next_head};
-pub use ids::{BATCH_SIZE, Genesis, LEAF_CAP, TIER_1000, TOKEN_INFO_LEN, group_id_of, token_info};
+pub use ids::{
+    BATCH_SIZE, Genesis, LEAF_CAP, MAX_JOIN_PK_BYTES, TIER_1000, TOKEN_INFO_LEN, group_id_of,
+    token_info,
+};
 pub use kat::{KatReport, kat_poprf};
 pub use poprf_host::{IssuedBatch, LgTokenRootKey};
 pub use rng::random_array;

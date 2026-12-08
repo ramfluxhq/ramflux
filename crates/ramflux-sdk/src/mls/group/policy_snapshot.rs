@@ -88,7 +88,7 @@ struct Snapshot<'a> {
 }
 
 pub(super) fn encode(store: &Store, group: &GroupRow) -> Result<Vec<u8>, SdkError> {
-    if ramflux_crypto::X25519KeyPair::from_seed(group.join_sk).public != group.join_pk {
+    if super::join_key::public_of(&group.join_sk)? != group.join_pk {
         return Err(host::fail(
             "policy_not_ready",
             "verified private join key required for a complete snapshot",

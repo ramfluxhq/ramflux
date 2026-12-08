@@ -318,7 +318,7 @@ async fn remove_leaf_attempt(
     let rotated = super::rotation::prepare(parts, group, now_ms)?;
     let mut header = commit::blank_commit_header(group, random_bytes()?);
     header.removed = vec![Removal { p: target, ground }];
-    header.join_pk_new = Some(rotated);
+    header.join_pk_new = Some(rotated.clone());
     let aad = header.aad_bytes();
     super::roster::prepare(parts.store, &header)?;
     let staged = parts.mls.remove_with(&group.group_id, leaf, CommitMeta { aad: &aad })?;
@@ -359,7 +359,7 @@ async fn remove_leaf_attempt(
     commit::merge_own(parts, group, now_ms)?;
     parts.store.clear_outbox(&group.group_id)?;
     own_removal(parts, group, target, seq, receipt.appended_at_ms)?;
-    super::rotation::note_public(parts.store, group, rotated, receipt.appended_at_ms)?;
+    super::rotation::note_public(parts.store, group, &rotated, receipt.appended_at_ms)?;
     group.last_commit_ms = now_ms;
     group.log_seq = group.log_seq.max(seq);
     drop_roster(parts, &group.group_id, &target)?;

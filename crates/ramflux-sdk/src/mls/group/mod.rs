@@ -30,6 +30,7 @@ mod grant_forget;
 mod host;
 mod inspection;
 mod join;
+mod join_key;
 mod join_moderation;
 mod join_operation;
 mod join_result;
@@ -243,7 +244,7 @@ impl<'a> GroupEngine<'a> {
         &self,
         group_id: [u8; 32],
         host: &str,
-        join_pk: [u8; 32],
+        join_pk: &[u8],
         now_ms: u64,
     ) -> Result<Value, SdkError> {
         join::prepare_device(

@@ -5,7 +5,7 @@
 use super::{GroupEngine, Parts, commit, host, join, join_result, session, store::GroupRow};
 use crate::SdkError;
 use ramflux_crypto::large_group::join_decision::{
-    JoinDecision, JoinOutcomeReceipt, PrivateJoinResult,
+    JoinDecision, JoinOutcomeReceipt, MAX_REFUSAL_REPLY_BYTES, PrivateJoinResult,
 };
 use ramflux_crypto::large_group::{Genesis, LgReader, LgWriter, SignedReq};
 use serde::{Deserialize, Serialize};
@@ -15,7 +15,7 @@ const OPERATIONS: &str = "rf/lg/join-decline-operations";
 struct Target {
     p: [u8; 32],
     nonce: [u8; 16],
-    reply_pk: [u8; 32],
+    reply_pk: Vec<u8>,
     request_hash: [u8; 32],
     expires_at: u64,
 }
@@ -71,7 +71,7 @@ impl GroupEngine<'_> {
                 target: Target {
                     p: row.p,
                     nonce: row.request_nonce,
-                    reply_pk: row.reply_hpke_pk,
+                    reply_pk: row.reply_hpke_pk.clone(),
                     request_hash: row.request_hash,
                     expires_at: row.expires_at,
                 },
@@ -180,7 +180,7 @@ fn prepare(group: &GroupRow, operation: &mut Operation) -> Result<(), SdkError> 
         &join_result::aad(&group.group_id, &target.p, &target.nonce, &operation.decision_id),
         &signed.encode(),
     )?;
-    if cipher.len() > 1024 {
+    if cipher.len() > MAX_REFUSAL_REPLY_BYTES {
         return Err(host::fail("too_large", "private decline result"));
     }
     let mut body = LgWriter::default();
@@ -215,7 +215,7 @@ fn verify(
         let _nonce = d.fixed::<16>().map_err(invalid)?;
         let authority_hash = d.fixed().map_err(invalid)?;
         let _id = d.fixed::<16>().map_err(invalid)?;
-        let cipher = d.var(1024).map_err(invalid)?;
+        let cipher = d.var(MAX_REFUSAL_REPLY_BYTES).map_err(invalid)?;
         d.finish().map_err(invalid)?;
         if receipt.decision
             != (JoinDecision::Refused {

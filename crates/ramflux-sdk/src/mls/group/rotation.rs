@@ -19,26 +19,26 @@ const NEXT: &str = "rf/lg/next-join-key";
 pub(super) fn note_public(
     store: &Store,
     group: &mut GroupRow,
-    public: [u8; 32],
+    public: &[u8],
     at_ms: u64,
 ) -> Result<(), SdkError> {
     if group.join_pk == public {
         return Ok(());
     }
-    let old = ramflux_crypto::X25519KeyPair::from_seed(group.join_sk).public;
+    let old = super::join_key::public_of(&group.join_sk)?;
     let mut retired = store.retired(&group.group_id)?;
     if group.join_sk != [0; 32] && old != public && !retired.iter().any(|row| row.join_pk == old) {
         retired.push(RetiredJoinSk { join_pk: old, join_sk: group.join_sk, retired_at_ms: at_ms });
         store.put_retired(&group.group_id, &retired)?;
     }
-    group.join_pk = public;
+    group.join_pk = public.to_vec();
     Ok(())
 }
 
 pub(super) fn prune(store: &Store, group: &mut GroupRow, now_ms: u64) -> Result<(), SdkError> {
     let mut retired = store.retired(&group.group_id)?;
     retired.retain(|row| now_ms.saturating_sub(row.retired_at_ms) < 24 * 60 * 60 * 1000);
-    let old = ramflux_crypto::X25519KeyPair::from_seed(group.join_sk).public;
+    let old = super::join_key::public_of(&group.join_sk)?;
     if old != group.join_pk && !retired.iter().any(|row| row.join_pk == old) {
         group.join_sk = [0; 32];
     }
@@ -50,9 +50,9 @@ pub(super) fn prepare(
     parts: &Parts<'_>,
     group: &GroupRow,
     now_ms: u64,
-) -> Result<[u8; 32], SdkError> {
+) -> Result<Vec<u8>, SdkError> {
     let (public, secret) = super::join::fresh_join_key()?;
-    let next = RetiredJoinSk { join_pk: public, join_sk: secret, retired_at_ms: now_ms };
+    let next = RetiredJoinSk { join_pk: public.clone(), join_sk: secret, retired_at_ms: now_ms };
     parts.store.write(NEXT, &group.group_id, &next)?;
     Ok(public)
 }
@@ -107,7 +107,7 @@ pub(super) fn receive(
     value: &Value,
     now_ms: u64,
 ) -> Result<(), SdkError> {
-    let public = host::b64_fixed(
+    let public = host::b64_bytes(
         value
             .get("join_pk")
             .and_then(Value::as_str)
@@ -128,11 +128,11 @@ pub(super) fn receive(
 fn install(
     parts: &Parts<'_>,
     group: &mut GroupRow,
-    public: [u8; 32],
+    public: Vec<u8>,
     secret: [u8; 32],
     _now_ms: u64,
 ) -> Result<(), SdkError> {
-    if ramflux_crypto::X25519KeyPair::from_seed(secret).public != public {
+    if super::join_key::public_of(&secret)? != public {
         return Err(host::fail("policy_rejected", "join key pair"));
     }
     group.join_pk = public;

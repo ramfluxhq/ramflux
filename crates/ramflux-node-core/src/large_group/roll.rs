@@ -237,7 +237,7 @@ mod tests {
             held_admin: Vec::new(),
             held_leave: Vec::new(),
             held_leave_since_ms: 0,
-            join_pk: [0; 32],
+            join_pk: Vec::new(),
             pending_member: 0,
             pending_outsider: 0,
             voidable_seq: 0,
