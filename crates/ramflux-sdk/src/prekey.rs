@@ -239,9 +239,9 @@ async fn sdk_kept_gateway_request(
                 let mut lease = crate::gateway::request_pool::acquire(config, read).await?;
                 let result = policy_gateway_exchange(lease.stream(), config, request).await;
                 if result.is_ok() {
-                    lease.finish()
+                    lease.finish();
                 } else {
-                    lease.discard().await
+                    lease.discard().await;
                 }
                 result
             }

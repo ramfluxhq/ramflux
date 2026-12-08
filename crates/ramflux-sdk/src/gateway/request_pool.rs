@@ -238,13 +238,11 @@ async fn close_when_idle(slot: Arc<Slot>) {
     loop {
         let wait = {
             let mut state = slot.lock().await;
-            match state.kept.as_ref() {
-                Some(kept) => IDLE_CLOSE.saturating_sub(kept.last_used.elapsed()),
-                None => {
-                    state.closer = false;
-                    return;
-                }
-            }
+            let Some(kept) = state.kept.as_ref() else {
+                state.closer = false;
+                return;
+            };
+            IDLE_CLOSE.saturating_sub(kept.last_used.elapsed())
         };
         tokio::time::sleep(wait).await;
         let mut state = slot.lock().await;
