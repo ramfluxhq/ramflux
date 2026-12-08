@@ -278,7 +278,7 @@ impl<S: ramflux_transport::GatewaySessionTransport + Send> CustodyConnection<S> 
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<(T, S), SdkError>>,
     {
-        Self::connect_with_mode(config, vault, retry, false, open).await
+        Box::pin(Self::connect_with_mode(config, vault, retry, false, open)).await
     }
     pub(crate) async fn connect_with_mode<T, F, Fut>(
         config: CustodyNetworkConfig,
@@ -292,7 +292,10 @@ impl<S: ramflux_transport::GatewaySessionTransport + Send> CustodyConnection<S> 
         Fut: std::future::Future<Output = Result<(T, S), SdkError>>,
     {
         let mut budget = retry.begin_attempt().await;
-        let result = Self::connect_attempt(config, vault, open, &mut budget, proof_only).await;
+        // Each connection step is boxed: the steps are generic over the opener, so inline they
+        // nest into one future that every caller's poll frame copies.
+        let result =
+            Box::pin(Self::connect_attempt(config, vault, open, &mut budget, proof_only)).await;
         if let Err(error) = &result {
             retry.record(error, tokio::time::Instant::now());
         }
@@ -318,7 +321,8 @@ impl<S: ramflux_transport::GatewaySessionTransport + Send> CustodyConnection<S> 
         let _flight =
             super::retry::single_flight(&config.account_root, &config.account_id, budget).await?;
         super::capacity_backoff::check(&capacity_key)?;
-        let result = Self::connect_admitted(&config, vault, &mut open, budget, proof_only).await;
+        let result =
+            Box::pin(Self::connect_admitted(&config, vault, &mut open, budget, proof_only)).await;
         if let Err(error) = &result {
             super::capacity_backoff::record_error(capacity_key, error);
         }
@@ -341,8 +345,7 @@ impl<S: ramflux_transport::GatewaySessionTransport + Send> CustodyConnection<S> 
         let node_id = config.node_id.clone();
         let node_public_key = config.node_public_key.clone();
         let admission_config = config.clone();
-        let authority = budget
-            .attempt(async move {
+        let authority = Box::pin(budget.attempt(async move {
                 tokio::task::spawn_blocking(move || {
                     let mut account = super::load_account(&root, &account_id, now()?)?;
                     super::pairing::admission::require_network_admission(
@@ -360,16 +363,16 @@ impl<S: ramflux_transport::GatewaySessionTransport + Send> CustodyConnection<S> 
                 })
                 .await
                 .map_err(|_| invalid())?
-            })
-            .await?;
+        }))
+        .await?;
         // A pending account retains the server's reset across daemon restarts.
         super::capacity_hint::check_account(&authority.account, now()?)?;
-        let (transport, opened) = Self::open_admitted(config, &mut open, budget).await?;
+        let (transport, opened) = Box::pin(Self::open_admitted(config, &mut open, budget)).await?;
         let connection = Self::from_authority(authority, opened, config);
         if proof_only {
             return Ok((transport, connection));
         }
-        connection.finish_registration(config, &mut open, budget, transport).await
+        Box::pin(connection.finish_registration(config, &mut open, budget, transport)).await
     }
     async fn finish_registration<T, F, Fut>(
         mut self,
@@ -390,10 +393,10 @@ impl<S: ramflux_transport::GatewaySessionTransport + Send> CustodyConnection<S> 
         }
         let mut next = 0;
         loop {
-            match budget.attempt(self.register(&actions, &mut next)).await {
+            match Box::pin(budget.attempt(self.register(&actions, &mut next))).await {
                 Ok(()) => {
                     self.account.confirm_registration(fingerprint.clone());
-                    budget.attempt(self.persist_live(&config.account_root)).await?;
+                    Box::pin(budget.attempt(self.persist_live(&config.account_root))).await?;
                     complete_publication(self.publishing.clone()).await?;
                     return Ok((transport, self));
                 }
@@ -418,7 +421,8 @@ impl<S: ramflux_transport::GatewaySessionTransport + Send> CustodyConnection<S> 
                     // Release the refused endpoint/stream before backoff and use a fresh exporter.
                     drop(transport);
                     budget.pause().await?;
-                    let (replacement, opened) = Self::open_admitted(config, open, budget).await?;
+                    let (replacement, opened) =
+                        Box::pin(Self::open_admitted(config, open, budget)).await?;
                     transport = replacement;
                     self = Self::from_authority(authority, opened, config);
                 }
@@ -436,13 +440,12 @@ impl<S: ramflux_transport::GatewaySessionTransport + Send> CustodyConnection<S> 
         Fut: std::future::Future<Output = Result<(T, S), SdkError>>,
     {
         loop {
-            let result = budget
-                .attempt(async {
-                    let (transport, stream) = open().await?;
-                    let opened = Self::open_stream(config, stream).await?;
-                    Ok((transport, opened))
-                })
-                .await;
+            let result = Box::pin(budget.attempt(async {
+                let (transport, stream) = Box::pin(open()).await?;
+                let opened = Box::pin(Self::open_stream(config, stream)).await?;
+                Ok((transport, opened))
+            }))
+            .await;
             match result {
                 Err(error) if super::retry::is_busy(&error) => budget.pause().await?,
                 result => return result,

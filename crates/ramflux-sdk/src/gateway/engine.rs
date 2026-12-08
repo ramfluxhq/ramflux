@@ -298,7 +298,7 @@ impl GatewaySessionEngine {
     ) -> Result<Self, SdkError> {
         config.refresh_auth_window();
         let (transport, mut stream, active_transport_kind) =
-            if let Some(custody) = super::custody::prepare(&config).await? {
+            if let Some(custody) = Box::pin(super::custody::prepare(&config)).await? {
                 let endpoint = config.clone();
                 let ((transport, kind), stream) = Box::pin(super::custody::authenticate(
                     custody,
