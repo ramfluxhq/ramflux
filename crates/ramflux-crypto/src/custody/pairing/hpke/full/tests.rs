@@ -77,18 +77,14 @@ fn full_auth_hpke_exports_direction_keys_and_exact_packet_context() -> TestResul
     let setup = setup_full_sender(
         HpkeSecrets::from_seed(&mut [21; 32]),
         &receiver.public,
-        &[9; 32],
-        &binding,
-        &PSK,
+        FullHpkeScope { th: &[9; 32], binding: &binding, psk: &PSK },
     )?;
     let exported = open_full_receiver(
         HpkeSecrets::from_seed(&mut [22; 32]),
         &sender.public,
         &setup.enc,
         &setup.confirmation,
-        &[9; 32],
-        &binding,
-        &PSK,
+        FullHpkeScope { th: &[9; 32], binding: &binding, psk: &PSK },
     )?;
     assert_eq!(setup.keys.initiator.as_slice(), exported.initiator.as_slice());
     assert_eq!(setup.keys.responder.as_slice(), exported.responder.as_slice());
@@ -102,9 +98,7 @@ fn full_auth_hpke_exports_direction_keys_and_exact_packet_context() -> TestResul
     let another = setup_full_sender(
         HpkeSecrets::from_seed(&mut [21; 32]),
         &receiver.public,
-        &[9; 32],
-        &binding,
-        &PSK,
+        FullHpkeScope { th: &[9; 32], binding: &binding, psk: &PSK },
     )?;
     assert_ne!(setup.enc, another.enc);
     assert_ne!(setup.keys.initiator.as_slice(), another.keys.initiator.as_slice());
@@ -118,9 +112,7 @@ fn full_auth_hpke_rejects_changed_transcript_epoch_base_branch_and_confirmation(
     let setup = setup_full_sender(
         HpkeSecrets::from_seed(&mut [21; 32]),
         &receiver.public,
-        &[9; 32],
-        &binding,
-        &PSK,
+        FullHpkeScope { th: &[9; 32], binding: &binding, psk: &PSK },
     )?;
     for which in 0..5 {
         let mut changed = binding.clone();
@@ -137,9 +129,7 @@ fn full_auth_hpke_rejects_changed_transcript_epoch_base_branch_and_confirmation(
                 &sender.public,
                 &setup.enc,
                 &setup.confirmation,
-                &[9; 32],
-                &changed,
-                &PSK
+                FullHpkeScope { th: &[9; 32], binding: &changed, psk: &PSK },
             )
             .is_err()
         );
@@ -150,9 +140,7 @@ fn full_auth_hpke_rejects_changed_transcript_epoch_base_branch_and_confirmation(
             &sender.public,
             &setup.enc,
             &setup.confirmation,
-            &[8; 32],
-            &binding,
-            &PSK
+            FullHpkeScope { th: &[8; 32], binding: &binding, psk: &PSK },
         )
         .is_err()
     );
@@ -164,9 +152,7 @@ fn full_auth_hpke_rejects_changed_transcript_epoch_base_branch_and_confirmation(
             &sender.public,
             &setup.enc,
             &tampered,
-            &[9; 32],
-            &binding,
-            &PSK
+            FullHpkeScope { th: &[9; 32], binding: &binding, psk: &PSK },
         )
         .is_err()
     );

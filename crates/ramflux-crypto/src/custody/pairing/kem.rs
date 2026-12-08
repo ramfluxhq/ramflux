@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Span Brain
 
-//! ML-KEM-768 half of the hybrid committed SAS (FIPS 203, RustCrypto `ml-kem`).
+//! ML-KEM-768 half of the hybrid committed SAS (FIPS 203, the `ml-kem` crate).
 //! The initiator owns a decapsulation seed and offers its encapsulation key; the responder
 //! encapsulates to the offered key before it commits. Secrets are memory-only and zeroized.
 use super::hpke::SeededCsPrng;

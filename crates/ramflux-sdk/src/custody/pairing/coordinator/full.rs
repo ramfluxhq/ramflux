@@ -42,7 +42,8 @@ pub(super) struct FullCeremony {
     prepared_resume: bool,
     pub(super) common: CommonV3,
     pub(super) node: Option<ramflux_crypto::custody::VerifiedNodeRecord>,
-    pending: Option<PendingSas<RoleContextV3>>,
+    // Boxed: the hybrid ML-KEM share keeps the actor futures under the large-future bound.
+    pending: Option<Box<PendingSas<RoleContextV3>>>,
     pub(super) transcript: Option<TranscriptV3>,
     pub(super) sas_base: Option<ramflux_crypto::custody::VerifiedRecord>,
     pub(super) hpke: Option<HpkeSecrets>,
@@ -181,7 +182,7 @@ impl PairingActor {
             kem: kem.committed_share(),
         };
         context.validate().map_err(|error| wire(&error))?;
-        full.pending = Some(commit(c.role, &context, &sas_secret, &salt, kem)?);
+        full.pending = Some(Box::new(commit(c.role, &context, &sas_secret, &salt, kem)?));
         full.hpke = Some(hpke);
         Ok(())
     }

@@ -28,7 +28,7 @@ pub struct FullResumeRecord {
     pub base_manifest_hash: String,
     pub base_record_hash: String,
     /// 32-byte `AuthPSK` secret from the hybrid SAS PRK; all-zero once wiped at terminal.
-    pub transfer_psk: Zeroizing<[u8; 32]>,
+    pub transfer_psk: super::TransferPsk,
 }
 impl FullResumeTrust {
     /// Prepare the exact local stage columns after both confirmations and native lease checks.

@@ -22,9 +22,9 @@ mod observer {
     pub fn last_bytes() -> [u8; super::OBSERVED] {
         LAST.with(|bytes| *bytes.borrow())
     }
-    pub fn record(bytes: [u8; super::OBSERVED]) {
+    pub fn record(bytes: &[u8; super::OBSERVED]) {
         CLEANUPS.with(|count| count.set(count.get() + 1));
-        LAST.with(|slot| *slot.borrow_mut() = bytes);
+        LAST.with(|slot| *slot.borrow_mut() = *bytes);
     }
 }
 
@@ -78,7 +78,7 @@ impl PairingSecrets {
     pub fn cleanup(&mut self) {
         self.zeroize();
         #[cfg(test)]
-        observer::record(self.observed_bytes());
+        observer::record(&self.observed_bytes());
     }
 
     #[cfg(test)]
@@ -161,7 +161,7 @@ impl HpkeSecrets {
     pub fn cleanup(&mut self) {
         self.zeroize();
         #[cfg(test)]
-        observer::record(self.observed_bytes());
+        observer::record(&self.observed_bytes());
     }
 
     #[cfg(test)]

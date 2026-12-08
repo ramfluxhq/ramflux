@@ -858,9 +858,11 @@ impl PairingActor {
             common,
             device_ref,
             ceremony.display_name.clone(),
-            &sas_secret,
-            keys,
-            kem.committed_share(),
+            RoleKeys {
+                sas_secret: &sas_secret,
+                branch_agreement: keys,
+                kem: kem.committed_share(),
+            },
         )?;
         let pending = commit(ceremony.role, &context, &sas_secret, &salt, kem)?;
         sas_secret.zeroize();
@@ -1638,15 +1640,22 @@ fn spec_from_begin(identity: &PairingIdentity, begin: &Begin) -> Result<CreateSp
     Ok(spec)
 }
 
+/// Key material frozen into one v2 role context: the SAS secret, optional branch/agreement
+/// public keys and the role's hybrid ML-KEM share.
+struct RoleKeys<'a> {
+    sas_secret: &'a [u8; 32],
+    branch_agreement: Option<(String, String)>,
+    kem: ramflux_protocol::custody::pairing::KemShare,
+}
+
 fn build_context(
     role: PairingRole,
     common: &Common,
     device_ref: DeviceRef,
     display_name: String,
-    sas_secret: &[u8; 32],
-    keys: Option<(String, String)>,
-    kem: ramflux_protocol::custody::pairing::KemShare,
+    role_keys: RoleKeys<'_>,
 ) -> Result<(RoleContext, [u8; 32]), SdkError> {
+    let RoleKeys { sas_secret, branch_agreement: keys, kem } = role_keys;
     let mut branch = random_32()?;
     let mut agree = random_32()?;
     let salt = random_32()?;

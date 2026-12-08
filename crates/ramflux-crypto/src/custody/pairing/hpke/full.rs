@@ -22,6 +22,14 @@ pub struct FullDataKeys {
     pub(crate) responder: Zeroizing<[u8; 32]>,
     pub(crate) packet_context: Zeroizing<Vec<u8>>,
 }
+/// Locally pinned scope of one full-transfer HPKE setup: transcript hash, data binding and the
+/// 32-byte hybrid transfer PSK of the confirmed SAS (`AuthPSK`).
+#[derive(Clone, Copy)]
+pub struct FullHpkeScope<'a> {
+    pub th: &'a [u8; 32],
+    pub binding: &'a DataBinding,
+    pub psk: &'a [u8; 32],
+}
 pub struct FullSenderSetup {
     pub enc: [u8; 32],
     pub confirmation: Vec<u8>,
@@ -97,10 +105,9 @@ fn export_keys(
 pub fn setup_full_sender(
     mut sender: HpkeSecrets,
     recipient: &[u8; 32],
-    th: &[u8; 32],
-    binding: &DataBinding,
-    psk: &[u8; 32],
+    scope: FullHpkeScope<'_>,
 ) -> Result<FullSenderSetup, CryptoError> {
+    let FullHpkeScope { th, binding, psk } = scope;
     let result = (|| {
         require_transfer_psk(psk)?;
         let bundle = PskBundle::new(psk, TRANSFER_PSK_ID)
@@ -142,10 +149,9 @@ pub fn open_full_receiver(
     sender: &[u8; 32],
     enc: &[u8; 32],
     confirmation: &[u8],
-    th: &[u8; 32],
-    binding: &DataBinding,
-    psk: &[u8; 32],
+    scope: FullHpkeScope<'_>,
 ) -> Result<FullDataKeys, CryptoError> {
+    let FullHpkeScope { th, binding, psk } = scope;
     let result = (|| {
         if confirmation.len() > DataBinding::LIMIT + 16 {
             return Err(CryptoError::Pairing("payload_size"));

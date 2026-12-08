@@ -326,7 +326,7 @@ fn local_stage_record_fixture() -> TestResult<ramflux_crypto::custody::pairing::
         transfer_id: h(40),
         base_manifest_hash: h(37),
         base_record_hash: h(38),
-        transfer_psk: Zeroizing::new([0x5a; 32]),
+        transfer_psk: Zeroizing::new(Box::new([0x5a; 32])),
     })
 }
 

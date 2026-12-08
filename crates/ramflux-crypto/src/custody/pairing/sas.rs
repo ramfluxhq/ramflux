@@ -151,8 +151,9 @@ pub struct PendingSas<C: SasContext = RoleContext> {
     #[zeroize(skip)]
     peer_commitment: Option<[u8; 32]>,
     #[zeroize(skip)]
-    kem: PairingKem,
-    secrets: PairingSecrets,
+    kem: Box<PairingKem>,
+    // Boxed secret buffers keep the SDK actor futures that hold SAS state small.
+    secrets: Box<PairingSecrets>,
 }
 
 /// Shared SAS after both reveals. Channel use requires both local and peer confirmation MACs.
@@ -174,7 +175,7 @@ pub struct EstablishedSas {
     send_counter: u64,
     #[zeroize(skip)]
     recv_counter: u64,
-    secrets: PairingSecrets,
+    secrets: Box<PairingSecrets>,
 }
 
 /// Freeze a complete role context and return its selected v2/v3 profile commitment.
@@ -207,8 +208,8 @@ pub fn commit<C: SasContext>(
         context: context.clone(),
         commitment,
         peer_commitment: None,
-        kem,
-        secrets: PairingSecrets::pending(*sas_secret, *salt),
+        kem: Box::new(kem),
+        secrets: Box::new(PairingSecrets::pending(*sas_secret, *salt)),
     })
 }
 
@@ -574,13 +575,15 @@ impl EstablishedSas {
         }
         // The hybrid transfer PSK leaves the SAS owner only here, after BOTH confirmations.
         super::FullResumeTrust::from_confirmed(
-            self.role,
+            super::full_resume::ConfirmedSas {
+                role: self.role,
+                th: self.transcript_hash,
+                transfer_psk: Zeroizing::new(Box::new(self.secrets.transfer_psk)),
+            },
             context,
             grant,
             lease,
             start,
-            self.transcript_hash,
-            Zeroizing::new(self.secrets.transfer_psk),
         )
     }
 
@@ -668,7 +671,7 @@ fn derived_session(
     shared: Zeroizing<[u8; 64]>,
     salt: Zeroizing<[u8; 32]>,
 ) -> Result<EstablishedSas, CryptoError> {
-    let mut secrets = PairingSecrets::pending([0; 32], *salt);
+    let mut secrets = Box::new(PairingSecrets::pending([0; 32], *salt));
     secrets.shared = *shared;
     drop(shared);
     drop(salt);

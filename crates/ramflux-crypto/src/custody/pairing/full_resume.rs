@@ -3,7 +3,8 @@
 
 //! Endpoint H1 trust is the local SAS context/grant/lease, never a node's replacement keys.
 use super::{
-    FullDataKeys, FullSenderSetup, HpkeSecrets, PairingRole, open_full_receiver, setup_full_sender,
+    FullDataKeys, FullHpkeScope, FullSenderSetup, HpkeSecrets, PairingRole, open_full_receiver,
+    setup_full_sender,
 };
 use crate::{CryptoError, verify_canonical_signature};
 use ramflux_protocol::custody::{
@@ -23,6 +24,8 @@ use zeroize::Zeroizing;
 
 mod record;
 pub use record::FullResumeRecord;
+/// The 32-byte hybrid transfer PSK, boxed so holders stay small; wiped on drop.
+pub type TransferPsk = Zeroizing<Box<[u8; 32]>>;
 
 type Result<T> = std::result::Result<T, CryptoError>;
 /// Created from both-human-confirmed SAS by its owner; saved only in the local encrypted stage.
@@ -36,18 +39,23 @@ pub struct FullResumeTrust {
     th: [u8; 32],
     allow_sas_key: bool,
     lease_expires_at: u64,
-    transfer_psk: Zeroizing<[u8; 32]>,
+    transfer_psk: TransferPsk,
+}
+/// Outputs of the mutually confirmed SAS that the resume trust keeps: TH and the transfer PSK.
+pub(super) struct ConfirmedSas {
+    pub(super) role: PairingRole,
+    pub(super) th: [u8; 32],
+    pub(super) transfer_psk: TransferPsk,
 }
 impl FullResumeTrust {
     pub(super) fn from_confirmed(
-        role: PairingRole,
+        confirmed: ConfirmedSas,
         context: TranscriptV3,
         grant: DataGrant,
         lease: &Envelope<DataLease>,
         start: &StartFull,
-        th: [u8; 32],
-        transfer_psk: Zeroizing<[u8; 32]>,
     ) -> Result<Self> {
+        let ConfirmedSas { role, th, transfer_psk } = confirmed;
         super::hpke::require_transfer_psk(&transfer_psk)?;
         context.validate()?;
         start.validate()?;
@@ -177,7 +185,7 @@ pub struct FullResumeAttempt {
     checked: Option<ResumeProof>,
     base_record_hash: String,
     base_manifest_hash: String,
-    transfer_psk: Zeroizing<[u8; 32]>,
+    transfer_psk: TransferPsk,
 }
 impl Drop for FullResumeAttempt {
     fn drop(&mut self) {
@@ -289,7 +297,7 @@ pub struct VerifiedFullResume {
     base_manifest_hash: String,
     grant: DataGrant,
     th: [u8; 32],
-    transfer_psk: Zeroizing<[u8; 32]>,
+    transfer_psk: TransferPsk,
 }
 impl Drop for VerifiedFullResume {
     fn drop(&mut self) {
@@ -322,9 +330,7 @@ impl VerifiedFullResume {
         setup_full_sender(
             self.own.take().ok_or(CryptoError::Pairing("WrongContext"))?,
             &self.peer,
-            &self.th,
-            binding,
-            &self.transfer_psk,
+            FullHpkeScope { th: &self.th, binding, psk: &self.transfer_psk },
         )
     }
     /// # Errors
@@ -344,9 +350,7 @@ impl VerifiedFullResume {
             &self.peer,
             enc,
             confirmation,
-            &self.th,
-            binding,
-            &self.transfer_psk,
+            FullHpkeScope { th: &self.th, binding, psk: &self.transfer_psk },
         )
     }
     /// Open a polled control using only locally frozen operands for info/AAD.

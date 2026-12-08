@@ -6,7 +6,8 @@ mod cleanup;
 mod full_authority;
 mod full_resume;
 pub use full_resume::{
-    FullResumeAttempt, FullResumeKeyOwner, FullResumeRecord, FullResumeTrust, VerifiedFullResume,
+    FullResumeAttempt, FullResumeKeyOwner, FullResumeRecord, FullResumeTrust, TransferPsk,
+    VerifiedFullResume,
 };
 mod full_channel;
 pub use full_authority::{
@@ -26,7 +27,9 @@ pub use cleanup::{last_wiped_pairing_bytes, take_pairing_secret_cleanups};
 pub use full_channel::{
     FULL_PACKET_PLAINTEXT_BYTES, FullConfirmedChannel, FullDataCipher, FullOpened,
 };
-pub use hpke::{FullDataKeys, FullSenderSetup, open_full_receiver, setup_full_sender};
+pub use hpke::{
+    FullDataKeys, FullHpkeScope, FullSenderSetup, open_full_receiver, setup_full_sender,
+};
 pub use hpke::{HpkeReceiver, HpkeSender, MAX_HPKE_AEAD_TAG, MAX_HPKE_PLAINTEXT, TransferHpkeAad};
 pub use kem::{InitiatorKem, PairingKem, ResponderKem};
 pub use sas::{
