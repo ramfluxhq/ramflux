@@ -16,7 +16,7 @@ use crate::{
 /// SDK projections erase this checkpoint when a later authority mutation makes void impossible.
 pub const OWNER_UNDO_LABEL: &str = "rf/mls/owner-undo";
 /// Bound of one checkpoint. A merge rewrites every group row, so the checkpoint holds the whole
-/// stored group. Measured with suite 0x0011 at the 3 000 leaf cap (PQ-MLS-HARDEN-01): message
+/// stored group. Measured with suite 0x0011 at the 3 000 leaf cap: message
 /// secrets 11.7 MB (three past epochs, each keeping all leaves with their 1 216 byte X-Wing keys)
 /// plus a tree of 4.2 MB with mostly blank parents, 15.9 MB in all; every parent filled adds about
 /// 3.8 MB, so a mature group needs about 19.7 MB. 32 MiB leaves 1.7 times that and stays under
