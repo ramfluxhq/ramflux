@@ -56,7 +56,7 @@ impl FullResumeTrust {
         start: &StartFull,
     ) -> Result<Self> {
         let ConfirmedSas { role, th, transfer_psk } = confirmed;
-        super::hpke::require_transfer_psk(&**transfer_psk)?;
+        super::hpke::require_transfer_psk(&transfer_psk)?;
         context.validate()?;
         start.validate()?;
         grant.validate()?;
@@ -330,7 +330,7 @@ impl VerifiedFullResume {
         setup_full_sender(
             self.own.take().ok_or(CryptoError::Pairing("WrongContext"))?,
             &self.peer,
-            FullHpkeScope { th: &self.th, binding, psk: &**self.transfer_psk },
+            FullHpkeScope { th: &self.th, binding, psk: &self.transfer_psk },
         )
     }
     /// # Errors
@@ -350,7 +350,7 @@ impl VerifiedFullResume {
             &self.peer,
             enc,
             confirmation,
-            FullHpkeScope { th: &self.th, binding, psk: &**self.transfer_psk },
+            FullHpkeScope { th: &self.th, binding, psk: &self.transfer_psk },
         )
     }
     /// Open a polled control using only locally frozen operands for info/AAD.
