@@ -349,7 +349,7 @@ fn transcript_controls(
     let mut reused_id = role["device_ref"].clone();
     reused_id["device_epoch"] = json!(2);
     field::<Transcript>(transcript, "/responder/device_ref", reused_id, "distinct_devices")?;
-    let offer = json!({"schema":"ramflux.pairing.ContextOffer.v2","version":2,"common":common});
+    let offer = json!({"schema":"ramflux.pairing.ContextOffer.v2","version":2,"common":common,"kem_encapsulation_key":encode_base64url([14; 1184])});
     closed::<ContextOffer>(&offer)?;
     let commit = json!({"schema":"ramflux.pairing.Commit.v2","version":2,"invitation_id":common["invitation_id"],"role":"initiator","commitment":common["record_hash"]});
     closed::<Commit>(&commit)?;
@@ -475,17 +475,17 @@ fn maximal_objects(original: &Value) -> TestResult {
     closed::<Transcript>(&value)?;
     assert_eq!(bytes(&common["data_selection"][0])?.len(), 290);
     assert_eq!(bytes(&common)?.len(), 10513);
-    for role in ["initiator", "responder"] {
-        assert_eq!(bytes(&value[role])?.len(), 11477);
-    }
-    assert_eq!(bytes(&value)?.len(), 23034);
+    // The required ML-KEM-768 shares add the 1184-byte key / 1088-byte ciphertext.
+    assert_eq!(bytes(&value["initiator"])?.len(), 13098);
+    assert_eq!(bytes(&value["responder"])?.len(), 12963);
+    assert_eq!(bytes(&value)?.len(), 26141);
     field::<Transcript>(
         &value,
         "/responder/hpke_key",
         value["initiator"]["hpke_key"].clone(),
         "distinct_hpke_keys",
     )?;
-    let offer = json!({"schema":"ramflux.pairing.ContextOffer.v2","version":2,"common":common});
+    let offer = json!({"schema":"ramflux.pairing.ContextOffer.v2","version":2,"common":common,"kem_encapsulation_key":encode_base64url([14; 1184])});
     closed::<ContextOffer>(&offer)?;
     let reveal = json!({"schema":"ramflux.pairing.Reveal.v2","version":2,"invitation_id":common["invitation_id"],"role":"responder","salt":common["record_hash"],"context":value["responder"]});
     closed::<Reveal>(&reveal)?;

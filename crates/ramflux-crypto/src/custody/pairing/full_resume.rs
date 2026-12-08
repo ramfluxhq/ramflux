@@ -36,6 +36,7 @@ pub struct FullResumeTrust {
     th: [u8; 32],
     allow_sas_key: bool,
     lease_expires_at: u64,
+    transfer_psk: Zeroizing<[u8; 32]>,
 }
 impl FullResumeTrust {
     pub(super) fn from_confirmed(
@@ -45,7 +46,9 @@ impl FullResumeTrust {
         lease: &Envelope<DataLease>,
         start: &StartFull,
         th: [u8; 32],
+        transfer_psk: Zeroizing<[u8; 32]>,
     ) -> Result<Self> {
+        super::hpke::require_transfer_psk(&transfer_psk)?;
         context.validate()?;
         start.validate()?;
         grant.validate()?;
@@ -72,6 +75,7 @@ impl FullResumeTrust {
             th,
             allow_sas_key: true,
             lease_expires_at: lease.body.expires_at,
+            transfer_psk,
         })
     }
     /// Actual verified lease deadline, which may precede the grant deadline.
@@ -131,6 +135,7 @@ impl FullResumeTrust {
             checked: None,
             base_record_hash: self.context.initiator.common.record_hash.clone(),
             base_manifest_hash: self.base_manifest_hash.clone(),
+            transfer_psk: self.transfer_psk.clone(),
         };
         let (frozen_sas, actual) = match self.role {
             PairingRole::Initiator => {
@@ -172,6 +177,7 @@ pub struct FullResumeAttempt {
     checked: Option<ResumeProof>,
     base_record_hash: String,
     base_manifest_hash: String,
+    transfer_psk: Zeroizing<[u8; 32]>,
 }
 impl Drop for FullResumeAttempt {
     fn drop(&mut self) {
@@ -268,6 +274,7 @@ impl FullResumeAttempt {
             base_manifest_hash: self.base_manifest_hash.clone(),
             grant: self.grant.clone(),
             th: self.th,
+            transfer_psk: self.transfer_psk.clone(),
         })
     }
 }
@@ -282,6 +289,7 @@ pub struct VerifiedFullResume {
     base_manifest_hash: String,
     grant: DataGrant,
     th: [u8; 32],
+    transfer_psk: Zeroizing<[u8; 32]>,
 }
 impl Drop for VerifiedFullResume {
     fn drop(&mut self) {
@@ -316,6 +324,7 @@ impl VerifiedFullResume {
             &self.peer,
             &self.th,
             binding,
+            &self.transfer_psk,
         )
     }
     /// # Errors
@@ -337,6 +346,7 @@ impl VerifiedFullResume {
             confirmation,
             &self.th,
             binding,
+            &self.transfer_psk,
         )
     }
     /// Open a polled control using only locally frozen operands for info/AAD.

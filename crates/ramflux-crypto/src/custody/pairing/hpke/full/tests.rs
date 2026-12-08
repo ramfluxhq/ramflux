@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Span Brain
+use super::super::auth_receiver_mode;
 use super::*;
 use crate::X25519KeyPair;
 use ramflux_protocol::{custody::DeviceRef, encode_base64url};
 type TestResult = Result<(), Box<dyn std::error::Error>>;
+const PSK: [u8; 32] = [0x5a; 32];
 
 #[test]
 fn full_auth_hpke_export_matches_independent_rfc9180_hmac_vector() -> TestResult {
@@ -77,6 +79,7 @@ fn full_auth_hpke_exports_direction_keys_and_exact_packet_context() -> TestResul
         &receiver.public,
         &[9; 32],
         &binding,
+        &PSK,
     )?;
     let exported = open_full_receiver(
         HpkeSecrets::from_seed(&mut [22; 32]),
@@ -85,6 +88,7 @@ fn full_auth_hpke_exports_direction_keys_and_exact_packet_context() -> TestResul
         &setup.confirmation,
         &[9; 32],
         &binding,
+        &PSK,
     )?;
     assert_eq!(setup.keys.initiator.as_slice(), exported.initiator.as_slice());
     assert_eq!(setup.keys.responder.as_slice(), exported.responder.as_slice());
@@ -100,6 +104,7 @@ fn full_auth_hpke_exports_direction_keys_and_exact_packet_context() -> TestResul
         &receiver.public,
         &[9; 32],
         &binding,
+        &PSK,
     )?;
     assert_ne!(setup.enc, another.enc);
     assert_ne!(setup.keys.initiator.as_slice(), another.keys.initiator.as_slice());
@@ -115,6 +120,7 @@ fn full_auth_hpke_rejects_changed_transcript_epoch_base_branch_and_confirmation(
         &receiver.public,
         &[9; 32],
         &binding,
+        &PSK,
     )?;
     for which in 0..5 {
         let mut changed = binding.clone();
@@ -132,7 +138,8 @@ fn full_auth_hpke_rejects_changed_transcript_epoch_base_branch_and_confirmation(
                 &setup.enc,
                 &setup.confirmation,
                 &[9; 32],
-                &changed
+                &changed,
+                &PSK
             )
             .is_err()
         );
@@ -144,7 +151,8 @@ fn full_auth_hpke_rejects_changed_transcript_epoch_base_branch_and_confirmation(
             &setup.enc,
             &setup.confirmation,
             &[8; 32],
-            &binding
+            &binding,
+            &PSK
         )
         .is_err()
     );
@@ -157,7 +165,8 @@ fn full_auth_hpke_rejects_changed_transcript_epoch_base_branch_and_confirmation(
             &setup.enc,
             &tampered,
             &[9; 32],
-            &binding
+            &binding,
+            &PSK
         )
         .is_err()
     );

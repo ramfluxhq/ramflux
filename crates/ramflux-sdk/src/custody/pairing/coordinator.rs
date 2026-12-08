@@ -9,7 +9,9 @@ use super::transport::{
 };
 use crate::SdkError;
 use crate::time::now_unix_timestamp;
-use ramflux_crypto::custody::pairing::{EstablishedSas, PairingRole, PendingSas, commit};
+use ramflux_crypto::custody::pairing::{
+    EstablishedSas, PairingKem, PairingRole, PendingSas, commit,
+};
 use ramflux_crypto::{CryptoError, X25519KeyPair, random_32, verify_canonical_signature};
 use ramflux_protocol::custody::DeviceRef;
 use ramflux_protocol::custody::Envelope;
@@ -145,6 +147,8 @@ struct Ceremony {
     emoji: Option<Vec<u64>>,
     reveal_chunks: BTreeMap<u64, (String, u64, u64, String)>,
     offer_chunks: BTreeMap<u64, (String, u64, u64, String)>,
+    /// Responder only: the initiator's ML-KEM-768 key received in clear in the context offer.
+    offered_kem_key: Option<String>,
     reveal_sent: bool,
     frames_seen: u64,
     sent_bytes: usize,
@@ -810,6 +814,7 @@ impl PairingActor {
             emoji: None,
             reveal_chunks: BTreeMap::new(),
             offer_chunks: BTreeMap::new(),
+            offered_kem_key: None,
             reveal_sent: false,
             frames_seen: 0,
             sent_bytes: 0,
@@ -847,6 +852,7 @@ impl PairingActor {
                 device_epoch: local_ref.device_epoch,
             },
         };
+        let kem = Self::local_kem(ceremony)?;
         let (context, salt) = build_context(
             ceremony.role,
             common,
@@ -854,11 +860,23 @@ impl PairingActor {
             ceremony.display_name.clone(),
             &sas_secret,
             keys,
+            kem.committed_share(),
         )?;
-        let pending = commit(ceremony.role, &context, &sas_secret, &salt)?;
+        let pending = commit(ceremony.role, &context, &sas_secret, &salt, kem)?;
         sas_secret.zeroize();
         ceremony.sas = SasHold::Pending(Box::new(pending));
         Ok(())
+    }
+
+    /// Fresh hybrid ML-KEM-768 share: the initiator's key pair, or the responder's
+    /// encapsulation to the key received in clear in the context offer.
+    fn local_kem(ceremony: &Ceremony) -> Result<PairingKem, SdkError> {
+        Ok(match ceremony.role {
+            PairingRole::Initiator => PairingKem::initiator()?,
+            PairingRole::Responder => PairingKem::responder(
+                ceremony.offered_kem_key.as_deref().ok_or(SdkError::PairingCode("WrongContext"))?,
+            )?,
+        })
     }
 
     fn queue_offer(ceremony: &mut Ceremony) -> Result<(), SdkError> {
@@ -866,13 +884,18 @@ impl PairingActor {
             return Self::queue_full_offer(ceremony);
         }
         let common = ceremony.common.as_ref().ok_or(SdkError::PairingCode("WrongContext"))?;
+        let SasHold::Pending(pending) = &ceremony.sas else {
+            return Err(SdkError::PairingCode("WrongContext"));
+        };
         let offer = ContextOffer {
             schema: "ramflux.pairing.ContextOffer.v2".into(),
             version: 2,
             common: common.clone(),
+            kem_encapsulation_key: pending.kem_offer_key()?,
         };
         offer.validate().map_err(|e| wire(&e))?;
         let bytes = offer.to_wire_bytes().map_err(|e| wire(&e))?;
+        log_size("offer", bytes.len(), ContextOffer::LIMIT);
         let object = random_32()?;
         for frame in offer_chunks(object, &bytes)? {
             ceremony.outbound.push_back(frame);
@@ -1110,6 +1133,7 @@ impl PairingActor {
                 return Err(SdkError::PairingCode("WrongContext"));
             }
             c.common = Some(offer.common);
+            c.offered_kem_key = Some(offer.kem_encapsulation_key);
             Ok(())
         })?;
         let staged = self.stage_recipient_before_commit().await?;
@@ -1260,6 +1284,13 @@ impl PairingActor {
                 },
                 responder: if c.role == PairingRole::Responder { local } else { peer.clone() },
             });
+            if let Some(transcript) = &c.transcript {
+                log_size(
+                    "transcript",
+                    transcript.to_wire_bytes().map_err(|e| wire(&e))?.len(),
+                    ramflux_protocol::custody::pairing::Transcript::LIMIT,
+                );
+            }
             let established = pending.establish(&peer, &salt)?;
             let th = established.transcript_hash();
             c.displayed_th = Some(th);
@@ -1337,7 +1368,14 @@ impl PairingActor {
             };
             reveal.validate().map_err(|e| wire(&e))?;
             c.reveal_sent = true;
-            Ok((reveal.to_wire_bytes().map_err(|e| wire(&e))?, random_32()?))
+            let bytes = reveal.to_wire_bytes().map_err(|e| wire(&e))?;
+            log_size("reveal", bytes.len(), Reveal::LIMIT);
+            log_size(
+                "role_context",
+                context.to_wire_bytes().map_err(|e| wire(&e))?.len(),
+                RoleContext::LIMIT,
+            );
+            Ok((bytes, random_32()?))
         })?;
         for frame in reveal_chunks(object, &bytes)? {
             self.with_ceremony_mut(|c| {
@@ -1607,6 +1645,7 @@ fn build_context(
     display_name: String,
     sas_secret: &[u8; 32],
     keys: Option<(String, String)>,
+    kem: ramflux_protocol::custody::pairing::KemShare,
 ) -> Result<(RoleContext, [u8; 32]), SdkError> {
     let mut branch = random_32()?;
     let mut agree = random_32()?;
@@ -1624,6 +1663,7 @@ fn build_context(
         sas_key: encode_base64url(X25519KeyPair::from_seed_ref(sas_secret).public),
         hpke_key: None,
         display_name,
+        kem,
     };
     if let Some((branch_key, agreement_key)) = keys {
         context.branch_key = branch_key;
@@ -1868,6 +1908,11 @@ impl Drop for Ceremony {
             SasHold::None => {}
         }
     }
+}
+
+/// Sizes only (no content): the hybrid ML-KEM shares against each pairing object cap.
+fn log_size(object: &'static str, bytes: usize, cap: usize) {
+    tracing::debug!(object, bytes, cap, "pairing object size");
 }
 
 fn check_direction_budget(frames: u64, bytes: usize, next: usize) -> Result<(), SdkError> {

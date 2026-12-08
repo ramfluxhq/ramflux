@@ -495,6 +495,7 @@ pub(super) fn fixture() -> TestResult<(FullResumeRecord, SourceManifest, Zeroizi
         transfer_id: manifest.manifest.transfer_id.clone(),
         base_manifest_hash: encode_base64url(manifest_hash(&manifest)?),
         base_record_hash: common.record_hash.clone(),
+        transfer_psk: Zeroizing::new([0x5a; 32]),
     };
     Ok((record, manifest, plaintext))
 }

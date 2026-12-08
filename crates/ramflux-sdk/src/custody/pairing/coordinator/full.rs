@@ -147,10 +147,13 @@ impl PairingActor {
         local_ref: &DeviceRef,
         keys: Option<(String, String)>,
     ) -> Result<(), SdkError> {
-        let full = c.full.as_mut().ok_or(SdkError::PairingCode("WrongContext"))?;
-        if full.pending.is_some() || full.hpke.is_some() || !matches!(c.sas, SasHold::None) {
+        if c.full.as_ref().is_some_and(|full| full.pending.is_some() || full.hpke.is_some())
+            || !matches!(c.sas, SasHold::None)
+        {
             return Err(SdkError::PairingCode("WrongContext"));
         }
+        let kem = Self::local_kem(c)?;
+        let full = c.full.as_mut().ok_or(SdkError::PairingCode("WrongContext"))?;
         let (branch_key, agreement_key) = keys.ok_or(SdkError::PairingCode("VaultUnavailable"))?;
         let sas_secret = Zeroizing::new(random_32()?);
         let salt = random_32()?;
@@ -175,22 +178,25 @@ impl PairingActor {
             hpke_key: Some(encode_base64url(hpke.public_key())),
             display_name: c.display_name.clone(),
             transfer_profile: Some(TransferProfile::FullAccountDataV1),
+            kem: kem.committed_share(),
         };
         context.validate().map_err(|error| wire(&error))?;
-        full.pending = Some(commit(c.role, &context, &sas_secret, &salt)?);
+        full.pending = Some(commit(c.role, &context, &sas_secret, &salt, kem)?);
         full.hpke = Some(hpke);
         Ok(())
     }
     pub(super) fn queue_full_offer(c: &mut Ceremony) -> Result<(), SdkError> {
         let full = c.full.as_ref().ok_or(SdkError::PairingCode("WrongContext"))?;
+        let pending = full.pending.as_ref().ok_or(SdkError::PairingCode("WrongContext"))?;
         let offer = ContextOfferV3 {
             schema: "ramflux.pairing.ContextOffer.v3".into(),
             version: 3,
             common: full.common.clone(),
+            kem_encapsulation_key: pending.kem_offer_key()?,
         };
-        for frame in
-            offer_chunks(random_32()?, &offer.to_wire_bytes().map_err(|error| wire(&error))?)?
-        {
+        let bytes = offer.to_wire_bytes().map_err(|error| wire(&error))?;
+        super::log_size("offer_v3", bytes.len(), ContextOfferV3::LIMIT);
+        for frame in offer_chunks(random_32()?, &bytes)? {
             c.outbound.push_back(frame);
         }
         Ok(())
@@ -247,9 +253,14 @@ impl PairingActor {
             salt: encode_base64url(salt),
             context: context.clone(),
         };
-        for frame in
-            reveal_chunks(random_32()?, &reveal.to_wire_bytes().map_err(|error| wire(&error))?)?
-        {
+        let bytes = reveal.to_wire_bytes().map_err(|error| wire(&error))?;
+        super::log_size("reveal_v3", bytes.len(), RevealV3::LIMIT);
+        super::log_size(
+            "role_context_v3",
+            context.to_wire_bytes().map_err(|error| wire(&error))?.len(),
+            RoleContextV3::LIMIT,
+        );
+        for frame in reveal_chunks(random_32()?, &bytes)? {
             c.outbound.push_back(frame);
         }
         c.reveal_sent = true;
@@ -303,6 +314,7 @@ impl PairingActor {
             full.node = node;
             full.sas_base = Some(base);
             c.full = Some(full);
+            c.offered_kem_key = Some(offer.kem_encapsulation_key);
             Ok(())
         })?;
         let staged = self.stage_recipient_before_commit().await?;
@@ -333,6 +345,11 @@ impl PairingActor {
             responder: if c.role == PairingRole::Responder { local } else { peer.clone() },
         };
         transcript.validate().map_err(|error| wire(&error))?;
+        super::log_size(
+            "transcript_v3",
+            transcript.to_wire_bytes().map_err(|error| wire(&error))?.len(),
+            TranscriptV3::LIMIT,
+        );
         let established = pending.establish(&peer, &salt)?;
         let th = established.transcript_hash();
         c.displayed_th = Some(th);

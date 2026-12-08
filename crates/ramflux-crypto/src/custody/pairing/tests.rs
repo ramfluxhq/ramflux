@@ -3,7 +3,7 @@
 
 use super::{
     EstablishedSas, HpkeReceiver, HpkeSecrets, HpkeSender, MAX_HPKE_AEAD_TAG, MAX_HPKE_PLAINTEXT,
-    PairingRole, PendingSas, SAS_EMOJI, TransferHpkeAad, commit, emoji_from_indices,
+    PairingKem, PairingRole, PendingSas, SAS_EMOJI, TransferHpkeAad, commit, emoji_from_indices,
     hpke::open_rfc9180_auth_vector, last_wiped_pairing_bytes, sas::sha256,
     take_pairing_secret_cleanups,
 };
@@ -25,6 +25,22 @@ const RESP_SALT: [u8; 32] = [12; 32];
 const HPKE_SENDER_SK: [u8; 32] = [21; 32];
 const HPKE_RECIP_SK: [u8; 32] = [22; 32];
 const HPKE_TH: [u8; 32] = [31; 32];
+const INIT_KEM_SEED: [u8; 64] = [41; 64];
+const RESP_KEM_SEED: [u8; 32] = [42; 32];
+
+/// Deterministic ML-KEM share for one role: the initiator key pair from a fixed FIPS 203 seed,
+/// and the responder encapsulation to that key with fixed randomness.
+fn test_kem(role: PairingRole) -> Result<PairingKem> {
+    let initiator = PairingKem::initiator_from_seed(INIT_KEM_SEED);
+    match role {
+        PairingRole::Initiator => Ok(initiator),
+        PairingRole::Responder => {
+            let key = initiator.committed_share();
+            let key = key.encapsulation_key().ok_or(CryptoError::Pairing("kem"))?;
+            PairingKem::responder_from_seed(key, &RESP_KEM_SEED)
+        }
+    }
+}
 
 /// Independent Matrix SAS table (glyph, English name, scalar code points including VS16).
 const INDEPENDENT_SAS_EMOJI: [(&str, &str, &[u32]); 64] = [
@@ -113,6 +129,8 @@ fn bound_transcript() -> Result<Transcript> {
     let mut transcript = fixture_transcript()?;
     transcript.initiator.sas_key = encode_base64url(X25519KeyPair::from_seed(INIT_SECRET).public);
     transcript.responder.sas_key = encode_base64url(X25519KeyPair::from_seed(RESP_SECRET).public);
+    transcript.initiator.kem = test_kem(PairingRole::Initiator)?.committed_share();
+    transcript.responder.kem = test_kem(PairingRole::Responder)?.committed_share();
     transcript.validate().map_err(CryptoError::from)?;
     Ok(transcript)
 }
@@ -149,7 +167,7 @@ fn pending(
     secret: &[u8; 32],
     salt: &[u8; 32],
 ) -> Result<PendingSas> {
-    commit(role, context, secret, salt)
+    commit(role, context, secret, salt, test_kem(role)?)
 }
 
 fn handshake() -> Result<(EstablishedSas, EstablishedSas)> {
@@ -378,11 +396,25 @@ fn session_dead_after_cleanup() -> Result {
 fn full_context_negatives() -> Result {
     let transcript = bound_transcript()?;
     expect_pairing(
-        commit(PairingRole::Responder, &transcript.initiator, &INIT_SECRET, &INIT_SALT).map(|_| ()),
+        commit(
+            PairingRole::Responder,
+            &transcript.initiator,
+            &INIT_SECRET,
+            &INIT_SALT,
+            test_kem(PairingRole::Responder)?,
+        )
+        .map(|_| ()),
         "role_mismatch",
     )?;
     expect_pairing(
-        commit(PairingRole::Initiator, &transcript.initiator, &RESP_SECRET, &INIT_SALT).map(|_| ()),
+        commit(
+            PairingRole::Initiator,
+            &transcript.initiator,
+            &RESP_SECRET,
+            &INIT_SALT,
+            test_kem(PairingRole::Initiator)?,
+        )
+        .map(|_| ()),
         "sas_key_mismatch",
     )?;
     enroll_field_negatives(&transcript)?;
@@ -463,8 +495,14 @@ fn expect_legacy_transfer_commit_refusal(
         sha256(&context_commitment_preimage(context, salt)?),
         sha256(&context_commitment_preimage(&changed, salt)?)
     );
-    expect_pairing(commit(peer_role, context, secret, salt).map(|_| ()), "UpdateRequired")?;
-    expect_pairing(commit(peer_role, &changed, secret, salt).map(|_| ()), "UpdateRequired")
+    expect_pairing(
+        commit(peer_role, context, secret, salt, test_kem(peer_role)?).map(|_| ()),
+        "UpdateRequired",
+    )?;
+    expect_pairing(
+        commit(peer_role, &changed, secret, salt, test_kem(peer_role)?).map(|_| ()),
+        "UpdateRequired",
+    )
 }
 
 fn transfer_field_negatives() -> Result {
@@ -545,11 +583,17 @@ fn two_leg_ordering() -> Result {
 
 fn independent_derivation() -> Result {
     let (initiator, responder) = handshake()?;
-    let ikm = x25519_dalek::StaticSecret::from(INIT_SECRET).diffie_hellman(
+    let x25519 = x25519_dalek::StaticSecret::from(INIT_SECRET).diffie_hellman(
         &x25519_dalek::PublicKey::from(X25519KeyPair::from_seed(RESP_SECRET).public),
     );
+    let transcript = bound_transcript()?;
+    let ml_kem = test_kem(PairingRole::Initiator)?.shared_for_test(&transcript.responder.kem)?;
+    // RFC 10024 order: ML-KEM shared secret, then X25519 shared secret.
+    let mut ikm = [0_u8; 64];
+    ikm[..32].copy_from_slice(&ml_kem);
+    ikm[32..].copy_from_slice(x25519.as_bytes());
     let th = initiator.transcript_hash();
-    let sas = independent_hkdf::<6>(ikm.as_bytes(), &th, domain::CUSTODY_PAIRING_SAS.as_bytes())?;
+    let sas = independent_hkdf::<6>(&ikm, &th, domain::CUSTODY_PAIRING_SAS.as_bytes())?;
     let packed = u64::from_be_bytes([0, 0, sas[0], sas[1], sas[2], sas[3], sas[4], sas[5]]) >> 6;
     let indices: [u8; 7] =
         core::array::from_fn(|index| ((packed >> (36 - 6 * index)) & 0x3f) as u8);
@@ -560,11 +604,8 @@ fn independent_derivation() -> Result {
     assert_eq!(SAS_EMOJI[0], ("🐶", "Dog"));
     assert_eq!(SAS_EMOJI[3], ("🐴", "Horse"));
     assert_eq!(SAS_EMOJI[15], ("🌷", "Flower"));
-    let confirm_i = independent_hkdf::<32>(
-        ikm.as_bytes(),
-        &th,
-        domain::CUSTODY_PAIRING_CONFIRM_INITIATOR.as_bytes(),
-    )?;
+    let confirm_i =
+        independent_hkdf::<32>(&ikm, &th, domain::CUSTODY_PAIRING_CONFIRM_INITIATOR.as_bytes())?;
     let mut mac =
         Hmac::<Sha256>::new_from_slice(&confirm_i).map_err(|_| CryptoError::HmacFailed)?;
     mac.update(&th);

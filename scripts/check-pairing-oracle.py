@@ -48,12 +48,15 @@ def generate():
                   capabilities=['call','group','message','register','sync'],
                   lease_not_before=1700000000, lease_expires_at=1702592000,
                   expires_at=1700000300, transfer_id=None, data_selection=[])
-    def role(name, n):
+    # Synthetic hybrid ML-KEM-768 shares: exact lengths only (1184-byte key, 1088-byte ciphertext).
+    def role(name, n, kem):
         return dict(schema='ramflux.pairing.RoleContext.v2',version=2,role=name,common=common,
                     device_ref=dict(account_anchor=common['account_anchor'],device_id=name,device_epoch=1),
                     branch_key=b64(bytes([n])*32),agreement_key=b64(bytes([n+1])*32),
-                    sas_key=b64(bytes([n+2])*32),hpke_key=None,display_name='Vector '+name)
-    initiator,responder=role('initiator',5),role('responder',8)
+                    sas_key=b64(bytes([n+2])*32),hpke_key=None,display_name='Vector '+name,
+                    kem=kem)
+    initiator=role('initiator',5,{'ml_kem_768_encapsulation_key':b64(bytes([14])*1184)})
+    responder=role('responder',8,{'ml_kem_768_ciphertext':b64(bytes([15])*1088)})
     transcript=dict(schema='ramflux.pairing.Transcript.v2',version=2,initiator=initiator,responder=responder)
     preimages={'transcript':frame('ramflux.identity.pairing_transcript.v2',jcs(transcript))}
     for n,ctx in enumerate([initiator,responder]):

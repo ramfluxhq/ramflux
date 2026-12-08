@@ -182,6 +182,7 @@ impl ReceiverInput for OwnedReceiverInput {
             transfer_id: self.record.transfer_id.clone(),
             base_manifest_hash: self.record.base_manifest_hash.clone(),
             base_record_hash: self.record.base_record_hash.clone(),
+            transfer_psk: self.record.transfer_psk.clone(),
         })
     }
     fn forward_manifest(&self, hash: &str) -> Result<SourceManifest, StorageError> {

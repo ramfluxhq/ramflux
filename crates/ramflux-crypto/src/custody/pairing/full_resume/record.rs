@@ -15,8 +15,9 @@ use ramflux_protocol::custody::{
 };
 use zeroize::Zeroizing;
 
-/// Exactly the eight saved operands adopted in A3.L5. No Debug, serde, key or approval flag.
-/// Byte columns are bound to a local encrypted stage; never construct this from relay replies.
+/// The eight saved operands adopted in A3.L5 plus the hybrid transfer PSK. No Debug, serde,
+/// private key or approval flag. Byte columns are bound to a local encrypted stage; never
+/// construct this from relay replies. The PSK is not part of [`Self::stage_digest`].
 pub struct FullResumeRecord {
     pub role: PairingRole,
     pub transcript: Zeroizing<Vec<u8>>,
@@ -26,6 +27,8 @@ pub struct FullResumeRecord {
     pub transfer_id: String,
     pub base_manifest_hash: String,
     pub base_record_hash: String,
+    /// 32-byte AuthPSK secret from the hybrid SAS PRK; all-zero once wiped at terminal.
+    pub transfer_psk: Zeroizing<[u8; 32]>,
 }
 impl FullResumeTrust {
     /// Prepare the exact local stage columns after both confirmations and native lease checks.
@@ -42,6 +45,7 @@ impl FullResumeTrust {
             transfer_id: self.grant.transfer_id.clone(),
             base_manifest_hash: self.base_manifest_hash.clone(),
             base_record_hash: self.context.initiator.common.record_hash.clone(),
+            transfer_psk: self.transfer_psk.clone(),
         })
     }
     /// Restore DATA-ONLY trust from the authenticated local encrypted stage after ordinary unlock.
@@ -57,6 +61,9 @@ impl FullResumeTrust {
         own_branch_key: &str,
         now: u64,
     ) -> Result<Self> {
+        // A wiped (terminal) or absent PSK never restores data trust: no classical fallback.
+        super::super::hpke::require_transfer_psk(&record.transfer_psk)
+            .map_err(|_| CryptoError::Pairing("WrongContext"))?;
         let context = TranscriptV3::from_wire_bytes(&record.transcript)?;
         let preimage = Zeroizing::new(
             ramflux_protocol::custody::pairing::context_v3::transcript_preimage(&context)?,
@@ -112,6 +119,7 @@ impl FullResumeTrust {
             th: record.th,
             allow_sas_key: false,
             lease_expires_at: lease.body.expires_at,
+            transfer_psk: record.transfer_psk,
         })
     }
 }

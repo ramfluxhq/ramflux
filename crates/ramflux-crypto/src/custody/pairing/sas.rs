@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Span Brain
 
-//! Committed X25519 SAS: full-context SHA-256 commitments, TH-salted HKDF, role MACs, channel AEAD.
+//! Committed hybrid ML-KEM-768 ‖ X25519 SAS: full-context SHA-256 commitments, TH-salted HKDF
+//! over the 64-byte IKM `ML-KEM_ss ‖ X25519_ss` (RFC 10024 order), role MACs, channel AEAD.
 use super::cleanup::PairingSecrets;
+use super::kem::PairingKem;
 use crate::{CryptoError, hkdf_sha256};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
@@ -148,6 +150,8 @@ pub struct PendingSas<C: SasContext = RoleContext> {
     commitment: [u8; 32],
     #[zeroize(skip)]
     peer_commitment: Option<[u8; 32]>,
+    #[zeroize(skip)]
+    kem: PairingKem,
     secrets: PairingSecrets,
 }
 
@@ -174,15 +178,46 @@ pub struct EstablishedSas {
 }
 
 /// Freeze a complete role context and return its selected v2/v3 profile commitment.
+/// The ML-KEM share in the context must be exactly the one owned by `kem` for this role.
 ///
 /// # Errors
-/// Rejects a role/sas-key mismatch, an all-zero SAS public key, or an invalid context.
+/// Rejects a role/sas-key/kem mismatch, an all-zero SAS public key, or an invalid context.
 pub fn commit<C: SasContext>(
     role: PairingRole,
     context: &C,
     sas_secret: &[u8; 32],
     salt: &[u8; 32],
+    mut kem: PairingKem,
 ) -> Result<PendingSas<C>, CryptoError> {
+    let checked = commit_checks(role, context, sas_secret, &kem);
+    if let Err(error) = checked {
+        kem.cleanup();
+        return Err(error);
+    }
+    let commitment = match context.commitment_preimage(salt) {
+        Ok(preimage) => sha256(&preimage),
+        Err(error) => {
+            kem.cleanup();
+            return Err(error.into());
+        }
+    };
+    Ok(PendingSas {
+        role,
+        phase: Phase::Committed,
+        context: context.clone(),
+        commitment,
+        peer_commitment: None,
+        kem,
+        secrets: PairingSecrets::pending(*sas_secret, *salt),
+    })
+}
+
+fn commit_checks<C: SasContext>(
+    role: PairingRole,
+    context: &C,
+    sas_secret: &[u8; 32],
+    kem: &PairingKem,
+) -> Result<(), CryptoError> {
     // A node's discovery record cannot select the retired partial-transfer SAS profile.
     if C::VERSION == 2 && context.purpose() == "primary_transfer" {
         return Err(CryptoError::Pairing("UpdateRequired"));
@@ -197,20 +232,26 @@ pub fn commit<C: SasContext>(
     if encode_base64url(public) != context.sas_key() {
         return Err(CryptoError::Pairing("sas_key_mismatch"));
     }
-    Ok(PendingSas {
-        role,
-        phase: Phase::Committed,
-        context: context.clone(),
-        commitment: sha256(&context.commitment_preimage(salt)?),
-        peer_commitment: None,
-        secrets: PairingSecrets::pending(*sas_secret, *salt),
-    })
+    if kem.role() != role || &kem.committed_share() != context.kem() {
+        return Err(CryptoError::Pairing("kem_mismatch"));
+    }
+    Ok(())
 }
 
 impl<C: SasContext> PendingSas<C> {
     #[must_use]
     pub fn commitment(&self) -> [u8; 32] {
         self.commitment
+    }
+
+    /// The initiator's ML-KEM-768 encapsulation key for the clear context offer (C1).
+    /// It is public and equals the key inside the committed context.
+    ///
+    /// # Errors
+    /// Rejects a responder or a cleaned session.
+    pub fn kem_offer_key(&self) -> Result<String, CryptoError> {
+        self.require_live()?;
+        self.kem.offer_key().ok_or(CryptoError::Pairing("role_mismatch"))
     }
 
     /// Salt of the local reveal. Refused until the peer commitment is stored.
@@ -276,16 +317,10 @@ impl<C: SasContext> PendingSas<C> {
         if self.phase == Phase::Dead {
             return Err(CryptoError::Pairing("cleaned"));
         }
-        match self.establish_inner(peer, peer_salt) {
-            Ok(established) => {
-                self.secrets.cleanup();
-                Ok(established)
-            }
-            Err(error) => {
-                self.secrets.cleanup();
-                Err(error)
-            }
-        }
+        let result = self.establish_inner(peer, peer_salt);
+        self.kem.cleanup();
+        self.secrets.cleanup();
+        result
     }
 
     /// Decode the peer's original bytes under this ceremony's frozen profile.
@@ -308,6 +343,7 @@ impl<C: SasContext> PendingSas<C> {
     fn die(&mut self) {
         if self.phase != Phase::Dead {
             self.phase = Phase::Dead;
+            self.kem.cleanup();
             self.secrets.cleanup();
         }
     }
@@ -354,8 +390,13 @@ impl<C: SasContext> PendingSas<C> {
         if computed != expected {
             return Err(CryptoError::Pairing("commitment_mismatch"));
         }
-        let ikm = Zeroizing::new(self.diffie_hellman_ikm(peer)?);
+        let x25519 = Zeroizing::new(self.diffie_hellman_ikm(peer)?);
+        let ml_kem = self.kem.shared_secret(peer.kem())?;
         let transcript_hash = self.transcript_hash_for(peer)?;
+        // RFC 10024 §4.3 X25519MLKEM768 order: ML-KEM shared secret first, then X25519.
+        let mut ikm = Zeroizing::new([0_u8; 64]);
+        ikm[..32].copy_from_slice(ml_kem.as_ref());
+        ikm[32..].copy_from_slice(x25519.as_ref());
         derived_session(self.role, transcript_hash, ikm, Zeroizing::new(self.secrets.salt))
     }
 
@@ -380,7 +421,7 @@ impl<C: SasContext> PendingSas<C> {
 
     #[cfg(test)]
     pub(super) fn secrets_are_cleared(&self) -> bool {
-        self.secrets.is_wiped()
+        self.secrets.is_wiped() && self.kem.is_wiped()
     }
 }
 
@@ -530,6 +571,7 @@ impl EstablishedSas {
         if sha256(&preimage) != self.transcript_hash {
             return self.fail("WrongContext");
         }
+        // The hybrid transfer PSK leaves the SAS owner only here, after BOTH confirmations.
         super::FullResumeTrust::from_confirmed(
             self.role,
             context,
@@ -537,6 +579,7 @@ impl EstablishedSas {
             lease,
             start,
             self.transcript_hash,
+            Zeroizing::new(self.secrets.transfer_psk),
         )
     }
 
@@ -621,7 +664,7 @@ fn sas_emoji(index: u8) -> Result<SasEmoji, CryptoError> {
 fn derived_session(
     role: PairingRole,
     transcript_hash: [u8; 32],
-    shared: Zeroizing<[u8; 32]>,
+    shared: Zeroizing<[u8; 64]>,
     salt: Zeroizing<[u8; 32]>,
 ) -> Result<EstablishedSas, CryptoError> {
     let mut secrets = PairingSecrets::pending([0; 32], *salt);
@@ -652,6 +695,12 @@ fn derived_session(
         domain::CUSTODY_PAIRING_CHANNEL_RESPONDER,
         &mut secrets.channel_r,
     )?;
+    expand(
+        &secrets.shared,
+        &transcript_hash,
+        domain::CUSTODY_PAIRING_TRANSFER_PSK,
+        &mut secrets.transfer_psk,
+    )?;
     let mut sas_bytes = [0_u8; 6];
     expand(&secrets.shared, &transcript_hash, domain::CUSTODY_PAIRING_SAS, &mut sas_bytes)?;
     let emoji = emoji_indices(sas_bytes);
@@ -675,7 +724,7 @@ pub(super) fn sha256(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
-fn expand(ikm: &[u8; 32], salt: &[u8; 32], info: &str, out: &mut [u8]) -> Result<(), CryptoError> {
+fn expand(ikm: &[u8; 64], salt: &[u8; 32], info: &str, out: &mut [u8]) -> Result<(), CryptoError> {
     hkdf_sha256(salt, ikm, info.as_bytes(), out)
 }
 

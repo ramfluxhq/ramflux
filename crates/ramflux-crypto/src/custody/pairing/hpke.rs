@@ -65,7 +65,7 @@ pub struct HpkeReceiver {
     ctx: Option<ReceiverCtx>,
 }
 
-struct SeededCsPrng {
+pub(super) struct SeededCsPrng {
     cipher: chacha20::ChaCha20,
 }
 
@@ -79,7 +79,7 @@ struct AadWire<'a> {
 }
 
 impl SeededCsPrng {
-    fn from_seed(seed: &[u8; 32]) -> Self {
+    pub(super) fn from_seed(seed: &[u8; 32]) -> Self {
         let nonce = chacha20::Nonce::from([0_u8; 12]);
         Self { cipher: chacha20::ChaCha20::new(seed.into(), &nonce) }
     }
@@ -280,6 +280,18 @@ fn local_and_peer(secret: &[u8; 32], peer_pk: &[u8; 32]) -> Result<LocalPeerKeys
 
 fn auth_receiver_mode(sender_pk: KemPk) -> OpModeR<'static, SuiteKem> {
     OpModeR::Auth(sender_pk)
+}
+
+/// AuthPSK identifier: the fixed, non-empty name of the hybrid transfer PSK (C3).
+pub(super) const TRANSFER_PSK_ID: &[u8] = domain::CUSTODY_PAIRING_TRANSFER_PSK.as_bytes();
+
+/// Refuse an absent, empty-equivalent or wiped PSK before any AuthPSK use (C5).
+/// hpke 0.14.1 accepts an empty `PskBundle`, which would silently fall back to Auth mode.
+pub(super) fn require_transfer_psk(psk: &[u8; 32]) -> Result<(), CryptoError> {
+    if psk.iter().all(|byte| *byte == 0) {
+        return Err(CryptoError::Pairing("transfer_psk"));
+    }
+    Ok(())
 }
 
 pub(super) fn framed_info(transcript_hash: &[u8; 32]) -> Result<Vec<u8>, CryptoError> {

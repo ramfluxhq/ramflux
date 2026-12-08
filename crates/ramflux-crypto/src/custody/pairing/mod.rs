@@ -15,6 +15,7 @@ pub use full_authority::{
     verify_full_tail_authority,
 };
 mod hpke;
+mod kem;
 mod sas;
 #[cfg(test)]
 mod tests;
@@ -27,6 +28,7 @@ pub use full_channel::{
 };
 pub use hpke::{FullDataKeys, FullSenderSetup, open_full_receiver, setup_full_sender};
 pub use hpke::{HpkeReceiver, HpkeSender, MAX_HPKE_AEAD_TAG, MAX_HPKE_PLAINTEXT, TransferHpkeAad};
+pub use kem::{InitiatorKem, PairingKem, ResponderKem};
 pub use sas::{
     EstablishedSas, PairingRole, PendingSas, SAS_EMOJI, SasEmoji, commit, emoji_from_indices,
 };
