@@ -162,7 +162,7 @@ async fn register_route(
     let raw = raw_registration(client)?;
     let rt = random_bytes::<16>()?;
     let del_secret = random_bytes::<32>()?;
-    let record = crate::node::fetch_client_record(&group.host_node_id).await?;
+    let record = crate::node::fetch_node_client_record(&parts.root, &group.host_node_id).await?;
     let sealed = seal_group_token(config, raw, &rt, &record.node_public_key, now_ms)?;
     let mut body = LgWriter::default();
     body.fixed(&rt);

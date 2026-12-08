@@ -14,16 +14,16 @@ use crate::gateway::{GatewayClientFrame, GatewayServerFrame, GroupHostReply};
 use super::host::{b64, b64_bytes, fail};
 
 struct GroupSocket {
-    _transport: ramflux_transport::QuicGatewayClient,
+    /// QUIC connection owner; `None` when the TCP-TLS carrier won the dial.
+    _transport: Option<ramflux_transport::QuicGatewayClient>,
     stream: Box<dyn ramflux_transport::GatewaySessionTransport + Send>,
     seq: u64,
     last_log_seq: Option<u64>,
 }
 
-// The frame budget covers large catch-up pages. Connection liveness is separate:
-// QUIC keep-alives must detect a lost gateway before the account command expires.
-const GROUP_CONNECTION_IDLE: Duration = Duration::from_secs(3);
-const GROUP_KEEP_ALIVE: Duration = Duration::from_secs(1);
+// The frame budget covers large catch-up pages. Connection liveness is separate: the QUIC
+// carrier uses the gateway session's keep-alive (`SESSION_MAX_IDLE_TIMEOUT`, 3 s), so a lost
+// gateway is noticed before the account command expires.
 const GROUP_FRAME_TIMEOUT: Duration = Duration::from_secs(60);
 
 async fn open(
@@ -52,7 +52,7 @@ async fn connect(endpoint: &str, data_root: &Path) -> Result<GroupSocket, SdkErr
 }
 
 async fn connect_once(endpoint: &str, data_root: &Path) -> Result<GroupSocket, SdkError> {
-    let record = crate::node::fetch_client_record(endpoint).await?;
+    let record = crate::node::fetch_node_client_record(data_root, endpoint).await?;
     let profile = crate::node::NodeProfile::from_record(record, 0);
     let quic = profile
         .gateway_config(
@@ -69,23 +69,27 @@ async fn connect_once(endpoint: &str, data_root: &Path) -> Result<GroupSocket, S
             },
         )
         .await?;
-    let config = ramflux_transport::quic_gateway_session_client_config(
-        &quic.ca_cert,
-        GROUP_CONNECTION_IDLE,
-        GROUP_KEEP_ALIVE,
-    )?;
-    let transport = ramflux_transport::QuicGatewayClient::connect_pooled(
-        quic.bind_addr,
-        quic.gateway_addr,
-        &quic.server_name,
-        config,
-        GROUP_FRAME_TIMEOUT,
-        GROUP_FRAME_TIMEOUT,
-    )
-    .await
-    .map_err(group_connect_error)?;
-    let stream: Box<dyn ramflux_transport::GatewaySessionTransport + Send> =
-        Box::new(transport.open_bidi_stream().await?);
+    let tcp_addr = crate::node::resolve_node_addr(&profile.gateway.tcp_addr).await?;
+    let target = ramflux_transport::GatewayDialTarget {
+        bind_addr: quic.bind_addr,
+        quic_addr: quic.gateway_addr,
+        tcp_addr,
+        server_name: quic.server_name,
+        ca_cert: quic.ca_cert,
+        handshake_timeout: GROUP_FRAME_TIMEOUT,
+        session_timeout: GROUP_FRAME_TIMEOUT,
+        #[cfg(all(feature = "http-connect-proxy", not(windows)))]
+        http_proxy: None,
+    };
+    // The gateway session's `Auto` plan: QUIC first, TCP-TLS one stagger later, first
+    // handshake wins. Both carriers reach the same group frame handler on the gateway.
+    let plan = ramflux_transport::DialPlan::auto(ramflux_transport::DialInputs::default());
+    let dialed = ramflux_transport::dial_gateway(target, &plan).await.map_err(|error| {
+        tracing::debug!(%error, "group session unreachable on every carrier");
+        SdkError::from(error.into_transport_error())
+    })?;
+    tracing::debug!(carrier = dialed.carrier().label(), "group session carrier connected");
+    let (transport, stream) = dialed.into_parts();
     Ok(GroupSocket { _transport: transport, stream, seq: 0, last_log_seq: None })
 }
 
@@ -109,17 +113,6 @@ async fn establish(
         }
     }
     Ok(socket)
-}
-
-fn group_connect_error(error: ramflux_transport::QuicConnectPhase) -> SdkError {
-    use ramflux_transport::{QuicConnectPhase, TransportError};
-    match error {
-        QuicConnectPhase::Setup(message) | QuicConnectPhase::HandshakeFailed(message) => {
-            TransportError::Quic(message).into()
-        }
-        QuicConnectPhase::HandshakeTimeout => fail("host_unreachable", "group handshake timed out"),
-        QuicConnectPhase::HandshakeSecurity(message) => TransportError::Tls(message).into(),
-    }
 }
 
 async fn read_opened(

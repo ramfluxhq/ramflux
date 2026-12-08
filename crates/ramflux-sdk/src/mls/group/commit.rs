@@ -164,7 +164,7 @@ pub(crate) async fn create(
         .map_err(storage_err)?
         .filter(|value| !value.is_empty())
         .ok_or(SdkError::NoNodeSelected)?;
-    let record = crate::node::fetch_client_record(&endpoint).await?;
+    let record = crate::node::fetch_node_client_record(&parts.root, &endpoint).await?;
     let zero = [0u8; 32];
     let (prep_id, host_head_pk, token_root_pk) = prepare_create(&endpoint, &parts.root).await?;
     let handle = crate::mls::process_crypto()?;
