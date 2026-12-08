@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 //! Dormant federation hops of the attachment renewal route (P25 N6a):
 //! B router -> B federation (`/internal/attachment-renewal/peer`, admin token) and
 //! A federation -> A router (`/s9/attachments/renew/peer`, TLS node identity).

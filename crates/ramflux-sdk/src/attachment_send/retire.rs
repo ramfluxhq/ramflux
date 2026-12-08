@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Retirement end to end: bind registered grants to the sent message, revoke with a durable
 //! tombstone before any wipe, deliver per-grant retirements through the source plane, and

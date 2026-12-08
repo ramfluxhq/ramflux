@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Generated transport commits C to exact Inner bytes; routing is derived from authenticated I.
 use super::{Kind, Plaintext, Routing, invalid};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Preserve the historical snapshot array while maintaining ordered live rows.
 use super::{BTreeMap, InboxEntry};

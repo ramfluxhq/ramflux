@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Bounded signature-work reuse for identical public authority at the exact verification time.
 use ramflux_crypto::custody::VerifiedRecord;

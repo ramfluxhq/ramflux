@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! One durable identity and private revision per local send operation, before recipient fan-out.
 use super::identity_authority::HeadUse;

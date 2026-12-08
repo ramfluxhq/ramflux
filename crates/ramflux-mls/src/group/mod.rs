@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! The MLS facade: create, `KeyPackage`, add, join, send, receive, update, leave, commit pending,
 //! remove, export and status.

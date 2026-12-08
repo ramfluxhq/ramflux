@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! ACK commit does not hold a shard lock or copy unrelated mailboxes.
 #![allow(clippy::expect_used, clippy::panic, reason = "regression assertions")]

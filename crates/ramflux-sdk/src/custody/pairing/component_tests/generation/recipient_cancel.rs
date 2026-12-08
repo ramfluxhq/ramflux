@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Real B cancellation/restart retains the sole published primary and finishes exact G1/G2/G3.
 use super::{

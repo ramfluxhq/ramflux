@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Bounded, versioned transport admission and runtime-only cookie keys.
 use super::{GatewayPreAuthPolicy, GatewayRedbStore, GatewayState, NodeCoreError};

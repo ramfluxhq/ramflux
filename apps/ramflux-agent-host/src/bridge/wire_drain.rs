@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Stream oversized JSON through serde, retaining only the request's routing metadata.
 //! Ignored payloads never become a Value or String; a bounded channel feeds the parser.

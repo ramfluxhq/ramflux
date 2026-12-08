@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Independent local terminal evidence survives erasure of encrypted stage keys and files.
 use super::{FullInstalledTailScope, FullTransferStage};

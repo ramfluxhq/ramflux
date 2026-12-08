@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Release interlock shared by service startup and capability discovery.
 pub const HOME_MIGRATION_RELEASE_GATE: bool = true;

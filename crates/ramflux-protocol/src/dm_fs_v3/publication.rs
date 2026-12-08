@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Owned public publication documents and strict RFS1 codecs.
 //! These types contain no secret keys and perform no signing or authority checks.

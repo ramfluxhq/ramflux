@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! The local half of `agent.delete` (AGENT-IDENTITY-01 E4, decision r22 item 2 a to c). The agent's
 //! pending and committed vault items are deleted (the seed `agent-master:` with every recorded

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Gateway ephemeral echo, resume rewrite of C1, and boot-change re-assertion.
 use super::*;

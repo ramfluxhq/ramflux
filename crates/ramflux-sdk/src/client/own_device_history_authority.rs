@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Freshness of a verified peer directory snapshot against the newest observed authority.
 use crate::prekey::SdkDeviceManifestResponse;

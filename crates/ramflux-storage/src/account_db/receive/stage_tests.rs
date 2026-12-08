@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! W0 reservations and first-copy authority; actor recovery is tested by P20.
 #![allow(clippy::expect_used, clippy::panic)]

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Bounded same-user operation registry; cleanup never searches outside registered paths.
 use super::{File, InvitationOutput, Path, PathBuf, RfError, invalid};

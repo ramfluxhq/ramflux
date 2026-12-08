@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Replay-reference deletion, ambiguity and validation at the indexed storage boundary.
 use crate::{AccountDb, AccountDbKey, AccountIndex, MessageReplayReference, StorageError};

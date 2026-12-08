@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! W2 atomic cover: loss, unpublished gap outbox, intent, cleanup and C.
 #![allow(clippy::expect_used, clippy::panic)]

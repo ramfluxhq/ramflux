@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Operator record of the federation ingress limits, one row of the federation state table.
 use super::{FEDERATION_STATE_TABLE, FederationRedbStore, NodeCoreError};

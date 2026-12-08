@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Agent creation on the desktop: the request state machine and its durable record. Transport,
 //! node admission and publication are separate stages; this module takes and returns bytes.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Bounded sender-work solver. Never calls the unbounded registration solver.
 use crate::{CryptoError, blake3_256, registration_pow_meets_difficulty};

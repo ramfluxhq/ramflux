@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Actual selected DB/preflight ownership only. No native issuance or vault signer proof.
 use super::super::super::{

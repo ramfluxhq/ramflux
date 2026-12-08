@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Root-drained source successor work releases the ordinary writer loan before bulk I/O.
 use super::{FullTransferStage, source_owner::SourceContext, source_scalar::SourceGuard};

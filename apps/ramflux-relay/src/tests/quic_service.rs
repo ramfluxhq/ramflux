@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 use crate::config::validate_relay_client_quic_tls;
 use crate::quic_service::{RelayClientQuicMetrics, relay_client_quic_dispatch};

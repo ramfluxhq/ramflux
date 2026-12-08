@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Typed diagnostic events (diagnostic logging section 4.4, phases 0 and 1).
 //! Every writer goes through `emit`, which keeps only registered fields. Identifiers

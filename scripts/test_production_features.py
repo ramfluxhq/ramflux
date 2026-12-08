@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026 Span Brain
+# Copyright (c) 2026 Sylvode LLC
 """Exercise production-graph checking without dev feature unification."""
 import importlib.util
 from pathlib import Path

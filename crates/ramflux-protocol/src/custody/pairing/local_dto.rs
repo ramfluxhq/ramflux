@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Dormant closed local DTOs. Secret credential buffers are never JSON.
 use super::native::{Failure, InviteToken};

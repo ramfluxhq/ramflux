@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! DORMANT P07 adapter: W0-backed hold admission with joined journal and receipt writes.
 //! P20 supplies the live actor's expected E/C/generation/erasure fence; this adapter has no

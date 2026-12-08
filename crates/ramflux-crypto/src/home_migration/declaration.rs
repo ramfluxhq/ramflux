@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Initial home approval is certified master authority, independent of branch possession.
 use super::{reject, sign_with_keys, verify_signatures};

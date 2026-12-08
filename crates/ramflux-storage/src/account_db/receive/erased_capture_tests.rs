@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Capture helpers, run against an attached `incoming` fixture schema.
 #![allow(clippy::expect_used, clippy::panic, clippy::too_many_lines)]

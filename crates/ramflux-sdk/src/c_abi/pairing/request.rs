@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! One closed DTO family; the ABI adapter adds no pairing state or secret JSON fields.
 use super::super::{CAbiError, CAbiResult, RamfluxErrorCode};

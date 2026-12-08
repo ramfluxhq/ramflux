@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Shared host/client wire layouts of the group host (MLS-SPEC r1.1 sections 2 and 5): the
 //! `rf-lg-env-v2` envelope header, the P-signed request, the log view of a read, the join request

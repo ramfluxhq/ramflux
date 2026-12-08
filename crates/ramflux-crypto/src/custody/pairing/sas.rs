@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Committed hybrid ML-KEM-768 ‖ X25519 SAS: full-context SHA-256 commitments, TH-salted HKDF
 //! over the 64-byte IKM ML-KEM shared secret ‖ X25519 shared secret (RFC 10024 order), role MACs, channel AEAD.

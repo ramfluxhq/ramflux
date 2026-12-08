@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Test-only tokens: a low-integrity copy of this process's token and a second local user,
 //! each impersonated on the calling thread until the guard is dropped.

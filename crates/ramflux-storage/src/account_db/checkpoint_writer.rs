@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! A weak writer for one projection checkpoint. It lets a component that runs off the account
 //! thread (a gateway session) save its own small state at the moment it changes, without keeping

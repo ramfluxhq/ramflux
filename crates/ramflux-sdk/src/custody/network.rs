@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Explicit native transport. Born-v3 accounts never enter legacy gateway authentication.
 use super::{BornAccount, BranchCredentials, PrimaryVault, node_pins::NodePins};

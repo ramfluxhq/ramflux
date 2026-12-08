@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Physical generation lifetimes survive writer close, including independent readers.
 use crate::{AccountIndex, StorageError};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Monotonic consent/deletion fences and requester-authority floors across snapshot merge.
 use super::backup_database::BackupDatabase;

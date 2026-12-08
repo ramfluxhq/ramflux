@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Shape and original-header checks. Native manifest/signature verification remains mandatory.
 use super::{EvidenceError, Header, MAX_OUTER_BYTES, decode_identity, verify_extension};

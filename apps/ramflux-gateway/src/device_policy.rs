@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Device policy, activity and in-band clear from authenticated device sessions (CENTRAL
 //! K9-K12). The gateway only authenticates the control, derives the opaque account group and

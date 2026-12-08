@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Completed local G3 owner agreement and the last interrupted cleanup boundaries.
 use super::{SdkError, StatusRequest, full_generation, install_store};

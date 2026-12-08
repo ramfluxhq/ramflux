@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Fixed-size incarnation/counter rows; append never decodes the ACK history JSON.
 use super::incarnation::{StoredCursor, error, new_id, validate};

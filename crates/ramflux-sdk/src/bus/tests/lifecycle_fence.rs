@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic, clippy::too_many_lines)]
 //! `lifecycle_fence` through the real account runtime. A real loopback gateway serves one

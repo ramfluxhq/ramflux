@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Publishes live PRX frames and approval rows on the local bus.
 //! A failed publish drops the bus and leaves the WebSocket up.

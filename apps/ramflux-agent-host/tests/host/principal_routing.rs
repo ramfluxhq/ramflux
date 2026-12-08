@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Routed message projections attribute direct senders by principal, not device display names.
 use super::support::{Fake, Fixture, TestResult, incoming};

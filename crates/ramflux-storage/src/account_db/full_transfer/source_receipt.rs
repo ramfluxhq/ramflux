@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! A's signed-receipt ledger. Peer receipts never authorize publication or cut deletion.
 use super::{FamilyRule, FullTransferStage, stage::raw32};

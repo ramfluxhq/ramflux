@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Fresh HTTP exchanges share one queue/DNS/connect/TLS/header/body deadline and strict byte caps.
 use crate::{MeshTlsConfig, TransportError};

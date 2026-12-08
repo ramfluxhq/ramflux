@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Account client tests moved out of production `account.rs` so the P19 writer
 //! inventory counts production TEXT only (S6b P24b1 r4 L1).

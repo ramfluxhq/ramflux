@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026 Span Brain
+# Copyright (c) 2026 Sylvode LLC
 
 # Custom Actions shell for jobs eligible for the three sandboxed QA runners.
 set -euo pipefail

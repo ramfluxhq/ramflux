@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Lose the real G2 in-memory owner, reopen with B's password, reverify bytes and finish G3.
 use super::*;

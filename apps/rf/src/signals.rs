@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Process stop signals for `rf daemon start`. A first signal asks the local bus to stop through
 //! the same path `daemon.stop` uses; a second signal, or the deadline, exits the process.

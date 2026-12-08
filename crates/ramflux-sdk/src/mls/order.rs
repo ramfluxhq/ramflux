@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! The client side of `dm_order` (spec §3.1, §3.3, §3.4): wire types of the `DmOrder` frame, the
 //! per-conversation state (`mls/conv/<scope>`), `submit` / `since` / `status`, first contact and

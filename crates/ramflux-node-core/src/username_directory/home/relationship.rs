@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Home projection of accepted peers and blocked peers. Block rows stay in the account's
 //! BLOCK-PERSIST decision tables; this record is what the destination enforces.

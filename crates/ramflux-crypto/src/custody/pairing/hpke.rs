@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! RFC 9180 Auth HPKE for cooperative transfer. Unwired: one Seal/Open at sequence 0.
 //! Owned X25519 seeds are taken by move ([`HpkeSecrets`]) and wiped at the end of every

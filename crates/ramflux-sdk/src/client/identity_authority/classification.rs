@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Signed person / AI classification. Safety-number trust is a separate fact.
 use crate::{RamfluxClient, SdkError};

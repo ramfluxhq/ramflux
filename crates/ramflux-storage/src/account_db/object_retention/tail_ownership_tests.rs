@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Ordinary B assertions acquire provenance even when the merged physical edge already exists.
 use super::{ObjectRetention, object_erasure_commitment};

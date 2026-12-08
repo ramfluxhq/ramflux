@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Process-global bookkeeping for card sessions. The sessions themselves live on the account
 //! actor thread (the VM is not Send); this table must outlive that thread, so it holds only ids.

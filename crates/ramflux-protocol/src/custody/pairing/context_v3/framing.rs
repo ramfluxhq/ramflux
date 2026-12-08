@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Explicit v3 objects inside the existing bounded offer/reveal chunk carriers.
 use super::super::{PairingWire, Result, b32, budget, require};

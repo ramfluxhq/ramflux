@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! `AgentPublish` through the real admission path. Every agent object is built with the real
 //! crypto genesis, profile and decision signers; no check is mocked.

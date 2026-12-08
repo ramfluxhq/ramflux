@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Exact G2 selection is the sole request allowed to retire its original writer.
 use super::{LocalWriterPort, Work};

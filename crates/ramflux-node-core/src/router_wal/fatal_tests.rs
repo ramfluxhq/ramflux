@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Fatal paths run in isolated processes; the parent checks both death and disk.
 #![allow(clippy::expect_used, clippy::panic, reason = "fault injection and child watchdog")]

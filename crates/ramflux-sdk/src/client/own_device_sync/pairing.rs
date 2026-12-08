@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Enrollment history over the generation-1 own-device history path. The job is finished when the
 //! gateway has durably accepted every history page for the target's inbox (the transfer row is

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Host credential storage adapter; the existing SDK ceremony retains all authority decisions.
 use crate::SdkError;

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! A stack whose node serves device pairing over HTTPS, and two real `rf` daemons paired into one
 //! account through the command line only (AGENT-CLI-E2E-01). Pairing is HTTPS-only, so a small TLS

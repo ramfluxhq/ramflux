@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Pure rules of MLS-SPEC r1.1 section 2 that the host and the clients apply: settling delay and
 //! late warnings (R3-H1, O7), token-epoch roll acceptance (H1), `appended_at` checks (R3-L1), commit

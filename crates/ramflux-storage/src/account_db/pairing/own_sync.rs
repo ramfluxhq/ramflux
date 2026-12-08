@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Enrollment-only automatic history attempts, stored in its excluded local ledger.
 use crate::{AccountDb, AdoptionRow, StorageError, TerminalRow};

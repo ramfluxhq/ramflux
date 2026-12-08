@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Persistent receive-ledger activation discriminator in existing checkpoint metadata.
 //! Default-on first activation; already-activated accounts stay on the ledger if this

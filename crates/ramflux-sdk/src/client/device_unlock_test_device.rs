@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Unit-test device model: a client opened without a vault runs on a device whose vault holds
 //! one device secret per (data root, native account), shared with any vault-bound client in

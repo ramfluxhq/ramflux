@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Account-owned call RPCs and bounded pair-control delivery, without a parallel scheduler.
 use crate::client::call::state::LiveCall;

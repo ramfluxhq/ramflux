@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Image slots leave the SDK as an object selector. The host reads the bytes through the
 //! object APIs (`object.fetch`, then `object.get*`); this module does no network work.

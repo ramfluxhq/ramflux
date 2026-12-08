@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Plan-bound agent decision approval for Linux integration fixtures (AGENT-IDENTITY-01 C3c).
 

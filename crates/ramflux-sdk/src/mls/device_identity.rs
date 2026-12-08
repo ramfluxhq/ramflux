@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! The own device identity for MLS device credentials (v2): account anchor, device id and epoch,
 //! the device-set epoch and the device signing key of the account, plus the V1 device chain

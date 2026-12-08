@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Row layouts of the `lg_*` tables and their keys (MLS-SPEC r1.1 2.2): deterministic binary rows
 //! through the large-group codec, every variable field bounded. No row holds an account, a device

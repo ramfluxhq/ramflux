@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Seal once (spec §3.3, S-6): one `PrivateMessage` per message, reused for every target envelope
 //! and for every retry. The cache key is `(group_id, epoch, BLAKE3(plaintext))`, so a retry of the

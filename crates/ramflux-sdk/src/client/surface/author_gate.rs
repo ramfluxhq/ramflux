@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Renderer authority is a pinned current publication bound to the local record.
 //! A cached identity supplies the author's anchor and is not authority by itself.

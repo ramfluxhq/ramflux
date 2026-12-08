@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 // Test-only stdin adapter to the official portable BLAKE3 C implementation.
 #include <stdio.h>
 #include "blake3.h"

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Shared checkpoint transactions: inbound receipts, ordered replies and exact output handoff.
 use super::{engine::attach, progress, surface, surface::StagedCard, wire};

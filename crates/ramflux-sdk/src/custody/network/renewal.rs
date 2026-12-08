@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! A sealed Publish-only transport. No ordinary connection or request capability escapes it.
 use super::{CustodyConnection, CustodyNetworkConfig, LocalAuthority, now, object_hash};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Bounded field conversion for named native DTOs; the caller fixes the generated descriptor.
 use crate::{SdkError, client::task::generated as json};

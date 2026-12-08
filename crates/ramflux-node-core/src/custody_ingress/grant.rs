@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Reserve authenticated capacity, run durable work unlocked, then commit or roll back.
 use super::{CustodyIngressLimiter, CustodyIngressPermit, State};

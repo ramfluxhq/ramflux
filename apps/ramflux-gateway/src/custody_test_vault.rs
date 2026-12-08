@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Account-local fixture credentials for real SDK clients in gateway tests.
 use ramflux_crypto::custody::SelfSigningKey;

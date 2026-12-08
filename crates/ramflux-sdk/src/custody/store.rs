@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Public local authority and irreversible born-v3 latch; never contains a master or phrase.
 use super::{PrimaryVault, invalid, valid_id};

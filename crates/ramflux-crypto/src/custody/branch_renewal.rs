@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Same-master branch lease extension without changing device identity or capabilities.
 use super::{SelfSigningKey, VerifiedRecord, validate::reject};

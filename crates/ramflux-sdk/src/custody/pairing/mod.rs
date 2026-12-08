@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Dormant pairing install-store and SDK coordinator. Default-off.
 /// Same-user local subscription topic carrying only closed public pairing display events.

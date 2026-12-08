@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Connection-local secret ceremony, deliberately bypassing actors, retry journals and events.
 #[cfg(not(any(windows, all(target_os = "linux", not(test)))))]

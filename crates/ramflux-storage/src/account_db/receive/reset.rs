@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Real E/U incarnation reset, WJ-before-reset publication, bounded retired-E fence
 //! and same-E issued<C freeze. Dormant until P20/P24 wire it. Reset takes the

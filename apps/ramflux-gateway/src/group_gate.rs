@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Per-source counters of the anonymous group sessions (MLS-SPEC r1.2 2.1, O3). The counters
 //! live in this process's memory only: they are never written to a store, a row, a log line or a

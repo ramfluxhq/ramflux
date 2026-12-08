@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Hidden `rf debug mls ...` and `rf debug call ...` commands over the SDK's `debug.mls.*` bus methods (MLS-0c). Built
 //! only with `itest-mls-debug`. Blobs are passed as file paths.

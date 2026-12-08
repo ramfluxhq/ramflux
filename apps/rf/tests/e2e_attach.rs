@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! ATTACH-SEND-01 r2 (review M1): real accounts, real daemons, the real gateway and the real
 //! relay. A file is sent in a DM, received, imported by every

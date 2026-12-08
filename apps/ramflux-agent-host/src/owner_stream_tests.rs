@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 //! Wire-level owner lag and restart recovery, with a separate agent subscription.
 use super::*;
 use crate::{AgentHost, RuleEngine};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Answers `agent.host.credential` inside the v2 client. The key stays in the callback buffer
 //! and the 0xC1 reply; it is never copied into a JSON frame.

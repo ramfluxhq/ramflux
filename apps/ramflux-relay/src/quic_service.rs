@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Client QUIC listener, dispatch context, and request metrics. The TCP-TLS listener in
 //! `tcp_service` shares the context, the dispatch bound and the runtime.

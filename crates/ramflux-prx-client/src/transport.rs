@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Loopback HTTP transport: base URL checks, the bearer token file, the deadline and the
 //! response bound. The HTTP stack is the workspace's `reqwest` (same features as

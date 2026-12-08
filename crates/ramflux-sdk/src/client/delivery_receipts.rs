@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Durable delivery intents created only with authenticated, stored peer messages.
 use crate::client::identity_authority::HeadUse;

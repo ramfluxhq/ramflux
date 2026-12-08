@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! One bounded username flight per account. The writer owns journals and verified observations;
 //! the network task owns only its captured connection inputs and signed public documents.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! One `AuthPSK` HPKE confirmation plus RFC 9180 Export; bulk data never uses repeated HPKE Seal.
 //! The PSK is the 32-byte hybrid (ML-KEM ‖ X25519) transfer secret of the confirmed SAS, so the

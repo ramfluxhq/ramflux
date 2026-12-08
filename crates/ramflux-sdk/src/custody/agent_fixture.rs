@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Agent custody operations for fixture vaults (AGENT-IDENTITY-01 stage F4). A test vault that
 //! implements [`super::PrimaryVault`] by itself delegates the four agent operations to one

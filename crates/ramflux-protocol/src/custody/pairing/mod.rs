@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Dormant `device_pairing_v2` codecs and preimages. These grant no authority.
 //! Certificate/head, invitation projection and live ceremony checks belong to callers.

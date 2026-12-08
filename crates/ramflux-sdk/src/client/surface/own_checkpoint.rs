@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Private validated-state replication inside an authenticated same-root history bundle.
 //! This is account-owned persistence, never a substitute for peer event authentication.

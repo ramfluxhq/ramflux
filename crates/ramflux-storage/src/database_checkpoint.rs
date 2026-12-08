@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Coalesced WAL maintenance shared by workers for the same account database.
 use std::collections::BTreeMap;

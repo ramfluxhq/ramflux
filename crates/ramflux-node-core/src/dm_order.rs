@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! `dm_order`: the one total order of commits of a DM or self group (MLS-SPEC r1.1 3.1).
 //!

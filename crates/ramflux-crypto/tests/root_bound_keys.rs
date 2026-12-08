@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Regression for replacing a manifest key while retaining a genuine root proof.
 use ramflux_crypto::*;

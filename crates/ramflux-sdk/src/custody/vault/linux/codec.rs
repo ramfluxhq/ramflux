@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Bounded XChaCha20-Poly1305 entry codec. No filesystem or provider selection.
 //! `RustCrypto` clears retained cipher/MAC state with the enabled zeroize features.

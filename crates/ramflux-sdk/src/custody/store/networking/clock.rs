@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Derive a bounded deadline and share its monotonic anchor across account reloads.
 use super::{AccountNetworkingReason, NetworkingView, capacity_hint};

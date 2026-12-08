@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Streaming Unicode 16 normalization; encoded ASCII terms never expose MATCH grammar.
 use super::cjk::is_cjk;

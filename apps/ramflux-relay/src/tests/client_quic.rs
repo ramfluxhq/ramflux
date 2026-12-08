@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 use crate::client_quic::relay_client_quic_route;
 use std::sync::{Arc, Mutex};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Account-code prompts for pairing and app-lock configure. The provider is not part of the
 //! Unix pairing-file module: Windows compiles that module as an explicit refusal, and app-lock

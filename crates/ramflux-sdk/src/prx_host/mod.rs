@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Desktop management of the local PRX host. Phones never host. The provider key is a callback
 //! argument, never a field of [`Request`].

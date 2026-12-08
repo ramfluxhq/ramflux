@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Admin decline stores an immutable private result at the host, not a local hide-list.
 use super::{GroupEngine, Parts, commit, host, join, join_result, session, store::GroupRow};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Destination admission for an open account, before any inbox row is allocated.
 use ramflux_protocol::account_reach::ReachMode;

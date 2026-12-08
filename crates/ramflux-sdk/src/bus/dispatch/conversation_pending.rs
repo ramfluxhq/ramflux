@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Private, expiring conversation sends held by MLS establishment; resumed on the account writer.
 use crate::attachment_send::send_journal;

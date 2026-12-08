@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Only the pinned author executor handles validated actions; conflicts reload current state.
 use crate::checkpoint::{ActionWork, Output, Pending};

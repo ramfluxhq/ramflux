@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! P19 first-leg `all_receive_writers_guard`: inventory, exclusive bind, managed ACK
 //! refusal, SQL/inbox/ACK/hold-delete hooks, held never acknowledged. P25 completes live wiring.

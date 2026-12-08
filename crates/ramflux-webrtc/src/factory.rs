@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Peer connection factory. Defaults omit GCC, the pacer and the TWCC sender, so
 //! this module installs them explicitly and publishes the GCC target.

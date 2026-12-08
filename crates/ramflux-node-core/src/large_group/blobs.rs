@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Blobs (MLS-SPEC r1.1 2.7): entries and Welcomes larger than 512 KiB travel as chunks of at most
 //! 512 KiB. A blob is named by `blob_ref = BLAKE3(whole payload)`; chunks arrive in order, the

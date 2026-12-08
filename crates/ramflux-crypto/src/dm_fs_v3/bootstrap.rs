@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Dormant initiator: caller-owned agreement DH1, independent E/R0 and scoped SK.
 use super::{

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Cold encrypted chunk recovery; native lease admission remains a separate endpoint gate.
 use super::{CHUNK_BYTES, PairingRole, TestResult, U64, Zeroizing, fixture, h};

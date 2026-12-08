@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Storage binding scope only. The cfg(test) record has no network-acceptable lease/SAS proof.
 use super::*;

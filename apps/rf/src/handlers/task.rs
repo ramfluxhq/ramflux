@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! `rf task` drivers. Each subcommand sends one existing `task.*` bus method and prints
 //! the same `{ok, method, body}` JSON as `rf conversation`. A bus refusal keeps its code,

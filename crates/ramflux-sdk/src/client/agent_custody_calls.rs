@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Store and transport steps behind the agent creation bus methods (AGENT-IDENTITY-01 C3, contract
 //! 2 and 7.3). `agent.create` runs on the paired desktop; `agent.creation.decide` on the current

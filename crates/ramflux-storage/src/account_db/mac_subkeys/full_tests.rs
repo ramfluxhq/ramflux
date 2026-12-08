@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Data verifier owner only; the cfg(test) index selection is not native/G1-G3 approval.
 use super::full::*;

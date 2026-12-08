@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Filesystem ownership for test fixtures. Depend on this crate only as a dev-dependency.
 use std::ffi::OsStr;

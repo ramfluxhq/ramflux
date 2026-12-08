@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Daemon stop: one bounded, logged shutdown run. Every phase has a time limit; an overrun
 //! is named in the log and in the stop reply, never silent. The limits are a safety net.

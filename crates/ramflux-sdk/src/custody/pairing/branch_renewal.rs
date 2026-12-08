@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! The primary's sealed renewal prepare/submit/ack owner. Ordinary head writers stay fenced.
 use super::{activate, publication::decode_head_candidate, refresh_owner};

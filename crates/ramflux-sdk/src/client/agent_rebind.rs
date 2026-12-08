@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Stage D R1, client side: the desktop sends the frozen rebind plan to the new primary over the
 //! custody transport (point-to-point). Nothing is sent when this desktop is no longer a paired

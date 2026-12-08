@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Copy only ACK-owned target state; apply committed retirements to the current inbox.
 use super::{BTreeMap, BTreeSet, CursorAckState, InboxExpiryIndex, OpaqueDeviceInbox};

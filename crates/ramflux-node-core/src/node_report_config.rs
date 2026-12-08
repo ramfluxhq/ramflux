@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Explicit configuration of the central node-report sender (`[node_report]` in the service TOML).
 //! Nothing is compiled in: an absent section means the node sends no reports.

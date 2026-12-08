@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Node-side helpers of the central beta allowlist (NN-CENTRAL-NODE-ALLOWLIST-01 sections 2.1 and 2.2):
 //! the key fingerprint shown to operators and the signed message of an enrolment request.

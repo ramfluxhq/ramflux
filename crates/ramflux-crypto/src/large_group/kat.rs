@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! RFC 9497 Appendix A.1.3 (ristretto255-SHA512, POPRF mode) known-answer check, driven by the
 //! hidden `rf debug kat poprf` command. The crate cannot take a fixed blind without its `danger`

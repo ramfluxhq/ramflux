@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Verify immutable original headers before admitting any incoming dependent revision.
 use super::backup_database::BackupDatabase;

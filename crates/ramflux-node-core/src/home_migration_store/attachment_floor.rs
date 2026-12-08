@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Durable monotonic home floor and current-home verdict for the dormant attachment
 //! source authority (P25 N5a). Resolve stays read-only, so the floor lives in its own

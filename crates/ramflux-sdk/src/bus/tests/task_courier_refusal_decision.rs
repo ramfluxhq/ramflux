@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 #![allow(clippy::too_many_lines, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 //! The Approval Decision lifecycle of `sender_refusal_policy_task` (r4 section 2.3): the user

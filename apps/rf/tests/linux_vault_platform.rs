@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Real hosted-Linux provider contracts in private systemd and Secret Service fixtures.
 #![cfg(target_os = "linux")]

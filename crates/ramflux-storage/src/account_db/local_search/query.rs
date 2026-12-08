@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Fixed exact-word/CJK query grammar. The final word never generates a prefix operator.
 use super::normalizer::{encode_term, normalize, visit_segments};

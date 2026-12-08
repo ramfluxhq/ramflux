@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Complete restrictive input validation before any actual A merge or signed semantic receipt.
 use super::{FullTransferStage, copy_full_scalar_record, full_census_hash, full_transfer_catalog};

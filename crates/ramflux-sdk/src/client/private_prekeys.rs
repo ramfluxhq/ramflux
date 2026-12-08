@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Private prekey state is selected by the owned root, including proof-checked historical upgrades.
 use super::identity_authority::invalid;

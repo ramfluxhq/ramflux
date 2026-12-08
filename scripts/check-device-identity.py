@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026 Span Brain
+# Copyright (c) 2026 Sylvode LLC
 """Reject direct bare-device identity indexes and untyped device key builders.
 
 This deliberately complements Rust's typed API checks: it inspects production

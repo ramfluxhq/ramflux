@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! P01 migration, unsigned ordering, authority and actual process-death oracles.
 #![allow(clippy::expect_used, clippy::panic)]

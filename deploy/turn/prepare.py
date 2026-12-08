@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026 Span Brain
+# Copyright (c) 2026 Sylvode LLC
 """Prepare protected coturn config and matching issuer secret; never deploy or print secrets."""
 import argparse
 import ipaddress

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Anonymous group wakes use federation's existing local central-push handoff. A batch is
 //! attempted once; throttling, refusal and transport failures drop only the wakes. No answer

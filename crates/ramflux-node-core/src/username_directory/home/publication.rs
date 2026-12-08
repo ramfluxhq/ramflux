@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Home-owned nontransferable publication context, serialized with every restrictive local write.
 use super::{HomeDirectory, HomeProfileView, LiveHomeRevalidation, ROOTS, read_root};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Expiry and fixed row budgets for disposable actor receipts, statuses and reply intents.
 use super::super::AccountDb;

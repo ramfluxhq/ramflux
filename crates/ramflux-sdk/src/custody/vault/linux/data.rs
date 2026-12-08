@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Data-only facade; no primary, branch or pending-provisioning read API.
 use super::{LinuxPrimaryVault, LinuxVaultConfig, LinuxVaultRole, primary::Realm};

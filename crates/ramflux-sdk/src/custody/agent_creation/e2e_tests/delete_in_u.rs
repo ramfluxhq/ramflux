@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! `agent_delete_in_u_removes_the_vault_items_and_retires_on_both_roots` (AGENT-IDENTITY-01 E6,
 //! decision r22 item 2). Real: the agent is created and completed through the real creation flow on

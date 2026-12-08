@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Single-sync appends, including the witness-derived two-record delete unit.
 use super::checkpoint::{owner_index, prune_results, prune_root_results, put_safe_wall};

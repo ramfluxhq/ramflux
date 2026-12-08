@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Closed request, result and token schemas of the public `call.media.*` methods (C0 contract).
 //! Decimal-string u64 fields, closed route/AEC/permission enums and the whole `M` row live here.

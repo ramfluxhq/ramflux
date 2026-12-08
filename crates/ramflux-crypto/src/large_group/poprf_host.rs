@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! The only file that names `PoprfServer` (design section 2.7). The newtype implements neither
 //! `Debug`, `Display` nor `Clone`, so a `{:?}` on a root key fails to compile. Host calls are

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Wire limits and typed task rejection reasons.
 use super::{TASK_EVENT_SCHEMA, TaskEvent, TaskEventBody, TaskStatus, TaskStep};

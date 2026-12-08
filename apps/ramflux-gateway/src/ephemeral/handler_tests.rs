@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! S6c P09 handler rows: the real session ingress persists nothing (I-NP), keeps its rate state
 //! on the session, and refuses source and signature failures with exact results.

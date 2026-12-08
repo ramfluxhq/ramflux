@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Phone notification classes and the single-use presence proof for an authority approval.
 //! Category and risk come from the row kind and `McpCapability::default_risk`. Preview text,

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Named P23 scheduler cells. Logical clock only; no wall-clock waits.
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]

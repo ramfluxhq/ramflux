@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Applies an `ok` reply to the push state file: `dir` members and the key set (relayed, not verified).
 use ramflux_node_core::push_handoff::{

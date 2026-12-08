@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Reconstruct only current, locally admitted display text; no transport or receipt reads.
 use crate::{RamfluxClient, SdkError};

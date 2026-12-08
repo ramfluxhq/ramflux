@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Optional bounded LRU for persisted account objects. Default stores retain all data.
 use super::{EncryptedObject, ObjectStore, retirement::ObjectData};

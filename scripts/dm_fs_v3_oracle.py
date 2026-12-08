@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026 Span Brain
+# Copyright (c) 2026 Sylvode LLC
 """Independent, test-only RFS1/primitive oracle. --check never rewrites goldens.
 
 Install the hash-locked oracle_requirements.txt in an isolated environment.

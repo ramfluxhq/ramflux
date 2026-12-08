@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Authenticated, constant-memory account archives. Decrypt only into private staging;
 //! no output may be installed before the final marker and physical EOF both verify.

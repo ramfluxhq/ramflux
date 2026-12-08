@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Original A applies the new target's neutral reverse input before signing its DV.
 use super::{FullAppliedDataReceipt, FullTransferStage};

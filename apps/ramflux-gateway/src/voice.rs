@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Voice leases require current caller registration and a signed request on the live session.
 use crate::{GatewayQuicContext, GatewaySendHandle, GatewaySessionRuntime};

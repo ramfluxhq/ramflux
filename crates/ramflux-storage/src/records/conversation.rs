@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 /// Stored unix-second for "muted until turned off".
 /// It equals the I-JSON safe maximum, so a leaked copy is still a safe integer.

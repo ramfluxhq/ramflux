@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! `routed_effect_marker_atomic` and the first leg of `receive_stage_redrive`.
 #![allow(

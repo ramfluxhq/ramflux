@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Isolate event refusals from host identity/storage failures and bound replay receipts.
 use crate::{AgentHost, EngineProvider, Error, OutputRefusal, Result};

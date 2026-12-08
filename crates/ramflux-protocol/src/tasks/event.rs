@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Opaque original-byte ingress and signing against caller-pinned identity/role bindings.
 use super::{MAX_TASK_EVENT_BYTES, TaskEventBody, TaskReject};

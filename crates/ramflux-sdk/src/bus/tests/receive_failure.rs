@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Dormant failure-policy adapter is linked for P20. Named cells live in ramflux-storage
 //! `removal_tests`.

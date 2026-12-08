@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Disk-authoritative replay admission; no identity or membership map is loaded at startup.
 use super::{GatewayRedbStore, GatewayReplayConfig, GatewayStoreWriter, replay_gc};

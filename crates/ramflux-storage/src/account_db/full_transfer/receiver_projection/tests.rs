@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Real source cut -> signed retained slots -> PRIVATE B projection. No SAS/native/DV claim.
 use crate::{AccountDb, AccountDbKey, AccountIndex, BackupDatabase};

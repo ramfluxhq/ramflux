@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Retained ordering capacity, computed from the current tables before their writer commits.
 use super::{DmHead, DmTx, GroupId, ID_STRING_MAX, Reader, corrupt, error};

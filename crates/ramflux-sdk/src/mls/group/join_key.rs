@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! The group suite's HPKE for joins: join and reply key pairs derived from 32-byte seeds, the
 //! sealed join request and the sealed private results. The configuration is the one of the group

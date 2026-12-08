@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Original mesh HTTP request bytes are capped before any body allocation.
 use crate::{MeshHttpRequest, TransportError, bounded_http::line};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! T3a/c/d use real authenticated router ingress and independent final-frame sizes.
 use ramflux_node_core::{ENTRY_FRAME_BYTE_CAP, RouterCore};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! A synchronous preparation scope owns guards until its store operation has
 //! finished. The returned operation awaits publication without retaining locks.

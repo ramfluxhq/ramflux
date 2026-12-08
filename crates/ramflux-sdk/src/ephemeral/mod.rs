@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Dormant SDK ephemeral send and receiver: D1/D5 submit, lifetime, channel, dedup, lock.
 

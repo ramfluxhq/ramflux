@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Production attachment plane: owner upload, grant registration, grantee reads and
 //! retirement, served on a gateway-only mutually authenticated mesh surface. The local

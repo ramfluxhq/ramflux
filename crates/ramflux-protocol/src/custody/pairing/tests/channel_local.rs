@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (common_value) 2026 Span Brain
+// Copyright (common_value) 2026 Sylvode LLC
 
 use super::*;
 use crate::custody::pairing::{channel::*, local_dto::*};

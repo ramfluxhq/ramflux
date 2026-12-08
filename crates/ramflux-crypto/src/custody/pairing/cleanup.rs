@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Owned pairing secret buffers. Drop zeroizes; explicit [`PairingSecrets::cleanup`]
 //! is required on every public success and error exit so tests can observe the call.

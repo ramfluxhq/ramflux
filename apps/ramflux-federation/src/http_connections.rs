@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Shared bounded admission and worker lifetime for federation HTTP listeners.
 use ramflux_node_core::NodeCoreError;

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Atomic home projection outbox: the mutation and its exact revision share a redb commit.
 use super::{HomeDirectory, HomeRelationship, META, ReachCommit};

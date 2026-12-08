@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Compiled-only recursive codec declarations. No peer bytes can deserialize a rule.
 //! Complete SQL-family assignments and typed projection owners must precede Issue.

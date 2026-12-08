@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Bounded HTTP(S) client-record retrieval.
 use super::{Duration, SdkError, WellKnownClientRecord, node_error, now_unix_timestamp};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Admission rules for new secrets: the six-digit account code and the backup archive
 //! passphrase. The two rules never share a secret: a six-digit code is refused as an archive

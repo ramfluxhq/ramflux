@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Wake and deadline ticks for DM device membership, package top-up and reconciliation.
 use crate::SdkError;

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 use crate::relay::{
     GATEWAY_CERTIFICATE_REQUEST_MAX_AGE_SECONDS, GATEWAY_ISSUER_CERTIFICATE_MAX_TTL_SECONDS,

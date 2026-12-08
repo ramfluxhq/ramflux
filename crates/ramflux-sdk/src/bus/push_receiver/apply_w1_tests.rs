@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! `ApplyPage` fence, binding retry, and routed refusal (S6b P20f / P20c r2 CARRY).
 #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]

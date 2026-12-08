@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! WA batch settlement: intents survive lost replies; never ACK above C; `invalid_seq`
 //! is terminal and revalidates; a stale-E batch cannot delete a new-E intent; a terminal

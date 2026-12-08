@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Export of a verified download to a caller-chosen path. Only whole, verified plaintext is
 //! copied, and only after the worker has marked the import ready. The copy goes to an exclusive

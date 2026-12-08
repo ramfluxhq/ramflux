@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Delivery expiry and bounded cursor indexes share the mailbox shard's lock.
 use super::{RouterCore, envelope_target_index_shard_index, lock_unpoisoned};

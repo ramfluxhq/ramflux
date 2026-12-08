@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Owner job control. List, pause, resume, and remove call the paired PRX daemon.
 //! Job-run sessions are published by the host and listed from this account.

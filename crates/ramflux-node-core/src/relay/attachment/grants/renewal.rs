@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 //! Source-side renewal challenges and the atomic renewal admission (P25 N3).
 //! A challenge is single use and is consumed in the SAME write transaction that
 //! consumes the requester's renewal nonce. Nothing here activates an endpoint.

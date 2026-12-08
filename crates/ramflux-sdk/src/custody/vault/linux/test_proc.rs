@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Test-only bounded subprocess execution shared by the Linux vault tests. Every child runs in
 //! its own process group with a fail-loud deadline (kept well below CI's 60 s nextest

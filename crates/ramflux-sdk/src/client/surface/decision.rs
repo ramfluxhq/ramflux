@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! A creator-device decision ledger with authenticated, non-executable replicas.
 use super::{Carrier, Outcome, Payload, PayloadKind, SnapshotProof, invalid, key};

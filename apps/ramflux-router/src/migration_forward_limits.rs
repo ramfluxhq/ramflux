@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Shared per-destination permits for committed submissions and migration drain work.
 use std::sync::{Arc, Mutex, OnceLock, Weak};

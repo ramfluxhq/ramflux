@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Same-root contact restrictions are sticky against delayed sibling acceptance copies.
 use super::{OwnContactReceiveOutcome, RamfluxClient, SdkError, contact_peer};

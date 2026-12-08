@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Mesh route and periodic sweep of the group host (MLS-SPEC r1.2 2). The gateway holds the
 //! anonymous direct sessions and calls one op at a time; the call carries the session kind, the

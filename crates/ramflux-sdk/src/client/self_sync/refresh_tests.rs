@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Refresh barrier, restore re-bootstrap and courier retirement on native accounts.
 use crate::client::native_test_support::{Fixture, TestResult};

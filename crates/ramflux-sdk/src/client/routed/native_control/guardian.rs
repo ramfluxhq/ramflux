@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! `CONTROL_RECOVERY` (operation 9): guardian invite and guardian accept.
 //! Receiving an invite never stores the share as accepted: the verified native invite waits for

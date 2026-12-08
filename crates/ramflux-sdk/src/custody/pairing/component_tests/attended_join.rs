@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Real relay and recipient staging: a delayed Offer cannot outlive its private bus call.
 #[cfg(test)]

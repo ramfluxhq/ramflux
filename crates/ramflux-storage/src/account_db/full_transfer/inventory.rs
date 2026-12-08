@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Schema/count preflight only: this cannot issue an invitation or certify logical rows.
 use super::catalog::{CodecRule, FamilyRule, FamilySelector, full_census_hash};

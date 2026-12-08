@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Agent routes (`agent_crud_v1`) and Main readback (`agent_main_readback_v1`).
 //! Every call checks its token first. `PUT` and `DELETE` send `If-Match` with the config

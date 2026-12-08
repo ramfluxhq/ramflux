@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! File store of the agent records of one owner: one JSON file per agent, written atomically and
 //! read back under a size bound. A file that names another agent, or that fails `check_record`, is

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 #![allow(clippy::unwrap_used)]
 use super::{files, retirement_tests::bind, tests::fixture, *};
 use ed25519_dalek::{Signer, SigningKey};

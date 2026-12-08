@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Internal metadata uses the same segment cipher for a vault-sealed local snapshot.
 //! Its plaintext (including file keys) is never written to a public prepare log.

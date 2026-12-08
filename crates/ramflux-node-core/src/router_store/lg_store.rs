@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! The `lg_*` tables of the group host on the router database (MLS-SPEC r1.1 2.2): one write
 //! transaction per append. This module only opens tables and moves bytes; the row layouts and the

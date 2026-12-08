@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Persisted recipient ciphertext fanout and writer-owned sender-work completions.
 use super::{Intent, LocalBusAccountState, SdkError, publish, w};

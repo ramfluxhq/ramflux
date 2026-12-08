@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Typed refusals of the card session API. Every `card_session_*` code reaches the client
 //! as `error.code` and `error.reason_code`, never as a `ValidationFailed` message token.

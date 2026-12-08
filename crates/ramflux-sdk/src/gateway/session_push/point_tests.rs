@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::too_many_lines)]
 //! `capable_point_and_ack_exact_reply_sets`: `fetch_entry`, `ack_batch`, the Push `ack()`
 //! adapter and the legacy `cursor()` on a negotiated session.

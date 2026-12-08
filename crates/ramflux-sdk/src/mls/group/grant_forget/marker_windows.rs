@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Sign-out markers on Windows. The held handles do not share deletion, so neither
 //! directory can be renamed or replaced by a link while a marker is being handled.

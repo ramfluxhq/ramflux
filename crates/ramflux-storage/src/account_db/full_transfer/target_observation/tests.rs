@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Actual worker/pinned views; this is not the final G2 generation/writer-fence proof.
 use crate::{AccountDb, AccountDbKey, AccountIndex, StorageError, database::Connection};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! SDK-owned mutation intents, durable event identity and exact retry payloads.
 use crate::bindings::{AdapterError, GeneratedErrorCode as Code};

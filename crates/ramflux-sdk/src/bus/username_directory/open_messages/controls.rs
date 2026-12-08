@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Contact controls share the sealed-copy journal and cost worker with open text.
 use super::{Intent, SdkError, enqueue_client, message_id, withdrawal};

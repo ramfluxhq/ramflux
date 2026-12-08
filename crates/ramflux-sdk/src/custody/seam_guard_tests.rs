@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Source guard for the agent-master vault seam. `vault_seed` and `from_vault_seed` carry the
 //! raw seed; production code may name them only inside the vault implementations. The scan is

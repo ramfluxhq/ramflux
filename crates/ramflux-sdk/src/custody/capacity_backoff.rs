@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Share Capacity cooldowns across reconnects and retain server-owned daily reset deadlines.
 use super::CustodyNetworkConfig;

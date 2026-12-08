@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! The pure rules of the group host (MLS-SPEC r1.1 2.3 to 2.6): outer MLS header checks, the epoch
 //! rule, commit authenticated data, pacing and the commit cap `C`, the join tie and the join

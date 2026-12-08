@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Renewal consults this hook before extending a native grant.
 //! `RouterCore::require_agent_operable` is not in this tree, so the hook admits.

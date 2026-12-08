@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Primary-authorized reach policy; contact consent and discovery remain independent.
 use crate::custody::Envelope;

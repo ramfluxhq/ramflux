@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Supervised bounded backlog retries; only durable destination ACKs settle an obligation.
 use crate::router_runtime::LocalFederationForwardClient;

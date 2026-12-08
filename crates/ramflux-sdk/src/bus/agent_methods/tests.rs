@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Agent creation through the bus methods on two roots of one human account: the desktop and the
 //! primary phone, with the staged packets delivered through the real own-device receive path.

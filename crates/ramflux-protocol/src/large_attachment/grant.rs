@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Native scoped grants. Verified signatures alone never authorize relay access.
 use super::audience::{qualified, read_qualified};

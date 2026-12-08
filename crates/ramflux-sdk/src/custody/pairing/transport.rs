@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! S2 Prepare→Apply native issuance and the pairing HTTPS client.
 //! Dormant: talks only to pairing routes; grants no account session.

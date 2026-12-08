@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Unforgeable W2 / reset / WA / WS / erasure tokens. Constructors are `pub(super)`
 //! to [`super::LedgerExecutor`] only; storage-result conversion is the sole mint path.

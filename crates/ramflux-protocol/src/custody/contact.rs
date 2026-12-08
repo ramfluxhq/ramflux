@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Primary-approved consent bodies, with authority resolved by exact signed record hashes.
 use super::{DeviceRef, invalid};

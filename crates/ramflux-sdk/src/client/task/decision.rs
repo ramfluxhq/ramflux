@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Verified external decisions: an assignee witness is a receipt and never a tool capability.
 use super::{carrier::Carrier, invalid, key};

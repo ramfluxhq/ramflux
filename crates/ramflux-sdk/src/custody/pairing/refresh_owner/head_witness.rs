@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Bounded exact journal witnesses; immutable candidate bytes stay in the one real head row.
 use crate::SdkError;

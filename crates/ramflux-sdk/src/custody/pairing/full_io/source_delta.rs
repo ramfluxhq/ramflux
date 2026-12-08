@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Exact source successor signing after root-owned, off-loan immutable-cut encoding.
 use super::{FullLocalIoScope, SdkError, wrong};

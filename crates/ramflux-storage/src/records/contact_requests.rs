@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Account-local request metadata and private wire records, without identity constructors.
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]

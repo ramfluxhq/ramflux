@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! The one node-to-node call of the MLS DM track (MLS-SPEC 3.2): a `dm_order` operation moves
 //! from the home of the submitting device to the home of the orderer and the reply comes back in

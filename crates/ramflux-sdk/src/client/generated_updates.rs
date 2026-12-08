@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Receive commits allocate durable public message cursors before the bus drains its outbox.
 use crate::{RamfluxClient, SdkError};

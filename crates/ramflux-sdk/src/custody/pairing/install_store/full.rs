@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! A5.M5 immutable local generation operands. Paths never come from a relay document.
 use super::{SdkError, b32, require};

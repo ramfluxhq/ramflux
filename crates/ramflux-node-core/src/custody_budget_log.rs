@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Refusals describe only budget counters, never client identities or transport addresses.
 use ramflux_protocol::custody::{CustodyRefusal, CustodyServerFrame, RetryHint, RetryScope};

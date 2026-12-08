@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! The bounded component graph: reference resolution, template expansion, pruning and inputs.
 use super::resource::{Bytes, Steps};

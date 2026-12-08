@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Dormant native attachment accounting. No endpoint calls this module yet.
 //! The service authenticates the original owner before constructing its context;

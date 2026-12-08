@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Read of unfinished `conversation.send` operations that still hold prepared attachments.
 //! Closing the app connection drains the upload worker. Nothing here starts it again.

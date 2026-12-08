@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Native generation-1 account pair for actor tests. Both accounts live in one data root; each
 //! actor reopens its account from disk inside its own thread, exactly as a restart does.

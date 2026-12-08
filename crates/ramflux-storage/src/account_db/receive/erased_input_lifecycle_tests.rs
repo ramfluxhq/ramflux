@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! `erased_input_restore_union` lifecycle cells: merge-triggered capture of local tuple sources.
 //! The exact selector must exist after the merge and after reopen even though the merge deletes

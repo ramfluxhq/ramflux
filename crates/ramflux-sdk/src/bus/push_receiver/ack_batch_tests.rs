@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! P21 WA: batch timing, compat intent completion, locator marking, and `SourceWa` composition.
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]

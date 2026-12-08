@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Anonymous direct group sessions (MLS-SPEC r1.2 2.1, 5). A `member` session opens with
 //! `GroupOpen` (one `open` token), an `ident` session with `GroupIdent` (one signed or

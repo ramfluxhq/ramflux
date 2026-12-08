@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Direct transactions preserve caller-side rollback refusals, but a failed
 //! begin/commit or an unwind in a held transaction fail-stops the process.

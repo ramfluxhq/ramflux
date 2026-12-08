@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Native own-contact queues follow the signed roster without loading a branch credential.
 use crate::client::native_test_support::{Fixture, TestResult};

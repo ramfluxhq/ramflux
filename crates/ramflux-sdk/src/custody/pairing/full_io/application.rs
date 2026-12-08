@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Narrow original-branch data receipt request, never an arbitrary or primary signer.
 use super::{FullLocalIoScope, SdkError, wrong};

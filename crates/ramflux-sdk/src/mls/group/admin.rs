@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Leave, remove, ban, role, settings, void, and the pending-join desk.
 //! Ident bodies are the ones `large_group` already decodes. No second op.

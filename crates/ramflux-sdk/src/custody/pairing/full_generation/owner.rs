@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Owned G1/G2/G3 sequence. Native queries finish before borrowing the actual B writer.
 use super::{FullGenerationManifest, pending, require_selected_full_generation};

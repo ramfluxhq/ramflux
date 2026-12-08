@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Terminal hold removal and failure-policy admission. Every removal joins W2/WS through
 //! `finish_terminal` / `cleanup_settled`. Dormant until the actor wires it in P20.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Closed pairing row codecs. Nested protocol values reuse [`PairingWire`]; no secret serde.
 use super::schema::{

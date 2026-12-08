@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! A bounded header precedes streamed exact cells. It contains no application payload.
 use super::{PairingWire, Result, U64, budget, identifier, require};

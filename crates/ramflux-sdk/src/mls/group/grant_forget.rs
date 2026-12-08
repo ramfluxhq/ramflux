@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Durable sign-out intent outside the locked account database. Directory operations
 //! refuse links and keep the intent until every proof has been wiped.

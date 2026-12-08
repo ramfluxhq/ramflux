@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! One mirror change decoded from a snapshot row or a journal event.
 //! Unknown payload keys are ignored. A required key with the wrong type is a protocol error.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Checkpoint schema, canonical image cells and durable metadata.
 use ramflux_protocol::username_directory as wire;

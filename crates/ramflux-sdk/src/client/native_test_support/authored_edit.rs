@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Late siblings refuse pre-Add ciphertext and incomplete Edit history, then import real evidence.
 use super::*;

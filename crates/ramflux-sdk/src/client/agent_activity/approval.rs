@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Immutable bridge-card bindings to the existing native task approval courier.
 use crate::client::task::{approval_retention::Receipt, invalid};

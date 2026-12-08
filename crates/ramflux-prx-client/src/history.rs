@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! `GET /api/sessions/{session_id}/messages` on a caller-keyed session: the history with the
 //! agent that owns each row (`targeted_agents_v1`). Each row belongs to exactly one partition:

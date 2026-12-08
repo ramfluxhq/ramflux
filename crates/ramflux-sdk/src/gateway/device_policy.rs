@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Device policy, activity and in-band clear sent over the authenticated session (CENTRAL
 //! K9-K12). Each send is fire-and-forget at the wire; the node replies nothing.

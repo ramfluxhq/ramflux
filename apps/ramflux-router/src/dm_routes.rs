@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Mesh routes of the MLS DM track (MLS-SPEC 3.1, 3.5): `dm_order` calls and the key package
 //! store. The gateway authenticated the device before it calls; a pinned peer reaches

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Private snapshot compaction preserves rowid-addressed erasure ownership by stable keys.
 use rusqlite::{Connection, params};

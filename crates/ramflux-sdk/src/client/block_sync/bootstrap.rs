@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Push current block decisions once to each certified sibling incarnation on directory refresh.
 use crate::client::identity_authority::NativeOperation;

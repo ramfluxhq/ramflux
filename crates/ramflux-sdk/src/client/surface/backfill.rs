@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Finish deferred content projections using authenticated device and envelope provenance.
 use super::{Carrier, Outcome, invalid, key, origin::Origin};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Unit tests of the agent record store and its creation (AGENT-IDENTITY-01 E2). The plan comes from
 //! the real `begin` of the creation store (`custody/agent_creation/tests.rs` fixture); nothing is

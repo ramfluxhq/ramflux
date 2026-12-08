@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Opus at 48 kHz, mono, 20 ms. The RTP clock stays 48 kHz (RFC 7587).
 

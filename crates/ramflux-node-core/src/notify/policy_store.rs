@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Redb state for the node push policy (CENTRAL P2b, K9-K12). Device policy, holds,
 //! clears and hourly stats are durable; presence is in memory only, so a restart reads

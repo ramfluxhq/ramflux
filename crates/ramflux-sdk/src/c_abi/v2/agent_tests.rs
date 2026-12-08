@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! The agent methods cross the public C ABI (AGENT-IDENTITY-01 E6). `agent.list` is admitted under
 //! the `agent` namespace and reaches the SDK; `agent.creation.decide` is a key-export class method,

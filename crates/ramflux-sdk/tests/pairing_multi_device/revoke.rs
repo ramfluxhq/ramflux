@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Primary-only single-device revocation through the SDK journal and real custody proof frames.
 use super::{ResultOf, ceremony, deadline, device::Device, node};

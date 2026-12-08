@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Incremental per-mailbox cutover view: indexed WAL and redb ranges, never startup recovery.
 use super::{NodeCoreError, RouterRedbStore, expiry_index, inbox_entry_storage_key};

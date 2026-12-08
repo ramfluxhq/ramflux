@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Admission of `AgentPublish`: a headless first birth or a rebind to a changed custodian
 //! primary, admitted only with a current primary decision over the exact plan. The checks run

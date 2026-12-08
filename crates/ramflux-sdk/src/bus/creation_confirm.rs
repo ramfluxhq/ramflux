@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Secret confirmation persists off the bus thread, then opens the ordinary account actor.
 use super::{custody_response, supervisor::Supervisor};

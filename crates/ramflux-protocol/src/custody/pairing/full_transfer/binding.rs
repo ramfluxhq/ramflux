@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Exact Auth-HPKE AAD. The historical base remains pinned across encrypted Rebind/deltas.
 use super::{DeviceRef, PairingWire, Result, b32, budget, reference, require};

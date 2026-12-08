@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Named cells for the dormant S6b P18 compat executor.
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]

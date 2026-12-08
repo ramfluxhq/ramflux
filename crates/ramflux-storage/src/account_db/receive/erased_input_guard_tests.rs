@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! `erased_input_classification_guard`: an unclassified footprint store or kind is rejected.
 #![allow(clippy::expect_used, clippy::panic)]

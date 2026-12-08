@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! An attended source approval names one immutable candidate; it is never SAS Confirm.
 use super::{Deserialize, PairingWire, Result, Serialize, b32, budget, header, local_base};

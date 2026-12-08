@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Retention (MLS-SPEC r1.1 2.5): entries 30 days (posts also at most 1 M), pending joins 24 h,
 //! Welcomes 7 days or shortly after the last joiner fetched, unreferenced uploads 15 minutes,

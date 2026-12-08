@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Sender authentication preserves identity claims while excluding appended public node metadata.
 use crate::{Envelope, ProtocolError};

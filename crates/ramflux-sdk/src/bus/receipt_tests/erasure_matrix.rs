@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Real routed peer DM erasure, replay, quarantine and reopen coverage. The own-device leg moved
 //! to the history-page tests: own-authored history no longer travels as a re-sealed DM copy.

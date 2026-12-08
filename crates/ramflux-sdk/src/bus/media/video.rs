@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Local encoded-video adapter over the same owner-fenced handle as the C exports.
 //! Access units use the existing bounded JSON/base64url local-bus framing.

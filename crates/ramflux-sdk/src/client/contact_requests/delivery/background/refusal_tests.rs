@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 #![allow(clippy::too_many_lines, clippy::unwrap_used, clippy::panic)]
 //! S6 half of `sender_refusal_policy_receipts_contacts`: typed gateway refusals on the

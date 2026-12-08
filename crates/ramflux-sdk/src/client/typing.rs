@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Volatile generated Typing reception with receiver-local wall and monotonic clocks.
 use crate::{RamfluxClient, SdkError};

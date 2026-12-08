@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Immutable bound RPC replies; neither replay nor rejection enters the surface projection.
 use super::resync_request::{ResyncDestination, ResyncReply};

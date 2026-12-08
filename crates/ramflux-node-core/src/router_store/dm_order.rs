@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! The `dm_order` tables on the router database: the small ordering state of DM and self groups
 //! (`dm_head`, `dm_log`, `dm_scope`, `dm_ids`), their row codecs and the log retention.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! The `rfc-push-1` session: one persistent QUIC connection to the centre edge, `sync` frames, and
 //! wake batches for the handoff socket (at most four streams in flight).

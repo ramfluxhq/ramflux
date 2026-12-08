@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! OVP-33's closed, bounded local progress value. Counters and errors confer no
 //! receipt, semantic verification, native publication or installation authority.

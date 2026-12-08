@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! `POST /api/sessions/{session_id}/message` for rf messages: a `turn` (starts a run) or a
 //! `context` (records the input, starts nothing). Needs `message_target_v1` and

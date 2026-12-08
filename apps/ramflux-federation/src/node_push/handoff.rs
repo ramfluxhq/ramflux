@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Local Unix socket that notify uses to hand wake batches to the push session.
 //! One request and one reply per connection, both `u32be length || JSON`.

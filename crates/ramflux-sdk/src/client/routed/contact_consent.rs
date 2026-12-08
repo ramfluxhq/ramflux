@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Joined DM traffic waits for independently authenticated sibling consent metadata.
 use super::{GatewayInboxEntry, Kind, Opened, RamfluxClient, SdkError};

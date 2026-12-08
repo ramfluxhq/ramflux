@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Join requests, the two queues and stored Welcomes (MLS-SPEC r1.1 2.4, 2.5; from 6ed `host.rs`).
 //!

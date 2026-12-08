@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Greatest-pair early Edit retention, charged to the authenticated source's raw quota.
 use crate::client::identity_authority::HeadUse;

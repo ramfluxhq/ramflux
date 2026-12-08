@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Verify actual G1 operands against the closed SDK G2 record before shared selection.
 use super::{FullPreparedReceiverDatabase, FullTransferStage, StorageError, wrong};

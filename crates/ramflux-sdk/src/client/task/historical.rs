@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Same-root committed history uses its witnessed membership position, never today's contact state.
 use super::{AcceptedEvent, Delivery, carrier::Carrier, invalid, projection::Applied};

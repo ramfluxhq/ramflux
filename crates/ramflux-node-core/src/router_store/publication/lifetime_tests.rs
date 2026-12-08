@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! A runtime view must neither own the database nor hide committed replay state.
 #![allow(clippy::expect_used, reason = "lifetime regression assertions")]

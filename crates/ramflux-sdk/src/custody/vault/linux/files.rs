@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Verified directory handles and bounded ciphertext reads. No secret ownership.
 use super::codec::{self, Binding, MAX_RECORD};

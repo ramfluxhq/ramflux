@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Wire contract of the bounded vault reason codes: error body, custody frames and decoders.
 use crate::{SdkError, bus::io::local_bus_error_body, custody::CustodyVaultReason as R};

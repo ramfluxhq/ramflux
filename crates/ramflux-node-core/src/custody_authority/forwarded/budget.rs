@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Foreign pin quotas and LRU eviction preserve durable references and denial floors.
 use super::{FOREIGN, storage};

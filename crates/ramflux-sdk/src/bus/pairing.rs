@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Root-bound ceremony construction; ordinary session setup never owns this connection.
 use super::state::LocalBusDaemonState;

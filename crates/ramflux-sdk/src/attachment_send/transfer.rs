@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! In-process control of a running upload: the pause gate checked before each slice, and the
 //! unique byte count that `attachment.transfer.list` reports. Nothing here is persisted. The

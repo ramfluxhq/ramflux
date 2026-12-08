@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! File ownership, bounded lines and rotation live only on the writer thread.
 use super::{Command, DiagnosticConfig, now_ms};

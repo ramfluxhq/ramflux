@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Native custody admission reuses the shared account/root and home-genesis authority.
 use crate::{MigrationNode, NodeCoreError, RouterCore, RouterRedbStore};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Every `event` and `slot` reply with `render_allowed:true` carries a `batch`. Where the call
 //! changes nothing, the batch is the mounted tree (empty `mutations`, current `host_slots`).

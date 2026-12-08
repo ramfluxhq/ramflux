@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! List-row facts that the directory already has locally: a bounded preview and an avatar kind.
 //! Preview text is plain stored text. Attachment and system rows carry a kind and no text.

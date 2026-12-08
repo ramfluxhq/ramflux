@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Exact-item history page transcripts; hashing does not authorize any item.
 use super::{identity::lp, validation::ValidationError};

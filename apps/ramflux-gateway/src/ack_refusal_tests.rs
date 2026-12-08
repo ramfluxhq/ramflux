@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! All legacy ACK consumers retain a typed, nonfatal router refusal.
 use super::{sink, test_runtime};

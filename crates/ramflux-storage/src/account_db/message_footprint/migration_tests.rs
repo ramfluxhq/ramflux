@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Completing migration of pre-fix replay and envelope copies, merge registration and refusal.
 use super::tests::{actor_owners, audit, envelope_value, old_archive_trigger_fixture, reopen};

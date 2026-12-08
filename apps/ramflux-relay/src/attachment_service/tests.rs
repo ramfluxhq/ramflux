@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! The attachment plane over a real mutually authenticated mesh listener, a real ledger and
 //! the real local object backend. The test client plays the gateway: it sends the requester

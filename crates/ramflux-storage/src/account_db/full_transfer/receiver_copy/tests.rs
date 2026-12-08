@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Real target copy provenance, writer races and scratch lifetime; no DV/install claim.
 use super::super::receiver_projection::tests::{db, input, seed};

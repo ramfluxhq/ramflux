@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Named P24a cell: activity on every complete frame, 25 s/10 s heartbeat, 35 s retire.
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]

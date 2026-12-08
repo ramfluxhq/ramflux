@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Removal tombstones: when an admin removal or a ban deletes a leaf pseudonym, the host keeps
 //! `(group, P) -> removal log sequence` so that a device that was offline can still get a few

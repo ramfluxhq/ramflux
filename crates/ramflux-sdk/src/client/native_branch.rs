@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Certified branch credentials and ordinary DM private prekeys, independent of data unlock.
 use crate::{RamfluxClient, SdkError, custody::PrimaryVault, dm::SdkX3dhPrivateState};

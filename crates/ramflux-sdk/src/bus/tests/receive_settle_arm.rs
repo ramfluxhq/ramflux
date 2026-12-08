@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! S6b P20d r2 (M2): the actor `SettleRetained` arm honours its generation field and,
 //! for the current generation, settles the retained sequence and writes its intent.

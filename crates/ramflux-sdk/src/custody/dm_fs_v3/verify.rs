@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Verify received canonical bytes, never a re-encoded substitute for received input.
 use ramflux_crypto::dm_fs_v3 as c;

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Bounded exporter-key channel. A lease reconnect must create a wholly new instance/epoch.
 use super::{FullDataKeys, PairingRole};

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026 Span Brain
+# Copyright (c) 2026 Sylvode LLC
 """The host-fixture index covers every catalog kind and variant enum.
 
 LOCALE_FIXTURE_HOOK: published locale stays en until the resolver accepts the

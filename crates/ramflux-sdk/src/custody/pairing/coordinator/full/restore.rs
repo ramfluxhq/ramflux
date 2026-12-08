@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Reconnect reconstructs data-only trust; every human/publication approval stays absent.
 use super::{FullCeremony, PairingActor, PairingRole, SdkError, bootstrap::BootstrapState};

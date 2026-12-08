@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Ephemeral `stream` and `stream_gap` frames. They are not journaled and not acked.
 //! Reasoning text is never copied. A child delta and a non-thinking typing state are ignored.

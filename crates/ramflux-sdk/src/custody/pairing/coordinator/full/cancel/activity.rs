@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Wake an ordinary driver after local work is queued or an owned async job finishes.
 use super::{AtomicBool, FullRuntimeCancel, Ordering};

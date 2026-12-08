@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Windows defaults for the data root and the local-bus name file. The Unix defaults under
 //! `/tmp` have no meaning on Windows; an explicit `--socket` or `--data-root` is kept as given.

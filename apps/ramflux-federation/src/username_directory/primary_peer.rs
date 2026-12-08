@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! One bounded IPC owner keeps the writer live during projection fsyncs. A heartbeat never
 //! acknowledges an applied head or enables publication.

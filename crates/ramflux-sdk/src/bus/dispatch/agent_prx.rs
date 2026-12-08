@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Helpers the owner agent methods share: the account, the PRX client of the desktop daemon, and the
 //! refusals of the JSON agent methods (`LocalBusRefused` with `{reason_code, details}`).

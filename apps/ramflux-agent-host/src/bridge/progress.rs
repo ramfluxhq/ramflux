@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Bridge activity frames become one `agent.progress` body. Timeline text stays `reply.text`.
 use super::wire;

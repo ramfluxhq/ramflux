@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Read-only plaintext-residue scan of an already unlocked account database.
 //! Results are locations and counts. Cell bytes never leave SQLite.

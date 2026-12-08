@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Durable ciphertext cache of one download. Each encrypted segment is written to its own file
 //! (temp file, fsync, rename, directory fsync) before the journal sets its bit. A cached segment

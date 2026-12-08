@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Direct pre-ledger migration. Preserves C, activates at C, and fences uncertainty
 //! through the first issued P. Does not import S and does not emit `inbox_reset`.

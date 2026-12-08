@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Monotonic current-head observations are process-local and never restored with account data.
 use crate::client::identity_authority::HeadUse;

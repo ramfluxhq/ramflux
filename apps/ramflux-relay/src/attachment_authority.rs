@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 //! Dormant source-issuer renewal admission (P25 N4). It validates a forwarded renewal
 //! on its received bytes, admits it atomically through the shared registry, and signs
 //! token T while holding the publication lease through the final token write.

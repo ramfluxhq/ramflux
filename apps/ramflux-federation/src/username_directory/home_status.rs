@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Pending is a local durable fact; every positive current view consumes a fresh centre wrapper.
 use super::{Result, directory, error, home::HomeService};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Borrowed RFS1 scanner. Static layout tables mirror the immutable P01 manifest;
 //! `codec_tests` checks every type code, ceiling, field ID, kind and field limit.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! A token authorizes media; changing its pinned source additionally requires return routability.
 use super::{NodeCoreError, Side, SocketAddr, VoiceRoute};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Process-wide ordering between fatal storage uncertainty and released success.
 //! The supervisor never owns database, shard or mutation locks.

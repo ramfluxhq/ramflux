@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Client TCP-TLS listener for the object relay: the fallback carrier for clients whose UDP path
 //! to the relay is lost or blocked. It uses the gateway's TCP-TLS framing and server-auth TLS

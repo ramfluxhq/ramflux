@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Agent creation custody packets on the paired Human's own-device channel (AGENT-IDENTITY-01,
 //! P5 and D8). Sending is point-to-point to one sibling. Receive authorization (sender, endpoints,

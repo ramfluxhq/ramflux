@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Message-owned retirement identities for authenticated, undiscovered references.
 // The exact locator is the survivor key, so the existing (kind,locator,message)

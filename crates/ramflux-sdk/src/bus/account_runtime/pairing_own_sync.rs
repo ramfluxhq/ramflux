@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Enrollment completion schedules one ordinary history attempt, independent of pairing success.
 use super::AccountRuntime;

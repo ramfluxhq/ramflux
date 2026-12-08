@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! A lost Rebind send is replayed after fresh A3 without recutting data or restoring approval.
 use super::*;

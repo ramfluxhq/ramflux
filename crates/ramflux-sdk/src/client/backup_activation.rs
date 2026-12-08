@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! A restored archive can read immediately, but never sends under saved outbound chains.
 use crate::client::identity_authority::HeadUse;

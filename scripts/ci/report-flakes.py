@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026 Span Brain
+# Copyright (c) 2026 Sylvode LLC
 """Report nextest JUnit retries without changing the test command's result."""
 import argparse
 from datetime import date, datetime, timezone

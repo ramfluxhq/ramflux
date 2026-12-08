@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Shared preauthentication source-prefix bounds for TCP and QUIC, independent of durable quotas.
 use std::{collections::BTreeMap, net::IpAddr, sync::Mutex, time::Instant};

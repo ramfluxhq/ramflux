@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Account-code prompts on a shared `LocalBusClient` connection. A prompt never disconnects:
 //! the reply goes back on the same connection, correlated to its pending parent request, and

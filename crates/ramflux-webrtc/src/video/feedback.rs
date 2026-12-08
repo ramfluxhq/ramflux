@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Keep PLI feedback for the native encoder after the standard interceptors process RTCP.
 use rtc::interceptor::{Attribute, Interceptor, Packet, StreamInfo, TaggedPacket};

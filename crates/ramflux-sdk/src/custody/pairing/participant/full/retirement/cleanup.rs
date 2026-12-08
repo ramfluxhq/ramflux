@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! An independent old-key cleanup receipt never rewrites a later installed native head.
 use super::{FullSourceRetirementOutcome, custody, install_store, wrong};

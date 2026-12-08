@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Production `enable_custody` attach and `handle_mesh_request_value` pairing hook.
 use crate::handlers::handle_mesh_request_value;

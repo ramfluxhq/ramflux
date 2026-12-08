@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Closed A3 dispatch under the real current-native owner; no signing authority is returned.
 use super::{FullNativeAdmission, FullResumeProgress, PairingRelayError, PairingRelayStore};

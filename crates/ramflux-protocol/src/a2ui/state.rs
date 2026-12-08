@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Immutable signed base state, final text commitments and fenced resync/bootstrap.
 use super::wire::{canonical, decode_canonical, validate_identifier, validate_metadata};

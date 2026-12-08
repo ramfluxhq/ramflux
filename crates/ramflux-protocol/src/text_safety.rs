@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Shared text policy for signed tasks and surfaces. This is a display safety policy, not
 //! Unicode normalization or a claim of full UTS #39 identifier conformance.

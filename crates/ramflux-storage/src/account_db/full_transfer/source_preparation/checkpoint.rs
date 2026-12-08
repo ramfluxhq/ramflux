@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! In-process, data-only handoff. No constructor/decoder can restore a SAS confirmation.
 use super::{Arc, AtomicBool, FullBaseSourceEncoding, FullSourcePreparation, Ordering};

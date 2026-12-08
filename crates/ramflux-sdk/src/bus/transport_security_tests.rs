@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Real peer verification failures must survive the transport and SDK error boundaries.
 use super::io::local_bus_error_code;

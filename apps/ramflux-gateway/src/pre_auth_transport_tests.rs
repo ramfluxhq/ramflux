@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Fresh signed exchanges calibrate the actual transport-to-admission boundary.
 pub(crate) mod support;

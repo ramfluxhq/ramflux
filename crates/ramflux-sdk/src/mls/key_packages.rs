@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! `KeyPackage` publication and fetch (spec §3.5): wire types of the four gateway frames, the
 //! top-up plan (publish ≤ 50, hold ≤ 100, refill below 20) and the checked fetch.

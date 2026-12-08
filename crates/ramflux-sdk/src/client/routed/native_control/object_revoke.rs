@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! `CONTROL_OBJECT_REVOKE` (operation 12): the root that shared an object with this account
 //! withdraws access. The received reference is tombstoned through the native object store; an

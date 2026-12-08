@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 //! Shared deterministic backend contract, enabled only for test support.
 #![allow(clippy::unwrap_used, clippy::too_many_lines)]
 use super::{AttachmentBackend, BackendError, BackendSegment};

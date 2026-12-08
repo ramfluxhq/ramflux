@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 pub const CRATE_NAME: &str = "ramflux-storage";
 pub const ACCOUNT_DB_FILE: &str = "ramflux_local.sqlite";

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Owner-only files, the exclusive data-root lock, and local-bus peer identity.
 //! Unix keeps the modes and the credential check the daemon already used.

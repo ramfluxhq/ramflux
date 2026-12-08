@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Session-child keepalive: Heartbeat after 25 s idle, 10 s call, retire at 35 s.
 

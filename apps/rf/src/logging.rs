@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Daemon diagnostics are opt-in and always kept off the CLI's JSON output stream.
 use crate::RfError;

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Router-owned retention updates durable rows and the live delivery projection together.
 use crate::router_runtime::RouterHandle;

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Strip the receive ledger from a published backup, merged generation or restore copy.
 //! Tombstones and `erased-input:` bindings stay; C/E, work and work footprints do not. Pending

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Explicit profile-version dispatch; invalid v2 never falls back to legacy parsing.
 pub use crate::username_directory::{AvatarRef, IdentityProfileV2Body, SignedIdentityProfileV2};

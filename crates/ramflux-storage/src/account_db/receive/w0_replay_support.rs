@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Test support: a restored database must erase a fresh-sequence replay of a tombstoned tuple
 //! at W0, immediately and after reopen.

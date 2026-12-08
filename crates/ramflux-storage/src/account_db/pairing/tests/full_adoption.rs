@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Local adoption receipts only. This does not verify a union or select a generation.
 use super::helpers::{TestResult, adoption, h};

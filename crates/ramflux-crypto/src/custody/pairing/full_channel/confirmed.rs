@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! A1 phase owner: Ready consumes r0; the first A data object is the base manifest.
 use super::{CryptoError, FullDataCipher, FullDataKeys, FullOpened, PairingRole};

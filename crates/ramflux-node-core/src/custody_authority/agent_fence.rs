@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! An agent may act only while the approving primary and the host desktop are both
 //! active devices of the custodian's current record. Lease expiry is not a suspend.

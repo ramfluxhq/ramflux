@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! J6's one-shot read view becomes an encrypted retained cut without borrowing A's writer.
 use super::{FullTransferStage, source_owner::SourceContext, source_scalar::SourceGuard};

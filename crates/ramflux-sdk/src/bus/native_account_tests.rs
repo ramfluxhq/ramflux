@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Ordinary account actor lifecycle without access to the primary credential provider.
 use crate::custody::tests::{Root, TestVault, input, words};

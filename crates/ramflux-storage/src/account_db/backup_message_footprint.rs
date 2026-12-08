@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Relocation of opaque per-message copy ownership during private-generation merges.
 use super::backup_database::BackupDatabase;

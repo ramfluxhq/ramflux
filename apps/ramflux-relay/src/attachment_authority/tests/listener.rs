@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 //! The relay authority admits the source router only (P25 N5b).
 use super::*;
 use crate::attachment_authority::listener::{

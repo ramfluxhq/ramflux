@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Pin the public additive ABI registry. Pairing call/buffer behavior has separate tests.
 use super::{RAMFLUX_ERR_PAIRING_REFUSED, RAMFLUX_ERR_PAIRING_STALE, RamfluxErrorCode as Code};

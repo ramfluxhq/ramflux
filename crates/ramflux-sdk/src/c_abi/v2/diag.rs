@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Process-level diagnostic calls (C-7): init before any account, typed host records,
 //! flush and the verbose window. Never fails the app; errors come back only as return codes.

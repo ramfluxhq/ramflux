@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Exclusive per-account ledger executor. P20 wires it into the S2 actor;
 //! standalone public receive uses the same routines under the exclusive client borrow.

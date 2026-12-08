@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Foreign authority pins have a separate durable ceiling and never enroll local accounts.
 use super::{CustodyAccountState, crypto};

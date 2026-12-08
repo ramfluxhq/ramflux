@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Relay v3 QUIC chunk transport for objects and DM attachments: token issue, requester
 //! proof of possession, one same-frame retry and the typed error mapping.

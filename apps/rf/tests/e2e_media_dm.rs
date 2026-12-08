@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! MEDIA-LAYER-DECL-01: two real accounts befriend each other, each primary publishes its own
 //! layer-4 declaration at activation, and a DM carrying an r4 media reference is accepted by

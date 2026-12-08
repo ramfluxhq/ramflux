@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Parent link of an agent (`agent_hierarchy_v1`). The stored field is the rf agent id.
 //! `children` is derived from those links. Two levels: a parent has no parent of its own.

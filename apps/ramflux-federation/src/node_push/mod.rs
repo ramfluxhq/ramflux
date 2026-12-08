@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Federation side of central push (`rfc-push-1`). Starts only when `[push_central]` is configured,
 //! and then `[node_report]` must be configured too: the centre id, edge address and CA come from it.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! ML-KEM-768 half of the hybrid committed SAS (FIPS 203, the `ml-kem` crate).
 //! The initiator owns a decapsulation seed and offers its encapsulation key; the responder

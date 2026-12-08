@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Bounded canonical private RPC frames; peer credentials are checked before decoding any frame.
 use super::{Result, error, refuse};

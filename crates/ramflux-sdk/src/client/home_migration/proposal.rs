@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Proposal and signature plans cross the writer boundary without carrying a primary key.
 use super::{HomeMigrationJournal, MigrationPhase, refused};

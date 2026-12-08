@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Generated history contract shared by SDK readers and the TUI. Raw bytes stay private.
 use crate::{RamfluxClient, SdkError};

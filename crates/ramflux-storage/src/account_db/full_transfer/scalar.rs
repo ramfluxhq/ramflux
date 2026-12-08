@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Exact scalar-cell admission. No opaque JSON/native-owner fallback or application writes.
 use super::catalog::{CodecRule, FamilyRule};

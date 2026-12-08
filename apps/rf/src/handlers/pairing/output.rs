@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Closed CLI outcome categories. A failure prints one typed class line (an allow-listed code,
 //! a fixed local/precondition or passphrase-policy sentence, or an HTTP status). Received

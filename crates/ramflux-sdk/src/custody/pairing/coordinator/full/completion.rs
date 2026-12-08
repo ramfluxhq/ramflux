@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Peer completion controls name exact local work; native and local generation owners authorize effects.
 use super::{PairingActor, SdkError, publication::DestinationPhase};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Sender side of peer controls 5/9/11/12: build the typed Control Inner once per logical
 //! operation and capture its exact bytes durably, so a retry resends the same event identity.

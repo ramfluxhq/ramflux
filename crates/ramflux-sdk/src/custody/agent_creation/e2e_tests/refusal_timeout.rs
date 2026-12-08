@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Refusal, deadline and atomicity cells of contract 7.4 and 7.6, each test named by its behaviour
 //! (`agent_creation_refusal_timeout_atomicity`). Real: the desktop and phone native fixtures with

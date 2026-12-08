@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! A desktop learns that its own branch was revoked from the public device manifest,
 //! then stops reporting live and stops reconnecting. The node drops the revocation

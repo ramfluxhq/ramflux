@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Encrypted archive payload framing; recovery secrets never enter a plaintext staging file.
 use crate::SdkError;

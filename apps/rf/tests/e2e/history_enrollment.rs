@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! HISTORY-COURIER-IDENTITY-01: a device added to an account receives the account's earlier direct
 //! messages, own and peer, in order, without the one erased for everyone, with real `rf` daemons

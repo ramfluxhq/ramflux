@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Generated receive projection. Called only after source, AEAD and C verification, inside W1.
 use super::{Kind, Opened, invalid};

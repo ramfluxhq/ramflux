@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Streaming node-boundary/log evidence retains sizes and violation flags, never payloads.
 use std::sync::{

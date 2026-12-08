@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Sealed-once retry cache (spec §3.3 S-6): the one `PrivateMessage` of a message and its one
 //! report opening, kept per `(group_id, epoch, BLAKE3(plaintext))`. A retry to any target

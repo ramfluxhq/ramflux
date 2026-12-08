@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Central push delivery (`[push_central]`): one handoff batch per wake, sent to federation over
 //! its Unix socket. Routes are sealed and the centre sends to the providers. Direct provider

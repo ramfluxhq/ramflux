@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Same-root `SelfSync` state. Receive calls join the routed W1 transaction.
 use crate::client::identity_authority::NativeOperation;

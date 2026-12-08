@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Explicit configuration of central push (`[push_central]` in the service TOML).
 //! An absent section means direct push; a present section switches the whole node to central push.

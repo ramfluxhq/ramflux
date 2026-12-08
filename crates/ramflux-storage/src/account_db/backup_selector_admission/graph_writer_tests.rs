@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Observe the actual graph writer before preservation and final deletion.
 use super::super::backup_merge::BackupMergeMode;

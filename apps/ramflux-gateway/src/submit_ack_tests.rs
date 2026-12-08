@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! A recipient ACK may precede the sender's submit confirmation.
 use ramflux_node_core::{EnvelopeSubmitResponse, GatewayServerFrame, OpaqueDeviceInbox};

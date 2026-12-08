@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Crash-safe typed surface batches and stable logical request retries.
 use crate::checkpoint::{Output, Pending};

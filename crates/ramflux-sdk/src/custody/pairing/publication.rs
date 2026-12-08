@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Primary head writers (profile, revoke, enroll) share one pending-head fence.
 //! Dormant and default-off: callers opt in; P18 wires native Publish.

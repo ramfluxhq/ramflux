@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Integration fixture. `Default` is process-local. `persist_at` keeps wrapping
 //! keys across a test process restart. Not a production vault or production file fallback.

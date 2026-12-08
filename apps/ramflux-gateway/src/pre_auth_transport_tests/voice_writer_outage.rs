@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Saturated production voice adapters preserve bounded SDK call state.
 use super::writer_outage::{response, signed_operation};

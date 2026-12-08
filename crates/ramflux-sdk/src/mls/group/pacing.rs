@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Process-wide pacing of group socket (re)opens and the per-group backoff after a gateway
 //! refusal. A poll turn of an account with many groups would otherwise reopen all of them back to

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Persistent reset budgets and a hard recovery lifetime, independent of confirmation cleanup.
 use super::{RamfluxClient, SdkError};

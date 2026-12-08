@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! B retains source approval under its own short actual-writer service, never from a peer flag.
 use super::{LocalPairingParticipant, wrong};

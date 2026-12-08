@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Born-v3 account authority. Legacy v1/v2 signing functions remain separate.
 mod agent_master;

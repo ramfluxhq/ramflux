@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Posting tokens (MLS-SPEC r1.2 2.6; from 6ed `issue.rs`): batched issuance of at most 20 under
 //! per-pseudonym token quotas in three buckets (`post`, `commit`, `open`), redemption and the

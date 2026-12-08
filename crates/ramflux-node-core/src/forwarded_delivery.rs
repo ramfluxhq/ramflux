@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Private federation ingress preserves sender bytes and the source retention deadline.
 use crate::sender_retry::RetryAdmission;

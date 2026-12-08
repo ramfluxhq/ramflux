@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! The Apple continuous-time calls of the app-lock clock. The continuous clock counts through
 //! system sleep, which `std::time::Instant` may not. Only this private FFI boundary permits unsafe.

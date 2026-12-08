@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 //! Persistent native type markers prevent generic-route downgrade, including after cleanup.
 use super::{
     AttachmentLedgerError, AttachmentReservation, RECORDS, ReadableDatabase, ReadableTable, decode,

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Native sent-copy admission follows certified sync membership without root private keys.
 use crate::client::native_test_support::{Fixture, TestResult};

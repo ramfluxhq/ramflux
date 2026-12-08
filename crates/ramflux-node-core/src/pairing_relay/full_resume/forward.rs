@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! OVP-02 one-use mesh admission. Reservations remain in the existing full body budget.
 use super::{FullNativeAdmission, FullResumeServer, FullSendPermit};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Bounded job handoff to the account writer; locked installs remain observable on the daemon.
 use super::service::{BackupJobs, State, refused};

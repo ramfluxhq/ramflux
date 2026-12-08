@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! The authored message and its local media owners share one storage transaction.
 use super::authored_send::stop_media_owners_after;

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! `agent_creation_primary_phone_round_trip`: the desktop creates an agent, the exact plan reaches
 //! the primary phone through the real router, one approval signs it, the decision returns through

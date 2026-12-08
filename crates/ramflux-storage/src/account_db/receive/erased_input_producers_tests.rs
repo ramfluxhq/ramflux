@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Tombstones are recorded before deletion drops the bindings and copies they come from.
 #![allow(clippy::expect_used, clippy::panic, clippy::too_many_lines)]

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Portable root-signed contact cards; display metadata never grants safety verification.
 use crate::{SdkError, identity_root_public_key_commitment};

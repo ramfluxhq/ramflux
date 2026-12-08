@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! S6c P09 r3: the REAL session loop never changes checkpointed gateway state for a non-durable
 //! submit (I-NP), and a same-session resume keeps the session's volatile ephemeral rate bucket.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! OV-EDIT-HISTORY: a signed commitment to the original header, never its body.
 use super::{EventIdentity, identity::lp, registry, validation};

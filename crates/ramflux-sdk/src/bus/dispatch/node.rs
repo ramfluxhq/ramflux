@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 use crate::node::{
     PendingNode, discovery_origin, fetch_builtin_key_rotation, fetch_client_record, node_error,

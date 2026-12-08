@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Compose the library pacers with a reserved voice budget and audio-first dequeue.
 //! No video RTP packet can occupy the voice FIFO. RTCP remains unpaced.

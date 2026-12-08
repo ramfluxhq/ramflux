@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Demo B B9 through the rf binary, a real daemon and a real router: an owned-agent Surface v3 event
 //! built by the SDK encoder round-trips to the peer, a Task is displayed on the peer, and an

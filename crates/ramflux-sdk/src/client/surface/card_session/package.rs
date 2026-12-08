@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Verify the SDK-bundled ABI 5 library. The release seed stays outside the repository.
 //! The ABI 4 development key and release 1:3 are retired. `policy.json` admits only

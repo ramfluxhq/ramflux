@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Centre-provisioned list of home nodes the witness accepts reports from (witness reporting).
 //! The producer writes the file with tmp + rename; the witness polls it and keeps the last good

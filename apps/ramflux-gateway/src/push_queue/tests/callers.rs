@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Production submit/fanout/forward calls finish independently of recipient output.
 use crate::session_push::tests::support::{Fixture, ID, sink};

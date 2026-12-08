@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! The one shared MLS fixture. A DM or self group is created locally, merged, and recorded in
 //! `ConvStore`, so the routed facade can seal and open without an orderer. G8 adds the tier-1000

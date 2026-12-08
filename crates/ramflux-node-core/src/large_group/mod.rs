@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! The group host (MLS-SPEC r1.1 2, MLS-MIGRATION-PLAN G3): the node side of MLS groups on the
 //! router database. The host sees pseudonyms, cleartext entry headers and MLS ciphertext, never

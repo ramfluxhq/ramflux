@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Receiver cursor candidates are validated against durable rows and publication
 //! before commit. The transaction serializes receiver checkpoints without holding

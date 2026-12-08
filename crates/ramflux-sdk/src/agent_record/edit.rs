@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Creation of the agent record when an agent creation completes (AGENT-IDENTITY-01 E2). The record
 //! is written once with lifecycle `U`, holding the persona and access the creation was requested

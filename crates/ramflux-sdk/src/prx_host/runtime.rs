@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! `runtime.json` and the ancestor permission rule. A file is fresh when its pid is the process
 //! that wrote `started_at` and a loopback capabilities read still advertises `host_bootstrap_v1`.

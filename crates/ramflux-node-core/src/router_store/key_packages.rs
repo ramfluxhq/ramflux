@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! The key package store of the home node (MLS-SPEC r1.1 3.5): per device, up to 100 one-time
 //! key packages and one last-resort one. A fetch pops one one-time key package per device (or hands

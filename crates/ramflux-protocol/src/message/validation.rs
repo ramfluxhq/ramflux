@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Structural validation; native signatures, roles and consent are checked by their owners.
 //! Native field value sets and proof validation stay with the named §3.1 owners:

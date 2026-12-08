@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Large reference sets must not trigger a correlated full scan per attachment.
 use super::{AccountDb, backup_database::BackupDatabase};

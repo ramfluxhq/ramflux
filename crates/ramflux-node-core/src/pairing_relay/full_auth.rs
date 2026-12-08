@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! A2 pre-body credential projection. No Debug/serde or credential-bearing diagnostics.
 use super::{FullRoute, PAIRING_MAX_HEADER_BYTES, PairingRelayError, is_pairing_path};

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026 Span Brain
+# Copyright (c) 2026 Sylvode LLC
 """Independent P02 crypto goldens. Never invokes the product or Dalek.
 
 Install: python -m pip install --require-hashes -r requirements.txt

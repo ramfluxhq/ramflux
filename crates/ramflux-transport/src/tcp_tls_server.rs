@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Server side of the TCP-TLS frame carrier: a TCP listener bound at startup, the gateway's
 //! server-auth TLS configuration, and framed streams with the gateway's TCP-TLS framing.

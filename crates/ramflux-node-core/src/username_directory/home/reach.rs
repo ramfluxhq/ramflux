@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Durable reach CAS and operation dedup, independent of username mutation epochs.
 use super::super::{CheckpointError, HomeDirectory, Result, canonical, storage};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Durable v3 reply goals and conservative reconstruction from the current signed base.
 use crate::{Error, Intent, Result};

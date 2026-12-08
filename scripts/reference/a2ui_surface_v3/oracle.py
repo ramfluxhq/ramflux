@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026 Span Brain
+# Copyright (c) 2026 Sylvode LLC
 """Independent Surface v3 state/action fixtures, using the pinned pure Python BLAKE3 oracle."""
 import base64
 import json

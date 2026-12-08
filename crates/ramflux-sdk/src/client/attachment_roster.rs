@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Media-target roster for an attachment send. Every device, key and layer comes from a
 //! verified custody record (CARD-HEAD-PIN B+: same anchor and master certificate, current

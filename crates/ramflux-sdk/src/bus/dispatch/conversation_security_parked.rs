@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Parked stranger Welcomes: the typed waiting state, the cap-overflow counter and the
 //! `conversation.welcome_state` event. The parked rows themselves live in the parent module.

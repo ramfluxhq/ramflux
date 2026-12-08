@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Write-time allow-list; Display text and unknown fields never enter the file.
 use serde_json::{Map, Value, json};

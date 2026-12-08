@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Service dependency builds never inherit the unit-test fixture key exemption.
 use ramflux_node_core::{GatewayPreAuthPolicy, GatewayState, NodeCoreError};

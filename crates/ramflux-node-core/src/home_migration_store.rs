@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Durable cooperative migration transitions share the router's redb commit boundary.
 use crate::{NodeCoreError, RouterCore, RouterRedbStore};

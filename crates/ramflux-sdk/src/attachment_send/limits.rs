@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Read-only `attachment.limits`. Publishes the plaintext file/count caps and the
 //! device/encoded limits that admission already enforces. No object is reserved.

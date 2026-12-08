@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Durable signed identity-set publication under the registry's existing single writer.
 use crate::{DeviceSetPublishRequest, NodeCoreError, RouterCore, RouterRedbStore};

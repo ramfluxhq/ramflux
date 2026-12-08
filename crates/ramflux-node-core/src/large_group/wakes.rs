@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Bounded, volatile wake hints for accepted posts. History is the recovery path after a drop
 //! or restart. Only (group, route tag), a sealed token and route snapshot, and timing state live

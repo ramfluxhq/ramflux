@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Sanction checks at the node's peer boundaries: outbound pin/forward, inbound envelopes and
 //! installation of a pin. The decision reads sticky state (section 3a point 4), so an expired

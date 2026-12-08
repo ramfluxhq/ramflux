@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Desktop agent management (agent management): `agent.update`, `agent.pause`, `agent.resume` and
 //! `agent.catalog`. PRX owns the config; the agent record keeps a mirror so `agent.get` can show

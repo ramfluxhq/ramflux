@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! `0xF0D2` pseudonym credential: `{version = 1, pseudonym_pk[32]}`.
 //!

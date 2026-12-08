@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! The group host of one node (MLS-SPEC r1.1 2): group create, reads, the admin chain and invites,
 //! and the shared helpers of every operation. All state sits in the `lg_*` tables of the router

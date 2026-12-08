@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Compare-and-record contact safety. Only material reloaded inside the commit is verified.
 use super::own_contact::{contact_link_restricted, contact_peer};

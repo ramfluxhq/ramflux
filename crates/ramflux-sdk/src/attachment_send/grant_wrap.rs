@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! One MLS-protected file key; per-target entries contain only relay access grants.
 //! Every step is durable and idempotent: the grant ids and signed bytes are written before the

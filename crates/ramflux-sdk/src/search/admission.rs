@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Three admitted requests/account: one executor and two cancellable queued requests.
 use ramflux_storage::local_search::{SearchControl, SearchError, SearchResult};

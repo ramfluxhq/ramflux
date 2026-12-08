@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! A commit whose MLS message exceeds one inline frame travels as a host blob: the envelope
 //! carries `blob_ref` and an empty payload, the message waits in the account store and is

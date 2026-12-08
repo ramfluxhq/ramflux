@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026 Span Brain
+# Copyright (c) 2026 Sylvode LLC
 """Independent AP1 agent-profile hash goldens. Never invokes the product or any BLAKE3 FFI.
 
 Hash primitive: pure-Python BLAKE3 vendored at scripts/reference/username_directory/pure_blake3.py

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 use super::{LocalBusClient, PathBuf, RfError, SurfaceAction, SurfaceCommand, print_json};
 use ramflux_protocol::{ResolvedSurface, SurfaceReject, SurfaceSnapshot, SurfaceState};
 use ramflux_sdk::LocalBusFrame;

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Shared metadata byte-credit sizing only; runtime allocation hooks are not implemented here.
 use super::{Result, add, mul, platform_size};

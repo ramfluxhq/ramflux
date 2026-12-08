@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! `erased_input_source_inventory_local` and `_incoming`: every Source family on the local side leaves its exact
 //! selector when the merge deletes the owning message. Archived rows are produced by an earlier

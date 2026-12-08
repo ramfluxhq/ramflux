@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Send the carrier signed by the event. A failed send keeps the same message id.
 use super::body::{self, SessionBody};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Page coverage: indexed receipt-range merge subtracted from (after, covered]
 //! before W2. Dormant until the actor wires `ApplyPage` in P20.

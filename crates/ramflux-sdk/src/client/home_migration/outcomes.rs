@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Only authenticated evidence can advance an uncertain business outcome.
 use super::{HomeMigrationJournal, MigrationPhase, MigrationProgress, refused};

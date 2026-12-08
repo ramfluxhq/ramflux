@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Scoped recipient component. No provider, persistence, admission or payload decryption.
 use super::bootstrap::{NativeBootstrapSecret as Secret, checked_dh as dh};

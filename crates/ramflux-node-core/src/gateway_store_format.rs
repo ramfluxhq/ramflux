@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Gateway format v3 is fresh-state-only; older stores fail before state publication.
 use super::replay_journal;

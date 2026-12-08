@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Wire of the group host's direct sessions (MLS-SPEC r1.2 2.1, 5): the gateway call to the
 //! router, the session/op split and the bounds the gateway applies before it calls.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Private own-root attestation, kept separate from a peer's first-hand origin evidence.
 use crate::client::raw_inner_origin::RetainedOrigin;

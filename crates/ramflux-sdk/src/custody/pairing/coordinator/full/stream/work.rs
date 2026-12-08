@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! New-target disk transport. Every native query and local writer use ends before send.
 use super::{FullStreamFinished, FullStreamWork, SourceManifest, wrong};

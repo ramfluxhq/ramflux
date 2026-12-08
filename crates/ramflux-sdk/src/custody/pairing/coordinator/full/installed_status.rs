@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Cold installed status is backed by G3 owners; it creates no epoch or approval.
 use super::{PairingActor, PairingWire, SdkError, install_recovery::RecoveredInstallation};

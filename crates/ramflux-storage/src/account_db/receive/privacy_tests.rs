@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Late-stage fence: an input is dropped only on deletion tied to that exact input.
 #![allow(clippy::expect_used, clippy::panic)]

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Operator recovery at real marker, rename and transaction crash cuts.
 #![allow(clippy::expect_used, clippy::panic, reason = "crash fixture assertions")]

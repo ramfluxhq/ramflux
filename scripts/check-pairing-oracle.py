@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026 Span Brain
+# Copyright (c) 2026 Sylvode LLC
 """Check independent synthetic pairing vectors by default; --write regenerates.
 
 Restricted fixtures contain strings and safe integers only: sorted compact UTF-8

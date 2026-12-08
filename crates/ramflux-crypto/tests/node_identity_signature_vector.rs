@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! A deterministic integration-node record with an independent Ed25519 signature.
 use ed25519_dalek::SigningKey;

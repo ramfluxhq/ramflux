@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Native custody admission; no legacy proof can enter this service.
 use crate::{CustodyPublication, RouterCore, RouterRedbStore, custody_sessions::CustodyLeases};

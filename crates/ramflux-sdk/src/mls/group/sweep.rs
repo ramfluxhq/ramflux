@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Bounded rotation of the group poll. A notice, a CLI turn or a send never makes the poll read
 //! and probe every held group. Instead one slice of the account's groups is swept at most once

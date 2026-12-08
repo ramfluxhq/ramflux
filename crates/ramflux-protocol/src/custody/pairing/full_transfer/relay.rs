@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Full-data relay framing. Ciphertext has one outer base64 carrier; bootstrap stays secret.
 use super::{PairingWire, Result, U64, WireError, b32, budget, require};

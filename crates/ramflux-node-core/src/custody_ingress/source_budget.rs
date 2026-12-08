@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Bounded router challenge-issuance windows, independent of authenticated sessions.
 use super::{CustodyIssuanceSettings, custody_source_prefixes};

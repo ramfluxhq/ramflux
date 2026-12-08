@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! The agent lifecycle through `rf agent` only (AGENT-CLI-E2E-01): create on the paired desktop,
 //! see the request on the primary, approve or deny it, list, show, edit, delete. The one step that

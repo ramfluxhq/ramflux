@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! One anonymous host status watcher per group in a gateway hub. Latest-value channels
 //! coalesce sequence hints; entries are still fetched on each member's admitted session.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Certified consent v2 validation and preparation before the receive transaction.
 use super::{Control, Decision, conversation, invalid, wire};

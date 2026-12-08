@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Explicit buffer-handling policy. No fallback classification: new operations need a reviewed row.
 //! Secret flags are conservative; capability is a discovery namespace, never an authorization grant.

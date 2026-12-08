@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! A5.M4/OVP-19: key operations require the original unlocked account writer, not its file vault.
 use super::super::AccountDb;

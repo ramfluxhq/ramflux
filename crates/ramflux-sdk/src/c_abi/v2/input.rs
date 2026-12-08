@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Bounded I-JSON ingress with wiping ownership, including incomplete values and strings.
 use super::super::{CAbiError, RamfluxErrorCode};

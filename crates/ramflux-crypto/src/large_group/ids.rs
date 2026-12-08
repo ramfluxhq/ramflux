@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Genesis v2, `group_id` and the token epoch `info` of MLS-SPEC r1.1 sections 2.1 and 5.
 

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Notify-to-federation handoff contract for central push, plus the push state file.
 //! Frames on the Unix socket and in the state file are `u32be length || JSON`.

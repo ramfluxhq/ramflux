@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Compatible head changes use original-A signatures and B's independent native observation.
 use super::{DataPacket, FullStreamWork, SdkError, SecretBase64, SourceManifest, U64, hash, wire};

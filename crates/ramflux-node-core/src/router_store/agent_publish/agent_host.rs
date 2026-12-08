@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Host binding and retirement of one agent anchor. These rows are new tables. The
 //! agent-publish receipt format is unchanged.

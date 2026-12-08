@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Volatile job ownership survives caller cancellation and fences reused correlation IDs.
 use super::{Admission, LocalSearch, SearchError};

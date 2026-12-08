@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Bounded synchronous local work serviced by the frontend's actual account writer.
 use super::{PairingActor, SdkError, full::cancel::FullRuntimeCancel};

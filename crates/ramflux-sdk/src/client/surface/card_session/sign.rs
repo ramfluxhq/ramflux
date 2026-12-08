@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Sign one resolver action inside the SDK. The author remains the acceptor.
 use super::super::{Carrier, PayloadKind, invalid};

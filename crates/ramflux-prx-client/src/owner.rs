@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! `GET /api/owner` (`owner_id_stable_v1`): the install owner id every paired bearer acts for.
 

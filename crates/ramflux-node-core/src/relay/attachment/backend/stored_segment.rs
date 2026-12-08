@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 //! Private persistence mirror: public segment descriptions cannot be deserialized.
 use super::BackendSegment;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};

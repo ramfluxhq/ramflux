@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Engine integration; socket acknowledgements and RFD output have independent lifecycles.
 #[path = "attach.rs"]

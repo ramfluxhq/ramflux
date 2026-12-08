@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! The config mirror of an agent record (agent management) and the checks `agent.create`,
 //! `agent.update` and the record store share. PRX owns the real config; the desktop keeps this

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! W1 commit sweep, real erase, manifest wait, `COVERED_BELOW`, nothing-owed (S6b P20f r5B).
 #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]

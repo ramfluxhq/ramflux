@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Real-mTLS gateway forward listener identity bind (GW-INSTANCE-IDENTITY-01 Part B).
 

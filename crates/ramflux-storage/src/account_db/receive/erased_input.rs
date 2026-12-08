@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Tombstones of deleted authenticated inputs. A row holds only MAC selectors, the bundle that
 //! produced each, and an expiry; it never holds an id, ciphertext or message link.

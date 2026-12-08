@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Managed public ACK (`message.ack` / `rf dm ack`) refuses before engine, mark, or delete.
 

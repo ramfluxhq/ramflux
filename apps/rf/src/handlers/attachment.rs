@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Stream `--attach` files through prepare, then one conversation send.
 //! Import writes plaintext only to the requested path.

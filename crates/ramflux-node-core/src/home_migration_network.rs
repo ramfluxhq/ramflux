@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Private server-hop DTOs are separate from the token-free custody client protocol.
 use crate::{MigrationPeerCall, MigrationPeerReply, NodeCoreError};

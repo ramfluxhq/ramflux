@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! The one rustls crypto provider for every TLS and QUIC link: aws-lc-rs with the hybrid
 //! X25519MLKEM768 key exchange offered and preferred first. Classical groups follow it, so a peer

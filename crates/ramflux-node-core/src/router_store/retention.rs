@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Expired delivery rows are removed without replacing concurrent live submissions.
 //! Sweeps visit only due index entries and checkpoint only the mailboxes they changed.

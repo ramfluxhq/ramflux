@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Actual SDK bootstrap/proofs/HPKE/Ready. No HTTP, complete-manifest or application claim.
 use super::*;

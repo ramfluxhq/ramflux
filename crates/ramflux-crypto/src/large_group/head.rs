@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Host-signed head chain and `seen` (design section 2.6, H3):
 //! `head_n = BLAKE3(head_{n-1} ‖ I2OSP(n, 8) ‖ H(entry_header_n))`,

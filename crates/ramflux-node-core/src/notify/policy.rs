@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Node-side push policy (CENTRAL P2b, K9-K12): device class, mute, hold, clear and
 //! hourly stats. Pure types and rules; the redb state lives in `policy_store`.

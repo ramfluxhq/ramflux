@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! DORMANT W1 adapter for durable reply admission (S6b P17). No production caller reaches it:
 //! live `take_surface_resync_answer` still consumes the queued answer, and

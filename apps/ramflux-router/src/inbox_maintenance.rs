@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Offline inbox restore commands. These never initialize a service or listener.
 use std::{io::Write, path::PathBuf};

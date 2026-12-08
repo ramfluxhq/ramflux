@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Stage D end-to-end tests of the rebind after a human primary transfer (contract 7.5 and 7.6).
 //! Shared fixture and what is real or fixture: `../test_support.rs` (`transfer_fixture`,

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Per-device session record: one sending state plus bounded receive-only previous states.
 use super::{RamfluxClient, SdkError, now_unix_timestamp};

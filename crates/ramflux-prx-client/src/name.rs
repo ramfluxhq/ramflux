@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Agent names: the grammar PRX enforces, the reserved names, and the rf-derived form
 //! `a_` + 52 lowercase base32 characters encoding a 32-byte anchor.

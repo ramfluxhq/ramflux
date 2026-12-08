@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Home-committed reach and scoped reply permissions on authenticated owner sessions.
 use super::{Result, directory, home::HomeService, refuse};

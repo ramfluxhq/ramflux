@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! P2 real-store lifecycle, recovery loss, upgrade and head ordering fixtures.
 #![allow(clippy::expect_used, clippy::panic, reason = "crash and ordering test assertions")]

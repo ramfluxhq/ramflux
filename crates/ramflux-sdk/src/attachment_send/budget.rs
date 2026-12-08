@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Two separate process-wide resources. Memory is the 64 MiB the streaming workers may hold
 //! in buffers; it is charged before an allocation and released by a guard, so a panic or an

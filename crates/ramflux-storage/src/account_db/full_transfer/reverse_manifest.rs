@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! OVP-23 reverse metadata admission, not a reverse application/DV owner.
 use super::FullTransferStage;

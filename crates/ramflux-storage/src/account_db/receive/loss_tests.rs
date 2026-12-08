@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! WJ/WP backpressure: 2,048 total ranges and 1 MiB unpublished loss bytes.
 #![allow(clippy::expect_used, clippy::panic)]

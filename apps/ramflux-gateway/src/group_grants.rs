@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Bounded, process-local continuations of anonymous member sessions. The lookup
 //! is a digest of the existing bearer proof, never a member or source identity.

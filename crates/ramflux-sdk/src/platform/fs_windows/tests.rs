@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Windows store tests for the M2 acceptance: owner-only files, the data-root lock, atomic
 //! replacement, long paths, the data root location, and a database that opens only as the

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! An owner decision stays here until its POST succeeds or the approval expires.
 //! A rate-limited preflight does not drop the frame.

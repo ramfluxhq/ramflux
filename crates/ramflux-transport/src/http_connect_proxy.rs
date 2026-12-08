@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! HTTP CONNECT tunnel (RFC 9110 section 9.3.6) for the stream carriers.
 //!

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! A3.L5 local encrypted-stage columns. This record conveys data-resume trust only.
 //! Its caller must first match the encrypted stage to the account's durable stage reference.

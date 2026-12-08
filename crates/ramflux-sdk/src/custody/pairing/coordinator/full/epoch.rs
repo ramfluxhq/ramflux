@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Owned A3/control/Ready job: no database, writer or authority loan crosses a relay wait.
 use super::cancel::FullRuntimeCancel;

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! A weak, read-only admission capability. It cannot keep an unlocked account DB alive.
 use crate::{AccountDb, AdoptionRow, StorageError, database::WeakConnection};

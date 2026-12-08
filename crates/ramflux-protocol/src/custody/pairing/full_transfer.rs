@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Full-account logical transfer contract. Data verification never grants publication authority.
 //! Catalog comparison, signature verification and encrypted staging belong to their owners.

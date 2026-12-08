@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Source-tree guards for the message schema v1 activation. An attested precondition that the
 //! tree contradicts fails here; the compile-time guard in the protocol crate then keeps the

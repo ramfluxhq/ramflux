@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Consumed agent-publication authorizations, written in the same redb transaction as the
 //! custody directory record they admitted.

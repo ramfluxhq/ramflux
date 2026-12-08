@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 //! The router's real async QUIC ingress keeps `/source` bodies byte-exact (P25 N5b).
 use super::{RouterAsyncMeshPeerAuth, router_async_mesh_quic_connection_loop};
 #[cfg(all(target_os = "linux", feature = "compio-mesh"))]

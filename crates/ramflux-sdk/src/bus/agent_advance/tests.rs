@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Activation of a committed agent through the supervisor: the same entry point the creation
 //! confirmation uses (`Supervisor::activate_native`), reached by the advance step. The home node

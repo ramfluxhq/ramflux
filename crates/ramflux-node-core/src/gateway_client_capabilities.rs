@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Gateway client capabilities shared by federation discovery and the router echo.
 //! Federation does not observe the router's live capability probe. An explicit list

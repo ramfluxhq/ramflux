@@ -1,6 +1,6 @@
 # Trademarks
 
-"Ramflux", the Ramflux name, and the Ramflux logo are trademarks of Span Brain.
+"Ramflux", the Ramflux name, and the Ramflux logo are trademarks of Sylvode LLC.
 The open-source licenses that cover the code (see `LICENSING.md`) grant
 you broad rights to use, modify, and redistribute the **software** — but they do
 **not** grant any rights to the Ramflux **name or logo**.
@@ -23,4 +23,4 @@ If you distribute a modified version, please **rebrand it** — choose your own
 name and logo so users are not confused about which project they are running and
 trusting. This is especially important for a security and privacy product.
 
-Questions about trademark use: security@spanbrain.org.
+Questions about trademark use: info@sylvode.org.

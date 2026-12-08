@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Later native heads preserve the immutable data-generation receipt without changing Install.v2.
 use super::{FullGenerationManifest, pending};

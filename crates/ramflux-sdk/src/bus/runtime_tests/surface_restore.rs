@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Reads admitted during restore use the same methods and persisted surface as warm readers.
 use super::{AccountActor, AccountCommand, ActorResponse};

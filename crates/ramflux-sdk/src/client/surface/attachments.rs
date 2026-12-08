@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Attachment-only Images inherit the existing conversation's encrypted-reference authority.
 use crate::{RamfluxClient, SdkError};

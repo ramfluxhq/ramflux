@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Dormant sidecar signatures, bound to independently refreshed native custody heads.
 use crate::custody::{SelfSigningKey, VerifiedRecord};

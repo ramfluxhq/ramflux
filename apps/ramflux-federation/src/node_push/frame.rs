@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Wire frames of `rfc-push-1` (central push session, federation side).
 //! Request: `L:u32be || fv || alg || n:u16be || body || sig`, `L = 4 + n + 64`, signature over

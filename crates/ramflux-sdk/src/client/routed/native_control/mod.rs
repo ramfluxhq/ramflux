@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Peer-authored generated controls (`GROUP_KEY`, RECOVERY, A2I, `OBJECT_REVOKE`): one exact-replay
 //! ledger shared by the four native executors. Each executor lives in its own module.

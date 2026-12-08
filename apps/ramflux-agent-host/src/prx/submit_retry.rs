@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Durable retry for one inbound turn whose PRX submit could not be delivered.
 //! The same `client_message_id` is posted on every attempt. PRX dedups it for 15 days.

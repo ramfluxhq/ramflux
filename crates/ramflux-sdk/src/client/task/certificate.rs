@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Redacted executor certificates: private grant records and form values never enter group traffic.
 use super::{carrier::Carrier, decision::same_decision, invalid, key};

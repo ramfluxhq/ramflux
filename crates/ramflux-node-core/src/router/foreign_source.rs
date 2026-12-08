@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Foreign envelope source admission. Custody senders are checked against the
 //! publication carried on the envelope. Signed device sets stay a separate

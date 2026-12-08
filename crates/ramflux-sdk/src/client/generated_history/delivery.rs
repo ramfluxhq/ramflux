@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Conditional history-page courier plans: durable outbox first, then send, then advance.
 //! One page per target is in flight; the writer owns every ratchet and store change.

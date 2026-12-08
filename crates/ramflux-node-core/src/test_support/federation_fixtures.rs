@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Shared federation forward fixtures. Compiled only for node-core tests or with the
 //! default-off `test-support` feature; never part of the production build.

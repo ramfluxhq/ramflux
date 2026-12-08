@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Client side of posting tokens (spec 2.6) and host-side redemption checks.
 //! `token = te ‖ input ‖ tag` (68 B); `tag = BLAKE3-keyed(k_bind, H(header without token ‖ mls bytes))`,

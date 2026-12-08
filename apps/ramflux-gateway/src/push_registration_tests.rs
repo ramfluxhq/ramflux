@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Route control is serial per session and the latest intent wins.
 use super::{Execute, Reply, RouteControlQueue, RouteIntent};

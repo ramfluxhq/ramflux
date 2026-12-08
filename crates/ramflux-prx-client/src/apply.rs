@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! The apply helper: rf's 409 rule ("rf reply 4", item 4) on top of `list` and `put`.
 //! It never sets `confirm_high_risk`; that is the caller's decision after the user agrees.

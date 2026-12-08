@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! The fourth attempt refreshes a retained union from local B row differences only.
 use super::{FullReceiverBaseCopy, FullTransferStage, seal, sql_delta, wrong};

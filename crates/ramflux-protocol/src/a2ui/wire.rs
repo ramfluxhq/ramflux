@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Closed v3 event frames and the upstream four mutation envelopes.
 use crate::{MAX_SAFE_JSON_INTEGER, ProtocolError};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Hybrid ML-KEM-768 shares carried by the committed SAS role contexts and the context offer.
 //! The codec checks exact canonical lengths only; the FIPS 203 key check belongs to crypto.

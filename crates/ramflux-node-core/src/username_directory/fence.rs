@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Witness-owned live authority. Every transport write rechecks the same nontransferable context.
 use super::{CheckpointError, CheckpointHead, CheckpointTime, Result, fixed, require};

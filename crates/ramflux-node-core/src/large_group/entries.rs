@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! `submit`: the check order of MLS-SPEC r1.1 2.3 and the append (from 6ed `entries.rs`).
 //!

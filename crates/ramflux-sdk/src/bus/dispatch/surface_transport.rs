@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Surface carriers use the ordinary synchronous message and group delivery adapters.
 use crate::client::surface::{Carrier, PayloadKind};

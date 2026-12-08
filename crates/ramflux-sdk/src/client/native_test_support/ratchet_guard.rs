@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Typed key of the one MLS message-ratchet row that fingerprint guards may mask. A sealed or
 //! opened message legitimately advances the ratchet of the conversation's group; nothing else may

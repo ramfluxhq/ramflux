@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! The two DPAPI calls of the Windows vault. User scope only: the machine-scope flag is never
 //! passed, and no prompt structure is supplied, so neither call can show UI.

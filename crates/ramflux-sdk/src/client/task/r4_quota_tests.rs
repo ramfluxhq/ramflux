@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Scope-specific stalls, signer tombstones, aggregate fairness and verified roster recovery.
 use super::*;

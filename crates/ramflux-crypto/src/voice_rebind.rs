@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Canonical address-bound, truncated HMAC proof for opaque voice relay rebinding.
 use crate::CryptoError;

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! One negotiated video SSRC, independent of the audio reader and its key-wait budget.
 use super::diagnostics::Stage;

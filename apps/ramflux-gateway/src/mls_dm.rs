@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! The MLS DM frames of an authenticated session (MLS-SPEC 3.1, 3.5, 5): key package publish,
 //! status and fetch, and `dm_order`. The session's home checks the device before anything is

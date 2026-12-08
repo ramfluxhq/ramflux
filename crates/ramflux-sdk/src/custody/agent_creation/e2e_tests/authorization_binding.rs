@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! `agent_creation_authorization_binding` (contract 7.2 and 7.4, decision r14). An approved request
 //! is bound to its exact plan, signer, owner, device and epoch, human head, keys, capability,

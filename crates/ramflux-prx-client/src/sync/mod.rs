@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Paged sync snapshot and the durable journal frames.
 //! The WebSocket itself is owned by the agent host. This module decodes the frames and the

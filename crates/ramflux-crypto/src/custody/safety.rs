@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Stable v2 identity comparison over canonical account anchors, separate from roster trust.
 use crate::CryptoError;

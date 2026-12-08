@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Endpoint H1 trust is the local SAS context/grant/lease, never a node's replacement keys.
 use super::{

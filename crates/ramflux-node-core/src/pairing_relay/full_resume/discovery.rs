@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! A3 proposal pairing stays inside the original pending4 / metadata64KiB / ten-second owner.
 use super::{FullNativeAdmission, FullResumeServer, Pending, b32, crypto, wire};

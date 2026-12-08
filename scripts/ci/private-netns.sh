@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026 Span Brain
+# Copyright (c) 2026 Sylvode LLC
 
 # CI test execution only: fetch dependencies and build before calling this.
 # A fresh network namespace has loopback, but no interface or route to the host.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Query admission happens before the existing reader queue; controls never enter that queue.
 use super::{AccountReaders, ReadCommand, ReaderIdentity, closed, local};

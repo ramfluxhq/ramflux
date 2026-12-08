@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Host PCM callbacks of the in-process voice bridge (C0 lines 35-48).
 //! Both entry points validate the buffer, then call `client::call::pcm_bridge`. They allocate

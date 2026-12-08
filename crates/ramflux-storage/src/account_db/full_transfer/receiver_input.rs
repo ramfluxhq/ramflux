@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Durable input provenance only: no live writes, semantic-application bit or signed receipt.
 use super::{FamilyRule, FullTransferStage};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Dormant native issuance, signed descriptors and exact reply codecs.
 use super::super::{Envelope, framed_hash, signing_bytes};

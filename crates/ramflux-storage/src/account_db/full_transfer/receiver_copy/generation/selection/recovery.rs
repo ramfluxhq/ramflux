@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Positive G2 recovery revalidates encrypted retained provenance against selected bytes.
 use super::{FullSelectedReceiverGeneration, Materialization, Selection, wrong};

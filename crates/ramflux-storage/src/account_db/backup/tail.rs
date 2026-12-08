@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! J6 and the single source tail read cut share the actual all-writer fence.
 use super::{AccountDb, FullTransferCut, StorageError};

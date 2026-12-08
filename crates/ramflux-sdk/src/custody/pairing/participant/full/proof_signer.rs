@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Narrow data-resume signer: weak ordinary-unlock liveness, no parked frontend DB loan.
 use super::{LocalPairingParticipant, SdkError, custody, encode_base64url, wrong};

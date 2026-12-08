@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Audited ordinary-DM identity and namespace reservation. Roots are verified by the caller.
 use super::identity::lp;

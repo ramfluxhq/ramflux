@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! W1 adapter for own-copy receive. `bind_received_own_copy_in` is live; the other entry
 //! points are reached only from the receive transaction and tests. The expectation values

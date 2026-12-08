@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Device metadata is keyed by root and literal device name; bare reads must be unambiguous.
 use super::AccountDb;

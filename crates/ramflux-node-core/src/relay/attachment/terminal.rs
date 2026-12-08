@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Permanent terminal-object evidence and its admission-time budget (ATTACH-LARGE-01 §4).
 //! A slot is charged when an object is admitted and is never refunded; the terminal

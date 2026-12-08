@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Anonymous push routes held at the host (MLS-SPEC r1.1 2.7): one route per device and group, a
 //! fresh 16-byte tag `rt`, the roster's `mention_key`, a push token sealed to this node, a mode

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Close and reopen one worker's SQLite descriptor without dropping the `Connection` arc.
 //! The account key stays in the caller's memory. Setup SQL may contain that key and is never logged.

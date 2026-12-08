@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Detect new active siblings and backfill accepted contacts through the bounded own-device queue.
 #[cfg(test)]

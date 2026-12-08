@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Activated-ledger refusals for the legacy ACK stage/finish path (S6b P24b1).
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]

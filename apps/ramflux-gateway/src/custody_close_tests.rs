@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Each custody early close writes its typed refusal and a TLS `close_notify`.
 #![allow(clippy::large_futures)]

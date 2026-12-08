@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Directory-path device authority for MLS: the verified custody heads the client's custody
 //! directory holds, as a snapshot the MLS crate can read without the client.

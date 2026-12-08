@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! `GET /api/sync/snapshot`. One page is at most four rows so the body stays inside 8 MiB.
 

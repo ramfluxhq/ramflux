@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 use super::*;
 use crate::{AccountDbKey, AccountIndex};
 use ed25519_dalek::{Signer, SigningKey};

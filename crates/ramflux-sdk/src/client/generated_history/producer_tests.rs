@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Producer and courier-plan rows for outgoing own-root history.
 use super::producer::{Cursor, MAX_PAGE_ITEMS, Outgoing, RESTART_AFTER_IDLE_SECS};

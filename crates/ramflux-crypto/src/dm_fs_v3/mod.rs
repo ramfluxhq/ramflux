@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Dormant native bootstrap cryptography over bounded canonical public documents.
 //! Signature validity does not establish current authority, freshness or admission.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! The `resume_page` operation on a negotiated session, and the adapters that let the public
 //! resume entry points use it.

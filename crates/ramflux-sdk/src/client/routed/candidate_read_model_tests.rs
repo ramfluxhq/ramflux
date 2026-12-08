@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Module gate rows for the unified read model.
 //! Ciphertext, sender authority, the committed binding and pair crypto are real; the node entry

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! F2: three DMs while B is down; after restart, all three arrive once, in order.
 #![cfg(all(unix, feature = "itest-memory-vault"))]

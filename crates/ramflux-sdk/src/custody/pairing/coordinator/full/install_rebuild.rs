@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Published but unselected crash recovery rebuilds G1 from the actual current B generation.
 use super::{PairingActor, SdkError};

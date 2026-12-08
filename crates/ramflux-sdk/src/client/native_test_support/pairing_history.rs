@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Enrollment-history proof fixture on the generation-1 own-device carrier: received and
 //! own-authored history both travel as exact-item pages carrying their original sender evidence.

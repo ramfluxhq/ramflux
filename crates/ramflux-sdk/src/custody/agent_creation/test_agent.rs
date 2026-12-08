@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! The one shared test helper that creates an agent account (AGENT-IDENTITY-01 decision D6, stage
 //! F4). It runs the REAL creation flow on one data root: the human gets a desktop sibling in its

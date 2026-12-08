@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Debug-only helpers behind the `itest-mls-debug` feature: an in-memory scratch store that is
 //! never flushed, synthetic pseudonym `KeyPackages` for bulk adds (optionally kept, so the

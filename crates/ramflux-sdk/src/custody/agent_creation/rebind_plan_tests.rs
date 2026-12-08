@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Stage D3 tests of the rebind request (contract 7.5): the plan the desktop freezes for the new
 //! primary, the new primary's approval, and each refusal the card names.

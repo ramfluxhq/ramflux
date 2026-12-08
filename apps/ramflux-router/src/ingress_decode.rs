@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Decode a mesh envelope submission. A federation peer that sends a body which
 //! is not an envelope receives a permanent typed refusal. Gateway decode stays an error.

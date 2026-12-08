@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 //! A payload without a bound generation (no authoritative generation) is refused by every admission
 //! and authority reader of the payload row, before any grant, nonce or lease exists.
 #![allow(clippy::unwrap_used, clippy::too_many_lines)]

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! The attachment home floor survives restart and refuses superseded or forked chains.
 #![allow(clippy::unwrap_used)]

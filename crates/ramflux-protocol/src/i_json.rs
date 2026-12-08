@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Strict I-JSON ingress before conversion into typed protocol objects.
 //! Exact integer tokens use the interoperable 53-bit range; fractional/exponent tokens are binary64.

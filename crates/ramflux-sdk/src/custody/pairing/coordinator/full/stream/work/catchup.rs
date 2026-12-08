@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Sequential signed cuts with bounded disk credit; no ordinary writer loan over bulk/network.
 use super::{

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Indexed source-qualified data verifiers. They never replace B's current MAC bundle.
 use super::{BUNDLE_BYTES, Bundle, LABELS, RAW_COPY_MARKER_LABEL, bundle_id};

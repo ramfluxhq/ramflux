@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Reach-authorized direct conversations use the ordinary history, never request quarantine.
 use crate::{RamfluxClient, SdkError};

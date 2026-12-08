@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Local ingress limits and permanent forward-refusal classification.
 //! Counters live on this process. They are not shared with other nodes.

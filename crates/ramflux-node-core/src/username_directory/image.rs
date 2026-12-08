@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Bounded point-read transaction planning over the witness-owned authority image.
 use super::{CheckpointError, IMAGE, META, Result, cell, require, storage};

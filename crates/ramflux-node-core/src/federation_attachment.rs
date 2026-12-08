@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Federation side of the dormant attachment renewal route (P25 N6a): the capability, the
 //! node-signed `attachment_authority` pin published in the server record, the in-memory

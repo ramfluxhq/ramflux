@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Independent byte walker for pairing-relay retained structures. Production-compiled,
 //! allocation-free. Sums `capacity()`/`len()` of owned buffers plus per-table overhead.

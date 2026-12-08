@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! No data stage exists until fresh trust and the exact prepared signed base agree.
 use super::{FullBaseSourceEncoding, FullSourcePreparation};

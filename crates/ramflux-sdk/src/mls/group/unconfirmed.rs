@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! The `membership_unconfirmed` warning: the host keeps refusing this device the tokens it needs
 //! to read the log. A refusal is never evidence of removal (the host may be wrong or hostile), so

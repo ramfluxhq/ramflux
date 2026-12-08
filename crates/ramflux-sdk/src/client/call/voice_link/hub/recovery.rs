@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Fresh transport reservations after an authenticated current-group replacement.
 use super::{Inner, KeySource, Session, Startup, State, VoiceHub, invalid, material_of, refused};

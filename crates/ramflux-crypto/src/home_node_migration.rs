@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 use ed25519_dalek::Signer;
 use ramflux_protocol::{HomeNodeMigrationProof, SignatureAlg, SignedFields, decode_base64url};

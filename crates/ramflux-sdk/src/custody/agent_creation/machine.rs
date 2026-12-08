@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Desktop creation state machine for one agent (contract §7.2 steps 1–3 and §7.4), without
 //! transport and without node calls. Every function takes its clock as `now` (unix seconds);

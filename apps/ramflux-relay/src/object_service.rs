@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Reusable authenticated object data plane; the process listener uses the same route owner.
 use ramflux_node_core::{RelayCacheState, RelayRedbStore, RelayTrustSnapshotCache};

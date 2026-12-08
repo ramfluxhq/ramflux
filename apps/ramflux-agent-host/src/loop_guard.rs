@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 //! Bounded in-memory guard against agent-to-agent ping-pong in groups. Blocked messages stay in the
 //! group; they are only not forwarded to the engine. Nothing here is persisted.
 use std::collections::VecDeque;

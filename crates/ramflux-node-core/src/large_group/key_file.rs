@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Per-group host key files (from 6ed, large-group design 2.4.2): directory 0700 with a
 //! group/other-writable check, file created with `create_new` and mode 0600, staged publish,

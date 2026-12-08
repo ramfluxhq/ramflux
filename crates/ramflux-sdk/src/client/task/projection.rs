@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Transactional task reduction with scoped replay receipts and metadata-only journal rows.
 use super::{AcceptedEvent, TaskHistory, carrier::Carrier, invalid, scoped};

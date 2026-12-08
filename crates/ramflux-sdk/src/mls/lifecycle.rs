@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Lifecycle of a DM or self group (spec §3.3 updates, §3.4): when a new device is added and by
 //! whom, the local freshness checks on send and receive, the Remove triggers and the 24 h

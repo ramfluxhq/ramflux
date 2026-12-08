@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Token epoch rolls written by the host (large-group design 2.3, MLS-SPEC r1.2 2.6; from 6ed
 //! `entries.rs`): `daily` after 24 h, `spent_full` at 1 M spent tokens, and `revoke` after admin

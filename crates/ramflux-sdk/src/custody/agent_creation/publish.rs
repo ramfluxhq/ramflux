@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Publication of an approved agent (contract 7.2 step 5, controller decision r6 answer 3). The
 //! saved plan, decision and profile are replayed byte for byte, so a lost reply is answered by the

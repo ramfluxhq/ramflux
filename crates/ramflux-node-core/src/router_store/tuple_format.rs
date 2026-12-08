@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Refuse retired replay and local-delivery receipt formats without rewriting authority.
 use super::{NodeCoreError, ROUTER_LOCAL_DELIVERY_ENVELOPE_TABLE, ROUTER_REPLAY_TUPLE_TABLE};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! A point view classifies disappearance before measuring a live legacy record.
 use crate::{DeadLetterReason, InboxEntry, OpaqueDeviceInbox, PageEntryRecord, RouterCore};

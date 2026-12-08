@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! The bounded outer header of an MLS `PrivateMessage` (RFC 9420 6 and 6.3), read without any key.
 //!

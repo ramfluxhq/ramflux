@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! T25-A5 (OBJ-IPC-01) itest-only crash seam for the object-IPC upload/download crash-resume test
 //! (`mvp_s69`).

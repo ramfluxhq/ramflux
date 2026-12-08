@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Connection-private credential prompts and pre-JSON binary reply routing.
 use super::state::LocalBusConnectionState;

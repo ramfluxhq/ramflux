@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! WJ projects unpublished loss outbox into the unique-source-key journal. WP prunes
 //! projected ranges only. W2 consults the 2,048-range and 1 MiB unpublished-loss caps.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Reporting-home requests bind exact body bytes, endpoint, audience and the live TLS channel.
 use super::{CheckpointError, Result, canonical, config::validate_node, fixed, require};

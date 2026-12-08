@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Wake completed parked-contact scans after verified directory changes or a bounded delay.
 use crate::{RamfluxClient, SdkError, prekey::SdkDeviceManifestResponse};

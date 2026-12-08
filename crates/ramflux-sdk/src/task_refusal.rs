@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Stable task refusal codes; internal quota scope is retained without parsing messages.
 use serde::{Deserialize, Serialize};

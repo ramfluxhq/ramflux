@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! FD-scoped durability operations shared by the file writer and the installation initializer.
 //! Every fsync, rename and unlink of a publication goes only through [`DurabilityOps`], so an

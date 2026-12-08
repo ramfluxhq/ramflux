@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! JSON faces the bus calls. This is a compiled module (`mod json_out` in `group/mod.rs`).
 //!

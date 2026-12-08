@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Unit A rows at pin `46e829e5`: admission limits, history erase, and purge.
 //! Ignored with the rest of `prx_contract`. No wall-clock wait is added here.

@@ -129,10 +129,10 @@
     "source_sha256": {
       "crates/ramflux-protocol/src/custody/network.rs": "c729f8ac36ce0770c8e4808d9d4013a1513942d05426abca8dab062516a01d28",
       "crates/ramflux-protocol/src/custody/mod.rs": "c9caefd6b3580f0d86c7076e0d1ce92ed6b0f077367bad822193d44b900279c8",
-      "crates/ramflux-protocol/src/custody/proof.rs": "c836f1a9022f2369fecac7428f609183dc035c1eeb5827bd48e9252d5f303aed",
+      "crates/ramflux-protocol/src/custody/proof.rs": "751d245a4e490c958812b1315b0a748589dfc1890b78e25770edc096c237ad94",
       "crates/ramflux-protocol/src/custody/types.rs": "366bc2e89872345ac0c488209d9352a4d5bf21e8f25d61da80f27c1c24034ef7",
       "crates/ramflux-protocol/src/canonical_json.rs": "66ab1cb0ba3cf35e018551f837ac21c8ef60e8b1e7b92743b218fad3a8c5b18e",
-      "crates/ramflux-protocol/src/encoding.rs": "685c81724275e47de439994930ca248926721155b81301d044efabc9256e3837"
+      "crates/ramflux-protocol/src/encoding.rs": "9ab3f1d5f15f5c14dd026e92e008b1197008c93e54faf271cbd9057f859b2dfb"
     },
     "method": "One-shot standalone rustc capture outside checkout. Helper function bodies canonical_json_bytes, encode_base64url, framed_hash, signing_bytes and custody_action_hash extracted verbatim with git show at baseline; exact tagged CustodyProofAction declaration retained. Unused Publish/HomeMigration payload aliases are JSON Value; error alias is boxed Error. Register payload remains its original Value. Existing cached dependency rlibs used, no Cargo invocation or product consumer added. Ed25519-dalek signs the pinned JCS proof transcript. All four byte/hash/signature assertions match independently computed Python control. DeviceRef, BindingMode and BranchProofV3 declarations are also extracted from the pin; proof serialization uses the typed body, not a JSON Value.",
     "capture_source_sha256": "0b23669bf4fe9fb4fb35d10b8a91bb3759039a35041f1dd4566cd2b15825c8a2",
@@ -162,7 +162,7 @@
     ],
     "filled_maximum_cases": 19
   },
-  "oracle_source_sha256": "ed907684722450158e13e42b49609c0d13f8840a5a807f44741eb11904395797",
+  "oracle_source_sha256": "56b5cf0feb3678c5c0589efd7feb1c0cec1808c599ae5e96337afa2575da93c7",
   "design_copy": {
     "path": "docs/design/dm_bootstrap_forward_secrecy_v3.md",
     "sha256": "824408251da152d9a9ac7ce7056337d2c2b0c80ddc6d72a9e966bd309402dce3"

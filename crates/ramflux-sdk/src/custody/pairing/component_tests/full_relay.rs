@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! In-process typed transport through the actual native/permit owners; no TLS/Fedwire claim.
 use super::FullNativeFixture;

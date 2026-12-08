@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Dormant native source-issued token transcript (RFT1). A verified signature proves
 //! issuer possession only; it never replaces live grant, retirement or replay checks.

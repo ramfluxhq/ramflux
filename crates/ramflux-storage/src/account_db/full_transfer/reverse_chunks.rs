@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Reverse-only immutable encrypted slots. Receipts attest durable bytes, never semantic application.
 use super::{

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 use super::*;
 use crate::{canonical_json_bytes, encode_base64url};
 type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Native data archives cannot install authority, credentials or active outbound state.
 use super::{backup_database::BackupDatabase, backup_merge::BackupMergeMode};

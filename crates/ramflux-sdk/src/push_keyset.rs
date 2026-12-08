@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Central push key set on the device side: the pinned centre, the verified key sets held with
 //! their sequence fence per centre, and the sealing of a push route registration to the active key.

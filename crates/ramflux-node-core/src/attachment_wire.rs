@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Mesh body the gateway forwards to the home relay. The session frame types live in
 //! `ramflux-protocol` so the client SDK shares them without a node dependency.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Closed service errors; lookup conceals every nonresolvable state.
 use ramflux_protocol::username_directory::{DirectoryCode as Code, DirectoryFailure};

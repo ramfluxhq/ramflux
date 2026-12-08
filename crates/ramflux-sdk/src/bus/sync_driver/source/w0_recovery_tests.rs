@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! A retained retry hint cannot replace the packet admitted by durable W0.
 use super::merge_retry_inputs;

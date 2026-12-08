@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Async private reads retain the small discriminator/length gate before secret allocation.
 use super::{MAX_BODY, PrivateCredentialReply, TAG, action, finish_reply, invalid};

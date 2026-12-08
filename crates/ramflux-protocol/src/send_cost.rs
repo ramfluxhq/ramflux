@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Sender work for an unaccepted direct message. The proof sits outside the sealed envelope.
 use serde::{Deserialize, Serialize};

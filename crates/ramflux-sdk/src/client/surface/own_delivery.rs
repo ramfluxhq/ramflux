@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Context suppression follows confirmed fanout to one exact active sibling set.
 use super::control::{ControlKind, SurfaceControl};

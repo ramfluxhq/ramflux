@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Bounded contact-control delivery through the ordinary authenticated device-pair transport.
 use super::{ContactRequestRecord, Decision, TTL, conversation, invalid};

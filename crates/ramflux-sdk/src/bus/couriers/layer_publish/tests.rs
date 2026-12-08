@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Layer-declaration publication: lease scope, crash cuts, recovery order, backoff and the
 //! held-Publish barrier. Every test has a deadline.

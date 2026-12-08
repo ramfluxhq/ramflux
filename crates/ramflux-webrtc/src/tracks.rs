@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Opus samples on a local static track, and the remote track reader.
 //! `SFrame` is applied to the encoded packet before `write_sample`. The jitter

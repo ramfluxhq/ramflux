@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Snapshot resources follow all private erasures, including shared-reference removal.
 use super::{AccountDb, ObjectResourceRetirement, StorageError};

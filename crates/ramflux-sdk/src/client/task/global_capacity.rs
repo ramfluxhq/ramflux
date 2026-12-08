@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Account-wide retained event budgets reclaim history from its largest authenticated signer.
 use super::{carrier::Carrier, lifecycle::Lifecycle, quota::Usage, scoped};

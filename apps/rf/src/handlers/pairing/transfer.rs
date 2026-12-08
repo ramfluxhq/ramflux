@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! Explicit attended source approval, never an alias for SAS Confirm or B's phrase input.
 use super::{PairingBusClient, TerminalProvider, invalid, invoke, output};

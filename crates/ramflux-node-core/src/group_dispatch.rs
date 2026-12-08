@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Span Brain
+// Copyright (c) 2026 Sylvode LLC
 
 //! The router side of a group session op (MLS-SPEC r1.2 2.1, 2.3, 5): decode the op body, check
 //! it against the session's kind and group, call the host, encode the reply. The call carries no
