@@ -19,8 +19,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use openmls::prelude::Extensions;
 use openmls::prelude::{
-    CredentialType, KeyPackage, LeafNodeIndex, LeafNodeLifetimePolicy, Member,
-    MlsGroup, MlsMessageOut, ProcessMessageError, ProcessedMessageContent, ProtocolMessage, Sender,
+    CredentialType, KeyPackage, LeafNodeIndex, LeafNodeLifetimePolicy, Member, MlsGroup,
+    MlsMessageOut, ProcessMessageError, ProcessedMessageContent, ProtocolMessage, Sender,
     StagedCommit, StagedWelcome, ValidationError, Welcome,
 };
 use openmls_traits::OpenMlsProvider as _;

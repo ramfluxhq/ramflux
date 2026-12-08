@@ -65,6 +65,25 @@ pub fn message_secrets_row_key(group_id: &[u8]) -> Result<Vec<u8>, MlsKvError> {
     key_of(&openmls::group::GroupId::from_slice(group_id))
 }
 
+/// Label and row key of the own `EpochKeyPairs` row of a group's epoch and leaf (debug
+/// observation of which epochs still hold private keys; the row value is never exposed).
+///
+/// # Errors
+/// Returns an error when the key does not serialize.
+#[cfg(feature = "itest-mls-debug")]
+pub fn epoch_key_pairs_row(
+    group_id: &[u8],
+    epoch: u64,
+    leaf_index: u32,
+) -> Result<(&'static str, Vec<u8>), MlsKvError> {
+    let key = epoch_key_pairs_id(
+        &openmls::group::GroupId::from_slice(group_id),
+        &openmls::prelude::GroupEpoch::from(epoch),
+        leaf_index,
+    )?;
+    Ok((LABEL_EPOCH_KEY_PAIRS, key))
+}
+
 fn key_of<V: Serialize + ?Sized>(value: &V) -> Result<Vec<u8>, MlsKvError> {
     Ok(serde_json::to_vec(value)?)
 }

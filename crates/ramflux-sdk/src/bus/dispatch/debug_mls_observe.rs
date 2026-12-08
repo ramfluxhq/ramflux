@@ -58,7 +58,7 @@ pub(super) async fn dispatch(
 ) -> Result<Value, SdkError> {
     let mut value = match text(body, "action")? {
         "capabilities" => Ok(
-            json!({"actions":["scope","inventory","key_packages","daily","snapshot","inbox_drain","recovery_barrier","network_changed"]}),
+            json!({"actions":["scope","inventory","epoch_key_pairs","key_packages","daily","snapshot","inbox_drain","recovery_barrier","network_changed"]}),
         ),
         "inbox_drain" => {
             let gate = account.client.inbox_drain.get();
@@ -82,6 +82,7 @@ pub(super) async fn dispatch(
             Ok(json!({"reported":true}))
         }
         "inventory" => inventory(&account.client),
+        "epoch_key_pairs" => epoch_key_pairs(&account.client, body),
         "key_packages" => key_packages(account).await,
         "daily" => daily(&account.client, body),
         "snapshot" => records::snapshot(&account.client, body),
@@ -185,6 +186,54 @@ pub(super) fn installed(client: &RamfluxClient, gid: &[u8]) -> Result<(), SdkErr
     index.ids.push(gid.to_vec());
     client.account_db()?.persist_actor_state(DEBUG_GROUPS, &index)?;
     Ok(())
+}
+
+/// Which epochs of one group still hold this device's `EpochKeyPairs` row: epoch numbers and value
+/// sizes only. While the group is present it also reports its epoch and own leaf.
+fn epoch_key_pairs(client: &RamfluxClient, body: &Value) -> Result<Value, SdkError> {
+    let digits = text(body, "group_id_hex")?;
+    if digits.len() != 64 {
+        return Err(fail("group_id_hex must be 32 bytes"));
+    }
+    let group_id = digits
+        .as_bytes()
+        .chunks(2)
+        .map(|pair| {
+            std::str::from_utf8(pair).ok().and_then(|pair| u8::from_str_radix(pair, 16).ok())
+        })
+        .collect::<Option<Vec<u8>>>()
+        .ok_or_else(|| fail("group_id_hex is not hex"))?;
+    let runtime = MlsRuntime::open(client)?;
+    let status = match runtime.mls().status(&group_id) {
+        Ok(status) => Some((status.epoch, status.own_leaf)),
+        Err(error) if error.code() == "not_found" => None,
+        Err(error) => return Err(error.into()),
+    };
+    let leaf = match (body.get("leaf").and_then(Value::as_u64), status) {
+        (Some(leaf), _) => u32::try_from(leaf).map_err(|_| fail("leaf out of range"))?,
+        (None, Some((_, own))) => own,
+        (None, None) => return Err(fail("leaf is required once the group is gone")),
+    };
+    let from = body.get("epoch_from").and_then(Value::as_u64).unwrap_or(0);
+    let to = body.get("epoch_to").and_then(Value::as_u64).unwrap_or(from);
+    if to < from || to - from > 64 {
+        return Err(fail("epoch range must be 0..=64 epochs"));
+    }
+    let kv = SqlMlsKv::new(client.account_db()?.mls_kv());
+    let mut rows = Vec::new();
+    for epoch in from..=to {
+        let (label, key) = ramflux_mls::epoch_key_pairs_row(&group_id, epoch, leaf)
+            .map_err(|error| fail(&error.to_string()))?;
+        let bytes = ramflux_mls::MlsKv::get(&kv, label, &key)
+            .map_err(|error| fail(&error.to_string()))?
+            .map(|value| value.len());
+        rows.push(json!({"epoch":epoch, "present":bytes.is_some(), "bytes":bytes.unwrap_or(0)}));
+    }
+    Ok(json!({
+        "label":"EpochKeyPairs", "group_present":status.is_some(),
+        "epoch":status.map(|(epoch, _)| epoch), "own_leaf":status.map(|(_, own)| own),
+        "leaf":leaf, "rows":rows,
+    }))
 }
 
 fn inventory(client: &RamfluxClient) -> Result<Value, SdkError> {
