@@ -28,6 +28,9 @@ ed25519-dalek = { workspace = true, features = ["batch", "zeroize"] }
 getrandom = "0.3"
 hex = "0.4"
 hmac = "0.13"
+# FIPS 203 ML-KEM-768 for the hybrid committed pairing SAS; the same crate as the MLS X-Wing suite.
+# `alloc` keeps the 3x3 matrix keys on the heap (inline keys overflowed async test stacks).
+ml-kem = { version = "0.3", default-features = false, features = ["alloc", "zeroize"] }
 hpke = { version = "=0.14.1", default-features = false, features = ["x25519", "aes", "chacha", "alloc"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0.157"

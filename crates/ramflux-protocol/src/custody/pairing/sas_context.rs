@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Span Brain
 //! Sealed shared SAS inputs: one crypto implementation, two closed committed profiles.
 use super::{
-    PairingWire, Result, RoleContext, Transcript, WireError,
+    KemShare, PairingWire, Result, RoleContext, Transcript, WireError,
     context_v3::{self, RoleContextV3, TranscriptV3},
 };
 
@@ -16,6 +16,7 @@ pub trait SasContext: PairingWire + sealed::Sealed {
     fn role(&self) -> &str;
     fn purpose(&self) -> &str;
     fn sas_key(&self) -> &str;
+    fn kem(&self) -> &KemShare;
     /// # Errors
     /// Returns field/shape failures without normalizing the committed context.
     fn commitment_preimage(&self, salt: &[u8; 32]) -> Result<Vec<u8>>;
@@ -33,6 +34,9 @@ impl SasContext for RoleContext {
     }
     fn sas_key(&self) -> &str {
         &self.sas_key
+    }
+    fn kem(&self) -> &KemShare {
+        &self.kem
     }
     fn commitment_preimage(&self, salt: &[u8; 32]) -> Result<Vec<u8>> {
         super::context_commitment_preimage(self, salt)
@@ -58,6 +62,9 @@ impl SasContext for RoleContextV3 {
     }
     fn sas_key(&self) -> &str {
         &self.sas_key
+    }
+    fn kem(&self) -> &KemShare {
+        &self.kem
     }
     fn commitment_preimage(&self, salt: &[u8; 32]) -> Result<Vec<u8>> {
         context_v3::context_commitment_preimage(self, salt)

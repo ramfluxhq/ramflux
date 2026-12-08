@@ -74,8 +74,20 @@ fn fixture() -> TestResult<Fixture> {
         signature: crate::sign_canonical_bytes_with_seed(&body.signing_bytes()?, [80; 32]),
         body,
     };
-    let mut a = commit(PairingRole::Initiator, &context.initiator, &INIT_SECRET, &INIT_SALT)?;
-    let mut bb = commit(PairingRole::Responder, &context.responder, &RESP_SECRET, &RESP_SALT)?;
+    let mut a = commit(
+        PairingRole::Initiator,
+        &context.initiator,
+        &INIT_SECRET,
+        &INIT_SALT,
+        test_kem(PairingRole::Initiator)?,
+    )?;
+    let mut bb = commit(
+        PairingRole::Responder,
+        &context.responder,
+        &RESP_SECRET,
+        &RESP_SALT,
+        test_kem(PairingRole::Responder)?,
+    )?;
     a.store_peer_commitment(PairingRole::Responder, bb.commitment())?;
     bb.store_peer_commitment(PairingRole::Initiator, a.commitment())?;
     let mut a = a.establish(&context.responder, &RESP_SALT)?;

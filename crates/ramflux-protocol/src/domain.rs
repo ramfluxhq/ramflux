@@ -113,12 +113,14 @@ pub const CUSTODY_PAIRING_CONTEXT_COMMITMENT_V2: &str =
     "ramflux.identity.pairing.context_commitment.v2";
 pub const CUSTODY_PAIRING_TRANSCRIPT: &str = "ramflux.identity.pairing_transcript.v1";
 pub const CUSTODY_PAIRING_COMMITMENT: &str = "ramflux.identity.pairing.commitment.v1";
-pub const CUSTODY_PAIRING_SAS: &str = "ramflux.identity.pairing.sas.v1";
-pub const CUSTODY_PAIRING_CONFIRM_INITIATOR: &str = "ramflux.identity.pairing.confirm.initiator.v1";
-pub const CUSTODY_PAIRING_CONFIRM_RESPONDER: &str = "ramflux.identity.pairing.confirm.responder.v1";
-pub const CUSTODY_PAIRING_CHANNEL_INITIATOR: &str = "ramflux.identity.pairing.channel.initiator.v1";
-pub const CUSTODY_PAIRING_CHANNEL_RESPONDER: &str = "ramflux.identity.pairing.channel.responder.v1";
+pub const CUSTODY_PAIRING_SAS: &str = "ramflux.identity.pairing.sas.v2";
+pub const CUSTODY_PAIRING_CONFIRM_INITIATOR: &str = "ramflux.identity.pairing.confirm.initiator.v2";
+pub const CUSTODY_PAIRING_CONFIRM_RESPONDER: &str = "ramflux.identity.pairing.confirm.responder.v2";
+pub const CUSTODY_PAIRING_CHANNEL_INITIATOR: &str = "ramflux.identity.pairing.channel.initiator.v2";
+pub const CUSTODY_PAIRING_CHANNEL_RESPONDER: &str = "ramflux.identity.pairing.channel.responder.v2";
 pub const CUSTODY_PAIRING_EMOJI_SUITE: &str = "ramflux.identity.pairing.sas_emoji.v1";
+/// HKDF label of the 32-byte hybrid transfer PSK; the same bytes are the `AuthPSK` `psk_id`.
+pub const CUSTODY_PAIRING_TRANSFER_PSK: &str = "ramflux.identity.pairing.transfer_psk.v1";
 pub const CUSTODY_TRANSFER_HPKE_INFO: &str = "ramflux.identity.transfer.hpke_info.v1";
 pub const CUSTODY_TRANSFER_AAD: &str = "ramflux.identity.transfer.aad.v1";
 pub const CUSTODY_TRANSFER_HPKE: &str = "ramflux.identity.transfer.hpke.v1";
@@ -215,7 +217,7 @@ pub const LG_ELECT_V1: &str = "rf-lg-elect-v1";
 /// Large-group session open (`rf-lg-open-v1`) tag.
 pub const LG_OPEN_V1: &str = "rf-lg-open-v1";
 
-pub const ALL: [&str; 172] = [
+pub const ALL: [&str; 173] = [
     EVENT,
     TASK_EVENT,
     ENVELOPE,
@@ -388,6 +390,7 @@ pub const ALL: [&str; 172] = [
     LG_JOIN_V1,
     LG_ELECT_V1,
     LG_OPEN_V1,
+    CUSTODY_PAIRING_TRANSFER_PSK,
 ];
 
 pub const USERNAME_BINDING: &str = "ramflux.identity.username_binding.v1";

@@ -20,7 +20,7 @@ use zeroize::Zeroizing;
 
 const SCHEMA: &str = "
 CREATE TABLE stage(singleton INTEGER PRIMARY KEY CHECK(singleton=1),schema_version INTEGER NOT NULL CHECK(schema_version=1),local_account_id TEXT NOT NULL,role INTEGER NOT NULL CHECK(role IN(0,1)),lease_expires_at INTEGER NOT NULL,record_digest BLOB NOT NULL CHECK(length(record_digest)=32));
-CREATE TABLE resume(singleton INTEGER PRIMARY KEY CHECK(singleton=1),role INTEGER NOT NULL,transcript BLOB NOT NULL,th BLOB NOT NULL CHECK(length(th)=32),grant_bytes BLOB NOT NULL,lease BLOB NOT NULL,transfer_id TEXT NOT NULL,base_manifest_hash TEXT NOT NULL,base_record_hash TEXT NOT NULL);
+CREATE TABLE resume(singleton INTEGER PRIMARY KEY CHECK(singleton=1),role INTEGER NOT NULL,transcript BLOB NOT NULL,th BLOB NOT NULL CHECK(length(th)=32),grant_bytes BLOB NOT NULL,lease BLOB NOT NULL,transfer_id TEXT NOT NULL,base_manifest_hash TEXT NOT NULL,base_record_hash TEXT NOT NULL,transfer_psk BLOB NOT NULL CHECK(length(transfer_psk)=32));
 CREATE TABLE manifest(direction INTEGER NOT NULL CHECK(direction IN(0,1)),cut INTEGER NOT NULL,manifest_hash TEXT NOT NULL,kind TEXT NOT NULL CHECK(kind IN('base','delta','tail')),bytes BLOB NOT NULL,chunks_root TEXT NOT NULL,root_verified INTEGER NOT NULL DEFAULT 0 CHECK(root_verified IN(0,1)),verified INTEGER NOT NULL CHECK(verified IN(0,1)),PRIMARY KEY(direction,cut),UNIQUE(direction,manifest_hash));
 CREATE TABLE chunk(direction INTEGER NOT NULL,manifest_hash TEXT NOT NULL,idx INTEGER NOT NULL,length INTEGER NOT NULL CHECK(length BETWEEN 1 AND 262144),digest BLOB NOT NULL CHECK(length(digest)=32),file_durable INTEGER NOT NULL CHECK(file_durable=1),PRIMARY KEY(direction,manifest_hash,idx),FOREIGN KEY(direction,manifest_hash) REFERENCES manifest(direction,manifest_hash));";
 
@@ -209,18 +209,19 @@ impl FullTransferStage<'_> {
     /// Refuses locked/stale owners, malformed columns, or any account-link digest mismatch.
     pub fn resume_record(&self) -> Result<FullResumeRecord, StorageError> {
         self.db.require_full_stage_unlock()?;
-        let (role, transcript, th, grant, lease, transfer_id, base_manifest_hash, base_record_hash) =
+        let (role, transcript, th, grant, lease, transfer_id, base_manifest_hash, base_record_hash, transfer_psk) =
             self.connection.call(|db| db.query_row(
-                "SELECT role,transcript,th,grant_bytes,lease,transfer_id,base_manifest_hash,base_record_hash FROM resume WHERE singleton=1", [], |row| {
+                "SELECT role,transcript,th,grant_bytes,lease,transfer_id,base_manifest_hash,base_record_hash,transfer_psk FROM resume WHERE singleton=1", [], |row| {
                     Ok((row.get::<_,u8>(0)?, Zeroizing::new(row.get::<_,Vec<u8>>(1)?),
                         row.get::<_,[u8;32]>(2)?, Zeroizing::new(row.get::<_,Vec<u8>>(3)?),
                         Zeroizing::new(row.get::<_,Vec<u8>>(4)?), row.get::<_,String>(5)?,
-                        row.get::<_,String>(6)?, row.get::<_,String>(7)?))
+                        row.get::<_,String>(6)?, row.get::<_,String>(7)?,
+                        Box::new(Zeroizing::new(row.get::<_,[u8;32]>(8)?))))
                 }))?;
         let record = FullResumeRecord {
             role: match role { 0 => PairingRole::Initiator, 1 => PairingRole::Responder, _ => return Err(context()) },
             transcript, th, grant: ramflux_protocol::custody::pairing::full_transfer::lease::DataGrant::from_wire_bytes(&grant).map_err(|_| context())?,
-            lease, transfer_id, base_manifest_hash, base_record_hash,
+            lease, transfer_id, base_manifest_hash, base_record_hash, transfer_psk,
         };
         if record.stage_digest()? != raw32(&self.reference.record_digest)?
             || record.transfer_id != self.reference.stage_id
@@ -389,7 +390,7 @@ pub(super) fn initialize_record(
             params![local, role, expires_at, digest.as_slice()],
         )?;
         tx.execute(
-            "INSERT INTO resume VALUES(1,?1,?2,?3,?4,?5,?6,?7,?8)",
+            "INSERT INTO resume VALUES(1,?1,?2,?3,?4,?5,?6,?7,?8,?9)",
             params![
                 role,
                 record.transcript.as_slice(),
@@ -398,7 +399,8 @@ pub(super) fn initialize_record(
                 record.lease.as_slice(),
                 record.transfer_id,
                 record.base_manifest_hash,
-                record.base_record_hash
+                record.base_record_hash,
+                record.transfer_psk.as_slice()
             ],
         )?;
         Ok(())
