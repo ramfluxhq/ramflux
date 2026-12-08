@@ -321,6 +321,8 @@ fn bounds_role_cases(common: &Value, role: &Value, existing: &Value) -> TestResu
         "destination_is_primary",
     )?;
     transfer_role["role"] = json!("responder");
+    // The ML-KEM share is role-bound: a responder context carries the ciphertext arm.
+    transfer_role["kem"] = json!({"ml_kem_768_ciphertext": encode_base64url([15; 1088])});
     field::<RoleContext>(&transfer_role, "/display_name", json!("OK"), "destination_device")?;
     transfer_role["device_ref"] = existing["destination_ref"].clone();
     closed::<RoleContext>(&transfer_role)?;
@@ -332,7 +334,10 @@ fn transcript_controls(
     common: &Value,
     role: &Value,
 ) -> TestResult {
-    field::<Transcript>(transcript, "/initiator/role", json!("responder"), "role_slots")?;
+    let mut both_responders = transcript.clone();
+    both_responders["initiator"]["kem"] = transcript["responder"]["kem"].clone();
+    field::<Transcript>(&both_responders, "/initiator/role", json!("responder"), "role_slots")?;
+    field::<Transcript>(transcript, "/initiator/role", json!("responder"), "kem")?;
     field::<Transcript>(transcript, "/responder/common/issuer_seq", json!(2), "common_binding")?;
     field::<Transcript>(
         transcript,

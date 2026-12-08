@@ -61,8 +61,7 @@ impl PairingKem {
         let mut rng = SeededCsPrng::from_seed(&seed);
         seed.zeroize();
         let (ciphertext, mut shared_key) = key.encapsulate_with_rng(&mut rng);
-        let mut shared = Zeroizing::new([0_u8; 32]);
-        shared.copy_from_slice(shared_key.as_slice());
+        let shared = Zeroizing::new(<[u8; 32]>::from(shared_key));
         shared_key.as_mut_slice().zeroize();
         Ok(Self::Responder(ResponderKem {
             shared,
@@ -155,8 +154,7 @@ impl InitiatorKem {
         // FIPS 203 implicit rejection: a tampered ciphertext yields an unrelated secret,
         // so the SAS and both confirmation MACs fail instead of a distinguishable error.
         let mut shared_key = key.decapsulate(&ciphertext);
-        let mut shared = Zeroizing::new([0_u8; 32]);
-        shared.copy_from_slice(shared_key.as_slice());
+        let shared = Zeroizing::new(<[u8; 32]>::from(shared_key));
         shared_key.as_mut_slice().zeroize();
         Ok(shared)
     }
@@ -178,8 +176,7 @@ impl PairingKem {
             .map_err(|_| CryptoError::Pairing("kem_key"))?;
         let key = EncapsulationKey::new(&encoded).map_err(|_| CryptoError::Pairing("kem_key"))?;
         let (ciphertext, shared_key) = key.encapsulate_with_rng(&mut SeededCsPrng::from_seed(seed));
-        let mut shared = Zeroizing::new([0_u8; 32]);
-        shared.copy_from_slice(shared_key.as_slice());
+        let shared = Zeroizing::new(<[u8; 32]>::from(shared_key));
         Ok(Self::Responder(ResponderKem {
             shared,
             ciphertext: ciphertext.as_slice().to_vec(),

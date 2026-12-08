@@ -282,10 +282,10 @@ fn auth_receiver_mode(sender_pk: KemPk) -> OpModeR<'static, SuiteKem> {
     OpModeR::Auth(sender_pk)
 }
 
-/// AuthPSK identifier: the fixed, non-empty name of the hybrid transfer PSK (C3).
+/// `AuthPSK` identifier: the fixed, non-empty name of the hybrid transfer PSK (C3).
 pub(super) const TRANSFER_PSK_ID: &[u8] = domain::CUSTODY_PAIRING_TRANSFER_PSK.as_bytes();
 
-/// Refuse an absent, empty-equivalent or wiped PSK before any AuthPSK use (C5).
+/// Refuse an absent, empty-equivalent or wiped PSK before any `AuthPSK` use (C5).
 /// hpke 0.14.1 accepts an empty `PskBundle`, which would silently fall back to Auth mode.
 pub(super) fn require_transfer_psk(psk: &[u8; 32]) -> Result<(), CryptoError> {
     if psk.iter().all(|byte| *byte == 0) {

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Span Brain
 
 //! Committed hybrid ML-KEM-768 ‖ X25519 SAS: full-context SHA-256 commitments, TH-salted HKDF
-//! over the 64-byte IKM `ML-KEM_ss ‖ X25519_ss` (RFC 10024 order), role MACs, channel AEAD.
+//! over the 64-byte IKM ML-KEM shared secret ‖ X25519 shared secret (RFC 10024 order), role MACs, channel AEAD.
 use super::cleanup::PairingSecrets;
 use super::kem::PairingKem;
 use crate::{CryptoError, hkdf_sha256};
@@ -395,8 +395,9 @@ impl<C: SasContext> PendingSas<C> {
         let transcript_hash = self.transcript_hash_for(peer)?;
         // RFC 10024 §4.3 X25519MLKEM768 order: ML-KEM shared secret first, then X25519.
         let mut ikm = Zeroizing::new([0_u8; 64]);
-        ikm[..32].copy_from_slice(ml_kem.as_ref());
-        ikm[32..].copy_from_slice(x25519.as_ref());
+        for (slot, byte) in ikm.iter_mut().zip(ml_kem.iter().chain(x25519.iter())) {
+            *slot = *byte;
+        }
         derived_session(self.role, transcript_hash, ikm, Zeroizing::new(self.secrets.salt))
     }
 

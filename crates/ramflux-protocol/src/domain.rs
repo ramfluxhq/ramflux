@@ -119,7 +119,7 @@ pub const CUSTODY_PAIRING_CONFIRM_RESPONDER: &str = "ramflux.identity.pairing.co
 pub const CUSTODY_PAIRING_CHANNEL_INITIATOR: &str = "ramflux.identity.pairing.channel.initiator.v2";
 pub const CUSTODY_PAIRING_CHANNEL_RESPONDER: &str = "ramflux.identity.pairing.channel.responder.v2";
 pub const CUSTODY_PAIRING_EMOJI_SUITE: &str = "ramflux.identity.pairing.sas_emoji.v1";
-/// HKDF label of the 32-byte hybrid transfer PSK; the same bytes are the AuthPSK `psk_id`.
+/// HKDF label of the 32-byte hybrid transfer PSK; the same bytes are the `AuthPSK` `psk_id`.
 pub const CUSTODY_PAIRING_TRANSFER_PSK: &str = "ramflux.identity.pairing.transfer_psk.v1";
 pub const CUSTODY_TRANSFER_HPKE_INFO: &str = "ramflux.identity.transfer.hpke_info.v1";
 pub const CUSTODY_TRANSFER_AAD: &str = "ramflux.identity.transfer.aad.v1";

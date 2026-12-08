@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Span Brain
 
-//! One AuthPSK-HPKE confirmation plus RFC9180 Export; bulk data never uses repeated HPKE Seal.
+//! One `AuthPSK` HPKE confirmation plus RFC 9180 Export; bulk data never uses repeated HPKE Seal.
 //! The PSK is the 32-byte hybrid (ML-KEM ‖ X25519) transfer secret of the confirmed SAS, so the
 //! exported data keys depend on ML-KEM even though the HPKE KEM itself is X25519 Auth.
 use super::{
@@ -90,7 +90,7 @@ fn export_keys(
     Ok(keys)
 }
 /// Fresh SAS-committed Auth key and recipient key; never use ordinary branch secrets as HPKE input.
-/// AuthPSK with the confirmed SAS's 32-byte hybrid transfer PSK; an all-zero PSK is refused.
+/// `AuthPSK` with the confirmed SAS's 32-byte hybrid transfer PSK; an all-zero PSK is refused.
 /// The coordinator waits for authenticated Ready before transmitting the encrypted manifest.
 /// # Errors
 /// Refuses malformed bindings, noncontributory/reflected keys, missing entropy or HPKE failure.

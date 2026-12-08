@@ -307,6 +307,8 @@ fn role_binding() -> Result {
     let transcript = fixture_transcript()?;
     let mut responder_role = transcript.initiator.clone();
     responder_role.role = "responder".into();
+    // The ML-KEM share is role-bound: a responder context carries the ciphertext arm.
+    responder_role.kem = transcript.responder.kem.clone();
     let initiator_commit = sha256(&context_commitment_preimage(&transcript.initiator, &INIT_SALT)?);
     let responder_commit = sha256(&context_commitment_preimage(&responder_role, &INIT_SALT)?);
     assert_ne!(initiator_commit, responder_commit);

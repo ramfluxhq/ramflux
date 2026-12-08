@@ -27,7 +27,7 @@ pub struct FullResumeRecord {
     pub transfer_id: String,
     pub base_manifest_hash: String,
     pub base_record_hash: String,
-    /// 32-byte AuthPSK secret from the hybrid SAS PRK; all-zero once wiped at terminal.
+    /// 32-byte `AuthPSK` secret from the hybrid SAS PRK; all-zero once wiped at terminal.
     pub transfer_psk: Zeroizing<[u8; 32]>,
 }
 impl FullResumeTrust {
