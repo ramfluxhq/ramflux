@@ -61,13 +61,21 @@ pub(crate) async fn open_native_tcp(
 pub(crate) async fn open_auto_raced(
     config: &GatewaySessionConfig,
 ) -> Result<OpenedTransport, SdkError> {
+    let dialed = dial_auto_raced(config).await?;
+    let carrier = dialed.carrier();
+    opened_transport(dialed, carrier)
+}
+
+/// Dial with the per-network path memory and record the outcome in it.
+pub(crate) async fn dial_auto_raced(
+    config: &GatewaySessionConfig,
+) -> Result<DialedGateway, SdkError> {
     let monitor = &config.network_monitor;
     let (network, plan) = monitor.auto_plan(config.has_http_proxy(), Instant::now());
     match dial_gateway(dial_target(config), &plan).await {
         Ok(dialed) => {
-            let carrier = dialed.carrier();
-            monitor.record_success(network, carrier, Instant::now());
-            opened_transport(dialed, carrier)
+            monitor.record_success(network, dialed.carrier(), Instant::now());
+            Ok(dialed)
         }
         Err(error) => {
             // Whatever was remembered did not work now; race every carrier next time.

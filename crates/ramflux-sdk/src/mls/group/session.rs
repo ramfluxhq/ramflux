@@ -81,14 +81,28 @@ async fn connect_once(endpoint: &str, data_root: &Path) -> Result<GroupSocket, S
         #[cfg(all(feature = "http-connect-proxy", not(windows)))]
         http_proxy: None,
     };
-    // The gateway session's `Auto` plan: QUIC first, TCP-TLS one stagger later, first
-    // handshake wins. Both carriers reach the same group frame handler on the gateway.
-    let plan = ramflux_transport::DialPlan::auto(ramflux_transport::DialInputs::default());
-    let dialed = ramflux_transport::dial_gateway(target, &plan).await.map_err(|error| {
-        tracing::debug!(%error, "group session unreachable on every carrier");
-        SdkError::from(error.into_transport_error())
-    })?;
-    tracing::debug!(carrier = dialed.carrier().label(), "group session carrier connected");
+    // The gateway session's `Auto` plan over the host's per-network path memory: QUIC first,
+    // TCP-TLS one stagger later, first handshake wins; a carrier remembered as the only working
+    // one is dialed alone. Both carriers reach the same group frame handler on the gateway.
+    let monitor = crate::NetworkMonitor::for_anonymous_dials();
+    let (network, plan) = monitor.auto_plan(false, std::time::Instant::now());
+    let started = std::time::Instant::now();
+    let dialed = match ramflux_transport::dial_gateway(target, &plan).await {
+        Ok(dialed) => dialed,
+        Err(error) => {
+            monitor.record_dial_failure(network);
+            // The discovered address did not answer; read the node's record again next time.
+            crate::node::forget_node_client_record(endpoint);
+            tracing::debug!(%error, "group session unreachable on every carrier");
+            return Err(SdkError::from(error.into_transport_error()));
+        }
+    };
+    monitor.record_success(network, dialed.carrier(), std::time::Instant::now());
+    tracing::debug!(
+        carrier = dialed.carrier().label(),
+        elapsed_ms = started.elapsed().as_millis(),
+        "group session carrier connected"
+    );
     let (transport, stream) = dialed.into_parts();
     Ok(GroupSocket { _transport: transport, stream, seq: 0, last_log_seq: None })
 }

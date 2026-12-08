@@ -143,36 +143,19 @@ where
     R: serde::de::DeserializeOwned,
 {
     // Keep carrier handshake state off the resident receive/courier callers' futures.
-    let response = Box::pin(async { Ok::<_, SdkError>(match config.transport_kind {
-        _ if config.has_http_proxy()
-            || (config.transport_kind == GatewaySessionTransportKind::Auto
-                && config.connection_race == crate::ConnectionRace::Raced) =>
-        {
-            sdk_policy_gateway_request(config, &request).await?
-        }
-        GatewaySessionTransportKind::Auto => {
-            match sdk_quic_gateway_request(config, &request, config.quic_fallback_timeout).await {
-                Ok(response) => response,
-                Err(error) => {
-                    tracing::warn!(
-                        error = %error,
-                        method = %request.method,
-                        path = %request.path,
-                        gateway_addr = %config.gateway_addr,
-                        tcp_gateway_addr = %config.tcp_gateway_addr.unwrap_or(config.gateway_addr),
-                        "gateway QUIC request unavailable; falling back to TCP-TLS"
-                    );
-                    sdk_tcp_tls_gateway_request(config, &request).await?
-                }
+    let response = Box::pin(async {
+        Ok::<_, SdkError>(match config.transport_kind {
+            _ if config.has_http_proxy() => sdk_policy_gateway_request(config, &request).await?,
+            GatewaySessionTransportKind::Auto => sdk_kept_gateway_request(config, &request).await?,
+            GatewaySessionTransportKind::Quic => {
+                sdk_quic_gateway_request(config, &request, config.timeout).await?
             }
-        }
-        GatewaySessionTransportKind::Quic => {
-            sdk_quic_gateway_request(config, &request, config.timeout).await?
-        }
-        GatewaySessionTransportKind::TcpTls => {
-            sdk_tcp_tls_gateway_request(config, &request).await?
-        }
-    }) }).await?;
+            GatewaySessionTransportKind::TcpTls => {
+                sdk_tcp_tls_gateway_request(config, &request).await?
+            }
+        })
+    })
+    .await?;
     if let Ok(error) = serde_json::from_value::<ramflux_protocol::IdentityRegistrationFailure>(
         response.body.clone(),
     ) {
@@ -229,6 +212,47 @@ async fn sdk_policy_gateway_request(
     drop(stream);
     owner.shutdown().await;
     result.map_err(|_| SdkError::GatewaySessionRejected("gateway request timed out".into()))?
+}
+
+/// `Auto` without a proxy: the raced dial with the host's path memory, and a kept QUIC
+/// connection reused across requests. Only a read is retried, once, and only when it failed on a
+/// connection kept from an earlier request.
+async fn sdk_kept_gateway_request(
+    config: &GatewaySessionConfig,
+    request: &ramflux_transport::GatewayQuicRequest,
+) -> Result<ramflux_transport::GatewayQuicResponse, SdkError> {
+    let read = request.method == "GET";
+    tokio::time::timeout(config.timeout.saturating_mul(3), async {
+        let mut lease = crate::gateway::request_pool::acquire(config, read).await?;
+        match policy_gateway_exchange(lease.stream(), config, request).await {
+            Ok(response) => {
+                lease.finish();
+                Ok(response)
+            }
+            Err(error) if lease.reused() => {
+                lease.discard().await;
+                tracing::debug!(
+                    %error,
+                    path = %request.path,
+                    "kept gateway connection failed; dialing again"
+                );
+                let mut lease = crate::gateway::request_pool::acquire(config, read).await?;
+                let result = policy_gateway_exchange(lease.stream(), config, request).await;
+                if result.is_ok() {
+                    lease.finish()
+                } else {
+                    lease.discard().await
+                }
+                result
+            }
+            Err(error) => {
+                lease.discard().await;
+                Err(error)
+            }
+        }
+    })
+    .await
+    .map_err(|_| SdkError::GatewaySessionRejected("gateway request timed out".into()))?
 }
 
 async fn policy_gateway_exchange(
