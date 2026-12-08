@@ -687,7 +687,11 @@ impl TcpTlsGatewayClient {
         tracing::debug!(
             target: crate::TLS_KX_LOG_TARGET,
             link = "gateway-tcp-tls",
-            group = ?stream.get_ref().1.negotiated_key_exchange_group().map(|group| group.name()),
+            group = ?stream
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(rustls::crypto::SupportedKxGroup::name),
             "TLS link established"
         );
         Ok((
