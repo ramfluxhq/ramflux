@@ -211,7 +211,7 @@ mod call_media;
 #[path = "call_settings.rs"]
 mod call_settings;
 #[path = "call_transport.rs"]
-mod call_transport;
+pub(crate) mod call_transport;
 #[path = "call_driver.rs"]
 mod driver;
 pub(crate) use driver::background::pass as signaling_pass;

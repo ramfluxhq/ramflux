@@ -618,6 +618,9 @@ impl Supervisor {
         if super::media::video::handles(&request.method) {
             return self.video_request(&request);
         }
+        if super::dispatch::call::call_transport::is_pump(&request.method) {
+            return self.pcm_request(&request).await;
+        }
         if crate::backup::BACKUP_JOB_METHODS.contains(&request.method.as_str()) {
             return self.backup_request(request, connection).await;
         }
@@ -696,6 +699,18 @@ impl Supervisor {
         // The owner updates this shared gate synchronously; frame traffic never enters
         // its account mailbox, mutation receipts, database or journal.
         Ok(reply(super::media::video::dispatch(self.config.media_control.as_ref(), request)?))
+    }
+
+    /// The voice pump never enters the account mailbox: it reads the gate the actor last
+    /// published and moves PCM on the call's transport.
+    async fn pcm_request(&self, request: &LocalBusFrame) -> Result<ActorResponse, SdkError> {
+        let id = request_account_id(request)?;
+        let actor = self.accounts.borrow().get(id).filter(|actor| actor.is_open()).cloned();
+        let Some(actor) = actor else {
+            return Err(self.account_unavailable(id));
+        };
+        let gate = actor.reader_pool()?.pcm_gate();
+        Ok(reply(super::dispatch::call::call_transport::pump(&gate, request).await?))
     }
 
     async fn route_account(

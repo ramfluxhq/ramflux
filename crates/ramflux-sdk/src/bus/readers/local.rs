@@ -33,6 +33,7 @@ pub(super) struct AccountView {
     views: BTreeMap<&'static str, Value>,
     upload_offsets: BTreeMap<String, usize>,
     download_status: BTreeMap<String, DownloadView>,
+    pub pcm: crate::bus::dispatch::call::call_transport::PcmGate,
 }
 
 impl AccountView {
@@ -94,6 +95,7 @@ impl AccountView {
                 status: json!({"operation_id":id,"object_id":spool.object_id,"state":if spool.read_offset==spool.total_len {"complete"} else {"reading"},"total_len":spool.total_len,"read_offset":spool.read_offset,"plaintext_hash":spool.plaintext_hash}),
                 file: Arc::clone(&spool.file),
             })).collect(),
+            pcm: crate::bus::dispatch::call::call_transport::PcmGate::capture(account),
         })
     }
 }

@@ -207,6 +207,11 @@ impl AccountReaders {
         Ok(())
     }
 
+    /// The PCM gate the actor published with its last account view.
+    pub(super) fn pcm_gate(&self) -> crate::bus::dispatch::call::call_transport::PcmGate {
+        self.view.read().unwrap_or_else(std::sync::PoisonError::into_inner).pcm.clone()
+    }
+
     pub(super) fn set_identity(
         &self,
         device: Option<RootQualifiedDeviceRef>,

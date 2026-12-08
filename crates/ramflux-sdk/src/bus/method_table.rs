@@ -68,7 +68,8 @@ methods! {
     LocalMutation(Always) => Actor: ["call.settings.set"];
     LocalMutation(Always) => Supervisor: ["call.transport.video_submit", "call.transport.video_take"];
     LocalRead(Always) => Supervisor: ["call.transport.video_status"];
-    LocalMutation(Always) => Actor: ["call.transport.push_pcm", "call.transport.push_frame", "call.transport.take_pcm", "call.transport.close"];
+    LocalMutation(Always) => Supervisor: ["call.transport.push_pcm", "call.transport.push_frame", "call.transport.take_pcm"];
+    LocalMutation(Always) => Actor: ["call.transport.close"];
     NeedsNetwork(RelaySelected) => Actor: ["object.put", "object.put.finish", "object.delete"];
     NeedsNetwork(AuthorityFromNode) => Actor: ["attachment.enable"];
     LocalFirst(Always) => Actor: ["object.get", "object.get.begin", "username.mutate", "profile.update", "account.reach.set"];
