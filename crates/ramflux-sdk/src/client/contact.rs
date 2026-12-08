@@ -98,8 +98,18 @@ impl RamfluxClient {
         principal_commitment: &str,
         source: &str,
     ) -> Result<SdkDeviceManifestResponse, SdkError> {
-        let manifest = self.peer_device_manifest(gateway, principal_commitment).await?;
-        self.accept_fetched_device_manifest(manifest, principal_commitment, source)
+        let origin = self.pinned_manifest_origin(principal_commitment)?;
+        let fetched = crate::client::foreign_manifest::fetch_sender_manifest(
+            gateway,
+            origin.clone(),
+            principal_commitment,
+        )
+        .await?;
+        let manifest =
+            self.accept_fetched_device_manifest(fetched, principal_commitment, source)?;
+        // A fresh verified fetch also renews the manifest the send path may reuse.
+        self.keep_verified_manifest(principal_commitment, origin, &manifest);
+        Ok(manifest)
     }
 
     pub(crate) fn accept_fetched_device_manifest(
@@ -256,8 +266,13 @@ impl RamfluxClient {
         device_id: &str,
         source: &str,
     ) -> Result<SdkDeviceManifestEntry, SdkError> {
-        let manifest =
-            self.cache_verified_device_manifest(gateway, principal_commitment, source).await?;
+        let (mut manifest, reused) =
+            self.device_manifest_for_send(gateway, principal_commitment, source).await?;
+        // A device added since a kept manifest was verified is looked up once more, fresh.
+        if reused && !manifest.devices.iter().any(|device| device.device_id == device_id) {
+            manifest =
+                self.cache_verified_device_manifest(gateway, principal_commitment, source).await?;
+        }
         manifest.devices.into_iter().find(|device| device.device_id == device_id).ok_or_else(|| {
             SdkError::LocalBus(format!(
                 "recipient device {device_id} is not in verified manifest for {principal_commitment}"

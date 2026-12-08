@@ -494,8 +494,9 @@ impl Scope {
         })
     }
 
-    /// Refreshes every manifest, then plans from the verified cache. The two reads are one
-    /// step so a plan is never made from an older roster than the one just fetched.
+    /// Reads every manifest through the send reuse window (a fresh fetch once none is
+    /// reusable), then plans from the verified cache. The two reads are one step so a plan is
+    /// never made from an older roster than the one just verified.
     async fn plan(
         &self,
         account: &mut LocalBusAccountState,
@@ -506,7 +507,7 @@ impl Scope {
         for root in &self.roots {
             if let Err(error) = account
                 .client
-                .cache_verified_device_manifest(engine.config(), root, "attachment_roster")
+                .send_device_manifest(engine.config(), root, "attachment_roster")
                 .await
             {
                 failure = Some(error);

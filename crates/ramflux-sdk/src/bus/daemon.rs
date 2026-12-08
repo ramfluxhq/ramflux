@@ -166,6 +166,13 @@ async fn dispatch_routed_request(
     if request.kind != LocalBusFrameKind::Request {
         return Err(SdkError::LocalBus("expected request frame".to_owned()));
     }
+    // A contact or device change ends the reuse of every verified manifest of the account.
+    if crate::client::manifest_reuse::changes_contacts_or_devices(&request.method)
+        && let Ok(account_id) = request_account_id(request)
+        && let Ok(account) = local_bus_account(state, account_id)
+    {
+        account.client.forget_device_manifests("contact_or_device_change");
+    }
     match request.method.as_str() {
         "subscription.open" => open_subscription(request, state, connection),
         #[cfg(all(

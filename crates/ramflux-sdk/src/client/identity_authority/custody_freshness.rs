@@ -100,10 +100,13 @@ impl RamfluxClient {
     }
 
     pub(crate) fn invalidate_changed_custody_head(&self, root: &str, hash: &str) {
-        let mut cache = self.native_head_freshness.borrow_mut();
-        if cache.heads.get(root).is_some_and(|(old, _)| old != hash) {
-            cache.heads.remove(root);
+        {
+            let mut cache = self.native_head_freshness.borrow_mut();
+            if cache.heads.get(root).is_some_and(|(old, _)| old != hash) {
+                cache.heads.remove(root);
+            }
         }
+        self.forget_device_manifest_on_head(root, hash);
     }
     pub(crate) fn require_fresh_custody_head(
         &self,

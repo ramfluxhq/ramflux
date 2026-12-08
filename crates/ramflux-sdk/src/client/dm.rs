@@ -16,6 +16,18 @@ pub(crate) struct LegacyReceive<'a> {
     pub relay_service_key_base64: Option<String>,
 }
 
+/// One DM copy sealed for its recipient device and not yet submitted.
+pub(crate) struct SealedDirect {
+    pub(crate) message: GatewayDirectMessage,
+    pub(crate) envelope: ramflux_protocol::Envelope,
+}
+
+/// A DM copy sealed for a sibling device of the sender, with the node it is submitted to.
+pub(crate) struct SiblingCopy {
+    pub(crate) envelope: ramflux_protocol::Envelope,
+    pub(crate) target: Option<String>,
+}
+
 impl RamfluxClient {
     pub fn append_gateway_delivery(&self, entry: &GatewayInboxEntry) -> Result<(), SdkError> {
         crate::client::routed::validate_routed_ciphertext(entry)?;
@@ -177,31 +189,21 @@ impl RamfluxClient {
     pub(crate) async fn send_generated_content_via_gateway(
         &self,
         engine: &mut impl GatewaySessionAccess,
-        mut message: GatewayDirectMessage,
+        message: GatewayDirectMessage,
         content: &ramflux_protocol::message::Content,
     ) -> Result<(String, GatewayInboxEntry), SdkError> {
-        message.ttl = self.content_ttl()?;
-        self.resolve_message_recipient(engine.config(), &mut message).await?;
-        let prepared = self.prepare_authored_content(&mut message, content)?;
-        let id = message.message_id.clone();
-        let entry = self
-            .send_plaintext_direct_message_via_gateway_inner(
-                engine,
-                message,
-                &prepared.wire,
-                crate::client::routed::Route::direct(),
-                None,
-            )
-            .await?;
+        let (id, sealed) = self.seal_generated_content(engine, message, content).await?;
+        let entry = self.submit_sealed_direct(engine, sealed, None).await?;
         Ok((id, entry))
     }
 
-    /// Hand the identical sealed DM bytes to another member device of the DM group.
-    pub(crate) async fn send_prepared_to_group_sibling(
+    /// Seal the identical DM bytes for another member device of the DM group and name the node
+    /// the copy goes to. Nothing is submitted: the caller hands the copy over after its send.
+    pub(crate) fn seal_for_group_sibling(
         &self,
-        engine: &mut impl GatewaySessionAccess,
+        engine: &impl GatewaySessionAccess,
         mut message: GatewayDirectMessage,
-    ) -> Result<GatewayInboxEntry, SdkError> {
+    ) -> Result<SiblingCopy, SdkError> {
         self.require_native_pair_device_not_revoked()?;
         let prepared = self.prepared_for_group_sibling(&mut message)?;
         let mut sealed = self.account_db()?.write_transaction(|| {
@@ -216,14 +218,11 @@ impl RamfluxClient {
             sealed,
             None,
         )?;
-        crate::client::recipient_home::submit_addressed(
-            self,
-            engine,
-            envelope,
-            message.recipient_principal_commitment.as_deref(),
-            None,
-        )
-        .await
+        let target = match message.recipient_principal_commitment.as_deref() {
+            Some(commitment) => crate::client::recipient_home::foreign_target(self, commitment)?,
+            None => None,
+        };
+        Ok(SiblingCopy { envelope, target })
     }
 
     pub(crate) async fn seal_open_text_via_gateway(
@@ -268,11 +267,43 @@ impl RamfluxClient {
     async fn send_plaintext_direct_message_via_gateway_inner(
         &self,
         engine: &mut impl GatewaySessionAccess,
-        mut message: GatewayDirectMessage,
+        message: GatewayDirectMessage,
         plaintext: &[u8],
         route: crate::client::routed::Route,
         send_cost: Option<crate::send_cost_job::OpenCostJob>,
     ) -> Result<GatewayInboxEntry, SdkError> {
+        let sealed = self.seal_plaintext_direct(engine, message, plaintext, route).await?;
+        let solved = match &send_cost {
+            Some(job) => Some(crate::send_cost_job::solve(&sealed.envelope, job).await?),
+            None => None,
+        };
+        self.submit_sealed_direct(engine, sealed, solved).await
+    }
+
+    /// Seals one generated DM copy for its recipient device and returns its message id with it;
+    /// nothing is submitted.
+    pub(crate) async fn seal_generated_content(
+        &self,
+        engine: &mut impl GatewaySessionAccess,
+        mut message: GatewayDirectMessage,
+        content: &ramflux_protocol::message::Content,
+    ) -> Result<(String, SealedDirect), SdkError> {
+        message.ttl = self.content_ttl()?;
+        self.resolve_message_recipient(engine.config(), &mut message).await?;
+        let prepared = self.prepare_authored_content(&mut message, content)?;
+        let id = message.message_id.clone();
+        let route = crate::client::routed::Route::direct();
+        let sealed = self.seal_plaintext_direct(engine, message, &prepared.wire, route).await?;
+        Ok((id, sealed))
+    }
+
+    async fn seal_plaintext_direct(
+        &self,
+        engine: &mut impl GatewaySessionAccess,
+        mut message: GatewayDirectMessage,
+        plaintext: &[u8],
+        route: crate::client::routed::Route,
+    ) -> Result<SealedDirect, SdkError> {
         use prost::Message as _;
         use ramflux_protocol::message as g;
         self.require_native_pair_device_not_revoked()?;
@@ -299,17 +330,24 @@ impl RamfluxClient {
         }
         #[cfg(feature = "itest-rfd-fault")]
         crate::itest_rfd_fault::barrier(crate::itest_rfd_fault::Mode::DmSend).await?;
-        let solved = match &send_cost {
-            Some(job) => Some(crate::send_cost_job::solve(&envelope, job).await?),
-            None => None,
-        };
+        Ok(SealedDirect { message, envelope })
+    }
+
+    /// Submits one sealed DM copy and records its delivery outcome.
+    pub(crate) async fn submit_sealed_direct(
+        &self,
+        engine: &mut impl GatewaySessionAccess,
+        sealed: SealedDirect,
+        send_cost: Option<ramflux_protocol::send_cost::SendCost>,
+    ) -> Result<GatewayInboxEntry, SdkError> {
+        let SealedDirect { message, envelope } = sealed;
         crate::attachment_send::send_reconcile::delivery(self, &message, None)?;
         let submitted = crate::client::recipient_home::submit_addressed(
             self,
             engine,
             envelope,
             message.recipient_principal_commitment.as_deref(),
-            solved,
+            send_cost,
         )
         .await;
         crate::attachment_send::send_reconcile::delivery(

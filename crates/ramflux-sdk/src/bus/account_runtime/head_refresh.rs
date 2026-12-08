@@ -72,7 +72,8 @@ fn send_roots(
 }
 
 /// `since` set: a root is stale unless its authority was fetched at or after that instant
-/// (per-authorization fetch). `None` keeps the process-wide observation window.
+/// (per-authorization fetch) or a verified manifest of it is still reusable. `None` keeps the
+/// process-wide observation window.
 pub(crate) fn stale_roots_since(
     account: &LocalBusAccountState,
     request: &crate::LocalBusFrame,
@@ -87,7 +88,11 @@ pub(crate) fn stale_roots_since(
     for root in roots {
         if let Some(record) = account.client.current_custody_authority(&root, now)? {
             if let Some(since) = since {
-                if !account.client.native_head_freshness.borrow().observed_since(&root, since) {
+                // A manifest verified for this root within the reuse window also authorizes it;
+                // that window is the send revocation bound (`client::manifest_reuse`).
+                if !account.client.native_head_freshness.borrow().observed_since(&root, since)
+                    && !account.client.device_manifest_reusable(&root)
+                {
                     stale.insert(root);
                 }
                 continue;

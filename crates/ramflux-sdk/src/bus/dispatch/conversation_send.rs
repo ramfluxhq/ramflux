@@ -3,6 +3,7 @@
 
 //! Conversation intent resolves authenticated routes before using the ordinary SDK send paths.
 use crate::attachment_send::{send_journal, send_reconcile};
+use crate::bus::connection_manager::SessionClient;
 use crate::prelude::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -402,10 +403,8 @@ async fn direct_targets(
 ) -> Result<DirectTargets, SdkError> {
     let (peer, root) = peer_root(account, thread, principal)?;
     let engine = account.session_client().await?;
-    let manifest = account
-        .client
-        .cache_verified_device_manifest(engine.config(), &root, "conversation_peer")
-        .await;
+    let manifest =
+        account.client.send_device_manifest(engine.config(), &root, "conversation_peer").await;
     account.apply_session_metadata(engine);
     let manifest = manifest?;
     if manifest.principal_id != peer || manifest.devices.is_empty() || manifest.devices.len() > 64 {
@@ -438,7 +437,6 @@ async fn send_direct(
     // Use exactly the roster checked before authoring; a later publication cannot introduce
     // an unchecked target into this fan-out.
     let root = &send.targets.root;
-    let mut deliveries = Vec::new();
     let targets = send
         .targets
         .devices
@@ -446,6 +444,10 @@ async fn send_direct(
         .map(|device| (Some(root.clone()), device.device_id.clone()))
         .collect::<Vec<_>>();
     send_reconcile::plan(&account.client, &targets)?;
+    // Every copy is sealed first, one after another on this account; the sealed copies are then
+    // submitted together, so the peer devices do not wait for each other's round trip.
+    let mut deliveries = Vec::with_capacity(send.targets.devices.len());
+    let mut sealed = Vec::new();
     for device in &send.targets.devices {
         if send.targets.missing.contains(&device.device_id) {
             deliveries.push(json!({"target":device.device_id,"state":"pending","error_code":"NetworkingPending"}));
@@ -467,21 +469,95 @@ async fn send_direct(
             "content":send.content,
             "encrypted_body_base64":"","created_at":now_unix_timestamp(),
             "ttl":account.client.content_ttl()?}))?;
-        // `direct_targets` fetched and verified this device's manifest in this send; the submit
-        // gate checks against it instead of opening another gateway connection for it.
+        // `direct_targets` verified this device's manifest in this send; the submit gate checks
+        // against it instead of opening another gateway connection for it.
         let verified = super::message::VerifiedRecipient { principal_commitment: root, device };
-        let outcome =
-            Box::pin(super::message::submit_verified_conversation_message(account, body, verified))
-                .await;
-        deliveries.push(delivery(&device.device_id, outcome));
+        match seal_copy(account, body, verified).await {
+            Ok((id, copy, engine)) => {
+                sealed.push((deliveries.len(), device.device_id.clone(), id, copy, engine));
+                deliveries.push(Value::Null);
+            }
+            Err(error) => {
+                account.client.forget_device_manifest_on_refusal(root, &error);
+                deliveries.push(delivery(&device.device_id, Err(error)));
+            }
+        }
+    }
+    let (slots, copies): (Vec<_>, Vec<_>) = sealed
+        .into_iter()
+        .map(|(index, target, id, copy, engine)| ((index, target, id), (copy, engine)))
+        .unzip();
+    let client = &account.client;
+    let submits = copies
+        .into_iter()
+        .map(|(copy, mut engine)| async move {
+            let outcome = client.submit_sealed_direct(&mut engine, copy, None).await;
+            (outcome, engine)
+        })
+        .collect::<Vec<_>>();
+    let outcomes = join_in_order(submits).await;
+    for ((index, target, id), (outcome, engine)) in slots.into_iter().zip(outcomes) {
+        account.apply_session_metadata(engine);
+        if let Err(error) = &outcome {
+            account.client.forget_device_manifest_on_refusal(root, error);
+        }
+        if let Some(row) = deliveries.get_mut(index) {
+            *row = delivery(&target, outcome.map(|_| id));
+        }
     }
     hand_off_to_group_siblings(account, intent, send, root, &deliveries).await?;
     Ok(deliveries)
 }
 
+/// One peer copy sealed with the session it will be submitted on. A failed seal still hands its
+/// session metadata back to the account.
+async fn seal_copy(
+    account: &mut LocalBusAccountState,
+    body: LocalBusMessageSubmitRequest,
+    verified: super::message::VerifiedRecipient<'_>,
+) -> Result<(String, crate::client::dm::SealedDirect, SessionClient), SdkError> {
+    let mut engine = account.session_client().await?;
+    let sealed = Box::pin(super::message::seal_verified_conversation_message(
+        account,
+        &mut engine,
+        body,
+        verified,
+    ))
+    .await;
+    match sealed {
+        Ok((id, copy)) => Ok((id, copy, engine)),
+        Err(error) => {
+            account.apply_session_metadata(engine);
+            Err(error)
+        }
+    }
+}
+
+/// Drives every future to completion on this task and returns the outputs in input order.
+async fn join_in_order<F: std::future::Future>(futures: Vec<F>) -> Vec<F::Output> {
+    let mut futures = futures.into_iter().map(Box::pin).collect::<Vec<_>>();
+    let mut outputs = futures.iter().map(|_| None).collect::<Vec<Option<F::Output>>>();
+    std::future::poll_fn(|cx| {
+        let mut waiting = false;
+        for (future, output) in futures.iter_mut().zip(outputs.iter_mut()) {
+            if output.is_some() {
+                continue;
+            }
+            match future.as_mut().poll(cx) {
+                std::task::Poll::Ready(value) => *output = Some(value),
+                std::task::Poll::Pending => waiting = true,
+            }
+        }
+        if waiting { std::task::Poll::Pending } else { std::task::Poll::Ready(()) }
+    })
+    .await;
+    outputs.into_iter().flatten().collect()
+}
+
 /// The identical sealed DM bytes also go to the sender's other devices that are active members
 /// of this DM group. This is a transport act of the one authored operation: the delivery state
-/// stays decided by the peer targets, a failed sibling is only logged and retried with the send.
+/// stays decided by the peer targets. The copies are sealed here and handed over after the send
+/// returns; a failed sibling is only logged, as before.
 async fn hand_off_to_group_siblings(
     account: &mut LocalBusAccountState,
     intent: &Intent,
@@ -495,6 +571,7 @@ async fn hand_off_to_group_siblings(
     let own = account.client.own_account_anchor()?;
     let siblings =
         own_sibling_targets(account, send.sender, &intent.conversation_id, peer_root).await?;
+    let mut copies = Vec::with_capacity(siblings.len());
     for device in siblings {
         let envelope = ramflux_crypto::blake3_256_base64url(
             "ramflux.conversation.envelope.v1",
@@ -508,17 +585,32 @@ async fn hand_off_to_group_siblings(
             "encrypted_body_base64":"","created_at":now_unix_timestamp(),
             "ttl":account.client.content_ttl()?}))?;
         let message = body.into_gateway_message_with_body(Vec::new());
-        let mut engine = account.session_client().await?;
-        let result = account.client.send_prepared_to_group_sibling(&mut engine, message).await;
-        account.apply_session_metadata(engine);
-        match result {
-            Ok(_) => tracing::debug!(target = %device.device_id, "DM handed to group sibling"),
+        let engine = account.session_client().await?;
+        match account.client.seal_for_group_sibling(&engine, message) {
+            Ok(copy) => copies.push((device.device_id, copy, engine)),
             Err(error) => {
+                account.apply_session_metadata(engine);
                 tracing::warn!(%error, target = %device.device_id, "DM sibling handoff deferred");
             }
         }
     }
+    if !copies.is_empty() {
+        tokio::spawn(hand_over_sibling_copies(copies));
+    }
     Ok(())
+}
+
+/// Submits the sealed sibling copies after the send returned. A submit only reads the session;
+/// nothing of the account is written here.
+async fn hand_over_sibling_copies(
+    copies: Vec<(String, crate::client::dm::SiblingCopy, SessionClient)>,
+) {
+    for (target, copy, mut engine) in copies {
+        match engine.submit_envelope_with_cost(copy.envelope, None, copy.target).await {
+            Ok(_) => tracing::debug!(%target, "DM handed to group sibling"),
+            Err(error) => tracing::warn!(%error, %target, "DM sibling handoff deferred"),
+        }
+    }
 }
 
 /// The sender's other active devices that are non-revoked members of this DM's MLS group.
@@ -530,10 +622,8 @@ pub(super) async fn own_sibling_targets(
 ) -> Result<Vec<crate::prekey::SdkDeviceManifestEntry>, SdkError> {
     let own = account.client.own_account_anchor()?;
     let engine = account.session_client().await?;
-    let manifest = account
-        .client
-        .cache_verified_device_manifest(engine.config(), &own, "conversation_own")
-        .await;
+    let manifest =
+        account.client.send_device_manifest(engine.config(), &own, "conversation_own").await;
     account.apply_session_metadata(engine);
     let manifest = manifest?;
     let Some(members) = dm_group_members(&account.client, conversation, peer_root)? else {
@@ -570,14 +660,14 @@ fn dm_group_members(
     Ok(Some(runtime.mls().status(&state.group_id)?.members))
 }
 
-fn delivery(target: &str, result: Result<LocalBusDispatchResult, SdkError>) -> Value {
+fn delivery(target: &str, result: Result<String, SdkError>) -> Value {
     match result {
-        Ok(result) => {
-            json!({"target":target,"state":"submitted","message_id":result.response_body.get("message_id")})
+        Ok(message_id) => {
+            json!({"target":target,"state":"submitted","message_id":message_id})
         }
         Err(error) => {
             let code = super::super::io::local_bus_error_code(&error);
-            // Same level as the sibling handoff failure above: the row only keeps the code.
+            // Same level as the sibling handoff failure: the row only keeps the code.
             tracing::warn!(%error, error_code = %code, step = "direct_device_submit", "direct delivery failed");
             json!({"target":target,"state":"failed", "error_code":code})
         }
