@@ -162,7 +162,7 @@ impl<K: MlsKv> Gate<'_, '_, K> {
         };
         if let MemberIdentity::Device(device) = &mut identity {
             let hash = key_package.hash_ref(self.provider.crypto()).map_err(MlsError::mls)?;
-            device.kp_hash = hash.as_slice().try_into().ok();
+            device.kp_hash = Some(hash.as_slice().to_vec());
         }
         Ok(identity)
     }

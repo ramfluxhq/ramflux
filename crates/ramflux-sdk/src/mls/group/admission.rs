@@ -181,7 +181,10 @@ pub(super) fn install(store: &Store, group: &GroupRow, value: &Value) -> Result<
             && entry.nonce == [0; 16];
         if !owner_seed {
             super::ban_policy::admit(store, group, &opened)?;
-            if entry.package_ref.len() != 32 || entry.nonce == [0; 16] {
+            // A KeyPackageRef is one hash of the group suite (48 bytes for SHA-384).
+            if entry.package_ref.len() != ramflux_mls::DEFAULT_SUITE.hash_length()
+                || entry.nonce == [0; 16]
+            {
                 return Err(host::fail("policy_rejected", "admission package/nonce binding"));
             }
         }

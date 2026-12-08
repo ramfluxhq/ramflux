@@ -107,8 +107,9 @@ pub struct VerifiedMember {
     pub leaf_sig_pk: [u8; 32],
     /// `principal_kind` of the device chain's master certificate (the AI marker).
     pub principal_kind: ramflux_protocol::PrincipalKind,
-    /// Hash of the `KeyPackage` the leaf entered through (set by the gate for added members).
-    pub kp_hash: Option<[u8; 32]>,
+    /// `KeyPackageRef` the leaf entered through (set by the gate for added members); one hash of
+    /// the group suite.
+    pub kp_hash: Option<Vec<u8>>,
     /// Leaf index in the group (set by the gate for members already in the tree).
     pub leaf_index: Option<u32>,
 }
