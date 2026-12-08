@@ -578,7 +578,7 @@ impl EstablishedSas {
             super::full_resume::ConfirmedSas {
                 role: self.role,
                 th: self.transcript_hash,
-                transfer_psk: Zeroizing::new(Box::new(self.secrets.transfer_psk)),
+                transfer_psk: Box::new(Zeroizing::new(self.secrets.transfer_psk)),
             },
             context,
             grant,

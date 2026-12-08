@@ -25,7 +25,7 @@ use zeroize::Zeroizing;
 mod record;
 pub use record::FullResumeRecord;
 /// The 32-byte hybrid transfer PSK, boxed so holders stay small; wiped on drop.
-pub type TransferPsk = Zeroizing<Box<[u8; 32]>>;
+pub type TransferPsk = Box<Zeroizing<[u8; 32]>>;
 
 type Result<T> = std::result::Result<T, CryptoError>;
 /// Created from both-human-confirmed SAS by its owner; saved only in the local encrypted stage.
@@ -56,7 +56,7 @@ impl FullResumeTrust {
         start: &StartFull,
     ) -> Result<Self> {
         let ConfirmedSas { role, th, transfer_psk } = confirmed;
-        super::hpke::require_transfer_psk(&transfer_psk)?;
+        super::hpke::require_transfer_psk(&**transfer_psk)?;
         context.validate()?;
         start.validate()?;
         grant.validate()?;
@@ -330,7 +330,7 @@ impl VerifiedFullResume {
         setup_full_sender(
             self.own.take().ok_or(CryptoError::Pairing("WrongContext"))?,
             &self.peer,
-            FullHpkeScope { th: &self.th, binding, psk: &self.transfer_psk },
+            FullHpkeScope { th: &self.th, binding, psk: &**self.transfer_psk },
         )
     }
     /// # Errors
@@ -350,7 +350,7 @@ impl VerifiedFullResume {
             &self.peer,
             enc,
             confirmation,
-            FullHpkeScope { th: &self.th, binding, psk: &self.transfer_psk },
+            FullHpkeScope { th: &self.th, binding, psk: &**self.transfer_psk },
         )
     }
     /// Open a polled control using only locally frozen operands for info/AAD.

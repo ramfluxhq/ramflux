@@ -216,7 +216,7 @@ impl FullTransferStage<'_> {
                         row.get::<_,[u8;32]>(2)?, Zeroizing::new(row.get::<_,Vec<u8>>(3)?),
                         Zeroizing::new(row.get::<_,Vec<u8>>(4)?), row.get::<_,String>(5)?,
                         row.get::<_,String>(6)?, row.get::<_,String>(7)?,
-                        Zeroizing::new(Box::new(row.get::<_,[u8;32]>(8)?))))
+                        Box::new(Zeroizing::new(row.get::<_,[u8;32]>(8)?))))
                 }))?;
         let record = FullResumeRecord {
             role: match role { 0 => PairingRole::Initiator, 1 => PairingRole::Responder, _ => return Err(context()) },

@@ -62,7 +62,7 @@ impl FullResumeTrust {
         now: u64,
     ) -> Result<Self> {
         // A wiped (terminal) or absent PSK never restores data trust: no classical fallback.
-        super::super::hpke::require_transfer_psk(&record.transfer_psk)
+        super::super::hpke::require_transfer_psk(&**record.transfer_psk)
             .map_err(|_| CryptoError::Pairing("WrongContext"))?;
         let context = TranscriptV3::from_wire_bytes(&record.transcript)?;
         let preimage = Zeroizing::new(
