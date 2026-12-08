@@ -16,9 +16,9 @@ repository = "https://github.com/ramflux/ramflux-mls"
 # which conflicts with our rusqlite on `links = "sqlite3"`. `crypto-debug`,
 # `content-debug`, `test-utils`, `unchecked-conversions`, `fork-resolution`, `async` and every other
 # draft feature stay forbidden.
-openmls = { git = "https://github.com/ramfluxhq/openmls", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", default-features = false }
-openmls_traits = { git = "https://github.com/ramfluxhq/openmls", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", features = ["draft-ietf-mls-pq-ciphersuites"] }
-openmls_rust_crypto = { git = "https://github.com/ramfluxhq/openmls", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", default-features = false, features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls = { version = "=0.10.0-rc.1", git = "https://github.com/ramfluxhq/openmls", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", default-features = false }
+openmls_traits = { version = "=0.7.0-rc.1", git = "https://github.com/ramfluxhq/openmls", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_rust_crypto = { version = "=0.7.0-rc.1", git = "https://github.com/ramfluxhq/openmls", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", default-features = false, features = ["draft-ietf-mls-pq-ciphersuites"] }
 tls_codec = { version = "0.5", features = ["mls"] }
 ramflux-crypto = { workspace = true }
 ramflux-protocol = { workspace = true }

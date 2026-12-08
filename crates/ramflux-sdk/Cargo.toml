@@ -72,7 +72,7 @@ ramflux-storage = { workspace = true }
 ramflux-mls = { workspace = true }
 # The group engine calls `OpenMlsCrypto::hpke_seal` (the MLS KAT shape). The trait is not
 # re-exported by ramflux-mls. Same pin as that crate; no second HPKE implementation.
-openmls_traits = { git = "https://github.com/ramfluxhq/openmls", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_traits = { version = "=0.7.0-rc.1", git = "https://github.com/ramfluxhq/openmls", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", features = ["draft-ietf-mls-pq-ciphersuites"] }
 # path dep for local dev; switch to git tag dep when GitHub repos exist
 ramflux-transport = { workspace = true }
 # path dep for local dev; switch to git tag dep when GitHub repos exist
