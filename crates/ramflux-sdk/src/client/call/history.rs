@@ -351,12 +351,25 @@ fn summary_sequence(call_id: &str) -> Result<u64, SdkError> {
     Ok(u64::from_be_bytes(prefix) | (1_u64 << 63))
 }
 
+/// Order clock of a call summary, the same on every device of the call.
+///
+/// The invite time is the call row's `created_at` on the caller and every callee device, in
+/// whole seconds. The clock is the last instant of that second, encoded like any generated
+/// clock, so the summary orders after every message of an earlier or the same second and
+/// before every message of a later second. That is the order the conversation projection
+/// counts unread rows by.
+fn shared_hlc(created_at: i64) -> Result<u64, SdkError> {
+    let physical = u64::try_from(created_at)
+        .ok()
+        .and_then(|seconds| seconds.checked_mul(1000))
+        .and_then(|millis| millis.checked_add(999))
+        .ok_or_else(|| refused("call start time"))?;
+    crate::client::generated_identity::tick(physical, u64::from(u16::MAX))
+}
+
 /// One id for every device of this call. Epoch 1 is the shared reconstruction, not a signed author epoch.
-fn shared_identity(
-    conversation: &str,
-    call_id: &str,
-    parties: &Parties,
-) -> Result<g::EventIdentity, SdkError> {
+fn shared_identity(row: &CallRow, parties: &Parties) -> Result<g::EventIdentity, SdkError> {
+    let (conversation, call_id) = (row.conversation_id.as_str(), row.call_id.as_str());
     if parties.caller_account_anchor.is_empty() || parties.caller_device_id.is_empty() {
         return Err(refused("caller identity"));
     }
@@ -373,7 +386,7 @@ fn shared_identity(
         conversation_id: conversation.to_owned(),
         author: Some(author),
         device_sequence,
-        hlc: 0,
+        hlc: shared_hlc(row.created_at)?,
     })
 }
 
@@ -432,7 +445,7 @@ fn write_summary(
     let parties = load_parties(client, row)?;
     let identity = match load_identity(client, &row.call_id)? {
         Some(identity) => identity,
-        None => match shared_identity(&row.conversation_id, &row.call_id, &parties) {
+        None => match shared_identity(row, &parties) {
             Ok(identity) => identity,
             Err(error) => {
                 tracing::debug!(%error, "call summary uses a local identity");
