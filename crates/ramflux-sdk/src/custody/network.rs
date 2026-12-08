@@ -346,23 +346,23 @@ impl<S: ramflux_transport::GatewaySessionTransport + Send> CustodyConnection<S> 
         let node_public_key = config.node_public_key.clone();
         let admission_config = config.clone();
         let authority = Box::pin(budget.attempt(async move {
-                tokio::task::spawn_blocking(move || {
-                    let mut account = super::load_account(&root, &account_id, now()?)?;
-                    super::pairing::admission::require_network_admission(
-                        &admission_config,
-                        &account,
-                        vault.as_ref(),
-                        now()?,
-                    )?;
-                    account.bind_capacity_node(&root, &node_id, &node_public_key, now()?)?;
-                    let (device, credentials) =
-                        account.credentials(vault.as_ref(), &device_id, now()?)?;
-                    let publishing =
-                        super::agent_creation::load_publishing(&root, &account)?.map(Arc::new);
-                    Ok::<_, SdkError>(LocalAuthority { account, device, credentials, publishing })
-                })
-                .await
-                .map_err(|_| invalid())?
+            tokio::task::spawn_blocking(move || {
+                let mut account = super::load_account(&root, &account_id, now()?)?;
+                super::pairing::admission::require_network_admission(
+                    &admission_config,
+                    &account,
+                    vault.as_ref(),
+                    now()?,
+                )?;
+                account.bind_capacity_node(&root, &node_id, &node_public_key, now()?)?;
+                let (device, credentials) =
+                    account.credentials(vault.as_ref(), &device_id, now()?)?;
+                let publishing =
+                    super::agent_creation::load_publishing(&root, &account)?.map(Arc::new);
+                Ok::<_, SdkError>(LocalAuthority { account, device, credentials, publishing })
+            })
+            .await
+            .map_err(|_| invalid())?
         }))
         .await?;
         // A pending account retains the server's reset across daemon restarts.
