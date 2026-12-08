@@ -19,7 +19,8 @@ struct Counter {
 fn refused(reason: &str) -> SdkError {
     SdkError::LocalBus(format!("message identity: {reason}"))
 }
-fn tick(physical: u64, logical: u64) -> Result<u64, SdkError> {
+/// Pack a physical millisecond clock and a logical counter into one generated clock value.
+pub(crate) fn tick(physical: u64, logical: u64) -> Result<u64, SdkError> {
     let (physical, logical) = if logical > u64::from(u16::MAX) {
         (physical.checked_add(1).ok_or_else(|| refused("clock exhausted"))?, 0)
     } else {
