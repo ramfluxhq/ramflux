@@ -178,7 +178,7 @@ pub(super) fn accept(
     }
     require_ready(store, &group.group_id)?;
     super::ban::remember_undo(store, group, entry, before)?;
-    super::ban::clear_prepared_blob(store, &group.group_id)?;
+    super::commit_blob::clear(store, &group.group_id)?;
     clear_candidate(store, &group.group_id)?;
     let proof = Proof::capture(store, group, entry, before)?;
     let verified = proof.verify(store, group)?;

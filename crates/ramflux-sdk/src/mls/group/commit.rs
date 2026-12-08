@@ -404,7 +404,7 @@ pub(crate) async fn submit(
             let pending = parts.store.staging();
             pending.clear_outbox(&group.group_id)?;
             if is_ban {
-                super::ban::clear_prepared_blob(&pending, &group.group_id)?;
+                super::commit_blob::clear(&pending, &group.group_id)?;
                 let staged = parts.mls.discard_own(&group.group_id)?;
                 pending.commit_staged(parts.mls, &group.group_id, staged)?;
             } else {

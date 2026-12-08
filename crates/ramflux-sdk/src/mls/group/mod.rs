@@ -17,6 +17,7 @@ mod ban_evidence;
 mod ban_policy;
 mod closure;
 mod commit;
+mod commit_blob;
 mod departure;
 mod device;
 mod device_exchange;

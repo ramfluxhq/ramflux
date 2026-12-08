@@ -327,12 +327,13 @@ async fn remove_leaf_attempt(
     if output.epoch != group.epoch {
         return Err(fail("internal", "commit epoch"));
     }
+    let payload = super::commit_blob::spill(&pending, &mut header, &output.message)?;
     header.auth = if group.admin {
-        EnvAuth::AdminSig(sign_envelope(&group.owner_seed, &header, &output.message))
+        EnvAuth::AdminSig(sign_envelope(&group.owner_seed, &header, &payload))
     } else {
         let secrets =
             super::tokens::consume_reserved(&pending, group, TokenBucket::Commit, 4, now_ms)?;
-        let hash = header.bind_hash(&output.message);
+        let hash = header.bind_hash(&payload);
         let tokens: Vec<_> = secrets.iter().map(|secret| secret.bind(&hash)).collect();
         EnvAuth::CommitTokens(
             tokens.try_into().map_err(|_| fail("internal", "four removal tokens"))?,
@@ -341,9 +342,11 @@ async fn remove_leaf_attempt(
     if let Err(error) = header.check() {
         return Err(fail("internal", error.to_string()));
     }
-    let bytes = Envelope { header, payload: output.message.clone() }.encode();
+    let spilled = header.clone();
+    let bytes = Envelope { header, payload }.encode();
     commit::remember_outbox(&pending, group, bytes.clone(), "commit", now_ms)?;
     pending.commit_staged(parts.mls, &group.group_id, staged)?;
+    super::commit_blob::ensure_upload(parts, group, &spilled, now_ms).await?;
     let receipt = match commit::submit(parts, group, &bytes, "commit", now_ms).await {
         Ok(receipt) => receipt,
         Err(error) => {

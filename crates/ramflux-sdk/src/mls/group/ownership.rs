@@ -534,6 +534,10 @@ impl GroupEngine<'_> {
             .ok_or_else(|| {
                 host::fail("operation_pending", "deadline elapsed; reconcile the same operation")
             })?;
+        let spilled = Envelope::decode(&operation.envelope)
+            .map_err(|e| host::fail("internal", e.to_string()))?
+            .header;
+        super::commit_blob::ensure_upload(parts, group, &spilled, now_ms).await?;
         let response = tokio::time::timeout(
             std::time::Duration::from_millis(remaining),
             session::ident_call(
@@ -724,12 +728,13 @@ fn prepare_transfer(
         &group.owner_seed,
     )
     .map_err(|e| host::fail("not_owner", e.to_string()))?;
-    let header =
+    let mut header =
         header(group, EnvKind::Commit, operation.nonce, Lifecycle::Transfer(Box::new(transfer)));
     super::roster::prepare(parts.store, &header)?;
     let aad = header.aad_bytes();
     let staged = parts.mls.update_with(&group.group_id, CommitMeta { aad: &aad })?;
-    operation.envelope = signed(header, group, staged.output().message.clone())?;
+    let payload = super::commit_blob::spill(&pending, &mut header, &staged.output().message)?;
+    operation.envelope = signed(header, group, payload)?;
     operation.result_template = json!({"state":"committed","owner":owner_json(target)?,"previous_owner":owner_json(&owner)?});
     save(&pending, key, operation)?;
     pending.write(IN_FLIGHT, &group.group_id, key)?;

@@ -937,13 +937,8 @@ async fn resubmit(
         return Ok(());
     }
     let bucket = if out.kind == "commit" || out.kind == "state" { "commit" } else { "post" };
-    if envelope
-        .header
-        .removed
-        .iter()
-        .any(|row| row.ground == ramflux_crypto::large_group::RemoveGround::Ban)
-    {
-        super::ban::ensure_upload(parts, group, &envelope.header, now_ms).await?;
+    if envelope.header.kind == ramflux_crypto::large_group::EnvKind::Commit {
+        super::commit_blob::ensure_upload(parts, group, &envelope.header, now_ms).await?;
     }
     // `maintain` only reaches here with the host head equal to our applied state, so a queued
     // commit that fails the gate is not in the log and can be discarded.

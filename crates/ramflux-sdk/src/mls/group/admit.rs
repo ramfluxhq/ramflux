@@ -250,6 +250,10 @@ pub(super) async fn resume(
     upload_message(parts, group, &mut work, true, now).await?;
     let message =
         work.commit.as_ref().ok_or_else(|| host::fail("internal", "batch Commit missing"))?;
+    let header = Envelope::decode(&message.envelope)
+        .map_err(|error| host::fail("internal", error.to_string()))?
+        .header;
+    super::commit_blob::ensure_upload(parts, group, &header, now).await?;
     match commit::submit(parts, group, &message.envelope, "commit", now).await {
         Ok(_) => {
             // Handles both acknowledgement-before-crash and replay-before-retry using one path.
@@ -478,20 +482,21 @@ async fn prepare_commit(
     header.welcome_ref = Some(*blake3::hash(&output.welcome).as_bytes());
     header.check().map_err(|error| host::fail("internal", error.to_string()))?;
     let store = parts.store.staging();
+    let payload = super::commit_blob::spill(&store, &mut header, &output.commit)?;
     header.auth = if group.admin {
         EnvAuth::AdminSig(ramflux_crypto::large_group::sign_envelope(
             &group.owner_seed,
             &header,
-            &output.commit,
+            &payload,
         ))
     } else {
-        let hash = header.bind_hash(&output.commit);
+        let hash = header.bind_hash(&payload);
         let [a, b, c, d] =
             commit::four(tokens::consume_reserved(&store, group, TokenBucket::Commit, 4, now)?)?;
         EnvAuth::CommitTokens([a.bind(&hash), b.bind(&hash), c.bind(&hash), d.bind(&hash)])
     };
     header.check().map_err(|error| host::fail("internal", error.to_string()))?;
-    let envelope = Envelope { header, payload: output.commit.clone() }.encode();
+    let envelope = Envelope { header, payload }.encode();
     let mut prepared = work.clone();
     prepared.commit = Some(Message {
         envelope: envelope.clone(),
