@@ -403,10 +403,28 @@ async fn direct_targets(
 ) -> Result<DirectTargets, SdkError> {
     let (peer, root) = peer_root(account, thread, principal)?;
     let engine = account.session_client().await?;
-    let manifest =
-        account.client.send_device_manifest(engine.config(), &root, "conversation_peer").await;
+    let mut fetched =
+        account.client.device_manifest_for_send(engine.config(), &root, "conversation_peer").await;
+    // A kept manifest that names a device the DM group does not hold (a revoked device the group
+    // already removed, or one added since) is checked once more against a fresh fetch.
+    let stale = match &fetched {
+        Ok((manifest, true)) => match dm_group_members(&account.client, conversation, &root) {
+            Ok(members) => {
+                !missing_devices(manifest, &members.unwrap_or_default(), &root).is_empty()
+            }
+            Err(_) => true,
+        },
+        _ => false,
+    };
+    if stale {
+        fetched = account
+            .client
+            .cache_verified_device_manifest(engine.config(), &root, "conversation_peer")
+            .await
+            .map(|manifest| (manifest, false));
+    }
     account.apply_session_metadata(engine);
-    let manifest = manifest?;
+    let (manifest, _) = fetched?;
     if manifest.principal_id != peer || manifest.devices.is_empty() || manifest.devices.len() > 64 {
         return Err(invalid(
             "direct peer manifest mismatch or capacity exceeded",
@@ -414,19 +432,28 @@ async fn direct_targets(
         ));
     }
     let members = dm_group_members(&account.client, conversation, &root)?.unwrap_or_default();
-    let missing = manifest
+    let missing = missing_devices(&manifest, &members, &root);
+    Ok(DirectTargets { root, devices: manifest.devices, missing })
+}
+
+/// Manifest devices that are not active members of the DM group.
+fn missing_devices(
+    manifest: &crate::prekey::SdkDeviceManifestResponse,
+    members: &[ramflux_mls::MemberSummary],
+    root: &str,
+) -> std::collections::BTreeSet<String> {
+    manifest
         .devices
         .iter()
         .filter(|device| {
             !members.iter().any(|member| {
                 !member.revoked
-                    && member.root_commitment.as_deref() == Some(root.as_str())
+                    && member.root_commitment.as_deref() == Some(root)
                     && member.device_id.as_deref() == Some(device.device_id.as_str())
             })
         })
         .map(|device| device.device_id.clone())
-        .collect();
-    Ok(DirectTargets { root, devices: manifest.devices, missing })
+        .collect()
 }
 
 async fn send_direct(
