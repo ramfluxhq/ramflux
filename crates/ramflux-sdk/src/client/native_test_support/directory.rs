@@ -31,7 +31,7 @@ impl Directory {
             manifests.len() <= MAX_PUBLICATIONS,
             "native directory fixture exceeds its publication budget"
         );
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let root = tempfile::tempdir()?;
         let cert = rcgen::generate_simple_self_signed(vec!["native-directory.example".into()])?;
         std::fs::write(root.path().join("ca.pem"), cert.cert.pem())?;

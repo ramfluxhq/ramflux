@@ -13,14 +13,17 @@ use rustls::{
 use std::fs::File;
 use std::io::{BufReader, Cursor};
 use std::path::Path;
-use std::sync::{Arc, Once};
+use std::sync::Arc;
 
+use crate::tls_provider::{
+    ensure_tls_crypto_provider_installed, tls_client_config_builder, tls_crypto_provider,
+    tls_server_config_builder, tls13_client_config_builder, tls13_server_config_builder,
+};
 use crate::{MeshTlsConfig, TransportError};
 
 pub(crate) type MeshRootPemProvider =
     Arc<dyn Fn() -> Result<Vec<String>, TransportError> + Send + Sync>;
 
-static RUSTLS_PROVIDER: Once = Once::new();
 const MESH_QUIC_MAX_CONCURRENT_BIDI_STREAMS_ENV: &str =
     "RAMFLUX_MESH_QUIC_MAX_CONCURRENT_BIDI_STREAMS";
 const MESH_QUIC_MAX_CONCURRENT_BIDI_STREAMS_DEFAULT: u32 = 4096;
@@ -40,7 +43,7 @@ const QUIC_SEND_WINDOW_DEFAULT: u64 = 16 * 1024 * 1024;
 /// # Errors
 /// Returns an error when the mesh CA, certificate, or private key cannot be loaded or validated.
 pub fn mesh_server_config(tls: &MeshTlsConfig) -> Result<ServerConfig, TransportError> {
-    ensure_ring_crypto_provider_installed();
+    ensure_tls_crypto_provider_installed();
     let root_store = mesh_root_store(&tls.ca_cert)?;
     mesh_server_config_from_root_store(tls, root_store)
 }
@@ -49,7 +52,7 @@ pub(crate) fn mesh_server_config_with_pem_roots(
     tls: &MeshTlsConfig,
     root_pems: &[String],
 ) -> Result<ServerConfig, TransportError> {
-    ensure_ring_crypto_provider_installed();
+    ensure_tls_crypto_provider_installed();
     let mut root_store = mesh_root_store(&tls.ca_cert)?;
     add_pem_roots(&mut root_store, root_pems)?;
     mesh_server_config_from_root_store(tls, root_store)
@@ -59,7 +62,7 @@ pub(crate) fn mesh_server_config_with_dynamic_pem_roots(
     tls: &MeshTlsConfig,
     root_pems_provider: MeshRootPemProvider,
 ) -> Result<ServerConfig, TransportError> {
-    ensure_ring_crypto_provider_installed();
+    ensure_tls_crypto_provider_installed();
     mesh_server_config_with_optional_client_auth(tls, root_pems_provider, false)
 }
 
@@ -68,11 +71,11 @@ pub(crate) fn mesh_server_config_with_optional_client_auth(
     root_pems_provider: MeshRootPemProvider,
     optional: bool,
 ) -> Result<ServerConfig, TransportError> {
-    ensure_ring_crypto_provider_installed();
+    ensure_tls_crypto_provider_installed();
     let mut verifier = DynamicMeshClientVerifier::new(tls.ca_cert.clone(), root_pems_provider)?;
     verifier.optional = optional;
     let verifier = Arc::new(verifier);
-    ServerConfig::builder()
+    tls_server_config_builder()?
         .with_client_cert_verifier(verifier)
         .with_single_cert(load_certs(&tls.service_cert)?, load_private_key(&tls.service_key)?)
         .map_err(|error| TransportError::Tls(error.to_string()))
@@ -82,18 +85,19 @@ fn mesh_server_config_from_root_store(
     tls: &MeshTlsConfig,
     root_store: RootCertStore,
 ) -> Result<ServerConfig, TransportError> {
-    let verifier = WebPkiClientVerifier::builder(Arc::new(root_store))
-        .build()
-        .map_err(|error| TransportError::Tls(error.to_string()))?;
-    ServerConfig::builder()
+    let verifier =
+        WebPkiClientVerifier::builder_with_provider(Arc::new(root_store), tls_crypto_provider())
+            .build()
+            .map_err(|error| TransportError::Tls(error.to_string()))?;
+    tls_server_config_builder()?
         .with_client_cert_verifier(verifier)
         .with_single_cert(load_certs(&tls.service_cert)?, load_private_key(&tls.service_key)?)
         .map_err(|error| TransportError::Tls(error.to_string()))
 }
 
 pub(crate) fn signed_mesh_client_config(roots: &[String]) -> Result<ClientConfig, TransportError> {
-    ensure_ring_crypto_provider_installed();
-    Ok(ClientConfig::builder()
+    ensure_tls_crypto_provider_installed();
+    Ok(tls_client_config_builder()?
         .with_root_certificates(mesh_root_store_from_pems(roots)?)
         .with_no_client_auth())
 }
@@ -108,7 +112,7 @@ pub(crate) fn signed_mesh_quic_client_config(
 }
 
 pub(crate) fn mesh_client_config(tls: &MeshTlsConfig) -> Result<ClientConfig, TransportError> {
-    ensure_ring_crypto_provider_installed();
+    ensure_tls_crypto_provider_installed();
     mesh_client_config_from_root_store(tls, mesh_root_store(&tls.ca_cert)?)
 }
 
@@ -116,7 +120,7 @@ pub(crate) fn mesh_client_config_with_pem_roots(
     tls: &MeshTlsConfig,
     root_pems: &[String],
 ) -> Result<ClientConfig, TransportError> {
-    ensure_ring_crypto_provider_installed();
+    ensure_tls_crypto_provider_installed();
     mesh_client_config_from_root_store(tls, mesh_root_store_from_pems(root_pems)?)
 }
 
@@ -124,7 +128,7 @@ fn mesh_client_config_from_root_store(
     tls: &MeshTlsConfig,
     root_store: RootCertStore,
 ) -> Result<ClientConfig, TransportError> {
-    ClientConfig::builder()
+    tls_client_config_builder()?
         .with_root_certificates(root_store)
         .with_client_auth_cert(load_certs(&tls.service_cert)?, load_private_key(&tls.service_key)?)
         .map_err(|error| TransportError::Tls(error.to_string()))
@@ -195,8 +199,8 @@ pub(crate) fn compio_mesh_quic_client_config_with_pem_roots(
 pub(crate) fn compio_quic_gateway_server_config(
     tls: &MeshTlsConfig,
 ) -> Result<compio_quic::ServerConfig, TransportError> {
-    ensure_ring_crypto_provider_installed();
-    let server_config = ServerConfig::builder()
+    ensure_tls_crypto_provider_installed();
+    let server_config = tls_server_config_builder()?
         .with_no_client_auth()
         .with_single_cert(load_certs(&tls.service_cert)?, load_private_key(&tls.service_key)?)
         .map_err(|error| TransportError::Tls(error.to_string()))?;
@@ -227,10 +231,12 @@ impl DynamicMeshClientVerifier {
         local_ca_cert: std::path::PathBuf,
         root_pems_provider: MeshRootPemProvider,
     ) -> Result<Self, TransportError> {
-        let base_verifier =
-            WebPkiClientVerifier::builder(Arc::new(mesh_root_store(&local_ca_cert)?))
-                .build()
-                .map_err(|error| TransportError::Tls(error.to_string()))?;
+        let base_verifier = WebPkiClientVerifier::builder_with_provider(
+            Arc::new(mesh_root_store(&local_ca_cert)?),
+            tls_crypto_provider(),
+        )
+        .build()
+        .map_err(|error| TransportError::Tls(error.to_string()))?;
         Ok(Self {
             optional: false,
             local_ca_cert,
@@ -247,7 +253,7 @@ impl DynamicMeshClientVerifier {
             (self.root_pems_provider)().map_err(|error| TlsError::General(error.to_string()))?;
         add_pem_roots(&mut root_store, &root_pems)
             .map_err(|error| TlsError::General(error.to_string()))?;
-        WebPkiClientVerifier::builder(Arc::new(root_store))
+        WebPkiClientVerifier::builder_with_provider(Arc::new(root_store), tls_crypto_provider())
             .build()
             .map_err(|error| TlsError::General(error.to_string()))
     }
@@ -299,23 +305,42 @@ impl ClientCertVerifier for DynamicMeshClientVerifier {
 pub fn quic_gateway_server_config(
     tls: &MeshTlsConfig,
 ) -> Result<quinn::ServerConfig, TransportError> {
-    ensure_ring_crypto_provider_installed();
-    let mut config = quinn::ServerConfig::with_single_cert(
-        load_certs(&tls.service_cert)?,
-        load_private_key(&tls.service_key)?,
-    )
-    .map_err(|error| TransportError::Tls(error.to_string()))?;
+    let mut config = quic_single_cert_server_config(tls)?;
     config.transport_config(gateway_quic_transport_config());
     Ok(config)
+}
+
+/// Quinn's `ServerConfig::with_single_cert` on the shared provider: TLS 1.3, no client
+/// authentication, 0-RTT accepted.
+fn quic_single_cert_server_config(
+    tls: &MeshTlsConfig,
+) -> Result<quinn::ServerConfig, TransportError> {
+    let mut server = tls13_server_config_builder()?
+        .with_no_client_auth()
+        .with_single_cert(load_certs(&tls.service_cert)?, load_private_key(&tls.service_key)?)
+        .map_err(|error| TransportError::Tls(error.to_string()))?;
+    server.max_early_data_size = u32::MAX;
+    let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(server)
+        .map_err(|error| TransportError::Tls(error.to_string()))?;
+    Ok(quinn::ServerConfig::with_crypto(Arc::new(crypto)))
+}
+
+/// Quinn's `ClientConfig::with_root_certificates` on the shared provider: TLS 1.3, early data
+/// enabled.
+fn quic_root_client_config(ca_cert: &Path) -> Result<quinn::ClientConfig, TransportError> {
+    let mut client = tls13_client_config_builder()?
+        .with_root_certificates(mesh_root_store(ca_cert)?)
+        .with_no_client_auth();
+    client.enable_early_data = true;
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(client)
+        .map_err(|error| TransportError::Tls(error.to_string()))?;
+    Ok(quinn::ClientConfig::new(Arc::new(crypto)))
 }
 
 /// # Errors
 /// Returns an error when the CA bundle cannot produce a QUIC client config.
 pub fn quic_gateway_client_config(ca_cert: &Path) -> Result<quinn::ClientConfig, TransportError> {
-    ensure_ring_crypto_provider_installed();
-    let mut config =
-        quinn::ClientConfig::with_root_certificates(Arc::new(mesh_root_store(ca_cert)?))
-            .map_err(|error| TransportError::Tls(error.to_string()))?;
+    let mut config = quic_root_client_config(ca_cert)?;
     config.transport_config(gateway_quic_transport_config());
     Ok(config)
 }
@@ -350,10 +375,7 @@ pub fn relay_quic_pool_client_config(
     max_idle_timeout: std::time::Duration,
     keep_alive_interval: std::time::Duration,
 ) -> Result<quinn::ClientConfig, TransportError> {
-    ensure_ring_crypto_provider_installed();
-    let mut config =
-        quinn::ClientConfig::with_root_certificates(Arc::new(mesh_root_store(ca_cert)?))
-            .map_err(|error| TransportError::Tls(error.to_string()))?;
+    let mut config = quic_root_client_config(ca_cert)?;
     config
         .transport_config(relay_quic_pool_transport_config(max_idle_timeout, keep_alive_interval)?);
     Ok(config)
@@ -436,8 +458,8 @@ fn positive_u32_from_value(name: &str, value: Option<&str>, default: u32) -> u32
 /// # Errors
 /// Returns an error when the gateway certificate or key cannot produce a TCP-TLS server config.
 pub fn tcp_gateway_server_config(tls: &MeshTlsConfig) -> Result<ServerConfig, TransportError> {
-    ensure_ring_crypto_provider_installed();
-    ServerConfig::builder()
+    ensure_tls_crypto_provider_installed();
+    tls_server_config_builder()?
         .with_no_client_auth()
         .with_single_cert(load_certs(&tls.service_cert)?, load_private_key(&tls.service_key)?)
         .map_err(|error| TransportError::Tls(error.to_string()))
@@ -446,8 +468,8 @@ pub fn tcp_gateway_server_config(tls: &MeshTlsConfig) -> Result<ServerConfig, Tr
 /// # Errors
 /// Returns an error when the CA bundle cannot produce a TCP-TLS client config.
 pub fn tcp_gateway_client_config(ca_cert: &Path) -> Result<ClientConfig, TransportError> {
-    ensure_ring_crypto_provider_installed();
-    Ok(ClientConfig::builder()
+    ensure_tls_crypto_provider_installed();
+    Ok(tls_client_config_builder()?
         .with_root_certificates(mesh_root_store(ca_cert)?)
         .with_no_client_auth())
 }
@@ -470,12 +492,6 @@ pub fn quic_gateway_session_client_config(
         ));
     }
     relay_quic_pool_client_config(ca_cert, max_idle_timeout, keep_alive_interval)
-}
-
-pub(crate) fn ensure_ring_crypto_provider_installed() {
-    RUSTLS_PROVIDER.call_once(|| {
-        let _result = rustls::crypto::ring::default_provider().install_default();
-    });
 }
 
 fn mesh_root_store(path: &Path) -> Result<RootCertStore, TransportError> {

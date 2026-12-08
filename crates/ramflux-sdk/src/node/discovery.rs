@@ -144,6 +144,8 @@ fn discovery_builder(
     builder: reqwest::ClientBuilder,
     url: &reqwest::Url,
 ) -> reqwest::ClientBuilder {
+    // reqwest reads the process-default rustls provider when the client is built.
+    ramflux_transport::ensure_tls_crypto_provider_installed();
     let host = url.host_str().unwrap_or_default().trim_start_matches('[').trim_end_matches(']');
     let local = host == "localhost"
         || match host.parse::<std::net::IpAddr>() {

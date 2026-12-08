@@ -85,6 +85,8 @@ fn body_limit() -> SdkError {
 ///
 /// Roots are reqwest's default public roots. The node CA is not added.
 pub(crate) fn client_builder() -> reqwest::ClientBuilder {
+    // reqwest reads the process-default rustls provider when the client is built.
+    ramflux_transport::ensure_tls_crypto_provider_installed();
     let builder = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())

@@ -299,6 +299,17 @@ pub struct TcpTlsGatewayBidiStream {
     timeout: Duration,
 }
 
+// The provider logs the group of each key exchange; this line names the link it belonged to.
+fn log_quic_link(peer_addr: SocketAddr, server_name: &str) {
+    tracing::debug!(
+        target: crate::TLS_KX_LOG_TARGET,
+        link = "quic",
+        %peer_addr,
+        server_name,
+        "QUIC handshake complete"
+    );
+}
+
 // Add only connection metadata; never include TLS configuration, key material or request bodies.
 fn handshake_error(
     error: &quinn::ConnectionError,
@@ -338,6 +349,7 @@ impl QuicGatewayClient {
                 )));
             }
         };
+        log_quic_link(peer_addr, server_name);
         Ok(Self { connection, endpoint, timeout })
     }
 
@@ -372,7 +384,10 @@ impl QuicGatewayClient {
                 TransportError::Tls(message) => Err(QuicConnectPhase::HandshakeSecurity(message)),
                 other => Err(QuicConnectPhase::HandshakeFailed(other.to_string())),
             },
-            Ok(Ok(connection)) => Ok(Self { connection, endpoint, timeout: request_timeout }),
+            Ok(Ok(connection)) => {
+                log_quic_link(peer_addr, server_name);
+                Ok(Self { connection, endpoint, timeout: request_timeout })
+            }
         }
     }
 
@@ -669,6 +684,12 @@ impl TcpTlsGatewayClient {
             .await
             .map_err(|error| TransportError::Io(io::Error::new(io::ErrorKind::TimedOut, error)))?
             .map_err(TransportError::Io)?;
+        tracing::debug!(
+            target: crate::TLS_KX_LOG_TARGET,
+            link = "gateway-tcp-tls",
+            group = ?stream.get_ref().1.negotiated_key_exchange_group().map(|group| group.name()),
+            "TLS link established"
+        );
         Ok((
             Self,
             TcpTlsGatewayBidiStream {

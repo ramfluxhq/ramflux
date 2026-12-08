@@ -28,7 +28,7 @@ impl Drop for AbortOnDrop {
 
 impl Identity {
     fn new(label: &str) -> Result<Self, Box<dyn std::error::Error>> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let mut ca = CertificateParams::new(Vec::<String>::new())?;
         ca.is_ca = IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         ca.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::DigitalSignature];
@@ -73,7 +73,7 @@ fn profile(ca_pem: &str, prekey_http_url: &str) -> NodeProfile {
 }
 
 async fn serve(identity: &Identity) -> Result<(String, AbortOnDrop), Box<dyn std::error::Error>> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let config = rustls::ServerConfig::builder().with_no_client_auth().with_single_cert(
         vec![identity.leaf.clone()],
         rustls::pki_types::PrivatePkcs8KeyDer::from(identity.key.clone()).into(),

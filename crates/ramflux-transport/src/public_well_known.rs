@@ -97,6 +97,8 @@ fn https_get_public(node_id: &str, deadline: Instant) -> Result<Vec<u8>, Transpo
     if addresses.iter().any(|addr| !public_unicast(addr.ip())) {
         return Err(egress_refused());
     }
+    // reqwest reads the process-default rustls provider.
+    crate::ensure_tls_crypto_provider_installed();
     let client = reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()

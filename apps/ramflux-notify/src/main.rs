@@ -25,7 +25,6 @@ use std::time::Duration;
 #[cfg(feature = "itest-http")]
 use std::net::{TcpListener, TcpStream};
 
-static RUSTLS_PROVIDER: Once = Once::new();
 static JWT_PROVIDER: Once = Once::new();
 
 const NOTIFY_RUNTIME_ENV: &str = "RAMFLUX_NOTIFY_RUNTIME";
@@ -3249,7 +3248,6 @@ async fn post_json_with_h2_client<F: SendBoundary>(
 fn provider_tls_config(
     ca_pem: Option<&str>,
 ) -> Result<rustls::ClientConfig, ramflux_node_core::NodeCoreError> {
-    ensure_ring_crypto_provider_installed();
     let mut root_store = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
     if let Some(ca_pem) = ca_pem {
         let mut reader = std::io::Cursor::new(ca_pem.as_bytes());
@@ -3262,16 +3260,12 @@ fn provider_tls_config(
             })?;
         }
     }
-    let mut config =
-        rustls::ClientConfig::builder().with_root_certificates(root_store).with_no_client_auth();
+    let mut config = ramflux_transport::tls_client_config_builder()
+        .map_err(|source| ramflux_node_core::NodeCoreError::ItestHttp(source.to_string()))?
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
     config.alpn_protocols = vec![b"h2".to_vec()];
     Ok(config)
-}
-
-fn ensure_ring_crypto_provider_installed() {
-    RUSTLS_PROVIDER.call_once(|| {
-        let _result = rustls::crypto::ring::default_provider().install_default();
-    });
 }
 
 fn ensure_jwt_crypto_provider_installed() {
