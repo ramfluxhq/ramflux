@@ -118,7 +118,6 @@ fn request(action: MlsAction) -> Result<(&'static str, Value), RfError> {
                 "len": a.len,
             }),
         ),
-        MlsAction::Kat(a) => ("debug.mls.kat", json!({ "path": abs(&a.path)? })),
         MlsAction::Trust(a) => ("debug.mls.trust_pinned", json!({ "sig_pk_hex": a.sig_pk_hex })),
     })
 }

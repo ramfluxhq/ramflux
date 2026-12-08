@@ -75,7 +75,8 @@ pub(super) fn validate(packet: &g::OwnGroupDeviceExchange) -> Result<(), SdkErro
         || packet.group_id.len() != 32
         || packet.host_node.is_empty()
         || packet.host_node.len() > 256
-        || packet.join_pk.len() != 32
+        || packet.join_pk.is_empty()
+        || packet.join_pk.len() > ramflux_crypto::large_group::MAX_JOIN_PK_BYTES
         || packet.expires_at_ms == 0
         || packet.key_package.len() > 16 * 1024
         || packet.roster.len() > 12 * 1024
@@ -406,8 +407,7 @@ fn target_roster(
     authorize_pair(client, packet)?;
     let target = endpoint(packet.target.as_ref())?;
     let opened = join::parse_opened(&packet.roster)?;
-    let pk: [u8; 32] = packet.join_pk.as_slice().try_into().map_err(|_| refused("join key"))?;
-    join::roster_checks(&group_id(packet)?, &opened, blake3::hash(&pk).as_bytes())?;
+    join::roster_checks(&group_id(packet)?, &opened, blake3::hash(&packet.join_pk).as_bytes())?;
     let mut reader = ramflux_crypto::large_group::LgReader::new(&opened.credential);
     let _version = reader.u8().map_err(|_| refused("roster credential"))?;
     let anchor = host::read_var(&mut reader, 256)?;

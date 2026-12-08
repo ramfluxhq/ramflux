@@ -6,9 +6,7 @@
 #![allow(clippy::too_many_arguments)]
 
 use ed25519_dalek::{Signer, SigningKey};
-use openmls_traits::crypto::OpenMlsCrypto;
-use openmls_traits::types::{HpkeAeadType, HpkeCiphertext, HpkeConfig, HpkeKdfType, HpkeKemType};
-use ramflux_crypto::X25519KeyPair;
+use openmls_traits::types::HpkeCiphertext;
 use ramflux_crypto::custody::{DeviceChainCapability, verify_device_chain};
 use ramflux_crypto::large_group::{
     JoinKind, JoinRequest, LgReader, LgWriter, TokenBucket, invite_proof_message, join_bind,
@@ -19,23 +17,18 @@ use ramflux_protocol::domain::LG_JOIN_V1;
 use serde_json::{Value, json};
 
 use super::host::{
-    b64, b64_fixed, fail, finish_dec, join_attempt_allowed, put_var, read_fixed, read_var,
-    roster_plain, split_key_ack,
+    b64, fail, finish_dec, join_attempt_allowed, put_var, read_fixed, read_var, roster_plain,
+    split_key_ack,
 };
 use super::session::{ident_call, reply_bytes, status_code};
 use super::store::{GroupRow, PendingRow, Store};
 use super::tokens::take;
 use crate::SdkError;
 use crate::mls::kv_adapter::SqlMlsKv;
-use crate::mls::process_crypto;
 
 pub(super) const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 const PENDING_CAP: usize = 100;
 const RETRY_AFTER_S: u64 = 10;
-
-pub(super) fn hpke_config() -> HpkeConfig {
-    HpkeConfig(HpkeKemType::DhKem25519, HpkeKdfType::HkdfSha256, HpkeAeadType::AesGcm128)
-}
 
 pub(crate) fn refused(reason: &str, params: Value) -> super::JoinOutcome {
     super::JoinOutcome::Refused { reason: reason.to_owned(), params }
@@ -84,7 +77,7 @@ fn identity_of(client: &crate::RamfluxClient) -> Result<IdentityMaterial, SdkErr
 
 fn credential_bytes(id: &IdentityMaterial, p: &[u8; 32]) -> Result<Vec<u8>, SdkError> {
     let message = ramflux_mls::credential::device::cert_message(
-        ramflux_mls::MLS_SUITE_CODE,
+        ramflux_mls::DEFAULT_SUITE_CODE,
         p,
         &id.anchor,
         &id.device_id,
@@ -99,17 +92,9 @@ fn credential_bytes(id: &IdentityMaterial, p: &[u8; 32]) -> Result<Vec<u8>, SdkE
     Ok(enc.finish())
 }
 
-fn seal(join_pk: &[u8; 32], plain: &[u8]) -> Result<Vec<u8>, SdkError> {
-    let crypto = process_crypto()?;
-    let sealed = OpenMlsCrypto::hpke_seal(
-        crypto.crypto(),
-        hpke_config(),
-        join_pk,
-        LG_JOIN_V1.as_bytes(),
-        &[],
-        plain,
-    )
-    .map_err(|error| fail("internal", format!("hpke seal {error:?}")))?;
+fn seal(join_pk: &[u8], plain: &[u8]) -> Result<Vec<u8>, SdkError> {
+    let sealed = super::join_key::seal(join_pk, LG_JOIN_V1.as_bytes(), &[], plain)
+        .map_err(|error| fail("internal", format!("hpke seal {error:?}")))?;
     let mut enc = LgWriter::default();
     put_var(&mut enc, sealed.kem_output.as_slice());
     put_var(&mut enc, sealed.ciphertext.as_slice());
@@ -118,20 +103,12 @@ fn seal(join_pk: &[u8; 32], plain: &[u8]) -> Result<Vec<u8>, SdkError> {
 
 pub(crate) fn open_sealed(join_sk: &[u8; 32], sealed: &[u8]) -> Result<Vec<u8>, SdkError> {
     let mut dec = LgReader::new(sealed);
-    let kem = read_var(&mut dec, 1024)?.to_vec();
+    let kem = read_var(&mut dec, ramflux_crypto::large_group::MAX_JOIN_PK_BYTES)?.to_vec();
     let ct = read_var(&mut dec, 64 * 1024)?.to_vec();
     finish_dec(&dec)?;
     let input = HpkeCiphertext { kem_output: kem.into(), ciphertext: ct.into() };
-    let crypto = process_crypto()?;
-    OpenMlsCrypto::hpke_open(
-        crypto.crypto(),
-        hpke_config(),
-        &input,
-        join_sk,
-        LG_JOIN_V1.as_bytes(),
-        &[],
-    )
-    .map_err(|error| fail("bad_request", format!("hpke open {error:?}")))
+    super::join_key::open(join_sk, LG_JOIN_V1.as_bytes(), &[], &input)
+        .map_err(|error| fail("bad_request", format!("hpke open {error:?}")))
 }
 
 pub(crate) struct OpenedRoster {
@@ -199,7 +176,7 @@ pub(crate) fn roster_checks(
     let anchor = std::str::from_utf8(anchor).map_err(|_| fail("bad_request", "anchor"))?;
     let device = std::str::from_utf8(device).map_err(|_| fail("bad_request", "device"))?;
     let message = ramflux_mls::credential::device::cert_message(
-        ramflux_mls::MLS_SUITE_CODE,
+        ramflux_mls::DEFAULT_SUITE_CODE,
         &roster.p,
         anchor,
         device,
@@ -245,10 +222,8 @@ fn leaf_secret(
     raw.as_slice().try_into().map_err(|_| fail("internal", "leaf secret length"))
 }
 
-pub(crate) fn fresh_join_key() -> Result<([u8; 32], [u8; 32]), SdkError> {
-    let seed = super::host::random_bytes::<32>()?;
-    let pair = X25519KeyPair::from_seed(seed);
-    Ok((pair.public, seed))
+pub(crate) fn fresh_join_key() -> Result<(Vec<u8>, [u8; 32]), SdkError> {
+    super::join_key::fresh()
 }
 
 fn invite_auth(
@@ -293,7 +268,7 @@ async fn post_join(
     ident_call(endpoint, root, group_id, "join", body).await
 }
 
-type JoinPlain<'a> = &'a dyn Fn(&[u8; 32]) -> Result<Vec<u8>, SdkError>;
+type JoinPlain<'a> = &'a dyn Fn(&[u8]) -> Result<Vec<u8>, SdkError>;
 
 async fn send_attempts(
     endpoint: &str,
@@ -303,7 +278,7 @@ async fn send_attempts(
     kind: JoinKind,
     key_package: &[u8],
     auth_of: impl Fn(&[u8; 32]) -> Vec<u8>,
-    mut join_pk: [u8; 32],
+    mut join_pk: Vec<u8>,
     plain_of: JoinPlain<'_>,
     seed: Option<&[u8; 32]>,
     store: &Store,
@@ -312,6 +287,12 @@ async fn send_attempts(
     ticket: &mut PendingRow,
 ) -> Result<crate::gateway::GroupHostReply, SdkError> {
     let mut used = 0_u8;
+    let reply_hpke_pk = super::join_key::public_of(&ticket.reply_hpke_sk)?;
+    if join_pk.is_empty() {
+        join_pk =
+            probe_join_key(endpoint, root, group_id, kind, key_package, &auth_of, ticket, now_ms)
+                .await?;
+    }
     loop {
         if !join_attempt_allowed(used) {
             return Err(fail("rate_limited", format!("commit:{RETRY_AFTER_S}")));
@@ -327,7 +308,7 @@ async fn send_attempts(
             join_pk_id,
             sealed,
             request_nonce: ticket.request_nonce,
-            reply_hpke_pk: ramflux_crypto::X25519KeyPair::from_seed(ticket.reply_hpke_sk).public,
+            reply_hpke_pk: reply_hpke_pk.clone(),
             request_signature: [0; 64],
         };
         request.sign(&group_id, &ticket.seed);
@@ -363,21 +344,76 @@ async fn send_attempts(
         if reply.status == "join_key_stale"
             && let Some(next) = reply.join_pk.as_deref()
         {
-            join_pk = b64_fixed(next)?;
+            join_pk = stale_join_key(next)?;
             continue;
         }
-        if reply.status == "join_rate_limited" || reply.status == "quota" {
-            let detail = match reply.retry_at_ms {
-                Some(at) => {
-                    let secs = at.saturating_sub(now_ms).div_ceil(1000);
-                    format!("commit:{secs}")
-                }
-                None => "commit".to_owned(),
-            };
-            return Err(fail("rate_limited", detail));
-        }
+        rate_limit_reply(&reply, now_ms)?;
         return Ok(reply);
     }
+}
+
+fn stale_join_key(text: &str) -> Result<Vec<u8>, SdkError> {
+    let key = super::host::b64_bytes(text)?;
+    if key.is_empty() || key.len() > ramflux_crypto::large_group::MAX_JOIN_PK_BYTES {
+        return Err(fail("bad_request", "join key length"));
+    }
+    Ok(key)
+}
+
+fn rate_limit_reply(reply: &crate::gateway::GroupHostReply, now_ms: u64) -> Result<(), SdkError> {
+    if reply.status == "join_rate_limited" || reply.status == "quota" {
+        let detail = match reply.retry_at_ms {
+            Some(at) => {
+                let secs = at.saturating_sub(now_ms).div_ceil(1000);
+                format!("commit:{secs}")
+            }
+            None => "commit".to_owned(),
+        };
+        return Err(fail("rate_limited", detail));
+    }
+    Ok(())
+}
+
+/// An invite link carries no join key (an X-Wing key does not fit the 512-byte link), so the
+/// first invite request names no key: the host checks the invite row and proof, then answers
+/// `join_key_stale` with the current key, exactly as for a key rotated after the link was made.
+/// Nothing is stored and no invite use is counted; the probe is not a join attempt.
+async fn probe_join_key(
+    endpoint: &str,
+    root: &std::path::Path,
+    group_id: [u8; 32],
+    kind: JoinKind,
+    key_package: &[u8],
+    auth_of: &impl Fn(&[u8; 32]) -> Vec<u8>,
+    ticket: &PendingRow,
+    now_ms: u64,
+) -> Result<Vec<u8>, SdkError> {
+    if kind != JoinKind::Invite {
+        return Err(fail("internal", "only an invite join starts without a join key"));
+    }
+    let unknown = [0_u8; 32];
+    let mut request = JoinRequest {
+        kind,
+        key_package: key_package.to_vec(),
+        auth: auth_of(&unknown),
+        join_pk_id: unknown,
+        sealed: Vec::new(),
+        request_nonce: ticket.request_nonce,
+        reply_hpke_pk: super::join_key::public_of(&ticket.reply_hpke_sk)?,
+        request_signature: [0; 64],
+    };
+    request.sign(&group_id, &ticket.seed);
+    let reply = ident_call(endpoint, root, group_id, "join", &request.encode()).await?;
+    if reply.status == "join_key_stale"
+        && let Some(next) = reply.join_pk.as_deref()
+    {
+        return stale_join_key(next);
+    }
+    rate_limit_reply(&reply, now_ms)?;
+    if reply.status == "ok" {
+        return Err(fail("internal", "the host accepted a join without a key"));
+    }
+    Err(fail(status_code(&reply.status), reply.status))
 }
 
 fn save_pending(store: &Store, row: PendingRow) -> Result<super::JoinOutcome, SdkError> {
@@ -437,7 +473,7 @@ pub(crate) async fn join_invite(
     let gid = parts.group_id;
     let invite_sk = parts.invite_sk;
     let invite_id = parts.invite_id;
-    let plain_of = move |join_pk: &[u8; 32]| {
+    let plain_of = move |join_pk: &[u8]| {
         let ack = key_ack_sign(&seed, &gid, blake3::hash(join_pk).as_bytes());
         Ok(roster_plain(
             &p,
@@ -468,7 +504,7 @@ pub(crate) async fn join_invite(
         JoinKind::Invite,
         &minted.key_package,
         |join_pk_id| invite_auth(&invite_sk, &gid, &p, join_pk_id, &invite_id),
-        parts.join_pk,
+        Vec::new(),
         &plain_of,
         None,
         store,
@@ -561,7 +597,7 @@ pub(crate) async fn join_member_kind(
     let p = minted.p;
     let seed = minted.seed;
     let gid = *group_id;
-    let plain_of = move |join_pk: &[u8; 32]| {
+    let plain_of = move |join_pk: &[u8]| {
         let join_pk_id = *blake3::hash(join_pk).as_bytes();
         let ack = key_ack_sign(&seed, &gid, &join_pk_id);
         Ok(roster_plain(
@@ -592,7 +628,7 @@ pub(crate) async fn join_member_kind(
         kind,
         &minted.key_package,
         |_| Vec::new(),
-        group.join_pk,
+        group.join_pk.clone(),
         &plain_of,
         Some(&group.owner_seed),
         store,
@@ -657,7 +693,7 @@ pub(crate) async fn welcome_poll(
                     .any(|(p, nonce)| *p == row.p && *nonce == row.request_nonce)
         })
         .ok_or_else(|| fail("policy_rejected", "Welcome does not match its accepted Add"))?;
-    let replacement_join_key = accepted.envelope.header.join_pk_new;
+    let replacement_join_key = accepted.envelope.header.join_pk_new.clone();
     let genesis = ramflux_crypto::large_group::Genesis::decode(&page.genesis)
         .map_err(|error| fail("bad_request", error.to_string()))?;
     if genesis.group_id() != *group_id || page.genesis != group.genesis {
@@ -816,7 +852,7 @@ fn placeholder_group(row: &PendingRow, now_ms: u64) -> GroupRow {
         authority_hash: row.group_id,
         ban_set_hash: ramflux_crypto::large_group::empty_ban_set_hash(&row.group_id),
         dissolved_seq: None,
-        join_pk: [0; 32],
+        join_pk: Vec::new(),
         join_sk: [0; 32],
         mention_key: row.mention_key,
         epoch: 0,
@@ -940,7 +976,7 @@ pub(super) fn prepare_device(
     store: &Store,
     group_id: [u8; 32],
     host: &str,
-    join_pk: [u8; 32],
+    join_pk: &[u8],
     now_ms: u64,
 ) -> Result<Value, SdkError> {
     if host.is_empty() || host.len() > 256 {
@@ -948,7 +984,7 @@ pub(super) fn prepare_device(
     }
     let held = store.pending()?.into_iter().find(|row| row.group_id == group_id);
     if let Some(row) = &held {
-        require_device_preparation(store, row, host, &join_pk)?;
+        require_device_preparation(store, row, host, join_pk)?;
         if row.expires_at <= now_ms {
             return Err(fail("request_expired", "device preparation"));
         }
@@ -973,7 +1009,7 @@ pub(super) fn prepare_device(
         mention_key,
         self_name: String::from_utf8(local_name_bytes(client)).ok().filter(|name| !name.is_empty()),
         member_proof: Vec::new(),
-        key_ack: key_ack_sign(&minted.seed, &group_id, blake3::hash(&join_pk).as_bytes()),
+        key_ack: key_ack_sign(&minted.seed, &group_id, blake3::hash(join_pk).as_bytes()),
     };
     let response = json!({ "p": b64(&minted.p), "key_package": b64(&minted.key_package),
         "roster": b64(&super::roster::raw(&entry)), "group_id": b64(&group_id) });
@@ -986,7 +1022,7 @@ pub(super) fn prepare_device(
         pending.write(
             "rf/lg/device-preparation-binding",
             &group_id,
-            &(host.to_owned(), *blake3::hash(&join_pk).as_bytes(), ticket.request_id.clone()),
+            &(host.to_owned(), *blake3::hash(join_pk).as_bytes(), ticket.request_id.clone()),
         )?;
         save_pending(pending, ticket)
     })?;
@@ -1017,7 +1053,7 @@ pub(super) fn sign_device_request(
     client: &crate::RamfluxClient,
     store: &Store,
     gid: &[u8; 32],
-    join_pk: &[u8; 32],
+    join_pk: &[u8],
     raw: &[u8],
 ) -> Result<Value, SdkError> {
     let mut row = store
@@ -1053,7 +1089,7 @@ pub(super) fn sign_device_request(
         join_pk_id: *blake3::hash(join_pk).as_bytes(),
         sealed: seal(join_pk, raw)?,
         request_nonce: row.request_nonce,
-        reply_hpke_pk: X25519KeyPair::from_seed(row.reply_hpke_sk).public,
+        reply_hpke_pk: super::join_key::public_of(&row.reply_hpke_sk)?,
         request_signature: [0; 64],
     };
     request.sign(gid, &row.seed);
@@ -1199,7 +1235,7 @@ fn require_device_preparation(
     store: &Store,
     row: &PendingRow,
     host: &str,
-    join_pk: &[u8; 32],
+    join_pk: &[u8],
 ) -> Result<(), SdkError> {
     let binding: Option<(String, [u8; 32], String)> =
         store.read("rf/lg/device-preparation-binding", &row.group_id)?;
@@ -1217,14 +1253,12 @@ pub(super) fn expire_device_preparation(
     host: &str,
     join_pk: &[u8],
 ) -> Result<(), SdkError> {
-    let join_pk: [u8; 32] =
-        join_pk.try_into().map_err(|_| fail("bad_request", "device preparation key"))?;
     let mut rows = store.pending()?;
     if let Some(row) = rows.iter().find(|row| row.group_id == *id) {
         let binding: Option<(String, [u8; 32], String)> =
             store.read("rf/lg/device-preparation-binding", id)?;
         if binding
-            == Some((host.to_owned(), *blake3::hash(&join_pk).as_bytes(), row.request_id.clone()))
+            == Some((host.to_owned(), *blake3::hash(join_pk).as_bytes(), row.request_id.clone()))
             && row.host_node_id == host
         {
             rows.retain(|row| row.group_id != *id);
@@ -1243,11 +1277,9 @@ pub(super) fn resume_device_preparation(
     join_pk: &[u8],
     expires_at: u64,
 ) -> Result<(), SdkError> {
-    let join_pk: [u8; 32] =
-        join_pk.try_into().map_err(|_| fail("bad_request", "device preparation key"))?;
     let mut rows = store.pending()?;
     if let Some(row) = rows.iter_mut().find(|row| row.group_id == *id) {
-        require_device_preparation(store, row, host, &join_pk)?;
+        require_device_preparation(store, row, host, join_pk)?;
         row.expires_at = row.expires_at.max(expires_at);
         store.put_pending(&rows)?;
     }

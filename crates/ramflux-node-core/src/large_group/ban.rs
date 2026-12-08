@@ -5,7 +5,7 @@
 
 use ramflux_crypto::large_group::{
     ActiveBanSet, BanId, BanReceipt, BanReceiptBody, EnvHeader, Envelope, LgReader, LgWriter,
-    MAX_ACTIVE_BANS, RemoveGround, active_ban_set_hash,
+    MAX_ACTIVE_BANS, MAX_JOIN_PK_BYTES, RemoveGround, active_ban_set_hash,
 };
 
 use super::{
@@ -143,7 +143,7 @@ impl Cx<'_> {
         header: &EnvHeader,
         row: &LogRow,
         seq: u64,
-        previous_join_pk: &[u8; 32],
+        previous_join_pk: &[u8],
     ) -> LgResult<()> {
         if !is_ban(header) {
             return Ok(());
@@ -166,7 +166,7 @@ impl Cx<'_> {
         )?
         .encode()?;
         self.tx.put(LgTable::Ban, &receipt_key(gid, &header.post_id), &receipt)?;
-        let active = [seq.to_be_bytes().as_slice(), previous_join_pk.as_slice()].concat();
+        let active = [seq.to_be_bytes().as_slice(), previous_join_pk].concat();
         self.tx.put(LgTable::Ban, &key(gid, &[&[ACTIVE], &header.post_id]), &active)?;
         Ok(())
     }
@@ -211,8 +211,11 @@ impl Cx<'_> {
             .tx
             .get(LgTable::Ban, &key(gid, &[&[ACTIVE], &header.post_id]))?
             .ok_or(LgRefusal::AuthorityConflict)?;
-        let previous_join_pk: [u8; 32] =
-            active.get(8..40).and_then(|v| v.try_into().ok()).ok_or(LgRefusal::Internal)?;
+        let previous_join_pk = active
+            .get(8..)
+            .filter(|key| !key.is_empty() && key.len() <= MAX_JOIN_PK_BYTES)
+            .ok_or(LgRefusal::Internal)?
+            .to_vec();
         self.revoke_bans(gid, &[header.post_id])?;
         // A later revocation cannot be undone by restoring an obsolete commitment.
         if self.ban_set_hash(gid)? != header.ban_set_hash {

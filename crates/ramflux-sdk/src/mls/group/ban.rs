@@ -19,8 +19,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 const UNDO: &str = "rf/lg/ban-undo";
-const PENDING_BLOB: &str = "rf/lg/ban-upload";
-const UPLOADED: &str = "rf/lg/ban-uploaded";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -30,7 +28,7 @@ struct Undo {
     previous_hash: [u8; 32],
     roster: Vec<RosterEntry>,
     admissions: Vec<roster::Admission>,
-    join_pk: [u8; 32],
+    join_pk: Vec<u8>,
     join_sk: [u8; 32],
 }
 
@@ -53,7 +51,7 @@ pub(super) fn remember_undo(
         previous_hash: header.ban_set_hash,
         roster: removed,
         admissions,
-        join_pk: group.join_pk,
+        join_pk: group.join_pk.clone(),
         join_sk: group.join_sk,
     })
     .map_err(reject)?;
@@ -120,7 +118,7 @@ pub(super) async fn remove(
     header.join_pk_new = Some(super::rotation::prepare(parts, group, now_ms)?);
     let envelope = prepare_commit(parts, group, header, &leaves, now_ms)?;
     let bytes = envelope.encode();
-    ensure_upload(parts, group, &envelope.header, now_ms).await?;
+    super::commit_blob::ensure_upload(parts, group, &envelope.header, now_ms).await?;
     let receipt = commit::submit(parts, group, &bytes, "commit", now_ms).await?;
     verify_acceptance(group, &envelope, &receipt)?;
     // Keep the staged commit/outbox until ordinary ordered replay reaches this entry. That
@@ -155,57 +153,14 @@ fn prepare_commit(
     if output.epoch != group.epoch {
         return Err(reject("ban commit epoch"));
     }
-    if output.message.len() > ramflux_mls::MAX_MLS_MESSAGE_BYTES {
-        return Err(reject("ban commit byte bound"));
-    }
-    let large = output.message.len() > host::CHUNK_BYTES;
-    let payload = if large {
-        header.blob_ref = Some(*blake3::hash(&output.message).as_bytes());
-        Vec::new()
-    } else {
-        output.message.clone()
-    };
+    let pending = parts.store.staging();
+    let payload = super::commit_blob::spill(&pending, &mut header, &output.message)?;
     header.auth = EnvAuth::AdminSig(sign_envelope(&group.owner_seed, &header, &payload));
     header.check().map_err(reject)?;
     let envelope = Envelope { header, payload };
-    let pending = parts.store.staging();
-    if large {
-        pending.write_bytes(PENDING_BLOB, &group.group_id, output.message.clone())?;
-    }
     commit::remember_outbox(&pending, group, envelope.encode(), "commit", now_ms)?;
     pending.commit_staged(parts.mls, &group.group_id, staged)?;
     Ok(envelope)
-}
-
-pub(super) async fn ensure_upload(
-    parts: &Parts<'_>,
-    group: &GroupRow,
-    header: &EnvHeader,
-    now_ms: u64,
-) -> Result<(), SdkError> {
-    let Some(expected) = header.blob_ref else {
-        return Ok(());
-    };
-    let bytes = parts
-        .store
-        .read_bytes(PENDING_BLOB, &group.group_id, ramflux_mls::MAX_MLS_MESSAGE_BYTES)?
-        .ok_or_else(|| reject("pending ban upload is missing"))?;
-    if blake3::hash(&bytes).as_bytes() != &expected {
-        return Err(reject("pending ban upload digest"));
-    }
-    if parts.store.read::<[u8; 32]>(UPLOADED, &group.group_id)? == Some(expected) {
-        return Ok(());
-    }
-    let actual = commit::put_welcome(parts, group, &bytes, now_ms).await?;
-    if actual != expected {
-        return Err(reject("ban upload receipt digest"));
-    }
-    parts.store.write(UPLOADED, &group.group_id, &expected)
-}
-
-pub(super) fn clear_prepared_blob(store: &Store, gid: &[u8; 32]) -> Result<(), SdkError> {
-    store.remove(PENDING_BLOB, gid)?;
-    store.remove(UPLOADED, gid)
 }
 
 fn verify_acceptance(

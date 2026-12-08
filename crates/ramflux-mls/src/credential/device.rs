@@ -32,7 +32,7 @@ use crate::group::unix_now;
 use ramflux_crypto::custody::MAX_DEVICE_CHAIN_BYTES;
 
 use crate::{
-    CREDENTIAL_TYPE_DEVICE, CREDENTIAL_VERSION, MAX_CREDENTIAL_BYTES, MLS_SUITE_CODE, MlsError,
+    CREDENTIAL_TYPE_DEVICE, CREDENTIAL_VERSION, DEFAULT_SUITE_CODE, MAX_CREDENTIAL_BYTES, MlsError,
 };
 
 /// Signs the leaf certificate with the device signing key (the key itself stays in the account).
@@ -199,7 +199,7 @@ pub fn issue(
     leaf_signature_key: &[u8; 32],
 ) -> Result<Credential, MlsError> {
     let cert_sig = identity.signer.sign_cert(&cert_message(
-        MLS_SUITE_CODE,
+        DEFAULT_SUITE_CODE,
         leaf_signature_key,
         &identity.account_anchor,
         &identity.device_id,
@@ -252,7 +252,7 @@ pub(crate) fn verify(
     signing_key
         .verify_strict(
             &cert_message(
-                MLS_SUITE_CODE,
+                DEFAULT_SUITE_CODE,
                 leaf_signature_key,
                 &credential.account_anchor,
                 &credential.device_id,

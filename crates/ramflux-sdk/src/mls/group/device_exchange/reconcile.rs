@@ -105,7 +105,7 @@ fn offer(
         exchange_id: host::random_bytes::<16>()?.to_vec(),
         group_id: group.group_id.to_vec(),
         host_node: group.host_node_id.clone(),
-        join_pk: group.join_pk.to_vec(),
+        join_pk: group.join_pk.clone(),
         source: Some(local.clone()),
         target: Some(target.clone()),
         expires_at_ms: now.saturating_add(TTL_MS),

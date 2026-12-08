@@ -43,7 +43,9 @@ pub(crate) struct GroupRow {
     pub authority_hash: [u8; 32],
     pub ban_set_hash: [u8; 32],
     pub dissolved_seq: Option<u64>,
-    pub join_pk: [u8; 32],
+    /// Current join key (HPKE public key of the group suite); `join_sk` is its 32-byte seed, or
+    /// zero while this device does not hold it.
+    pub join_pk: Vec<u8>,
     pub join_sk: [u8; 32],
     pub mention_key: [u8; 32],
     pub epoch: u64,
@@ -158,7 +160,7 @@ pub(crate) enum JoinPhase {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct RetiredJoinSk {
-    pub join_pk: [u8; 32],
+    pub join_pk: Vec<u8>,
     pub join_sk: [u8; 32],
     pub retired_at_ms: u64,
 }

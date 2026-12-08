@@ -232,8 +232,10 @@ fn scan_field(
         Kind::Bytes => {
             let cap = match (schema.parent_message().name(), schema.name()) {
                 ("OwnGroupDeviceExchange", "exchange_id") => 16,
-                ("OwnGroupDeviceExchange", "group_id" | "join_pk")
-                | ("OwnGroupReadThrough", "group_id") => 32,
+                ("OwnGroupDeviceExchange" | "OwnGroupReadThrough", "group_id") => 32,
+                // An HPKE public key of the group suite (1216 bytes for X-Wing); the same bound
+                // as `ramflux_crypto::large_group::MAX_JOIN_PK_BYTES`.
+                ("OwnGroupDeviceExchange", "join_pk") => 2048,
                 ("OwnGroupDeviceExchange", "key_package") | ("Thumbnail", "encoded_image") => {
                     16 * 1024
                 }

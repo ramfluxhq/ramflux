@@ -318,7 +318,7 @@ async fn remove_leaf_attempt(
     let rotated = super::rotation::prepare(parts, group, now_ms)?;
     let mut header = commit::blank_commit_header(group, random_bytes()?);
     header.removed = vec![Removal { p: target, ground }];
-    header.join_pk_new = Some(rotated);
+    header.join_pk_new = Some(rotated.clone());
     let aad = header.aad_bytes();
     super::roster::prepare(parts.store, &header)?;
     let staged = parts.mls.remove_with(&group.group_id, leaf, CommitMeta { aad: &aad })?;
@@ -327,12 +327,13 @@ async fn remove_leaf_attempt(
     if output.epoch != group.epoch {
         return Err(fail("internal", "commit epoch"));
     }
+    let payload = super::commit_blob::spill(&pending, &mut header, &output.message)?;
     header.auth = if group.admin {
-        EnvAuth::AdminSig(sign_envelope(&group.owner_seed, &header, &output.message))
+        EnvAuth::AdminSig(sign_envelope(&group.owner_seed, &header, &payload))
     } else {
         let secrets =
             super::tokens::consume_reserved(&pending, group, TokenBucket::Commit, 4, now_ms)?;
-        let hash = header.bind_hash(&output.message);
+        let hash = header.bind_hash(&payload);
         let tokens: Vec<_> = secrets.iter().map(|secret| secret.bind(&hash)).collect();
         EnvAuth::CommitTokens(
             tokens.try_into().map_err(|_| fail("internal", "four removal tokens"))?,
@@ -341,9 +342,11 @@ async fn remove_leaf_attempt(
     if let Err(error) = header.check() {
         return Err(fail("internal", error.to_string()));
     }
-    let bytes = Envelope { header, payload: output.message.clone() }.encode();
+    let spilled = header.clone();
+    let bytes = Envelope { header, payload }.encode();
     commit::remember_outbox(&pending, group, bytes.clone(), "commit", now_ms)?;
     pending.commit_staged(parts.mls, &group.group_id, staged)?;
+    super::commit_blob::ensure_upload(parts, group, &spilled, now_ms).await?;
     let receipt = match commit::submit(parts, group, &bytes, "commit", now_ms).await {
         Ok(receipt) => receipt,
         Err(error) => {
@@ -359,7 +362,7 @@ async fn remove_leaf_attempt(
     commit::merge_own(parts, group, now_ms)?;
     parts.store.clear_outbox(&group.group_id)?;
     own_removal(parts, group, target, seq, receipt.appended_at_ms)?;
-    super::rotation::note_public(parts.store, group, rotated, receipt.appended_at_ms)?;
+    super::rotation::note_public(parts.store, group, &rotated, receipt.appended_at_ms)?;
     group.last_commit_ms = now_ms;
     group.log_seq = group.log_seq.max(seq);
     drop_roster(parts, &group.group_id, &target)?;

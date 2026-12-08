@@ -41,7 +41,7 @@ pub(crate) struct QueuedJoin {
     pub requested_at: u64,
     pub expires_at: u64,
     pub request_nonce: [u8; 16],
-    pub reply_hpke_pk: [u8; 32],
+    pub reply_hpke_pk: Vec<u8>,
     pub request_hash: [u8; 32],
     pub outcome: Option<ramflux_crypto::large_group::join_decision::JoinOutcomeReceipt>,
 }
@@ -180,7 +180,7 @@ pub(crate) async fn create(
         owner_p_pub: owner_p,
         token_root_pk,
         approval,
-        join_pk_0: join_pk,
+        join_pk_0: join_pk.clone(),
         tier: TIER_1000,
         created_at: now_ms,
         nonce,
@@ -307,7 +307,6 @@ pub(crate) async fn invite_put(
         &invite_id,
         &invite_sk,
         expires_at,
-        &group.join_pk,
     );
     let link = super::host::format_invite_link(&link_bytes)?;
     let record =
@@ -405,7 +404,7 @@ pub(crate) async fn submit(
             let pending = parts.store.staging();
             pending.clear_outbox(&group.group_id)?;
             if is_ban {
-                super::ban::clear_prepared_blob(&pending, &group.group_id)?;
+                super::commit_blob::clear(&pending, &group.group_id)?;
                 let staged = parts.mls.discard_own(&group.group_id)?;
                 pending.commit_staged(parts.mls, &group.group_id, staged)?;
             } else {
@@ -787,7 +786,8 @@ pub(crate) fn open_with_keys(
     sealed: &[u8],
     now_ms: u64,
 ) -> Result<Vec<u8>, SdkError> {
-    if ramflux_crypto::X25519KeyPair::from_seed(group.join_sk).public == group.join_pk
+    if group.join_sk != [0; 32]
+        && super::join_key::public_of(&group.join_sk)? == group.join_pk
         && let Ok(plain) = open_sealed(&group.join_sk, sealed)
     {
         return Ok(plain);
@@ -830,10 +830,11 @@ pub(crate) fn parse_pending(
             return Err(fail("bad_request", "pending request lifetime"));
         }
         let request_nonce = read_fixed(&mut dec)?;
-        let reply_hpke_pk = read_fixed(&mut dec)?;
+        let reply_hpke_pk =
+            read_var(&mut dec, ramflux_crypto::large_group::MAX_JOIN_PK_BYTES)?.to_vec();
         let request_signature = read_fixed(&mut dec)?;
         let request_hash = read_fixed(&mut dec)?;
-        let receipt = read_var(&mut dec, 2048)?;
+        let receipt = read_var(&mut dec, 8192)?;
         let outcome = if receipt.is_empty() {
             None
         } else {
@@ -849,7 +850,7 @@ pub(crate) fn parse_pending(
             join_pk_id,
             sealed: sealed.clone(),
             request_nonce,
-            reply_hpke_pk,
+            reply_hpke_pk: reply_hpke_pk.clone(),
             request_signature,
         };
         request

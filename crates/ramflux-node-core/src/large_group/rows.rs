@@ -6,7 +6,8 @@
 //! id, a session id, a source address or an arrival time; `appended_at` is the head chain's own
 //! time.
 
-use ramflux_crypto::large_group::{LgError, LgReader as Dec, LgWriter as Enc};
+use ramflux_crypto::large_group::join_decision::MAX_RECEIPT_BYTES;
+use ramflux_crypto::large_group::{LgError, LgReader as Dec, LgWriter as Enc, MAX_JOIN_PK_BYTES};
 
 use super::refusal::{LgRefusal, LgResult};
 
@@ -145,8 +146,8 @@ pub struct HeadRow {
     pub held_leave: Vec<u64>,
     /// Host time the oldest held leave arrived.
     pub held_leave_since_ms: u64,
-    /// Current join key.
-    pub join_pk: [u8; 32],
+    /// Current join key (an HPKE public key of the group suite).
+    pub join_pk: Vec<u8>,
     /// Pending requests in the member queue.
     pub pending_member: u32,
     /// Pending requests in the outsider queue.
@@ -197,7 +198,7 @@ impl HeadRow {
         put_u64_list(&mut enc, &self.held_admin);
         put_u64_list(&mut enc, &self.held_leave);
         enc.u64(self.held_leave_since_ms)
-            .fixed(&self.join_pk)
+            .var(&self.join_pk)
             .u32(self.pending_member)
             .u32(self.pending_outsider)
             .u64(self.voidable_seq)
@@ -241,7 +242,7 @@ impl HeadRow {
         let held_admin = get_u64_list(&mut dec, HELD_REFS_MAX)?;
         let held_leave = get_u64_list(&mut dec, HELD_REFS_MAX)?;
         let held_leave_since_ms = dec.u64().map_err(bad)?;
-        let join_pk = dec.fixed().map_err(bad)?;
+        let join_pk = dec.var(MAX_JOIN_PK_BYTES).map_err(bad)?.to_vec();
         let pending_member = dec.u32().map_err(bad)?;
         let pending_outsider = dec.u32().map_err(bad)?;
         let voidable_seq = dec.u64().map_err(bad)?;
@@ -355,7 +356,7 @@ pub struct JoinRow {
     pub key_package: Vec<u8>,
     pub sealed: Vec<u8>,
     pub request_nonce: [u8; 16],
-    pub reply_hpke_pk: [u8; 32],
+    pub reply_hpke_pk: Vec<u8>,
     pub request_signature: [u8; 64],
     pub request_hash: [u8; 32],
     pub receipt: Option<Vec<u8>>,
@@ -370,7 +371,7 @@ impl JoinRow {
             .var(&self.key_package)
             .var(&self.sealed)
             .fixed(&self.request_nonce)
-            .fixed(&self.reply_hpke_pk)
+            .var(&self.reply_hpke_pk)
             .fixed(&self.request_signature)
             .fixed(&self.request_hash)
             .var(self.receipt.as_deref().unwrap_or_default())
@@ -388,10 +389,10 @@ impl JoinRow {
         let key_package = d.var(MAX_JOIN_FIELD).map_err(bad)?.to_vec();
         let sealed = d.var(MAX_JOIN_FIELD).map_err(bad)?.to_vec();
         let request_nonce = d.fixed().map_err(bad)?;
-        let reply_hpke_pk = d.fixed().map_err(bad)?;
+        let reply_hpke_pk = d.var(MAX_JOIN_PK_BYTES).map_err(bad)?.to_vec();
         let request_signature = d.fixed().map_err(bad)?;
         let request_hash = d.fixed().map_err(bad)?;
-        let raw = d.var(2048).map_err(bad)?;
+        let raw = d.var(MAX_RECEIPT_BYTES).map_err(bad)?;
         let receipt = if raw.is_empty() { None } else { Some(raw.to_vec()) };
         let count = d.u8().map_err(bad)?;
         if count > 4 {

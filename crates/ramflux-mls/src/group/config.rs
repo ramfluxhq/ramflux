@@ -12,8 +12,8 @@ use openmls::prelude::{
 use super::conversation::RfConversation;
 use crate::credential::GroupKind;
 use crate::{
-    CREDENTIAL_TYPE_DEVICE, CREDENTIAL_TYPE_PSEUDONYM, KEY_PACKAGE_LIFETIME_SECS, MAX_PAST_EPOCHS,
-    MLS_SUITE, MlsError, PADDING_SIZE,
+    CREDENTIAL_TYPE_DEVICE, CREDENTIAL_TYPE_PSEUDONYM, DEFAULT_SUITE, KEY_PACKAGE_LIFETIME_SECS,
+    MAX_PAST_EPOCHS, MlsError, PADDING_SIZE, SUPPORTED_SUITES,
 };
 
 /// Sender ratchet tolerance of a group: five out-of-order messages.
@@ -32,7 +32,7 @@ fn ratchet(kind: GroupKind) -> SenderRatchetConfiguration {
     SenderRatchetConfiguration::new(tolerance, RATCHET_FORWARD_DISTANCE)
 }
 
-/// Capabilities of every own leaf: suite 0x0001 only, both rf credential types, the
+/// Capabilities of every own leaf: [`SUPPORTED_SUITES`] (0x0011 only), both rf credential types, the
 /// `rf_conversation` extension and the last-resort extension. Basic is added only under
 /// `itest-mls-debug` (interop), never in production.
 #[must_use]
@@ -45,7 +45,7 @@ pub fn capabilities() -> Capabilities {
         credentials.push(CredentialType::Basic);
     }
     Capabilities::builder()
-        .ciphersuites(vec![MLS_SUITE])
+        .ciphersuites(SUPPORTED_SUITES.to_vec())
         .extensions(vec![
             RfConversation::extension_type(),
             openmls::prelude::ExtensionType::LastResort,
@@ -123,7 +123,7 @@ pub fn create_config(
     binding: Option<&RfConversation>,
 ) -> Result<MlsGroupCreateConfig, MlsError> {
     Ok(MlsGroupCreateConfig::builder()
-        .ciphersuite(MLS_SUITE)
+        .ciphersuite(DEFAULT_SUITE)
         .wire_format_policy(PURE_CIPHERTEXT_WIRE_FORMAT_POLICY)
         .padding_size(PADDING_SIZE)
         .max_past_epochs(MAX_PAST_EPOCHS)

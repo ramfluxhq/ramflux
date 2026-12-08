@@ -17,7 +17,7 @@ const MAX_NOTES: usize = 2000;
 struct Note {
     p: [u8; 32],
     nonce: [u8; 16],
-    reply_pk: [u8; 32],
+    reply_pk: Vec<u8>,
     join_pk_id: [u8; 32],
     kind: u8,
     requested: u64,
@@ -58,7 +58,7 @@ pub(super) fn enqueue(
     notes.push(Note {
         p: row.p,
         nonce: row.request_nonce,
-        reply_pk: row.reply_hpke_pk,
+        reply_pk: row.reply_hpke_pk.clone(),
         join_pk_id: row.join_pk_id,
         kind: row.kind.code(),
         requested: row.requested_at,
@@ -169,7 +169,7 @@ pub(super) async fn drain(parts: &Parts<'_>, group: &GroupRow, now: u64) -> Resu
         requested_at: note.requested,
         expires_at: note.expires,
         request_nonce: note.nonce,
-        reply_hpke_pk: note.reply_pk,
+        reply_hpke_pk: note.reply_pk.clone(),
         request_hash: note.request_hash,
         outcome: None,
     };

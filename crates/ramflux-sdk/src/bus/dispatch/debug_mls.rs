@@ -58,7 +58,6 @@ mod enabled {
     };
 
     const MAX_EXPORT_LEN: usize = 1024;
-    const MAX_KAT_BYTES: usize = 8 * 1024 * 1024;
     const MAX_PATHS: usize = 64;
 
     pub(super) async fn dispatch(
@@ -140,7 +139,6 @@ mod enabled {
             "debug.mls.remove" => remove(mls, body),
             "debug.mls.status" => status(mls, body),
             "debug.mls.export" => export(mls, body),
-            "debug.mls.kat" => kat(body),
             "debug.mls.trust_pinned" => trust_pinned(mls, body),
             other => Err(bad(&format!("unknown method {other}"))),
         }
@@ -457,18 +455,6 @@ mod enabled {
         let secret = mls.export(&gid, text(body, "label")?, &context, len)?;
         // Secrets are never printed: only their BLAKE3 digest leaves the daemon.
         Ok(json!({ "blake3_hex": blake3::hash(&secret).to_hex().to_string() }))
-    }
-
-    fn kat(body: &Value) -> Result<Value, MlsError> {
-        let json_bytes = read_blob(&abs_path(body, "path")?, MAX_KAT_BYTES)?;
-        let handle = crate::mls::process_crypto()
-            .map_err(|_| MlsError::Internal("crypto provider is not initialised".to_owned()))?;
-        let report = ramflux_mls::kat::run_crypto_basics(handle.crypto(), &json_bytes)?;
-        Ok(json!({
-            "run": report.run,
-            "passed": report.passed,
-            "failed": report.failed,
-        }))
     }
 
     fn trust_pinned(mls: &Facade, body: &Value) -> Result<Value, MlsError> {

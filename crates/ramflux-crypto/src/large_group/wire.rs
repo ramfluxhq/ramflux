@@ -205,7 +205,9 @@ pub struct EnvHeader {
     /// One exact pending-request nonce per added pseudonym, in the same order.
     pub added_nonces: Vec<[u8; 16]>,
     pub removed: Vec<Removal>,
-    pub join_pk_new: Option<[u8; 32]>,
+    /// The next join key (an HPKE public key of the group suite, at most
+    /// [`super::MAX_JOIN_PK_BYTES`]).
+    pub join_pk_new: Option<Vec<u8>>,
     pub auth: EnvAuth,
 }
 
@@ -220,6 +222,28 @@ fn get_opt32(dec: &mut Dec<'_>) -> Result<Option<[u8; 32]>, LgError> {
     match dec.u8()? {
         0 => Ok(None),
         1 => Ok(Some(dec.fixed()?)),
+        _ => Err(LgError::Format("optional flag")),
+    }
+}
+
+fn put_opt_var(enc: &mut Enc, value: Option<&[u8]>) {
+    match value {
+        Some(bytes) => enc.u8(1).var(bytes),
+        None => enc.u8(0),
+    };
+}
+
+fn get_opt_join_pk(dec: &mut Dec<'_>) -> Result<Option<Vec<u8>>, LgError> {
+    match dec.u8()? {
+        0 => Ok(None),
+        1 => {
+            let key = dec.var(super::MAX_JOIN_PK_BYTES)?;
+            if key.is_empty() {
+                Err(LgError::Format("join key length"))
+            } else {
+                Ok(Some(key.to_vec()))
+            }
+        }
         _ => Err(LgError::Format("optional flag")),
     }
 }
@@ -388,7 +412,7 @@ impl EnvHeader {
         for removal in &self.removed {
             enc.fixed(&removal.p).u8(removal.ground.code());
         }
-        put_opt32(enc, self.join_pk_new.as_ref());
+        put_opt_var(enc, self.join_pk_new.as_deref());
     }
 
     fn write_auth(&self, enc: &mut Enc) {
@@ -520,7 +544,7 @@ impl EnvHeader {
         for _ in 0..removals {
             removed.push(Removal { p: dec.fixed()?, ground: RemoveGround::from_code(dec.u8()?)? });
         }
-        let join_pk_new = get_opt32(dec)?;
+        let join_pk_new = get_opt_join_pk(dec)?;
         let auth = match dec.u8()? {
             1 => EnvAuth::Token(Token::from_bytes(&dec.fixed::<TOKEN_LEN>()?)?),
             2 => EnvAuth::AdminSig(dec.fixed()?),
@@ -954,7 +978,8 @@ pub struct JoinRequest {
     pub join_pk_id: [u8; 32],
     pub sealed: Vec<u8>,
     pub request_nonce: [u8; 16],
-    pub reply_hpke_pk: [u8; 32],
+    /// HPKE public key of the group suite that private results are sealed to.
+    pub reply_hpke_pk: Vec<u8>,
     pub request_signature: [u8; 64],
 }
 
@@ -968,7 +993,7 @@ impl JoinRequest {
             .fixed(&self.join_pk_id)
             .fixed(blake3::hash(&self.sealed).as_bytes())
             .fixed(&self.request_nonce)
-            .fixed(&self.reply_hpke_pk);
+            .var(&self.reply_hpke_pk);
         out.finish()
     }
     #[must_use]
@@ -999,7 +1024,7 @@ impl JoinRequest {
             .fixed(&self.join_pk_id)
             .var(&self.sealed)
             .fixed(&self.request_nonce)
-            .fixed(&self.reply_hpke_pk)
+            .var(&self.reply_hpke_pk)
             .fixed(&self.request_signature);
         enc.finish()
     }
@@ -1018,10 +1043,13 @@ impl JoinRequest {
             join_pk_id: dec.fixed()?,
             sealed: dec.var(MAX_JOIN_SEALED)?.to_vec(),
             request_nonce: dec.fixed()?,
-            reply_hpke_pk: dec.fixed()?,
+            reply_hpke_pk: dec.var(super::MAX_JOIN_PK_BYTES)?.to_vec(),
             request_signature: dec.fixed()?,
         };
         dec.finish()?;
+        if req.reply_hpke_pk.is_empty() {
+            return Err(LgError::Format("reply key length"));
+        }
         if req.kind.token_bucket().is_some() {
             Token::from_bytes(&req.auth)?;
         }
@@ -1064,7 +1092,7 @@ pub fn join_bind(req: &JoinRequest) -> [u8; 32] {
         .fixed(&req.join_pk_id)
         .fixed(blake3::hash(&req.sealed).as_bytes())
         .fixed(&req.request_nonce)
-        .fixed(&req.reply_hpke_pk)
+        .var(&req.reply_hpke_pk)
         .fixed(&req.request_signature);
     *blake3::hash(&enc.finish()).as_bytes()
 }
@@ -1358,7 +1386,7 @@ mod tests {
             join_pk_id: [3; 32],
             sealed: vec![4; 30],
             request_nonce: [1; 16],
-            reply_hpke_pk: [2; 32],
+            reply_hpke_pk: vec![2; 1216],
             request_signature: [3; 64],
         };
         let decoded = JoinRequest::decode(&request.encode()).expect("test: join decodes");

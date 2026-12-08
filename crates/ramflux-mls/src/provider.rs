@@ -65,7 +65,6 @@ impl<'k, K: MlsKv> RfMlsProvider<'k, K> {
 
 impl<'k, K: MlsKv> OpenMlsProvider for RfMlsProvider<'k, K> {
     type CryptoProvider = RustCrypto;
-    type RandProvider = RustCrypto;
     type StorageProvider = MlsStorage<'k, K>;
 
     fn storage(&self) -> &Self::StorageProvider {
@@ -73,10 +72,6 @@ impl<'k, K: MlsKv> OpenMlsProvider for RfMlsProvider<'k, K> {
     }
 
     fn crypto(&self) -> &Self::CryptoProvider {
-        self.crypto.crypto()
-    }
-
-    fn rand(&self) -> &Self::RandProvider {
         self.crypto.crypto()
     }
 }

@@ -167,7 +167,7 @@ pub(super) fn binding_size(
     let mut sizing = header.clone();
     // Reserve the optional late blob reference as well; no synthetic header leaves this function.
     sizing.blob_ref = Some([0; 32]);
-    sizing.join_pk_new = Some([0; 32]);
+    sizing.join_pk_new = Some(vec![0; ramflux_crypto::large_group::MAX_JOIN_PK_BYTES]);
     Ok(encode_binding(&admission, &super::display::our_p(&group.owner_seed), 0, &sizing, &[0; 32])?
         .len())
 }

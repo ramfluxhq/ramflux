@@ -13,6 +13,9 @@ pub const BATCH_SIZE: usize = 20;
 pub const TIER_1000: u32 = 1_000;
 /// Leaf cap of the 1 000 tier, applied on create, join and receive.
 pub const LEAF_CAP: u32 = 3_000;
+/// Largest HPKE public key of a group join key or a join reply key, in bytes. The group suite
+/// 0x0011 (X-Wing) uses 1216-byte keys; the cap leaves room for a later suite.
+pub const MAX_JOIN_PK_BYTES: usize = 2048;
 /// `info(te, bucket)` is 14 + 32 + 4 + 1 bytes.
 pub const TOKEN_INFO_LEN: usize = 51;
 
@@ -29,7 +32,8 @@ pub struct Genesis {
     pub token_root_pk: [u8; 32],
     /// Join approval ON: an invite join is valid only in an admin-committed commit.
     pub approval: bool,
-    pub join_pk_0: [u8; 32],
+    /// The first join key: an HPKE public key of the group suite, at most [`MAX_JOIN_PK_BYTES`].
+    pub join_pk_0: Vec<u8>,
     /// Always [`TIER_1000`] in the beta.
     pub tier: u32,
     pub created_at: u64,
@@ -37,12 +41,19 @@ pub struct Genesis {
 }
 
 impl Genesis {
-    /// Refuses a tier other than [`TIER_1000`] (`tier_unavailable`).
+    /// Refuses a tier other than [`TIER_1000`] (`tier_unavailable`) and an empty or oversized
+    /// join key.
     ///
     /// # Errors
-    /// Returns a format error for any other tier.
+    /// Returns a format error for any other tier or join key length.
     pub fn check(&self) -> Result<(), LgError> {
-        if self.tier == TIER_1000 { Ok(()) } else { Err(LgError::Format("tier_unavailable")) }
+        if self.tier != TIER_1000 {
+            return Err(LgError::Format("tier_unavailable"));
+        }
+        if self.join_pk_0.is_empty() || self.join_pk_0.len() > MAX_JOIN_PK_BYTES {
+            return Err(LgError::Format("join key length"));
+        }
+        Ok(())
     }
 
     /// Canonical bytes (the `group_id` preimage).
@@ -54,7 +65,7 @@ impl Genesis {
             .fixed(&self.owner_p_pub)
             .fixed(&self.token_root_pk)
             .u8(u8::from(self.approval))
-            .fixed(&self.join_pk_0)
+            .var(&self.join_pk_0)
             .u32(self.tier)
             .u64(self.created_at)
             .fixed(&self.nonce);
@@ -81,7 +92,7 @@ impl Genesis {
                 1 => true,
                 _ => return Err(LgError::Format("approval flag")),
             },
-            join_pk_0: dec.fixed()?,
+            join_pk_0: dec.var(MAX_JOIN_PK_BYTES)?.to_vec(),
             tier: dec.u32()?,
             created_at: dec.u64()?,
             nonce: dec.fixed()?,
@@ -130,7 +141,7 @@ mod tests {
             owner_p_pub: [2; 32],
             token_root_pk: [3; 32],
             approval: true,
-            join_pk_0: [4; 32],
+            join_pk_0: vec![4; 1216],
             tier: TIER_1000,
             created_at: 7,
             nonce: [5; 32],
