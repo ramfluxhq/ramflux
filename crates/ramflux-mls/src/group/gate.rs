@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use openmls::prelude::Extensions;
 use openmls::prelude::{
-    CredentialType, KeyPackage, LeafNodeIndex, LeafNodeLifetimePolicy, LeafNodeParameters, Member,
+    CredentialType, KeyPackage, LeafNodeIndex, LeafNodeLifetimePolicy, Member,
     MlsGroup, MlsMessageOut, ProcessMessageError, ProcessedMessageContent, ProtocolMessage, Sender,
     StagedCommit, StagedWelcome, ValidationError, Welcome,
 };
@@ -35,7 +35,8 @@ use crate::provider::RfMlsProvider;
 use crate::signer::LeafSigner;
 use crate::storage::kv::{MlsKv, MlsKvError};
 use crate::{
-    CREDENTIAL_TYPE_DEVICE, CREDENTIAL_TYPE_PSEUDONYM, LEAF_CAP, MlsError, suite_supported,
+    CREDENTIAL_TYPE_DEVICE, CREDENTIAL_TYPE_PSEUDONYM, LEAF_CAP, MAX_PENDING_PROPOSALS, MlsError,
+    suite_supported,
 };
 use ramflux_crypto::large_group::Genesis;
 
@@ -556,10 +557,23 @@ impl<K: MlsKv> Gate<'_, '_, K> {
     ) -> Result<MlsMessageOut, MlsError> {
         Self::refuse_if_staged(group)?;
         group.set_aad(meta.aad.to_vec());
+        // An update commits no stored proposal: an Add there would need a Welcome this call does
+        // not return, and a Remove would change membership the caller did not ask for. Stored
+        // proposals are committed only by `stage_commit_pending`.
         let bundle = group
-            .self_update(self.provider, signer, LeafNodeParameters::default())
+            .commit_builder()
+            .consume_proposal_store(false)
+            .force_self_update(true)
+            .load_psks(self.provider.storage())
+            .map_err(MlsError::mls)?
+            .build(self.provider.crypto(), signer, |_| true)
+            .map_err(MlsError::mls)?
+            .stage_commit(self.provider)
             .map_err(MlsError::mls)?;
-        let (commit, _welcome, _group_info) = bundle.into_contents();
+        let (commit, welcome, _group_info) = bundle.into_messages();
+        if welcome.is_some() {
+            return Err(MlsError::internal("an update commit produced a Welcome"));
+        }
         self.check_own(group, LEAF_CAP, meta)?;
         Ok(commit)
     }
@@ -604,6 +618,13 @@ impl<K: MlsKv> Gate<'_, '_, K> {
         expected: Option<&ExpectedPrincipals>,
         genesis: Option<&[u8]>,
     ) -> Result<JoinedGroup, MlsError> {
+        // One encrypted group secret per added member: never more than the largest leaf cap.
+        if welcome.secrets().len() > LEAF_CAP {
+            return Err(MlsError::TooLarge(format!(
+                "{} welcome secrets, limit {LEAF_CAP}",
+                welcome.secrets().len()
+            )));
+        }
         // Rule V (W2): leaf-node lifetime validation is skipped; members are checked by V1 only.
         let staged = StagedWelcome::build_from_welcome(
             self.provider,
@@ -728,6 +749,9 @@ impl<K: MlsKv> Gate<'_, '_, K> {
             ProcessedMessageContent::ProposalMessage(queued) => {
                 check_proposal_type(queued.proposal())?;
                 check_sender(queued.sender())?;
+                if group.pending_proposals().count() >= MAX_PENDING_PROPOSALS {
+                    return Err(policy("the pending proposal store is full"));
+                }
                 group
                     .store_pending_proposal(self.provider.storage(), *queued)
                     .map_err(MlsError::Storage)?;

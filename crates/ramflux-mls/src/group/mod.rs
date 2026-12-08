@@ -26,6 +26,7 @@ use openmls::prelude::{
 };
 use openmls_traits::OpenMlsProvider as _;
 use openmls_traits::crypto::OpenMlsCrypto as _;
+use openmls_traits::storage::StorageProvider as _;
 use tls_codec::Deserialize as _;
 use zeroize::Zeroizing;
 
@@ -541,7 +542,7 @@ impl<K: MlsKv> Mls<K> {
         let credential_bytes = credential_with_key.credential.serialized_content().len();
         Self::store_signer(&op, &signer)?;
         let mut builder = KeyPackage::builder()
-            .key_package_lifetime(config::key_package_lifetime())
+            .key_package_lifetime(config::key_package_lifetime()?)
             .leaf_node_capabilities(config::capabilities());
         if last_resort {
             builder = builder.mark_as_last_resort();
@@ -899,6 +900,8 @@ impl<K: MlsKv> Mls<K> {
             .own_leaf_node()
             .map(|leaf| leaf.signature_key().as_slice().to_vec())
             .ok_or_else(|| MlsError::internal("own leaf is missing"))?;
+        let epoch_before = loaded.group.epoch();
+        let own_leaf = loaded.group.own_leaf_index();
         let received =
             op.gate(loaded.kind).process(&mut loaded.group, protocol, loaded.leaf_cap)?;
         if loaded.kind == GroupKind::Group
@@ -908,6 +911,17 @@ impl<K: MlsKv> Mls<K> {
             // Keeping an inactive OpenMLS group would retain old epoch secrets and
             // prevent a subsequent Welcome from establishing a fresh membership.
             loaded.group.delete(op.provider.storage()).map_err(MlsError::mls)?;
+            // The removal merged the public state only: the group moved to the next epoch, so
+            // `delete` erased that epoch's (absent) key pairs. Erase the private keys of the
+            // epoch this member was removed from.
+            op.provider
+                .storage()
+                .delete_encryption_epoch_key_pairs(
+                    loaded.group.group_id(),
+                    &epoch_before,
+                    own_leaf.u32(),
+                )
+                .map_err(MlsError::Storage)?;
             let storage = op.provider.mls_storage();
             storage.rf_delete(RF_LABEL_GROUP_KIND, &group_id)?;
             storage.rf_delete(RF_LABEL_GROUP_TIER, &group_id)?;
@@ -1079,6 +1093,19 @@ impl<K: MlsKv> Mls<K> {
             .map(|leaf| leaf.signature_key().as_slice().to_vec())
             .ok_or_else(|| MlsError::internal("own leaf is missing"))?;
         loaded.group.delete(op.provider.storage()).map_err(MlsError::mls)?;
+        if !loaded.group.is_active() {
+            // An evicted group merged its removal publicly and sits one epoch past its last key
+            // pairs, which `delete` does not reach.
+            let previous = loaded.group.epoch().as_u64().saturating_sub(1);
+            op.provider
+                .storage()
+                .delete_encryption_epoch_key_pairs(
+                    loaded.group.group_id(),
+                    &openmls::prelude::GroupEpoch::from(previous),
+                    loaded.group.own_leaf_index().u32(),
+                )
+                .map_err(MlsError::Storage)?;
+        }
         let storage = op.provider.mls_storage();
         storage.rf_delete(RF_LABEL_GROUP_KIND, group_id)?;
         storage.rf_delete(RF_LABEL_GROUP_TIER, group_id)?;

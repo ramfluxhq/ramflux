@@ -93,14 +93,25 @@ fn group_context_extensions(
     }
 }
 
-/// Lifetime of a `KeyPackage` and of a group creator's leaf: 30 days.
-#[must_use]
-pub fn key_package_lifetime() -> Lifetime {
-    Lifetime::new(KEY_PACKAGE_LIFETIME_SECS)
+/// Clock skew allowance of a fresh lifetime: `not_before` lies one hour in the past (the value
+/// `Lifetime::new` uses).
+const LIFETIME_MARGIN_SECS: u64 = 3_600;
+
+/// Lifetime of a `KeyPackage` and of a group creator's leaf: 30 days. Built from the checked
+/// clock with `Lifetime::init`, because `Lifetime::new` panics on a clock before 1970.
+///
+/// # Errors
+/// The system clock is before 1970.
+pub fn key_package_lifetime() -> Result<Lifetime, MlsError> {
+    let now = super::unix_now()?;
+    Ok(Lifetime::init(
+        now.saturating_sub(LIFETIME_MARGIN_SECS),
+        now.saturating_add(KEY_PACKAGE_LIFETIME_SECS),
+    ))
 }
 
 /// Join configuration (also stored with every group): pure ciphertext, padding 32, three past
-/// epochs, ratchet tree inside the Welcome. The sender ratchet tolerance depends on the kind
+/// epochs, no resumption PSKs (no PSK proposal is accepted), ratchet tree inside the Welcome. The sender ratchet tolerance depends on the kind
 /// (`dm`/`self` 16, group 5).
 #[must_use]
 pub fn join_config(kind: GroupKind) -> MlsGroupJoinConfig {
@@ -108,6 +119,7 @@ pub fn join_config(kind: GroupKind) -> MlsGroupJoinConfig {
         .wire_format_policy(PURE_CIPHERTEXT_WIRE_FORMAT_POLICY)
         .padding_size(PADDING_SIZE)
         .max_past_epochs(MAX_PAST_EPOCHS)
+        .number_of_resumption_psks(0)
         .use_ratchet_tree_extension(true)
         .sender_ratchet_configuration(ratchet(kind))
         .build()
@@ -127,9 +139,10 @@ pub fn create_config(
         .wire_format_policy(PURE_CIPHERTEXT_WIRE_FORMAT_POLICY)
         .padding_size(PADDING_SIZE)
         .max_past_epochs(MAX_PAST_EPOCHS)
+        .number_of_resumption_psks(0)
         .use_ratchet_tree_extension(true)
         .sender_ratchet_configuration(ratchet(kind))
-        .lifetime(key_package_lifetime())
+        .lifetime(key_package_lifetime()?)
         .capabilities(capabilities())
         .with_group_context_extensions(group_context_extensions(kind, binding)?)
         .build())

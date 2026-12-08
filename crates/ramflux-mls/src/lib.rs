@@ -99,6 +99,9 @@ pub const MAX_STORED_VALUE_BYTES: usize = 64 * 1024 * 1024;
 pub const KEY_PACKAGE_LIFETIME_SECS: u64 = 30 * 86_400;
 /// Number of past epochs whose receive secrets are kept.
 pub const MAX_PAST_EPOCHS: usize = 3;
+/// Largest number of received proposals a group stores between two commits; a further one is
+/// refused, which bounds the proposal rows of one epoch.
+pub const MAX_PENDING_PROPOSALS: usize = 256;
 /// Padding block size of private messages.
 pub const PADDING_SIZE: usize = 32;
 /// Leaf cap of the 1 000 member tier (the only tier of the beta), applied on create, join and

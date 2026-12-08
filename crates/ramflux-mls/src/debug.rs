@@ -401,7 +401,7 @@ impl<K: MlsKv> Mls<K> {
             (DEFAULT_SUITE, config::capabilities())
         };
         let bundle = KeyPackage::builder()
-            .key_package_lifetime(config::key_package_lifetime())
+            .key_package_lifetime(config::key_package_lifetime()?)
             .leaf_node_capabilities(capabilities)
             .build(ciphersuite, &op.provider, &leaf_signer, credential_with_key)
             .map_err(MlsError::mls)?;
@@ -463,7 +463,7 @@ impl<K: MlsKv> Mls<K> {
             let own_provider = RfMlsProvider::new(&self.crypto, &own_scratch);
             let provider = if keep { &own_provider } else { &shared_provider };
             let bundle = KeyPackage::builder()
-                .key_package_lifetime(config::key_package_lifetime())
+                .key_package_lifetime(config::key_package_lifetime()?)
                 .leaf_node_capabilities(config::capabilities())
                 .build(DEFAULT_SUITE, provider, &signer, credential_with_key)
                 .map_err(MlsError::mls)?;
