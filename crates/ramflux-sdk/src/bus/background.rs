@@ -72,6 +72,7 @@ impl Supervisor {
     pub(super) async fn suspend_for_background(&self) -> Result<(), SdkError> {
         let control = self.app_control.lock().await;
         if self.config.background.load(Ordering::Acquire) && self.root_lease.borrow().is_none() {
+            crate::gateway::request_pool::close_all();
             ramflux_transport::drain_abandoned_quic().await;
             return Ok(());
         }
@@ -81,7 +82,9 @@ impl Supervisor {
         let accounts = self.accounts.borrow().values().cloned().collect::<Vec<_>>();
         let parked = self.park_actors(&node, &accounts).await;
         let released = parked.and_then(|()| self.index.release_files().map_err(SdkError::from));
-        // Stop has dropped every QUIC client. Return only after those UDP sockets close.
+        // Stop has dropped every QUIC client; kept request connections close here. Return only
+        // after those UDP sockets close.
+        crate::gateway::request_pool::close_all();
         ramflux_transport::drain_abandoned_quic().await;
         if let Err(error) = released {
             // Release can fail after earlier actors (or SQLite itself) have closed files.

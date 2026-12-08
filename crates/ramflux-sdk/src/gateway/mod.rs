@@ -7,6 +7,7 @@ pub(crate) mod call_resolution;
 pub mod device_policy;
 pub mod engine;
 mod ephemeral;
+pub(crate) mod request_pool;
 pub(crate) mod transport_opener;
 pub(crate) use access::GatewayPushAccess;
 pub use access::{GatewayCallFuture, GatewaySessionAccess};

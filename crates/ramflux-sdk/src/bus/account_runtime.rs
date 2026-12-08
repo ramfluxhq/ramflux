@@ -148,6 +148,8 @@ pub(super) async fn run_async(bootstrap: Bootstrap) -> Result<(), SdkError> {
         shutdown,
         ready,
     } = bootstrap;
+    // Anonymous group sockets dial with this host's per-network path memory.
+    config.network_monitor.install_for_anonymous_dials();
     #[cfg(test)]
     let timeouts = {
         let mut timeouts = timeouts;
