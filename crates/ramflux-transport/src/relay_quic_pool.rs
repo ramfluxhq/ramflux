@@ -35,12 +35,16 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use tokio::sync::{Mutex, Notify};
 
 use crate::TransportError;
+use crate::connection_policy::{CarrierKind, DialInputs, DialPlan, PathMemory};
 use crate::quic_gateway::relay_client_quic_bind_addr;
-use crate::tls_config::relay_quic_pool_client_config;
-use crate::{
-    GatewayQuicRequest, GatewayQuicResponse, QuicConnectPhase, QuicGatewayClient, QuicRequestPhase,
-    RelayClientQuicConfig,
+use crate::relay_carrier::{
+    RelayCarrierConnection, RelayCarrierHint, RelayCarrierHintSource, RelayDialTarget,
+    collapse_dial_failures, dial_relay,
 };
+#[cfg(test)]
+use crate::relay_carrier::{map_connect_phase, map_request_phase};
+use crate::tls_config::relay_quic_pool_client_config;
+use crate::{GatewayQuicRequest, GatewayQuicResponse, RelayClientQuicConfig};
 
 /// Backstop poll interval for a single-flight waiter: even if a `notify_waiters()` is ever missed,
 /// re-check pool state at least this often instead of blocking forever (mirrors the mesh pool).
@@ -258,7 +262,7 @@ impl RelayQuicRequestError {
 /// eviction target exactly the connection a failed request used, so a slow task cannot delete a
 /// newer connection that another task has already installed.
 struct PooledConnection {
-    client: Arc<QuicGatewayClient>,
+    client: RelayCarrierConnection,
     generation: u64,
 }
 
@@ -283,6 +287,8 @@ struct PerKeyState {
     users: AtomicUsize,
     retiring: AtomicBool,
     notify: Notify,
+    /// The carrier that last completed a handshake to this relay, per network.
+    carriers: std::sync::Mutex<PathMemory>,
 }
 
 impl PerKeyState {
@@ -421,6 +427,7 @@ pub struct RelayQuicPool {
     keys: ArcSwap<HashMap<RelayQuicPoolKey, Arc<PerKeyState>>>,
     write_lock: Mutex<()>,
     metrics: RelayQuicPoolMetrics,
+    carrier_hint: Option<RelayCarrierHintSource>,
 }
 
 impl RelayQuicPool {
@@ -431,7 +438,17 @@ impl RelayQuicPool {
             keys: ArcSwap::from_pointee(HashMap::new()),
             write_lock: Mutex::new(()),
             metrics: RelayQuicPoolMetrics::default(),
+            carrier_hint: None,
         }
+    }
+
+    /// A pool whose carrier choice also follows `hint`: the current network keys the relay's own
+    /// carrier memory, and a gateway that remembers TCP-TLS on this network skips QUIC.
+    #[must_use]
+    pub fn with_carrier_hint(config: RelayQuicPoolConfig, hint: RelayCarrierHintSource) -> Self {
+        let mut pool = Self::new(config);
+        pool.carrier_hint = Some(hint);
+        pool
     }
 
     #[must_use]
@@ -480,9 +497,14 @@ impl RelayQuicPool {
         // returns them exactly once.
         let _admission = AdmissionGuard::new(state, &self.metrics);
 
-        match connection.client.request_pooled(request).await {
+        match connection.client.request(request).await {
             Ok(response) => Ok(response),
-            Err(phase) => {
+            // The TCP-TLS lane had no free stream in time; the lane itself is healthy.
+            Err(error @ RelayQuicRequestError::Backpressure { .. }) => {
+                self.metrics.backpressure.fetch_add(1, Ordering::Relaxed);
+                Err(error)
+            }
+            Err(classified) => {
                 // No complete application response: close and evict this exact generation so the
                 // next request reconnects; a newer connection installed by another task is left
                 // untouched (generation guard).
@@ -490,7 +512,6 @@ impl RelayQuicPool {
                 if state.evict_generation(generation) {
                     state.notify.notify_waiters();
                 }
-                let classified = map_request_phase(phase);
                 if matches!(classified, RelayQuicRequestError::RequestTimeout(_)) {
                     self.metrics.request_timeout.fetch_add(1, Ordering::Relaxed);
                 }
@@ -622,35 +643,72 @@ impl RelayQuicPool {
         }
     }
 
+    /// Dials the relay with the gateway's `Auto` plan (QUIC first, TCP-TLS one stagger later, the
+    /// same handshake budget per leg) and stores the winner. The relay TCP-TLS listener shares the
+    /// QUIC listener's address, so both legs dial `config.peer_addr`.
     async fn connect_and_store(
         &self,
         state: &PerKeyState,
         config: &RelayClientQuicConfig,
     ) -> Result<Arc<PooledConnection>, RelayQuicRequestError> {
-        let client_config = relay_quic_pool_client_config(
+        let quic_config = relay_quic_pool_client_config(
             &config.ca_cert,
             self.config.timeouts.idle,
             self.config.timeouts.keepalive,
         )
         .map_err(map_client_config_error)?;
-        let bind_addr = relay_client_quic_bind_addr(config.peer_addr);
-        let client = QuicGatewayClient::connect_pooled(
-            bind_addr,
-            config.peer_addr,
-            &config.server_name,
-            client_config,
-            self.config.timeouts.connect_handshake,
-            self.config.timeouts.request,
-        )
-        .await
-        .map_err(map_connect_phase)?;
+        let hint = self.carrier_hint.as_ref().map_or_else(RelayCarrierHint::default, |hint| hint());
+        let remembered = state
+            .carriers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remembered(hint.network, std::time::Instant::now())
+            .or(hint.gateway_remembered.filter(|carrier| *carrier == CarrierKind::TcpTls));
+        let plan = DialPlan::auto(DialInputs { remembered, http_proxy: false });
+        let target = RelayDialTarget {
+            bind_addr: relay_client_quic_bind_addr(config.peer_addr),
+            peer_addr: config.peer_addr,
+            server_name: config.server_name.clone(),
+            ca_cert: config.ca_cert.clone(),
+            quic_config,
+            handshake_timeout: self.config.timeouts.connect_handshake,
+            request_timeout: self.config.timeouts.request,
+            idle_timeout: self.config.timeouts.idle,
+        };
+        let client = match dial_relay(target, &plan).await {
+            Ok(client) => client,
+            Err(failures) => {
+                let mut carriers =
+                    state.carriers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                for carrier in [CarrierKind::Quic, CarrierKind::TcpTls] {
+                    carriers.record_failure(hint.network, carrier);
+                }
+                return Err(collapse_dial_failures(failures));
+            }
+        };
+        let carrier = client.carrier();
+        state.carriers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).record_success(
+            hint.network,
+            carrier,
+            std::time::Instant::now(),
+        );
+        if carrier == CarrierKind::TcpTls {
+            tracing::warn!(
+                carrier = carrier.label(),
+                relay_addr = %config.peer_addr,
+                quic_in_plan = plan.contains(CarrierKind::Quic),
+                "relay QUIC unavailable or slower; object transfer uses TCP-TLS"
+            );
+        } else {
+            tracing::info!(carrier = carrier.label(), relay_addr = %config.peer_addr, "relay carrier connected");
+        }
         let generation = state.generation.fetch_add(1, Ordering::AcqRel) + 1;
         if generation <= 1 {
             self.metrics.connect.fetch_add(1, Ordering::Relaxed);
         } else {
             self.metrics.reconnect.fetch_add(1, Ordering::Relaxed);
         }
-        let connection = Arc::new(PooledConnection { client: Arc::new(client), generation });
+        let connection = Arc::new(PooledConnection { client, generation });
         state.connection.store(Some(Arc::clone(&connection)));
         Ok(connection)
     }
@@ -663,29 +721,6 @@ impl RelayQuicPool {
     #[cfg(test)]
     fn debug_in_flight(&self, key: &RelayQuicPoolKey) -> usize {
         self.keys.load().get(key).map_or(0, |state| state.in_flight.load(Ordering::SeqCst))
-    }
-}
-
-/// Preserves typed TLS alerts as `PeerAuth` while keeping transport handshake failures distinct.
-fn map_connect_phase(phase: QuicConnectPhase) -> RelayQuicRequestError {
-    match phase {
-        QuicConnectPhase::Setup(message) => RelayQuicRequestError::Connect(message),
-        QuicConnectPhase::HandshakeTimeout => RelayQuicRequestError::Handshake(
-            "handshake did not complete before deadline".to_owned(),
-        ),
-        QuicConnectPhase::HandshakeFailed(message) => RelayQuicRequestError::Handshake(message),
-        QuicConnectPhase::HandshakeSecurity(message) => RelayQuicRequestError::PeerAuth(message),
-    }
-}
-
-fn map_request_phase(phase: QuicRequestPhase) -> RelayQuicRequestError {
-    match phase {
-        QuicRequestPhase::RequestTimeout => RelayQuicRequestError::RequestTimeout(
-            "no complete application response before deadline".to_owned(),
-        ),
-        QuicRequestPhase::ConnectionLost(message) => RelayQuicRequestError::ConnectionLost(message),
-        QuicRequestPhase::Protocol(message) => RelayQuicRequestError::Protocol(message),
-        QuicRequestPhase::Security(message) => RelayQuicRequestError::PeerAuth(message),
     }
 }
 
@@ -703,7 +738,7 @@ fn map_client_config_error(error: TransportError) -> RelayQuicRequestError {
 const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<RelayQuicPool>();
-    assert_send_sync::<Arc<QuicGatewayClient>>();
+    assert_send_sync::<RelayCarrierConnection>();
     assert_send_sync::<RelayQuicRequestError>();
 };
 

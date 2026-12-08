@@ -699,7 +699,13 @@ impl LocalBusAccountState {
                     "relay QUIC pool config: {error}"
                 )))
             })?;
-        let pool = std::sync::Arc::new(ramflux_transport::RelayQuicPool::new(config));
+        // The relay follows the gateway's network memory: the same network key, and a gateway
+        // that remembers TCP-TLS here makes the relay skip QUIC as well.
+        let monitor = self.gateway_config.network_monitor.clone();
+        let hint: ramflux_transport::RelayCarrierHintSource =
+            std::sync::Arc::new(move || monitor.relay_carrier_hint(std::time::Instant::now()));
+        let pool =
+            std::sync::Arc::new(ramflux_transport::RelayQuicPool::with_carrier_hint(config, hint));
         self.relay_quic_pool = Some(std::sync::Arc::clone(&pool));
         Ok(pool)
     }

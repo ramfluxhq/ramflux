@@ -161,6 +161,15 @@ impl NetworkMonitor {
         });
     }
 
+    /// The current network and the gateway's remembered carrier on it, read by the relay pool
+    /// on each dial. The relay keeps its own memory and never writes this one.
+    pub(crate) fn relay_carrier_hint(&self, now: Instant) -> ramflux_transport::RelayCarrierHint {
+        let network = self.current_network();
+        let gateway_remembered =
+            self.with_memory(|memory| memory.remembered(network.digest(), now));
+        ramflux_transport::RelayCarrierHint { network: network.digest(), gateway_remembered }
+    }
+
     /// The carrier remembered for the current network, for diagnostics and tests.
     #[must_use]
     pub fn remembered_carrier_label(&self) -> Option<&'static str> {

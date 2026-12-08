@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Span Brain
 
-//! Client QUIC listener, dispatch context, and request metrics.
+//! Client QUIC listener, dispatch context, and request metrics. The TCP-TLS listener in
+//! `tcp_service` shares the context, the dispatch bound and the runtime.
 
 use crate::client_quic::relay_client_quic_route;
 use crate::config::{
@@ -67,7 +68,7 @@ pub(crate) struct RelayClientQuicContext {
 /// the snapshot, so concurrent requests verify and commit in parallel and the store's commit writer
 /// can batch them. The in-flight guard travels with the blocking task and is handed back, so it
 /// outlives the dispatch even if the connection task is cancelled; a failed task answers `500`.
-async fn dispatch_off_runtime(
+pub(crate) async fn dispatch_off_runtime(
     context: &RelayClientQuicContext,
     request: Arc<ramflux_transport::GatewayQuicRequest>,
     in_flight: ramflux_node_core::InFlightGuard,
@@ -156,6 +157,9 @@ pub(crate) fn serve_relay_client_quic(
 ) -> anyhow::Result<()> {
     let addr = relay_client_quic_addr()?;
     let server_config = validate_relay_client_quic_tls(config)?;
+    // The TCP-TLS carrier shares the QUIC address (as the gateway does) and is bound here, so a
+    // taken port or bad credentials fail startup.
+    let tcp_listener = crate::tcp_service::bind_relay_client_tcp(addr, config)?;
     let dispatch_max = relay_client_quic_dispatch_max()?;
     let context = RelayClientQuicContext {
         metrics: RelayClientQuicMetrics::default(),
@@ -177,13 +181,22 @@ pub(crate) fn serve_relay_client_quic(
             }
         };
         runtime.block_on(async move {
+            let quic_context = context.clone();
+            let quic = async move {
+                if let Err(error) = run_relay_client_quic(addr, server_config, quic_context).await {
+                    tracing::error!(%error, "relay client QUIC listener stopped");
+                }
+            };
+            let tcp = async move {
+                if let Err(error) =
+                    crate::tcp_service::run_relay_client_tcp(tcp_listener, context).await
+                {
+                    tracing::error!(%error, "relay client TCP-TLS listener stopped");
+                }
+            };
             tokio::select! {
                 () = shutdown.cancelled() => {}
-                result = run_relay_client_quic(addr, server_config, context) => {
-                    if let Err(error) = result {
-                        tracing::error!(%error, "relay client QUIC listener stopped");
-                    }
-                }
+                ((), ()) = async { tokio::join!(quic, tcp) } => {}
             }
         });
         ramflux_node_core::drain_service_runtime(runtime);
