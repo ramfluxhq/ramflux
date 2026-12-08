@@ -35,11 +35,11 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use tokio::sync::{Mutex, Notify};
 
 use crate::TransportError;
-use crate::connection_policy::{CarrierKind, DialInputs, DialPlan, PathMemory};
+use crate::connection_policy::{CarrierKind, PathMemory};
 use crate::quic_gateway::relay_client_quic_bind_addr;
 use crate::relay_carrier::{
     RelayCarrierConnection, RelayCarrierHint, RelayCarrierHintSource, RelayDialTarget,
-    collapse_dial_failures, dial_relay,
+    collapse_dial_failures, dial_relay, relay_dial_legs,
 };
 #[cfg(test)]
 use crate::relay_carrier::{map_connect_phase, map_request_phase};
@@ -643,9 +643,10 @@ impl RelayQuicPool {
         }
     }
 
-    /// Dials the relay with the gateway's `Auto` plan (QUIC first, TCP-TLS one stagger later, the
-    /// same handshake budget per leg) and stores the winner. The relay TCP-TLS listener shares the
-    /// QUIC listener's address, so both legs dial `config.peer_addr`.
+    /// Dials the relay over [`relay_dial_legs`] (QUIC first and TCP-TLS one stagger later; a
+    /// remembered TCP-TLS path goes first with QUIC still racing; the same handshake budget per
+    /// leg) and stores the winner. The relay TCP-TLS listener shares the QUIC listener's address,
+    /// so both legs dial `config.peer_addr`.
     async fn connect_and_store(
         &self,
         state: &PerKeyState,
@@ -664,7 +665,7 @@ impl RelayQuicPool {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remembered(hint.network, std::time::Instant::now())
             .or(hint.gateway_remembered.filter(|carrier| *carrier == CarrierKind::TcpTls));
-        let plan = DialPlan::auto(DialInputs { remembered, http_proxy: false });
+        let legs = relay_dial_legs(remembered);
         let target = RelayDialTarget {
             bind_addr: relay_client_quic_bind_addr(config.peer_addr),
             peer_addr: config.peer_addr,
@@ -675,7 +676,7 @@ impl RelayQuicPool {
             request_timeout: self.config.timeouts.request,
             idle_timeout: self.config.timeouts.idle,
         };
-        let client = match dial_relay(target, &plan).await {
+        let client = match dial_relay(target, &legs).await {
             Ok(client) => client,
             Err(failures) => {
                 let mut carriers =
@@ -696,7 +697,7 @@ impl RelayQuicPool {
             tracing::warn!(
                 carrier = carrier.label(),
                 relay_addr = %config.peer_addr,
-                quic_in_plan = plan.contains(CarrierKind::Quic),
+                tcp_remembered = remembered == Some(CarrierKind::TcpTls),
                 "relay QUIC unavailable or slower; object transfer uses TCP-TLS"
             );
         } else {

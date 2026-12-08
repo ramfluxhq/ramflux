@@ -7,8 +7,10 @@
 //! of persistent streams, each carrying one length-prefixed JSON request and its response at a
 //! time (the gateway's TCP-TLS framing and TLS configuration). Which carrier is used is decided
 //! by the gateway's `Auto` policy ([`DialPlan::auto`]): QUIC first, TCP-TLS one stagger later,
-//! the first completed handshake wins. Both carriers verify the same pinned CA and carry the same
-//! self-authenticating request bodies, so the carrier never changes an authorization decision.
+//! the first completed handshake wins; a remembered TCP-TLS path only moves TCP-TLS first and
+//! never removes QUIC ([`relay_dial_legs`]). Both carriers verify the same pinned CA and carry
+//! the same self-authenticating request bodies, so the carrier never changes an authorization
+//! decision.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -16,7 +18,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::connection_policy::{CarrierKind, DialPlan, NetworkDigest};
+use crate::connection_policy::{
+    AUTO_RACE_STAGGER, CarrierKind, DialInputs, DialLeg, DialPlan, NetworkDigest,
+};
 use crate::quic_gateway::{QuicConnectPhase, QuicGatewayClient, QuicRequestPhase};
 use crate::relay_quic_pool::RelayQuicRequestError;
 use crate::{
@@ -244,15 +248,29 @@ async fn dial_leg(
     (carrier, result)
 }
 
-/// Dials the relay according to `plan`; the first leg to complete its handshake wins and every
-/// other leg is dropped before this returns. Dropping the future aborts every leg.
+/// The relay's dial legs. Without memory this is the gateway's `Auto` race (QUIC, then TCP-TLS
+/// one stagger later). A remembered TCP-TLS path is dialed first, but QUIC still races one
+/// stagger later: the memory may come from the gateway, and the relay port need not share the
+/// gateway's carrier, so a refused or failing TCP leg must never leave the relay unreachable.
+pub(crate) fn relay_dial_legs(remembered: Option<CarrierKind>) -> Vec<DialLeg> {
+    if remembered == Some(CarrierKind::TcpTls) {
+        return vec![
+            DialLeg { carrier: CarrierKind::TcpTls, start_after: Duration::ZERO },
+            DialLeg { carrier: CarrierKind::Quic, start_after: AUTO_RACE_STAGGER },
+        ];
+    }
+    DialPlan::auto(DialInputs { remembered, http_proxy: false }).legs().to_vec()
+}
+
+/// Dials the relay over `legs`; the first leg to complete its handshake wins and every other
+/// leg is dropped before this returns. Dropping the future aborts every leg.
 pub(crate) async fn dial_relay(
     target: RelayDialTarget,
-    plan: &DialPlan,
+    legs_plan: &[DialLeg],
 ) -> Result<RelayCarrierConnection, Vec<(CarrierKind, RelayQuicRequestError)>> {
     let target = Arc::new(target);
     let mut legs = tokio::task::JoinSet::new();
-    for leg in plan.legs() {
+    for leg in legs_plan {
         legs.spawn(dial_leg(Arc::clone(&target), leg.carrier, leg.start_after));
     }
     let mut failures = Vec::new();
