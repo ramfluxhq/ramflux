@@ -171,7 +171,6 @@ impl HttpRelay {
                 .client
                 .post(url)
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .header(reqwest::header::CONNECTION, "close")
                 .header(reqwest::header::AUTHORIZATION, authorization)
                 .header("x-ramflux-pairing-arm", request.arm())
                 .body(bytes::Bytes::from_owner(ErasingBody(body)))
