@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Do not report security vulnerabilities here. Use GitHub Security Advisories or info@sylvode.org.
+        Do not report security vulnerabilities here. Use GitHub Security Advisories or soc@sylvode.org.
   - type: textarea
     id: summary
     attributes:
