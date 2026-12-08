@@ -225,8 +225,34 @@ pub(crate) async fn manifest_for_route(
     root: &str,
     route: Option<&LocalBusFederationRoute>,
 ) -> Result<crate::SdkDeviceManifestResponse, SdkError> {
-    let base = route_base(writer, root, route).await?;
-    manifest(context, config, root, base.as_deref()).await
+    use crate::client::foreign_manifest::SenderManifestOrigin;
+    let pin = route_pin(writer, root, route).await?;
+    let origin = match &pin {
+        (Some(home), Some(fingerprint)) => {
+            SenderManifestOrigin::Remote { home: home.clone(), fingerprint: fingerprint.clone() }
+        }
+        _ => SenderManifestOrigin::Local,
+    };
+    let (key, lookup) = (root.to_owned(), origin.clone());
+    let kept = writer
+        .apply(move |account| Ok(account.client.reusable_device_manifest(&key, &lookup)))
+        .await?;
+    if let Some(manifest) = kept {
+        return Ok(manifest);
+    }
+    let base = match route {
+        Some(_) => crate::client::recipient_home::fetch_base(pin.0, pin.1.as_deref(), true).await?,
+        None => None,
+    };
+    let fetched = manifest(context, config, root, base.as_deref()).await?;
+    let (key, keep) = (root.to_owned(), fetched.clone());
+    writer
+        .apply(move |account| {
+            account.client.keep_verified_manifest(&key, origin, &keep);
+            Ok(())
+        })
+        .await?;
+    Ok(fetched)
 }
 
 /// Pin lookup for one stored route. A caller URL is not an origin.
@@ -271,10 +297,23 @@ async fn route_base(
     commitment: &str,
     route: Option<&LocalBusFederationRoute>,
 ) -> Result<Option<String>, SdkError> {
-    let Some(route) = route else { return Ok(None) };
+    if route.is_none() {
+        return Ok(None);
+    }
+    let (home, fingerprint) = route_pin(writer, commitment, route).await?;
+    crate::client::recipient_home::fetch_base(home, fingerprint.as_deref(), true).await
+}
+
+/// The pinned home and its key fingerprint for a stored route; none without a route.
+async fn route_pin(
+    writer: &super::writer::Writer,
+    commitment: &str,
+    route: Option<&LocalBusFederationRoute>,
+) -> Result<(Option<String>, Option<String>), SdkError> {
+    let Some(route) = route else { return Ok((None, None)) };
     let commitment = commitment.to_owned();
     let caller = route.target_node_id.clone();
-    let (home, fingerprint) = writer
+    writer
         .apply(move |account| {
             let home = crate::client::recipient_home::pin_choice(
                 &account.client,
@@ -290,6 +329,5 @@ async fn route_base(
             };
             Ok((home, fingerprint))
         })
-        .await?;
-    crate::client::recipient_home::fetch_base(home, fingerprint.as_deref(), true).await
+        .await
 }

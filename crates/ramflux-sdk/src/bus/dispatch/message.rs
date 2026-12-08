@@ -95,8 +95,8 @@ async fn dispatch_message_submit_request(
     submit_message(account, body).await
 }
 
-/// Submits one device copy with the fetching submit gate. Production conversation sends use
-/// [`submit_verified_conversation_message`]; tests drive the gate itself through this.
+/// Submits one device copy with the resolving submit gate. Production conversation sends use
+/// [`seal_verified_conversation_message`]; tests drive the gate itself through this.
 #[cfg(test)]
 pub(crate) async fn submit_conversation_message(
     account: &mut LocalBusAccountState,
@@ -112,28 +112,54 @@ pub(crate) struct VerifiedRecipient<'a> {
     pub(crate) device: &'a crate::prekey::SdkDeviceManifestEntry,
 }
 
-/// Submits one device copy of a direct send whose recipient manifest that send already fetched
-/// and verified. The submit gate checks the device against that manifest and fetches nothing.
-pub(crate) async fn submit_verified_conversation_message(
-    account: &mut LocalBusAccountState,
-    body: LocalBusMessageSubmitRequest,
+/// Seals one device copy of a direct send whose recipient manifest that send already verified.
+/// The submit gate checks the device against that manifest; nothing is fetched or submitted, so
+/// the caller can submit every sealed copy of the send together.
+pub(crate) async fn seal_verified_conversation_message(
+    account: &LocalBusAccountState,
+    engine: &mut crate::bus::connection_manager::SessionClient,
+    mut body: LocalBusMessageSubmitRequest,
     verified: VerifiedRecipient<'_>,
-) -> Result<LocalBusDispatchResult, SdkError> {
-    Box::pin(submit_message_with(account, body, Some(verified))).await
+) -> Result<(String, crate::client::dm::SealedDirect), SdkError> {
+    let content = message_content(&account.client, &mut body)?;
+    if body.federation.is_some() {
+        return Err(SdkError::LocalBus("a direct conversation copy is never federated".into()));
+    }
+    let recipient = verified_message_recipient(
+        &verified,
+        body.recipient_principal_commitment.as_deref(),
+        body.recipient_device_id.as_deref(),
+    )?;
+    require_message_submit_friend_link_accepted(account, &recipient)?;
+    Box::pin(account.client.seal_generated_content(
+        engine,
+        body.into_gateway_message_with_body(Vec::new()),
+        &content,
+    ))
+    .await
 }
 
 pub(super) async fn submit_message(
     account: &mut LocalBusAccountState,
-    body: LocalBusMessageSubmitRequest,
+    mut body: LocalBusMessageSubmitRequest,
 ) -> Result<LocalBusDispatchResult, SdkError> {
-    Box::pin(submit_message_with(account, body, None)).await
+    let content = message_content(&account.client, &mut body)?;
+    if let Some(federation) = body.federation.clone() {
+        return submit_federated(account, body, &[], Some(&content), &federation).await;
+    }
+    let root = body.recipient_principal_commitment.clone();
+    let result = submit_content(account, body, &content).await;
+    if let (Err(error), Some(root)) = (&result, root.as_deref()) {
+        account.client.forget_device_manifest_on_refusal(root, error);
+    }
+    result
 }
 
-async fn submit_message_with(
-    account: &mut LocalBusAccountState,
-    mut body: LocalBusMessageSubmitRequest,
-    verified: Option<VerifiedRecipient<'_>>,
-) -> Result<LocalBusDispatchResult, SdkError> {
+/// The typed content of a submit, after the recipient is normalized and the content checked.
+fn message_content(
+    client: &RamfluxClient,
+    body: &mut LocalBusMessageSubmitRequest,
+) -> Result<ramflux_protocol::message::Content, SdkError> {
     if !body.attachments.is_empty() {
         return Err(SdkError::GeneratedRefused {
             code: crate::GeneratedRefusalCode::Content,
@@ -141,8 +167,8 @@ async fn submit_message_with(
                 .into(),
         });
     }
-    body.ttl = account.client.content_ttl()?;
-    normalize_message_recipient(&account.client, &mut body)?;
+    body.ttl = client.content_ttl()?;
+    normalize_message_recipient(client, body)?;
     let content = if let Some(content) = body.content.clone() {
         if body.plaintext_body_base64.is_some() || !body.encrypted_body_base64.is_empty() {
             return Err(SdkError::GeneratedRefused {
@@ -167,37 +193,24 @@ async fn submit_message_with(
             reason: "already encrypted submission is retired; use generated content".into(),
         });
     };
-    account.client.validate_user_authored_content(&content, &body.conversation_id)?;
-    if let Some(federation) = body.federation.clone() {
-        return submit_federated(account, body, &[], Some(&content), &federation).await;
-    }
-    submit_content(account, body, &content, verified).await
+    client.validate_user_authored_content(&content, &body.conversation_id)?;
+    Ok(content)
 }
 
 async fn submit_content(
     account: &mut LocalBusAccountState,
     body: LocalBusMessageSubmitRequest,
     content: &ramflux_protocol::message::Content,
-    verified: Option<VerifiedRecipient<'_>>,
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let mut engine = account.session_client().await?;
     let result = async {
-        let recipient = match verified {
-            Some(verified) => verified_message_recipient(
-                &verified,
-                body.recipient_principal_commitment.as_deref(),
-                body.recipient_device_id.as_deref(),
-            )?,
-            None => {
-                resolve_local_message_recipient_principal_commitment(
-                    account,
-                    &engine.config,
-                    body.recipient_principal_commitment.as_deref(),
-                    body.recipient_device_id.as_deref(),
-                )
-                .await?
-            }
-        };
+        let recipient = resolve_local_message_recipient_principal_commitment(
+            account,
+            &engine.config,
+            body.recipient_principal_commitment.as_deref(),
+            body.recipient_device_id.as_deref(),
+        )
+        .await?;
         require_message_submit_friend_link_accepted(account, &recipient)?;
         let (id, entry) = account
             .client

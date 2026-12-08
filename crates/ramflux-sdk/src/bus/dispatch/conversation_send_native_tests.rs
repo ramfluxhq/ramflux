@@ -227,12 +227,12 @@ async fn direct_send_reuses_the_targets_manifest_in_the_submit_gate() -> TestRes
         let reply = Box::pin(send_account(&request, &mut account)).await?.response_body;
         assert_eq!(reply["delivery_state"], "submitted", "{reply}");
         assert_eq!(captured.lock().map_err(|_| "capture poisoned")?.len(), 1);
-        // One fetch is the send's target roster, the other the seal's fresh authority gate. The
-        // submit gate checks the roster's device and opens no connection of its own.
+        // The one fetch is the send's target roster. The submit gate checks the roster's device
+        // and the seal's authority gate reuses the same verified manifest inside its window.
         assert_eq!(
             directory.requests_for(&root)?,
-            2,
-            "the submit gate must reuse the manifest the send already verified"
+            1,
+            "the submit and seal gates must reuse the manifest the send already verified"
         );
         Ok(())
     })

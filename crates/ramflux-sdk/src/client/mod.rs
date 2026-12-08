@@ -23,6 +23,7 @@ pub(crate) mod device_label;
 pub(crate) mod device_unlock;
 pub(crate) mod foreign_manifest;
 pub(crate) mod manifest_demand;
+pub(crate) mod manifest_reuse;
 pub(crate) mod recipient_home;
 pub(crate) mod trust_pins;
 pub(crate) use deferred_attachment::job::{FetchBinding, FetchFence, FetchPreparation};
@@ -122,6 +123,7 @@ pub struct RamfluxClient {
         std::cell::RefCell<Option<self_sync::restore::RefreshClock>>,
     pub(crate) native_head_freshness: std::cell::RefCell<identity_authority::NativeHeadFreshness>,
     pub(crate) manifest_demand: manifest_demand::ManifestDemand,
+    pub(crate) manifest_reuse: std::cell::RefCell<manifest_reuse::ManifestReuse>,
     /// Test scaffolding only, true by default in tests: fixtures that build a peer's input by
     /// sealing do not run the sender's per-send authority fetch. Tests of send authorization set
     /// it false first. Compiled only for tests and the `test-support` feature, which production
@@ -190,6 +192,7 @@ impl Default for RamfluxClient {
             self_sync_restore_clock: std::cell::RefCell::default(),
             native_head_freshness: std::cell::RefCell::default(),
             manifest_demand: manifest_demand::ManifestDemand::default(),
+            manifest_reuse: std::cell::RefCell::default(),
             #[cfg(any(test, feature = "test-support"))]
             scaffold_seal_without_fetch: std::cell::Cell::new(true),
             verified_authority_cache: std::cell::RefCell::default(),

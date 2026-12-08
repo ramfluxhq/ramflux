@@ -274,7 +274,13 @@ async fn send_controls(
         for control in controls {
             let call_ref = control.extras.call_ref.clone();
             let delivered =
-                Box::pin(deliver_control(context, writer, &input.root, control)).await?;
+                match Box::pin(deliver_control(context, writer, &input.root, control)).await {
+                    Ok(delivered) => delivered,
+                    Err(error) => {
+                        forget_manifest_on_refusal(writer, &input.root, &error).await;
+                        return Err(error);
+                    }
+                };
             let Delivered::Posted(resolved) = delivered else {
                 return Ok((false, None, Vec::new()));
             };
@@ -306,6 +312,23 @@ async fn send_controls(
     };
     writer.apply(move |account| note_control_result(account, &plan, &outcome)).await?;
     result.map(|(sent, _, _)| sent)
+}
+
+/// A refusal that names the peer's device drops the peer manifest kept for sends.
+async fn forget_manifest_on_refusal(writer: &Writer, root: &str, error: &SdkError) {
+    if !crate::client::manifest_reuse::refusal_names_device(error) {
+        return;
+    }
+    let root = root.to_owned();
+    let dropped = writer
+        .apply(move |account| {
+            account.client.forget_device_manifest(&root, "delivery_refused");
+            Ok(())
+        })
+        .await;
+    if let Err(error) = dropped {
+        tracing::debug!(%error, step = "manifest_reuse", "kept manifest drop deferred");
+    }
 }
 
 enum Delivered {

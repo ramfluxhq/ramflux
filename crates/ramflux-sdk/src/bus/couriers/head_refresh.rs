@@ -383,6 +383,7 @@ fn apply_verified(
     };
     if ready {
         account.head_refresh.pending.remove(root);
+        keep_for_send(account, plan, root, &manifest, fetched_after);
         if root == account.principal_commitment {
             adopt_own_authority(account, &manifest)?;
         }
@@ -393,6 +394,27 @@ fn apply_verified(
         }
     }
     Ok(ready)
+}
+
+/// The applied head also serves the send path for the reuse window, in the same verified and
+/// ready shape a send-path fetch returns.
+fn keep_for_send(
+    account: &LocalBusAccountState,
+    plan: &Plan,
+    root: &str,
+    manifest: &SdkDeviceManifestResponse,
+    fetched_after: Instant,
+) {
+    let Some(origin) = plan.origins.get(root) else { return };
+    if let Err(error) = crate::client::contact::verify_device_manifest(manifest, root) {
+        tracing::debug!(%error, step = "manifest_reuse", "refreshed head not kept for sends");
+        return;
+    }
+    let ready = crate::client::identity_authority::ready_manifest(
+        manifest.clone().fetched_from(fetched_after),
+        crate::time::now_unix_timestamp(),
+    );
+    account.client.keep_verified_manifest(root, origin.clone(), &ready);
 }
 
 /// The own directory head is verified and fresh: accept it into the local account so a secondary
