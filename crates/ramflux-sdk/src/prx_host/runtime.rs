@@ -262,6 +262,7 @@ fn macos_start(pid: u32) -> Option<i64> {
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("LC_ALL", "C")
+        .env("TZ", "UTC")
         .output()
         .ok()?;
     if !output.status.success() {
