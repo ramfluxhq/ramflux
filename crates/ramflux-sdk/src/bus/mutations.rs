@@ -214,8 +214,8 @@ fn accept_send(
     note_command_scope(state, account_id, command);
     if let Some(account) = state.accounts.get_mut(account_id) {
         account.send_flight.queued.extend(row);
-        account.send_flight.sweep_due = true;
-        account.send_flight.published = true;
+        account.send_flight.accepted.sweep_due = true;
+        account.send_flight.accepted.published = true;
     }
     Ok(Some(ActorResponse { body: response, events: Vec::new(), nodes: None, owner_copy: None }))
 }

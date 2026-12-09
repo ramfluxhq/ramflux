@@ -400,13 +400,13 @@ impl AccountRuntime {
     /// started and at most once per [`SWEEP_SPACING`]. A failed pass stays due.
     fn sweep_after_accepts(&mut self) {
         let Some(account) = self.state.accounts.get_mut(&self.id) else { return };
-        if !account.send_flight.sweep_due
+        if !account.send_flight.accepted.sweep_due
             || self.send_flights.swept_at.is_some_and(|at| at.elapsed() < SWEEP_SPACING)
         {
             return;
         }
         self.send_flights.swept_at = Some(Instant::now());
-        let swept = account.client.account_db().map_err(SdkError::from).and_then(|db| {
+        let swept = account.client.account_db().and_then(|db| {
             db.write_transaction(|| {
                 crate::bus::dispatch::conversation_journal::prune(
                     &account.client,
@@ -415,7 +415,7 @@ impl AccountRuntime {
             })
         });
         match swept {
-            Ok(()) => account.send_flight.sweep_due = false,
+            Ok(()) => account.send_flight.accepted.sweep_due = false,
             Err(error) => tracing::warn!(%error, "conversation receipt expiry deferred"),
         }
     }
@@ -561,18 +561,17 @@ impl AccountRuntime {
     /// rows the landing wrote.
     pub(super) async fn land_send_flight(&mut self, landed: Option<Landed>) {
         if let Some(Landed { outbox, peers, engines }) = landed {
-            match self.state.accounts.get_mut(&self.id) {
-                Some(account) => match flight::land(account, &outbox, peers, engines) {
+            if let Some(account) = self.state.accounts.get_mut(&self.id) {
+                match flight::land(account, &outbox, peers, engines) {
                     Ok(()) => self.send_flights.finish(&outbox),
                     Err(error) => {
                         tracing::warn!(%error, "conversation send outcome deferred");
                         self.send_flights.unland(outbox);
                     }
-                },
-                None => {
-                    self.send_flights.finish(&outbox);
-                    self.send_flights.resumed = false;
                 }
+            } else {
+                self.send_flights.finish(&outbox);
+                self.send_flights.resumed = false;
             }
         }
         self.start_send_flight();

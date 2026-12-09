@@ -1242,9 +1242,10 @@ pub(in crate::bus) fn reserve_intent(
 pub(in crate::bus) enum Sweep {
     /// Before the receipt is read, in its transaction.
     Now,
-    /// After the reply, by the account runtime ([`super::conversation_flight::Slot::sweep_due`]).
-    /// The receipt check treats an expired receipt as absent, and a full namespace runs the
-    /// pass first, so the outcome is the one the pass would give.
+    /// After the reply, by the account runtime
+    /// ([`super::conversation_flight::AfterAccept::sweep_due`]). The receipt check treats an
+    /// expired receipt as absent, and a full namespace runs the pass first, so the outcome is
+    /// the one the pass would give.
     AfterReply,
 }
 

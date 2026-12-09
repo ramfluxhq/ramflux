@@ -51,7 +51,7 @@ impl AccountRuntime {
             .state
             .accounts
             .get_mut(&self.id)
-            .is_some_and(|account| std::mem::take(&mut account.send_flight.published));
+            .is_some_and(|account| std::mem::take(&mut account.send_flight.accepted.published));
         if published && through.is_none() && self.publications.is_empty() {
             tracing::debug!(phase = "outbox_wait", event = "complete", method = %request.method,
                 elapsed_ms = 0_u64, "account command phase");

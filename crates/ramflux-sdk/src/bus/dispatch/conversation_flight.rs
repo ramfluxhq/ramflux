@@ -108,8 +108,14 @@ pub(crate) struct Slot {
     /// send journals the outbox rows of its accept in the accept's own transaction and hands
     /// their events over after its commit.
     pub(in crate::bus) journal: Option<mpsc::Sender<crate::bus::events::EventBatch>>,
-    /// Set by an accept that left the receipt expiry pass to the account runtime, which runs it
-    /// after the reply.
+    /// What accepted sends left to the account runtime.
+    pub(in crate::bus) accepted: AfterAccept,
+}
+
+/// Work an accepted send leaves to the account runtime.
+#[derive(Default)]
+pub(in crate::bus) struct AfterAccept {
+    /// The receipt expiry pass, which the runtime runs after the reply.
     pub(in crate::bus) sweep_due: bool,
     /// Set by an accept whose commit journaled every outbox row, acknowledged the decision and
     /// ran retention, and whose events are handed over: its reply waits for no publication.
