@@ -93,7 +93,7 @@ async fn expired_device_add_hold_delivers_to_member_without_caching_failure() ->
             targets: &targets,
             content: &content,
         };
-        let deliveries = Box::pin(send_direct(&mut account, &intent, &send)).await?;
+        let (deliveries, _) = Box::pin(send_direct(&mut account, &intent, &send)).await?;
         let sending = Sending {
             operation,
             message_id: &message,
@@ -127,7 +127,7 @@ async fn expired_device_add_hold_delivers_to_member_without_caching_failure() ->
             Some("after hold"),
             "primary must receive despite the absent Add"
         );
-        let retry = Box::pin(send_direct(&mut account, &intent, &send)).await?;
+        let (retry, _) = Box::pin(send_direct(&mut account, &intent, &send)).await?;
         assert_eq!(retry, deliveries, "retry must retain submitted and pending target outcomes");
         assert_eq!(
             captured.lock().map_err(|_| "capture poisoned")?.len(),

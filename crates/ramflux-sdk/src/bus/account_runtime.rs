@@ -28,6 +28,7 @@ mod open_cost_calls;
 mod pairing_calls;
 mod pairing_data;
 mod pairing_own_sync;
+mod send_flights;
 mod username_calls;
 #[cfg(test)]
 pub(crate) use connection::apply_ack_flush;
@@ -112,6 +113,7 @@ struct AccountRuntime {
     resume_receive_until: Option<tokio::time::Instant>,
     transient: TransientHost,
     attachment_sends: attachment_sends::AttachmentSends,
+    send_flights: send_flights::Flights,
     pairing: pairing_calls::Calls,
     username: username_calls::Calls,
     open_cost: open_cost_calls::Calls,
@@ -210,6 +212,7 @@ pub(super) async fn run_async(bootstrap: Bootstrap) -> Result<(), SdkError> {
         resume_receive_until: None,
         transient: TransientHost::default(),
         attachment_sends: attachment_sends::AttachmentSends::default(),
+        send_flights: send_flights::Flights::default(),
         pairing: pairing_calls::Calls::default(),
         username: username_calls::Calls::default(),
         open_cost: open_cost_calls::Calls::default(),
@@ -619,6 +622,7 @@ impl AccountRuntime {
         loop {
             let prepared = Box::pin(self.prepare_until_command()).await?;
             let Some((transient_deadline, username_deadline)) = prepared else { break };
+            self.adopt_send_flights();
             if let Some(command) = self.queued_command(&mut checkpoints) {
                 if Box::pin(self.apply(command)).await? {
                     break;
@@ -673,6 +677,7 @@ impl AccountRuntime {
         }
         let pairing = crate::custody::pairing::work_signal(&self.state.config.data_root, &self.id);
         let open_cost_deadline = self.open_cost.deadline();
+        let intent_at = self.intent_wake().filter(|_| self.publications.is_empty());
         let command = tokio::select! {
             biased;
             _ = self.shutdown.changed() => return Ok(true),
@@ -681,6 +686,17 @@ impl AccountRuntime {
             event = self.attachment_sends.next(), if self.attachment_sends.active() => {
                 return Box::pin(self.service_attachment_send(event)).await;
             },
+            // Pairing and authority work go before send work, which never starves them.
+            completion = self.pairing.receive() => {
+                if let Some(completion) = completion
+                    && self.finish_pairing_begin(completion)? { return Ok(true); }
+                return Ok(false);
+            },
+            () = wait_pairing_signal(pairing) => {
+                Box::pin(self.service_pairing_data()).await;
+                return Ok(false);
+            },
+            landed = self.send_flights.next(), if self.send_flights.waiting() => { Box::pin(self.land_send_flight(landed)).await; return Ok(false); },
             () = std::future::ready(()), if head_demand::demand_active() && !self.head_rx.is_empty() => {
                 if let Ok(work) = self.head_rx.try_recv() {
                     *checkpoints = checkpoints.saturating_add(1);
@@ -694,11 +710,8 @@ impl AccountRuntime {
                     None => return Ok(false),
                 }
             },
-            () = std::future::ready(()), if !self.publications.is_empty() => {
-                self.advance_publications()?;
-                tokio::task::yield_now().await;
-                return Ok(false);
-            },
+            () = std::future::ready(()), if !self.publications.is_empty() => { self.advance_publications()?; tokio::task::yield_now().await; return Ok(false); },
+            () = send_flights::wait_until(intent_at), if intent_at.is_some() => return Box::pin(self.seal_next_intent()).await,
             checkpoint=self.transfers.receive.recv()=>{*checkpoints = checkpoints.saturating_add(1);if let Some(checkpoint)=checkpoint {self.apply_transfer_checkpoint(checkpoint);}return Ok(false);},
             work = recv(&mut self.deferred, &mut self.head_rx, &mut self.connection_work) => {
                 *checkpoints = checkpoints.saturating_add(1);
@@ -711,41 +724,17 @@ impl AccountRuntime {
                 self.apply_transient_frame(frame);
                 return Ok(false);
             },
-            () = async {
-                match transient_deadline {
-                    Some(deadline) => tokio::time::sleep_until(deadline).await,
-                    None => std::future::pending().await,
-                }
-            } => { self.publish_transient_updates(); return Ok(false); },
+            () = send_flights::wait_until(transient_deadline) => { self.publish_transient_updates(); return Ok(false); },
             completion = self.open_cost.receive() => {
                 if let Some(completion) = completion { Box::pin(self.finish_open_cost(completion)).await; }
                 return Ok(false);
             },
-            () = async {
-                match open_cost_deadline {
-                    Some(deadline) => tokio::time::sleep_until(deadline).await,
-                    None => std::future::pending().await,
-                }
-            } => { Box::pin(self.start_open_cost()).await; return Ok(false); },
+            () = send_flights::wait_until(open_cost_deadline) => { Box::pin(self.start_open_cost()).await; return Ok(false); },
             completion = self.username.receive() => {
                 if let Some(completion) = completion && Box::pin(self.finish_username(completion)).await? { return Ok(true); }
                 return Ok(false);
             },
-            () = async {
-                match username_deadline {
-                    Some(deadline) => tokio::time::sleep_until(deadline).await,
-                    None => std::future::pending().await,
-                }
-            } => { self.start_username_delivery(); return Ok(false); },
-            completion = self.pairing.receive() => {
-                if let Some(completion) = completion
-                    && self.finish_pairing_begin(completion)? { return Ok(true); }
-                return Ok(false);
-            },
-            () = wait_pairing_signal(pairing) => {
-                Box::pin(self.service_pairing_data()).await;
-                return Ok(false);
-            },
+            () = send_flights::wait_until(username_deadline) => { self.start_username_delivery(); return Ok(false); },
             outcome = async {
                 match self.courier.as_mut() {
                     Some(courier) => courier.recv().await,

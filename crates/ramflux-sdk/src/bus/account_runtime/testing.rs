@@ -170,6 +170,7 @@ impl AccountSessionHarness {
             crate::bus::connection_manager::WorkSender::channel(1);
         let mut runtime = AccountRuntime {
             attachment_sends: super::attachment_sends::AttachmentSends::default(),
+            send_flights: super::send_flights::Flights::default(),
             timeouts,
             id,
             state,

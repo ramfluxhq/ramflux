@@ -29,6 +29,8 @@ pub(crate) fn key(operation: &str) -> String {
     )
 }
 pub(crate) fn prune(client: &RamfluxClient, now: i64) -> Result<(), SdkError> {
+    // Queued and sealed sends complete with their event before their rows and receipts go.
+    super::conversation_flight::expire(client, now)?;
     client.account_db()?.expire_actor_states(PREFIX, now)?;
     client.account_db()?.expire_actor_states("conversation-send/", now)?;
     client

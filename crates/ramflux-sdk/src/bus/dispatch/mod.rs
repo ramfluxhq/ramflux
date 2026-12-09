@@ -16,6 +16,7 @@ pub(crate) mod card_session;
 pub mod contact;
 pub(in crate::bus) mod contact_resolution;
 pub(crate) mod conversation_delivery;
+pub(crate) mod conversation_flight;
 pub(crate) mod conversation_journal;
 pub(crate) mod conversation_mutation;
 mod conversation_pending;

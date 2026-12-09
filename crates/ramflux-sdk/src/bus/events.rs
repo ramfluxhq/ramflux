@@ -114,7 +114,7 @@ pub(super) async fn publish(
     client.expire_surface_pending()?;
     let db = client.account_db()?;
     loop {
-        match publish_one_page(client, account_id, request, networking_expiry, sender, 256)? {
+        match publish_one_page(client, account_id, request, networking_expiry, sender, None)? {
             PageEnd::Drained => return Ok(()),
             PageEnd::Paused(accepted) => {
                 confirm_handoff(accepted).await?;
@@ -139,7 +139,7 @@ pub(super) fn publish_queued(
     client.expire_surface_pending()?;
     let db = client.account_db()?;
     loop {
-        match publish_one_page(client, account_id, request, networking_expiry, sender, 256)? {
+        match publish_one_page(client, account_id, request, networking_expiry, sender, None)? {
             PageEnd::Drained => return Ok(()),
             PageEnd::Paused(_) => return Err(SdkError::WriterPause),
             PageEnd::Page(sequence, _) => finish_published_page(db, request, sequence)?,
@@ -154,19 +154,27 @@ async fn confirm_handoff(accepted: Option<oneshot::Receiver<()>>) -> Result<(), 
     Ok(())
 }
 
-/// Journals at most one outbox entry; the actor polls its mailbox before the next entry.
-pub(super) fn publish_slice(
+/// Journals the pending outbox entries up to `through` (at most one page) in one transaction;
+/// the actor polls its mailbox before the next page. Returns true when no entry up to
+/// `through` is left.
+pub(super) fn publish_through(
     client: &RamfluxClient,
     account_id: &str,
     request: &LocalBusFrame,
     networking_expiry: Option<(i64, &LocalBusFrame)>,
     sender: &mpsc::Sender<EventBatch>,
-) -> Result<(), SdkError> {
-    match publish_one_page(client, account_id, request, networking_expiry, sender, 1)? {
+    through: i64,
+) -> Result<bool, SdkError> {
+    match publish_one_page(client, account_id, request, networking_expiry, sender, Some(through))? {
         PageEnd::Paused(_) => Err(SdkError::WriterPause),
-        PageEnd::Drained | PageEnd::Page(_, _) => Ok(()),
+        PageEnd::Drained => Ok(true),
+        PageEnd::Page(last, _) => Ok(last >= through),
     }
 }
+
+/// Outbox entries journaled in one writer transaction. A page is one commit, so its length
+/// bounds how long a queued command can wait behind it.
+const JOURNAL_PAGE: u32 = 64;
 
 fn publish_one_page(
     client: &RamfluxClient,
@@ -174,10 +182,13 @@ fn publish_one_page(
     request: &LocalBusFrame,
     networking_expiry: Option<(i64, &LocalBusFrame)>,
     sender: &mpsc::Sender<EventBatch>,
-    limit: u32,
+    through: Option<i64>,
 ) -> Result<PageEnd, SdkError> {
     let db = client.account_db()?;
-    let entries = db.pending_outbox(limit)?;
+    let mut entries = db.pending_outbox(JOURNAL_PAGE)?;
+    if let Some(through) = through {
+        entries.retain(|entry| entry.sequence <= through);
+    }
     let Some(last) = entries.last() else {
         return Ok(PageEnd::Drained);
     };
@@ -197,6 +208,7 @@ fn publish_one_page(
     tracing::debug!(
         phase = "outbox_publish",
         method = %request.method,
+        entries = entries.len(),
         durable_ms,
         handoff_ms = elapsed_ms(page_started).saturating_sub(durable_ms),
         deferred,
@@ -209,6 +221,7 @@ fn publish_one_page(
     Ok(PageEnd::Page(last_sequence, accepted))
 }
 
+/// Journals `entries` in one writer transaction. A pause before it begins journals nothing.
 fn journal_entries(
     client: &RamfluxClient,
     db: &ramflux_storage::AccountDb,
@@ -217,15 +230,19 @@ fn journal_entries(
     networking_expiry: Option<(i64, &LocalBusFrame)>,
     entries: &[ramflux_storage::AccountOutboxEntry],
 ) -> Result<(Vec<LocalBusFrame>, bool), SdkError> {
-    let mut events = Vec::with_capacity(entries.len());
-    for entry in entries {
-        match journal_entry(client, db, account_id, request, networking_expiry, entry) {
-            Ok(frame) => events.push(frame),
-            Err(SdkError::WriterPause) => return Ok((events, true)),
-            Err(error) => return Err(error),
+    let _pause = outbox_yield_enabled().then(ramflux_storage::writer_budget::PauseScope::enter);
+    let journaled = db.write_transaction(|| {
+        let mut events = Vec::with_capacity(entries.len());
+        for entry in entries {
+            events.push(journal_entry(client, db, account_id, request, networking_expiry, entry)?);
         }
+        Ok::<_, SdkError>(events)
+    });
+    match journaled {
+        Ok(events) => Ok((events, false)),
+        Err(SdkError::WriterPause) => Ok((Vec::new(), true)),
+        Err(error) => Err(error),
     }
-    Ok((events, false))
 }
 
 fn journal_entry(
@@ -236,7 +253,6 @@ fn journal_entry(
     networking_expiry: Option<(i64, &LocalBusFrame)>,
     entry: &ramflux_storage::AccountOutboxEntry,
 ) -> Result<LocalBusFrame, SdkError> {
-    let _pause = outbox_yield_enabled().then(ramflux_storage::writer_budget::PauseScope::enter);
     if entry.table_name == "direct_message_projection"
         && let (Some(conversation), Some(message)) =
             (entry.keys["conversation_id"].as_str(), entry.keys["message_id"].as_str())

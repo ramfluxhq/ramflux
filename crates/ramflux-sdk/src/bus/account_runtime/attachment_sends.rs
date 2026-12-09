@@ -201,6 +201,20 @@ impl AttachmentSends {
         !self.parked.is_empty() || !self.imports.is_empty()
     }
 
+    /// Whether an attachment send of `conversation` uploads now. Later sends of that
+    /// conversation wait for it, so the conversation keeps its order.
+    pub(super) fn uploading(&self, conversation: &str) -> bool {
+        self.parked.values().any(|parked| {
+            parked.command.request.body.get("conversation_id").and_then(serde_json::Value::as_str)
+                == Some(conversation)
+        })
+    }
+
+    /// Whether `operation` is being applied again after its upload.
+    pub(super) fn resuming(&self, operation: &str) -> bool {
+        self.resumed.contains(operation)
+    }
+
     /// Operation ids whose upload workers are still running.
     pub(super) fn operation_ids(&self) -> BTreeSet<String> {
         self.parked.keys().cloned().collect()

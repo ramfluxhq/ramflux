@@ -85,6 +85,7 @@ pub(super) fn runtime_for(
     std::mem::forget((commands, stop, lifecycle_sender, preempt_sender));
     super::super::AccountRuntime {
         attachment_sends: crate::bus::account_runtime::attachment_sends::AttachmentSends::default(),
+        send_flights: crate::bus::account_runtime::send_flights::Flights::default(),
         timeouts: limits(),
         id: "sender".into(),
         state: crate::bus::state::LocalBusDaemonState {

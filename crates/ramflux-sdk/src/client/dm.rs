@@ -318,16 +318,15 @@ impl RamfluxClient {
             .ok_or_else(|| SdkError::InboundRejected("generated identity required".into()))?;
         message.message_id = ramflux_protocol::encode_base64url(&identity.id);
         let sealed = self.seal_routed_as(engine, &message, plaintext, route).await?;
-        let envelope = gateway_envelope_from_sealed(
-            self,
-            &engine.sealing_config()?,
-            &mut message,
-            sealed,
-            None,
-        )?;
-        if matches!(inner.kind, 1 | 4 | 9 | 10) {
-            self.project_authored_message(&message, plaintext, &message.encrypted_body)?;
-        }
+        let config = engine.sealing_config()?;
+        // The sender-origin record and the authored projection of one copy are one commit.
+        let envelope = self.account_db()?.write_transaction(|| {
+            let envelope = gateway_envelope_from_sealed(self, &config, &mut message, sealed, None)?;
+            if matches!(inner.kind, 1 | 4 | 9 | 10) {
+                self.project_authored_message(&message, plaintext, &message.encrypted_body)?;
+            }
+            Ok::<_, SdkError>(envelope)
+        })?;
         #[cfg(feature = "itest-rfd-fault")]
         crate::itest_rfd_fault::barrier(crate::itest_rfd_fault::Mode::DmSend).await?;
         Ok(SealedDirect { message, envelope })

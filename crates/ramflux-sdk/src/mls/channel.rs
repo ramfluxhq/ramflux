@@ -112,7 +112,17 @@ pub(crate) fn seal_once<K: MlsKv>(
     if let Some(message) = cache.get(&key) {
         return Ok(Sealed { message: message.clone(), epoch, cached: true });
     }
-    let output = mls.send(group_id, plaintext, &[])?.commit_plain().map_err(MlsError::from)?;
+    let started = std::time::Instant::now();
+    let staged = mls.send(group_id, plaintext, &[])?;
+    let encrypted = started.elapsed();
+    let output = staged.commit_plain().map_err(MlsError::from)?;
+    tracing::debug!(
+        step = "mls_seal",
+        encrypt_us = u64::try_from(encrypted.as_micros()).unwrap_or(u64::MAX),
+        persist_us = u64::try_from(started.elapsed().saturating_sub(encrypted).as_micros())
+            .unwrap_or(u64::MAX),
+        "conversation send part"
+    );
     cache.put(SealKey::new(group_id, output.epoch, plaintext), output.message.clone());
     Ok(Sealed { message: output.message, epoch: output.epoch, cached: false })
 }

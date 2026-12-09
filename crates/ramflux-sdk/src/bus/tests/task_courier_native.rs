@@ -86,6 +86,7 @@ fn sender_runtime(
     let (head_completion_sender, head_rx) = crate::bus::connection_manager::WorkSender::channel(1);
     AccountRuntime {
         attachment_sends: crate::bus::account_runtime::attachment_sends::AttachmentSends::default(),
+        send_flights: crate::bus::account_runtime::send_flights::Flights::default(),
         timeouts: crate::bus::runtime_limits::RuntimeTimeouts::default(),
         id: "sender".into(),
         state: LocalBusDaemonState {

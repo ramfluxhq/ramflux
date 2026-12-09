@@ -301,10 +301,16 @@ impl AccountRuntime {
         );
         let method = command.request.method.clone();
         let started = tokio::time::Instant::now();
+        // Time from the mailbox send to the start of this command on the actor.
+        let mailbox_wait_ms = command.admission.as_ref().map(|admission| {
+            u64::try_from(started.saturating_duration_since(admission.admitted_at).as_millis())
+                .unwrap_or(u64::MAX)
+        });
         tracing::debug!(
             phase = "actor_hold",
             event = "begin",
             method = %method,
+            mailbox_wait_ms,
             "account command phase"
         );
         let stop = Box::pin(self.apply_command(command)).await;
@@ -534,7 +540,8 @@ impl AccountRuntime {
             }
         }
         let (command, reply) = self.defer_recovery_layer(command, reply)?;
-        self.defer_initial_receive(command, reply)
+        let (command, reply) = self.defer_initial_receive(command, reply)?;
+        self.defer_send_order(command, reply)
     }
 
     fn defer_recovery_layer(
