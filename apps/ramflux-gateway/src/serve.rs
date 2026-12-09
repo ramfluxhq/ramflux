@@ -323,6 +323,11 @@ pub(crate) async fn serve_gateway_tcp_listener(
             }
         };
         let started = std::time::Instant::now();
+        // A reply leaves as a length record and a body record; with Nagle the body waits one
+        // round trip for the acknowledgement of the length.
+        if let Err(error) = stream.set_nodelay(true) {
+            tracing::debug!(%error, "gateway TCP-TLS connection refused TCP_NODELAY");
+        }
         let acceptor = acceptor.clone();
         let context = context.clone();
         tokio::spawn(async move {

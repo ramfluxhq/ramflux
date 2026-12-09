@@ -647,6 +647,9 @@ pub(crate) async fn connect_gateway_tcp(
     let tcp = tokio::time::timeout(timeout, socket.connect(peer_addr))
         .await
         .map_err(|error| TransportError::Io(io::Error::new(io::ErrorKind::TimedOut, error)))??;
+    // A frame leaves as a length record and a body record; with Nagle the body waits one round
+    // trip for the acknowledgement of the length.
+    tcp.set_nodelay(true)?;
     Ok(tcp)
 }
 
