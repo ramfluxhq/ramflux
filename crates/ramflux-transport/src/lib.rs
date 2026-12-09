@@ -19,6 +19,10 @@ mod gateway_dial;
 mod gateway_frame_reader;
 #[cfg(all(feature = "http-connect-proxy", not(windows)))]
 mod http_connect_proxy;
+mod inbound_frame_budget;
+pub use inbound_frame_budget::{
+    InboundFrameBudget, IngressCharge, read_ingress_quic_frame, read_ingress_stream_frame,
+};
 mod loopback;
 mod mesh_authority;
 mod mesh_http;
@@ -131,11 +135,11 @@ pub use policy::{
 pub use quic_gateway::encode_gateway_session_frame_for_test;
 pub use quic_gateway::{
     GatewaySessionFrameFuture, GatewaySessionFrameSink, GatewaySessionFrameSource,
-    GatewaySessionTransport, GatewayTcpTlsStream, QuicConnectPhase, QuicGatewayBidiStream,
-    QuicGatewayClient, QuicRequestPhase, RelayClientQuicConfig, TcpTlsGatewayBidiStream,
-    TcpTlsGatewayClient, drain_abandoned_quic, read_gateway_session_json, read_quic_json_frame,
-    relay_client_quic_health, write_gateway_session_json, write_quic_json_frame,
-    write_quic_json_message,
+    GatewaySessionTransport, GatewayTcpTlsStream, IngressFrameSource, QuicConnectPhase,
+    QuicGatewayBidiStream, QuicGatewayClient, QuicRequestPhase, RelayClientQuicConfig,
+    TcpTlsGatewayBidiStream, TcpTlsGatewayClient, drain_abandoned_quic, read_gateway_session_json,
+    read_quic_json_frame, relay_client_quic_health, write_gateway_session_json,
+    write_quic_json_frame, write_quic_json_message,
 };
 pub use relay_carrier::{RelayCarrierHint, RelayCarrierHintSource};
 pub use relay_quic_pool::{

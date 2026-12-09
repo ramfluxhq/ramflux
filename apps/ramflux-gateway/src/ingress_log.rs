@@ -18,6 +18,14 @@ pub(crate) enum Event {
     TcpRefusedTotal,
     /// A TCP-TLS connection closed before its handshake because its source cap is full.
     TcpRefusedSource,
+    /// A QUIC connection refused before its handshake because the total cap is full.
+    QuicRefusedTotal,
+    /// A QUIC connection refused before its handshake because its source cap is full.
+    QuicRefusedSource,
+    /// A frame read failed because the inbound frame budget is full; its connection closes.
+    FrameBudgetRefused,
+    /// An unvalidated QUIC source was asked to answer a stateless Retry first.
+    QuicRetry,
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize)]
@@ -26,11 +34,15 @@ pub(crate) struct Counts {
     pub no_channel_binding: u64,
     pub tcp_refused_total: u64,
     pub tcp_refused_source: u64,
+    pub quic_refused_total: u64,
+    pub quic_refused_source: u64,
+    pub frame_budget_refused: u64,
+    pub quic_retry: u64,
 }
 
 #[derive(Default)]
 struct Counters {
-    totals: [AtomicU64; 4],
+    totals: [AtomicU64; 8],
     last_summary: Mutex<Option<Instant>>,
 }
 
@@ -41,6 +53,10 @@ impl Counters {
             no_channel_binding: self.totals[1].load(Ordering::Relaxed),
             tcp_refused_total: self.totals[2].load(Ordering::Relaxed),
             tcp_refused_source: self.totals[3].load(Ordering::Relaxed),
+            quic_refused_total: self.totals[4].load(Ordering::Relaxed),
+            quic_refused_source: self.totals[5].load(Ordering::Relaxed),
+            frame_budget_refused: self.totals[6].load(Ordering::Relaxed),
+            quic_retry: self.totals[7].load(Ordering::Relaxed),
         }
     }
     fn record_at(&self, event: Event, now: Instant) -> Option<Counts> {
@@ -71,9 +87,18 @@ pub(crate) fn record(event: Event) {
             no_channel_binding = counts.no_channel_binding,
             tcp_refused_total = counts.tcp_refused_total,
             tcp_refused_source = counts.tcp_refused_source,
+            quic_refused_total = counts.quic_refused_total,
+            quic_refused_source = counts.quic_refused_source,
+            frame_budget_refused = counts.frame_budget_refused,
+            quic_retry = counts.quic_retry,
             "gateway ingress aggregate summary"
         );
     }
+}
+
+/// The inbound frame budget's refusal hook.
+pub(crate) fn record_frame_budget_refusal() {
+    record(Event::FrameBudgetRefused);
 }
 
 #[cfg(test)]

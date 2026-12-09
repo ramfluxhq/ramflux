@@ -27,6 +27,7 @@ fn context(
             state: context.state,
             store: context.store,
             hub: context.hub,
+            frame_budget: context.frame_budget,
         },
     ))
 }
@@ -109,13 +110,21 @@ async fn exercise(pools: Option<crate::custody::Pools>, refusal: CustodyRefusal)
         ramflux_transport::tcp_gateway_server_config(&tls)?,
         // The 256 idle sockets below stand for 64 sources that this host cannot bind, so one
         // loopback source must be allowed all of them.
-        crate::tcp_admission::TcpAdmission::new(ramflux_node_core::GatewayTcpTlsLimits {
-            max_connections: 4_096,
-            max_connections_per_source: 512,
-        })?,
+        crate::connection_admission::ConnectionAdmission::tcp_tls(
+            ramflux_node_core::GatewayTcpTlsLimits {
+                max_connections: 4_096,
+                max_connections_per_source: 512,
+            },
+        )?,
         context.clone(),
     ));
-    let quic_server = tokio::spawn(serve_gateway_quic_endpoint(endpoint, context));
+    let quic_server = tokio::spawn(serve_gateway_quic_endpoint(
+        endpoint,
+        crate::connection_admission::ConnectionAdmission::quic(
+            ramflux_node_core::GatewayQuicLimits::default(),
+        )?,
+        context,
+    ));
     let run = requests(tcp_address, quic_address, &tls, full, refusal).await;
     tcp_server.abort();
     quic_server.abort();

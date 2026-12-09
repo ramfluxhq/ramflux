@@ -930,6 +930,38 @@ impl GatewaySessionFrameSource for quinn::RecvStream {
     }
 }
 
+/// A public client's receive half whose frame reads are charged to the gateway's inbound frame
+/// budget under the client's source key.
+pub struct IngressFrameSource<S> {
+    inner: S,
+    charge: crate::IngressCharge,
+}
+
+impl<S> IngressFrameSource<S> {
+    #[must_use]
+    pub fn new(inner: S, charge: crate::IngressCharge) -> Self {
+        Self { inner, charge }
+    }
+}
+
+impl GatewaySessionFrameSource for IngressFrameSource<quinn::RecvStream> {
+    fn recv_frame(&mut self) -> GatewaySessionFrameFuture<'_, Vec<u8>> {
+        Box::pin(async move {
+            crate::read_ingress_quic_frame(&mut self.inner, MAX_QUIC_FRAME_BYTES, &self.charge)
+                .await
+        })
+    }
+}
+
+impl GatewaySessionFrameSource for IngressFrameSource<ReadHalf<GatewayTcpTlsStream>> {
+    fn recv_frame(&mut self) -> GatewaySessionFrameFuture<'_, Vec<u8>> {
+        Box::pin(async move {
+            crate::read_ingress_stream_frame(&mut self.inner, MAX_QUIC_FRAME_BYTES, &self.charge)
+                .await
+        })
+    }
+}
+
 impl GatewaySessionFrameSink for WriteHalf<GatewayTcpTlsStream> {
     fn send_frame<'a>(&'a mut self, frame: &'a [u8]) -> GatewaySessionFrameFuture<'a, ()> {
         Box::pin(async move { write_tcp_raw_frame(self, frame).await })

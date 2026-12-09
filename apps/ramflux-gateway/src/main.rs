@@ -10,6 +10,7 @@ mod call_composition_tests;
 mod clients;
 #[cfg(all(target_os = "linux", feature = "compio-gateway"))]
 mod compio_gateway;
+mod connection_admission;
 mod custody;
 #[cfg(test)]
 mod durable_ingress_registry;
@@ -59,7 +60,6 @@ mod session_response;
 mod state;
 mod submit_source;
 mod submit_target;
-mod tcp_admission;
 mod turn_credentials;
 mod voice;
 #[cfg(test)]

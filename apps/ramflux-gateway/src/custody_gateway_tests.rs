@@ -67,11 +67,12 @@ impl Gateway {
             state: context.state,
             store: context.store,
             hub: context.hub,
+            frame_budget: context.frame_budget,
         };
         let serving = tokio::spawn(crate::serve::serve_gateway_tcp_listener(
             listener,
             ramflux_transport::tcp_gateway_server_config(&public.tls)?,
-            crate::tcp_admission::TcpAdmission::new(
+            crate::connection_admission::ConnectionAdmission::tcp_tls(
                 ramflux_node_core::GatewayTcpTlsLimits::default(),
             )?,
             context,

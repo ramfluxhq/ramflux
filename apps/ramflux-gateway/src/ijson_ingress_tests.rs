@@ -455,11 +455,14 @@ async fn tcp_session_frames_refuse_i_json(
         state: context.state,
         store: context.store,
         hub: context.hub,
+        frame_budget: context.frame_budget,
     };
     let task = tokio::spawn(crate::serve::serve_gateway_tcp_listener(
         listener,
         ramflux_transport::tcp_gateway_server_config(&tls)?,
-        crate::tcp_admission::TcpAdmission::new(ramflux_node_core::GatewayTcpTlsLimits::default())?,
+        crate::connection_admission::ConnectionAdmission::tcp_tls(
+            ramflux_node_core::GatewayTcpTlsLimits::default(),
+        )?,
         listener_context,
     ));
     for (body, refused) in [

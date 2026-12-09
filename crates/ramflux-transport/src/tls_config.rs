@@ -307,6 +307,12 @@ pub fn quic_gateway_server_config(
 ) -> Result<quinn::ServerConfig, TransportError> {
     let mut config = quic_single_cert_server_config(tls)?;
     config.transport_config(gateway_quic_transport_config());
+    // The mesh endpoint's pre-handshake bounds: undecided incoming attempts and the bytes they
+    // buffer. Each attempt is admitted or refused as soon as it is accepted.
+    config
+        .max_incoming(64)
+        .incoming_buffer_size(64 * 1024)
+        .incoming_buffer_size_total(4 * 1024 * 1024);
     Ok(config)
 }
 
