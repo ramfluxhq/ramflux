@@ -209,33 +209,69 @@ pub(crate) async fn handle_gateway_tcp_tls_stream(
         };
         return Box::pin(crate::custody::tcp(stream, context, &bytes, permit)).await;
     }
-    let (recv, send) = tokio::io::split(stream);
     let first = crate::ingress::parse(&bytes, context.remote_addr.ip())?;
-    if let crate::ingress::Ingress::Rejected(response) = first {
-        let mut send = Box::new(send);
-        ramflux_transport::write_gateway_session_json(&mut *send, &response).await?;
-        return Ok(());
-    }
     if let crate::ingress::Ingress::Session(frame) = first {
-        handle_gateway_session_transport(Box::new(send), Box::new(recv), context, *frame).await?;
-    } else {
-        let mut send = Box::new(send);
-        let crate::ingress::Ingress::Request(request) = first else {
-            anyhow::bail!("gateway ingress dispatch mismatch");
+        let (recv, send) = tokio::io::split(stream);
+        return handle_gateway_session_transport(Box::new(send), Box::new(recv), context, *frame)
+            .await;
+    }
+    serve_gateway_tcp_tls_requests(stream, &context, first).await
+}
+
+/// A TCP-TLS request connection waits this long for its next request after a reply. It is longer
+/// than the client's idle close of a kept request connection, so the client closes first.
+const GATEWAY_TCP_REQUEST_IDLE: std::time::Duration = std::time::Duration::from_secs(75);
+
+/// Serves one request after another on a TCP-TLS request connection, as a QUIC request connection
+/// serves one request per stream. The connection ends after a rejected frame, when the client
+/// closes it or sends anything but a request, after [`GATEWAY_TCP_REQUEST_IDLE`] without a
+/// request, and on service shutdown. A client that sends one request and closes is served as
+/// before.
+async fn serve_gateway_tcp_tls_requests(
+    mut stream: ramflux_transport::GatewayTcpTlsStream,
+    context: &GatewayQuicContext,
+    first: crate::ingress::Ingress,
+) -> anyhow::Result<()> {
+    let mut ingress = first;
+    loop {
+        let request = match ingress {
+            crate::ingress::Ingress::Request(request) => request,
+            crate::ingress::Ingress::Rejected(response) => {
+                ramflux_transport::write_gateway_session_json(&mut stream, &response).await?;
+                return Ok(());
+            }
+            // A session is opened on a connection of its own, never after a request.
+            crate::ingress::Ingress::Session(_) => return Ok(()),
         };
-        let Some(_request) = ramflux_node_core::begin_service_request() else {
+        {
+            let Some(_request) = ramflux_node_core::begin_service_request() else {
+                return Ok(());
+            };
+            let response = dispatch_quic_json_request(
+                &context.router,
+                request,
+                context.remote_addr.ip(),
+                &context.gateway_id,
+            )
+            .await?;
+            ramflux_transport::write_gateway_session_json(&mut stream, &response).await?;
+        }
+        let shutdown = ramflux_node_core::service_shutdown_token();
+        let next = tokio::select! {
+            () = shutdown.cancelled() => return Ok(()),
+            next = tokio::time::timeout(
+                GATEWAY_TCP_REQUEST_IDLE,
+                ramflux_transport::GatewaySessionFrameSource::recv_frame(&mut stream),
+            ) => next,
+        };
+        let Ok(Ok(bytes)) = next else {
             return Ok(());
         };
-        let response = dispatch_quic_json_request(
-            &context.router,
-            request,
-            context.remote_addr.ip(),
-            &context.gateway_id,
-        )
-        .await?;
-        ramflux_transport::write_gateway_session_json(&mut *send, &response).await?;
+        if crate::custody::is_open(&bytes) {
+            return Ok(());
+        }
+        ingress = crate::ingress::parse(&bytes, context.remote_addr.ip())?;
     }
-    Ok(())
 }
 
 pub(crate) async fn handle_gateway_session_transport(

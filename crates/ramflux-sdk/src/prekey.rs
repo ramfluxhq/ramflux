@@ -214,9 +214,10 @@ async fn sdk_policy_gateway_request(
     result.map_err(|_| SdkError::GatewaySessionRejected("gateway request timed out".into()))?
 }
 
-/// `Auto` without a proxy: the raced dial with the host's path memory, and a kept QUIC
-/// connection reused across requests. Only a read is retried, once, and only when it failed on a
-/// connection kept from an earlier request.
+/// `Auto` without a proxy: the raced dial with the host's path memory, and a kept QUIC or TCP-TLS
+/// connection reused across reads. Only a read is retried, once, and only when it failed on a
+/// connection kept from an earlier request (a gateway that closes a TCP-TLS request connection
+/// after one reply ends the kept connection this way).
 async fn sdk_kept_gateway_request(
     config: &GatewaySessionConfig,
     request: &ramflux_transport::GatewayQuicRequest,

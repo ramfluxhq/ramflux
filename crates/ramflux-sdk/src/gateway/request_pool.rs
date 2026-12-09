@@ -6,8 +6,11 @@
 //! A request dials with the raced `Auto` plan and the host's per-network path memory, so a
 //! network that drops UDP pays the QUIC attempt once per memory lifetime, not once per request.
 //! A QUIC winner is kept per runtime, account and gateway and carries later requests as new
-//! streams; the gateway serves every stream of a connection. A TCP-TLS winner carries exactly one
-//! request, because the gateway closes a stream-carrier request connection after its reply.
+//! streams; the gateway serves every stream of a connection. A TCP-TLS winner is kept in the same
+//! slot and carries later requests one after another: the gateway serves requests on a TCP-TLS
+//! request connection until the client closes it. A TCP-TLS connection is lent to one request at
+//! a time; a request that finds it lent dials a connection of its own, which is closed after its
+//! reply unless the slot has none left.
 //!
 //! A kept connection is closed after [`IDLE_CLOSE`] without a request, when the host reports
 //! another network, when a request on it fails, and when the runtime that dialed it stops.
@@ -18,7 +21,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use ramflux_transport::{DialedGateway, GatewaySessionTransport, QuicGatewayClient};
+use ramflux_transport::{
+    DialedGateway, GatewaySessionTransport, QuicGatewayClient, TcpTlsGatewayBidiStream,
+};
 
 use super::GatewaySessionConfig;
 use crate::SdkError;
@@ -63,11 +68,63 @@ struct Kept {
     last_used: Instant,
 }
 
+/// An idle TCP-TLS request connection, waiting for the next request.
+struct KeptStream {
+    stream: Box<TcpTlsGatewayBidiStream>,
+    network: NetworkKey,
+    last_used: Instant,
+}
+
 #[derive(Default)]
 struct SlotState {
     kept: Option<Kept>,
+    stream: Option<KeptStream>,
     /// The idle-close task of this slot is running.
     closer: bool,
+}
+
+impl SlotState {
+    /// When the oldest connection in the slot reaches its idle close, or `None` for an empty slot.
+    fn next_idle_close(&self) -> Option<Duration> {
+        let quic = self.kept.as_ref().map(|kept| kept.last_used);
+        let stream = self.stream.as_ref().map(|kept| kept.last_used);
+        let oldest = match (quic, stream) {
+            (Some(quic), Some(stream)) => Some(quic.min(stream)),
+            (quic, stream) => quic.or(stream),
+        };
+        oldest.map(|last_used| IDLE_CLOSE.saturating_sub(last_used.elapsed()))
+    }
+
+    /// Close every connection of the slot that has been idle for [`IDLE_CLOSE`].
+    fn close_idle(&mut self) {
+        if self.kept.as_ref().is_some_and(|kept| kept.last_used.elapsed() >= IDLE_CLOSE)
+            && let Some(kept) = self.kept.take()
+        {
+            tracing::debug!("gateway request connection closed after idle");
+            kept.client.close();
+        }
+        if self.stream.as_ref().is_some_and(|kept| kept.last_used.elapsed() >= IDLE_CLOSE) {
+            tracing::debug!(carrier = "tcp-tls", "gateway request connection closed after idle");
+            self.stream = None;
+        }
+    }
+
+    /// Keep `kept` for the next request. A slot keeps one idle TCP-TLS connection; a second one,
+    /// dialed while the first was lent, is closed.
+    fn keep_stream(&mut self, kept: KeptStream, slot: &Arc<Slot>) {
+        if self.stream.is_none() {
+            self.stream = Some(kept);
+            self.ensure_closer(slot);
+        }
+    }
+
+    /// Start the idle-close task of `slot` unless it runs already.
+    fn ensure_closer(&mut self, slot: &Arc<Slot>) {
+        if !self.closer {
+            self.closer = true;
+            drop(tokio::spawn(close_when_idle(Arc::clone(slot))));
+        }
+    }
 }
 
 type Slot = tokio::sync::Mutex<SlotState>;
@@ -101,10 +158,11 @@ pub(crate) fn close_all() {
         .collect();
     for slot in slots {
         // A slot busy with a dial or a reuse check keeps its connection until its idle close.
-        if let Ok(mut state) = slot.try_lock()
-            && let Some(kept) = state.kept.take()
-        {
-            kept.client.close();
+        if let Ok(mut state) = slot.try_lock() {
+            if let Some(kept) = state.kept.take() {
+                kept.client.close();
+            }
+            state.stream = None;
         }
     }
 }
@@ -116,18 +174,30 @@ enum Carrier {
     Owned(QuicGatewayClient),
     /// A stream carrier; the connection ends with the stream.
     Stream,
+    /// A TCP-TLS request connection that goes back to its slot when the request completes.
+    KeptStream(Arc<Slot>, NetworkKey),
+}
+
+/// The stream of one request.
+enum LeaseStream {
+    Any(Box<dyn GatewaySessionTransport + Send>),
+    /// A whole TCP-TLS request connection, lent by or returned to a slot.
+    TcpTls(Box<TcpTlsGatewayBidiStream>),
 }
 
 /// One request's stream and the connection it runs on.
 pub(crate) struct Lease {
-    stream: Box<dyn GatewaySessionTransport + Send>,
+    stream: LeaseStream,
     carrier: Carrier,
     reused: bool,
 }
 
 impl Lease {
     pub(crate) fn stream(&mut self) -> &mut (dyn GatewaySessionTransport + Send) {
-        &mut *self.stream
+        match &mut self.stream {
+            LeaseStream::Any(stream) => &mut **stream,
+            LeaseStream::TcpTls(stream) => &mut **stream,
+        }
     }
 
     /// True when the stream rode a connection kept from an earlier request.
@@ -137,10 +207,28 @@ impl Lease {
 
     /// The request completed. A kept connection stays for the next request.
     pub(crate) fn finish(mut self) {
-        let _ = self.stream.finish();
-        drop(self.stream);
-        if let Carrier::Owned(client) = self.carrier {
-            client.close();
+        let _ = self.stream().finish();
+        match (self.stream, self.carrier) {
+            (LeaseStream::TcpTls(stream), Carrier::KeptStream(slot, network)) => {
+                let mut kept = Some(KeptStream { stream, network, last_used: Instant::now() });
+                if let Ok(mut state) = slot.try_lock()
+                    && let Some(kept) = kept.take()
+                {
+                    state.keep_stream(kept, &slot);
+                }
+                // A slot busy with a dial takes the connection back without delaying this reply.
+                if let Some(kept) = kept {
+                    drop(tokio::spawn(async move {
+                        let mut state = slot.lock().await;
+                        state.keep_stream(kept, &slot);
+                    }));
+                }
+            }
+            (stream, Carrier::Owned(client)) => {
+                drop(stream);
+                client.close();
+            }
+            _ => {}
         }
     }
 
@@ -158,7 +246,7 @@ impl Lease {
                 client.close();
             }
             Carrier::Owned(client) => client.close(),
-            Carrier::Stream => {}
+            Carrier::Stream | Carrier::KeptStream(..) => {}
         }
     }
 }
@@ -183,9 +271,13 @@ pub(crate) async fn acquire(config: &GatewaySessionConfig, reuse: bool) -> Resul
             let client = Arc::clone(&kept.client);
             drop(state);
             let stream = client.open_bidi_stream().await?;
-            tracing::debug!(gateway_addr = %config.gateway_addr, "gateway request on kept connection");
+            tracing::debug!(
+                carrier = "quic",
+                gateway_addr = %config.gateway_addr,
+                "gateway request on kept connection"
+            );
             return Ok(Lease {
-                stream: Box::new(stream),
+                stream: LeaseStream::Any(Box::new(stream)),
                 carrier: Carrier::Kept(slot, client),
                 reused: true,
             });
@@ -194,6 +286,22 @@ pub(crate) async fn acquire(config: &GatewaySessionConfig, reuse: bool) -> Resul
             stale.client.close();
         }
     }
+    if let Some(kept) = state.stream.take() {
+        if kept.network == network {
+            drop(state);
+            tracing::debug!(
+                carrier = "tcp-tls",
+                gateway_addr = %config.gateway_addr,
+                "gateway request on kept connection"
+            );
+            return Ok(Lease {
+                stream: LeaseStream::TcpTls(kept.stream),
+                carrier: Carrier::KeptStream(slot, network),
+                reused: true,
+            });
+        }
+        drop(kept);
+    }
     // The slot stays locked through the dial, so concurrent requests share one dial.
     let dialed = dial_logged(config).await?;
     match dialed {
@@ -201,15 +309,21 @@ pub(crate) async fn acquire(config: &GatewaySessionConfig, reuse: bool) -> Resul
             let client = Arc::new(*client);
             state.kept =
                 Some(Kept { client: Arc::clone(&client), network, last_used: Instant::now() });
-            if !state.closer {
-                state.closer = true;
-                drop(tokio::spawn(close_when_idle(Arc::clone(&slot))));
-            }
+            state.ensure_closer(&slot);
             drop(state);
-            Ok(Lease { stream, carrier: Carrier::Kept(slot, client), reused: false })
+            Ok(Lease {
+                stream: LeaseStream::Any(stream),
+                carrier: Carrier::Kept(slot, client),
+                reused: false,
+            })
         }
         DialedGateway::TcpTls { stream } => {
-            Ok(Lease { stream, carrier: Carrier::Stream, reused: false })
+            drop(state);
+            Ok(Lease {
+                stream: LeaseStream::TcpTls(stream),
+                carrier: Carrier::KeptStream(slot, network),
+                reused: false,
+            })
         }
     }
 }
@@ -217,7 +331,7 @@ pub(crate) async fn acquire(config: &GatewaySessionConfig, reuse: bool) -> Resul
 async fn dial_unkept(config: &GatewaySessionConfig) -> Result<Lease, SdkError> {
     let (client, stream) = dial_logged(config).await?.into_parts();
     let carrier = client.map_or(Carrier::Stream, Carrier::Owned);
-    Ok(Lease { stream, carrier, reused: false })
+    Ok(Lease { stream: LeaseStream::Any(stream), carrier, reused: false })
 }
 
 async fn dial_logged(config: &GatewaySessionConfig) -> Result<DialedGateway, SdkError> {
@@ -238,19 +352,13 @@ async fn close_when_idle(slot: Arc<Slot>) {
     loop {
         let wait = {
             let mut state = slot.lock().await;
-            let Some(kept) = state.kept.as_ref() else {
+            let Some(wait) = state.next_idle_close() else {
                 state.closer = false;
                 return;
             };
-            IDLE_CLOSE.saturating_sub(kept.last_used.elapsed())
+            wait
         };
         tokio::time::sleep(wait).await;
-        let mut state = slot.lock().await;
-        if state.kept.as_ref().is_some_and(|kept| kept.last_used.elapsed() >= IDLE_CLOSE)
-            && let Some(kept) = state.kept.take()
-        {
-            tracing::debug!("gateway request connection closed after idle");
-            kept.client.close();
-        }
+        slot.lock().await.close_idle();
     }
 }
