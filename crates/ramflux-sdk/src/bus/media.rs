@@ -178,7 +178,7 @@ pub(super) fn apply(
     let client = &mut account.client;
     match command {
         MediaCommand::Open { call_id, expected_seq } => {
-            let id = client.active_account()?;
+            let id = session_account(client);
             let control = account
                 .native_setup
                 .as_ref()
@@ -254,12 +254,19 @@ fn open_on_bus(
     if client.voice.transport(call_id).is_err() {
         return Ok(());
     }
-    let Some(id) = client.active_account()? else { return Ok(()) };
+    let Some(id) = session_account(client) else { return Ok(()) };
     let _ = client.start_owned_media(call_id, seq, PcmCarrier::Bus)?;
     if let Some(owned) = client.in_process_media.as_ref() {
         control.publish_video(&id, call_id, owned.video_handle());
     }
     Ok(())
+}
+
+/// The account that owns this client's media session. One daemon serves several accounts and
+/// `call.transport.video_*` looks a handle up by the request's account, so the handle is keyed
+/// by the session's own account, never by the account index's active setting.
+fn session_account(client: &crate::RamfluxClient) -> Option<String> {
+    client.account_db().ok().map(|db| db.local_account_id.clone())
 }
 
 pub(crate) fn reconcile(account: &super::state::LocalBusAccountState) {
