@@ -155,8 +155,13 @@ pub(crate) fn retain(
         SdkError::PairingCode("HeadChanged") => head_roots(account, entry),
         _ => return Ok(()),
     };
-    // Preserve relationship/revocation checks independently of failure provenance.
-    if account.client.inbound_device_manifest_request(entry).is_err() {
+    // Preserve relationship/revocation checks independently of failure provenance. A sender
+    // device newer than the cached head is exactly what this refresh is for.
+    if account
+        .client
+        .inbound_device_manifest_request(entry)
+        .is_err_and(|error| !matches!(error, SdkError::FreshHeadRequired { .. }))
+    {
         return Ok(());
     }
     if roots.is_empty() || account.head_refresh.inbound.entries.len() >= 128 {

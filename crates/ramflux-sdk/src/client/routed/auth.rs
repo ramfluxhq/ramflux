@@ -77,11 +77,19 @@ impl RamfluxClient {
         let reference = self.inbound_device_reference(entry)?;
         let (commitment, _) = ramflux_protocol::parse_qualified_device_id(&reference)?
             .ok_or_else(|| invalid("sender root address required"))?;
-        if self
-            .custody_message_roster(&commitment, &entry.envelope.source_principal_id)?
-            .is_some_and(|roster| !roster.devices.contains(remote))
+        if let Some(roster) =
+            self.custody_message_roster(&commitment, &entry.envelope.source_principal_id)?
+            && !roster.devices.contains(remote)
         {
-            return Err(invalid("sender device is revoked or lacks message capability"));
+            // A device the cached head does not name can be newer than that head: a sibling
+            // paired after this device last fetched it. The refusal is final only when the head
+            // revokes the device or was fetched after the envelope was authored.
+            if roster.authority.revoked_ids().contains(remote)
+                || self.custody_head_observed_after(&commitment, entry.envelope.created_at)
+            {
+                return Err(invalid("sender device is revoked or lacks message capability"));
+            }
+            return Err(SdkError::FreshHeadRequired { root: commitment });
         }
         if self
             .device_identity(&reference)
