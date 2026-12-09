@@ -33,6 +33,8 @@ const SUBMIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 const RESUME_PAGE: u32 = 64;
 /// `error_code` of a send whose receipt expired before it was submitted.
 const EXPIRED: &str = "expired";
+/// `error_code` of a send whose stored row no longer decodes.
+const UNREADABLE: &str = "stored_send_unreadable";
 /// Event published when the outcome of a send that returned `submitting` is known.
 const CHANGED: &str = "conversation.send.changed";
 
@@ -216,6 +218,9 @@ pub(crate) fn fail_queued(
 
 /// `body` turned into a failed completion with `code`.
 fn failed(mut body: Value, code: &str) -> Value {
+    if !body.is_object() {
+        body = json!({});
+    }
     if let Some(object) = body.as_object_mut() {
         object.remove("reason");
         object.insert("delivery_state".into(), json!("failed"));
@@ -230,6 +235,7 @@ fn failed(mut body: Value, code: &str) -> Value {
 struct Expiring {
     operation: String,
     /// JSON text in a queued row, an object in an outbox row.
+    #[serde(default)]
     response: Value,
 }
 
@@ -246,24 +252,56 @@ pub(crate) fn expire(client: &RamfluxClient, now: i64) -> Result<(), SdkError> {
             for key in
                 db.expired_actor_state_keys(prefix, now, super::conversation_journal::LIMIT)?
             {
-                let row = db.load_actor_state::<Expiring>(&key).ok().flatten();
-                if let Some(Expiring { operation, response }) = row {
-                    let response = match response {
-                        Value::String(text) => serde_json::from_str(&text).unwrap_or(Value::Null),
-                        other => other,
-                    };
-                    tracing::debug!(step = "send_expired", "conversation send expired unsent");
-                    let body = failed(response, EXPIRED);
-                    if db.actor_state_exists(&send_journal::key(&operation))? {
-                        send_reconcile::complete(client, &operation, &body)?;
-                    }
-                    publish(db, &operation, body)?;
-                }
-                db.remove_actor_state(&key)?;
+                tracing::debug!(step = "send_expired", "conversation send expired unsent");
+                settle(client, &key, EXPIRED)?;
             }
         }
         Ok::<_, SdkError>(())
     })
+}
+
+/// Completes the send of the queued or outbox row `key` as `failed` with `code`, publishes its
+/// event and removes the row. Only the operation and the response are read; a row whose
+/// operation does not decode is removed without an event.
+fn settle(client: &RamfluxClient, key: &str, code: &str) -> Result<(), SdkError> {
+    let db = client.account_db()?;
+    db.write_transaction(|| {
+        if let Some(Expiring { operation, response }) =
+            db.load_actor_state::<Expiring>(key).ok().flatten()
+        {
+            let response = match response {
+                Value::String(text) => serde_json::from_str(&text).unwrap_or(Value::Null),
+                other => other,
+            };
+            let body = failed(response, code);
+            if db.actor_state_exists(&send_journal::key(&operation))? {
+                send_reconcile::complete(client, &operation, &body)?;
+            }
+            publish(db, &operation, body)?;
+        }
+        db.remove_actor_state(key)?;
+        Ok::<_, SdkError>(())
+    })
+}
+
+/// Loads the stored row `key`. A row that does not decode is logged by key, completed
+/// `failed` and removed, and `None` is returned, so one bad row never stops a resume.
+///
+/// # Errors
+/// Storage errors other than decoding pass through.
+fn load_or_settle<T: serde::de::DeserializeOwned>(
+    client: &RamfluxClient,
+    key: &str,
+) -> Result<Option<T>, SdkError> {
+    match client.account_db()?.load_actor_state::<T>(key) {
+        Ok(row) => Ok(row),
+        Err(ramflux_storage::StorageError::Serde(_)) => {
+            tracing::warn!(key, "conversation send row does not decode; completed failed");
+            settle(client, key, UNREADABLE)?;
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Records `body` as the operation's response and publishes it as `conversation.send.changed`.
@@ -307,16 +345,16 @@ fn every_key(db: &ramflux_storage::AccountDb, prefix: &str) -> Result<Vec<String
 }
 
 /// Every queued send of this account, oldest first, for the resume after a restart. Expired
-/// rows are completed first.
+/// rows are completed first; a row that does not decode is completed failed and skipped.
 ///
 /// # Errors
-/// Storage and decode errors pass through.
+/// Storage errors pass through.
 pub(crate) fn stored_queued(client: &RamfluxClient) -> Result<Vec<Queued>, SdkError> {
     expire(client, now_unix_timestamp())?;
     let db = client.account_db()?;
     let mut rows = Vec::new();
     for key in every_key(db, QUEUED)? {
-        if let Some(row) = db.load_actor_state::<Queued>(&key)? {
+        if let Some(row) = load_or_settle::<Queued>(client, &key)? {
             rows.push(row);
         }
     }
@@ -427,16 +465,17 @@ pub(super) fn stage(client: &RamfluxClient, outbox: &mut Outbox) -> Result<(), S
 }
 
 /// Every outbox row of this account, oldest send first, for the resume after a restart.
-/// Expired rows are completed first.
+/// Expired rows are completed first; a row that does not decode is completed failed and
+/// skipped.
 ///
 /// # Errors
-/// Storage and decode errors pass through.
+/// Storage errors pass through.
 pub(crate) fn stored(client: &RamfluxClient) -> Result<Vec<Outbox>, SdkError> {
     expire(client, now_unix_timestamp())?;
     let db = client.account_db()?;
     let mut rows = Vec::new();
     for key in every_key(db, PREFIX)? {
-        if let Some(row) = db.load_actor_state::<Outbox>(&key)? {
+        if let Some(row) = load_or_settle::<Outbox>(client, &key)? {
             rows.push(row);
         }
     }

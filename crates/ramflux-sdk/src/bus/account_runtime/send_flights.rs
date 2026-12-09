@@ -337,7 +337,7 @@ impl AccountRuntime {
                         self.send_flights.hold(outbox);
                     }
                 }
-                Err(error) => tracing::debug!(%error, "conversation send resume deferred"),
+                Err(error) => tracing::warn!(%error, "conversation send resume deferred"),
             }
         }
         if !self.send_flights.intents_resumed && account.client.account_db().is_ok() {
@@ -351,7 +351,7 @@ impl AccountRuntime {
                         self.send_flights.accept(queued);
                     }
                 }
-                Err(error) => tracing::debug!(%error, "conversation send intent resume deferred"),
+                Err(error) => tracing::warn!(%error, "conversation send intent resume deferred"),
             }
         }
         if self.send_flights.intents_resumed {
@@ -376,7 +376,10 @@ impl AccountRuntime {
         let Some(lane) = self.send_flights.lanes.get_mut(&conversation) else { return Ok(false) };
         let Some(queued) = lane.intents.pop_front() else { return Ok(false) };
         let Some(account) = self.state.accounts.get_mut(&self.id) else {
+            // No account to seal for now: wait a retry step, so the due seal does not spin.
             lane.intents.push_front(queued);
+            let wait = lane.retry.map_or(SEAL_RETRY, |(_, wait)| wait);
+            lane.retry = Some((Instant::now() + SEAL_RETRY, wait));
             return Ok(false);
         };
         let started = Instant::now();
