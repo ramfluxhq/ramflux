@@ -405,18 +405,26 @@ async fn direct_targets(
     let engine = account.session_client().await?;
     let mut fetched =
         account.client.device_manifest_for_send(engine.config(), &root, "conversation_peer").await;
-    // A kept manifest that names a device the DM group does not hold (a revoked device the group
-    // already removed, or one added since) is checked once more against a fresh fetch.
+    // A kept manifest that disagrees with the DM group roster is checked once more against a
+    // fresh fetch: it names a device the group does not hold (a revoked device the group already
+    // removed, or one added since), or the group holds a peer device it does not list (a sibling
+    // paired and added after the manifest was kept, which would otherwise get no copy).
     let stale = match &fetched {
         Ok((manifest, true)) => match dm_group_members(&account.client, conversation, &root) {
             Ok(members) => {
-                !missing_devices(manifest, &members.unwrap_or_default(), &root).is_empty()
+                let members = members.unwrap_or_default();
+                !missing_devices(manifest, &members, &root).is_empty()
+                    || holds_unlisted_device(manifest, &members, &root)
             }
             Err(_) => true,
         },
         _ => false,
     };
     if stale {
+        tracing::debug!(
+            step = "manifest_reuse",
+            "kept manifest disagrees with the DM group; refetched"
+        );
         fetched = account
             .client
             .cache_verified_device_manifest(engine.config(), &root, "conversation_peer")
@@ -454,6 +462,21 @@ fn missing_devices(
         })
         .map(|device| device.device_id.clone())
         .collect()
+}
+
+/// True when the DM group holds an active device of `root` that the manifest does not list.
+fn holds_unlisted_device(
+    manifest: &crate::prekey::SdkDeviceManifestResponse,
+    members: &[ramflux_mls::MemberSummary],
+    root: &str,
+) -> bool {
+    members.iter().any(|member| {
+        !member.revoked
+            && member.root_commitment.as_deref() == Some(root)
+            && member.device_id.as_deref().is_some_and(|device| {
+                !manifest.devices.iter().any(|listed| listed.device_id == device)
+            })
+    })
 }
 
 async fn send_direct(

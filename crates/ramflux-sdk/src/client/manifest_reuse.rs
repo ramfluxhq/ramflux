@@ -17,6 +17,9 @@
 //!   publication);
 //! - an explicit contact or device change on this account.
 //!
+//! A peer device that the DM group already holds does not wait for the window: the DM send path
+//! refetches a kept manifest whenever the group roster holds a peer device it does not list.
+//!
 //! The entries are process memory only: they are never persisted, and a restart starts empty.
 
 use crate::client::foreign_manifest::SenderManifestOrigin;
