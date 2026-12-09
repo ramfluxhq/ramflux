@@ -240,7 +240,7 @@ pub(crate) fn commit(
         Done::Idle => None,
     };
     queue_local_candidates(account, id)?;
-    account.client.attach_voice_pump(id);
+    crate::bus::media::attach(account, id);
     if let Some(startup) = startup {
         (*startup).publish();
     }

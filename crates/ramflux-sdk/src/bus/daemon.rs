@@ -13,9 +13,13 @@ pub async fn serve_local_bus(config: LocalBusConfig) -> Result<(), SdkError> {
 /// # Errors
 /// Returns an error when the daemon socket cannot be bound or a bus request fails.
 pub async fn serve_local_bus_until(
-    config: LocalBusConfig,
+    mut config: LocalBusConfig,
     shutdown: watch::Receiver<bool>,
 ) -> Result<(), SdkError> {
+    // Socket clients move PCM with `call.transport.*`; no host registers audio callbacks here.
+    if let Some(control) = config.media_control.as_mut() {
+        control.carry_pcm_on_bus();
+    }
     // Windows must create the root itself with the owner-only descriptor: a plain
     // `create_dir_all` leaves the Administrators group as owner on an elevated token.
     #[cfg(windows)]

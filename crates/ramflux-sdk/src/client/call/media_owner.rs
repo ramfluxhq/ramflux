@@ -55,9 +55,21 @@ pub struct InProcessMediaStatus {
     pub drained: bool,
 }
 
+/// Where the host's PCM enters and leaves the owned session. Fixed per process.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum PcmCarrier {
+    /// Host audio callbacks through the lock-free bridge (the in-process C ABI host).
+    #[default]
+    Bridge,
+    /// `call.transport.push_pcm` and `take_pcm` over the local bus socket (the rf daemon).
+    /// The session owns the gate and the video handle; the bus pump owns the PCM queue.
+    Bus,
+}
+
 pub(crate) struct OwnedMedia {
     pub receipt: InProcessMediaReceipt,
     token: u64,
+    carrier: PcmCarrier,
     binding: Binding,
     running: Arc<Mutex<Running>>,
     journal: Mutex<Option<JournalMark>>,
@@ -149,6 +161,7 @@ impl OwnedMedia {
     pub(crate) fn open(
         receipt: InProcessMediaReceipt,
         call: &super::state::LiveCall,
+        carrier: PcmCarrier,
     ) -> Result<Self, SdkError> {
         let token = issue_media_token()?;
         let gate = GateSnapshot {
@@ -166,6 +179,7 @@ impl OwnedMedia {
         pcm_bridge::publish(token, gate.generation)?;
         Ok(Self {
             token,
+            carrier,
             binding: Binding {
                 call_ref: call.call_ref.clone(),
                 caller: call.caller.clone(),
@@ -298,6 +312,11 @@ impl OwnedMedia {
     }
 
     fn ensure_pump(&self, transport: VoiceTransport) -> Result<(), ramflux_webrtc::Error> {
+        // A bus host reads and writes PCM through the transport itself; a bridge pump here
+        // would drain the same receive queue into callbacks that no host registers.
+        if self.carrier == PcmCarrier::Bus {
+            return Ok(());
+        }
         let mut slot = self.pump.lock().unwrap_or_else(PoisonError::into_inner);
         if slot.is_some() {
             return Ok(());
@@ -473,6 +492,19 @@ impl RamfluxClient {
         call_id: &str,
         expected_seq: u64,
     ) -> Result<InProcessMediaStatus, SdkError> {
+        self.start_owned_media(call_id, expected_seq, PcmCarrier::Bridge)
+    }
+
+    /// Open the owned session with the process's PCM carrier.
+    ///
+    /// # Errors
+    /// Refuses a stale sequence, the wrong ownership, or a second live session.
+    pub(crate) fn start_owned_media(
+        &mut self,
+        call_id: &str,
+        expected_seq: u64,
+        carrier: PcmCarrier,
+    ) -> Result<InProcessMediaStatus, SdkError> {
         let call = self.voice_calls.get(call_id).ok_or_else(unavailable)?;
         if call.row.seq != expected_seq {
             return Err(SdkError::EditConflict {
@@ -491,7 +523,7 @@ impl RamfluxClient {
             resolution_generation: call.gateway_generation.clone().unwrap_or_default(),
             lease_expires_at: 0,
         };
-        let owned = match OwnedMedia::open(receipt, call) {
+        let owned = match OwnedMedia::open(receipt, call, carrier) {
             Ok(owned) => owned,
             Err(error) => {
                 self.media_reservation.borrow_mut().take();

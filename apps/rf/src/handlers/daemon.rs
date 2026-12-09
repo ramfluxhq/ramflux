@@ -38,7 +38,11 @@ pub(crate) async fn handle_daemon(socket: PathBuf, command: DaemonCommand) -> Re
                     "--prx-state-dir is not combined with external PRX options".into(),
                 ));
             }
-            let mut config = LocalBusConfig::new(socket, start.data_root);
+            let mut config = if start.in_process_media {
+                LocalBusConfig::in_process(socket, start.data_root)
+            } else {
+                LocalBusConfig::new(socket, start.data_root)
+            };
             // Environment provisioning is a CLI concern; native clients pass their own pin.
             config.username_directory = ramflux_sdk::username_directory::configured_center().ok();
             if let (Some(url), Some(path), Some(workspace)) =

@@ -648,7 +648,7 @@ impl Supervisor {
             }
             "daemon.status" => {
                 return Ok(reply(
-                    serde_json::json!({"accounts": self.accounts.borrow().values().filter(|actor| actor.is_open()).count(), "socket_path": self.config.socket_path, "born_v3_creation":true, "schema_generation": ramflux_protocol::schema_profile::ACTIVE_STORAGE_GENERATION, "agent_hosts": self.agent_host_status()}),
+                    serde_json::json!({"accounts": self.accounts.borrow().values().filter(|actor| actor.is_open()).count(), "socket_path": self.config.socket_path, "born_v3_creation":true, "call_video_transport": self.config.media_control.is_some(), "schema_generation": ramflux_protocol::schema_profile::ACTIVE_STORAGE_GENERATION, "agent_hosts": self.agent_host_status()}),
                 ));
             }
             "daemon.stop" => {
