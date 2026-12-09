@@ -2,7 +2,8 @@
 // Copyright (c) 2026 Sylvode LLC
 
 //! Byte budget for partly read frames from public gateway clients. Only body bytes that have
-//! arrived are charged, and the body grows by exactly those bytes, so the charge always equals
+//! arrived are charged, and the body grows by exactly those bytes (QUIC chunks as received,
+//! byte streams in steps of at most 4 KiB), so the charge always equals
 //! the allocation and holding budget costs real upload. Each source key may hold at most its
 //! share. A read whose next bytes do not fit fails, and the caller closes the stream or
 //! connection; the charge is returned when the frame completes or its read is dropped. Only the
@@ -14,8 +15,9 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::TransportError;
 
-/// Bytes read from the peer per step; each step is charged and appended exactly.
-const READ_STEP_BYTES: usize = 16 * 1024;
+/// Largest byte-stream read step; each step is charged and appended exactly. QUIC reads take
+/// the received chunks directly.
+const READ_STEP_BYTES: usize = 4 * 1024;
 
 /// Gateway-wide budget for partly read public inbound frames, with a per-source share.
 pub struct InboundFrameBudget {
@@ -109,12 +111,13 @@ impl IngressCharge {
 struct FrameBody<'a> {
     body: Vec<u8>,
     len: usize,
+    charged: usize,
     charge: &'a IngressCharge,
 }
 
 impl<'a> FrameBody<'a> {
     fn new(len: usize, charge: &'a IngressCharge) -> Self {
-        Self { body: Vec::new(), len, charge }
+        Self { body: Vec::new(), len, charged: 0, charge }
     }
 
     fn missing(&self) -> usize {
@@ -130,6 +133,7 @@ impl<'a> FrameBody<'a> {
                 "gateway inbound frame budget exhausted",
             )));
         }
+        self.charged = self.charged.saturating_add(bytes.len());
         self.body.reserve_exact(bytes.len());
         self.body.extend_from_slice(bytes);
         Ok(())
@@ -142,7 +146,7 @@ impl<'a> FrameBody<'a> {
 
 impl Drop for FrameBody<'_> {
     fn drop(&mut self) {
-        self.charge.budget.give(&self.charge.source, self.body.len());
+        self.charge.budget.give(&self.charge.source, self.charged);
     }
 }
 
@@ -172,16 +176,13 @@ pub async fn read_ingress_quic_frame(
         return Err(TransportError::FrameTooLarge { len });
     }
     let mut body = FrameBody::new(len, charge);
-    let mut step = [0_u8; READ_STEP_BYTES];
     while body.missing() > 0 {
-        let want = body.missing().min(READ_STEP_BYTES);
-        let buffer = step.get_mut(..want).ok_or_else(|| ended_early(len))?;
-        let count = recv
-            .read(buffer)
+        let chunk = recv
+            .read_chunk(body.missing(), true)
             .await
             .map_err(|error| crate::quic_errors::read(&error))?
             .ok_or_else(|| ended_early(len))?;
-        body.append(step.get(..count).ok_or_else(|| ended_early(len))?)?;
+        body.append(&chunk.bytes)?;
     }
     Ok(body.finish())
 }
