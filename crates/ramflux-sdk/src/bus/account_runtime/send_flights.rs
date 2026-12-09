@@ -7,7 +7,8 @@
 //! rows, runs one submit flight at a time on a task, and lands each flight on the actor between
 //! commands. A row of a stopped process is adopted once per actor lifetime, before new sends.
 use super::AccountRuntime;
-use crate::bus::dispatch::conversation_flight::{self as flight, Landed, Outbox};
+use crate::SdkError;
+use crate::bus::dispatch::conversation_flight::{self as flight, Landed, Outbox, Queued};
 use std::collections::{BTreeSet, VecDeque};
 use tokio::{
     task::JoinHandle,
@@ -18,6 +19,10 @@ use tokio::{
 const SESSION_RETRY: Duration = Duration::from_millis(500);
 /// Wait before a flight whose outcome could not be recorded is adopted and submitted again.
 const LAND_RETRY: Duration = Duration::from_secs(5);
+/// First wait before a queued send whose seal waits for the network is tried again.
+const SEAL_RETRY: Duration = Duration::from_millis(500);
+/// Longest wait between seal attempts of one queued send.
+const SEAL_RETRY_MAX: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub(super) struct Flights {
@@ -27,6 +32,11 @@ pub(super) struct Flights {
     held: BTreeSet<String>,
     retry_at: Option<Instant>,
     resumed: bool,
+    /// Accepted sends whose seal is owed, in arrival order, and their operations.
+    intents: VecDeque<Queued>,
+    intent_ops: BTreeSet<String>,
+    intent_retry: Option<(Instant, Duration)>,
+    intents_resumed: bool,
 }
 
 impl Drop for Flights {
@@ -66,6 +76,17 @@ impl Flights {
         landed
     }
 
+    /// True when a queued send's seal is due.
+    pub(super) fn intent_due(&self) -> bool {
+        !self.intents.is_empty() && self.intent_retry.is_none_or(|(at, _)| Instant::now() >= at)
+    }
+
+    fn accept(&mut self, queued: Queued) {
+        if self.intent_ops.insert(queued.operation.clone()) {
+            self.intents.push_back(queued);
+        }
+    }
+
     fn hold(&mut self, outbox: Outbox) {
         if self.held.insert(outbox.operation.clone()) {
             self.queue.push_back(outbox);
@@ -97,10 +118,67 @@ impl AccountRuntime {
                 Err(error) => tracing::debug!(%error, "conversation send resume deferred"),
             }
         }
+        if !self.send_flights.intents_resumed && account.client.account_db().is_ok() {
+            match flight::stored_queued(&account.client) {
+                Ok(rows) => {
+                    self.send_flights.intents_resumed = true;
+                    if !rows.is_empty() {
+                        tracing::debug!(count = rows.len(), "conversation send intents resumed");
+                    }
+                    for queued in rows {
+                        self.send_flights.accept(queued);
+                    }
+                }
+                Err(error) => tracing::debug!(%error, "conversation send intent resume deferred"),
+            }
+        }
+        for queued in std::mem::take(&mut account.send_flight.queued) {
+            self.send_flights.accept(queued);
+        }
         for outbox in std::mem::take(&mut account.send_flight.staged) {
             self.send_flights.hold(outbox);
         }
         self.start_send_flight();
+    }
+
+    /// Seals the oldest queued send on the actor, between commands. A seal that waits for the
+    /// network keeps its place and is tried again later; any other refusal completes it failed.
+    pub(super) async fn seal_next_intent(&mut self) -> Result<bool, SdkError> {
+        let Some(queued) = self.send_flights.intents.pop_front() else { return Ok(false) };
+        let Some(account) = self.state.accounts.get_mut(&self.id) else {
+            self.send_flights.intents.push_front(queued);
+            return Ok(false);
+        };
+        let started = Instant::now();
+        match flight::seal_queued(account, &queued).await {
+            Ok(()) => {
+                tracing::debug!(
+                    step = "intent_seal",
+                    elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+                    "conversation send part"
+                );
+                self.send_flights.intent_retry = None;
+                self.send_flights.intent_ops.remove(&queued.operation);
+            }
+            Err(SdkError::WriterPause) => self.send_flights.intents.push_front(queued),
+            Err(error) if crate::bus::io::local_bus_error_code(&error) == "NetworkingPending" => {
+                let wait = self
+                    .send_flights
+                    .intent_retry
+                    .map_or(SEAL_RETRY, |(_, wait)| (wait * 2).min(SEAL_RETRY_MAX));
+                tracing::debug!(%error, "conversation send seal deferred");
+                self.send_flights.intent_retry = Some((Instant::now() + wait, wait));
+                self.send_flights.intents.push_front(queued);
+            }
+            Err(error) => {
+                tracing::warn!(%error, "conversation send seal refused");
+                self.send_flights.intent_retry = None;
+                self.send_flights.intent_ops.remove(&queued.operation);
+                flight::fail_queued(&account.client, &queued, &error)?;
+            }
+        }
+        self.adopt_send_flights();
+        Ok(false)
     }
 
     fn start_send_flight(&mut self) {

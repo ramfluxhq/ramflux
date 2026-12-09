@@ -699,11 +699,8 @@ impl AccountRuntime {
                     None => return Ok(false),
                 }
             },
-            () = std::future::ready(()), if !self.publications.is_empty() => {
-                self.advance_publications()?;
-                tokio::task::yield_now().await;
-                return Ok(false);
-            },
+            () = std::future::ready(()), if !self.publications.is_empty() => { self.advance_publications()?; tokio::task::yield_now().await; return Ok(false); },
+            () = std::future::ready(()), if self.publications.is_empty() && self.send_flights.intent_due() => return Box::pin(self.seal_next_intent()).await,
             checkpoint=self.transfers.receive.recv()=>{*checkpoints = checkpoints.saturating_add(1);if let Some(checkpoint)=checkpoint {self.apply_transfer_checkpoint(checkpoint);}return Ok(false);},
             work = recv(&mut self.deferred, &mut self.head_rx, &mut self.connection_work) => {
                 *checkpoints = checkpoints.saturating_add(1);

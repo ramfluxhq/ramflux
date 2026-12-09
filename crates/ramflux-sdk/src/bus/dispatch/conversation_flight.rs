@@ -18,6 +18,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 const PREFIX: &str = "conversation-intent/outbox/";
+/// Accepted sends not sealed yet, in arrival order.
+const QUEUED: &str = "conversation-intent/queued/";
+/// Bound of one stored send body.
+const MAX_BODY: usize = 1 << 20;
 /// Bound of one copy's submit. A copy still open at this point is recorded failed.
 const SUBMIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// Outbox rows read back by one resume pass.
@@ -62,13 +66,31 @@ pub(crate) struct OwnCopy {
     pub(crate) node: Option<String>,
 }
 
+/// One accepted send whose seal is still owed: the request as the caller sent it.
+#[derive(Serialize, Deserialize, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
+pub(crate) struct Queued {
+    pub(crate) account_id: String,
+    pub(crate) operation: String,
+    /// The request body, as JSON text.
+    pub(crate) body: String,
+    /// Wall clock of the acceptance, in microseconds: the seal order.
+    pub(crate) accepted_at: i64,
+    /// The send receipt's expiry; the store prunes the row with it.
+    pub(crate) expires_at: i64,
+    /// The response the send returned, as JSON text; replayed until the seal.
+    pub(crate) response: String,
+}
+
 /// Sends staged by the account's last command, taken by the account runtime.
 #[derive(Default)]
 pub(crate) struct Slot {
     /// Set by the account runtime that serves this account. A component call without that
     /// runtime submits inline.
     pub(crate) enabled: bool,
+    /// Set while the account runtime seals a queued send, so that send is not queued again.
+    pub(crate) sealing: bool,
     pub(crate) staged: Vec<Outbox>,
+    pub(crate) queued: Vec<Queued>,
 }
 
 /// The outcome of one flight, applied by [`land`] on the account writer.
@@ -82,12 +104,162 @@ fn key(operation: &str) -> String {
     send_journal::key(operation).replace("conversation-send/", PREFIX)
 }
 
-/// The response of a send whose copies are still in flight, if it has an outbox row.
+fn queued_key(operation: &str) -> String {
+    send_journal::key(operation).replace("conversation-send/", QUEUED)
+}
+
+/// The response of a send that is queued or whose copies are still in flight. The account
+/// runtime's own seal of a queued send sees only the outbox row.
 pub(super) fn in_flight(
-    client: &RamfluxClient,
+    account: &LocalBusAccountState,
     operation: &str,
 ) -> Result<Option<Value>, SdkError> {
-    Ok(client.account_db()?.load_actor_state::<Outbox>(&key(operation))?.map(|row| row.response))
+    let db = account.client.account_db()?;
+    if let Some(row) = db.load_actor_state::<Outbox>(&key(operation))? {
+        return Ok(Some(row.response));
+    }
+    if account.send_flight.sealing {
+        return Ok(None);
+    }
+    db.load_actor_state::<Queued>(&queued_key(operation))?
+        .map(|row| serde_json::from_str(&row.response).map_err(SdkError::from))
+        .transpose()
+}
+
+/// Whether a send can be accepted now and sealed by the account runtime afterwards.
+pub(super) fn accepts(account: &LocalBusAccountState, prepares: bool) -> bool {
+    account.send_flight.enabled && !account.send_flight.sealing && !prepares
+}
+
+/// Accepts a send with one durable row and returns its `pending`/`submitting` response; the
+/// account runtime seals and submits it afterwards, in arrival order.
+///
+/// # Errors
+/// Storage errors, an absent send receipt and an oversized body are returned.
+pub(super) fn queue(
+    account: &mut LocalBusAccountState,
+    (request, operation, client_message_id, conversation_id): (&LocalBusFrame, &str, &str, &str),
+) -> Result<Value, SdkError> {
+    let response = json!({"message_id":Value::Null,"client_message_id":client_message_id,
+        "conversation_id":conversation_id,"delivery_state":"pending","reason":"submitting","deliveries":[]});
+    let body = zeroize::Zeroizing::new(serde_json::to_string(&request.body)?);
+    if body.len() > MAX_BODY {
+        return Err(SdkError::LocalBus("conversation send exceeds frame bound".into()));
+    }
+    let db = account.client.account_db()?;
+    let receipt = db
+        .load_actor_state::<send_journal::SendRecord>(&send_journal::key(operation))?
+        .ok_or(SdkError::ReplayMismatch)?;
+    let row = Queued {
+        account_id: request.account_id.clone().ok_or(SdkError::ReplayMismatch)?,
+        operation: operation.to_owned(),
+        body: body.to_string(),
+        accepted_at: sealed_now(),
+        expires_at: receipt.expires_at,
+        response: response.to_string(),
+    };
+    db.write_transaction(|| {
+        super::conversation_journal::capacity(&account.client, "conversation-intent/")?;
+        db.persist_actor_state(&queued_key(operation), &row)?;
+        super::conversation_send::record_phase(
+            &account.client,
+            operation,
+            send_journal::SendPhase::Delivering,
+        )?;
+        Ok::<_, SdkError>(())
+    })?;
+    account.send_flight.queued.push(row);
+    Ok(response)
+}
+
+/// Completes a queued send that cannot be sealed as `failed` with `error`'s code and publishes
+/// `conversation.send.changed`; the caller sends again under a new operation.
+///
+/// # Errors
+/// Storage errors pass through.
+pub(crate) fn fail_queued(
+    client: &RamfluxClient,
+    queued: &Queued,
+    error: &SdkError,
+) -> Result<(), SdkError> {
+    let mut body: Value = serde_json::from_str(&queued.response)?;
+    if let Some(object) = body.as_object_mut() {
+        object.remove("reason");
+        object.insert("delivery_state".into(), json!("failed"));
+        object.insert("error_code".into(), json!(crate::bus::io::local_bus_error_code(error)));
+    }
+    let db = client.account_db()?;
+    db.write_transaction(|| {
+        db.remove_actor_state(&queued_key(&queued.operation))?;
+        send_reconcile::complete(client, &queued.operation, &body)
+    })?;
+    publish(db, &queued.operation, body)
+}
+
+fn publish(db: &ramflux_storage::AccountDb, operation: &str, body: Value) -> Result<(), SdkError> {
+    // A send resumed from the held-intent queue has no receipt of its own to replace.
+    if let Err(error) = db.complete_operation(operation, &body) {
+        tracing::debug!(%error, "conversation send receipt not replaced");
+    }
+    let mut event = body;
+    if let Some(object) = event.as_object_mut() {
+        object.insert("operation_id".into(), json!(operation));
+    }
+    db.append_journal(
+        &format!("conversation-send-landed/{}", key(operation)),
+        CHANGED,
+        &event,
+        now_unix_timestamp(),
+        None,
+    )?;
+    Ok(())
+}
+
+/// Queued sends of this account, oldest first, for the resume after a restart.
+///
+/// # Errors
+/// Storage and decode errors pass through.
+pub(crate) fn stored_queued(client: &RamfluxClient) -> Result<Vec<Queued>, SdkError> {
+    let db = client.account_db()?;
+    db.expire_actor_states(QUEUED, now_unix_timestamp())?;
+    let mut rows = Vec::new();
+    for key in db.actor_state_key_page(QUEUED, RESUME_PAGE)? {
+        if let Some(row) = db.load_actor_state::<Queued>(&key)? {
+            rows.push(row);
+        }
+    }
+    rows.sort_by_key(|row| row.accepted_at);
+    Ok(rows)
+}
+
+/// Seals one queued send on the account writer through the ordinary send path, which stages
+/// its outbox and drops the queued row in one transaction. A send the path completes or holds
+/// itself drops the row here.
+///
+/// # Errors
+/// The send path's errors are returned; the row stays for the next attempt.
+pub(crate) async fn seal_queued(
+    account: &mut LocalBusAccountState,
+    queued: &Queued,
+) -> Result<(), SdkError> {
+    if queued.body.len() > MAX_BODY {
+        return Err(SdkError::LocalBus("stored conversation send exceeds frame bound".into()));
+    }
+    let mut request = LocalBusFrame::request(
+        format!("queued-{}", ramflux_protocol::encode_base64url(ramflux_crypto::random_32()?)),
+        Some(queued.account_id.clone()),
+        "conversation",
+        "conversation.send",
+        serde_json::from_str(&queued.body)?,
+    );
+    request.operation_id = Some(queued.operation.clone());
+    account.send_flight.sealing = true;
+    let sealed = Box::pin(super::conversation_send::send_account(&request, account)).await;
+    account.send_flight.sealing = false;
+    super::super::secrets::wipe(&mut request.body);
+    sealed?;
+    account.client.account_db()?.remove_actor_state(&queued_key(&queued.operation))?;
+    Ok(())
 }
 
 /// Microseconds since the epoch, for [`Outbox::sealed_at`].
@@ -111,6 +283,8 @@ pub(super) fn stage(
     db.write_transaction(|| {
         super::conversation_journal::capacity(&account.client, "conversation-intent/")?;
         db.persist_actor_state(&key(&outbox.operation), &outbox)?;
+        // The sealed copies replace the accepted request: a resume never seals it again.
+        db.remove_actor_state(&queued_key(&outbox.operation))?;
         // `conversation.send.status` reports `delivering` until the copies land.
         super::conversation_send::record_phase(
             &account.client,
@@ -265,20 +439,5 @@ pub(crate) fn land(account: &mut LocalBusAccountState, landed: Landed) -> Result
         db.remove_actor_state(&key(&outbox.operation))?;
         Ok::<_, SdkError>(body)
     })?;
-    // A send resumed from the held-intent queue has no receipt of its own to replace.
-    if let Err(error) = db.complete_operation(&outbox.operation, &body) {
-        tracing::debug!(%error, "conversation send receipt not replaced");
-    }
-    let mut event = body;
-    if let Some(object) = event.as_object_mut() {
-        object.insert("operation_id".into(), json!(outbox.operation));
-    }
-    db.append_journal(
-        &format!("conversation-send-landed/{}", key(&outbox.operation)),
-        CHANGED,
-        &event,
-        now_unix_timestamp(),
-        None,
-    )?;
-    Ok(())
+    publish(db, &outbox.operation, body)
 }

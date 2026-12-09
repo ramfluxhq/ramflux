@@ -125,16 +125,11 @@ pub(in crate::bus) async fn send_account(
     request: &LocalBusFrame,
     account: &mut LocalBusAccountState,
 ) -> Result<LocalBusDispatchResult, SdkError> {
+    let mut clock = Clock::start();
     let intent: Intent = serde_json::from_value(request.body.clone())?;
     admit_prepares(&intent)?;
     let account_id = request_account_id(request)?;
-    let operation = request
-        .operation_id
-        .as_deref()
-        .filter(|key| !key.is_empty() && key.len() <= 256)
-        .ok_or_else(|| {
-            invalid("conversation.send requires operation_id", "operation_id_required")
-        })?;
+    let operation = send_operation(request)?;
     replay_identity_refusal(account.client.account_db()?, operation, &request.body)?;
     let message_id = send_reconcile::client_message_id(account_id, operation)?;
     let Some(thread) =
@@ -144,40 +139,33 @@ pub(in crate::bus) async fn send_account(
     };
     let principal = account.client.direct_local_principal()?;
     let sender = account.client.owned_device_identity()?.device_id().to_owned();
-    if account.client.account_db()?.message_is_deleted(&message_id)? {
-        return Err(crate::bindings::AdapterError::new(
-            crate::bindings::GeneratedErrorCode::TargetDeleted,
-            "pending conversation send was deleted",
-        )
-        .into());
-    }
+    refuse_deleted(&account.client, &message_id)?;
+    clock.mark("checks");
     reserve_intent(&account.client, operation, &request.body)?;
+    clock.mark("reserve");
     if let Some(response) = send_reconcile::replay(&account.client, operation)? {
         return Ok(local_bus_ok(response));
     }
-    // Sealed and handed to the account runtime: nothing is sealed again for this operation.
-    if let Some(response) = super::conversation_flight::in_flight(&account.client, operation)? {
+    // Queued or sealed and handed to the account runtime: nothing is sealed again for it.
+    if let Some(response) = super::conversation_flight::in_flight(account, operation)? {
         return Ok(local_bus_ok(response));
     }
-    match super::conversation_security::prepare_dm(
-        account,
-        &intent.conversation_id,
+    if super::conversation_flight::accepts(account, !intent.prepares.is_empty()) {
+        let queued = (request, operation, message_id.as_str(), intent.conversation_id.as_str());
+        let response = super::conversation_flight::queue(account, queued)?;
+        clock.mark("queue");
+        clock.log("send_accept");
+        return Ok(local_bus_ok(response));
+    }
+    let held = (
+        request,
+        intent.conversation_id.as_str(),
         &thread,
-        &principal,
-        operation,
-    )
-    .await?
-    {
-        super::conversation_security::PreparedSend::Ready => {}
-        super::conversation_security::PreparedSend::Held { reason } => {
-            super::conversation_pending::queue(
-                &account.client,
-                request,
-                &message_id,
-                &intent.conversation_id,
-            )?;
-            return Ok(held_delivery(&message_id, &intent.conversation_id, reason));
-        }
+        principal.as_str(),
+        message_id.as_str(),
+    );
+    if let Some(held) = Box::pin(prepare_or_hold(account, held)).await? {
+        return Ok(held);
     }
     let sending = Sending {
         operation,
@@ -186,10 +174,13 @@ pub(in crate::bus) async fn send_account(
         principal: &principal,
         account_id,
     };
+    clock.mark("prepare_dm");
     let Some(targets) = prepared_targets(account, request, &intent, &sending).await? else {
         return Ok(held_delivery(&message_id, &intent.conversation_id, "awaiting_device_add"));
     };
+    clock.mark("targets");
     let content = send_content(account, &intent, &sending).await?;
+    clock.mark("content");
     if !intent.prepares.is_empty() {
         let pin = crate::attachment_send::authority(&account.client)?;
         account.client.attachment_binding =
@@ -214,13 +205,92 @@ pub(in crate::bus) async fn send_account(
     account.client.attachment_binding = None;
     account.client.conversation_send = None;
     let (deliveries, flight) = sent?;
+    clock.mark("seal_and_hand_off");
     let result = finish_delivery(&account.client, &intent, &sending, &deliveries)?;
+    clock.mark("finish");
     if let Some(mut outbox) = flight {
         operation.clone_into(&mut outbox.operation);
         outbox.response = result.response_body.clone();
         super::conversation_flight::stage(account, outbox)?;
     }
+    clock.mark("stage");
+    clock.log("send_seal");
     Ok(result)
+}
+
+fn send_operation(request: &LocalBusFrame) -> Result<&str, SdkError> {
+    request
+        .operation_id
+        .as_deref()
+        .filter(|key| !key.is_empty() && key.len() <= 256)
+        .ok_or_else(|| invalid("conversation.send requires operation_id", "operation_id_required"))
+}
+
+fn refuse_deleted(client: &RamfluxClient, message_id: &str) -> Result<(), SdkError> {
+    if client.account_db()?.message_is_deleted(message_id)? {
+        return Err(crate::bindings::AdapterError::new(
+            crate::bindings::GeneratedErrorCode::TargetDeleted,
+            "pending conversation send was deleted",
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Prepares the conversation's MLS state for this send, or holds the send until it can be.
+async fn prepare_or_hold(
+    account: &mut LocalBusAccountState,
+    (request, conversation, thread, principal, message_id): (
+        &LocalBusFrame,
+        &str,
+        &Value,
+        &str,
+        &str,
+    ),
+) -> Result<Option<LocalBusDispatchResult>, SdkError> {
+    let operation = send_operation(request)?;
+    match super::conversation_security::prepare_dm(
+        account,
+        conversation,
+        thread,
+        principal,
+        operation,
+    )
+    .await?
+    {
+        super::conversation_security::PreparedSend::Ready => Ok(None),
+        super::conversation_security::PreparedSend::Held { reason } => {
+            super::conversation_pending::queue(&account.client, request, message_id, conversation)?;
+            Ok(Some(held_delivery(message_id, conversation, reason)))
+        }
+    }
+}
+
+fn micros(elapsed: std::time::Duration) -> u64 {
+    u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX)
+}
+
+/// Debug timing of the parts of one send, in microseconds.
+struct Clock {
+    last: std::time::Instant,
+    parts: String,
+}
+
+impl Clock {
+    fn start() -> Self {
+        Self { last: std::time::Instant::now(), parts: String::new() }
+    }
+
+    fn mark(&mut self, part: &str) {
+        let now = std::time::Instant::now();
+        let elapsed = micros(now.saturating_duration_since(self.last));
+        let _ = std::fmt::Write::write_fmt(&mut self.parts, format_args!(" {part}_us={elapsed}"));
+        self.last = now;
+    }
+
+    fn log(&self, step: &str) {
+        tracing::debug!(step, parts = %self.parts.trim_start(), "conversation send part");
+    }
 }
 
 fn finish_delivery(
@@ -699,7 +769,9 @@ async fn seal_copy(
     body: LocalBusMessageSubmitRequest,
     verified: super::message::VerifiedRecipient<'_>,
 ) -> Result<(String, crate::client::dm::SealedDirect, SessionClient), SdkError> {
+    let started = std::time::Instant::now();
     let mut engine = account.session_client().await?;
+    let session = started.elapsed();
     let sealed = Box::pin(super::message::seal_verified_conversation_message(
         account,
         &mut engine,
@@ -707,6 +779,12 @@ async fn seal_copy(
         verified,
     ))
     .await;
+    tracing::debug!(
+        step = "seal_copy",
+        session_us = micros(session),
+        seal_us = micros(started.elapsed().saturating_sub(session)),
+        "conversation send part"
+    );
     match sealed {
         Ok((id, copy)) => Ok((id, copy, engine)),
         Err(error) => {
