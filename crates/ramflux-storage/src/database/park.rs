@@ -79,9 +79,18 @@ pub(super) fn start(
     Ok(Started { sender, checkpoints, handle })
 }
 
+/// Compiled statements each worker keeps in its LRU cache (`Connection::execute` and other
+/// `prepare_cached` callers). Writes to trigger-bearing tables (`runtime_operation`,
+/// `direct_message_projection`) compile their triggers into the statement, which takes
+/// milliseconds; with rusqlite's default of 16 one command's statements evicted the next
+/// command's, so every send compiled them again. Bounded because such a statement holds
+/// up to about 1 MiB while cached.
+const STATEMENT_CACHE_CAPACITY: usize = 128;
+
 fn open_sqlite(path: &std::path::Path, flags: OpenFlags) -> Result<rusqlite::Connection, Error> {
     let db = rusqlite::Connection::open_with_flags(path, flags)?;
     db.busy_timeout(std::time::Duration::from_secs(5))?;
+    db.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
     Ok(db)
 }
 
