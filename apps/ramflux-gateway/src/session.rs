@@ -1915,6 +1915,9 @@ pub(crate) mod tests {
                 pre_auth: None,
                 public_listen_addr: "127.0.0.1:0".to_owned(),
                 tcp_tls: ramflux_node_core::GatewayTcpTlsLimits::default(),
+                quic: ramflux_node_core::GatewayQuicLimits::default(),
+                inbound_frame_budget_bytes:
+                    ramflux_node_core::DEFAULT_GATEWAY_INBOUND_FRAME_BUDGET_BYTES,
             }),
             signaling: None,
             relay: None,

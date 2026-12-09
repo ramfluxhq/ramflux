@@ -19,6 +19,8 @@ mod gateway_dial;
 mod gateway_frame_reader;
 #[cfg(all(feature = "http-connect-proxy", not(windows)))]
 mod http_connect_proxy;
+mod inbound_frame_budget;
+pub use inbound_frame_budget::install_inbound_frame_budget;
 mod loopback;
 mod mesh_authority;
 mod mesh_http;

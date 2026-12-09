@@ -29,6 +29,9 @@ retention = "ramflux-retention:7443"
 
 [gateway]
 public_listen_addr = "0.0.0.0:443"
+# Bytes of partly read inbound frames held at once over every connection and carrier (default
+# 32 MiB; at least 5 MiB, the largest frame). A connection whose next frame does not fit is closed.
+# inbound_frame_budget_bytes = 33554432
 
 # Default when omitted: small node, same full-validity share per root.
 # [gateway.replay]
@@ -47,6 +50,16 @@ public_listen_addr = "0.0.0.0:443"
 # [gateway.tcp_tls]
 # max_connections = 4096
 # max_connections_per_source = 128
+#
+# QUIC endpoint connection caps, separate from TCP-TLS so that filling one carrier leaves the
+# other open; defaults when omitted. Over a cap the attempt is refused before its handshake; an
+# unvalidated source address must first answer a stateless Retry once the endpoint is half full
+# or the source already holds a connection.
+# [gateway.quic]
+# max_connections = 1024
+# max_connections_per_source = 64
+#
+# A node with about 1 GiB of memory may lower [gateway.tcp_tls] to 1024 / 32.
 
 [signaling]
 turn_udp_addr = "0.0.0.0:3478"

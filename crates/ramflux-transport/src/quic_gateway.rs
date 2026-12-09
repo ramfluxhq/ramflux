@@ -1065,15 +1065,17 @@ pub(crate) async fn read_quic_raw_frame_limited(
         return Err(TransportError::FrameTooLarge { len });
     }
     tracing::trace!(len, "quinn QUIC reading JSON frame body");
-    let mut body = vec![0_u8; len];
-    recv.read_exact(&mut body).await.map_err(|error| match error {
-        quinn::ReadExactError::ReadError(error) => crate::quic_errors::read(&error),
-        quinn::ReadExactError::FinishedEarly(size) => TransportError::Io(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            format!("gateway frame ended after {size} of {len} bytes"),
-        )),
-    })?;
-    Ok(body)
+    let mut body = crate::inbound_frame_budget::FrameBody::new(len);
+    while let Some(chunk) = body.next_chunk()? {
+        recv.read_exact(chunk).await.map_err(|error| match error {
+            quinn::ReadExactError::ReadError(error) => crate::quic_errors::read(&error),
+            quinn::ReadExactError::FinishedEarly(_) => TransportError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("gateway frame ended before {len} bytes"),
+            )),
+        })?;
+    }
+    Ok(body.finish())
 }
 
 async fn write_tcp_raw_frame<W>(send: &mut W, frame: &[u8]) -> Result<(), TransportError>
@@ -1124,9 +1126,11 @@ where
     if len > MAX_QUIC_FRAME_BYTES {
         return Err(TransportError::FrameTooLarge { len });
     }
-    let mut body = vec![0_u8; len];
-    recv.read_exact(&mut body).await.map_err(TransportError::Io)?;
-    Ok(body)
+    let mut body = crate::inbound_frame_budget::FrameBody::new(len);
+    while let Some(chunk) = body.next_chunk()? {
+        recv.read_exact(chunk).await.map_err(TransportError::Io)?;
+    }
+    Ok(body.finish())
 }
 
 fn decode_quic_gateway_response<T>(response: GatewayQuicResponse) -> Result<T, TransportError>

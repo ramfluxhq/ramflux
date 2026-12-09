@@ -28,6 +28,9 @@ fn preauth_optional_runtime_policy_preserves_or_overrides_storage() -> anyhow::R
             pre_auth: None,
             public_listen_addr: "127.0.0.1:0".into(),
             tcp_tls: ramflux_node_core::GatewayTcpTlsLimits::default(),
+            quic: ramflux_node_core::GatewayQuicLimits::default(),
+            inbound_frame_budget_bytes:
+                ramflux_node_core::DEFAULT_GATEWAY_INBOUND_FRAME_BUDGET_BYTES,
         }),
     ] {
         let restored = super::restore(&context.store, config.as_ref())?;
@@ -40,6 +43,8 @@ fn preauth_optional_runtime_policy_preserves_or_overrides_storage() -> anyhow::R
         pre_auth: Some(ramflux_node_core::GatewayPreAuthConfig::default()),
         public_listen_addr: "127.0.0.1:0".into(),
         tcp_tls: ramflux_node_core::GatewayTcpTlsLimits::default(),
+        quic: ramflux_node_core::GatewayQuicLimits::default(),
+        inbound_frame_budget_bytes: ramflux_node_core::DEFAULT_GATEWAY_INBOUND_FRAME_BUDGET_BYTES,
     };
     let restored = super::restore(&context.store, Some(&config))?;
     assert!(!restored.pre_auth_policy().enabled);
