@@ -421,7 +421,7 @@ crates/ramflux-sdk/src/bus/dispatch/contact.rs | fence_avatar | 1 | E | excluded
 crates/ramflux-sdk/src/bus/dispatch/contact.rs | fence_avatar | 2 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/prx_owner/history_retry.rs | decode_record | 1 | D | admitted-before-persist: private retry progress including the explicit request cycle is constructed by enqueue and attempt; event metadata commits in the same account writer transaction; not an ingress decoder
 crates/ramflux-sdk/src/attachment_send/handles.rs | begin_inner | 1 | E | excluded=local bus request body; SDK authorizes the account before any attachment admission
-crates/ramflux-sdk/src/bus/dispatch/conversation_send.rs | hand_off_to_group_siblings | 1 | E | excluded=SDK constructs outbound submit parameters from a verified sibling route; not signed-envelope ingress
+crates/ramflux-sdk/src/bus/dispatch/conversation_send.rs | seal_group_siblings | 1 | E | excluded=SDK constructs outbound submit parameters from a verified sibling route; not signed-envelope ingress
 crates/ramflux-sdk/src/mls/group/apply.rs | apply_state | 2 | E | excluded=MLS-authenticated State plaintext; borrowed kind precheck bounds admission bytes before allocating the full Value
 crates/ramflux-sdk/src/mls/group/admission.rs | covering | 1 | D | admitted-before-persist: exact keyed admission evidence was independently verified by install before encrypted account storage
 crates/ramflux-sdk/src/mls/group/admit.rs | resume | 1 | D | admitted-before-persist: self-generated bounded roster State is encoded by admission::encode before this local decode
