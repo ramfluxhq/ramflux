@@ -189,6 +189,7 @@ pub struct PeerConnectionBuilder<A: ToSocketAddrs> {
     /// Held rather than forwarded immediately, so [`build`](Self::build) can resolve the crypto
     /// provider and inject it before the core connection is constructed — see there for why.
     setting_engine: SettingEngine,
+    turn_tls_config: Option<Arc<rustls::ClientConfig>>,
 }
 
 impl<A: ToSocketAddrs> Default for PeerConnectionBuilder<A> {
@@ -205,6 +206,7 @@ impl<A: ToSocketAddrs> Default for PeerConnectionBuilder<A> {
             // opts in via `with_data_channel_send_buffer_limit`. This keeps `send`/
             // `send_text` non-blocking by default (zero behaviour change).
             data_channel_send_buffer_limit: usize::MAX,
+            turn_tls_config: None,
         }
     }
 }
@@ -333,6 +335,17 @@ impl<A: ToSocketAddrs> PeerConnectionBuilder<A> {
         self
     }
 
+    /// Enables `turns:` ICE server URLs (TURN over TLS, RFC 8656 §3.1) with this TLS client
+    /// configuration.
+    ///
+    /// The configuration decides the trusted roots, the certificate verifier and the crypto
+    /// provider. Each server certificate is checked against the host name of its URL. Without a
+    /// configuration, `turns:` URLs are skipped.
+    pub fn with_turn_tls_config(mut self, config: Arc<rustls::ClientConfig>) -> Self {
+        self.turn_tls_config = Some(config);
+        self
+    }
+
     /// Builds the [`PeerConnection`] and starts the background event loop driver.
     ///
     /// `A: Send + 'static` because the configured addresses are handed to the driver unresolved
@@ -403,6 +416,7 @@ impl<A: ToSocketAddrs> PeerConnectionBuilder<A> {
             data_channel_send_buffer_limit,
             turn_allocation_refresh_interval_cap,
             crypto_provider,
+            self.turn_tls_config,
         )
         .await
     }
@@ -991,6 +1005,7 @@ impl PeerConnectionImpl {
         data_channel_send_buffer_limit: usize,
         turn_allocation_refresh_interval_cap: Option<Duration>,
         crypto_provider: Arc<dyn crypto::RTCCryptoProvider>,
+        turn_tls_config: Option<Arc<rustls::ClientConfig>>,
     ) -> Result<Self> {
         let configuration = core.get_configuration();
         let ice_servers = configuration.ice_servers().to_vec();
@@ -1051,6 +1066,7 @@ impl PeerConnectionImpl {
                 crypto_provider,
                 discard_local_candidates_during_ice_restart,
                 turn_allocation_refresh_interval_cap,
+                turn_tls_config,
             );
 
             if let Err(e) = driver.event_loop(driver_event_rx, init_tx).await {

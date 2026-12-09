@@ -5118,10 +5118,12 @@ dependencies = [
  "getrandom 0.3.4",
  "opus",
  "rtc",
+ "rustls",
  "sframe",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "webpki-roots",
  "webrtc",
  "zeroize",
 ]
@@ -7146,6 +7148,7 @@ dependencies = [
  "log",
  "quinn-udp 0.6.3",
  "rtc",
+ "rustls",
  "tokio",
 ]
 

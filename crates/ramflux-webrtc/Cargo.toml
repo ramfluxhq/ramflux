@@ -17,11 +17,13 @@ bytes.workspace = true
 getrandom.workspace = true
 opus = "=0.4.0"
 rtc = "=0.21.1"
+rustls.workspace = true
 sframe = "=2.1.0"
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tracing.workspace = true
 webrtc = "=0.21.1"
+webpki-roots.workspace = true
 zeroize.workspace = true
 
 [lints]

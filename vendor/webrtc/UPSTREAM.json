@@ -9,11 +9,15 @@
   "upstream_pr": null,
   "source_path": "",
   "modified_source": [
+    "Cargo.toml",
+    "Cargo.toml.orig",
     "src/peer_connection/driver.rs",
+    "src/peer_connection/mod.rs",
     "src/peer_connection/transport/mod.rs",
     "src/peer_connection/transport/turn_relayer.rs",
-    "src/peer_connection/transport/turn_tcp.rs"
+    "src/peer_connection/transport/turn_tcp.rs",
+    "src/peer_connection/transport/turn_tls.rs"
   ],
-  "resolution": "crates.io 0.21.1 package with TURN-over-TCP client patch; repository tooling dot-directories of the package omitted; licenses kept",
-  "retirement": "remove the path patch when a compatible upstream release reaches TURN servers over TCP"
+  "resolution": "crates.io 0.21.1 package with TURN-over-TCP and TURN-over-TLS (turns:) client patches; repository tooling dot-directories of the package omitted; licenses kept",
+  "retirement": "remove the path patch when a compatible upstream release reaches TURN servers over TCP and TLS"
 }

@@ -49,6 +49,18 @@ const GCC_MAX: f64 = 64_000.0;
 
 static RUNTIME: OnceLock<Arc<dyn Runtime>> = OnceLock::new();
 
+/// TLS client configuration for `turns:` servers on the caller's crypto provider: the public
+/// web PKI roots, each certificate checked against the host name of its URL.
+fn turn_tls_config(
+    provider: Arc<rustls::crypto::CryptoProvider>,
+) -> Result<Arc<rustls::ClientConfig>, Error> {
+    let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+    rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map(|builder| Arc::new(builder.with_root_certificates(roots).with_no_client_auth()))
+        .map_err(|error| Error::Detail(format!("turns TLS configuration: {error}")))
+}
+
 /// How to bind and which ICE servers to offer. Credentials are never logged.
 pub struct TransportConfig {
     /// Offer a compatible H.264 track. Consent is enforced separately on the frame path.
@@ -62,6 +74,8 @@ pub struct TransportConfig {
     /// Wake the signaling owner when a newly gathered candidate is queued, and when the ICE
     /// link becomes `disconnected` or `failed` (again once [`ICE_DISCONNECT_GRACE`] later).
     pub candidate_wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// The process TLS crypto provider, for `turns:` servers. `None` skips `turns:` URLs.
+    pub tls_provider: Option<Arc<rustls::crypto::CryptoProvider>>,
 }
 
 impl Default for TransportConfig {
@@ -71,6 +85,7 @@ impl Default for TransportConfig {
             ice_servers: Vec::new(),
             relay_only: false,
             candidate_wake: None,
+            tls_provider: None,
             bind: vec!["0.0.0.0:0".to_owned(), "127.0.0.1:0".to_owned()],
         }
     }
@@ -316,19 +331,19 @@ pub(crate) async fn build(
     // this the restarted generation checks over the dead sockets and never connects.
     let settings =
         SettingEngineBuilder::new().with_discard_local_candidates_during_ice_restart(true).build();
-    let peer = Box::pin(
-        PeerConnectionBuilder::new()
-            .with_configuration(configuration)
-            .with_setting_engine(settings)
-            .with_media_engine(media)
-            .with_interceptor_registry(registry)
-            .with_handler(handler)
-            .with_runtime(Arc::clone(&runtime))
-            .with_dedicated_reactor_pool_size(crate::media_task::REACTOR_THREADS)
-            .with_udp_addrs(binds)
-            .build(),
-    )
-    .await?;
+    let mut builder = PeerConnectionBuilder::new()
+        .with_configuration(configuration)
+        .with_setting_engine(settings)
+        .with_media_engine(media)
+        .with_interceptor_registry(registry)
+        .with_handler(handler)
+        .with_runtime(Arc::clone(&runtime))
+        .with_dedicated_reactor_pool_size(crate::media_task::REACTOR_THREADS)
+        .with_udp_addrs(binds);
+    if let Some(provider) = &config.tls_provider {
+        builder = builder.with_turn_tls_config(turn_tls_config(Arc::clone(provider))?);
+    }
+    let peer = Box::pin(builder.build()).await?;
     let peer: Arc<dyn PeerConnection> = Arc::new(peer);
     let ssrc = fresh_ssrc()?;
     let local = Arc::new(TrackLocalStaticSample::new(

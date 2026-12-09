@@ -91,6 +91,7 @@ pub(crate) fn config_of(list: &IceServers) -> TransportConfig {
     let mut config = TransportConfig::default();
     config.ice_servers.clone_from(&list.servers);
     config.relay_only = list.relay_only;
+    config.tls_provider = Some(ramflux_transport::tls_crypto_provider());
     config
 }
 
@@ -478,6 +479,7 @@ fn startup_config(config: &TransportConfig, video: bool) -> TransportConfig {
         ice_servers: config.ice_servers.clone(),
         relay_only: config.relay_only,
         candidate_wake: config.candidate_wake.clone(),
+        tls_provider: config.tls_provider.clone(),
         bind: config.bind.clone(),
     }
 }

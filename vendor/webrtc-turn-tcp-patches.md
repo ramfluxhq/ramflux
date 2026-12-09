@@ -10,9 +10,10 @@ It is a path dependency excluded from the workspace, like the other vendored
 crates: its upstream dev dependencies, examples and tests are not part of the
 product graph or Cargo.lock. The package's repository tooling files
 (`.github/`, `.devcontainer/`, `.vscode/`, `.gitignore`, `.gitmodules`) are
-omitted; every other file is the released source. No dependency is added, and
-Cargo.lock changes only by the source of `webrtc`. Provenance is recorded in
-`vendor/webrtc/UPSTREAM.json`.
+omitted; every other file is the released source. The TURN-over-TLS patch below
+adds `rustls` (already in the graph through `rtc`, `std` feature only, no crypto
+provider) to the crate's dependencies; no new package enters Cargo.lock.
+Provenance is recorded in `vendor/webrtc/UPSTREAM.json`.
 
 Why: the released client skips every `turn:` URL with `transport=tcp`
 ("Skipping unsupported non-UDP TURN url") and hard-codes UDP towards the TURN
@@ -64,6 +65,40 @@ end of stream or framing error ending the stream, an interrupted read keeping
 it, and relayer tests
 for the TCP allocation, stale attempt, failed connect, `turns:` skip and
 candidate priority. The upstream TURN relayer tests are unchanged.
+
+## TURN over TLS (`turns:`) and connect retry
+
+Why: with UDP and TCP 3478 to the TURN server blocked (a VPN or firewall that
+passes only TLS), the client gathered no relay candidate, because `turns:` URLs
+were skipped and a single failed TCP connect ended the URL.
+
+1. `src/peer_connection/transport/turn_tls.rs` (new): a rustls
+   `ClientConnection` driven sans-I/O over an `AsyncTcpStream`, itself an
+   `AsyncTcpStream`, so the TURN framing, the stream table and the driver
+   wiring of the TCP patch are reused unchanged. The handshake runs in the
+   connect task; the session is locked only between awaits, and one async
+   lock keeps TLS records written in order when a read produces records (an
+   alert or key update) while a write runs.
+2. `turn_relayer.rs`: a `turns:` URL over TCP queues a connection like a TCP
+   URL, with a `TurnTlsTarget` (the application's `rustls::ClientConfig` and
+   the URL host as server name). Without a configuration, or for DTLS
+   (`turns:` with `transport=udp`), the URL is still skipped with the existing
+   warning. Relay candidates reached over TLS get local preference 16383
+   (UDP 65535 > TCP 32767 > TLS).
+3. `turn_tcp.rs`: `connect` opens the stream and, for TLS, runs the handshake,
+   within the existing 5 s deadline per attempt; up to three attempts, with a
+   pause of 0.5 s then 1 s, so a URL holds gathering at most about 16.5 s. A
+   TLS failure (`InvalidData`: certificate or handshake) is not retried.
+4. `driver.rs`, `mod.rs`: `PeerConnectionBuilder::with_turn_tls_config`
+   passes the configuration to the relayer (also after a rebind). The crate
+   chooses no roots, verifier or crypto provider and has no way to skip the
+   certificate check: the application decides them. Ramflux supplies the
+   web PKI roots (`webpki-roots`) on aws-lc-rs.
+5. `Cargo.toml`, `Cargo.toml.orig`: the `rustls` dependency.
+
+No test is added; the existing relayer and stream tests run unchanged
+(`secure_turn_url_is_still_skipped` covers a relayer without a TLS
+configuration).
 
 The project controller owns fork and upstream publication; this delivery
 creates no remote fork. Third-party code retains its original licence.
