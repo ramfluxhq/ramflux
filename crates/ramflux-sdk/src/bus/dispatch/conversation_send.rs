@@ -148,7 +148,11 @@ pub(in crate::bus) async fn send_account(
         clock.log("send_accept");
         return Ok(local_bus_ok(response));
     }
-    reserve_intent(&account.client, operation, &request.body)?;
+    // A queued send's seal reuses the receipt its accept wrote and checked: an expired receipt
+    // is never pruned and written again for it here.
+    if !account.send_flight.sealing {
+        reserve_intent(&account.client, operation, &request.body)?;
+    }
     clock.mark("reserve");
     if let Some(response) = send_reconcile::replay(&account.client, operation)? {
         return Ok(local_bus_ok(response));

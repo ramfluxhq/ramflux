@@ -39,6 +39,9 @@ struct JournalView {
     message_id: Option<String>,
     deliveries: Vec<JournalDelivery>,
     cancelled: bool,
+    /// The completion the send recorded, if it completed.
+    #[serde(default)]
+    response: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -101,6 +104,7 @@ pub(super) fn status(
 /// - `Admitted` → `admitted`
 /// - `Cleaning` → `cleaning` unless a target was `submitted` or a row is `Fenced`
 /// - `Fenced` → `failed` (wins over every other row)
+/// - a recorded completion whose `delivery_state` is `failed` → `failed`
 /// - journal `Delivering` or `Sent`, with no submitted target and no fenced or cleaning row → `delivering`
 /// - any delivery `state` `submitted` → `completed`
 /// - `uncommitted`, `committed`, `granted`, and `admitted` apply only while the journal is before `Delivering`
@@ -134,7 +138,16 @@ fn project(
     } else {
         None
     };
-    let phase = operation_phase(&present, record.map(|record| record.phase), submitted);
+    let completed_failed = record
+        .and_then(|record| record.response.as_ref())
+        .and_then(|response| response.get("delivery_state"))
+        .and_then(Value::as_str)
+        == Some("failed");
+    let phase = if completed_failed && !submitted {
+        "failed"
+    } else {
+        operation_phase(&present, record.map(|record| record.phase), submitted)
+    };
     Some(json!({
         "phase": phase,
         "delivered": delivered,
@@ -390,6 +403,7 @@ mod tests {
             message_id: message_id.map(str::to_owned),
             deliveries: vec![JournalDelivery { state: state.into() }],
             cancelled: false,
+            response: None,
         }
     }
 

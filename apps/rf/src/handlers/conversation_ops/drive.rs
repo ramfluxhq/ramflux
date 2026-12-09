@@ -37,15 +37,39 @@ fn typing_preflight(command: &ConversationCommand) -> Option<Value> {
     typing::preflight(typing_command)
 }
 
+/// How long `send` waits for a queued send's final state: the daemon's command deadline.
+const SEND_DEADLINE: std::time::Duration = std::time::Duration::from_secs(25);
+/// Wait between two reads of a queued send's state.
+const SEND_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
 async fn send_text(bus: &mut LocalBusClient, send: ConversationSend) -> Result<(), RfError> {
-    let value = call(
+    let started = std::time::Instant::now();
+    let body = json!({"conversation_id": send.conversation, "text": send.text});
+    let mut value = call(
         bus,
         &send.account,
         "conversation.send",
-        Some(send.operation_id),
-        json!({"conversation_id": send.conversation, "text": send.text}),
+        Some(send.operation_id.clone()),
+        body.clone(),
     )
     .await?;
+    // A queued send answers `pending`/`submitting`. The same operation replays its recorded
+    // state without sending again, so read it until the send's final state or the deadline.
+    // A refused read (the daemon busy with its authority, say) keeps the last state.
+    while output::submitting(&value) && started.elapsed() < SEND_DEADLINE {
+        tokio::time::sleep(SEND_POLL).await;
+        let read = call(
+            bus,
+            &send.account,
+            "conversation.send",
+            Some(send.operation_id.clone()),
+            body.clone(),
+        )
+        .await?;
+        if read.get("ok").and_then(Value::as_bool) == Some(true) {
+            value = read;
+        }
+    }
     print_json(&value)?;
     // Accepted Add waits retain pending JSON; refused and failed deliveries fail the process.
     if let Some(reason) = output::send_failure(&value) {

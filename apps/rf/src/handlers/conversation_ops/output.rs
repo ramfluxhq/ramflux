@@ -29,6 +29,14 @@ pub(crate) fn outcome(method: &str, response: &LocalBusFrame) -> Value {
     })
 }
 
+/// Whether a send was accepted and its outcome is not known yet.
+#[must_use]
+pub(crate) fn submitting(value: &Value) -> bool {
+    value.get("ok").and_then(Value::as_bool) == Some(true)
+        && value.pointer("/body/delivery_state").and_then(Value::as_str) == Some("pending")
+        && value.pointer("/body/reason").and_then(Value::as_str) == Some("submitting")
+}
+
 /// A refused or failed send fails the process. A send durably queued for a device Add is
 /// accepted without claiming delivery; its existing pending JSON stays visible to the caller.
 #[must_use]

@@ -9,7 +9,12 @@
 //! the send and publishes `conversation.send.changed`. A row left behind by a stopped process
 //! is submitted again with the same bytes after the next unlock: nothing is sealed twice, and
 //! the node's replay guard on the envelope id keeps a copy that already arrived from arriving
-//! again. A row expires with the send receipt (the content TTL).
+//! again. A row expires with the send receipt (the content TTL): the send then completes
+//! `failed` with `error_code` `expired` and its event, and is never sealed or submitted again.
+//!
+//! Every state a send reaches after its `pending`/`submitting` reply publishes one
+//! `conversation.send.changed` event whose source key carries that state, so a send held for a
+//! device Add and completed later publishes twice.
 
 use crate::attachment_send::{send_journal, send_reconcile};
 use crate::bus::connection_manager::SessionClient;
@@ -24,8 +29,10 @@ const QUEUED: &str = "conversation-intent/queued/";
 const MAX_BODY: usize = 1 << 20;
 /// Bound of one copy's submit. A copy still open at this point is recorded failed.
 const SUBMIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
-/// Outbox rows read back by one resume pass.
+/// Keys read per page by a resume pass; the pass reads every page.
 const RESUME_PAGE: u32 = 64;
+/// `error_code` of a send whose receipt expired before it was submitted.
+const EXPIRED: &str = "expired";
 /// Event published when the outcome of a send that returned `submitting` is known.
 const CHANGED: &str = "conversation.send.changed";
 
@@ -71,6 +78,8 @@ pub(crate) struct OwnCopy {
 pub(crate) struct Queued {
     pub(crate) account_id: String,
     pub(crate) operation: String,
+    /// The send's conversation: sends of one conversation are sealed and submitted in order.
+    pub(crate) conversation_id: String,
     /// The request body, as JSON text.
     pub(crate) body: String,
     /// Wall clock of the acceptance, in microseconds: the seal order.
@@ -162,6 +171,7 @@ pub(super) fn accept(
         let row = Queued {
             account_id,
             operation: operation.to_owned(),
+            conversation_id: conversation_id.to_owned(),
             body: body.to_string(),
             accepted_at: sealed_now(),
             expires_at: receipt.expires_at,
@@ -182,58 +192,130 @@ pub(super) fn accept(
     })
 }
 
-/// Completes a queued send that cannot be sealed as `failed` with `error`'s code and publishes
-/// `conversation.send.changed`; the caller sends again under a new operation.
+/// Completes a queued send that cannot be sealed as `failed` with `code` and publishes
+/// `conversation.send.changed`; the caller sends again under a new operation. A receipt that
+/// is already gone is not recreated.
 ///
 /// # Errors
-/// Storage errors pass through.
+/// Storage errors pass through; the queued row then stays for the next start.
 pub(crate) fn fail_queued(
     client: &RamfluxClient,
     queued: &Queued,
-    error: &SdkError,
+    code: &str,
 ) -> Result<(), SdkError> {
-    let mut body: Value = serde_json::from_str(&queued.response)?;
-    if let Some(object) = body.as_object_mut() {
-        object.remove("reason");
-        object.insert("delivery_state".into(), json!("failed"));
-        object.insert("error_code".into(), json!(crate::bus::io::local_bus_error_code(error)));
-    }
+    let body = failed(serde_json::from_str(&queued.response)?, code);
     let db = client.account_db()?;
     db.write_transaction(|| {
         db.remove_actor_state(&queued_key(&queued.operation))?;
-        send_reconcile::complete(client, &queued.operation, &body)?;
+        if db.actor_state_exists(&send_journal::key(&queued.operation))? {
+            send_reconcile::complete(client, &queued.operation, &body)?;
+        }
         publish(db, &queued.operation, body)
     })
 }
 
+/// `body` turned into a failed completion with `code`.
+fn failed(mut body: Value, code: &str) -> Value {
+    if let Some(object) = body.as_object_mut() {
+        object.remove("reason");
+        object.insert("delivery_state".into(), json!("failed"));
+        object.insert("error_code".into(), json!(code));
+    }
+    body
+}
+
+/// The fields of a queued or outbox row that its expiry needs; the sealed bytes and the
+/// request body are not decoded.
+#[derive(Deserialize)]
+struct Expiring {
+    operation: String,
+    /// JSON text in a queued row, an object in an outbox row.
+    response: Value,
+}
+
+/// Completes every queued and outbox row whose send receipt has expired as `failed` with
+/// `expired`, publishes its event and removes it, before the store prunes the receipts. A row
+/// whose fields do not decode is removed without an event.
+///
+/// # Errors
+/// Storage errors pass through.
+pub(crate) fn expire(client: &RamfluxClient, now: i64) -> Result<(), SdkError> {
+    let db = client.account_db()?;
+    db.write_transaction(|| {
+        for prefix in [QUEUED, PREFIX] {
+            for key in
+                db.expired_actor_state_keys(prefix, now, super::conversation_journal::LIMIT)?
+            {
+                let row = db.load_actor_state::<Expiring>(&key).ok().flatten();
+                if let Some(Expiring { operation, response }) = row {
+                    let response = match response {
+                        Value::String(text) => serde_json::from_str(&text).unwrap_or(Value::Null),
+                        other => other,
+                    };
+                    tracing::debug!(step = "send_expired", "conversation send expired unsent");
+                    let body = failed(response, EXPIRED);
+                    if db.actor_state_exists(&send_journal::key(&operation))? {
+                        send_reconcile::complete(client, &operation, &body)?;
+                    }
+                    publish(db, &operation, body)?;
+                }
+                db.remove_actor_state(&key)?;
+            }
+        }
+        Ok::<_, SdkError>(())
+    })
+}
+
+/// Records `body` as the operation's response and publishes it as `conversation.send.changed`.
+/// The event's source key carries the state, so each state of one send is published once.
 fn publish(db: &ramflux_storage::AccountDb, operation: &str, body: Value) -> Result<(), SdkError> {
     // A send resumed from the held-intent queue has no receipt of its own to replace.
     if let Err(error) = db.complete_operation(operation, &body) {
         tracing::debug!(%error, "conversation send receipt not replaced");
     }
+    let state = body.get("delivery_state").and_then(Value::as_str).unwrap_or("unknown");
+    let detail = body
+        .get("reason")
+        .or_else(|| body.get("error_code"))
+        .and_then(Value::as_str)
+        .unwrap_or("none");
+    let source = format!("conversation-send-changed/{}/{state}/{detail}", key(operation));
     let mut event = body;
     if let Some(object) = event.as_object_mut() {
         object.insert("operation_id".into(), json!(operation));
     }
-    db.append_journal(
-        &format!("conversation-send-landed/{}", key(operation)),
-        CHANGED,
-        &event,
-        now_unix_timestamp(),
-        None,
-    )?;
+    db.append_journal(&source, CHANGED, &event, now_unix_timestamp(), None)?;
     Ok(())
 }
 
-/// Queued sends of this account, oldest first, for the resume after a restart.
+/// Every key of `prefix`, page by page, bounded by the namespace capacity.
+fn every_key(db: &ramflux_storage::AccountDb, prefix: &str) -> Result<Vec<String>, SdkError> {
+    let page = usize::try_from(RESUME_PAGE).unwrap_or(usize::MAX);
+    let bound = usize::try_from(super::conversation_journal::LIMIT).unwrap_or(usize::MAX);
+    let mut keys: Vec<String> = Vec::new();
+    loop {
+        let next = match keys.last() {
+            Some(last) => db.actor_state_key_page_after(prefix, last, RESUME_PAGE)?,
+            None => db.actor_state_key_page(prefix, RESUME_PAGE)?,
+        };
+        let full = next.len() == page;
+        keys.extend(next);
+        if !full || keys.len() >= bound {
+            return Ok(keys);
+        }
+    }
+}
+
+/// Every queued send of this account, oldest first, for the resume after a restart. Expired
+/// rows are completed first.
 ///
 /// # Errors
 /// Storage and decode errors pass through.
 pub(crate) fn stored_queued(client: &RamfluxClient) -> Result<Vec<Queued>, SdkError> {
+    expire(client, now_unix_timestamp())?;
     let db = client.account_db()?;
-    db.expire_actor_states(QUEUED, now_unix_timestamp())?;
     let mut rows = Vec::new();
-    for key in db.actor_state_key_page(QUEUED, RESUME_PAGE)? {
+    for key in every_key(db, QUEUED)? {
         if let Some(row) = db.load_actor_state::<Queued>(&key)? {
             rows.push(row);
         }
@@ -242,16 +324,37 @@ pub(crate) fn stored_queued(client: &RamfluxClient) -> Result<Vec<Queued>, SdkEr
     Ok(rows)
 }
 
+/// What became of one queued send the account runtime sealed.
+pub(crate) enum Sealed {
+    /// Sealed: staged for its flight, or completed or held with its event published.
+    Done,
+    /// Its row is gone: expired with its event, or completed elsewhere. Nothing was sealed.
+    Gone,
+}
+
 /// Seals one queued send on the account writer through the ordinary send path, which stages
 /// its outbox and drops the queued row in one transaction. A send the path completes or holds
-/// itself drops the row here.
+/// itself drops the row here and publishes its state. An expired send is completed `failed`
+/// with `expired` and is never sealed: the receipt is never recreated for it.
 ///
 /// # Errors
 /// The send path's errors are returned; the row stays for the next attempt.
 pub(crate) async fn seal_queued(
     account: &mut LocalBusAccountState,
     queued: &Queued,
-) -> Result<(), SdkError> {
+) -> Result<Sealed, SdkError> {
+    let now = now_unix_timestamp();
+    if now >= queued.expires_at {
+        expire(&account.client, now)?;
+    }
+    let db = account.client.account_db()?;
+    if !db.actor_state_exists(&queued_key(&queued.operation))? {
+        return Ok(Sealed::Gone);
+    }
+    if !db.actor_state_exists(&send_journal::key(&queued.operation))? {
+        fail_queued(&account.client, queued, EXPIRED)?;
+        return Ok(Sealed::Gone);
+    }
     if queued.body.len() > MAX_BODY {
         return Err(SdkError::LocalBus("stored conversation send exceeds frame bound".into()));
     }
@@ -267,9 +370,30 @@ pub(crate) async fn seal_queued(
     let sealed = Box::pin(super::conversation_send::send_account(&request, account)).await;
     account.send_flight.sealing = false;
     super::super::secrets::wipe(&mut request.body);
-    sealed?;
-    account.client.account_db()?.remove_actor_state(&queued_key(&queued.operation))?;
-    Ok(())
+    let result = sealed?;
+    let staged = account.send_flight.staged.iter().any(|row| row.operation == queued.operation);
+    let db = account.client.account_db()?;
+    db.write_transaction(|| {
+        db.remove_actor_state(&queued_key(&queued.operation))?;
+        if !staged {
+            publish(db, &queued.operation, result.response_body.clone())?;
+        }
+        Ok::<_, SdkError>(())
+    })?;
+    Ok(Sealed::Done)
+}
+
+/// Completes an outbox row whose receipt has expired before its flight starts. Returns
+/// whether the row may still be submitted.
+///
+/// # Errors
+/// Storage errors pass through.
+pub(crate) fn submittable(client: &RamfluxClient, outbox: &Outbox) -> Result<bool, SdkError> {
+    let now = now_unix_timestamp();
+    if now >= outbox.expires_at {
+        expire(client, now)?;
+    }
+    Ok(client.account_db()?.actor_state_exists(&key(&outbox.operation))?)
 }
 
 /// Microseconds since the epoch, for [`Outbox::sealed_at`].
@@ -302,15 +426,16 @@ pub(super) fn stage(client: &RamfluxClient, outbox: &mut Outbox) -> Result<(), S
     })
 }
 
-/// Outbox rows of this account, oldest send first, for the resume after a restart.
+/// Every outbox row of this account, oldest send first, for the resume after a restart.
+/// Expired rows are completed first.
 ///
 /// # Errors
 /// Storage and decode errors pass through.
 pub(crate) fn stored(client: &RamfluxClient) -> Result<Vec<Outbox>, SdkError> {
+    expire(client, now_unix_timestamp())?;
     let db = client.account_db()?;
-    db.expire_actor_states(PREFIX, now_unix_timestamp())?;
     let mut rows = Vec::new();
-    for key in db.actor_state_key_page(PREFIX, RESUME_PAGE)? {
+    for key in every_key(db, PREFIX)? {
         if let Some(row) = db.load_actor_state::<Outbox>(&key)? {
             rows.push(row);
         }
@@ -411,6 +536,11 @@ pub(crate) fn land(account: &mut LocalBusAccountState, landed: Landed) -> Result
     let db = client.account_db()?;
     // Outcomes, completion, receipt and event: one transaction per landed send.
     db.write_transaction(|| {
+        if !db.actor_state_exists(&key(&outbox.operation))? {
+            // Expired while in flight: its expiry already completed it and published the event.
+            tracing::debug!(step = "send_landed_after_expiry", "conversation send outcome dropped");
+            return Ok(());
+        }
         let mut rows = outbox.rows.clone();
         for (copy, outcome) in outbox.copies.iter().zip(peers) {
             if let Err(error) = &outcome {

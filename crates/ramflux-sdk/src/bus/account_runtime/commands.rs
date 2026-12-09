@@ -540,7 +540,8 @@ impl AccountRuntime {
             }
         }
         let (command, reply) = self.defer_recovery_layer(command, reply)?;
-        self.defer_initial_receive(command, reply)
+        let (command, reply) = self.defer_initial_receive(command, reply)?;
+        self.defer_send_order(command, reply)
     }
 
     fn defer_recovery_layer(
