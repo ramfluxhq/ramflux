@@ -18,7 +18,7 @@ use crate::audio::{Decoder, Encoder, PcmFrame, encoder_bitrate};
 use crate::crypto::{CallMaterial, FrameCrypto, MAX_FRAME};
 use crate::error::Error;
 use crate::factory::{TransportConfig, build, load_bps};
-use crate::ice::{IceHealth, LocalCandidate};
+use crate::ice::{CandidateType, IceHealth, LocalCandidate, SelectedPair};
 use crate::stats::{Counters, Meters, Stats};
 use crate::tracks::{self, RemoteReader};
 
@@ -69,6 +69,9 @@ pub struct TransportStatus {
     pub pcm_queued: usize,
     /// Frame counters, including the last ICE RTT and loss sample.
     pub counters: Counters,
+    /// Candidate types of the selected pair at the last meter refresh. `None` before ICE
+    /// selects a pair.
+    pub selected: Option<SelectedPair>,
 }
 
 enum Role {
@@ -93,6 +96,7 @@ struct Inner {
     rtt_ms: AtomicU64,
     lost: AtomicU64,
     rtp_received: AtomicU64,
+    selected: Mutex<Option<SelectedPair>>,
     muted: AtomicBool,
     mute_reset: AtomicBool,
     target_bits: Arc<std::sync::atomic::AtomicU64>,
@@ -286,6 +290,7 @@ impl VoiceTransport {
             ice: lock(&self.inner.ice)?.clone(),
             pcm_queued: lock(&self.inner.pcm)?.len(),
             counters: self.counters(),
+            selected: *lock(&self.inner.selected)?,
         })
     }
 
@@ -470,6 +475,7 @@ impl VoiceTransport {
         self.inner.rtt_ms.store(meters.ice_rtt_ms, Ordering::Relaxed);
         self.inner.lost.store(meters.packets_lost, Ordering::Relaxed);
         self.inner.rtp_received.store(meters.rtp_received, Ordering::Relaxed);
+        *lock(&self.inner.selected)? = selected_of(&report);
         Ok(())
     }
 
@@ -566,6 +572,7 @@ impl VoiceTransport {
                 rtt_ms: AtomicU64::new(0),
                 lost: AtomicU64::new(0),
                 rtp_received: AtomicU64::new(0),
+                selected: Mutex::new(None),
                 muted: AtomicBool::new(false),
                 mute_reset: AtomicBool::new(true),
                 embedded: Mutex::new(HashSet::new()),
@@ -635,15 +642,21 @@ impl VoiceTransport {
         if sdp.is_empty() || sdp.len() > MAX_SDP {
             return Err(Error::rejected("sdp length"));
         }
+        // Candidates carried in the SDP are applied like trickled ones, so the stats report
+        // registers every signaled remote candidate and `selected_of` can tell peer-reflexive.
+        let carried = split_remote_candidates(sdp);
         let description = match kind {
-            DescriptionKind::Offer => RTCSessionDescription::offer(sdp.to_owned())?,
-            DescriptionKind::Answer => RTCSessionDescription::answer(sdp.to_owned())?,
+            DescriptionKind::Offer => RTCSessionDescription::offer(carried.sdp)?,
+            DescriptionKind::Answer => RTCSessionDescription::answer(carried.sdp)?,
         };
         if description.sdp_type != expected_type(kind) {
             return Err(Error::rejected("sdp type"));
         }
         self.inner.peer.set_remote_description(description).await?;
         self.inner.stats.startup.record(crate::StartupStage::RemoteDescription);
+        for candidate in carried.candidates {
+            self.inner.peer.add_ice_candidate(candidate).await?;
+        }
         Ok(())
     }
 
@@ -711,6 +724,112 @@ fn meters_of(report: &rtc::statistics::report::RTCStatsReport) -> Meters {
         }
     }
     Meters { ice_rtt_ms: rtt_ms, packets_lost: lost, rtp_received: received }
+}
+
+/// The candidate types of the pair the transport stats name as selected.
+///
+/// Every local candidate the gatherer produced and every remote candidate that was signaled
+/// (SDP or trickle) is registered in the report. A selected end with no registered candidate
+/// was therefore learned from a connectivity check: peer-reflexive.
+fn selected_of(report: &rtc::statistics::report::RTCStatsReport) -> Option<SelectedPair> {
+    let pair_id = report.iter().find_map(|entry| match entry {
+        RTCStatsReportEntry::Transport(transport)
+            if !transport.selected_candidate_pair_id.is_empty() =>
+        {
+            Some(transport.selected_candidate_pair_id.as_str())
+        }
+        _ => None,
+    })?;
+    let pair = report.iter().find_map(|entry| match entry {
+        RTCStatsReportEntry::IceCandidatePair(pair) if pair.stats.id == pair_id => Some(pair),
+        _ => None,
+    })?;
+    let local_id = format!("RTCLocalIceCandidate_{}", pair.local_candidate_id);
+    let remote_id = format!("RTCRemoteIceCandidate_{}", pair.remote_candidate_id);
+    let mut local = Some(CandidateType::PeerReflexive);
+    let mut remote = Some(CandidateType::PeerReflexive);
+    for entry in report.iter() {
+        match entry {
+            RTCStatsReportEntry::LocalCandidate(candidate) if candidate.stats.id == local_id => {
+                local = candidate_type(candidate.candidate_type);
+            }
+            RTCStatsReportEntry::RemoteCandidate(candidate) if candidate.stats.id == remote_id => {
+                remote = candidate_type(candidate.candidate_type);
+            }
+            _ => {}
+        }
+    }
+    Some(SelectedPair { local: local?, remote: remote? })
+}
+
+fn candidate_type(
+    kind: rtc::peer_connection::transport::RTCIceCandidateType,
+) -> Option<CandidateType> {
+    use rtc::peer_connection::transport::RTCIceCandidateType as Kind;
+    match kind {
+        Kind::Host => Some(CandidateType::Host),
+        Kind::Srflx => Some(CandidateType::ServerReflexive),
+        Kind::Prflx => Some(CandidateType::PeerReflexive),
+        Kind::Relay => Some(CandidateType::Relay),
+        _ => None,
+    }
+}
+
+/// A remote SDP without its media-level candidates, and those candidates to add one by one.
+struct Carried {
+    sdp: String,
+    candidates: Vec<RTCIceCandidateInit>,
+}
+
+/// Moves the `a=candidate` lines of active media sections out of a remote SDP, keeping their
+/// order, `mid` and section index. Inactive sections keep theirs: the peer connection ignores
+/// them there, so they are not added either.
+fn split_remote_candidates(sdp: &str) -> Carried {
+    let mut inactive = Vec::new();
+    for line in sdp.lines() {
+        let text = line.trim_end();
+        if text.starts_with("m=") {
+            inactive.push(false);
+        } else if text == "a=inactive"
+            && let Some(last) = inactive.last_mut()
+        {
+            *last = true;
+        }
+    }
+    let mut out = String::with_capacity(sdp.len().min(MAX_SDP));
+    let mut candidates = Vec::new();
+    let mut section: Option<usize> = None;
+    let mut mids: Vec<String> = Vec::new();
+    let mut pending: Vec<(usize, String)> = Vec::new();
+    for line in sdp.split_inclusive('\n') {
+        let text = line.trim_end();
+        if text.starts_with("m=") {
+            section = Some(section.map_or(0, |index| index.saturating_add(1)));
+            mids.push(String::new());
+        } else if let Some(mid) = text.strip_prefix("a=mid:")
+            && let Some(slot) = mids.last_mut()
+        {
+            mid.clone_into(slot);
+        }
+        if let (Some(index), Some(candidate)) = (section, text.strip_prefix("a="))
+            && candidate.starts_with("candidate:")
+            && !inactive.get(index).copied().unwrap_or(false)
+        {
+            pending.push((index, candidate.to_owned()));
+            continue;
+        }
+        out.push_str(line);
+    }
+    for (index, candidate) in pending {
+        candidates.push(RTCIceCandidateInit {
+            candidate,
+            sdp_mid: mids.get(index).filter(|mid| !mid.is_empty()).cloned(),
+            sdp_mline_index: u16::try_from(index).ok(),
+            username_fragment: None,
+            url: None,
+        });
+    }
+    Carried { sdp: out, candidates }
 }
 
 /// The SDP to send and the candidates it carries.
