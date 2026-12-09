@@ -8,9 +8,11 @@ use std::time::Duration;
 pub(crate) const NETWORK_WAIT: Duration = Duration::from_secs(5);
 /// Background writer work yields at the next immediate transaction after this slice
 /// when a command is queued. Strictly inside the residence budget so the command
-/// is claimed before admission expires; short, so a queued command waits about one
-/// commit behind background work rather than a whole background pass.
-pub(crate) const WRITER_SLICE: Duration = Duration::from_millis(50);
+/// is claimed before admission expires. A parked command's head demand also counts as
+/// queued, and a receive item that cannot resume restarts after a pause, so the slice
+/// must cover one whole item: a shorter slice can keep pausing that item while the
+/// parked command waits for it.
+pub(crate) const WRITER_SLICE: Duration = Duration::from_secs(1);
 const _: () = assert!(WRITER_SLICE.as_millis() < NETWORK_WAIT.as_millis());
 pub(crate) const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(120);
 pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(20);
