@@ -33,6 +33,7 @@ struct Loop {
     checkpoints: Arc<BackgroundCheckpoint>,
     writer: Option<Arc<crate::account_writer::AccountWriter>>,
     generation: u64,
+    statement_cache: usize,
 }
 
 pub(super) fn released_error() -> Error {
@@ -47,13 +48,14 @@ pub(super) fn start(
     flags: OpenFlags,
     writer: Option<Arc<crate::account_writer::AccountWriter>>,
     generation: u64,
+    statement_cache: usize,
 ) -> Result<Started, Error> {
     let (sender, receiver) = mpsc::sync_channel(64);
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
     let handle = std::thread::Builder::new()
         .name("ramflux-db".to_owned())
         .spawn(move || {
-            let opened = open_sqlite(&path, flags);
+            let opened = open_sqlite(&path, flags, statement_cache);
             match opened {
                 Ok(db) => {
                     let checkpoints = Arc::new(BackgroundCheckpoint::for_path(&path));
@@ -66,6 +68,7 @@ pub(super) fn start(
                             checkpoints,
                             writer,
                             generation,
+                            statement_cache,
                         });
                     }
                 }
@@ -79,18 +82,16 @@ pub(super) fn start(
     Ok(Started { sender, checkpoints, handle })
 }
 
-/// Compiled statements each worker keeps in its LRU cache (`Connection::execute` and other
-/// `prepare_cached` callers). Writes to trigger-bearing tables (`runtime_operation`,
-/// `direct_message_projection`) compile their triggers into the statement, which takes
-/// milliseconds; with rusqlite's default of 16 one command's statements evicted the next
-/// command's, so every send compiled them again. Bounded because such a statement holds
-/// up to about 1 MiB while cached.
-const STATEMENT_CACHE_CAPACITY: usize = 128;
-
-fn open_sqlite(path: &std::path::Path, flags: OpenFlags) -> Result<rusqlite::Connection, Error> {
+/// Opens the worker's SQLite handle with its statement-cache capacity (see
+/// [`super::StatementCache`]); an unpark reopens it with the same capacity.
+fn open_sqlite(
+    path: &std::path::Path,
+    flags: OpenFlags,
+    statement_cache: usize,
+) -> Result<rusqlite::Connection, Error> {
     let db = rusqlite::Connection::open_with_flags(path, flags)?;
     db.busy_timeout(std::time::Duration::from_secs(5))?;
-    db.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
+    db.set_prepared_statement_cache_capacity(statement_cache);
     Ok(db)
 }
 
@@ -102,7 +103,7 @@ fn serve(mut worker: Loop) {
             }
             Next::Message(WorkerMsg::Park(reply)) => park_db(&mut worker.db, &reply),
             Next::Message(WorkerMsg::Unpark { setup_sql, reply }) => {
-                unpark_db(&mut worker.db, &worker.path, worker.flags, setup_sql.as_ref(), &reply);
+                unpark_db(&mut worker, setup_sql.as_ref(), &reply);
             }
             Next::Timeout => {}
             Next::Disconnected => break,
@@ -181,17 +182,17 @@ fn close_parked(connection: rusqlite::Connection) -> Result<(), Error> {
 }
 
 fn unpark_db(
-    db: &mut Option<rusqlite::Connection>,
-    path: &std::path::Path,
-    flags: OpenFlags,
+    worker: &mut Loop,
     setup_sql: Option<&zeroize::Zeroizing<String>>,
     reply: &SyncSender<Result<(), Error>>,
 ) {
+    let db = &mut worker.db;
     if db.is_some() {
         let _ = reply.send(Ok(()));
         return;
     }
-    let opened = open_sqlite(path, flags).and_then(|connection| {
+    let opened = open_sqlite(&worker.path, worker.flags, worker.statement_cache);
+    let opened = opened.and_then(|connection| {
         if let Some(sql) = setup_sql {
             connection.execute_batch(sql.as_str())?;
         }

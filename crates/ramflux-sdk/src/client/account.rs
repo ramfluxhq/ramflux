@@ -287,7 +287,12 @@ impl RamfluxClient {
         key: &AccountDbKey,
         born: Option<Box<crate::custody::BornAccount>>,
     ) -> Result<(), SdkError> {
-        let mut db = AccountDb::open(self.account_index()?, local_account_id, key)?;
+        let mut db = AccountDb::open_with_statement_cache(
+            self.account_index()?,
+            local_account_id,
+            key,
+            self.account_statement_cache,
+        )?;
         self.reader_principal_id = None;
         if born.is_some() {
             self.identity_root = None;

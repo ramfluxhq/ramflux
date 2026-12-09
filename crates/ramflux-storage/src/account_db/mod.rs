@@ -135,6 +135,20 @@ impl AccountDb {
         local_account_id: &str,
         key: &AccountDbKey,
     ) -> Result<Self, StorageError> {
+        Self::open_with_statement_cache(index, local_account_id, key, StatementCache::default())
+    }
+
+    /// Opens the account like [`Self::open`], with the writer's compiled-statement cache
+    /// sized by `statement_cache` (kept across park and reopen).
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::open`].
+    pub fn open_with_statement_cache(
+        index: &AccountIndex,
+        local_account_id: &str,
+        key: &AccountDbKey,
+        statement_cache: StatementCache,
+    ) -> Result<Self, StorageError> {
         // Preserve AccountNotFound, then select the generation under ownership.
         crate::account_erase::refuse_removed(&index.account(local_account_id)?)?;
         #[cfg(test)]
@@ -145,7 +159,7 @@ impl AccountDb {
         crate::account_erase::refuse_removed(&account)?;
         let path = index.root().join(&account.db_relative_path);
         crate::schema_generation::creation::initialize_if_absent(&path, Some(key))?;
-        let connection = Connection::open_account_writer(&path, writer)?;
+        let connection = Connection::open_account_writer(&path, writer, statement_cache)?;
         // If G2 raced between selecting the path and capturing this worker's epoch,
         // refuse before its first SQL (including migrations) can touch the old file.
         if index.account(local_account_id)? != account {

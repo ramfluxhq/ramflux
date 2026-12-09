@@ -162,6 +162,8 @@ pub struct RamfluxClient {
     pub(crate) reader_account_root: Option<PathBuf>,
     pub(crate) device_branch: Option<DeviceBranch>,
     pub(crate) account_index: Option<AccountIndex>,
+    /// Statement cache of the account writer this client opens; wake fetch uses `Compact`.
+    pub(crate) account_statement_cache: ramflux_storage::StatementCache,
     pub(crate) vault_secret_source: Option<Box<dyn VaultSecretSource>>,
     pub(crate) vault_secret_source_is_custom: bool,
     pub(crate) active_account_db: Option<AccountDb>,
@@ -216,6 +218,7 @@ impl Default for RamfluxClient {
             reader_account_root: None,
             device_branch: None,
             account_index: None,
+            account_statement_cache: ramflux_storage::StatementCache::default(),
             vault_secret_source: None,
             vault_secret_source_is_custom: false,
             active_account_db: None,

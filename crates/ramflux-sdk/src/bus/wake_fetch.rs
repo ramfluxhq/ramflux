@@ -105,6 +105,9 @@ async fn fetch(
 ) -> Result<Vec<FetchedItem>, SdkError> {
     vault.preflight()?;
     let mut client = RamfluxClient::new();
+    // The notification extension runs under a tight memory limit: keep rusqlite's default
+    // statement cache instead of the long-lived writer's.
+    client.account_statement_cache = ramflux_storage::StatementCache::Compact;
     client.open_account_index(&config.data_root)?;
     client.bind_device_unlock(
         &config.data_root,
