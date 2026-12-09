@@ -547,6 +547,8 @@ pub(crate) struct PeerConnectionDriver<A = SocketAddr> {
     /// old candidates and replacing the transports they name are the same decision (webrtc#868).
     discard_local_candidates_during_ice_restart: bool,
     turn_allocation_refresh_interval_cap: Option<Duration>,
+    /// TLS configuration for `turns:` URLs, from `PeerConnectionBuilder::with_turn_tls_config`.
+    turn_tls_config: Option<Arc<rustls::ClientConfig>>,
 }
 
 impl<A> PeerConnectionDriver<A>
@@ -570,6 +572,7 @@ where
         crypto_provider: Arc<dyn rtc::crypto::RTCCryptoProvider>,
         discard_local_candidates_during_ice_restart: bool,
         turn_allocation_refresh_interval_cap: Option<Duration>,
+        turn_tls_config: Option<Arc<rustls::ClientConfig>>,
     ) -> Self {
         let runtime = Arc::clone(&inner.runtime);
         Self {
@@ -588,7 +591,8 @@ where
                 turn_allocation_refresh_interval_cap,
                 runtime,
                 Arc::clone(&crypto_provider),
-            ),
+            )
+            .with_tls_config(turn_tls_config.clone()),
             mdns_socket: None,
             udp_sockets: HashMap::new(),
             gso_scratch: Vec::new(),
@@ -607,6 +611,7 @@ where
             crypto_provider,
             discard_local_candidates_during_ice_restart,
             turn_allocation_refresh_interval_cap,
+            turn_tls_config,
         }
     }
 
@@ -716,7 +721,8 @@ where
             self.turn_allocation_refresh_interval_cap,
             runtime,
             Arc::clone(&self.crypto_provider),
-        );
+        )
+        .with_tls_config(self.turn_tls_config.clone());
 
         Ok(())
     }
@@ -1183,13 +1189,14 @@ where
         }
     }
 
-    /// Opens the TCP connections the relayer asked for during gathering.
+    /// Opens the TCP and TLS connections the relayer asked for during gathering.
     fn start_turn_tcp_connects(&mut self) {
         while let Some(request) = self.turn_relayer.poll_tcp_connect() {
             turn_tcp::connect(
                 Arc::clone(&self.inner.runtime),
                 request.id,
                 request.server_addr,
+                request.tls,
                 self.inner.driver_event_tx.clone(),
             );
         }

@@ -49,6 +49,25 @@ const GCC_MAX: f64 = 64_000.0;
 
 static RUNTIME: OnceLock<Arc<dyn Runtime>> = OnceLock::new();
 
+/// TLS client configuration for `turns:` servers: the public web PKI roots, each certificate
+/// checked against the host name of its URL. Built once per process.
+fn turn_tls_config() -> Result<Arc<rustls::ClientConfig>, Error> {
+    static CONFIG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map(|builder| {
+                    Arc::new(builder.with_root_certificates(roots).with_no_client_auth())
+                })
+                .map_err(|error| format!("turns TLS configuration: {error}"))
+        })
+        .clone()
+        .map_err(Error::Detail)
+}
+
 /// How to bind and which ICE servers to offer. Credentials are never logged.
 pub struct TransportConfig {
     /// Offer a compatible H.264 track. Consent is enforced separately on the frame path.
@@ -326,6 +345,7 @@ pub(crate) async fn build(
             .with_runtime(Arc::clone(&runtime))
             .with_dedicated_reactor_pool_size(crate::media_task::REACTOR_THREADS)
             .with_udp_addrs(binds)
+            .with_turn_tls_config(turn_tls_config()?)
             .build(),
     )
     .await?;

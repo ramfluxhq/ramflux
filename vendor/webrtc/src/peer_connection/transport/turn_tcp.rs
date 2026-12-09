@@ -6,17 +6,19 @@
 //! own length, and ChannelData is padded to a multiple of four bytes so the next message starts
 //! on a boundary the receiver can find.
 //!
-//! The streams are handled through [`AsyncTcpStream`], so a TLS stream for `turns:` can later be
-//! supplied in the same place without changing the framing or the driver wiring.
+//! The streams are handled through [`AsyncTcpStream`], so a `turns:` connection is the same TCP
+//! connection with a TLS session on it ([`super::turn_tls`]); the framing and the driver wiring
+//! are shared.
 
 use crate::peer_connection::driver::PeerConnectionDriverEvent;
 use crate::peer_connection::transport::TcpReadResult;
+use crate::peer_connection::transport::turn_tls::{self, TurnTlsTarget};
 use crate::runtime::{AsyncTcpStream, Runtime, Sender};
 use bytes::BytesMut;
 use futures::FutureExt;
 use futures::future::{AbortHandle, BoxFuture, Either, abortable};
 use futures::stream::FuturesUnordered;
-use log::{error, trace, warn};
+use log::{debug, error, trace, warn};
 use rtc::shared::error::Result;
 use rtc::shared::{FourTuple, TaggedBytesMut, TransportContext, TransportProtocol};
 use std::collections::HashMap;
@@ -28,8 +30,17 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Deadline for establishing the TCP connection to the TURN server.
+/// Deadline for establishing the TCP connection to the TURN server, including the TLS handshake
+/// for `turns:`. It applies to each attempt.
 pub(crate) const TURN_TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Attempts to open one TURN connection. A single lost SYN or a reset from a middlebox must not
+/// cost the URL its relay candidate; three attempts with their pauses stay under 17 s, while
+/// gathering waits for the outcome.
+pub(crate) const TURN_TCP_CONNECT_ATTEMPTS: u32 = 3;
+
+/// Pause after a failed attempt, multiplied by the attempt number.
+const TURN_TCP_CONNECT_RETRY_PAUSE: Duration = Duration::from_millis(500);
 
 /// Deadline for handing one message to the stream. A server that stops reading must not stall
 /// the driver, which awaits every write; a write that misses it drops the stream.
@@ -167,22 +178,62 @@ where
     }
 }
 
-/// Opens the TCP connection to a TURN server in its own task and reports the outcome to the
-/// driver as [`PeerConnectionDriverEvent::TurnTcpConnected`].
+/// Opens one TCP connection to `server_addr` and, for `turns:`, runs the TLS handshake on it.
+async fn open(
+    runtime: &dyn Runtime,
+    server_addr: SocketAddr,
+    tls: Option<&TurnTlsTarget>,
+) -> io::Result<Arc<dyn AsyncTcpStream>> {
+    let stream = runtime.connect_tcp(server_addr).await?;
+    match tls {
+        Some(target) => turn_tls::connect(stream, target).await,
+        None => Ok(stream),
+    }
+}
+
+/// Only a failure of the connection itself is retried. A TLS failure (`InvalidData`: a
+/// certificate that does not verify, a refused handshake) would repeat on the next attempt.
+fn is_retryable(err: &io::Error) -> bool {
+    err.kind() != io::ErrorKind::InvalidData
+}
+
+/// Opens the connection to a TURN server in its own task, with up to
+/// [`TURN_TCP_CONNECT_ATTEMPTS`] attempts, and reports the outcome to the driver as
+/// [`PeerConnectionDriverEvent::TurnTcpConnected`].
 pub(crate) fn connect(
     runtime: Arc<dyn Runtime>,
     id: u64,
     server_addr: SocketAddr,
+    tls: Option<TurnTlsTarget>,
     tx: Sender<PeerConnectionDriverEvent>,
 ) {
     let task_runtime = Arc::clone(&runtime);
     let handle = runtime.spawn(Box::pin(async move {
-        trace!("Connecting TURN TCP stream to {server_addr}");
-        let result = with_deadline(
-            task_runtime.connect_tcp(server_addr),
-            task_runtime.sleep(TURN_TCP_CONNECT_TIMEOUT),
-        )
-        .await;
+        let kind = if tls.is_some() { "TLS" } else { "TCP" };
+        let mut attempt = 1;
+        let result = loop {
+            trace!("Connecting TURN {kind} stream to {server_addr}, attempt {attempt}");
+            let result = with_deadline(
+                open(task_runtime.as_ref(), server_addr, tls.as_ref()),
+                task_runtime.sleep(TURN_TCP_CONNECT_TIMEOUT),
+            )
+            .await;
+            match result {
+                Err(err) if attempt < TURN_TCP_CONNECT_ATTEMPTS && is_retryable(&err) => {
+                    debug!(
+                        "TURN {kind} connection to {server_addr} failed on attempt {attempt}: {err}; retrying"
+                    );
+                    task_runtime
+                        .sleep(TURN_TCP_CONNECT_RETRY_PAUSE.saturating_mul(attempt))
+                        .await;
+                    attempt += 1;
+                }
+                other => break other,
+            }
+        };
+        if result.is_ok() {
+            debug!("TURN {kind} connection to {server_addr} open after {attempt} attempt(s)");
+        }
         // overflow: detached per-connection task; a full channel parks only this task.
         let _ = tx
             .send(PeerConnectionDriverEvent::TurnTcpConnected { id, result })

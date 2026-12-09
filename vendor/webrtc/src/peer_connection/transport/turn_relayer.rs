@@ -1,5 +1,6 @@
 //! TURN relayer for async peer connections.
 
+use super::turn_tls::TurnTlsTarget;
 use crate::runtime::Runtime;
 use log::{debug, error, trace, warn};
 use rtc::crypto::RTCCryptoProvider;
@@ -20,6 +21,8 @@ use rtc::turn::client::{
     Client as TurnClient, ClientConfig as TurnClientConfig, Event as TurnEvent,
 };
 use rtc::turn::proto::chandata::ChannelData;
+use rustls::ClientConfig as TlsClientConfig;
+use rustls::pki_types::ServerName;
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -33,15 +36,21 @@ const MAX_PENDING_PACKETS_PER_PEER: usize = 64;
 /// client whose UDP works sees no change (same order as libwebrtc: UDP, then TCP, then TLS).
 const TCP_RELAY_LOCAL_PREFERENCE: u32 = 32767;
 
+/// Local preference of a relay candidate whose allocation is reached over TLS (`turns:`): below
+/// TCP, so TLS carries the media only where neither UDP nor plain TCP reach the server.
+const TLS_RELAY_LOCAL_PREFERENCE: u32 = 16383;
+
 /// Identifies TURN TCP connection attempts across relayer instances, so a connection that
 /// completes after a reconfiguration or rebind is never matched to a newer attempt.
 static NEXT_TCP_CONNECT_ID: AtomicU64 = AtomicU64::new(1);
 
-/// A TCP connection the driver must open for a `turn:` URL with `transport=tcp`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A TCP connection the driver must open for a `turn:` URL with `transport=tcp`, or for a
+/// `turns:` URL (then with the TLS session to run on it).
+#[derive(Debug, Clone)]
 pub(crate) struct TurnTcpConnectRequest {
     pub(crate) id: u64,
     pub(crate) server_addr: SocketAddr,
+    pub(crate) tls: Option<TurnTlsTarget>,
 }
 
 /// A TCP TURN client waiting for its stream.
@@ -101,6 +110,8 @@ pub(crate) struct RTCTurnRelayer {
     pending_tcp: HashMap<u64, PendingTcpClient>,
     /// Connections the driver has not picked up yet.
     tcp_connect_requests: VecDeque<TurnTcpConnectRequest>,
+    /// TLS configuration for `turns:` URLs; without one they are skipped.
+    tls_config: Option<Arc<TlsClientConfig>>,
     /// Refresh(LIFETIME=0) requests queued while retiring a TURN client. They must survive a
     /// configuration reset (which clears `wouts`) and go out on the socket that owns the
     /// allocation, so they are kept apart and sent first.
@@ -134,11 +145,19 @@ impl RTCTurnRelayer {
             pending_packets: HashMap::new(),
             pending_tcp: HashMap::new(),
             tcp_connect_requests: VecDeque::new(),
+            tls_config: None,
             retirement_wouts: VecDeque::new(),
             wouts: VecDeque::new(),
             routs: VecDeque::new(),
             events: VecDeque::new(),
         }
+    }
+
+    /// Enables `turns:` URLs: their TLS sessions use `tls_config`, and the server certificate is
+    /// checked against the URL's host name.
+    pub(crate) fn with_tls_config(mut self, tls_config: Option<Arc<TlsClientConfig>>) -> Self {
+        self.tls_config = tls_config;
+        self
     }
 
     pub(crate) fn state(&self) -> RTCIceGatheringState {
@@ -368,13 +387,15 @@ impl RTCTurnRelayer {
         Ok(())
     }
 
-    /// Queues one TCP connection for `url`, unless one is already open or being opened.
+    /// Queues one TCP (or, with `tls`, TLS) connection for `url`, unless one is already open or
+    /// being opened.
     fn queue_tcp_client(
         &mut self,
         url: String,
         username: String,
         password: String,
         server_addr: SocketAddr,
+        tls: Option<TurnTlsTarget>,
     ) {
         let known = self.clients.values().any(|managed| {
             managed.server_transport == TransportProtocol::TCP && managed.url == url
@@ -393,8 +414,11 @@ impl RTCTurnRelayer {
                 server_addr,
             },
         );
-        self.tcp_connect_requests
-            .push_back(TurnTcpConnectRequest { id, server_addr });
+        self.tcp_connect_requests.push_back(TurnTcpConnectRequest {
+            id,
+            server_addr,
+            tls,
+        });
     }
 
     pub(crate) async fn gather(&mut self) -> Result<()> {
@@ -413,18 +437,14 @@ impl RTCTurnRelayer {
 
         // Clone the handle up front so the per-server borrows below stay disjoint.
         let runtime = Arc::clone(&self.runtime);
-        let mut tcp_queue: Vec<(String, String, String, SocketAddr)> = Vec::new();
+        let mut tcp_queue: Vec<(String, String, String, SocketAddr, Option<TurnTlsTarget>)> =
+            Vec::new();
 
         for ice_server in &self.ice_servers {
             let urls = ice_server.urls()?;
 
             for url in urls {
                 if !matches!(url.scheme, SchemeType::Turn | SchemeType::Turns) {
-                    continue;
-                }
-
-                if url.is_secure() {
-                    warn!("Skipping unsupported secure TURN url {}", url);
                     continue;
                 }
 
@@ -435,6 +455,27 @@ impl RTCTurnRelayer {
                         warn!("Skipping unsupported TURN url transport {}", url);
                         continue;
                     }
+                };
+
+                // `turns:` is TLS over TCP; DTLS towards the server (`turns:` over UDP) is not
+                // supported.
+                let tls = if url.is_secure() {
+                    let Some(config) = self.tls_config.as_ref().filter(|_| over_tcp) else {
+                        warn!("Skipping unsupported secure TURN url {}", url);
+                        continue;
+                    };
+                    match ServerName::try_from(url.host.clone()) {
+                        Ok(server_name) => Some(TurnTlsTarget {
+                            config: Arc::clone(config),
+                            server_name,
+                        }),
+                        Err(err) => {
+                            warn!("Skipping secure TURN url {}: invalid host name: {}", url, err);
+                            continue;
+                        }
+                    }
+                } else {
+                    None
                 };
 
                 let turn_server_addr = format!("{}:{}", url.host, url.port);
@@ -468,6 +509,7 @@ impl RTCTurnRelayer {
                             url.username.clone(),
                             url.password.clone(),
                             server_addr,
+                            tls,
                         ));
                     }
                     continue;
@@ -528,8 +570,8 @@ impl RTCTurnRelayer {
             }
         }
 
-        for (url, username, password, server_addr) in tcp_queue {
-            self.queue_tcp_client(url, username, password, server_addr);
+        for (url, username, password, server_addr, tls) in tcp_queue {
+            self.queue_tcp_client(url, username, password, server_addr, tls);
         }
 
         if self.clients.is_empty() && self.pending_tcp.is_empty() {
@@ -566,15 +608,21 @@ impl RTCTurnRelayer {
         server_transport: TransportProtocol,
     ) -> Result<RTCIceCandidateInit> {
         const COMPONENT: u16 = 1;
-        // The relayed transport is UDP either way, so `rtc-ice` would give both relay kinds the
+        // The relayed transport is UDP either way, so `rtc-ice` would give every relay kind the
         // same priority; the protocol towards the server only enters through this override.
         // Zero keeps the computed (default) priority. Relay type preference is 0 (RFC 8445
-        // §5.1.2.1), so the priority is local preference and component alone.
-        let priority = if server_transport == TransportProtocol::UDP {
-            0
+        // §5.1.2.1), so the priority is local preference and component alone. A `turns:` client
+        // reaches its server over TCP too; its URL tells it apart.
+        let local_preference = if server_transport == TransportProtocol::UDP {
+            None
+        } else if url.starts_with("turns:") {
+            Some(TLS_RELAY_LOCAL_PREFERENCE)
         } else {
-            (1 << 8) * TCP_RELAY_LOCAL_PREFERENCE + (256 - u32::from(COMPONENT))
+            Some(TCP_RELAY_LOCAL_PREFERENCE)
         };
+        let priority = local_preference.map_or(0, |preference| {
+            (1 << 8) * preference + (256 - u32::from(COMPONENT))
+        });
         let candidate = CandidateRelayConfig {
             base_config: CandidateConfig {
                 network: "udp".to_owned(),

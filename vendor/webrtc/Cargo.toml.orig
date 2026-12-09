@@ -44,6 +44,9 @@ async-channel = "2.5.0"
 async-broadcast = "0.7.2"
 event-listener = "5.4.1"
 quinn-udp = { version = "0.6.1", default-features = false, features = ["log"] }
+# TLS sessions for `turns:` URLs; the application supplies the configuration and so the crypto
+# provider (`PeerConnectionBuilder::with_turn_tls_config`).
+rustls = { version = "0.23.27", default-features = false, features = ["std"] }
 
 # Async runtimes (all optional)
 tokio = { version = "1.52.3", features = ["net", "time", "sync", "rt", "rt-multi-thread"], optional = true }
