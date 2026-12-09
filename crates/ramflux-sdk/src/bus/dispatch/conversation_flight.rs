@@ -111,6 +111,9 @@ pub(crate) struct Slot {
     /// Set by an accept that left the receipt expiry pass to the account runtime, which runs it
     /// after the reply.
     pub(in crate::bus) sweep_due: bool,
+    /// Set by an accept whose commit journaled every outbox row, acknowledged the decision and
+    /// ran retention, and whose events are handed over: its reply waits for no publication.
+    pub(in crate::bus) published: bool,
 }
 
 /// The outcome of one flight, applied by [`land`] on the account writer.

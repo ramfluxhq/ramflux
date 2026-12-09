@@ -45,6 +45,19 @@ impl AccountRuntime {
         };
         tracing::debug!(phase = "outbox_wait", event = "park", method = %request.method,
             "account command phase");
+        // An accepted send published its own rows in its commit. With nothing journaled since
+        // and no earlier reply waiting, its reply goes now, ahead of the next turn's work.
+        let published = self
+            .state
+            .accounts
+            .get_mut(&self.id)
+            .is_some_and(|account| std::mem::take(&mut account.send_flight.published));
+        if published && through.is_none() && self.publications.is_empty() {
+            tracing::debug!(phase = "outbox_wait", event = "complete", method = %request.method,
+                elapsed_ms = 0_u64, "account command phase");
+            let _ = reply.send(result);
+            return;
+        }
         self.publications.push_back(Completion {
             request: request.clone(),
             result,

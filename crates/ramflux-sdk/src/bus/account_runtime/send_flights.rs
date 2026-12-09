@@ -406,10 +406,15 @@ impl AccountRuntime {
             return;
         }
         self.send_flights.swept_at = Some(Instant::now());
-        match crate::bus::dispatch::conversation_journal::prune(
-            &account.client,
-            crate::prelude::now_unix_timestamp(),
-        ) {
+        let swept = account.client.account_db().map_err(SdkError::from).and_then(|db| {
+            db.write_transaction(|| {
+                crate::bus::dispatch::conversation_journal::prune(
+                    &account.client,
+                    crate::prelude::now_unix_timestamp(),
+                )
+            })
+        });
+        match swept {
             Ok(()) => account.send_flight.sweep_due = false,
             Err(error) => tracing::warn!(%error, "conversation receipt expiry deferred"),
         }

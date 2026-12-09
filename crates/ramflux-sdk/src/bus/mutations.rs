@@ -215,6 +215,7 @@ fn accept_send(
     if let Some(account) = state.accounts.get_mut(account_id) {
         account.send_flight.queued.extend(row);
         account.send_flight.sweep_due = true;
+        account.send_flight.published = true;
     }
     Ok(Some(ActorResponse { body: response, events: Vec::new(), nodes: None, owner_copy: None }))
 }
