@@ -9,6 +9,9 @@ use super::{
 use crate::client::identity_authority::HeadUse;
 use serde_json::Value;
 
+/// How far a sender's clock may lag behind ours before an envelope looks older than it is.
+const SENDER_CLOCK_LAG_SECS: i64 = 60;
+
 pub(crate) type InboundManifest =
     Result<Option<crate::prekey::SdkDeviceManifestResponse>, SdkError>;
 
@@ -77,11 +80,26 @@ impl RamfluxClient {
         let reference = self.inbound_device_reference(entry)?;
         let (commitment, _) = ramflux_protocol::parse_qualified_device_id(&reference)?
             .ok_or_else(|| invalid("sender root address required"))?;
-        if self
-            .custody_message_roster(&commitment, &entry.envelope.source_principal_id)?
-            .is_some_and(|roster| !roster.devices.contains(remote))
+        if let Some(roster) =
+            self.custody_message_roster(&commitment, &entry.envelope.source_principal_id)?
+            && !roster.devices.contains(remote)
         {
-            return Err(invalid("sender device is revoked or lacks message capability"));
+            // A device the cached head does not name can be newer than that head: a sibling
+            // paired after this device last fetched it. The refusal is final only when the head
+            // revokes the device or was fetched after the envelope was authored. The authoring
+            // bound is capped by the first time this device held the entry, a clock this device
+            // controls, so a future-dated envelope costs at most one refresh.
+            let authored = entry.envelope.created_at.saturating_add(SENDER_CLOCK_LAG_SECS);
+            let held = self
+                .account_db()?
+                .inbox_hold_first_seen(&self.inbox_admission_key(entry)?, entry.inbox_seq)?;
+            let anchor = held.map_or(authored, |first_seen| authored.min(first_seen));
+            if roster.authority.revoked_ids().contains(remote)
+                || self.custody_head_observed_after(&commitment, anchor)
+            {
+                return Err(invalid("sender device is revoked or lacks message capability"));
+            }
+            return Err(SdkError::FreshHeadRequired { root: commitment });
         }
         if self
             .device_identity(&reference)

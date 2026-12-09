@@ -138,13 +138,47 @@ impl RamfluxClient {
         let principal = authority.envelope().body.principal_id.as_str();
         self.custody_message_roster(own.root_commitment(), principal)?
             .map(|roster| {
+                // The tag also names the siblings the stored own manifest can address. A sibling
+                // is in the custody record as soon as it is approved, but the own-device copy
+                // reaches it only once its directory material is published; a copy drafted
+                // before that goes to the older siblings alone. A new tag restarts the backfill
+                // with new copy ids, so the late sibling still receives every contact.
+                let reachable = self.own_copy_reachable_siblings(&own, &roster.devices)?;
+                let authority =
+                    ramflux_protocol::custody::object_hash(roster.authority.envelope())?;
                 Ok((
                     roster.authority.envelope().body.device_set_epoch,
                     roster.devices.len(),
-                    ramflux_protocol::custody::object_hash(roster.authority.envelope())?,
+                    ramflux_protocol::hash_base64url(
+                        "ramflux.sdk.own_contact.roster.v1",
+                        &ramflux_protocol::canonical_json_bytes(&(authority, reachable))?,
+                    ),
                 ))
             })
             .transpose()
+    }
+
+    /// Message-capable siblings that the stored own manifest lists, sorted.
+    fn own_copy_reachable_siblings(
+        &self,
+        own: &ramflux_crypto::RootQualifiedDeviceRef,
+        roster: &std::collections::BTreeSet<String>,
+    ) -> Result<Vec<String>, SdkError> {
+        let Some(manifest) = self.account_db()?.load_actor_state::<SdkDeviceManifestResponse>(
+            &format!("identity/manifest-root/{}", own.root_commitment()),
+        )?
+        else {
+            return Ok(Vec::new());
+        };
+        let mut reachable = manifest
+            .devices
+            .into_iter()
+            .map(|device| device.device_id)
+            .filter(|id| id != own.device_id() && roster.contains(id))
+            .collect::<Vec<_>>();
+        reachable.sort();
+        reachable.dedup();
+        Ok(reachable)
     }
 
     #[cfg(test)]

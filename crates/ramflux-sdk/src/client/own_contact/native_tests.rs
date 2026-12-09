@@ -91,6 +91,13 @@ async fn native_contacts_backfill_once_after_enrollment_without_private_branch_l
     let before = crate::bus::own_device_copy::copy_id(&own.client, "public-id")?;
     own.client.device_branch = None;
     assert_eq!(crate::bus::own_device_copy::copy_id(&own.client, "public-id")?, before);
+    // The stored manifest now addresses the sibling: the backfill restarts with its restriction
+    // pass, then stages the accepted contact once.
+    assert_eq!(
+        own.client.stage_contact_backfill_batch()?,
+        0,
+        "a newly reachable sibling restarts the backfill at its restriction pass"
+    );
     assert_eq!(own.client.stage_contact_backfill_batch()?, 1);
     assert_eq!(own.client.stage_contact_backfill_batch()?, 0);
     assert_eq!(own.client.account_db()?.actor_state_usage("own-device/send/")?.0, 2);

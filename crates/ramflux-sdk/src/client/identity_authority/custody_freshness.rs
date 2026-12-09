@@ -99,6 +99,20 @@ impl RamfluxClient {
         std::mem::take(&mut self.native_head_freshness.borrow_mut().newly_fresh)
     }
 
+    /// True when a completed network fetch of `root`'s head began at or after `anchor` (Unix
+    /// seconds). An anchor still in the future counts as now: before the caller has a fixed
+    /// anchor, only a fetch from this moment on qualifies.
+    pub(crate) fn custody_head_observed_after(&self, root: &str, anchor: i64) -> bool {
+        let now = crate::time::now_unix_timestamp();
+        let age = u64::try_from(now.saturating_sub(anchor.min(now))).unwrap_or(0);
+        let freshness = self.native_head_freshness.borrow();
+        match Instant::now().checked_sub(Duration::from_secs(age)) {
+            Some(since) => freshness.observed_since(root, since),
+            // The instant predates this process; every observation it holds is later.
+            None => freshness.observation(root).is_some(),
+        }
+    }
+
     pub(crate) fn invalidate_changed_custody_head(&self, root: &str, hash: &str) {
         {
             let mut cache = self.native_head_freshness.borrow_mut();
