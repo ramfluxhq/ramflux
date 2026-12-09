@@ -235,6 +235,9 @@ if [ "$flag" = --remote ]; then
   exit 0
 fi
 sh "$script_dir/provision-node.sh" --check
+for window in "${RAMFLUX_GATEWAY_QUIC_RECEIVE_WINDOW:-}" "${RAMFLUX_GATEWAY_QUIC_STREAM_RECEIVE_WINDOW:-}"; do
+  case "$window" in '') ;; 0*|*[!0-9]*) fail 'RAMFLUX_GATEWAY_QUIC_*_WINDOW must be empty or a positive integer' ;; esac
+done
 
 # Canonicalize before checking ownership or allowing recursive deletion.
 case "$command" in
@@ -785,6 +788,8 @@ RAMFLUX_FEDERATION_PUBLIC_SOURCE_IDLE_SECONDS=$RAMFLUX_FEDERATION_PUBLIC_SOURCE_
 RAMFLUX_FEDERATION_MESH_PORT=127.0.0.1:$DEMO_MESH_PORT
 RAMFLUX_SIGNALING_TURN_UDP_PORT=$DEMO_BIND_ADDR:$DEMO_TURN_PORT
 RAMFLUX_SIGNALING_TURN_TCP_PORT=$DEMO_BIND_ADDR:$DEMO_TURN_PORT
+RAMFLUX_GATEWAY_QUIC_RECEIVE_WINDOW=${RAMFLUX_GATEWAY_QUIC_RECEIVE_WINDOW:-}
+RAMFLUX_GATEWAY_QUIC_STREAM_RECEIVE_WINDOW=${RAMFLUX_GATEWAY_QUIC_STREAM_RECEIVE_WINDOW:-}
 ENV
       # Discovery signs "X.Y.Z (sha)". Prebuilt deploys already inspected that image.
       if [ -n "$image_product_env" ]; then

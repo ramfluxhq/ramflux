@@ -91,6 +91,17 @@ DEMO_HEALTH_POLL_SECONDS=2
 # Router daily new-principal quota for each IPv4 /24 or IPv6 /64 (1..4096):
 # RAMFLUX_CUSTODY_NEW_PRINCIPALS_PER_PREFIX_PER_DAY=8
 # RAMFLUX_CUSTODY_NEW_PRINCIPALS_PER_DAY=256
+# Public gateway limits written into gateway.toml; unset keeps the gateway defaults.
+# Each cap pair is set together, with the per-source cap not above the total:
+# DEMO_GATEWAY_TCP_TLS_MAX_CONNECTIONS=256
+# DEMO_GATEWAY_TCP_TLS_MAX_CONNECTIONS_PER_SOURCE=16
+# DEMO_GATEWAY_QUIC_MAX_CONNECTIONS=256
+# DEMO_GATEWAY_QUIC_MAX_CONNECTIONS_PER_SOURCE=16
+# DEMO_GATEWAY_INBOUND_FRAME_BUDGET_BYTES=100663296
+# DEMO_GATEWAY_INBOUND_FRAME_BUDGET_PER_SOURCE_BYTES=5242880
+# QUIC flow-control windows of the gateway and relay client endpoints (bytes):
+# RAMFLUX_GATEWAY_QUIC_RECEIVE_WINDOW=262144
+# RAMFLUX_GATEWAY_QUIC_STREAM_RECEIVE_WINDOW=262144
 ```
 
 Node secrets are mode 0640 and the capability-dropped services read them through
