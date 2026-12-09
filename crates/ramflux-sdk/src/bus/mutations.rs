@@ -51,19 +51,15 @@ pub(super) async fn execute(
         let account = local_bus_account(state, account_id)?;
         super::dispatch::object::prepare_local_first_network(account, &command.request)?;
     }
+    if let Some(response) = accept_send(state, account_id, command, &intent)? {
+        return Ok(response);
+    }
     if let Some(account) = state.accounts.get(account_id)
         && let Some(body) = intent.reserve(account.client.account_db()?)?
     {
         return Ok(ActorResponse { body, events: Vec::new(), nodes: None, owner_copy: None });
     }
-    if let Some(nodes) = &command.nodes {
-        state.nodes = nodes.clone();
-    }
-    if command.attended {
-        state.attended_accounts.insert(account_id.to_owned());
-    } else {
-        state.attended_accounts.remove(account_id);
-    }
+    note_command_scope(state, account_id, command);
     bind_operation_objects(state, account_id, key, &command.request.body)?;
     let snapshot = state
         .accounts
@@ -110,6 +106,124 @@ pub(super) async fn execute(
         nodes: command.request.method.starts_with("node.").then(|| state.nodes.clone()),
         owner_copy: result.owner_copy,
     })
+}
+
+/// The command's node view and attention, as every executed command records them.
+fn note_command_scope(state: &mut LocalBusDaemonState, account_id: &str, command: &AccountCommand) {
+    if let Some(nodes) = &command.nodes {
+        state.nodes = nodes.clone();
+    }
+    if command.attended {
+        state.attended_accounts.insert(account_id.to_owned());
+    } else {
+        state.attended_accounts.remove(account_id);
+    }
+}
+
+/// What one accept transaction produced.
+enum Accepted {
+    /// The operation completed earlier: its stored response.
+    Replayed(serde_json::Value),
+    /// An object the send names is erased; the operation is completed as such.
+    Erased,
+    /// The send is queued for the account runtime's seal.
+    Queued {
+        response: serde_json::Value,
+        row: Option<super::dispatch::conversation_flight::Queued>,
+        events: Vec<LocalBusFrame>,
+    },
+}
+
+/// A `conversation.send` that the account runtime seals later is accepted in one writer
+/// transaction: the operation reservation, the send receipt and queued row, the operation
+/// completion, and the journal of the outbox rows pending at that point with the retention
+/// pass. The reply then waits for that one commit; the journaled events reach the subscription
+/// router after it and before the reply, as for every command. `None` when the send takes the
+/// ordinary path: it is sealed now, or a check refuses it there.
+///
+/// # Errors
+/// Storage errors roll the whole accept back; nothing of it is durable.
+fn accept_send(
+    state: &mut LocalBusDaemonState,
+    account_id: &str,
+    command: &AccountCommand,
+    intent: &super::mutation_intent::MutationIntent<'_>,
+) -> Result<Option<ActorResponse>, SdkError> {
+    let request = &command.request;
+    if request.method != "conversation.send" {
+        return Ok(None);
+    }
+    let Some(account) = state.accounts.get(account_id) else { return Ok(None) };
+    let Some(journal) = account.send_flight.journal.clone() else { return Ok(None) };
+    let mut clock = super::dispatch::conversation_send::Clock::start();
+    let Some(send) = super::dispatch::conversation_send::acceptable(request, account) else {
+        return Ok(None);
+    };
+    clock.mark("checks");
+    let db = account.client.account_db()?;
+    let accepted = db.write_transaction(|| {
+        clock.mark("begin");
+        if let Some(body) = intent.reserve(db)? {
+            return Ok::<_, SdkError>(Accepted::Replayed(body));
+        }
+        if let Some(key) = intent.key {
+            match db.bind_operation_objects(key, &request.body) {
+                Ok(()) => {}
+                Err(StorageError::ObjectErased) => {
+                    db.complete_operation(key, &serde_json::json!({"object_erased":true}))?;
+                    return Ok(Accepted::Erased);
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        clock.mark("reserve");
+        let (response, row) = super::dispatch::conversation_send::accept_writes(
+            account,
+            request,
+            &send,
+            super::dispatch::conversation_send::Sweep::AfterReply,
+        )?;
+        clock.mark("accept");
+        if let Some(key) = intent.key {
+            db.complete_operation(key, &response)?;
+        }
+        clock.mark("complete");
+        let events =
+            super::events::journal_page_in_transaction(&account.client, account_id, request)?;
+        clock.mark("journal");
+        super::journal::retention(db)?;
+        clock.mark("retention");
+        Ok(Accepted::Queued { response, row, events })
+    })?;
+    clock.mark("commit");
+    let (response, row, events) = match accepted {
+        Accepted::Replayed(body) => {
+            return Ok(Some(ActorResponse {
+                body,
+                events: Vec::new(),
+                nodes: None,
+                owner_copy: None,
+            }));
+        }
+        Accepted::Erased => return Err(SdkError::ObjectErased),
+        Accepted::Queued { response, row, events } => (response, row, events),
+    };
+    // The accept is committed: its queued row is picked up below whatever the handoff gives.
+    // The events stay durable in the journal for the next subscriber read.
+    if let Err(error) =
+        super::events::hand_off_committed(&account.client, account_id, &journal, events)
+    {
+        tracing::warn!(%error, "accepted send events not handed over");
+    }
+    clock.mark("handoff");
+    clock.log("send_accept");
+    note_command_scope(state, account_id, command);
+    if let Some(account) = state.accounts.get_mut(account_id) {
+        account.send_flight.queued.extend(row);
+        account.send_flight.accepted.sweep_due = true;
+        account.send_flight.accepted.published = true;
+    }
+    Ok(Some(ActorResponse { body: response, events: Vec::new(), nodes: None, owner_copy: None }))
 }
 
 fn complete_operation(

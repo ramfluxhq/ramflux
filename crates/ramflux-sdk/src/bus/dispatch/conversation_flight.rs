@@ -29,10 +29,14 @@ const QUEUED: &str = "conversation-intent/queued/";
 const MAX_BODY: usize = 1 << 20;
 /// Bound of one copy's submit. A copy still open at this point is recorded failed.
 const SUBMIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Seconds a flight's landing may take after its last submit, on top of the submits.
+const LANDING_MARGIN: u64 = 30;
 /// Keys read per page by a resume pass; the pass reads every page.
 const RESUME_PAGE: u32 = 64;
 /// `error_code` of a send whose receipt expired before it was submitted.
 const EXPIRED: &str = "expired";
+/// `error_code` of a send whose outcome could not be recorded after its last allowed landing.
+const LANDING_FAILED: &str = "landing_failed";
 /// `error_code` of a send whose stored row no longer decodes.
 const UNREADABLE: &str = "stored_send_unreadable";
 /// Event published when the outcome of a send that returned `submitting` is known.
@@ -56,6 +60,9 @@ pub(crate) struct Outbox {
     pub(crate) copies: Vec<PeerCopy>,
     /// Copies for the sender's other devices, submitted only after every peer copy was.
     pub(crate) siblings: Vec<OwnCopy>,
+    /// Wall clock of the first flight start, in seconds. The expiry is extended once, from it.
+    #[serde(default)]
+    pub(crate) first_submit_at: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -102,6 +109,22 @@ pub(crate) struct Slot {
     pub(crate) sealing: bool,
     pub(crate) staged: Vec<Outbox>,
     pub(crate) queued: Vec<Queued>,
+    /// The account runtime's queue to the subscription router, set with `enabled`. An accepted
+    /// send journals the outbox rows of its accept in the accept's own transaction and hands
+    /// their events over after its commit.
+    pub(in crate::bus) journal: Option<mpsc::Sender<crate::bus::events::EventBatch>>,
+    /// What accepted sends left to the account runtime.
+    pub(in crate::bus) accepted: AfterAccept,
+}
+
+/// Work an accepted send leaves to the account runtime.
+#[derive(Default)]
+pub(in crate::bus) struct AfterAccept {
+    /// The receipt expiry pass, which the runtime runs after the reply.
+    pub(in crate::bus) sweep_due: bool,
+    /// Set by an accept whose commit journaled every outbox row, acknowledged the decision and
+    /// ran retention, and whose events are handed over: its reply waits for no publication.
+    pub(in crate::bus) published: bool,
 }
 
 /// The outcome of one flight, applied by [`land`] on the account writer.
@@ -424,14 +447,64 @@ pub(crate) async fn seal_queued(
 /// Completes an outbox row whose receipt has expired before its flight starts. Returns
 /// whether the row may still be submitted.
 ///
+/// A flight that starts before the expiry lands with its real outcome: at the first flight
+/// start, when the expiry falls within the flight's span, the row and its send receipt are kept
+/// until the flight can land, so the expiry never completes a send whose copies are being
+/// submitted. That grace is given once per row: later flights of the row (a landing that could
+/// not be recorded) keep the expiry, so a send that never lands still ends.
+///
 /// # Errors
 /// Storage errors pass through.
-pub(crate) fn submittable(client: &RamfluxClient, outbox: &Outbox) -> Result<bool, SdkError> {
+pub(crate) fn submittable(client: &RamfluxClient, outbox: &mut Outbox) -> Result<bool, SdkError> {
     let now = now_unix_timestamp();
     if now >= outbox.expires_at {
         expire(client, now)?;
     }
-    Ok(client.account_db()?.actor_state_exists(&key(&outbox.operation))?)
+    let db = client.account_db()?;
+    if !db.actor_state_exists(&key(&outbox.operation))? {
+        return Ok(false);
+    }
+    if outbox.first_submit_at.is_some() {
+        return Ok(true);
+    }
+    outbox.first_submit_at = Some(now);
+    let landing = now.saturating_add(flight_span(outbox));
+    if landing > outbox.expires_at {
+        let previous = std::mem::replace(&mut outbox.expires_at, landing);
+        let row: &Outbox = outbox;
+        let kept = db.write_transaction(|| {
+            db.persist_actor_state(&key(&row.operation), row)?;
+            let receipt = send_journal::key(&row.operation);
+            if let Some(mut record) = db.load_actor_state::<send_journal::SendRecord>(&receipt)? {
+                record.expires_at = record.expires_at.max(landing);
+                db.persist_actor_state(&receipt, &record)?;
+            }
+            Ok::<_, SdkError>(())
+        });
+        if let Err(error) = kept {
+            outbox.expires_at = previous;
+            outbox.first_submit_at = None;
+            return Err(error);
+        }
+    }
+    Ok(true)
+}
+
+/// Completes the send of `outbox`, whose outcome could not be recorded on its last allowed
+/// landing, as `failed` with [`LANDING_FAILED`], publishes its event and removes its row.
+///
+/// # Errors
+/// Storage errors pass through; the row then stays.
+pub(crate) fn fail_landing(client: &RamfluxClient, outbox: &Outbox) -> Result<(), SdkError> {
+    settle(client, &key(&outbox.operation), LANDING_FAILED)
+}
+
+/// Seconds one flight of `outbox` may take until it lands: its peer copies at once, then each
+/// own-device copy in turn, each bounded by [`SUBMIT_LIMIT`], plus [`LANDING_MARGIN`].
+fn flight_span(outbox: &Outbox) -> i64 {
+    let rounds = u64::try_from(outbox.siblings.len()).unwrap_or(u64::MAX).saturating_add(1);
+    let span = SUBMIT_LIMIT.as_secs().saturating_mul(rounds).saturating_add(LANDING_MARGIN);
+    i64::try_from(span).unwrap_or(i64::MAX)
 }
 
 /// Microseconds since the epoch, for [`Outbox::sealed_at`].
@@ -565,9 +638,13 @@ async fn submit_one(
 /// replaces the operation receipt, removes the outbox row and publishes the outcome.
 ///
 /// # Errors
-/// Storage errors pass through; the outbox row then stays for the next resume.
-pub(crate) fn land(account: &mut LocalBusAccountState, landed: Landed) -> Result<(), SdkError> {
-    let Landed { outbox, peers, engines } = landed;
+/// Storage errors pass through; the outbox row then stays, and the caller submits it again.
+pub(crate) fn land(
+    account: &mut LocalBusAccountState,
+    outbox: &Outbox,
+    peers: Vec<Result<(), SdkError>>,
+    engines: Vec<SessionClient>,
+) -> Result<(), SdkError> {
     for engine in engines {
         account.apply_session_metadata(engine);
     }

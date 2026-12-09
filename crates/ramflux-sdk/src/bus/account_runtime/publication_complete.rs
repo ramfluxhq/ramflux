@@ -45,6 +45,19 @@ impl AccountRuntime {
         };
         tracing::debug!(phase = "outbox_wait", event = "park", method = %request.method,
             "account command phase");
+        // An accepted send published its own rows in its commit. With nothing journaled since
+        // and no earlier reply waiting, its reply goes now, ahead of the next turn's work.
+        let published = self
+            .state
+            .accounts
+            .get_mut(&self.id)
+            .is_some_and(|account| std::mem::take(&mut account.send_flight.accepted.published));
+        if published && through.is_none() && self.publications.is_empty() {
+            tracing::debug!(phase = "outbox_wait", event = "complete", method = %request.method,
+                elapsed_ms = 0_u64, "account command phase");
+            let _ = reply.send(result);
+            return;
+        }
         self.publications.push_back(Completion {
             request: request.clone(),
             result,
@@ -126,17 +139,15 @@ impl AccountRuntime {
                 let expiry = self
                     .networking_expiry_pending
                     .map(|sequence| (sequence, self.networking_expiry_request()));
-                let done = super::super::events::publish_through(
+                // The last page acknowledges the decision and runs retention in its commit.
+                return super::super::events::publish_through(
                     &account.client,
                     &self.id,
                     &pending.request,
                     expiry.as_ref().map(|(sequence, frame)| (*sequence, frame)),
                     &self.events,
                     through,
-                )?;
-                if !done {
-                    return Ok(false);
-                }
+                );
             }
             // A preceding drain may have journaled this command's entire prefix.
             // Sticky decision acknowledgement still belongs to this request.
