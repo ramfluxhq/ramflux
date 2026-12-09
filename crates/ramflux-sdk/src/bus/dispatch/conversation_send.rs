@@ -141,6 +141,21 @@ pub(in crate::bus) async fn send_account(
     let sender = account.client.owned_device_identity()?.device_id().to_owned();
     refuse_deleted(&account.client, &message_id)?;
     clock.mark("checks");
+    if super::conversation_flight::accepts(account, !intent.prepares.is_empty()) {
+        // The send receipt and the queued row are one transaction: one commit per accept.
+        let queued = (request, operation, message_id.as_str(), intent.conversation_id.as_str());
+        let (response, row) = super::conversation_flight::accept(account, queued, || {
+            reserve_intent(&account.client, operation, &request.body)?;
+            if let Some(response) = send_reconcile::replay(&account.client, operation)? {
+                return Ok(Some(response));
+            }
+            super::conversation_flight::in_flight(account, operation)
+        })?;
+        account.send_flight.queued.extend(row);
+        clock.mark("accept");
+        clock.log("send_accept");
+        return Ok(local_bus_ok(response));
+    }
     reserve_intent(&account.client, operation, &request.body)?;
     clock.mark("reserve");
     if let Some(response) = send_reconcile::replay(&account.client, operation)? {
@@ -148,13 +163,6 @@ pub(in crate::bus) async fn send_account(
     }
     // Queued or sealed and handed to the account runtime: nothing is sealed again for it.
     if let Some(response) = super::conversation_flight::in_flight(account, operation)? {
-        return Ok(local_bus_ok(response));
-    }
-    if super::conversation_flight::accepts(account, !intent.prepares.is_empty()) {
-        let queued = (request, operation, message_id.as_str(), intent.conversation_id.as_str());
-        let response = super::conversation_flight::queue(account, queued)?;
-        clock.mark("queue");
-        clock.log("send_accept");
         return Ok(local_bus_ok(response));
     }
     let held = (
@@ -206,14 +214,23 @@ pub(in crate::bus) async fn send_account(
     account.client.conversation_send = None;
     let (deliveries, flight) = sent?;
     clock.mark("seal_and_hand_off");
-    let result = finish_delivery(&account.client, &intent, &sending, &deliveries)?;
-    clock.mark("finish");
-    if let Some(mut outbox) = flight {
-        operation.clone_into(&mut outbox.operation);
-        outbox.response = result.response_body.clone();
-        super::conversation_flight::stage(account, outbox)?;
-    }
-    clock.mark("stage");
+    // The send's completion and its staged outbox row are one transaction.
+    let client = &account.client;
+    let (result, staged) = client.account_db()?.write_transaction(|| {
+        let result = finish_delivery(client, &intent, &sending, &deliveries)?;
+        let staged = match flight {
+            Some(mut outbox) => {
+                operation.clone_into(&mut outbox.operation);
+                outbox.response = result.response_body.clone();
+                super::conversation_flight::stage(client, &mut outbox)?;
+                Some(outbox)
+            }
+            None => None,
+        };
+        Ok::<_, SdkError>((result, staged))
+    })?;
+    account.send_flight.staged.extend(staged);
+    clock.mark("finish_and_stage");
     clock.log("send_seal");
     Ok(result)
 }
@@ -688,38 +705,48 @@ async fn hand_to_flight(
 ) -> Result<(Vec<Value>, Option<super::conversation_flight::Outbox>), SdkError> {
     let root = &send.targets.root;
     let mut copies = Vec::with_capacity(sealed.len());
+    let mut held = Vec::with_capacity(sealed.len());
     for (index, target, id, copy, engine) in sealed {
         account.apply_session_metadata(engine);
-        let client = &account.client;
-        let node = copy
-            .message
-            .recipient_principal_commitment
-            .as_deref()
-            .map(|commitment| crate::client::recipient_home::foreign_target(client, commitment))
-            .transpose()
-            .map(Option::flatten)
-            .and_then(|node| send_reconcile::delivery(client, &copy.message, None).map(|()| node));
-        let row = match node {
-            Ok(node) => {
-                copies.push(super::conversation_flight::PeerCopy {
-                    index,
-                    root: root.clone(),
-                    target: target.clone(),
-                    message_id: id.clone(),
-                    envelope: copy.envelope,
-                    node,
-                });
-                json!({"target":target,"state":"submitting","message_id":id})
-            }
-            Err(error) => {
-                let _ = send_reconcile::delivery(client, &copy.message, Some(Err(&error)));
-                delivery(&target, Err(error))
-            }
-        };
-        if let Some(slot) = deliveries.get_mut(index) {
-            *slot = row;
-        }
+        held.push((index, target, id, copy));
     }
+    let client = &account.client;
+    // Every copy's `submitting` mark is one transaction for the whole send.
+    client.account_db()?.write_transaction(|| {
+        for (index, target, id, copy) in held {
+            let node = copy
+                .message
+                .recipient_principal_commitment
+                .as_deref()
+                .map(|commitment| crate::client::recipient_home::foreign_target(client, commitment))
+                .transpose()
+                .map(Option::flatten)
+                .and_then(|node| {
+                    send_reconcile::delivery(client, &copy.message, None).map(|()| node)
+                });
+            let row = match node {
+                Ok(node) => {
+                    copies.push(super::conversation_flight::PeerCopy {
+                        index,
+                        root: root.clone(),
+                        target: target.clone(),
+                        message_id: id.clone(),
+                        envelope: copy.envelope,
+                        node,
+                    });
+                    json!({"target":target,"state":"submitting","message_id":id})
+                }
+                Err(error) => {
+                    let _ = send_reconcile::delivery(client, &copy.message, Some(Err(&error)));
+                    delivery(&target, Err(error))
+                }
+            };
+            if let Some(slot) = deliveries.get_mut(index) {
+                *slot = row;
+            }
+        }
+        Ok::<_, SdkError>(())
+    })?;
     if copies.is_empty() {
         return Ok((deliveries, None));
     }

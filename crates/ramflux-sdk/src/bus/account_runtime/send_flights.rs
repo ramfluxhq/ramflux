@@ -8,6 +8,7 @@
 //! commands. A row of a stopped process is adopted once per actor lifetime, before new sends.
 use super::AccountRuntime;
 use crate::SdkError;
+use crate::prelude::LocalBusFrame;
 use crate::bus::dispatch::conversation_flight::{self as flight, Landed, Outbox, Queued};
 use std::collections::{BTreeSet, VecDeque};
 use tokio::{
@@ -178,7 +179,27 @@ impl AccountRuntime {
             }
         }
         self.adopt_send_flights();
+        self.journal_background_rows().await;
         Ok(false)
+    }
+
+    /// Journals the outbox rows a seal or a landing wrote, in pages of one transaction each, so a
+    /// later command's reply waits only for its own rows. Skipped while a command reply is
+    /// parked: that reply journals its prefix under its own request.
+    pub(super) async fn journal_background_rows(&mut self) {
+        if !self.publications.is_empty() {
+            return;
+        }
+        let request = LocalBusFrame::request(
+            "sync",
+            Some(self.id.clone()),
+            "runtime",
+            "sync.run",
+            serde_json::json!({}),
+        );
+        if let Err(error) = self.publish_queued_yielding(&request).await {
+            tracing::debug!(%error, "conversation send rows left for the next drain");
+        }
     }
 
     fn start_send_flight(&mut self) {

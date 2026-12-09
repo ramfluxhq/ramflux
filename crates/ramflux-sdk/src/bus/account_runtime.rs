@@ -685,7 +685,11 @@ impl AccountRuntime {
             event = self.attachment_sends.next(), if self.attachment_sends.active() => {
                 return Box::pin(self.service_attachment_send(event)).await;
             },
-            landed = self.send_flights.next(), if self.send_flights.waiting() => { self.land_send_flight(landed); return Ok(false); },
+            landed = self.send_flights.next(), if self.send_flights.waiting() => {
+                self.land_send_flight(landed);
+                Box::pin(self.journal_background_rows()).await;
+                return Ok(false);
+            },
             () = std::future::ready(()), if head_demand::demand_active() && !self.head_rx.is_empty() => {
                 if let Ok(work) = self.head_rx.try_recv() {
                     *checkpoints = checkpoints.saturating_add(1);

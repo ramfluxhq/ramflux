@@ -132,44 +132,54 @@ pub(super) fn accepts(account: &LocalBusAccountState, prepares: bool) -> bool {
 }
 
 /// Accepts a send with one durable row and returns its `pending`/`submitting` response; the
-/// account runtime seals and submits it afterwards, in arrival order.
+/// account runtime seals and submits it afterwards, in arrival order. `admit` runs first in the
+/// same transaction (the send receipt); a response it returns (a replay) is returned instead and
+/// nothing is queued. The caller hands the queued row to [`Slot::queued`].
 ///
 /// # Errors
 /// Storage errors, an absent send receipt and an oversized body are returned.
-pub(super) fn queue(
-    account: &mut LocalBusAccountState,
+pub(super) fn accept(
+    account: &LocalBusAccountState,
     (request, operation, client_message_id, conversation_id): (&LocalBusFrame, &str, &str, &str),
-) -> Result<Value, SdkError> {
+    admit: impl FnOnce() -> Result<Option<Value>, SdkError>,
+) -> Result<(Value, Option<Queued>), SdkError> {
     let response = json!({"message_id":Value::Null,"client_message_id":client_message_id,
         "conversation_id":conversation_id,"delivery_state":"pending","reason":"submitting","deliveries":[]});
     let body = zeroize::Zeroizing::new(serde_json::to_string(&request.body)?);
     if body.len() > MAX_BODY {
         return Err(SdkError::LocalBus("conversation send exceeds frame bound".into()));
     }
-    let db = account.client.account_db()?;
-    let receipt = db
-        .load_actor_state::<send_journal::SendRecord>(&send_journal::key(operation))?
-        .ok_or(SdkError::ReplayMismatch)?;
-    let row = Queued {
-        account_id: request.account_id.clone().ok_or(SdkError::ReplayMismatch)?,
-        operation: operation.to_owned(),
-        body: body.to_string(),
-        accepted_at: sealed_now(),
-        expires_at: receipt.expires_at,
-        response: response.to_string(),
-    };
-    db.write_transaction(|| {
-        super::conversation_journal::capacity(&account.client, "conversation-intent/")?;
+    let account_id = request.account_id.clone().ok_or(SdkError::ReplayMismatch)?;
+    let client = &account.client;
+    let db = client.account_db()?;
+    let accepted = db.write_transaction(|| {
+        if let Some(replayed) = admit()? {
+            return Ok::<_, SdkError>(Err(replayed));
+        }
+        let receipt = db
+            .load_actor_state::<send_journal::SendRecord>(&send_journal::key(operation))?
+            .ok_or(SdkError::ReplayMismatch)?;
+        let row = Queued {
+            account_id,
+            operation: operation.to_owned(),
+            body: body.to_string(),
+            accepted_at: sealed_now(),
+            expires_at: receipt.expires_at,
+            response: response.to_string(),
+        };
+        super::conversation_journal::capacity(client, "conversation-intent/")?;
         db.persist_actor_state(&queued_key(operation), &row)?;
         super::conversation_send::record_phase(
-            &account.client,
+            client,
             operation,
             send_journal::SendPhase::Delivering,
         )?;
-        Ok::<_, SdkError>(())
+        Ok(Ok(row))
     })?;
-    account.send_flight.queued.push(row);
-    Ok(response)
+    Ok(match accepted {
+        Ok(row) => (response, Some(row)),
+        Err(replayed) => (replayed, None),
+    })
 }
 
 /// Completes a queued send that cannot be sealed as `failed` with `error`'s code and publishes
@@ -191,9 +201,9 @@ pub(crate) fn fail_queued(
     let db = client.account_db()?;
     db.write_transaction(|| {
         db.remove_actor_state(&queued_key(&queued.operation))?;
-        send_reconcile::complete(client, &queued.operation, &body)
-    })?;
-    publish(db, &queued.operation, body)
+        send_reconcile::complete(client, &queued.operation, &body)?;
+        publish(db, &queued.operation, body)
+    })
 }
 
 fn publish(db: &ramflux_storage::AccountDb, operation: &str, body: Value) -> Result<(), SdkError> {
@@ -269,32 +279,27 @@ pub(super) fn sealed_now() -> i64 {
         .map_or(0, |elapsed| i64::try_from(elapsed.as_micros()).unwrap_or(i64::MAX))
 }
 
-/// Stores `outbox` durably, with the expiry of its send receipt, and stages it for the
-/// account runtime.
-pub(super) fn stage(
-    account: &mut LocalBusAccountState,
-    mut outbox: Outbox,
-) -> Result<(), SdkError> {
-    let db = account.client.account_db()?;
-    let receipt = db
-        .load_actor_state::<send_journal::SendRecord>(&send_journal::key(&outbox.operation))?
-        .ok_or(SdkError::ReplayMismatch)?;
-    outbox.expires_at = receipt.expires_at;
+/// Stores `outbox` durably, with the expiry of its send receipt; the caller stages it for the
+/// account runtime ([`Slot::staged`]) once the transaction commits.
+pub(super) fn stage(client: &RamfluxClient, outbox: &mut Outbox) -> Result<(), SdkError> {
+    let db = client.account_db()?;
     db.write_transaction(|| {
-        super::conversation_journal::capacity(&account.client, "conversation-intent/")?;
-        db.persist_actor_state(&key(&outbox.operation), &outbox)?;
+        let receipt = db
+            .load_actor_state::<send_journal::SendRecord>(&send_journal::key(&outbox.operation))?
+            .ok_or(SdkError::ReplayMismatch)?;
+        outbox.expires_at = receipt.expires_at;
+        super::conversation_journal::capacity(client, "conversation-intent/")?;
+        db.persist_actor_state(&key(&outbox.operation), &*outbox)?;
         // The sealed copies replace the accepted request: a resume never seals it again.
         db.remove_actor_state(&queued_key(&outbox.operation))?;
         // `conversation.send.status` reports `delivering` until the copies land.
         super::conversation_send::record_phase(
-            &account.client,
+            client,
             &outbox.operation,
             send_journal::SendPhase::Delivering,
         )?;
         Ok::<_, SdkError>(())
-    })?;
-    account.send_flight.staged.push(outbox);
-    Ok(())
+    })
 }
 
 /// Outbox rows of this account, oldest send first, for the resume after a restart.
@@ -404,7 +409,8 @@ pub(crate) fn land(account: &mut LocalBusAccountState, landed: Landed) -> Result
     }
     let client = &account.client;
     let db = client.account_db()?;
-    let body = db.write_transaction(|| {
+    // Outcomes, completion, receipt and event: one transaction per landed send.
+    db.write_transaction(|| {
         let mut rows = outbox.rows.clone();
         for (copy, outcome) in outbox.copies.iter().zip(peers) {
             if let Err(error) = &outcome {
@@ -437,7 +443,6 @@ pub(crate) fn land(account: &mut LocalBusAccountState, landed: Landed) -> Result
         };
         let body = super::conversation_send::finish_body(client, &finish, &rows)?;
         db.remove_actor_state(&key(&outbox.operation))?;
-        Ok::<_, SdkError>(body)
-    })?;
-    publish(db, &outbox.operation, body)
+        publish(db, &outbox.operation, body)
+    })
 }
