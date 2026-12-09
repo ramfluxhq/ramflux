@@ -1167,6 +1167,24 @@ async fn drain_welcomes(
     Ok(())
 }
 
+/// Graceful-stop flush of the durable Welcome outbox over the session that is still live.
+/// It never waits for a connection: a session that is not live, or a failed submission,
+/// leaves the outbox rows for the restart recovery. The caller bounds the whole flush.
+///
+/// # Errors
+/// Returns the storage or submission error; the unsent rows stay in the outbox.
+pub(crate) async fn flush_welcomes_on_stop(
+    account: &mut LocalBusAccountState,
+) -> Result<(), SdkError> {
+    if account.client.account_db()?.actor_state_key_page(WELCOME_OUTBOX, 1)?.is_empty() {
+        return Ok(());
+    }
+    let mut engine = account.live_session_client()?;
+    let result = drain_welcomes(&account.client, &mut engine).await;
+    account.apply_session_metadata(engine);
+    result
+}
+
 async fn fan_welcome(
     client: &RamfluxClient,
     engine: &mut impl crate::gateway::access::GatewaySessionAccess,
