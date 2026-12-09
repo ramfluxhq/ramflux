@@ -111,6 +111,7 @@ fn context() -> Result<(ramflux_test_support::TestPath, crate::GatewayQuicContex
                 ),
             pre_auth: None,
             public_listen_addr: "127.0.0.1:0".to_owned(),
+            tcp_tls: ramflux_node_core::GatewayTcpTlsLimits::default(),
         }),
         signaling: None,
         relay: None,

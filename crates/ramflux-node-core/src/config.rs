@@ -54,6 +54,25 @@ pub struct GatewayConfig {
     pub public_listen_addr: String,
     #[serde(default)]
     pub pre_auth: Option<crate::gateway_frames::GatewayPreAuthConfig>,
+    #[serde(default)]
+    pub tcp_tls: GatewayTcpTlsLimits,
+}
+
+/// Connection caps of the public gateway TCP-TLS listener. A connection over either cap is closed
+/// before its TLS handshake; connections already admitted are not affected.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct GatewayTcpTlsLimits {
+    /// Connections held at once from all sources.
+    pub max_connections: u32,
+    /// Connections held at once from one source (IPv4 address or IPv6 /64).
+    pub max_connections_per_source: u32,
+}
+
+impl Default for GatewayTcpTlsLimits {
+    fn default() -> Self {
+        Self { max_connections: 4_096, max_connections_per_source: 128 }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]

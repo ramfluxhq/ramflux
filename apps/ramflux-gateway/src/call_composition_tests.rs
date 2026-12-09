@@ -479,7 +479,7 @@ async fn run(mode: ReplyMode, follow: Option<&'static str>) -> anyhow::Result<()
         alice.config.tcp_gateway_addr=Some(listener.local_addr()?);
         alice.config.server_name="localhost".into();alice.config.ca_cert=tls.ca_cert.clone();
         let listener_context=crate::pre_auth_transport_tests::support::listener_context(&context);
-        tasks.0.push(tokio::spawn(crate::serve::serve_gateway_tcp_listener(listener,ramflux_transport::tcp_gateway_server_config(&tls)?,listener_context)));
+        tasks.0.push(tokio::spawn(crate::serve::serve_gateway_tcp_listener(listener,ramflux_transport::tcp_gateway_server_config(&tls)?,crate::tcp_admission::TcpAdmission::new(ramflux_node_core::GatewayTcpTlsLimits::default())?,listener_context)));
         bob.config.transport_kind=alice.config.transport_kind;
         bob.config.tcp_gateway_addr=alice.config.tcp_gateway_addr;
         bob.config.server_name=alice.config.server_name.clone();

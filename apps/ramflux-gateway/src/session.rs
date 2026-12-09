@@ -1914,6 +1914,7 @@ pub(crate) mod tests {
                 replay: ramflux_node_core::test_support::federation_fixtures::gateway_replay_fixture_config(),
                 pre_auth: None,
                 public_listen_addr: "127.0.0.1:0".to_owned(),
+                tcp_tls: ramflux_node_core::GatewayTcpTlsLimits::default(),
             }),
             signaling: None,
             relay: None,

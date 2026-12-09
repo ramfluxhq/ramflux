@@ -107,6 +107,12 @@ async fn exercise(pools: Option<crate::custody::Pools>, refusal: CustodyRefusal)
     let tcp_server = tokio::spawn(serve_gateway_tcp_listener(
         listener,
         ramflux_transport::tcp_gateway_server_config(&tls)?,
+        // The 256 idle sockets below stand for 64 sources that this host cannot bind, so one
+        // loopback source must be allowed all of them.
+        crate::tcp_admission::TcpAdmission::new(ramflux_node_core::GatewayTcpTlsLimits {
+            max_connections: 4_096,
+            max_connections_per_source: 512,
+        })?,
         context.clone(),
     ));
     let quic_server = tokio::spawn(serve_gateway_quic_endpoint(endpoint, context));

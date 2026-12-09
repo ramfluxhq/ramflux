@@ -42,6 +42,12 @@ public_listen_addr = "0.0.0.0:443"
 # per_root_share = 32768
 # storage_budget_bytes = 137438953472
 
+# TCP-TLS listener connection caps; defaults when omitted. A new connection over a cap is closed
+# before its TLS handshake. A source is one IPv4 address or one IPv6 /64.
+# [gateway.tcp_tls]
+# max_connections = 4096
+# max_connections_per_source = 128
+
 [signaling]
 turn_udp_addr = "0.0.0.0:3478"
 turn_tcp_addr = "0.0.0.0:3478"
