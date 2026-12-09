@@ -10,8 +10,6 @@ use std::{
 };
 const MAX_HEADS: usize = 512;
 const FRESH_FOR: Duration = Duration::from_secs(300);
-/// How far a sender's clock may lag behind ours before an envelope looks older than it is.
-const SENDER_CLOCK_LAG_SECS: i64 = 60;
 #[derive(Default)]
 pub(crate) struct NativeHeadFreshness {
     heads: BTreeMap<String, (String, Instant)>,
@@ -101,14 +99,12 @@ impl RamfluxClient {
         std::mem::take(&mut self.native_head_freshness.borrow_mut().newly_fresh)
     }
 
-    /// True when a completed network fetch of `root`'s head began after an envelope authored at
-    /// `created_at` (sender clock, Unix seconds) plus the tolerated sender clock lag, or after
-    /// now when that instant is still in the future. A device such a head does not name was not
-    /// an active member when the envelope was sent.
-    pub(crate) fn custody_head_observed_after(&self, root: &str, created_at: i64) -> bool {
+    /// True when a completed network fetch of `root`'s head began at or after `anchor` (Unix
+    /// seconds). An anchor still in the future counts as now: before the caller has a fixed
+    /// anchor, only a fetch from this moment on qualifies.
+    pub(crate) fn custody_head_observed_after(&self, root: &str, anchor: i64) -> bool {
         let now = crate::time::now_unix_timestamp();
-        let authored = created_at.saturating_add(SENDER_CLOCK_LAG_SECS).min(now);
-        let age = u64::try_from(now.saturating_sub(authored)).unwrap_or(0);
+        let age = u64::try_from(now.saturating_sub(anchor.min(now))).unwrap_or(0);
         let freshness = self.native_head_freshness.borrow();
         match Instant::now().checked_sub(Duration::from_secs(age)) {
             Some(since) => freshness.observed_since(root, since),
