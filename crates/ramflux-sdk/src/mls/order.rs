@@ -1134,12 +1134,25 @@ pub(crate) async fn status(
             Ok(StatusOutcome::Group { group_id, epoch, log_seq })
         }
         Some(DmOrderReply::UnknownScope) => Ok(StatusOutcome::UnknownScope),
-        Some(DmOrderReply::RateLimited { retry_after }) => Err(SdkError::Mls {
-            code: "rate_limited",
-            detail: format!("status rate limited, retry after {retry_after} s"),
-        }),
+        Some(DmOrderReply::RateLimited { retry_after }) => Err(status_rate_limited(retry_after)),
         Some(_) => Err(unexpected("status")),
     }
+}
+
+const STATUS_LIMITED_PREFIX: &str = "status rate limited, retry after ";
+
+/// The error [`status`] returns when the orderer asks to wait `retry_after` seconds.
+pub(crate) fn status_rate_limited(retry_after: u64) -> SdkError {
+    SdkError::Mls {
+        code: "rate_limited",
+        detail: format!("{STATUS_LIMITED_PREFIX}{retry_after} s"),
+    }
+}
+
+/// The wait of a [`status_rate_limited`] error.
+pub(crate) fn status_retry_after(error: &SdkError) -> Option<u64> {
+    let SdkError::Mls { code: "rate_limited", detail } = error else { return None };
+    detail.strip_prefix(STATUS_LIMITED_PREFIX)?.strip_suffix(" s")?.parse().ok()
 }
 
 /// How a reconcile ended.
@@ -1333,6 +1346,29 @@ pub(crate) async fn establish<K: MlsKv>(
         return Err(error);
     }
     finish_establish(access, mls, store, scope, &row, now).await
+}
+
+/// Finish a first commit staged by an earlier [`establish`] whose answer was never applied (the
+/// caller was dropped while the orderer answered). `None` when the scope has no staged commit.
+///
+/// # Errors
+/// As [`establish`] after its staging step.
+pub(crate) async fn resume_establish<K: MlsKv>(
+    access: &mut impl MlsFrameAccess,
+    mls: &Mls<K>,
+    store: &ConvStore<'_, K>,
+    scope: &Scope,
+    now: u64,
+) -> Result<Option<EstablishOutcome>, SdkError> {
+    let Some(existing) = store.establish_get(&scope.conversation_id)? else { return Ok(None) };
+    match mls.status(&existing.group_id) {
+        Ok(_) => finish_establish(access, mls, store, scope, &existing, now).await.map(Some),
+        Err(MlsError::NotFound(_)) => {
+            store.establish_delete(&scope.conversation_id)?;
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn stage_first_commit<K: MlsKv>(

@@ -7,6 +7,8 @@
 //! A Welcome is fanned only after `merge_own` (`EstablishOutcome::Established`). Fan-out failure
 //! does not roll the merge back. The same operation id replays `identity_change_pending`.
 
+#[path = "conversation_security_inflight.rs"]
+mod inflight;
 #[path = "conversation_security_membership.rs"]
 mod membership;
 #[path = "conversation_security_parked.rs"]
@@ -16,6 +18,8 @@ mod quiet;
 pub(crate) use quiet::on_contact_closed;
 #[path = "conversation_security_tick.rs"]
 mod tick;
+#[path = "conversation_security_welcome_wait.rs"]
+mod welcome_wait;
 pub(crate) use parked::parked_summary;
 use parked::{
     AWAITING_PRIMARY_CONSENT, WELCOME_DROPPED_KEY, emit_welcome_state, note_stranger_overflow,
@@ -1167,20 +1171,27 @@ async fn drain_welcomes(
     Ok(())
 }
 
-/// Graceful-stop flush of the durable Welcome outbox over the session that is still live.
+/// Graceful-stop flush over the session that is still live: first commits whose answer was
+/// dropped are finished (their Welcome queued), then the durable Welcome outbox is sent.
 /// It never waits for a connection: a session that is not live, or a failed submission,
-/// leaves the outbox rows for the restart recovery. The caller bounds the whole flush.
+/// leaves the markers and outbox rows for the restart recovery. The caller bounds the flush.
 ///
 /// # Errors
 /// Returns the storage or submission error; the unsent rows stay in the outbox.
 pub(crate) async fn flush_welcomes_on_stop(
     account: &mut LocalBusAccountState,
 ) -> Result<(), SdkError> {
-    if account.client.account_db()?.actor_state_key_page(WELCOME_OUTBOX, 1)?.is_empty() {
+    if account.client.account_db()?.actor_state_key_page(WELCOME_OUTBOX, 1)?.is_empty()
+        && !inflight::any(&account.client)?
+    {
         return Ok(());
     }
     let mut engine = account.live_session_client()?;
-    let result = drain_welcomes(&account.client, &mut engine).await;
+    let result = async {
+        inflight::resume(&account.client, &mut engine).await?;
+        drain_welcomes(&account.client, &mut engine).await
+    }
+    .await;
     account.apply_session_metadata(engine);
     result
 }
@@ -1409,6 +1420,7 @@ async fn establish_dm(
         let peers: Vec<&str> = scope.anchors.iter().map(String::as_str).collect();
         let runtime = crate::mls::MlsRuntime::open_for(client, &peers)?;
         let store = ConvStore::new(&kv);
+        inflight::mark(client, scope, anchor, conversation, operation, kind)?;
         order::establish(
             engine,
             runtime.mls(),
@@ -1419,6 +1431,7 @@ async fn establish_dm(
         .await
         .inspect_err(|error| tracing::debug!(%error, "MLS ordered establishment deferred"))?
     };
+    inflight::clear(client, scope)?;
     establish_result(client, scope, conversation, operation, kind, outcome)
 }
 
@@ -1532,7 +1545,17 @@ async fn ensure_dm_scope(
     }
     // A Welcome can already be installed while the orderer's scope has not been reconciled.
     let runtime = crate::mls::MlsRuntime::open_for(client, &[anchor])?;
-    match order::reconcile(engine, runtime.mls(), &ConvStore::new(&kv), &scope, now_u64()).await? {
+    if let Some(error) = welcome_wait::held(client, runtime.mls(), &scope)? {
+        return Err(error);
+    }
+    let reconciled =
+        order::reconcile(engine, runtime.mls(), &ConvStore::new(&kv), &scope, now_u64()).await;
+    if let Err(error) = &reconciled
+        && let Some(secs) = order::status_retry_after(error)
+    {
+        welcome_wait::hold(client, &scope, None, Some(secs))?;
+    }
+    match reconciled? {
         ReconcileOutcome::InSync { .. } | ReconcileOutcome::Switched { .. } => {
             remember_scope_activity(client, &scope, activity)?;
             client.rotate_revoked_contact_channel(engine, &scope).await?;
@@ -1550,9 +1573,11 @@ async fn ensure_dm_scope(
             };
             return recovery::replace_forgotten(client, engine, send).await;
         }
-        ReconcileOutcome::WaitingForWelcome { .. } | ReconcileOutcome::NotYetAvailable => {
+        ReconcileOutcome::WaitingForWelcome { group_id } => {
+            welcome_wait::hold(client, &scope, Some(&group_id), None)?;
             return Err(SdkError::NetworkingPending);
         }
+        ReconcileOutcome::NotYetAvailable => return Err(SdkError::NetworkingPending),
         ReconcileOutcome::UnknownScope => {}
     }
     let held = establish_dm(
@@ -1889,6 +1914,11 @@ pub(crate) async fn on_unlock(account: &mut LocalBusAccountState) -> Result<(), 
             && !order::is_not_yet_available(&error)
         {
             tracing::warn!(%error, "mls self group");
+        }
+        if let Err(error) = inflight::resume(&account.client, &mut engine).await
+            && !order::is_not_yet_available(&error)
+        {
+            tracing::warn!(%error, "mls first commit resume");
         }
         drain_welcomes(&account.client, &mut engine).await?;
         tick_scopes(account, &mut engine, daily).await
