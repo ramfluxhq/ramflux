@@ -189,6 +189,8 @@ fn status_of(transport: &VoiceTransport, call_id: &str) -> Result<Value, SdkErro
         "concealed": status.counters.concealed,
         "overflow": status.counters.overflow,
         "last_sent_frame_b64": last.map(encode_base64url),
+        "local_candidate_type": status.selected.map(|pair| pair.local.as_str()),
+        "remote_candidate_type": status.selected.map(|pair| pair.remote.as_str()),
     }))
 }
 

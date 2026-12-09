@@ -53,3 +53,38 @@ impl IceHealth {
         Self { link: IceLink::Other, since: std::time::Instant::now(), connected_once: false }
     }
 }
+
+/// The type of one end of the selected candidate pair (RFC 8445 §5.1.1.1). No address.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CandidateType {
+    /// A local interface address.
+    Host,
+    /// A NAT binding learned from STUN.
+    ServerReflexive,
+    /// An address learned from a connectivity check (RFC 8445 §7.2.5.3.1, §7.3.1.3).
+    PeerReflexive,
+    /// A TURN relayed address.
+    Relay,
+}
+
+impl CandidateType {
+    /// The SDP name: `host`, `srflx`, `prflx` or `relay`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Host => "host",
+            Self::ServerReflexive => "srflx",
+            Self::PeerReflexive => "prflx",
+            Self::Relay => "relay",
+        }
+    }
+}
+
+/// Candidate types of the pair ICE selected for media.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SelectedPair {
+    /// This side's candidate.
+    pub local: CandidateType,
+    /// The peer's candidate.
+    pub remote: CandidateType,
+}
