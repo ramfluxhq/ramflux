@@ -240,9 +240,20 @@ fn open_on_bus(
             return Ok(());
         }
     }
-    let Some(seq) = client.voice_calls.get(call_id).map(|call| call.row.seq) else {
+    // `commit` also runs for idle work while the call still rings. Open only once the call
+    // is answered and unheld and its transport exists, so the session binds the settled
+    // peer and call reference instead of retiring at the first binding change.
+    let Some(seq) = client
+        .voice_calls
+        .get(call_id)
+        .filter(|call| call.row.state == "active" && !call.media_held)
+        .map(|call| call.row.seq)
+    else {
         return Ok(());
     };
+    if client.voice.transport(call_id).is_err() {
+        return Ok(());
+    }
     let Some(id) = client.active_account()? else { return Ok(()) };
     let _ = client.start_owned_media(call_id, seq, PcmCarrier::Bus)?;
     if let Some(owned) = client.in_process_media.as_ref() {
