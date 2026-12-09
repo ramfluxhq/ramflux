@@ -29,9 +29,12 @@ retention = "ramflux-retention:7443"
 
 [gateway]
 public_listen_addr = "0.0.0.0:443"
-# Bytes of partly read inbound frames held at once over every connection and carrier (default
-# 32 MiB; at least 5 MiB, the largest frame). A connection whose next frame does not fit is closed.
+# Bytes of partly read public inbound frames held at once over every connection and carrier
+# (default 32 MiB), and the share one source may hold (default 5 MiB; at least 5 MiB, the largest
+# frame, and at most the total). Only received bytes are charged. A read that does not fit closes
+# its stream or connection.
 # inbound_frame_budget_bytes = 33554432
+# inbound_frame_budget_per_source_bytes = 5242880
 
 # Default when omitted: small node, same full-validity share per root.
 # [gateway.replay]

@@ -79,6 +79,7 @@ pub(crate) async fn handle_gateway_quic_connection(
                     store,
                     hub: Arc::clone(&listener.hub),
                     remote_addr: connection.remote_address(),
+                    frame_budget: Arc::clone(&listener.frame_budget),
                 };
                 #[cfg(test)]
                 context.hub.captured_stream(context.remote_addr);
@@ -119,9 +120,14 @@ pub(crate) async fn handle_gateway_quic_stream_with_connection(
     admitted_at: Instant,
 ) -> anyhow::Result<()> {
     let read_started = Instant::now();
+    let charge = context.ingress_charge();
     let bytes = tokio::time::timeout_at(
         tokio::time::Instant::from_std(admitted_at + GATEWAY_FIRST_FRAME_TIMEOUT),
-        ramflux_transport::GatewaySessionFrameSource::recv_frame(&mut recv),
+        ramflux_transport::read_ingress_quic_frame(
+            &mut recv,
+            ramflux_transport::MAX_GATEWAY_FRAME_BYTES,
+            &charge,
+        ),
     )
     .await??;
     if crate::custody::is_open(&bytes) {
@@ -184,6 +190,7 @@ pub(crate) async fn handle_gateway_session_stream(
     context: GatewayQuicContext,
     first_frame: ramflux_node_core::GatewayClientFrame,
 ) -> anyhow::Result<()> {
+    let recv = ramflux_transport::IngressFrameSource::new(recv, context.ingress_charge());
     handle_gateway_session_transport(Box::new(send), Box::new(recv), context, first_frame).await
 }
 
@@ -192,9 +199,14 @@ pub(crate) async fn handle_gateway_tcp_tls_stream(
     context: GatewayQuicContext,
     started: Instant,
 ) -> anyhow::Result<()> {
+    let charge = context.ingress_charge();
     let bytes = tokio::time::timeout_at(
         tokio::time::Instant::from_std(started + GATEWAY_FIRST_FRAME_TIMEOUT),
-        ramflux_transport::GatewaySessionFrameSource::recv_frame(&mut stream),
+        ramflux_transport::read_ingress_stream_frame(
+            &mut stream,
+            ramflux_transport::MAX_GATEWAY_FRAME_BYTES,
+            &charge,
+        ),
     )
     .await??;
     if crate::custody::is_open(&bytes) {
@@ -212,6 +224,7 @@ pub(crate) async fn handle_gateway_tcp_tls_stream(
     let first = crate::ingress::parse(&bytes, context.remote_addr.ip())?;
     if let crate::ingress::Ingress::Session(frame) = first {
         let (recv, send) = tokio::io::split(stream);
+        let recv = ramflux_transport::IngressFrameSource::new(recv, charge);
         return handle_gateway_session_transport(Box::new(send), Box::new(recv), context, *frame)
             .await;
     }
@@ -233,6 +246,7 @@ async fn serve_gateway_tcp_tls_requests(
     first: crate::ingress::Ingress,
 ) -> anyhow::Result<()> {
     let mut ingress = first;
+    let charge = context.ingress_charge();
     loop {
         let request = match ingress {
             crate::ingress::Ingress::Request(request) => request,
@@ -261,7 +275,11 @@ async fn serve_gateway_tcp_tls_requests(
             () = shutdown.cancelled() => return Ok(()),
             next = tokio::time::timeout(
                 GATEWAY_TCP_REQUEST_IDLE,
-                ramflux_transport::GatewaySessionFrameSource::recv_frame(&mut stream),
+                ramflux_transport::read_ingress_stream_frame(
+                    &mut stream,
+                    ramflux_transport::MAX_GATEWAY_FRAME_BYTES,
+                    &charge,
+                ),
             ) => next,
         };
         let Ok(Ok(bytes)) = next else {
@@ -1918,6 +1936,8 @@ pub(crate) mod tests {
                 quic: ramflux_node_core::GatewayQuicLimits::default(),
                 inbound_frame_budget_bytes:
                     ramflux_node_core::DEFAULT_GATEWAY_INBOUND_FRAME_BUDGET_BYTES,
+                inbound_frame_budget_per_source_bytes:
+                    ramflux_node_core::DEFAULT_GATEWAY_INBOUND_FRAME_BUDGET_PER_SOURCE_BYTES,
             }),
             signaling: None,
             relay: None,
@@ -1949,6 +1969,7 @@ pub(crate) mod tests {
             store,
             hub: Arc::new(crate::GatewaySessionHub::default()),
             remote_addr: "127.0.0.1:50000".parse()?,
+            frame_budget: crate::state::test_frame_budget(),
         })
     }
 }

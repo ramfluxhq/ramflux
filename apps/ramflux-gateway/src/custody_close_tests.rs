@@ -115,6 +115,8 @@ fn context() -> Result<(ramflux_test_support::TestPath, crate::GatewayQuicContex
             quic: ramflux_node_core::GatewayQuicLimits::default(),
             inbound_frame_budget_bytes:
                 ramflux_node_core::DEFAULT_GATEWAY_INBOUND_FRAME_BUDGET_BYTES,
+            inbound_frame_budget_per_source_bytes:
+                ramflux_node_core::DEFAULT_GATEWAY_INBOUND_FRAME_BUDGET_PER_SOURCE_BYTES,
         }),
         signaling: None,
         relay: None,
@@ -145,6 +147,7 @@ fn context() -> Result<(ramflux_test_support::TestPath, crate::GatewayQuicContex
         store,
         hub: Arc::new(crate::GatewaySessionHub::default()),
         remote_addr: "127.0.0.1:50000".parse()?,
+        frame_budget: crate::state::test_frame_budget(),
     })
     .map(|gateway| (root, gateway))
 }

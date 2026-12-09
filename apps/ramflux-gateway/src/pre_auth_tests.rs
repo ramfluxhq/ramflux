@@ -31,6 +31,8 @@ fn preauth_optional_runtime_policy_preserves_or_overrides_storage() -> anyhow::R
             quic: ramflux_node_core::GatewayQuicLimits::default(),
             inbound_frame_budget_bytes:
                 ramflux_node_core::DEFAULT_GATEWAY_INBOUND_FRAME_BUDGET_BYTES,
+            inbound_frame_budget_per_source_bytes:
+                ramflux_node_core::DEFAULT_GATEWAY_INBOUND_FRAME_BUDGET_PER_SOURCE_BYTES,
         }),
     ] {
         let restored = super::restore(&context.store, config.as_ref())?;
@@ -45,6 +47,8 @@ fn preauth_optional_runtime_policy_preserves_or_overrides_storage() -> anyhow::R
         tcp_tls: ramflux_node_core::GatewayTcpTlsLimits::default(),
         quic: ramflux_node_core::GatewayQuicLimits::default(),
         inbound_frame_budget_bytes: ramflux_node_core::DEFAULT_GATEWAY_INBOUND_FRAME_BUDGET_BYTES,
+        inbound_frame_budget_per_source_bytes:
+            ramflux_node_core::DEFAULT_GATEWAY_INBOUND_FRAME_BUDGET_PER_SOURCE_BYTES,
     };
     let restored = super::restore(&context.store, Some(&config))?;
     assert!(!restored.pre_auth_policy().enabled);

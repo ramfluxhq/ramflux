@@ -1,169 +1,259 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Sylvode LLC
 
-//! Process-wide byte budget for partly read inbound gateway frames. A frame body grows in steps
-//! as its bytes arrive, and every step is charged before it is allocated, so a peer must send
-//! at least half of what it holds. A step that does not fit fails the read and the caller closes
-//! the connection or stream; the charge is returned when the frame completes or its read is
-//! dropped. Only a gateway installs a budget; without one frames are read uncharged.
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+//! Byte budget for partly read frames from public gateway clients. Only body bytes that have
+//! arrived are charged, and the body grows by exactly those bytes, so the charge always equals
+//! the allocation and holding budget costs real upload. Each source key may hold at most its
+//! share. A read whose next bytes do not fit fails, and the caller closes the stream or
+//! connection; the charge is returned when the frame completes or its read is dropped. Only the
+//! public ingress read sites take a charge: mesh and client reads are never charged.
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::TransportError;
 
-/// The first step of a frame body; later steps double what is already held.
-const FIRST_STEP_BYTES: usize = 64 * 1024;
+/// Bytes read from the peer per step; each step is charged and appended exactly.
+const READ_STEP_BYTES: usize = 16 * 1024;
 
-pub(crate) struct Budget {
+/// Gateway-wide budget for partly read public inbound frames, with a per-source share.
+pub struct InboundFrameBudget {
     limit: usize,
-    held: AtomicUsize,
+    per_source: usize,
+    held: Mutex<Held>,
     on_refusal: fn(),
 }
 
-static BUDGET: OnceLock<Budget> = OnceLock::new();
-
-/// Installs this process's inbound frame budget. `on_refusal` runs once for every frame read the
-/// budget fails.
-///
-/// # Errors
-/// Returns an error when `limit` is below the largest single frame, or when a different budget
-/// is already installed.
-pub fn install_inbound_frame_budget(limit: usize, on_refusal: fn()) -> Result<(), TransportError> {
-    let largest =
-        crate::MAX_GATEWAY_FRAME_BYTES.max(ramflux_protocol::custody::MAX_CUSTODY_FRAME_BYTES);
-    if limit < largest {
-        return Err(invalid(format!(
-            "inbound frame budget {limit} is below the largest frame {largest}"
-        )));
-    }
-    let installed = BUDGET.get_or_init(|| Budget { limit, held: AtomicUsize::new(0), on_refusal });
-    if installed.limit != limit {
-        return Err(invalid("a different inbound frame budget is already installed".to_owned()));
-    }
-    Ok(())
+#[derive(Default)]
+struct Held {
+    total: usize,
+    // An entry exists only while its source holds bytes.
+    sources: HashMap<Arc<str>, usize>,
 }
 
-fn invalid(message: String) -> TransportError {
-    TransportError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, message))
+impl InboundFrameBudget {
+    /// `on_refusal` runs once for every frame read the budget fails.
+    ///
+    /// # Errors
+    /// Returns an error when the per-source share is below the largest single frame or above
+    /// the total.
+    pub fn new(
+        limit: usize,
+        per_source: usize,
+        on_refusal: fn(),
+    ) -> Result<Arc<Self>, TransportError> {
+        let largest =
+            crate::MAX_GATEWAY_FRAME_BYTES.max(ramflux_protocol::custody::MAX_CUSTODY_FRAME_BYTES);
+        if per_source < largest || per_source > limit {
+            return Err(TransportError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "inbound frame budget requires {largest} <= per-source share {per_source} <= total {limit}"
+                ),
+            )));
+        }
+        Ok(Arc::new(Self { limit, per_source, held: Mutex::default(), on_refusal }))
+    }
+
+    fn take(&self, source: &Arc<str>, bytes: usize) -> bool {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let from_source = held.sources.get(source).copied().unwrap_or(0);
+        let (Some(total), Some(next)) =
+            (held.total.checked_add(bytes), from_source.checked_add(bytes))
+        else {
+            return false;
+        };
+        if total > self.limit || next > self.per_source {
+            return false;
+        }
+        held.total = total;
+        held.sources.insert(Arc::clone(source), next);
+        true
+    }
+
+    fn give(&self, source: &Arc<str>, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        held.total = held.total.saturating_sub(bytes);
+        let remaining = match held.sources.get_mut(source) {
+            Some(from_source) => {
+                *from_source = from_source.saturating_sub(bytes);
+                *from_source
+            }
+            None => return,
+        };
+        if remaining == 0 {
+            held.sources.remove(source);
+        }
+    }
 }
 
-impl Budget {
-    #[cfg(test)]
-    fn new(limit: usize) -> Self {
-        Self { limit, held: AtomicUsize::new(0), on_refusal: || {} }
-    }
+/// The budget and source key that one public connection charges its frame reads to.
+#[derive(Clone)]
+pub struct IngressCharge {
+    budget: Arc<InboundFrameBudget>,
+    source: Arc<str>,
+}
 
-    fn take(&self, bytes: usize) -> bool {
-        self.held
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
-                held.checked_add(bytes).filter(|next| *next <= self.limit)
-            })
-            .is_ok()
-    }
-
-    fn give(&self, bytes: usize) {
-        let _ = self.held.try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
-            Some(held.saturating_sub(bytes))
-        });
+impl IngressCharge {
+    #[must_use]
+    pub fn new(budget: Arc<InboundFrameBudget>, source: &str) -> Self {
+        Self { budget, source: Arc::from(source) }
     }
 }
 
-/// The body of one inbound frame of a known length, grown and charged step by step.
-pub(crate) struct FrameBody<'a> {
+/// The body of one inbound frame of a known length, charged as its bytes arrive.
+struct FrameBody<'a> {
     body: Vec<u8>,
     len: usize,
-    charged: usize,
-    budget: Option<&'a Budget>,
-}
-
-impl FrameBody<'static> {
-    pub(crate) fn new(len: usize) -> Self {
-        Self::charged_to(len, BUDGET.get())
-    }
+    charge: &'a IngressCharge,
 }
 
 impl<'a> FrameBody<'a> {
-    fn charged_to(len: usize, budget: Option<&'a Budget>) -> Self {
-        Self { body: Vec::new(), len, charged: 0, budget }
+    fn new(len: usize, charge: &'a IngressCharge) -> Self {
+        Self { body: Vec::new(), len, charge }
     }
 
-    /// The next region to fill completely, or `None` once the body is whole.
-    ///
-    /// # Errors
-    /// Returns an error when the budget cannot hold the next step.
-    pub(crate) fn next_chunk(&mut self) -> Result<Option<&mut [u8]>, TransportError> {
-        let filled = self.body.len();
-        if filled >= self.len {
-            return Ok(None);
-        }
-        let target = self.len.min(filled.saturating_mul(2).max(FIRST_STEP_BYTES));
-        let step = target.saturating_sub(filled);
-        if let Some(budget) = self.budget {
-            if !budget.take(step) {
-                (budget.on_refusal)();
-                return Err(TransportError::Io(std::io::Error::new(
-                    std::io::ErrorKind::OutOfMemory,
-                    "gateway inbound frame budget exhausted",
-                )));
-            }
-            self.charged = self.charged.saturating_add(step);
-        }
-        self.body.resize(target, 0);
-        Ok(self.body.get_mut(filled..))
+    fn missing(&self) -> usize {
+        self.len.saturating_sub(self.body.len())
     }
 
-    /// The complete body; its charge is returned.
-    pub(crate) fn finish(mut self) -> Vec<u8> {
+    /// Charges and appends exactly `bytes`.
+    fn append(&mut self, bytes: &[u8]) -> Result<(), TransportError> {
+        if !self.charge.budget.take(&self.charge.source, bytes.len()) {
+            (self.charge.budget.on_refusal)();
+            return Err(TransportError::Io(std::io::Error::new(
+                std::io::ErrorKind::OutOfMemory,
+                "gateway inbound frame budget exhausted",
+            )));
+        }
+        self.body.reserve_exact(bytes.len());
+        self.body.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn finish(mut self) -> Vec<u8> {
         std::mem::take(&mut self.body)
     }
 }
 
 impl Drop for FrameBody<'_> {
     fn drop(&mut self) {
-        if let Some(budget) = self.budget {
-            budget.give(self.charged);
-        }
+        self.charge.budget.give(&self.charge.source, self.body.len());
     }
+}
+
+fn ended_early(len: usize) -> TransportError {
+    TransportError::Io(std::io::Error::new(
+        std::io::ErrorKind::UnexpectedEof,
+        format!("gateway frame ended before {len} bytes"),
+    ))
+}
+
+/// Reads one length-prefixed frame of at most `limit` bytes from a public QUIC stream.
+///
+/// # Errors
+/// Returns an error for an oversized or truncated frame, a stream error, or a full budget.
+pub async fn read_ingress_quic_frame(
+    recv: &mut quinn::RecvStream,
+    limit: usize,
+    charge: &IngressCharge,
+) -> Result<Vec<u8>, TransportError> {
+    let mut prefix = [0_u8; 4];
+    recv.read_exact(&mut prefix).await.map_err(|error| match error {
+        quinn::ReadExactError::ReadError(error) => crate::quic_errors::read(&error),
+        quinn::ReadExactError::FinishedEarly(_) => ended_early(prefix.len()),
+    })?;
+    let len = u32::from_be_bytes(prefix) as usize;
+    if len > limit {
+        return Err(TransportError::FrameTooLarge { len });
+    }
+    let mut body = FrameBody::new(len, charge);
+    let mut step = [0_u8; READ_STEP_BYTES];
+    while body.missing() > 0 {
+        let want = body.missing().min(READ_STEP_BYTES);
+        let buffer = step.get_mut(..want).ok_or_else(|| ended_early(len))?;
+        let count = recv
+            .read(buffer)
+            .await
+            .map_err(|error| crate::quic_errors::read(&error))?
+            .ok_or_else(|| ended_early(len))?;
+        body.append(step.get(..count).ok_or_else(|| ended_early(len))?)?;
+    }
+    Ok(body.finish())
+}
+
+/// Reads one length-prefixed frame of at most `limit` bytes from a public byte stream
+/// (TCP-TLS, or a custody stream on either carrier).
+///
+/// # Errors
+/// Returns an error for an oversized or truncated frame, an I/O error, or a full budget.
+pub async fn read_ingress_stream_frame<R: AsyncRead + Unpin + ?Sized>(
+    recv: &mut R,
+    limit: usize,
+    charge: &IngressCharge,
+) -> Result<Vec<u8>, TransportError> {
+    let mut prefix = [0_u8; 4];
+    recv.read_exact(&mut prefix).await?;
+    let len = u32::from_be_bytes(prefix) as usize;
+    if len > limit {
+        return Err(TransportError::FrameTooLarge { len });
+    }
+    let mut body = FrameBody::new(len, charge);
+    let mut step = [0_u8; READ_STEP_BYTES];
+    while body.missing() > 0 {
+        let want = body.missing().min(READ_STEP_BYTES);
+        let buffer = step.get_mut(..want).ok_or_else(|| ended_early(len))?;
+        let count = recv.read(buffer).await?;
+        if count == 0 {
+            return Err(ended_early(len));
+        }
+        body.append(step.get(..count).ok_or_else(|| ended_early(len))?)?;
+    }
+    Ok(body.finish())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const MIB: usize = 1024 * 1024;
+
     #[test]
-    fn partial_frames_are_charged_as_they_grow_and_released_when_dropped() {
-        let budget = Budget::new(3 * FIRST_STEP_BYTES);
-        let mut first = FrameBody::charged_to(1024 * 1024, Some(&budget));
+    fn only_received_bytes_are_charged_within_the_source_share() {
+        let budget = InboundFrameBudget::new(12 * MIB, 5 * MIB, || {}).expect("test: valid budget");
+        let a = IngressCharge::new(Arc::clone(&budget), "a");
+        let b = IngressCharge::new(Arc::clone(&budget), "b");
+        let mut empty = FrameBody::new(MIB, &a);
         assert_eq!(
-            first.next_chunk().expect("test: first step").map(|chunk| chunk.len()),
-            Some(FIRST_STEP_BYTES),
-            "the first step is fixed, not the declared length"
+            budget.held.lock().expect("test: lock").total,
+            0,
+            "a header alone holds nothing"
         );
+        empty.append(&[0; 10]).expect("test: ten bytes fit");
+        assert_eq!(empty.body.capacity(), 10, "the allocation equals the charge");
+        let mut big = FrameBody::new(5 * MIB, &a);
+        big.append(&vec![0; 5 * MIB - 10]).expect("test: rest of the share");
+        assert!(big.append(&[0]).is_err(), "a source past its share must fail the read");
+        let mut other = FrameBody::new(MIB, &b);
+        other.append(&[0; 64]).expect("test: another source still reads while a holds its share");
+        drop((empty, big));
         assert_eq!(
-            first.next_chunk().expect("test: second step").map(|chunk| chunk.len()),
-            Some(FIRST_STEP_BYTES),
-            "the second step doubles the held body"
-        );
-        let mut second = FrameBody::charged_to(1024 * 1024, Some(&budget));
-        assert!(second.next_chunk().expect("test: fits").is_some());
-        assert!(
-            second.next_chunk().is_err(),
-            "a step past the budget must fail the read instead of allocating"
-        );
-        drop(first);
-        assert_eq!(
-            budget.held.load(Ordering::Acquire),
-            FIRST_STEP_BYTES,
+            budget.held.lock().expect("test: lock").total,
+            64,
             "dropped frames return their charge"
         );
-        drop(second);
-        let mut small = FrameBody::charged_to(10, Some(&budget));
-        assert_eq!(small.next_chunk().expect("test: small").map(|chunk| chunk.len()), Some(10));
+        assert_eq!(other.finish().len(), 64);
+        let held = budget.held.lock().expect("test: lock");
+        assert_eq!((held.total, held.sources.len()), (0, 0), "every charge must be returned");
+        drop(held);
         assert!(
-            small.next_chunk().expect("test: whole").is_none(),
-            "a whole body has no next step"
+            InboundFrameBudget::new(32 * MIB, MIB, || {}).is_err(),
+            "share below the largest frame"
         );
-        assert_eq!(small.finish().len(), 10);
-        assert_eq!(budget.held.load(Ordering::Acquire), 0, "a finished frame returns its charge");
+        assert!(InboundFrameBudget::new(5 * MIB, 6 * MIB, || {}).is_err(), "share above the total");
     }
 }

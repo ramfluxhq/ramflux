@@ -67,6 +67,7 @@ impl Gateway {
             state: context.state,
             store: context.store,
             hub: context.hub,
+            frame_budget: context.frame_budget,
         };
         let serving = tokio::spawn(crate::serve::serve_gateway_tcp_listener(
             listener,

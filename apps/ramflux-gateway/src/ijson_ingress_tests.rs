@@ -455,6 +455,7 @@ async fn tcp_session_frames_refuse_i_json(
         state: context.state,
         store: context.store,
         hub: context.hub,
+        frame_budget: context.frame_budget,
     };
     let task = tokio::spawn(crate::serve::serve_gateway_tcp_listener(
         listener,

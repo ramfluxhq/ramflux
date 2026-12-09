@@ -92,11 +92,9 @@ async fn read_bounded_frame<R: AsyncRead + Unpin + ?Sized>(
     if len > limit {
         return Err(TransportError::FrameTooLarge { len });
     }
-    let mut body = crate::inbound_frame_budget::FrameBody::new(len);
-    while let Some(chunk) = body.next_chunk()? {
-        stream.read_exact(chunk).await?;
-    }
-    Ok(body.finish())
+    let mut body = vec![0; len];
+    stream.read_exact(&mut body).await?;
+    Ok(body)
 }
 
 /// SHA-256 of the first certificate's DER bytes for a separately provisioned public listener.

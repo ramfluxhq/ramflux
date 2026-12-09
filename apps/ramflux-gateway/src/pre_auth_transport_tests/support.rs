@@ -177,6 +177,7 @@ pub(crate) fn listener_context(
         state: c.state.clone(),
         store: c.store.clone(),
         hub: c.hub.clone(),
+        frame_budget: c.frame_budget.clone(),
     }
 }
 #[derive(Clone, Copy, Debug)]

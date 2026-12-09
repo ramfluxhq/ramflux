@@ -27,6 +27,7 @@ fn context(
             state: context.state,
             store: context.store,
             hub: context.hub,
+            frame_budget: context.frame_budget,
         },
     ))
 }

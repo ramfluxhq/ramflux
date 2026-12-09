@@ -62,13 +62,23 @@ pub struct GatewayConfig {
     /// carrier. A connection whose next frame cannot be charged is closed.
     #[serde(default = "default_inbound_frame_budget_bytes")]
     pub inbound_frame_budget_bytes: u64,
+    /// The part of the inbound frame budget one source (IPv4 address or IPv6 /64) may hold.
+    #[serde(default = "default_inbound_frame_budget_per_source_bytes")]
+    pub inbound_frame_budget_per_source_bytes: u64,
 }
 
 /// Default inbound frame budget: 32 MiB, sized for a node with about 1 GiB of memory.
 pub const DEFAULT_GATEWAY_INBOUND_FRAME_BUDGET_BYTES: u64 = 32 * 1024 * 1024;
+/// Default per-source share: 5 MiB, the largest single frame (at least 7 sources fill the
+/// default budget).
+pub const DEFAULT_GATEWAY_INBOUND_FRAME_BUDGET_PER_SOURCE_BYTES: u64 = 5 * 1024 * 1024;
 
 const fn default_inbound_frame_budget_bytes() -> u64 {
     DEFAULT_GATEWAY_INBOUND_FRAME_BUDGET_BYTES
+}
+
+const fn default_inbound_frame_budget_per_source_bytes() -> u64 {
+    DEFAULT_GATEWAY_INBOUND_FRAME_BUDGET_PER_SOURCE_BYTES
 }
 
 /// Connection caps of the public gateway TCP-TLS listener. A connection over either cap is closed

@@ -31,6 +31,7 @@ pub(crate) struct GatewayListenerContext {
     pub(crate) state: Arc<Mutex<ramflux_node_core::GatewayState>>,
     pub(crate) store: Arc<ramflux_node_core::GatewayRedbStore>,
     pub(crate) hub: Arc<GatewaySessionHub>,
+    pub(crate) frame_budget: Arc<ramflux_transport::InboundFrameBudget>,
 }
 
 pub(crate) fn serve_gateway_quic(
@@ -60,12 +61,18 @@ pub(crate) fn serve_gateway_quic(
     let quic_admission = crate::connection_admission::ConnectionAdmission::quic(
         gateway.map(|gateway| gateway.quic).unwrap_or_default(),
     )?;
-    let frame_budget = gateway
-        .map_or(ramflux_node_core::DEFAULT_GATEWAY_INBOUND_FRAME_BUDGET_BYTES, |gateway| {
-            gateway.inbound_frame_budget_bytes
-        });
-    ramflux_transport::install_inbound_frame_budget(
-        usize::try_from(frame_budget)?,
+    let (budget, per_source) = gateway.map_or(
+        (
+            ramflux_node_core::DEFAULT_GATEWAY_INBOUND_FRAME_BUDGET_BYTES,
+            ramflux_node_core::DEFAULT_GATEWAY_INBOUND_FRAME_BUDGET_PER_SOURCE_BYTES,
+        ),
+        |gateway| {
+            (gateway.inbound_frame_budget_bytes, gateway.inbound_frame_budget_per_source_bytes)
+        },
+    );
+    let frame_budget = ramflux_transport::InboundFrameBudget::new(
+        usize::try_from(budget)?,
+        usize::try_from(per_source)?,
         crate::ingress_log::record_frame_budget_refusal,
     )?;
     let gateway_id = gateway_instance_id_from_env();
@@ -81,6 +88,7 @@ pub(crate) fn serve_gateway_quic(
         state,
         store,
         hub: Arc::new(GatewaySessionHub::default()),
+        frame_budget,
     };
     crate::retention::start(context.clone())?;
     if let Some(forward_listen_addr) = gateway_forward_listen_addr(config, &context.peers) {
@@ -94,6 +102,10 @@ pub(crate) fn serve_gateway_quic(
         Ok("compio") => {
             #[cfg(all(target_os = "linux", feature = "compio-gateway"))]
             {
+                // Test-only runtime: refusing would break its existing itest setup.
+                tracing::warn!(
+                    "compio gateway QUIC runtime does not enforce [gateway.quic] caps, Retry or the inbound frame budget"
+                );
                 crate::compio_gateway::serve_gateway_compio_quic(
                     addr,
                     tls.clone(),
@@ -290,6 +302,7 @@ pub(crate) async fn serve_gateway_quic_endpoint(
             Ok(permit) => permit,
             // Retry is stateless and a spoofed source never returns its token.
             Err(crate::connection_admission::Refusal::Unvalidated) => {
+                crate::ingress_log::record(crate::ingress_log::Event::QuicRetry);
                 if let Err(error) = incoming.retry() {
                     error.into_incoming().refuse();
                 }
@@ -456,6 +469,7 @@ pub(crate) async fn serve_gateway_tcp_listener(
                 store: context.store,
                 hub: context.hub,
                 remote_addr,
+                frame_budget: context.frame_budget,
             };
             let stream = ramflux_transport::GatewayTcpTlsStream::Server(tls_stream);
             if (Box::pin(crate::session::handle_gateway_tcp_tls_stream(stream, context, started)))
