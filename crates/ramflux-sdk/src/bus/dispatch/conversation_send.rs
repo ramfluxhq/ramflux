@@ -142,16 +142,8 @@ pub(in crate::bus) async fn send_account(
     refuse_deleted(&account.client, &message_id)?;
     clock.mark("checks");
     if super::conversation_flight::accepts(account, !intent.prepares.is_empty()) {
-        // The send receipt and the queued row are one transaction: one commit per accept.
         let queued = (request, operation, message_id.as_str(), intent.conversation_id.as_str());
-        let (response, row) = super::conversation_flight::accept(account, queued, || {
-            reserve_intent(&account.client, operation, &request.body)?;
-            if let Some(response) = send_reconcile::replay(&account.client, operation)? {
-                return Ok(Some(response));
-            }
-            super::conversation_flight::in_flight(account, operation)
-        })?;
-        account.send_flight.queued.extend(row);
+        let response = accept_send(account, queued)?;
         clock.mark("accept");
         clock.log("send_accept");
         return Ok(local_bus_ok(response));
@@ -214,13 +206,45 @@ pub(in crate::bus) async fn send_account(
     account.client.conversation_send = None;
     let (deliveries, flight) = sent?;
     clock.mark("seal_and_hand_off");
-    // The send's completion and its staged outbox row are one transaction.
+    let result = finish_and_stage(account, &intent, &sending, &deliveries, flight)?;
+    clock.mark("finish_and_stage");
+    clock.log("send_seal");
+    Ok(result)
+}
+
+/// Accepts a send for the account runtime's seal: the send receipt and the queued row are one
+/// transaction, so one commit per accept. A replayed operation returns its stored response.
+fn accept_send(
+    account: &mut LocalBusAccountState,
+    queued: (&LocalBusFrame, &str, &str, &str),
+) -> Result<Value, SdkError> {
+    let (request, operation, _, _) = queued;
+    let (response, row) = super::conversation_flight::accept(account, queued, || {
+        reserve_intent(&account.client, operation, &request.body)?;
+        if let Some(response) = send_reconcile::replay(&account.client, operation)? {
+            return Ok(Some(response));
+        }
+        super::conversation_flight::in_flight(account, operation)
+    })?;
+    account.send_flight.queued.extend(row);
+    Ok(response)
+}
+
+/// Completes a sealed send and stores its outbox row in one transaction, then stages the row
+/// for the account runtime.
+fn finish_and_stage(
+    account: &mut LocalBusAccountState,
+    intent: &Intent,
+    sending: &Sending<'_>,
+    deliveries: &[Value],
+    flight: Option<super::conversation_flight::Outbox>,
+) -> Result<LocalBusDispatchResult, SdkError> {
     let client = &account.client;
     let (result, staged) = client.account_db()?.write_transaction(|| {
-        let result = finish_delivery(client, &intent, &sending, &deliveries)?;
+        let result = finish_delivery(client, intent, sending, deliveries)?;
         let staged = match flight {
             Some(mut outbox) => {
-                operation.clone_into(&mut outbox.operation);
+                sending.operation.clone_into(&mut outbox.operation);
                 outbox.response = result.response_body.clone();
                 super::conversation_flight::stage(client, &mut outbox)?;
                 Some(outbox)
@@ -230,8 +254,6 @@ pub(in crate::bus) async fn send_account(
         Ok::<_, SdkError>((result, staged))
     })?;
     account.send_flight.staged.extend(staged);
-    clock.mark("finish_and_stage");
-    clock.log("send_seal");
     Ok(result)
 }
 

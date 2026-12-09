@@ -232,8 +232,9 @@ impl AccountRuntime {
         flights.running = Some((operation, tokio::spawn(flight::submit(outbox, engines))));
     }
 
-    /// The writer step of one finished flight, then the next flight.
-    pub(super) fn land_send_flight(&mut self, landed: Option<Landed>) {
+    /// The writer step of one finished flight, then the next flight, then the journal of the
+    /// rows the landing wrote.
+    pub(super) async fn land_send_flight(&mut self, landed: Option<Landed>) {
         if let Some(landed) = landed {
             match self.state.accounts.get_mut(&self.id) {
                 Some(account) => {
@@ -247,5 +248,6 @@ impl AccountRuntime {
             }
         }
         self.start_send_flight();
+        self.journal_background_rows().await;
     }
 }
