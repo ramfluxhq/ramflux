@@ -855,6 +855,7 @@ async fn hand_to_flight(
         rows: deliveries.clone(),
         copies,
         siblings: own,
+        first_submit_at: None,
     };
     Ok((deliveries, Some(outbox)))
 }

@@ -35,6 +35,8 @@ const LANDING_MARGIN: u64 = 30;
 const RESUME_PAGE: u32 = 64;
 /// `error_code` of a send whose receipt expired before it was submitted.
 const EXPIRED: &str = "expired";
+/// `error_code` of a send whose outcome could not be recorded after its last allowed landing.
+const LANDING_FAILED: &str = "landing_failed";
 /// `error_code` of a send whose stored row no longer decodes.
 const UNREADABLE: &str = "stored_send_unreadable";
 /// Event published when the outcome of a send that returned `submitting` is known.
@@ -58,6 +60,9 @@ pub(crate) struct Outbox {
     pub(crate) copies: Vec<PeerCopy>,
     /// Copies for the sender's other devices, submitted only after every peer copy was.
     pub(crate) siblings: Vec<OwnCopy>,
+    /// Wall clock of the first flight start, in seconds. The expiry is extended once, from it.
+    #[serde(default)]
+    pub(crate) first_submit_at: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -442,9 +447,11 @@ pub(crate) async fn seal_queued(
 /// Completes an outbox row whose receipt has expired before its flight starts. Returns
 /// whether the row may still be submitted.
 ///
-/// A flight that starts before the expiry lands with its real outcome: when the expiry falls
-/// within the flight's span, the row and its send receipt are kept until the flight can land,
-/// so the expiry never completes a send whose copies are being submitted.
+/// A flight that starts before the expiry lands with its real outcome: at the first flight
+/// start, when the expiry falls within the flight's span, the row and its send receipt are kept
+/// until the flight can land, so the expiry never completes a send whose copies are being
+/// submitted. That grace is given once per row: later flights of the row (a landing that could
+/// not be recorded) keep the expiry, so a send that never lands still ends.
 ///
 /// # Errors
 /// Storage errors pass through.
@@ -457,6 +464,10 @@ pub(crate) fn submittable(client: &RamfluxClient, outbox: &mut Outbox) -> Result
     if !db.actor_state_exists(&key(&outbox.operation))? {
         return Ok(false);
     }
+    if outbox.first_submit_at.is_some() {
+        return Ok(true);
+    }
+    outbox.first_submit_at = Some(now);
     let landing = now.saturating_add(flight_span(outbox));
     if landing > outbox.expires_at {
         let previous = std::mem::replace(&mut outbox.expires_at, landing);
@@ -472,10 +483,20 @@ pub(crate) fn submittable(client: &RamfluxClient, outbox: &mut Outbox) -> Result
         });
         if let Err(error) = kept {
             outbox.expires_at = previous;
+            outbox.first_submit_at = None;
             return Err(error);
         }
     }
     Ok(true)
+}
+
+/// Completes the send of `outbox`, whose outcome could not be recorded on its last allowed
+/// landing, as `failed` with [`LANDING_FAILED`], publishes its event and removes its row.
+///
+/// # Errors
+/// Storage errors pass through; the row then stays.
+pub(crate) fn fail_landing(client: &RamfluxClient, outbox: &Outbox) -> Result<(), SdkError> {
+    settle(client, &key(&outbox.operation), LANDING_FAILED)
 }
 
 /// Seconds one flight of `outbox` may take until it lands: its peer copies at once, then each

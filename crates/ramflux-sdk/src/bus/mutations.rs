@@ -208,7 +208,13 @@ fn accept_send(
         Accepted::Erased => return Err(SdkError::ObjectErased),
         Accepted::Queued { response, row, events } => (response, row, events),
     };
-    super::events::hand_off_committed(&account.client, account_id, &journal, events)?;
+    // The accept is committed: its queued row is picked up below whatever the handoff gives.
+    // The events stay durable in the journal for the next subscriber read.
+    if let Err(error) =
+        super::events::hand_off_committed(&account.client, account_id, &journal, events)
+    {
+        tracing::warn!(%error, "accepted send events not handed over");
+    }
     clock.mark("handoff");
     clock.log("send_accept");
     note_command_scope(state, account_id, command);

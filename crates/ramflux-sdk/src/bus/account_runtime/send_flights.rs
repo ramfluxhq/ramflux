@@ -33,6 +33,11 @@ type Reply = oneshot::Sender<Result<ActorResponse, SdkError>>;
 const SESSION_RETRY: Duration = Duration::from_millis(500);
 /// Wait before a flight whose outcome could not be recorded is adopted and submitted again.
 const LAND_RETRY: Duration = Duration::from_secs(5);
+/// Landings a send may fail to record before it is completed `failed` (`landing_failed`). A
+/// transient writer error (busy, briefly full disk) clears within the two retries this allows,
+/// about 10 s; a fault that survives them is treated as permanent, and the same envelope is
+/// submitted at most this many times (receivers drop repeats by envelope id).
+const LAND_ATTEMPTS: u32 = 3;
 /// Least spacing of the receipt expiry passes that accepts leave for after their reply.
 const SWEEP_SPACING: Duration = Duration::from_secs(1);
 /// First wait before a queued send whose seal waits for the network is tried again.
@@ -53,6 +58,9 @@ struct Lane {
     outbox: VecDeque<Outbox>,
     /// The operation whose flight of this conversation is running.
     flying: Option<String>,
+    /// Set when the head send's landing or start could not be recorded: this lane's next
+    /// flight waits until then, other lanes do not.
+    held_until: Option<Instant>,
 }
 
 impl Lane {
@@ -68,6 +76,13 @@ impl Lane {
             .chain(self.flying.as_deref())
     }
 
+    /// True when the head sealed send may start a flight at `now`.
+    fn flight_due(&self, now: Instant) -> bool {
+        self.flying.is_none()
+            && !self.outbox.is_empty()
+            && self.held_until.is_none_or(|until| until <= now)
+    }
+
     /// When the head send's seal is due; `now` when it has no retry wait.
     fn seal_at(&self, now: Instant) -> Option<Instant> {
         self.intents.front()?;
@@ -81,7 +96,10 @@ pub(super) struct Flights {
     running: VecDeque<(String, String, JoinHandle<Landed>)>,
     /// Operations queued or running in this process.
     held: BTreeSet<String>,
+    /// Account-wide wait before any flight starts: no account or no live session.
     retry_at: Option<Instant>,
+    /// Landings of an operation that could not be recorded, see [`LAND_ATTEMPTS`].
+    land_failures: BTreeMap<String, u32>,
     resumed: bool,
     /// Operations of accepted sends whose seal is owed.
     intent_ops: BTreeSet<String>,
@@ -105,6 +123,7 @@ impl Default for Flights {
             running: VecDeque::new(),
             held: BTreeSet::new(),
             retry_at: None,
+            land_failures: BTreeMap::new(),
             resumed: false,
             intent_ops: BTreeSet::new(),
             intents_resumed: false,
@@ -139,7 +158,7 @@ impl Flights {
     /// The next finished flight; `None` when a waiting flight's retry is due or a flight task
     /// stopped without an outcome.
     pub(super) async fn next(&mut self) -> Option<Landed> {
-        let retry = self.startable().then(|| self.retry_at.unwrap_or_else(Instant::now));
+        let retry = self.due();
         if self.running.is_empty() {
             tokio::time::sleep_until(retry.unwrap_or_else(Instant::now)).await;
             return None;
@@ -151,6 +170,22 @@ impl Flights {
             },
             None => self.landed().await,
         }
+    }
+
+    /// When the next waiting flight may start: the earliest lane hold, not before the
+    /// account-wide wait. `None` when no flight waits.
+    fn due(&self) -> Option<Instant> {
+        if !self.startable() {
+            return None;
+        }
+        let now = Instant::now();
+        let lane = self
+            .lanes
+            .values()
+            .filter(|lane| lane.flying.is_none() && !lane.outbox.is_empty())
+            .map(|lane| lane.held_until.unwrap_or(now))
+            .min()?;
+        Some(self.retry_at.map_or(lane, |at| at.max(lane)))
     }
 
     async fn landed(&mut self) -> Option<Landed> {
@@ -180,15 +215,25 @@ impl Flights {
     /// A landed send is complete: it leaves its lane's bookkeeping.
     fn finish(&mut self, outbox: &Outbox) {
         self.held.remove(&outbox.operation);
+        self.land_failures.remove(&outbox.operation);
         self.tidy(&outbox.conversation_id);
+    }
+
+    /// Counts a landing that could not be recorded; true when the send has used its
+    /// [`LAND_ATTEMPTS`].
+    fn landing_failed(&mut self, operation: &str) -> bool {
+        let failures = self.land_failures.entry(operation.to_owned()).or_default();
+        *failures = failures.saturating_add(1);
+        *failures >= LAND_ATTEMPTS
     }
 
     /// A send whose outcome could not be recorded goes back to the head of its lane with its
     /// number, so later sends of its conversation still wait for it, and is submitted again with
-    /// the same bytes after [`LAND_RETRY`].
+    /// the same bytes after [`LAND_RETRY`]. Only its own lane waits.
     fn unland(&mut self, outbox: Outbox) {
-        self.retry_at = Some(Instant::now() + LAND_RETRY);
-        self.lanes.entry(outbox.conversation_id.clone()).or_default().outbox.push_front(outbox);
+        let lane = self.lanes.entry(outbox.conversation_id.clone()).or_default();
+        lane.held_until = Some(Instant::now() + LAND_RETRY);
+        lane.outbox.push_front(outbox);
     }
 
     fn number(&mut self, operation: &str) {
@@ -507,10 +552,11 @@ impl AccountRuntime {
             if flights.retry_at.is_some_and(|at| Instant::now() < at) {
                 return;
             }
+            let now = Instant::now();
             let Some(conversation) = flights
                 .lanes
                 .iter()
-                .filter(|(_, lane)| lane.flying.is_none())
+                .filter(|(_, lane)| lane.flight_due(now))
                 .filter_map(|(conversation, lane)| {
                     lane.outbox.front().map(|row| (row.sealed_at, conversation.clone()))
                 })
@@ -529,14 +575,15 @@ impl AccountRuntime {
                 Ok(true) => {}
                 Ok(false) => {
                     flights.held.remove(&outbox.operation);
+                    flights.land_failures.remove(&outbox.operation);
                     flights.tidy(&conversation);
                     continue;
                 }
                 Err(error) => {
                     tracing::debug!(%error, "conversation send flight deferred");
                     lane.outbox.push_front(outbox);
-                    flights.retry_at = Some(Instant::now() + LAND_RETRY);
-                    return;
+                    lane.held_until = Some(Instant::now() + LAND_RETRY);
+                    continue;
                 }
             }
             let wanted = outbox.copies.len().saturating_add(outbox.siblings.len());
@@ -550,6 +597,7 @@ impl AccountRuntime {
                 engines.push(engine);
             }
             flights.retry_at = None;
+            lane.held_until = None;
             let operation = outbox.operation.clone();
             lane.flying = Some(operation.clone());
             let task = tokio::spawn(flight::submit(outbox, engines));
@@ -564,6 +612,16 @@ impl AccountRuntime {
             if let Some(account) = self.state.accounts.get_mut(&self.id) {
                 match flight::land(account, &outbox, peers, engines) {
                     Ok(()) => self.send_flights.finish(&outbox),
+                    Err(error) if self.send_flights.landing_failed(&outbox.operation) => {
+                        tracing::warn!(%error, "conversation send outcome unrecorded; failed");
+                        match flight::fail_landing(&account.client, &outbox) {
+                            Ok(()) => self.send_flights.finish(&outbox),
+                            Err(error) => {
+                                tracing::warn!(%error, "conversation send failure deferred");
+                                self.send_flights.unland(outbox);
+                            }
+                        }
+                    }
                     Err(error) => {
                         tracing::warn!(%error, "conversation send outcome deferred");
                         self.send_flights.unland(outbox);
