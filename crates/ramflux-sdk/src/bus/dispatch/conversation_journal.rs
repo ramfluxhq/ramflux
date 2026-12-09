@@ -42,7 +42,12 @@ pub(crate) fn prune(client: &RamfluxClient, now: i64) -> Result<(), SdkError> {
 }
 pub(crate) fn capacity(client: &RamfluxClient, prefix: &str) -> Result<(), SdkError> {
     let db = client.account_db()?;
-    let count = db.actor_state_usage(prefix)?.0;
+    let mut count = db.actor_state_usage(prefix)?.0;
+    if count >= u64::from(LIMIT) {
+        // An accept that leaves the expiry pass for later counts expired rows: they go first.
+        prune(client, now_unix_timestamp())?;
+        count = db.actor_state_usage(prefix)?.0;
+    }
     if count < u64::from(LIMIT) {
         return Ok(());
     }

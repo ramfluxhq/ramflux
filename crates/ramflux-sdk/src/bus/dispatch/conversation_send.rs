@@ -121,11 +121,20 @@ fn held_delivery(message_id: &str, conversation_id: &str, reason: &str) -> Local
     }))
 }
 
-pub(in crate::bus) async fn send_account(
-    request: &LocalBusFrame,
-    account: &mut LocalBusAccountState,
-) -> Result<LocalBusDispatchResult, SdkError> {
-    let mut clock = Clock::start();
+/// A send checked as the send path checks it before anything is written.
+struct Checked<'a> {
+    intent: Intent,
+    operation: &'a str,
+    message_id: String,
+    thread: Value,
+    principal: String,
+    sender: String,
+}
+
+fn check<'a>(
+    request: &'a LocalBusFrame,
+    account: &LocalBusAccountState,
+) -> Result<Checked<'a>, SdkError> {
     let intent: Intent = serde_json::from_value(request.body.clone())?;
     admit_prepares(&intent)?;
     let account_id = request_account_id(request)?;
@@ -140,14 +149,67 @@ pub(in crate::bus) async fn send_account(
     let principal = account.client.direct_local_principal()?;
     let sender = account.client.owned_device_identity()?.device_id().to_owned();
     refuse_deleted(&account.client, &message_id)?;
+    Ok(Checked { intent, operation, message_id, thread, principal, sender })
+}
+
+/// A send that the account runtime seals later, checked and ready for its accept.
+pub(in crate::bus) struct Acceptable<'a>(Checked<'a>);
+
+/// The send `request` when the account runtime seals it later: it passes the send path's checks,
+/// has no prepared attachments and is not the runtime's own seal. `None` otherwise, including
+/// a refused check: the ordinary path then refuses it as before.
+pub(in crate::bus) fn acceptable<'a>(
+    request: &'a LocalBusFrame,
+    account: &LocalBusAccountState,
+) -> Option<Acceptable<'a>> {
+    let checked = check(request, account).ok()?;
+    super::conversation_flight::accepts(account, !checked.intent.prepares.is_empty())
+        .then_some(Acceptable(checked))
+}
+
+/// The writes of one accept: the send receipt and the queued row, in the caller's writer
+/// transaction. A replayed operation returns its stored response and no row. The caller hands
+/// the row to the account runtime ([`super::conversation_flight::Slot::queued`]) after its commit.
+/// `sweep` places the receipt expiry pass.
+///
+/// # Errors
+/// Storage errors, a changed intent under the same operation and an oversized body.
+pub(in crate::bus) fn accept_writes(
+    account: &LocalBusAccountState,
+    request: &LocalBusFrame,
+    send: &Acceptable<'_>,
+    sweep: Sweep,
+) -> Result<(Value, Option<super::conversation_flight::Queued>), SdkError> {
+    let checked = &send.0;
+    let operation = checked.operation;
+    let queued =
+        (request, operation, checked.message_id.as_str(), checked.intent.conversation_id.as_str());
+    super::conversation_flight::accept(account, queued, || {
+        reserve_receipt(&account.client, operation, &request.body, sweep)?;
+        if let Some(response) = send_reconcile::replay(&account.client, operation)? {
+            return Ok(Some(response));
+        }
+        super::conversation_flight::in_flight(account, operation)
+    })
+}
+
+pub(in crate::bus) async fn send_account(
+    request: &LocalBusFrame,
+    account: &mut LocalBusAccountState,
+) -> Result<LocalBusDispatchResult, SdkError> {
+    let mut clock = Clock::start();
+    let checked = check(request, account)?;
+    let account_id = request_account_id(request)?;
     clock.mark("checks");
-    if super::conversation_flight::accepts(account, !intent.prepares.is_empty()) {
-        let queued = (request, operation, message_id.as_str(), intent.conversation_id.as_str());
-        let response = accept_send(account, queued)?;
+    if super::conversation_flight::accepts(account, !checked.intent.prepares.is_empty()) {
+        let send = Acceptable(checked);
+        let (response, row) = accept_writes(account, request, &send, Sweep::Now)?;
+        account.send_flight.queued.extend(row);
         clock.mark("accept");
         clock.log("send_accept");
         return Ok(local_bus_ok(response));
     }
+    let Checked { intent, operation, message_id, thread, principal, sender } = checked;
     // A queued send's seal reuses the receipt its accept wrote and checked: an expired receipt
     // is never pruned and written again for it here.
     if !account.send_flight.sealing {
@@ -214,24 +276,6 @@ pub(in crate::bus) async fn send_account(
     clock.mark("finish_and_stage");
     clock.log("send_seal");
     Ok(result)
-}
-
-/// Accepts a send for the account runtime's seal: the send receipt and the queued row are one
-/// transaction, so one commit per accept. A replayed operation returns its stored response.
-fn accept_send(
-    account: &mut LocalBusAccountState,
-    queued: (&LocalBusFrame, &str, &str, &str),
-) -> Result<Value, SdkError> {
-    let (request, operation, _, _) = queued;
-    let (response, row) = super::conversation_flight::accept(account, queued, || {
-        reserve_intent(&account.client, operation, &request.body)?;
-        if let Some(response) = send_reconcile::replay(&account.client, operation)? {
-            return Ok(Some(response));
-        }
-        super::conversation_flight::in_flight(account, operation)
-    })?;
-    account.send_flight.queued.extend(row);
-    Ok(response)
 }
 
 /// Completes a sealed send and stores its outbox row in one transaction, then stages the row
@@ -314,24 +358,24 @@ fn micros(elapsed: std::time::Duration) -> u64 {
 }
 
 /// Debug timing of the parts of one send, in microseconds.
-struct Clock {
+pub(in crate::bus) struct Clock {
     last: std::time::Instant,
     parts: String,
 }
 
 impl Clock {
-    fn start() -> Self {
+    pub(in crate::bus) fn start() -> Self {
         Self { last: std::time::Instant::now(), parts: String::new() }
     }
 
-    fn mark(&mut self, part: &str) {
+    pub(in crate::bus) fn mark(&mut self, part: &str) {
         let now = std::time::Instant::now();
         let elapsed = micros(now.saturating_duration_since(self.last));
         let _ = std::fmt::Write::write_fmt(&mut self.parts, format_args!(" {part}_us={elapsed}"));
         self.last = now;
     }
 
-    fn log(&self, step: &str) {
+    pub(in crate::bus) fn log(&self, step: &str) {
         tracing::debug!(step, parts = %self.parts.trim_start(), "conversation send part");
     }
 }
@@ -1190,6 +1234,26 @@ pub(in crate::bus) fn reserve_intent(
     operation: &str,
     body: &Value,
 ) -> Result<(), SdkError> {
+    reserve_receipt(client, operation, body, Sweep::Now)
+}
+
+/// When the expiry pass over the send and operation receipts runs for a reserving send.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::bus) enum Sweep {
+    /// Before the receipt is read, in its transaction.
+    Now,
+    /// After the reply, by the account runtime ([`super::conversation_flight::Slot::sweep_due`]).
+    /// The receipt check treats an expired receipt as absent, and a full namespace runs the
+    /// pass first, so the outcome is the one the pass would give.
+    AfterReply,
+}
+
+fn reserve_receipt(
+    client: &RamfluxClient,
+    operation: &str,
+    body: &Value,
+    sweep: Sweep,
+) -> Result<(), SdkError> {
     let key = send_journal::key(operation);
     let canonical = zeroize::Zeroizing::new(ramflux_protocol::canonical_json_bytes(body)?);
     let fingerprint =
@@ -1197,8 +1261,11 @@ pub(in crate::bus) fn reserve_intent(
     let db = client.account_db()?;
     let now = now_unix_timestamp();
     db.write_transaction(|| {
-        super::conversation_journal::prune(client, now)?;
-        if let Some(old) = db.load_actor_state::<send_journal::SendRecord>(&key)? {
+        if sweep == Sweep::Now {
+            super::conversation_journal::prune(client, now)?;
+        }
+        let old = db.load_actor_state::<send_journal::SendRecord>(&key)?;
+        if let Some(old) = old.filter(|old| sweep == Sweep::Now || old.expires_at > now) {
             check_intent_fingerprint(&old.fingerprint, &fingerprint, body)?;
             return Ok(());
         }

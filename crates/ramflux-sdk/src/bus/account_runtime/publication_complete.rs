@@ -126,17 +126,15 @@ impl AccountRuntime {
                 let expiry = self
                     .networking_expiry_pending
                     .map(|sequence| (sequence, self.networking_expiry_request()));
-                let done = super::super::events::publish_through(
+                // The last page acknowledges the decision and runs retention in its commit.
+                return super::super::events::publish_through(
                     &account.client,
                     &self.id,
                     &pending.request,
                     expiry.as_ref().map(|(sequence, frame)| (*sequence, frame)),
                     &self.events,
                     through,
-                )?;
-                if !done {
-                    return Ok(false);
-                }
+                );
             }
             // A preceding drain may have journaled this command's entire prefix.
             // Sticky decision acknowledgement still belongs to this request.

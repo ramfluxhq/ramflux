@@ -70,12 +70,33 @@ async fn send_text(bus: &mut LocalBusClient, send: ConversationSend) -> Result<(
             value = read;
         }
     }
+    if output::submitting(&value) {
+        // The daemon keeps sending after this deadline. The same operation id reads its outcome
+        // (a replay never sends again); a new one would send the message a second time.
+        return Err(still_submitting(value, &send.operation_id));
+    }
     print_json(&value)?;
     // Accepted Add waits retain pending JSON; refused and failed deliveries fail the process.
     if let Some(reason) = output::send_failure(&value) {
         return Err(RfError::Message(reason));
     }
     Ok(())
+}
+
+/// Prints a send still submitting at the CLI deadline with its operation id, and the refusal
+/// that tells the caller to rerun with that id.
+fn still_submitting(mut value: Value, operation_id: &str) -> RfError {
+    if let Some(object) = value.as_object_mut() {
+        object.insert("operation_id".to_owned(), json!(operation_id));
+    }
+    if let Err(error) = print_json(&value) {
+        return error;
+    }
+    RfError::Message(format!(
+        "send still submitting after {}s and continues in the daemon; rerun with \
+         --operation-id {operation_id} to read its outcome (a new operation id sends it again)",
+        SEND_DEADLINE.as_secs()
+    ))
 }
 
 async fn edit_text(bus: &mut LocalBusClient, edit: ConversationEdit) -> Result<(), RfError> {
