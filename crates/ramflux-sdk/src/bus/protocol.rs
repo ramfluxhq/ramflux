@@ -906,14 +906,18 @@ const fn default_mcp_manifest_version() -> u32 {
     1
 }
 
-/// Process-fixed owner of call media keys. Chosen before the first account opens.
+/// Process-fixed media mode. Chosen before the first account opens.
 /// Cloning a config copies the mode; nothing in the process can switch it later.
+/// Call media keys never leave this process in either mode.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MediaOwnership {
-    /// Desktop and the rf daemon. `call.media.session` may export once.
+    /// Default socket daemon: voice PCM on `call.transport.*`, no owned session,
+    /// `call.media.*` refused and no video frames.
     External,
-    /// Trusted in-process build. Generic export is refused; keys move once
-    /// through the private typed handoff.
+    /// Owned media session per call: the gate, `call.media.*` and the video handle.
+    /// The C ABI host opens it and moves PCM through the audio bridge; a socket daemon
+    /// (`rf daemon start --in-process-media`) opens it with the call's transport and keeps
+    /// PCM on `call.transport.*`.
     InProcess,
 }
 
@@ -970,8 +974,8 @@ impl LocalBusConfig {
         }
     }
 
-    /// In-process media ownership for a trusted build that keeps the engine in this process.
-    /// Every account opened from this config refuses generic `call.media.session` export.
+    /// In-process media ownership: every account opened from this config owns its call
+    /// media session, so `call.media.*` and the encoded video frame path are available.
     #[must_use]
     pub fn in_process(socket_path: impl Into<PathBuf>, data_root: impl Into<PathBuf>) -> Self {
         let mut config = Self::new(socket_path, data_root);

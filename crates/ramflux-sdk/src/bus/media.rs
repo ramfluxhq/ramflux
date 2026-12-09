@@ -8,7 +8,7 @@ pub(crate) mod video;
 use super::actor::{AccountActor, PrivateCommand};
 use crate::SdkError;
 use crate::client::call::InProcessMediaStatus;
-use crate::client::call::media_owner::NativeVideoHandle;
+use crate::client::call::media_owner::{NativeVideoHandle, PcmCarrier};
 use ramflux_media::video::access_unit::AccessUnit;
 use ramflux_webrtc::video::{EncoderStatus, FrameRefusal, VideoFrame};
 use std::collections::BTreeMap;
@@ -32,9 +32,15 @@ pub(crate) enum MediaResult {
 pub struct InProcessMediaControl {
     actors: Arc<Mutex<BTreeMap<String, AccountActor>>>,
     video: Arc<Mutex<BTreeMap<String, (String, NativeVideoHandle)>>>,
+    carrier: PcmCarrier,
 }
 
 impl InProcessMediaControl {
+    /// The socket daemon has no host audio callbacks: PCM stays on `call.transport.*`.
+    pub(crate) fn carry_pcm_on_bus(&mut self) {
+        self.carrier = PcmCarrier::Bus;
+    }
+
     pub(super) fn register(&self, account: &str, actor: AccountActor) {
         self.actors
             .lock()
@@ -173,11 +179,13 @@ pub(super) fn apply(
     match command {
         MediaCommand::Open { call_id, expected_seq } => {
             let id = client.active_account()?;
-            let status = client.start_in_process_media(&call_id, expected_seq)?;
-            if let Some(control) = account
+            let control = account
                 .native_setup
                 .as_ref()
-                .and_then(super::protocol::LocalBusConfig::media_control)
+                .and_then(super::protocol::LocalBusConfig::media_control);
+            let carrier = control.as_ref().map_or(PcmCarrier::Bridge, |control| control.carrier);
+            let status = client.start_owned_media(&call_id, expected_seq, carrier)?;
+            if let Some(control) = control
                 && let Some(id) = id
                 && let Some(owned) = client.in_process_media.as_ref()
             {
@@ -195,6 +203,63 @@ pub(super) fn apply(
             .close_in_process_media(&call_id)
             .map(|status| MediaResult::Status(Box::new(status))),
     }
+}
+
+/// Install a call's new transport into its owned session.
+///
+/// A bus daemon has no host open step (its host never takes the PCM bridge), so the first
+/// transport of an answered call opens the session here: the video gate and handle then exist
+/// for `call.transport.video_*` without `call.media.open`. A bridge host still opens explicitly.
+pub(crate) fn attach(account: &mut super::state::LocalBusAccountState, call_id: &str) {
+    if let Some(control) =
+        account.native_setup.as_ref().and_then(super::protocol::LocalBusConfig::media_control)
+        && control.carrier == PcmCarrier::Bus
+        && let Err(error) = open_on_bus(account, &control, call_id)
+    {
+        tracing::warn!(target: "rf_diag", kind = "media_open", stage = "bus_open_refused",
+            session_id = call_id, %error);
+    }
+    account.client.attach_voice_pump(call_id);
+}
+
+fn open_on_bus(
+    account: &mut super::state::LocalBusAccountState,
+    control: &InProcessMediaControl,
+    call_id: &str,
+) -> Result<(), SdkError> {
+    // Retire a session whose call ended and release its reservation before the next take.
+    account.client.reconcile_in_process_media()?;
+    let client = &mut account.client;
+    if let Some(owned) = client.in_process_media.as_deref() {
+        let current = owned.receipt.call_id.as_str();
+        // Same call: already open, or closed by the host (no second take). Another live call
+        // keeps the process's one session.
+        if current == call_id
+            || client.voice_calls.get(current).is_some_and(|call| call.row.state != "ended")
+        {
+            return Ok(());
+        }
+    }
+    // `commit` also runs for idle work while the call still rings. Open only once the call
+    // is answered and unheld and its transport exists, so the session binds the settled
+    // peer and call reference instead of retiring at the first binding change.
+    let Some(seq) = client
+        .voice_calls
+        .get(call_id)
+        .filter(|call| call.row.state == "active" && !call.media_held)
+        .map(|call| call.row.seq)
+    else {
+        return Ok(());
+    };
+    if client.voice.transport(call_id).is_err() {
+        return Ok(());
+    }
+    let Some(id) = client.active_account()? else { return Ok(()) };
+    let _ = client.start_owned_media(call_id, seq, PcmCarrier::Bus)?;
+    if let Some(owned) = client.in_process_media.as_ref() {
+        control.publish_video(&id, call_id, owned.video_handle());
+    }
+    Ok(())
 }
 
 pub(crate) fn reconcile(account: &super::state::LocalBusAccountState) {

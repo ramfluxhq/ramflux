@@ -47,4 +47,9 @@ pub(crate) struct DaemonStart {
     /// Read a fresh `runtime.json` and `owner.token` from this directory. Does not start PRX.
     #[arg(long)]
     pub(crate) prx_state_dir: Option<PathBuf>,
+    /// Own each call's media session in this daemon: enables `call.media.*` and the
+    /// `call.transport.video_*` frame path (one call at a time per daemon). PCM stays on
+    /// `call.transport.push_pcm` / `take_pcm`.
+    #[arg(long)]
+    pub(crate) in_process_media: bool,
 }
