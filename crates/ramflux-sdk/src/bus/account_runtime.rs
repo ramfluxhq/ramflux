@@ -57,6 +57,10 @@ const CONNECTION_WORK_QUEUE: usize = 2;
 /// One demanded head Apply. The fetch pass awaits that Apply before the next root.
 const HEAD_COMPLETION_QUEUE: usize = 1;
 
+/// Welcome outbox flush on a graceful stop. The daemon stop gives all actors 1.5 s together;
+/// this leaves 0.5 s of it for the rest of the actor teardown.
+const STOP_WELCOME_FLUSH: std::time::Duration = std::time::Duration::from_millis(1000);
+
 // Two five-second directory attempts plus local backfill staging.
 
 pub(super) struct Bootstrap {
@@ -231,6 +235,7 @@ impl AccountRuntime {
                 .client
                 .stop_in_process_media(crate::client::call::media_gate::GateReason::Terminal);
         }
+        self.flush_welcomes_before_stop().await;
         self.username.stop().await;
         self.open_cost.stop().await;
         self.pairing.stop().await;
@@ -257,6 +262,23 @@ impl AccountRuntime {
             crate::custody::pairing::remove_actor_and_drain(&self.state.config.data_root, &self.id)
                 .await;
         flushed.and(pairing)
+    }
+
+    /// A DM group committed at the orderer whose Welcome is still queued sends that Welcome
+    /// before the session transport drains, so the peer does not wait for this device's next
+    /// start. Bounded inside the daemon stop's actor budget; whatever is not sent stays queued.
+    async fn flush_welcomes_before_stop(&mut self) {
+        let Some(account) = self.state.accounts.get_mut(&self.id) else { return };
+        let flush = crate::bus::dispatch::conversation_security::flush_welcomes_on_stop(account);
+        match tokio::time::timeout(STOP_WELCOME_FLUSH, flush).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::debug!(account_id = %self.id,
+                error_code = local_bus_error_code(&error),
+                "MLS Welcome stop flush deferred; outbox kept for restart"),
+            Err(_) => tracing::debug!(account_id = %self.id,
+                budget_ms = STOP_WELCOME_FLUSH.as_millis(),
+                "MLS Welcome stop flush timed out; outbox kept for restart"),
+        }
     }
 
     fn networking_expiry_request(&self) -> LocalBusFrame {
