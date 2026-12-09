@@ -155,6 +155,10 @@ pub(in crate::bus) async fn send_account(
     if let Some(response) = send_reconcile::replay(&account.client, operation)? {
         return Ok(local_bus_ok(response));
     }
+    // Sealed and handed to the account runtime: nothing is sealed again for this operation.
+    if let Some(response) = super::conversation_flight::in_flight(&account.client, operation)? {
+        return Ok(local_bus_ok(response));
+    }
     match super::conversation_security::prepare_dm(
         account,
         &intent.conversation_id,
@@ -195,7 +199,7 @@ pub(in crate::bus) async fn send_account(
         record_phase(&account.client, operation, send_journal::SendPhase::Delivering)?;
     }
     let _send_guard = send_reconcile::enter(&mut account.client, operation, &message_id);
-    let sent = Box::pin(deliver(
+    let sent = Box::pin(send_direct(
         account,
         &intent,
         &DirectSend {
@@ -209,8 +213,14 @@ pub(in crate::bus) async fn send_account(
     .await;
     account.client.attachment_binding = None;
     account.client.conversation_send = None;
-    let deliveries = sent?;
-    finish_delivery(&account.client, &intent, &sending, &deliveries)
+    let (deliveries, flight) = sent?;
+    let result = finish_delivery(&account.client, &intent, &sending, &deliveries)?;
+    if let Some(mut outbox) = flight {
+        operation.clone_into(&mut outbox.operation);
+        outbox.response = result.response_body.clone();
+        super::conversation_flight::stage(account, outbox)?;
+    }
+    Ok(result)
 }
 
 fn finish_delivery(
@@ -219,13 +229,44 @@ fn finish_delivery(
     sending: &Sending<'_>,
     deliveries: &[Value],
 ) -> Result<LocalBusDispatchResult, SdkError> {
+    let prepares: Vec<String> =
+        intent.prepares.iter().map(|item| item.prepare_id.clone()).collect();
+    let finish = Finish {
+        conversation_id: &intent.conversation_id,
+        operation: sending.operation,
+        client_message_id: sending.message_id,
+        account_id: sending.account_id,
+        prepares: &prepares,
+    };
+    Ok(local_bus_ok(finish_body(client, &finish, deliveries)?))
+}
+
+/// The identity of one send as its completion sees it.
+pub(super) struct Finish<'a> {
+    pub(super) conversation_id: &'a str,
+    pub(super) operation: &'a str,
+    pub(super) client_message_id: &'a str,
+    pub(super) account_id: &'a str,
+    pub(super) prepares: &'a [String],
+}
+
+/// Completes the send journal for `deliveries` and returns the send response. A send with a
+/// copy still `submitting` stays open: its response is `pending` with reason `submitting`
+/// until the account writer lands the copies.
+pub(super) fn finish_body(
+    client: &RamfluxClient,
+    finish: &Finish<'_>,
+    deliveries: &[Value],
+) -> Result<Value, SdkError> {
     let (operation, message_id, account_id) =
-        (sending.operation, sending.message_id, sending.account_id);
+        (finish.operation, finish.client_message_id, finish.account_id);
+    let state =
+        |name: &str| deliveries.iter().any(|delivery| delivery.get("state") == Some(&json!(name)));
     let submitted =
         deliveries.iter().all(|delivery| delivery.get("state") == Some(&json!("submitted")));
-    let pending =
-        deliveries.iter().any(|delivery| delivery.get("state") == Some(&json!("pending")));
-    let failed = deliveries.iter().any(|delivery| delivery.get("state") == Some(&json!("failed")));
+    let pending = state("pending");
+    let failed = state("failed");
+    let in_flight = state("submitting");
     let event_id =
         deliveries.iter().find_map(|delivery| delivery.get("message_id").and_then(Value::as_str));
     if deliveries
@@ -238,42 +279,48 @@ fn finish_delivery(
     client.account_db()?.write_transaction(|| {
         if submitted {
             complete_intent(client, operation)?;
-            super::conversation_pending::complete(client, operation, &intent.conversation_id)?;
+            super::conversation_pending::complete(client, operation, finish.conversation_id)?;
         } else {
             super::conversation_pending::bind_delivery(
                 client,
                 operation,
-                &intent.conversation_id,
+                finish.conversation_id,
                 event_id,
             )?;
         }
-        if submitted && !intent.prepares.is_empty() {
+        if submitted && !finish.prepares.is_empty() {
             // The allocated identity owns both imports and private retry material.
-            let ids: Vec<String> =
-                intent.prepares.iter().map(|item| item.prepare_id.clone()).collect();
             let actual = event_id.ok_or(SdkError::ReplayMismatch)?;
-            super::attachment_prepare::note_admitted(client, account_id, &ids, actual)?;
+            super::attachment_prepare::note_admitted(client, account_id, finish.prepares, actual)?;
         }
         Ok::<_, SdkError>(())
     })?;
-    let mut body = json!({"message_id":event_id,"client_message_id":message_id,"conversation_id":intent.conversation_id,
-        "delivery_state":if submitted {"submitted"} else if pending && !failed {"pending"} else {"failed"},"deliveries":deliveries});
-    if pending {
-        body.as_object_mut()
-            .ok_or(SdkError::ReplayMismatch)?
-            .insert("reason".into(), json!("awaiting_device_add"));
+    let delivery_state = if submitted {
+        "submitted"
+    } else if (pending || in_flight) && !failed {
+        "pending"
+    } else {
+        "failed"
+    };
+    let mut body = json!({"message_id":event_id,"client_message_id":message_id,"conversation_id":finish.conversation_id,
+        "delivery_state":delivery_state,"deliveries":deliveries});
+    if pending || (in_flight && !failed) {
+        body.as_object_mut().ok_or(SdkError::ReplayMismatch)?.insert(
+            "reason".into(),
+            json!(if pending { "awaiting_device_add" } else { "submitting" }),
+        );
     }
-    if !intent.prepares.is_empty() {
+    if !finish.prepares.is_empty() {
         let mut progress = vec!["accepted", "reserved", "sealed", "uploaded", "granted"];
         if submitted {
             progress.push("sent");
         }
         body["progress"] = json!(progress);
     }
-    if !pending {
+    if !pending && !in_flight {
         send_reconcile::complete(client, operation, &body)?;
     }
-    Ok(local_bus_ok(body))
+    Ok(body)
 }
 
 fn admit_prepares(intent: &Intent) -> Result<(), SdkError> {
@@ -291,14 +338,6 @@ fn admit_prepares(intent: &Intent) -> Result<(), SdkError> {
         .into());
     }
     Ok(())
-}
-
-async fn deliver(
-    account: &mut LocalBusAccountState,
-    intent: &Intent,
-    send: &DirectSend<'_>,
-) -> Result<Vec<Value>, SdkError> {
-    Box::pin(send_direct(account, intent, send)).await
 }
 
 pub(in crate::bus) fn peer_root(
@@ -479,11 +518,14 @@ fn holds_unlisted_device(
     })
 }
 
+/// Seals every copy of a direct send. Under the account runtime a send without prepares
+/// returns its sealed copies as an outbox for the runtime to submit; otherwise the copies are
+/// submitted here.
 async fn send_direct(
     account: &mut LocalBusAccountState,
     intent: &Intent,
     send: &DirectSend<'_>,
-) -> Result<Vec<Value>, SdkError> {
+) -> Result<(Vec<Value>, Option<super::conversation_flight::Outbox>), SdkError> {
     // Use exactly the roster checked before authoring; a later publication cannot introduce
     // an unchecked target into this fan-out.
     let root = &send.targets.root;
@@ -533,6 +575,9 @@ async fn send_direct(
             }
         }
     }
+    if account.send_flight.enabled && intent.prepares.is_empty() && !sealed.is_empty() {
+        return Box::pin(hand_to_flight(account, intent, send, deliveries, sealed)).await;
+    }
     let (slots, copies): (Vec<_>, Vec<_>) = sealed
         .into_iter()
         .map(|(index, target, id, copy, engine)| ((index, target, id), (copy, engine)))
@@ -556,7 +601,95 @@ async fn send_direct(
         }
     }
     hand_off_to_group_siblings(account, intent, send, root, &deliveries).await?;
-    Ok(deliveries)
+    Ok((deliveries, None))
+}
+
+type SealedCopy = (usize, String, String, crate::client::dm::SealedDirect, SessionClient);
+
+/// Marks every sealed copy `submitting` and collects the copies, with the sender's own-device
+/// copies, into one outbox. A copy whose submit target cannot be chosen fails here, as its
+/// submit would have.
+async fn hand_to_flight(
+    account: &mut LocalBusAccountState,
+    intent: &Intent,
+    send: &DirectSend<'_>,
+    mut deliveries: Vec<Value>,
+    sealed: Vec<SealedCopy>,
+) -> Result<(Vec<Value>, Option<super::conversation_flight::Outbox>), SdkError> {
+    let root = &send.targets.root;
+    let mut copies = Vec::with_capacity(sealed.len());
+    for (index, target, id, copy, engine) in sealed {
+        account.apply_session_metadata(engine);
+        let client = &account.client;
+        let node = copy
+            .message
+            .recipient_principal_commitment
+            .as_deref()
+            .map(|commitment| crate::client::recipient_home::foreign_target(client, commitment))
+            .transpose()
+            .map(Option::flatten)
+            .and_then(|node| send_reconcile::delivery(client, &copy.message, None).map(|()| node));
+        let row = match node {
+            Ok(node) => {
+                copies.push(super::conversation_flight::PeerCopy {
+                    index,
+                    root: root.clone(),
+                    target: target.clone(),
+                    message_id: id.clone(),
+                    envelope: copy.envelope,
+                    node,
+                });
+                json!({"target":target,"state":"submitting","message_id":id})
+            }
+            Err(error) => {
+                let _ = send_reconcile::delivery(client, &copy.message, Some(Err(&error)));
+                delivery(&target, Err(error))
+            }
+        };
+        if let Some(slot) = deliveries.get_mut(index) {
+            *slot = row;
+        }
+    }
+    if copies.is_empty() {
+        return Ok((deliveries, None));
+    }
+    let open = deliveries.iter().all(|row| {
+        matches!(row.get("state").and_then(Value::as_str), Some("submitting" | "submitted"))
+    });
+    let siblings = if open {
+        match seal_group_siblings(account, intent, send, root).await {
+            Ok(siblings) => siblings,
+            Err(error) => {
+                tracing::warn!(%error, "DM sibling handoff deferred");
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    let mut own = Vec::with_capacity(siblings.len());
+    for (target, copy, engine) in siblings {
+        account.apply_session_metadata(engine);
+        own.push(super::conversation_flight::OwnCopy {
+            target,
+            envelope: copy.envelope,
+            node: copy.target,
+        });
+    }
+    let account_id = account.client.account_db()?.local_account_id.clone();
+    let outbox = super::conversation_flight::Outbox {
+        operation: String::new(),
+        account_id,
+        conversation_id: intent.conversation_id.clone(),
+        client_message_id: send.message.to_owned(),
+        expires_at: 0,
+        sealed_at: super::conversation_flight::sealed_now(),
+        response: Value::Null,
+        rows: deliveries.clone(),
+        copies,
+        siblings: own,
+    };
+    Ok((deliveries, Some(outbox)))
 }
 
 /// One peer copy sealed with the session it will be submitted on. A failed seal still hands its
@@ -584,7 +717,7 @@ async fn seal_copy(
 }
 
 /// Drives every future to completion on this task and returns the outputs in input order.
-async fn join_in_order<F: std::future::Future>(futures: Vec<F>) -> Vec<F::Output> {
+pub(super) async fn join_in_order<F: std::future::Future>(futures: Vec<F>) -> Vec<F::Output> {
     let mut futures = futures.into_iter().map(Box::pin).collect::<Vec<_>>();
     let mut outputs = futures.iter().map(|_| None).collect::<Vec<Option<F::Output>>>();
     std::future::poll_fn(|cx| {
@@ -618,6 +751,21 @@ async fn hand_off_to_group_siblings(
     if !deliveries.iter().all(|row| row.get("state") == Some(&json!("submitted"))) {
         return Ok(());
     }
+    let copies = seal_group_siblings(account, intent, send, peer_root).await?;
+    if !copies.is_empty() {
+        tokio::spawn(hand_over_sibling_copies(copies));
+    }
+    Ok(())
+}
+
+/// Seals the copies for the sender's other devices that are active members of this DM group.
+/// A copy that cannot be sealed is only logged.
+async fn seal_group_siblings(
+    account: &mut LocalBusAccountState,
+    intent: &Intent,
+    send: &DirectSend<'_>,
+    peer_root: &str,
+) -> Result<Vec<(String, crate::client::dm::SiblingCopy, SessionClient)>, SdkError> {
     let own = account.client.own_account_anchor()?;
     let siblings =
         own_sibling_targets(account, send.sender, &intent.conversation_id, peer_root).await?;
@@ -644,10 +792,7 @@ async fn hand_off_to_group_siblings(
             }
         }
     }
-    if !copies.is_empty() {
-        tokio::spawn(hand_over_sibling_copies(copies));
-    }
-    Ok(())
+    Ok(copies)
 }
 
 /// Submits the sealed sibling copies after the send returned. A submit only reads the session;
@@ -710,7 +855,7 @@ fn dm_group_members(
     Ok(Some(runtime.mls().status(&state.group_id)?.members))
 }
 
-fn delivery(target: &str, result: Result<String, SdkError>) -> Value {
+pub(super) fn delivery(target: &str, result: Result<String, SdkError>) -> Value {
     match result {
         Ok(message_id) => {
             json!({"target":target,"state":"submitted","message_id":message_id})

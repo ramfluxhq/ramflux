@@ -219,10 +219,30 @@ pub(crate) fn delivery(
     outcome: Option<Result<(), &SdkError>>,
 ) -> Result<(), SdkError> {
     let Some(context) = context(client) else { return Ok(()) };
+    record_delivery(
+        client,
+        &context.operation,
+        &message.message_id,
+        message.recipient_principal_commitment.as_deref(),
+        message.recipient_device_id.as_deref().unwrap_or(""),
+        outcome,
+    )
+}
+
+/// [`delivery`] for one target of `operation`, outside the send that sealed it: the account
+/// writer records the outcome of a copy submitted off the actor.
+pub(crate) fn record_delivery(
+    client: &RamfluxClient,
+    operation: &str,
+    message_id: &str,
+    root: Option<&str>,
+    target: &str,
+    outcome: Option<Result<(), &SdkError>>,
+) -> Result<(), SdkError> {
     let db = client.account_db()?;
     db.write_transaction(|| {
-        let mut record = load(db, &context.operation)?;
-        if record.message_id.as_deref() != Some(message.message_id.as_str()) {
+        let mut record = load(db, operation)?;
+        if record.message_id.as_deref() != Some(message_id) {
             return Ok(());
         }
         if record.cancelled && outcome.is_none() {
@@ -231,13 +251,7 @@ pub(crate) fn delivery(
         let row = record
             .deliveries
             .iter_mut()
-            .find(|row| {
-                same_target(
-                    row,
-                    message.recipient_principal_commitment.as_deref(),
-                    message.recipient_device_id.as_deref().unwrap_or(""),
-                )
-            })
+            .find(|row| same_target(row, root, target))
             .ok_or(SdkError::ReplayMismatch)?;
         if row.state == "submitted" {
             return Ok(());
@@ -251,9 +265,28 @@ pub(crate) fn delivery(
         };
         row.state = state.into();
         row.error_code = error;
-        db.persist_actor_state(&send_journal::key(&context.operation), &record)?;
+        db.persist_actor_state(&send_journal::key(operation), &record)?;
         Ok(())
     })
+}
+
+/// The durable state of one target of `operation`, if the send planned it.
+pub(crate) fn target_state(
+    client: &RamfluxClient,
+    operation: &str,
+    root: Option<&str>,
+    target: &str,
+) -> Result<Option<String>, SdkError> {
+    let Some(record) =
+        client.account_db()?.load_actor_state::<SendRecord>(&send_journal::key(operation))?
+    else {
+        return Ok(None);
+    };
+    Ok(record
+        .deliveries
+        .into_iter()
+        .find(|row| same_target(row, root, target))
+        .map(|row| row.state))
 }
 
 /// A cancellation marker precedes local cleanup and survives missing authority or transport.

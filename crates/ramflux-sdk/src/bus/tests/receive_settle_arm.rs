@@ -175,6 +175,7 @@ fn runtime_with_pending(
         AccountRuntime {
             attachment_sends:
                 crate::bus::account_runtime::attachment_sends::AttachmentSends::default(),
+            send_flights: crate::bus::account_runtime::send_flights::Flights::default(),
             timeouts: crate::bus::runtime_limits::RuntimeTimeouts::default(),
             lifecycle,
             preempt,

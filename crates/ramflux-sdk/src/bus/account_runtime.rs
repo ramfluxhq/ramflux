@@ -28,6 +28,7 @@ mod open_cost_calls;
 mod pairing_calls;
 mod pairing_data;
 mod pairing_own_sync;
+mod send_flights;
 mod username_calls;
 #[cfg(test)]
 pub(crate) use connection::apply_ack_flush;
@@ -112,6 +113,7 @@ struct AccountRuntime {
     resume_receive_until: Option<tokio::time::Instant>,
     transient: TransientHost,
     attachment_sends: attachment_sends::AttachmentSends,
+    send_flights: send_flights::Flights,
     pairing: pairing_calls::Calls,
     username: username_calls::Calls,
     open_cost: open_cost_calls::Calls,
@@ -210,6 +212,7 @@ pub(super) async fn run_async(bootstrap: Bootstrap) -> Result<(), SdkError> {
         resume_receive_until: None,
         transient: TransientHost::default(),
         attachment_sends: attachment_sends::AttachmentSends::default(),
+        send_flights: send_flights::Flights::default(),
         pairing: pairing_calls::Calls::default(),
         username: username_calls::Calls::default(),
         open_cost: open_cost_calls::Calls::default(),
@@ -619,6 +622,7 @@ impl AccountRuntime {
         loop {
             let prepared = Box::pin(self.prepare_until_command()).await?;
             let Some((transient_deadline, username_deadline)) = prepared else { break };
+            self.adopt_send_flights();
             if let Some(command) = self.queued_command(&mut checkpoints) {
                 if Box::pin(self.apply(command)).await? {
                     break;
@@ -681,6 +685,7 @@ impl AccountRuntime {
             event = self.attachment_sends.next(), if self.attachment_sends.active() => {
                 return Box::pin(self.service_attachment_send(event)).await;
             },
+            landed = self.send_flights.next(), if self.send_flights.waiting() => { self.land_send_flight(landed); return Ok(false); },
             () = std::future::ready(()), if head_demand::demand_active() && !self.head_rx.is_empty() => {
                 if let Ok(work) = self.head_rx.try_recv() {
                     *checkpoints = checkpoints.saturating_add(1);

@@ -267,6 +267,7 @@ fn runtime(
         AccountRuntime {
             attachment_sends:
                 crate::bus::account_runtime::attachment_sends::AttachmentSends::default(),
+            send_flights: crate::bus::account_runtime::send_flights::Flights::default(),
             timeouts: crate::bus::runtime_limits::RuntimeTimeouts::default(),
             id: id.into(),
             state: crate::bus::state::LocalBusDaemonState {

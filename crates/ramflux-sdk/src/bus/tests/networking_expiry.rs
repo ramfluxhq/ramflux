@@ -95,8 +95,8 @@ impl Harness {
             let _ = control_shutdown.changed().await;
         });
         let runtime = AccountRuntime {
-            attachment_sends:
-                crate::bus::account_runtime::attachment_sends::AttachmentSends::default(),
+            attachment_sends: attachment_sends::AttachmentSends::default(),
+            send_flights: send_flights::Flights::default(),
             timeouts: super::super::runtime_limits::RuntimeTimeouts::default(),
             lifecycle,
             preempt,

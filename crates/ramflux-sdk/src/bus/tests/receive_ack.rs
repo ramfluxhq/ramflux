@@ -286,6 +286,7 @@ fn ack_runtime(mut account: LocalBusAccountState) -> (super::super::AccountRunti
     let (_preempt_sender, preempt) = watch::channel(0_u64);
     let runtime = super::super::AccountRuntime {
         attachment_sends: crate::bus::account_runtime::attachment_sends::AttachmentSends::default(),
+        send_flights: crate::bus::account_runtime::send_flights::Flights::default(),
         timeouts: limits(),
         lifecycle,
         preempt,
