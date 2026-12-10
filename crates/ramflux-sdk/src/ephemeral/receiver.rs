@@ -13,6 +13,72 @@ use serde::Deserialize;
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 
+/// Account-wide reconnect fence. Only a successful durable apply pass followed by an
+/// empty fetch may release ephemeral ratchet consumption. No history is stored here.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct InboxDrainGate {
+    generation: u64,
+    empty: bool,
+    opening: u32,
+    failed: bool,
+    typing_dropped: u64,
+}
+
+impl InboxDrainGate {
+    pub(crate) fn reset(&mut self, generation: u64) {
+        let typing_dropped = if generation == self.generation { self.typing_dropped } else { 0 };
+        *self = Self { generation, typing_dropped, ..Self::default() };
+    }
+
+    pub(crate) fn begin_open(&mut self, generation: u64) {
+        if generation != self.generation {
+            return;
+        }
+        self.empty = false;
+        if self.opening == 0 {
+            self.failed = false;
+        }
+        match self.opening.checked_add(1) {
+            Some(count) => self.opening = count,
+            None => self.failed = true,
+        }
+    }
+
+    pub(crate) fn finish_open(&mut self, generation: u64, opened: bool) {
+        if generation != self.generation {
+            return;
+        }
+        match self.opening.checked_sub(1) {
+            Some(count) => self.opening = count,
+            None => self.failed = true,
+        }
+        self.failed |= !opened;
+    }
+
+    pub(crate) fn note_empty(&mut self, generation: u64) {
+        if generation == self.generation {
+            self.empty = true;
+        }
+    }
+
+    pub(crate) fn allows_ephemeral(&self, generation: u64) -> bool {
+        generation == self.generation && self.empty && self.opening == 0 && !self.failed
+    }
+
+    pub(crate) fn note_typing_drop(&mut self) {
+        self.typing_dropped = self.typing_dropped.saturating_add(1);
+    }
+
+    #[cfg(feature = "itest-mls-debug")]
+    pub(crate) fn typing_dropped(&self) -> u64 {
+        self.typing_dropped
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
 /// Inclusive channel frame cap, including the in-flight write and held frames.
 pub const RECEIVER_CHANNEL_FRAMES: usize = 64;
 /// Inclusive channel byte cap, including the in-flight write and held frames.

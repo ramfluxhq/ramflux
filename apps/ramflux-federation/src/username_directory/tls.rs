@@ -48,7 +48,7 @@ impl ClientCertVerifier for DiscoveryRoots {
             message,
             cert,
             signature,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &ramflux_transport::tls_crypto_provider().signature_verification_algorithms,
         )
     }
     fn verify_tls13_signature(
@@ -61,11 +61,11 @@ impl ClientCertVerifier for DiscoveryRoots {
             message,
             cert,
             signature,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &ramflux_transport::tls_crypto_provider().signature_verification_algorithms,
         )
     }
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        ramflux_transport::tls_crypto_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -95,8 +95,7 @@ fn private_key(path: &Path) -> Result<PrivateKeyDer<'static>> {
 }
 
 pub fn server(config: &ramflux_node_core::NodeServiceConfig) -> Result<rustls::ServerConfig> {
-    let _installed = rustls::crypto::ring::default_provider().install_default();
-    let mut tls = rustls::ServerConfig::builder()
+    let mut tls = ramflux_transport::tls_server_config_builder()?
         .with_client_cert_verifier(Arc::new(DiscoveryRoots))
         .with_single_cert(
             certs(&read_file(Path::new(&config.mesh.service_cert), 65536)?)?,
@@ -119,7 +118,11 @@ pub fn verify_reporter(
     for cert in certs(evidence.discovery.node_ca_cert_pem.as_bytes())? {
         roots.add(cert)?;
     }
-    let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots)).build()?;
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(roots),
+        ramflux_transport::tls_crypto_provider(),
+    )
+    .build()?;
     verifier.verify_client_cert(
         leaf,
         intermediates,

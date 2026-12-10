@@ -2,7 +2,10 @@
 // Copyright (c) 2026 Sylvode LLC
 use super::*;
 use ed25519_dalek::Signer;
-use ramflux_crypto::{X25519KeyPair, custody::pairing::commit};
+use ramflux_crypto::{
+    X25519KeyPair,
+    custody::pairing::{PairingKem, commit},
+};
 use ramflux_protocol::custody::pairing::PairingWire;
 use ramflux_protocol::{canonical_json_bytes, custody::pairing::full_transfer::SecretBase64};
 use std::{
@@ -44,8 +47,15 @@ fn fixture() -> Result<Fixture> {
         role.common.lease_not_before = now;
         role.common.lease_expires_at = now + 604_800;
     }
-    let mut a = commit(PairingRole::Initiator, &context.initiator, &[7; 32], &[11; 32])?;
-    let mut b = commit(PairingRole::Responder, &context.responder, &[8; 32], &[12; 32])?;
+    let initiator_kem = PairingKem::initiator()?;
+    context.initiator.kem = initiator_kem.committed_share();
+    let responder_kem =
+        PairingKem::responder(context.initiator.kem.encapsulation_key().ok_or("kem")?)?;
+    context.responder.kem = responder_kem.committed_share();
+    let mut a =
+        commit(PairingRole::Initiator, &context.initiator, &[7; 32], &[11; 32], initiator_kem)?;
+    let mut b =
+        commit(PairingRole::Responder, &context.responder, &[8; 32], &[12; 32], responder_kem)?;
     a.store_peer_commitment(PairingRole::Responder, b.commitment())?;
     b.store_peer_commitment(PairingRole::Initiator, a.commitment())?;
     let mut a = a.establish(&context.responder, &[12; 32])?;

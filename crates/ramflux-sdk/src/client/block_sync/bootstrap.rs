@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) 2026 Sylvode LLC
+
+//! Push current block decisions once to each certified sibling incarnation on directory refresh.
+use crate::client::identity_authority::NativeOperation;
+use crate::{RamfluxClient, SdkError};
+use ramflux_crypto::RootQualifiedDeviceRef;
+use ramflux_protocol::custody::DeviceRef;
+
+impl RamfluxClient {
+    /// Restore does not enroll a device: discover its new epoch through the verified roster.
+    /// Queue and checkpoint atomically, independently of contact or history backfill progress.
+    pub(crate) fn stage_block_decision_bootstrap(&self) -> Result<(), SdkError> {
+        let db = self.account_db()?;
+        let now = crate::custody::network_now()?;
+        let timestamp = i64::try_from(now)
+            .map_err(|_| SdkError::InboundRejected("block sync time out of range".into()))?;
+        // A stale restored archive must not answer another device's synchronization gate.
+        if db.block_sync_pending(timestamp)? {
+            return Ok(());
+        }
+        let local = self.owned_device_identity()?;
+        let Some(authority) = self.current_custody_authority(local.root_commitment(), now)? else {
+            return Ok(());
+        };
+        let local_entry = authority
+            .envelope()
+            .body
+            .devices
+            .iter()
+            .find(|entry| entry.device_id == local.device_id())
+            .ok_or_else(|| {
+                SdkError::InboundRejected("block sync local authority missing".into())
+            })?;
+        let reference = |device_id: &str, device_epoch| DeviceRef {
+            account_anchor: local.root_commitment().into(),
+            device_id: device_id.into(),
+            device_epoch,
+        };
+        if authority
+            .authorize(&reference(local.device_id(), local_entry.device_epoch), "sync", now)
+            .is_err()
+        {
+            return Ok(());
+        }
+        match self.require_native_operation(&local, NativeOperation::Sync) {
+            Ok(()) => {}
+            Err(SdkError::FreshHeadRequired { .. }) => return Ok(()),
+            Err(error) => return Err(error),
+        }
+        db.write_transaction(|| {
+            for entry in &authority.envelope().body.devices {
+                if entry.device_id == local.device_id() {
+                    continue;
+                }
+                let Ok(certificate) = authority.authorize(
+                    &reference(&entry.device_id, entry.device_epoch),
+                    "sync",
+                    now,
+                ) else {
+                    continue;
+                };
+                let target =
+                    RootQualifiedDeviceRef::from_custody_record(&authority, &entry.device_id)?;
+                if db.client_device_record(&target)?.is_none() {
+                    continue;
+                }
+                let marker = format!(
+                    "block-sync/bootstrap/{}/{}/{}/{}/{}",
+                    local.storage_key(),
+                    local_entry.device_epoch,
+                    target.storage_key(),
+                    entry.device_epoch,
+                    certificate.cert_id,
+                );
+                if db.load_actor_state::<bool>(&marker)?.unwrap_or(false) {
+                    continue;
+                }
+                match self.stage_block_decisions_to(&target, timestamp) {
+                    Ok(()) => {}
+                    Err(SdkError::InboundPending(_)) => continue,
+                    Err(error) => return Err(error),
+                }
+                db.persist_actor_state(&marker, &true)?;
+            }
+            Ok(())
+        })
+    }
+}

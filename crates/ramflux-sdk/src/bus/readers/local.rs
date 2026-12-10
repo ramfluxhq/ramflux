@@ -5,11 +5,10 @@
 
 use crate::prelude::{
     LocalBusContactSafetyRequest, LocalBusConversationRequest, LocalBusDaemonState,
-    LocalBusDeviceListResponse, LocalBusFrame, LocalBusGroupRequest,
-    LocalBusMessageFrankingEvidenceRequest, LocalBusObjectGetStatusRequest,
-    LocalBusObjectPutStatusRequest, LocalBusObjectTransferStatusRequest, LocalMcpAuditRecord,
-    RamfluxClient, SdkError, local_bus_account, local_bus_account_manifest_path,
-    read_local_bus_account_manifest,
+    LocalBusDeviceListResponse, LocalBusFrame, LocalBusMessageFrankingEvidenceRequest,
+    LocalBusObjectGetStatusRequest, LocalBusObjectPutStatusRequest,
+    LocalBusObjectTransferStatusRequest, LocalMcpAuditRecord, RamfluxClient, SdkError,
+    local_bus_account,
 };
 use serde_json::{Value, json};
 use std::{
@@ -34,6 +33,7 @@ pub(super) struct AccountView {
     views: BTreeMap<&'static str, Value>,
     upload_offsets: BTreeMap<String, usize>,
     download_status: BTreeMap<String, DownloadView>,
+    pub pcm: crate::bus::dispatch::call::call_transport::PcmGate,
 }
 
 impl AccountView {
@@ -81,25 +81,6 @@ impl AccountView {
             status["display_name"] = json!(native.record().body.profile.display_name);
             status["principal_kind"] = json!(native.record().body.principal_kind);
             status["authority_blocked"] = json!(native.authority_blocked());
-        } else if let Ok(manifest) = read_local_bus_account_manifest(
-            &local_bus_account_manifest_path(&state.config.data_root, id),
-        ) {
-            status["node_id"] = json!(manifest.node_id);
-            status["client_mode"] = json!(manifest.client_mode);
-            status["local_device_authorized"] = json!(
-                manifest
-                    .devices
-                    .iter()
-                    .any(|device| device.device_id == account.gateway_config.device_id)
-            );
-            status["secure_sessions"] =
-                json!(if client.account_db()?.load_actor_state::<bool>("backup/reestablishing")?
-                    == Some(true)
-                {
-                    "reestablishing"
-                } else {
-                    "ready"
-                });
         }
         Ok(Self {
             account_root: native.as_ref().map(|_| client.account_index().map(|index| index.root().to_path_buf())).transpose()?,
@@ -114,6 +95,7 @@ impl AccountView {
                 status: json!({"operation_id":id,"object_id":spool.object_id,"state":if spool.read_offset==spool.total_len {"complete"} else {"reading"},"total_len":spool.total_len,"read_offset":spool.read_offset,"plaintext_hash":spool.plaintext_hash}),
                 file: Arc::clone(&spool.file),
             })).collect(),
+            pcm: crate::bus::dispatch::call::call_transport::PcmGate::capture(account),
         })
     }
 }
@@ -131,20 +113,13 @@ pub(super) fn read(
             json!({"contact_requests":client.contact_request_policy()?,"authority_floors":client.contact_request_floor_status()?})
         }
         "contact.verification.status" => verification(client, view, request)?,
+        "conversation.security" => {
+            crate::bus::dispatch::conversation_security::view(client, request)?
+        }
         "contact.rejected" => {
             let body: LocalBusConversationRequest = serde_json::from_value(request.body.clone())?;
             json!({"rejected":client.rejected_inbox(&body.conversation_id)?})
         }
-        "group.history" => super::super::dispatch::group::history::read(client, request)?,
-        "group.members" => {
-            let body: LocalBusGroupRequest = serde_json::from_value(request.body.clone())?;
-            match client.shared_group_metadata(&body.group_id)? {
-                Some(metadata) => metadata,
-                None => serde_json::to_value(client.group_state(&body.group_id)?)?,
-            }
-        }
-        "group.requests.list" => client.group_change_statuses(request.body["group_id"].as_str())?,
-        "group.invitations.list" => client.group_invitations()?,
         "object.list" => {
             super::super::dispatch::object::object_list_response(request, client)?.response_body
         }
@@ -191,6 +166,8 @@ fn status(client: &RamfluxClient, view: &AccountView) -> Result<Value, SdkError>
     status[crate::VerifiedClassification::FIELD] =
         json!(client.verified_classification(&view.principal)?);
     native_status(client, view, &mut status)?;
+    status["welcomes_parked"] =
+        crate::bus::dispatch::conversation_security::parked_summary(client)?;
     if let Some(connection) = &view.connection {
         let mut snapshot = connection.snapshot();
         // The actor refreshes its cached receive status on networking observations.
@@ -258,6 +235,8 @@ fn native_status(
                 crate::bus::couriers::layer_publish::LAST_ERROR_KEY,
             )?
             .flatten();
+        status["branch_lease"] =
+            crate::bus::account_runtime::branch_lease::status(&native, client.account_db()?, now)?;
         status["layer_declaration"] =
             crate::bus::couriers::layer_publish::status_view(&native, now, last_error.as_deref());
         let reason = native.networking_view(now);
@@ -414,6 +393,14 @@ fn verification(
     if let Some(expected) = compared.get("expected") {
         value["expected"] = expected.clone();
     }
+    let verified =
+        stored.as_ref().is_some_and(|record| record.verification_state.as_str() == "verified");
+    crate::client::trust_pins::apply_identity(
+        &mut value,
+        client,
+        Some(&body.contact_identity_commitment),
+        verified,
+    )?;
     Ok(value)
 }
 

@@ -23,6 +23,8 @@ pub(crate) async fn dispatch_message_bus_request(
             Box::pin(super::conversation_mutation::dispatch(request, state)).await
         }
         "conversation.send" => Box::pin(super::conversation_send::send(request, state)).await,
+        "conversation.send.pending" => super::conversation_send_pending::pending(request, state),
+        "conversation.send.status" => super::conversation_send_status::status(request, state),
         "message.submit" => Box::pin(dispatch_message_submit_request(request, state)).await,
         "message.receive" => dispatch_message_receive_request(request, state, connection).await,
         "message.ack" => dispatch_message_ack_request(request, state).await,
@@ -61,7 +63,7 @@ pub(crate) async fn dispatch_message_bus_request(
         "conversation.list" => {
             let account_id = request_account_id(request)?;
             let account = local_bus_account(state, account_id)?;
-            let conversations = account.client.conversation_list()?;
+            let conversations = account.client.conversation_list_rows()?;
             Ok(local_bus_ok(serde_json::json!({ "conversations": conversations })))
         }
         "conversation.disappearing.set" => {
@@ -93,6 +95,9 @@ async fn dispatch_message_submit_request(
     submit_message(account, body).await
 }
 
+/// Submits one device copy with the resolving submit gate. Production conversation sends use
+/// [`seal_verified_conversation_message`]; tests drive the gate itself through this.
+#[cfg(test)]
 pub(crate) async fn submit_conversation_message(
     account: &mut LocalBusAccountState,
     body: LocalBusMessageSubmitRequest,
@@ -100,10 +105,61 @@ pub(crate) async fn submit_conversation_message(
     submit_message(account, body).await
 }
 
+/// A recipient device the calling send took from the manifest it fetched and verified for
+/// `principal_commitment` earlier in the same send.
+pub(crate) struct VerifiedRecipient<'a> {
+    pub(crate) principal_commitment: &'a str,
+    pub(crate) device: &'a crate::prekey::SdkDeviceManifestEntry,
+}
+
+/// Seals one device copy of a direct send whose recipient manifest that send already verified.
+/// The submit gate checks the device against that manifest; nothing is fetched or submitted, so
+/// the caller can submit every sealed copy of the send together.
+pub(crate) async fn seal_verified_conversation_message(
+    account: &LocalBusAccountState,
+    engine: &mut crate::bus::connection_manager::SessionClient,
+    mut body: LocalBusMessageSubmitRequest,
+    verified: VerifiedRecipient<'_>,
+) -> Result<(String, crate::client::dm::SealedDirect), SdkError> {
+    let content = message_content(&account.client, &mut body)?;
+    if body.federation.is_some() {
+        return Err(SdkError::LocalBus("a direct conversation copy is never federated".into()));
+    }
+    let recipient = verified_message_recipient(
+        &verified,
+        body.recipient_principal_commitment.as_deref(),
+        body.recipient_device_id.as_deref(),
+    )?;
+    require_message_submit_friend_link_accepted(account, &recipient)?;
+    Box::pin(account.client.seal_generated_content(
+        engine,
+        body.into_gateway_message_with_body(Vec::new()),
+        &content,
+    ))
+    .await
+}
+
 pub(super) async fn submit_message(
     account: &mut LocalBusAccountState,
     mut body: LocalBusMessageSubmitRequest,
 ) -> Result<LocalBusDispatchResult, SdkError> {
+    let content = message_content(&account.client, &mut body)?;
+    if let Some(federation) = body.federation.clone() {
+        return submit_federated(account, body, &[], Some(&content), &federation).await;
+    }
+    let root = body.recipient_principal_commitment.clone();
+    let result = submit_content(account, body, &content).await;
+    if let (Err(error), Some(root)) = (&result, root.as_deref()) {
+        account.client.forget_device_manifest_on_refusal(root, error);
+    }
+    result
+}
+
+/// The typed content of a submit, after the recipient is normalized and the content checked.
+fn message_content(
+    client: &RamfluxClient,
+    body: &mut LocalBusMessageSubmitRequest,
+) -> Result<ramflux_protocol::message::Content, SdkError> {
     if !body.attachments.is_empty() {
         return Err(SdkError::GeneratedRefused {
             code: crate::GeneratedRefusalCode::Content,
@@ -111,8 +167,8 @@ pub(super) async fn submit_message(
                 .into(),
         });
     }
-    body.ttl = account.client.content_ttl()?;
-    normalize_message_recipient(&account.client, &mut body)?;
+    body.ttl = client.content_ttl()?;
+    normalize_message_recipient(client, body)?;
     let content = if let Some(content) = body.content.clone() {
         if body.plaintext_body_base64.is_some() || !body.encrypted_body_base64.is_empty() {
             return Err(SdkError::GeneratedRefused {
@@ -137,11 +193,8 @@ pub(super) async fn submit_message(
             reason: "already encrypted submission is retired; use generated content".into(),
         });
     };
-    account.client.validate_user_authored_content(&content, &body.conversation_id)?;
-    if let Some(federation) = body.federation.clone() {
-        return submit_federated(account, body, &[], Some(&content), &federation).await;
-    }
-    submit_content(account, body, &content).await
+    client.validate_user_authored_content(&content, &body.conversation_id)?;
+    Ok(content)
 }
 
 async fn submit_content(
@@ -192,6 +245,26 @@ fn normalize_message_recipient(
             Some(crate::client::identity_authority::device_namespace::wire_device_id(device)?);
     }
     Ok(())
+}
+
+/// The submit gate for a device the same send took from a manifest it already verified. The
+/// submitted root and device must be exactly the verified ones; a mismatch is refused.
+fn verified_message_recipient(
+    verified: &VerifiedRecipient<'_>,
+    principal_commitment: Option<&str>,
+    recipient_device_id: Option<&str>,
+) -> Result<ResolvedMessageRecipient, SdkError> {
+    if principal_commitment != Some(verified.principal_commitment)
+        || recipient_device_id != Some(verified.device.device_id.as_str())
+    {
+        return Err(SdkError::LocalBus(
+            "message.submit recipient differs from the device verified for this send".to_owned(),
+        ));
+    }
+    Ok(ResolvedMessageRecipient {
+        principal_id: Some(verified.device.principal_id.clone()),
+        principal_commitment: verified.principal_commitment.to_owned(),
+    })
 }
 
 async fn resolve_local_message_recipient_principal_commitment(
@@ -564,8 +637,11 @@ async fn dispatch_message_receipt_read(
         None => None,
     };
     // Replaying an already captured receipt must not rewrite or rewind the local read cursor.
+    // A cursor that moves also commits one same-root ReadThrough. A replay whose cursor
+    // does not move publishes nothing.
     if retained_at.is_none() {
         account.client.mark_read(&body.conversation_id, &actor, &body.message_id)?;
+        account.client.commit_read_through(&body.conversation_id, &body.message_id)?;
     }
     let mut response = serde_json::json!({
         "conversation_id": body.conversation_id,
@@ -654,55 +730,48 @@ fn receipt_gateway_message(
             .ok_or_else(|| {
             SdkError::InboundPending("receipt conversation root unavailable".into())
         })?;
-        if let Some(group) = thread["group_id"].as_str() {
-            account.client.group_device_reference(group, recipient_device_id)?
-        } else {
-            let local =
-                account.client.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?;
-            let root = thread
-                .pointer("/direct_route/recipient_principal_commitment")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned);
-            let own_conversation = thread["participants"].as_array().is_some_and(|ids| {
-                !ids.is_empty() && ids.iter().all(|id| id == &local.principal_id)
-            });
-            let root = if own_conversation {
-                ramflux_crypto::identity_root_commitment(
-                    &account
-                        .client
-                        .identity_root
-                        .as_ref()
-                        .ok_or(SdkError::IdentityRootMissing)?
-                        .signing_key
-                        .verifying_key(),
-                )
-            } else if let Some(root) = root {
-                root
-            } else {
-                let participants = thread["participants"].as_array().ok_or_else(|| {
-                    SdkError::InboundPending("receipt peer root unavailable".into())
-                })?;
-                let peers: Vec<_> = participants
-                    .iter()
-                    .filter_map(serde_json::Value::as_str)
-                    .filter(|id| *id != local.principal_id)
-                    .collect();
-                if peers.len() != 1 {
-                    return Err(SdkError::InboundPending("receipt peer root is ambiguous".into()));
-                }
-                account
+        let local = account.client.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?;
+        let root = thread
+            .pointer("/direct_route/recipient_principal_commitment")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let own_conversation = thread["participants"]
+            .as_array()
+            .is_some_and(|ids| !ids.is_empty() && ids.iter().all(|id| id == &local.principal_id));
+        let root = if own_conversation {
+            ramflux_crypto::identity_root_commitment(
+                &account
                     .client
-                    .account_db()?
-                    .client_record("identity", peers[0])?
-                    .and_then(|identity| {
-                        identity["contact_identity_commitment"].as_str().map(str::to_owned)
-                    })
-                    .ok_or_else(|| {
-                        SdkError::InboundPending("receipt peer root unavailable".into())
-                    })?
-            };
-            ramflux_protocol::qualified_device_id(&root, recipient_device_id)?
-        }
+                    .identity_root
+                    .as_ref()
+                    .ok_or(SdkError::IdentityRootMissing)?
+                    .signing_key
+                    .verifying_key(),
+            )
+        } else if let Some(root) = root {
+            root
+        } else {
+            let participants = thread["participants"]
+                .as_array()
+                .ok_or_else(|| SdkError::InboundPending("receipt peer root unavailable".into()))?;
+            let peers: Vec<_> = participants
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .filter(|id| *id != local.principal_id)
+                .collect();
+            if peers.len() != 1 {
+                return Err(SdkError::InboundPending("receipt peer root is ambiguous".into()));
+            }
+            account
+                .client
+                .account_db()?
+                .client_record("identity", peers[0])?
+                .and_then(|identity| {
+                    identity["contact_identity_commitment"].as_str().map(str::to_owned)
+                })
+                .ok_or_else(|| SdkError::InboundPending("receipt peer root unavailable".into()))?
+        };
+        ramflux_protocol::qualified_device_id(&root, recipient_device_id)?
     };
     let root = account.client.device_root(&reference)?;
     let raw = crate::client::identity_authority::device_namespace::wire_device_id(&reference)?;

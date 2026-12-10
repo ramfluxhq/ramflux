@@ -135,7 +135,12 @@ impl TryFrom<&CustodyRefusal> for DmFsV3Refusal {
             | CustodyRefusal::AgentAuthorizationRequired
             | CustodyRefusal::AgentRetired
             | CustodyRefusal::RecipientUnreachable
-            | CustodyRefusal::OwnerContinuity => Err(value.clone()),
+            | CustodyRefusal::OwnerContinuity
+            | CustodyRefusal::RecipientPolicyUnavailable
+            | CustodyRefusal::RecipientBlocked
+            | CustodyRefusal::ReachClosed
+            | CustodyRefusal::SendCostRequired
+            | CustodyRefusal::SendCostRejected => Err(value.clone()),
         }
     }
 }

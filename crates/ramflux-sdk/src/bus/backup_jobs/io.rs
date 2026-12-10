@@ -13,8 +13,19 @@ use std::{
 };
 
 pub(super) fn check_space(path: &Path, needed: u64) -> Result<(), BackupFailure> {
-    let available = fs2::available_space(path)
-        .map_err(|_| BackupFailure::new(BackupFailureCode::Unreadable))?;
+    check_space_with_io_failure(path, needed, BackupFailureCode::Unreadable)
+}
+
+pub(super) fn check_output_space(path: &Path, needed: u64) -> Result<(), BackupFailure> {
+    check_space_with_io_failure(path, needed, BackupFailureCode::NotWritable)
+}
+
+fn check_space_with_io_failure(
+    path: &Path,
+    needed: u64,
+    io_failure: BackupFailureCode,
+) -> Result<(), BackupFailure> {
+    let available = fs2::available_space(path).map_err(|_| BackupFailure::new(io_failure))?;
     if available < needed {
         return Err(BackupFailure {
             code: BackupFailureCode::InsufficientSpace,

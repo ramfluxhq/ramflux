@@ -91,6 +91,14 @@ impl AgentRecordStore {
         )
     }
 
+    /// Every stored record of this owner.
+    ///
+    /// # Errors
+    /// The refusals of `load`.
+    pub(crate) fn records(&self) -> Result<Vec<StoredAgentRecord>, SdkError> {
+        self.all()
+    }
+
     /// Every stored record of this owner, loaded through `load` (so each one is checked).
     fn all(&self) -> Result<Vec<StoredAgentRecord>, SdkError> {
         let mut records = Vec::new();

@@ -71,6 +71,7 @@ pub(super) async fn seal_content_with_identity(
     let route = crate::client::routed::Route::from_inner(&inner)?;
     let sealed = Box::pin(account.client.seal_routed_as(engine, &message, &inner, route)).await?;
     let envelope = crate::dm::gateway_generated_envelope_from_sealed(
+        &account.client,
         &engine.sealing_config()?,
         &mut message,
         sealed,
@@ -126,6 +127,7 @@ pub(super) type OwnCopyProbe = Box<dyn Fn(&str) -> bool + Send>;
 
 #[derive(Default)]
 pub(super) struct Gateway {
+    seeded_mls: Option<(Arc<native::NativeGateway>, ramflux_protocol::custody::DeviceRef)>,
     pub sessions: BTreeMap<String, usize>,
     pub sent: Vec<ramflux_protocol::Envelope>,
     /// Every submitted envelope, whatever the gateway answered.
@@ -184,6 +186,15 @@ pub(super) struct Gateway {
 }
 
 impl Gateway {
+    /// The channel-backed source session uses the same real MLS services as its TLS peer.
+    pub(super) fn mls_response(
+        &self,
+        frame: &GatewayClientFrame,
+    ) -> Case<Option<GatewayServerFrame>> {
+        let (native, device) = self.seeded_mls.as_ref().ok_or("seeded MLS gateway missing")?;
+        native.mls_frame(device, frame)
+    }
+
     /// Envelopes the task courier submitted, without the own-device copies the same account
     /// sends through this gateway.
     #[cfg(feature = "durability-test-hooks")]
@@ -261,7 +272,7 @@ pub(super) fn seed_pair(a: &RamfluxClient, b: &RamfluxClient) -> Result<(), SdkE
     .with_collapse_key_from_x3dh_sk(&[17; 32], &[4; 32])?;
     a.persist_pair(&ai, &bi, &[4; 32], &send)?;
     b.persist_pair(&bi, &ai, &[4; 32], &recv)?;
-    Ok(())
+    crate::client::native_test_support::mls::install_dm(a, b)
 }
 
 impl Fixture {
@@ -348,6 +359,11 @@ impl Fixture {
                 )?;
             }
         }
+        let clients = std::iter::once(&peer.client)
+            .chain(std::iter::once(&sibling.client))
+            .chain(peer2.iter().map(|second| &second.client))
+            .collect::<Vec<_>>();
+        crate::client::native_test_support::mls::ensure_dm_cohort(&source.client, &clients)?;
         seed_pair(&source.client, &peer.client)?;
         seed_pair(&source.client, &sibling.client)?;
         if let Some(second) = &peer2 {
@@ -382,7 +398,7 @@ impl Fixture {
         let certified = rcgen::generate_simple_self_signed(vec!["test-gateway".into()])?;
         std::fs::write(root.join("ca.pem"), certified.cert.pem())?;
         let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()
@@ -395,6 +411,15 @@ impl Fixture {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let native = Arc::new(native::NativeGateway::new(&root)?);
+        let branch = source.client.device_branch.as_ref().ok_or("native source branch")?;
+        gateway.lock().map_err(|_| "gateway")?.seeded_mls = Some((
+            Arc::clone(&native),
+            ramflux_protocol::custody::DeviceRef {
+                account_anchor: source.client.own_account_anchor()?,
+                device_id: branch.device_id.clone(),
+                device_epoch: branch.device_epoch,
+            },
+        ));
         let shared = gateway.clone();
         let server = tokio::spawn(async move {
             let mut connections = tokio::task::JoinSet::new();
@@ -472,6 +497,7 @@ impl Fixture {
             )?,
             self.peer.client.call_local_endpoint()?,
             vec![self.source.client.call_local_endpoint()?],
+            false,
             now_unix_timestamp(),
         )?;
         let mut control = caller.pending[0].clone();
@@ -538,6 +564,7 @@ async fn serve(
     let connection = ramflux_protocol::encode_base64url(ramflux_crypto::random_32()?);
     let _disconnect = native::Connection(native, connection.clone());
     let mut native_session = None;
+    let mut native_device = None;
     let mut push = false;
     let mut call_generation: Option<String> = None;
     let mut session_target = String::new();
@@ -568,6 +595,7 @@ async fn serve(
                 } = &response
                 {
                     native_session = Some(session.session_id.clone());
+                    native_device = Some(session.device_ref.clone());
                 }
                 ramflux_transport::write_gateway_session_json(&mut stream, &response).await?;
             }
@@ -603,6 +631,14 @@ async fn serve(
             fetch_entry_response(shared, &value)?
         } else {
             let frame: GatewayClientFrame = serde_json::from_value(value)?;
+            let mls_response = match native_device.as_ref() {
+                Some(device) => native.mls_frame(device, &frame)?,
+                None => None,
+            };
+            if let Some(response) = mls_response {
+                ramflux_transport::write_gateway_session_json(&mut stream, &response).await?;
+                continue;
+            }
             let response = match frame {
                 GatewayClientFrame::Open { open } => {
                     session_target = open.target_delivery_id.clone();
@@ -1085,7 +1121,7 @@ async fn refuse_fixture_call(
     submit: &GatewaySubmitFrame,
     generation: Option<&str>,
 ) -> Case {
-    let Some(context) = &submit.call_context else { return Ok(()) };
+    let Some(context) = submit.call_context.as_deref() else { return Ok(()) };
     context.validate()?;
     if generation != Some(context.session_generation.as_str())
         || context.session_id != "courier-session"

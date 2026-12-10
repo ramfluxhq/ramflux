@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Sylvode LLC
 
-//! Client QUIC listener, dispatch context, and request metrics.
+//! Client QUIC listener, dispatch context, and request metrics. The TCP-TLS listener in
+//! `tcp_service` shares the context, the dispatch bound and the runtime.
 
 use crate::client_quic::relay_client_quic_route;
-use crate::config::{now_unix_seconds, relay_client_quic_addr, validate_relay_client_quic_tls};
+use crate::config::{
+    now_unix_seconds, relay_client_quic_addr, relay_client_quic_dispatch_max,
+    validate_relay_client_quic_tls,
+};
 #[cfg(feature = "itest-quic-fault")]
 use crate::itest_quic_fault;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -53,6 +57,55 @@ pub(crate) struct RelayClientQuicContext {
     pub(crate) state: Arc<Mutex<ramflux_node_core::RelayCacheState>>,
     #[allow(dead_code)]
     pub(crate) config: Arc<ramflux_node_core::NodeServiceConfig>,
+    /// Bounds the dispatches running on the blocking pool across all connections. A request waits
+    /// for a permit asynchronously and its connection accepts no further stream meanwhile, so
+    /// back-pressure reaches the clients instead of growing the blocking pool.
+    pub(crate) dispatch_permits: Arc<tokio::sync::Semaphore>,
+}
+
+/// Runs one dispatch (trust snapshot read, v3 verification and the synchronous store commit) on the
+/// blocking pool, bounded by `context.dispatch_permits`. The trust cache lock is held only to clone
+/// the snapshot, so concurrent requests verify and commit in parallel and the store's commit writer
+/// can batch them. The in-flight guard travels with the blocking task and is handed back, so it
+/// outlives the dispatch even if the connection task is cancelled; a failed task answers `500`.
+pub(crate) async fn dispatch_off_runtime(
+    context: &RelayClientQuicContext,
+    request: Arc<ramflux_transport::GatewayQuicRequest>,
+    in_flight: ramflux_node_core::InFlightGuard,
+) -> (Option<ramflux_node_core::InFlightGuard>, ramflux_transport::GatewayQuicResponse) {
+    let Ok(permit) = Arc::clone(&context.dispatch_permits).acquire_owned().await else {
+        return (Some(in_flight), dispatch_failure_response(503, "relay dispatch unavailable"));
+    };
+    let dispatch_context = context.clone();
+    let task = tokio::task::spawn_blocking(move || {
+        let trust_cache = dispatch_context
+            .trust_snapshot_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let response = relay_client_quic_dispatch(
+            &request,
+            &dispatch_context.metrics,
+            &trust_cache,
+            &dispatch_context.store,
+            &dispatch_context.state,
+            &dispatch_context.node_id,
+            now_unix_seconds(),
+        );
+        drop((dispatch_context, permit));
+        (in_flight, response)
+    });
+    match task.await {
+        Ok((in_flight, response)) => (Some(in_flight), response),
+        Err(error) => {
+            tracing::error!(%error, "relay client QUIC dispatch task failed");
+            (None, dispatch_failure_response(500, "relay dispatch task failed"))
+        }
+    }
+}
+
+fn dispatch_failure_response(status: u16, error: &str) -> ramflux_transport::GatewayQuicResponse {
+    ramflux_transport::GatewayQuicResponse { status, body: serde_json::json!({ "error": error }) }
 }
 
 /// Routes a request while recording ingress/rejection metrics and logging the fail-closed reason for
@@ -104,6 +157,10 @@ pub(crate) fn serve_relay_client_quic(
 ) -> anyhow::Result<()> {
     let addr = relay_client_quic_addr()?;
     let server_config = validate_relay_client_quic_tls(config)?;
+    // The TCP-TLS carrier shares the QUIC address (as the gateway does) and is bound here, so a
+    // taken port or bad credentials fail startup.
+    let tcp_listener = crate::tcp_service::bind_relay_client_tcp(addr, config)?;
+    let dispatch_max = relay_client_quic_dispatch_max()?;
     let context = RelayClientQuicContext {
         metrics: RelayClientQuicMetrics::default(),
         trust_snapshot_cache,
@@ -111,6 +168,7 @@ pub(crate) fn serve_relay_client_quic(
         store,
         state,
         config: Arc::new(config.clone()),
+        dispatch_permits: Arc::new(tokio::sync::Semaphore::new(dispatch_max)),
     };
     ramflux_node_core::spawn_service_worker("ramflux-relay-client-quic", move |shutdown| {
         let mut builder = tokio::runtime::Builder::new_multi_thread();
@@ -123,13 +181,22 @@ pub(crate) fn serve_relay_client_quic(
             }
         };
         runtime.block_on(async move {
+            let quic_context = context.clone();
+            let quic = async move {
+                if let Err(error) = run_relay_client_quic(addr, server_config, quic_context).await {
+                    tracing::error!(%error, "relay client QUIC listener stopped");
+                }
+            };
+            let tcp = async move {
+                if let Err(error) =
+                    crate::tcp_service::run_relay_client_tcp(tcp_listener, context).await
+                {
+                    tracing::error!(%error, "relay client TCP-TLS listener stopped");
+                }
+            };
             tokio::select! {
                 () = shutdown.cancelled() => {}
-                result = run_relay_client_quic(addr, server_config, context) => {
-                    if let Err(error) = result {
-                        tracing::error!(%error, "relay client QUIC listener stopped");
-                    }
-                }
+                ((), ()) = async { tokio::join!(quic, tcp) } => {}
             }
         });
         ramflux_node_core::drain_service_runtime(runtime);
@@ -177,27 +244,12 @@ pub(crate) async fn handle_relay_client_quic_connection(
                             continue;
                         }
                     };
-                let Some(_request) = ramflux_node_core::begin_service_request() else {
+                let Some(in_flight) = ramflux_node_core::begin_service_request() else {
                     return;
                 };
-                // Ingress gate only: metrics + fail-closed routing. Object requests run through the
-                // v3 verifier gate (non-v3 -> 401, unauthorized -> 403, verified -> 501); the pinned
-                // trust snapshot is the authority and no data plane is wired yet.
-                let response = {
-                    let trust_cache = context
-                        .trust_snapshot_cache
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    relay_client_quic_dispatch(
-                        &request,
-                        &context.metrics,
-                        &trust_cache,
-                        &context.store,
-                        &context.state,
-                        &context.node_id,
-                        now_unix_seconds(),
-                    )
-                };
+                let request = Arc::new(request);
+                let (_in_flight, response) =
+                    dispatch_off_runtime(&context, Arc::clone(&request), in_flight).await;
                 // T24-A3 (itest-quic-fault only): after the business commit above and before the
                 // response is written, optionally drop/hold the connection to exercise the SDK's
                 // ambiguous-commit retry. Absent entirely in the default/release build.

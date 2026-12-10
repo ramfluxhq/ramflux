@@ -116,6 +116,9 @@ pub(super) fn apply_fixed_base_in_transaction(
         .ok_or_else(unsupported)?;
     let cells = Cells::read(rule, header, input)?;
     match rule.id {
+        "sql/runtime_actor_state/custody-issued-revision" => {
+            super::super::pairing::issued_revision::merge_one(db, cells.text(0)?, cells.bytes(1)?)?;
+        }
         "sql/account_erasure_generation" => {
             let changed=db.execute("UPDATE account_erasure_generation SET generation=max(generation,?1) WHERE singleton=1",params![cells.integer(1)?])?;
             if changed != 1 {
@@ -142,17 +145,6 @@ pub(super) fn apply_fixed_base_in_transaction(
         }
         "sql/object_payload_dependency" => {
             db.execute("INSERT INTO object_payload_dependency(parent_commitment,child_commitment) VALUES(?1,?2) ON CONFLICT DO NOTHING",params![cells.text(0)?,cells.text(1)?])?;
-        }
-        "sql/group_service_body_fence" => {
-            let changed = db.execute(
-                "INSERT INTO group_service_body_fence(message_id, body_hash) VALUES(?1, ?2)
-                 ON CONFLICT(message_id) DO UPDATE SET body_hash=excluded.body_hash
-                 WHERE group_service_body_fence.body_hash=excluded.body_hash",
-                params![cells.text(0)?, cells.bytes(1)?],
-            )?;
-            if changed != 1 {
-                return Err(conflict());
-            }
         }
         "sql/account_mac_bundle/portable" => {
             super::super::mac_subkeys::full::import_into_private_generation(

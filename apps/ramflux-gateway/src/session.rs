@@ -79,6 +79,7 @@ pub(crate) async fn handle_gateway_quic_connection(
                     store,
                     hub: Arc::clone(&listener.hub),
                     remote_addr: connection.remote_address(),
+                    frame_budget: Arc::clone(&listener.frame_budget),
                 };
                 #[cfg(test)]
                 context.hub.captured_stream(context.remote_addr);
@@ -119,9 +120,14 @@ pub(crate) async fn handle_gateway_quic_stream_with_connection(
     admitted_at: Instant,
 ) -> anyhow::Result<()> {
     let read_started = Instant::now();
+    let charge = context.ingress_charge();
     let bytes = tokio::time::timeout_at(
         tokio::time::Instant::from_std(admitted_at + GATEWAY_FIRST_FRAME_TIMEOUT),
-        ramflux_transport::GatewaySessionFrameSource::recv_frame(&mut recv),
+        ramflux_transport::read_ingress_quic_frame(
+            &mut recv,
+            ramflux_transport::MAX_GATEWAY_FRAME_BYTES,
+            &charge,
+        ),
     )
     .await??;
     if crate::custody::is_open(&bytes) {
@@ -184,6 +190,7 @@ pub(crate) async fn handle_gateway_session_stream(
     context: GatewayQuicContext,
     first_frame: ramflux_node_core::GatewayClientFrame,
 ) -> anyhow::Result<()> {
+    let recv = ramflux_transport::IngressFrameSource::new(recv, context.ingress_charge());
     handle_gateway_session_transport(Box::new(send), Box::new(recv), context, first_frame).await
 }
 
@@ -192,9 +199,14 @@ pub(crate) async fn handle_gateway_tcp_tls_stream(
     context: GatewayQuicContext,
     started: Instant,
 ) -> anyhow::Result<()> {
+    let charge = context.ingress_charge();
     let bytes = tokio::time::timeout_at(
         tokio::time::Instant::from_std(started + GATEWAY_FIRST_FRAME_TIMEOUT),
-        ramflux_transport::GatewaySessionFrameSource::recv_frame(&mut stream),
+        ramflux_transport::read_ingress_stream_frame(
+            &mut stream,
+            ramflux_transport::MAX_GATEWAY_FRAME_BYTES,
+            &charge,
+        ),
     )
     .await??;
     if crate::custody::is_open(&bytes) {
@@ -209,33 +221,75 @@ pub(crate) async fn handle_gateway_tcp_tls_stream(
         };
         return Box::pin(crate::custody::tcp(stream, context, &bytes, permit)).await;
     }
-    let (recv, send) = tokio::io::split(stream);
     let first = crate::ingress::parse(&bytes, context.remote_addr.ip())?;
-    if let crate::ingress::Ingress::Rejected(response) = first {
-        let mut send = Box::new(send);
-        ramflux_transport::write_gateway_session_json(&mut *send, &response).await?;
-        return Ok(());
-    }
     if let crate::ingress::Ingress::Session(frame) = first {
-        handle_gateway_session_transport(Box::new(send), Box::new(recv), context, *frame).await?;
-    } else {
-        let mut send = Box::new(send);
-        let crate::ingress::Ingress::Request(request) = first else {
-            anyhow::bail!("gateway ingress dispatch mismatch");
+        let (recv, send) = tokio::io::split(stream);
+        let recv = ramflux_transport::IngressFrameSource::new(recv, charge);
+        return handle_gateway_session_transport(Box::new(send), Box::new(recv), context, *frame)
+            .await;
+    }
+    serve_gateway_tcp_tls_requests(stream, &context, first).await
+}
+
+/// A TCP-TLS request connection waits this long for its next request after a reply. It is longer
+/// than the client's idle close of a kept request connection, so the client closes first.
+const GATEWAY_TCP_REQUEST_IDLE: std::time::Duration = std::time::Duration::from_secs(75);
+
+/// Serves one request after another on a TCP-TLS request connection, as a QUIC request connection
+/// serves one request per stream. The connection ends after a rejected frame, when the client
+/// closes it or sends anything but a request, after [`GATEWAY_TCP_REQUEST_IDLE`] without a
+/// request, and on service shutdown. A client that sends one request and closes is served as
+/// before.
+async fn serve_gateway_tcp_tls_requests(
+    mut stream: ramflux_transport::GatewayTcpTlsStream,
+    context: &GatewayQuicContext,
+    first: crate::ingress::Ingress,
+) -> anyhow::Result<()> {
+    let mut ingress = first;
+    let charge = context.ingress_charge();
+    loop {
+        let request = match ingress {
+            crate::ingress::Ingress::Request(request) => request,
+            crate::ingress::Ingress::Rejected(response) => {
+                ramflux_transport::write_gateway_session_json(&mut stream, &response).await?;
+                return Ok(());
+            }
+            // A session is opened on a connection of its own, never after a request.
+            crate::ingress::Ingress::Session(_) => return Ok(()),
         };
-        let Some(_request) = ramflux_node_core::begin_service_request() else {
+        {
+            let Some(_request) = ramflux_node_core::begin_service_request() else {
+                return Ok(());
+            };
+            let response = dispatch_quic_json_request(
+                &context.router,
+                request,
+                context.remote_addr.ip(),
+                &context.gateway_id,
+            )
+            .await?;
+            ramflux_transport::write_gateway_session_json(&mut stream, &response).await?;
+        }
+        let shutdown = ramflux_node_core::service_shutdown_token();
+        let next = tokio::select! {
+            () = shutdown.cancelled() => return Ok(()),
+            next = tokio::time::timeout(
+                GATEWAY_TCP_REQUEST_IDLE,
+                ramflux_transport::read_ingress_stream_frame(
+                    &mut stream,
+                    ramflux_transport::MAX_GATEWAY_FRAME_BYTES,
+                    &charge,
+                ),
+            ) => next,
+        };
+        let Ok(Ok(bytes)) = next else {
             return Ok(());
         };
-        let response = dispatch_quic_json_request(
-            &context.router,
-            request,
-            context.remote_addr.ip(),
-            &context.gateway_id,
-        )
-        .await?;
-        ramflux_transport::write_gateway_session_json(&mut *send, &response).await?;
+        if crate::custody::is_open(&bytes) {
+            return Ok(());
+        }
+        ingress = crate::ingress::parse(&bytes, context.remote_addr.ip())?;
     }
-    Ok(())
 }
 
 pub(crate) async fn handle_gateway_session_transport(
@@ -244,6 +298,10 @@ pub(crate) async fn handle_gateway_session_transport(
     context: GatewayQuicContext,
     first_frame: ramflux_node_core::GatewayClientFrame,
 ) -> anyhow::Result<()> {
+    // Group sessions are anonymous: no `Open`, no `Auth`, no device authority (spec r1.2 2.1).
+    if crate::group_direct::starts_direct_group(&first_frame) {
+        return crate::group_direct::run(send, recv, context, first_frame).await;
+    }
     Box::pin(handle_gateway_session_transport_inner(send, recv, context, first_frame, None)).await
 }
 
@@ -445,8 +503,11 @@ pub(crate) async fn validate_native_frame(
     crate::session_grant::require_live_native(&key, grant, &runtime.branch_public_key, now)?;
     let capability = match frame {
         Frame::OwnDeviceFanout { .. } => "sync",
-        Frame::VoiceLease { .. } => "call",
-        Frame::PrekeyPublish { .. } | Frame::IdentityRegister { .. } => "register",
+        Frame::VoiceLease { .. } | Frame::TurnCredential { .. } => "call",
+        Frame::PrekeyPublish { .. }
+        | Frame::IdentityRegister { .. }
+        | Frame::KeyPackagePublish { .. }
+        | Frame::KeyPackageStatus {} => "register",
         _ => "message",
     };
     anyhow::ensure!(
@@ -974,6 +1035,23 @@ pub(crate) async fn run_gateway_session_loop_until_closed(
             }
             match frame {
                 ramflux_node_core::GatewayClientFrame::Submit { submit } => {
+                    // Diagnostics (C-9): the request id is the join key with the client log.
+                    // It is client-chosen, so only a short token-shaped id is logged.
+                    let request_id = submit.signed_request.request_id.as_str();
+                    let logged_id = if request_id.len() <= 64
+                        && request_id
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                    {
+                        request_id
+                    } else {
+                        "invalid"
+                    };
+                    tracing::debug!(
+                        target: "ramflux_gateway_diag",
+                        request_id = %logged_id,
+                        "gateway submit received"
+                    );
                     handle_gateway_submit(&send, &context, &runtime, &submit).await?;
                 }
                 ramflux_node_core::GatewayClientFrame::OwnDeviceFanout { fanout } => {
@@ -1030,6 +1108,9 @@ pub(crate) async fn run_gateway_session_loop_until_closed(
                     )
                     .await;
                 }
+                ramflux_node_core::GatewayClientFrame::PushRouteTest { request } => {
+                    crate::push_test::handle(&send, &context, &runtime, *request).await;
+                }
                 ramflux_node_core::GatewayClientFrame::PushRouteDeregister { request } => {
                     let queue = route_control.get_or_insert_with(|| {
                         crate::push_registration::RouteControlQueue::for_session(
@@ -1047,6 +1128,9 @@ pub(crate) async fn run_gateway_session_loop_until_closed(
                 }
                 ramflux_node_core::GatewayClientFrame::VoiceLease { request } => {
                     crate::voice::handle(&send, &context, &runtime, &request).await?;
+                }
+                ramflux_node_core::GatewayClientFrame::TurnCredential { request } => {
+                    crate::turn_credentials::handle(&send, &context, &runtime, &request).await?;
                 }
                 ramflux_node_core::GatewayClientFrame::Attachment { request } => {
                     crate::attachment::handle(&send, &context, &runtime, &request).await?;
@@ -1072,6 +1156,38 @@ pub(crate) async fn run_gateway_session_loop_until_closed(
                 ramflux_node_core::GatewayClientFrame::Nack { nack } => {
                     handle_gateway_nack(&send, &context, &runtime, &nack).await?;
                 }
+                frame @ (ramflux_node_core::GatewayClientFrame::KeyPackagePublish { .. }
+                | ramflux_node_core::GatewayClientFrame::KeyPackageStatus {}
+                | ramflux_node_core::GatewayClientFrame::KeyPackageFetch { .. }
+                | ramflux_node_core::GatewayClientFrame::DmOrder { .. }) => {
+                    crate::mls_dm::handle(&send, &context, &runtime, frame).await?;
+                }
+                ramflux_node_core::GatewayClientFrame::DevicePolicy { device_class, muted } => {
+                    if let Err(error) = crate::device_policy::handle_device_policy(
+                        &context,
+                        &runtime,
+                        device_class,
+                        muted,
+                    )
+                    .await
+                    {
+                        tracing::warn!(%error, "device policy not recorded");
+                    }
+                }
+                ramflux_node_core::GatewayClientFrame::Activity {} => {
+                    if let Err(error) =
+                        crate::device_policy::handle_activity(&context, &runtime).await
+                    {
+                        tracing::warn!(%error, "device activity not recorded");
+                    }
+                }
+                ramflux_node_core::GatewayClientFrame::NotificationsCleared {} => {
+                    if let Err(error) =
+                        crate::device_policy::handle_notifications_cleared(&context, &runtime).await
+                    {
+                        tracing::warn!(%error, "notifications cleared not recorded");
+                    }
+                }
                 ramflux_node_core::GatewayClientFrame::Heartbeat { now } => {
                     write_gateway_handle(
                         &send,
@@ -1091,7 +1207,10 @@ pub(crate) async fn run_gateway_session_loop_until_closed(
                     }
                 }
                 ramflux_node_core::GatewayClientFrame::Open { .. }
-                | ramflux_node_core::GatewayClientFrame::Auth { .. } => {
+                | ramflux_node_core::GatewayClientFrame::Auth { .. }
+                | ramflux_node_core::GatewayClientFrame::GroupOpen { .. }
+                | ramflux_node_core::GatewayClientFrame::GroupIdent { .. }
+                | ramflux_node_core::GatewayClientFrame::Group { .. } => {
                     write_gateway_handle(
                         &send,
                         &ramflux_node_core::GatewayServerFrame::Nack {
@@ -1813,6 +1932,12 @@ pub(crate) mod tests {
                 replay: ramflux_node_core::test_support::federation_fixtures::gateway_replay_fixture_config(),
                 pre_auth: None,
                 public_listen_addr: "127.0.0.1:0".to_owned(),
+                tcp_tls: ramflux_node_core::GatewayTcpTlsLimits::default(),
+                quic: ramflux_node_core::GatewayQuicLimits::default(),
+                inbound_frame_budget_bytes:
+                    ramflux_node_core::DEFAULT_GATEWAY_INBOUND_FRAME_BUDGET_BYTES,
+                inbound_frame_budget_per_source_bytes:
+                    ramflux_node_core::DEFAULT_GATEWAY_INBOUND_FRAME_BUDGET_PER_SOURCE_BYTES,
             }),
             signaling: None,
             relay: None,
@@ -1844,6 +1969,7 @@ pub(crate) mod tests {
             store,
             hub: Arc::new(crate::GatewaySessionHub::default()),
             remote_addr: "127.0.0.1:50000".parse()?,
+            frame_budget: crate::state::test_frame_budget(),
         })
     }
 }

@@ -11,7 +11,22 @@ Events carry `seq` and `at`.
 attended-frontend marker (an empty topic list). The ephemeral topics are
 `state.changed`, `account.restore.finished`, `mcp.approval.request`, and
 `message.transient`. That opener acknowledges `{"subscribed": true}` and
-delivers those live events. A journal topic, including `*`, is refused with
+delivers those live events.
+
+`account.session.changed` is not one of those topics and is not read from the
+journal. After the daemon commits a session change, it pushes the event to
+every live connection (local socket and C ABI), including connections that
+never touched the account. A reader of `account.list` after the event sees
+the new state. The body is
+`{local_account_id, state, reason, generation}` and carries no secrets.
+`state` is `unlocked`, `locked`, or `removed`. `reason` is `lock`,
+`sign_out`, `unlock`, `switch`, `created`, `restored`, `removed`, or
+`app_lock`. `generation` increases by one per account for each event in this
+daemon process. Each connection keeps a bounded queue of these frames: a
+newer frame for one account replaces only that account's pending frame.
+`account.app_lock.changed` stays on its own last-frame slot. App-lock engage
+uses reason `app_lock`. An unlock that also releases the fence uses reason
+`unlock` and still sends `account.app_lock.changed`. A journal topic, including `*`, is refused with
 `unsupported reader request` when the account reader is open, and `*` is refused
 the same way before the reader exists. `bus.subscribe` is the supported
 live-update method for phones.
@@ -36,9 +51,35 @@ On refusal, reload the account's read models and subscribe from the returned
 head, retaining subsequent events while reconciling the snapshot. The ordinary
 read-model/snapshot APIs and the subscription cursor must both participate in
 this reconciliation; an old cached view alone cannot fill a journal gap.
-A slow client receives `stream.lagged` with `last_delivered_seq`, `dropped_frame_id` and `dropped_topic` and reconnects
+A client whose daemon-side queue overflows receives `stream.lagged` with `last_delivered_seq`, `dropped_frame_id` and `dropped_topic` and reconnects
 from that cursor. Replay is bounded and the account writer never waits for a
 slow subscriber. Account lock or daemon stop closes the stream.
+
+## Slow consumers and connection close
+
+A slow consumer is handled in two distinct ways:
+
+1. **Queue overflow (lag notice).** `stream.lagged` is sent only when the daemon-side
+   per-connection outbound queue (64 frames) nearly fills while the socket still accepts writes.
+   The daemon then queues one final `stream.lagged` frame for the overflowing subscription
+   (existing frame shape; no new reason value) and drops that subscription. The notice keeps FIFO
+   order: it arrives after every frame the subscription already delivered.
+2. **Blocked socket (write deadline).** Each socket write has a 10 second deadline, extended to
+   60 seconds once a subscription on the connection has lagged. A client that stops reading
+   altogether blocks the socket before the queue can overflow, so no lag frame can be delivered:
+   after the deadline the daemon closes the whole connection and the client reads EOF ("local
+   bus closed") without a `stream.lagged` frame, possibly after draining frames already in the
+   socket buffer. The daemon keeps running and accepts a new connection.
+
+Clients must treat EOF as "reconnect, then resubscribe from the last applied cursor (or take a
+new snapshot)". EOF is never an account lock: a lock arrives as an explicit app-lock frame.
+Do not rely on receiving `stream.lagged` before EOF.
+
+Every close is logged once at target `ramflux_sdk::bus` with `connection_id`, a typed `reason`
+and `queued` (frames still queued): `peer_eof`, `write_timeout`, `write_error`,
+`outbound_closed`, `connection_error` or `shutdown`. Every connection still open when the daemon
+shuts down logs exactly one line with reason `shutdown`. A `stream.lagged` that cannot be queued is
+logged with reason `outbound_full` or `outbound_closed`. No payloads or secrets are logged.
 
 ## Bounded journal pages
 
@@ -135,3 +176,10 @@ the journal's retention and resync rules.
 - Progress snapshots are published at most once every 250 ms per transfer; phase changes are
   always published. `seq` increases monotonically across the account journal.
 - The body holds no paths, file names, captions, keys, grants or raw errors.
+
+A download uses the same topic. `transfer_id` and `import_id` are the import id.
+`message_id`, `index`, and `operation_id` are the admitting import. `operation_id` is the
+`operation_id` from that import body. `paused` is true while a user pause holds the worker.
+Byte counts are the verified ciphertext bitmap, not a guessed progress. `phase` stays
+`pending` across pause and resume; each of those publishes a new journal revision. List rows
+carry the same identity fields and the same `paused` value.

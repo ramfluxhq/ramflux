@@ -7,8 +7,7 @@ use super::*;
 #[test]
 fn r6_one_requesters_sixteen_unanswered_sources_do_not_block_another_requesters_grant() -> Case {
     let (root, mut agent, human) = pair("peer-admission-r6")?;
-    let bob =
-        runtime_tests::account(&root.join("bob"), "bob", None, Arc::new(AtomicBool::new(false)))?;
+    let bob = native_account(root.child("bob"), "bob")?;
     let bkey = crate::client::task::scoped("view", "other", "b")?;
     let a = (0..256)
         .map(|n| format!("a-{n}"))

@@ -2,11 +2,7 @@
 // Copyright (c) 2026 Sylvode LLC
 
 //! Account-owned call RPCs and bounded pair-control delivery, without a parallel scheduler.
-#[cfg(feature = "test-support")]
-pub use driver::lease_outcome::VoiceAdmissionProbe;
-
 use crate::client::call::state::LiveCall;
-use crate::client::identity_authority::NativeOperation;
 use crate::prelude::*;
 use ramflux_protocol::CallEndpoint;
 use serde_json::{Value, json};
@@ -25,7 +21,20 @@ pub(crate) async fn dispatch(
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let account_id = request_account_id(request)?;
     let account = local_bus_account_mut(state, account_id)?;
+    if request.method.starts_with("call.settings.") {
+        return call_settings::dispatch(account, request);
+    }
+    if request.method == "call.invite" {
+        let operation = request.operation_id.as_deref().unwrap_or(request.request_id.as_str());
+        crate::client::trust_pins::replay_terminal(account.client.account_db()?, operation)?;
+    }
     recover(account)?;
+    if request.method.starts_with("call.transport.") {
+        return call_transport::dispatch(account, request).await;
+    }
+    if request.method.starts_with("call.media.") {
+        return call_media::dispatch(account, request);
+    }
     let now = now_unix_timestamp();
     if request.method == "call.list" {
         return Ok(local_bus_ok(list(&account.client)?));
@@ -34,11 +43,13 @@ pub(crate) async fn dispatch(
         return invite(account, request, now).await;
     }
     let id = required(&request.body, "call_id")?;
-    if request.method == "call.media.session" {
+    let video_accept = if request.method == "call.answer" {
+        let answer: LocalBusCallAnswerRequest = serde_json::from_value(request.body.clone())?;
+        answer.video
+    } else {
         let _: LocalBusCallHangupRequest = serde_json::from_value(request.body.clone())?;
-        return media(account, id);
-    }
-    let _: LocalBusCallHangupRequest = serde_json::from_value(request.body.clone())?;
+        false
+    };
     if request.method == "call.answer" {
         account.client.reserve_call_audio(id)?;
     }
@@ -51,9 +62,14 @@ pub(crate) async fn dispatch(
                 && next.row.state == "incoming_ringing"
                 && !next.expired(now) =>
         {
+            next.video.set_accept(video_accept);
             next.request_answer();
         }
-        "call.answer" => next.answer(now)?,
+        "call.answer" => {
+            tracing::info!(target: "rf_diag", kind = "voice_startup", stage = "answer_requested", session_id = id);
+            next.video.set_accept(video_accept);
+            next.answer(now)?;
+        }
         "call.reject" => next.end(true, now)?,
         "call.hangup" => next.end(false, now)?,
         _ => return Err(invalid("unknown call method")),
@@ -84,7 +100,7 @@ async fn invite(
     if account.client.voice_calls.values().any(|c| c.row.state != "ended") {
         return Err(invalid("account busy"));
     }
-    let _: LocalBusCallInviteRequest = serde_json::from_value(request.body.clone())?;
+    let invite_request: LocalBusCallInviteRequest = serde_json::from_value(request.body.clone())?;
     if live_session_lacks_call_resolution(account) {
         return Err(SdkError::CapabilityDenied(
             "voice calls are unavailable: the home node did not negotiate call resolution".into(),
@@ -127,12 +143,20 @@ async fn invite(
         })
         .collect();
     let id = new_call_id()?;
+    let operation = request.operation_id.as_deref().unwrap_or(request.request_id.as_str());
+    if crate::client::trust_pins::load_pin(&account.client, root)?
+        .is_some_and(|pin| pin.pending_anchor.is_some())
+    {
+        crate::client::trust_pins::store_terminal(&account.client, operation, root, now)?;
+        return Err(crate::client::trust_pins::identity_pending(root));
+    }
     account.client.reserve_call_audio(&id)?;
     let mut call = LiveCall::outgoing(
         id.clone(),
         conversation.into(),
         account.client.call_local_endpoint()?,
         invited,
+        invite_request.video,
         now,
     )?;
     call.media_held = true;
@@ -182,37 +206,12 @@ pub(crate) fn recover(account: &mut LocalBusAccountState) -> Result<(), SdkError
     }
     Ok(())
 }
-fn media(account: &mut LocalBusAccountState, id: &str) -> Result<LocalBusDispatchResult, SdkError> {
-    // In-process ownership refuses generic export before admission work, key
-    // reads, JSON, or the one-shot cache. Direct and compatibility dispatch
-    // both reach this function, including a socket that skipped the C ABI.
-    if account.client.media_ownership == crate::bus::protocol::MediaOwnership::InProcess {
-        return Err(SdkError::LocalBusPermissionDenied);
-    }
-    account.client.require_native_operation(
-        &account.client.owned_device_identity()?,
-        NativeOperation::Call,
-    )?;
-    let c =
-        account.client.voice_calls.get_mut(id).ok_or_else(|| invalid("media keys unavailable"))?;
-    if c.media_held {
-        return Err(invalid("call resolution missing"));
-    }
-    if c.row.state != "active" || c.media_taken {
-        return Err(invalid(
-            "media session unavailable; start a fresh call before restarting the media engine",
-        ));
-    }
-    let allocation = c.allocation.as_ref().ok_or_else(|| invalid("allocation unavailable"))?;
-    let receive = c.receive_key.as_ref().ok_or_else(|| invalid("receive key unavailable"))?;
-    let outgoing = c.local == c.caller;
-    let value = json!({"relay":{"endpoint":allocation.endpoint,"token":allocation.token,"rebind_key":allocation.rebind_key,"lease_id":allocation.lease_id,"side":allocation.side},
-        "sframe":{"cipher_suite":5,"send":{"kid":u64::from(!outgoing),"base_key":ramflux_protocol::encode_base64url(c.send_key.as_ref())},
-        "receive":{"kid":u64::from(outgoing),"base_key":ramflux_protocol::encode_base64url(receive.as_ref())}}});
-    // This contract's client always restarts at counter zero. Never return a used key twice.
-    c.media_taken = true;
-    Ok(local_bus_ok(value))
-}
+#[path = "call_media.rs"]
+mod call_media;
+#[path = "call_settings.rs"]
+mod call_settings;
+#[path = "call_transport.rs"]
+pub(crate) mod call_transport;
 #[path = "call_driver.rs"]
 mod driver;
 pub(crate) use driver::background::pass as signaling_pass;

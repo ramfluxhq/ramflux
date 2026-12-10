@@ -29,6 +29,9 @@ services:
       # v3 issuance material is operator-provided; the gateway fails closed when absent.
       RAMFLUX_GATEWAY_V3_ISSUER_SEED: "${RF_COMPOSE_GATEWAY_V3_ISSUER_SEED:?see deploy/compose-inputs.json migration}"
       RAMFLUX_GATEWAY_V3_ISSUER_CERT_FILE: "${RF_COMPOSE_GATEWAY_V3_ISSUER_CERT_FILE:?see deploy/compose-inputs.json migration}"
+      # Optional QUIC flow-control windows of the client-facing endpoint; empty keeps the defaults.
+      RAMFLUX_GATEWAY_QUIC_RECEIVE_WINDOW: "${RF_COMPOSE_GATEWAY_QUIC_RECEIVE_WINDOW:-}"
+      RAMFLUX_GATEWAY_QUIC_STREAM_RECEIVE_WINDOW: "${RF_COMPOSE_GATEWAY_QUIC_STREAM_RECEIVE_WINDOW:-}"
     volumes:
       - node-privacy:/etc/ramflux/config/node-identity
       - gateway-redb:/var/lib/ramflux/gateway
@@ -88,6 +91,10 @@ services:
       retries: 12
 
   ramflux-notify:
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
     image: ghcr.io/ramfluxhq/ramflux-notify:${RAMFLUX_VERSION:-dev}
     stop_grace_period: 5s
     build:
@@ -120,6 +127,10 @@ services:
       retries: 12
 
   ramflux-federation:
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
     image: ghcr.io/ramfluxhq/ramflux-federation:${RAMFLUX_VERSION:-dev}
     stop_grace_period: 5s
     build:
@@ -192,6 +203,10 @@ services:
       retries: 12
 
   ramflux-relay:
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
     image: ghcr.io/ramfluxhq/ramflux-relay:${RAMFLUX_VERSION:-dev}
     stop_grace_period: 5s
     build:
@@ -211,6 +226,9 @@ services:
       # No relay object HMAC key: v3 (Ed25519 issuer trust) is the only production
       # object data plane; the default/production relay loads no HMAC key (T22-A3).
       RAMFLUX_RELAY_CLIENT_QUIC_ADDR: "0.0.0.0:17447"
+      # Optional QUIC flow-control windows of the client-facing endpoint; empty keeps the defaults.
+      RAMFLUX_GATEWAY_QUIC_RECEIVE_WINDOW: "${RF_COMPOSE_GATEWAY_QUIC_RECEIVE_WINDOW:-}"
+      RAMFLUX_GATEWAY_QUIC_STREAM_RECEIVE_WINDOW: "${RF_COMPOSE_GATEWAY_QUIC_STREAM_RECEIVE_WINDOW:-}"
       # T23-A2b2b: the production relay serves the object-relay QUIC surface only against a fully
       # configured, offline-root-verified provider KEYRING. The
       # federation endpoint, the pinned offline-root PUBLIC key, and the issuer node id are REQUIRED
@@ -239,6 +257,8 @@ services:
       - ./secrets/federation:/etc/ramflux/federation:ro
     ports:
       - "${RAMFLUX_RELAY_CLIENT_QUIC_PORT:-17447}:17447/udp"
+      # TCP-TLS fallback for clients without a UDP path; same port and variable as QUIC.
+      - "${RAMFLUX_RELAY_CLIENT_QUIC_PORT:-17447}:17447/tcp"
     healthcheck:
       test: ["CMD", "/usr/local/bin/ramflux-relay", "--health-check"]
       interval: 10s
@@ -246,6 +266,10 @@ services:
       retries: 12
 
   ramflux-signaling:
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
     image: ghcr.io/ramfluxhq/ramflux-signaling:${RAMFLUX_VERSION:-dev}
     stop_grace_period: 5s
     build:
@@ -267,9 +291,6 @@ services:
       - signaling-redb:/var/lib/ramflux/signaling
       - ./config/signaling.toml:/etc/ramflux/config/signaling.toml:ro
       - ./certs/signaling:/etc/ramflux/mesh:ro
-    ports:
-      - "${RAMFLUX_SIGNALING_TURN_UDP_PORT:-3478}:3478/udp"
-      - "${RAMFLUX_SIGNALING_TURN_TCP_PORT:-3478}:3478/tcp"
     healthcheck:
       test: ["CMD", "/usr/local/bin/ramflux-signaling", "--health-check"]
       interval: 10s
@@ -277,6 +298,10 @@ services:
       retries: 12
 
   ramflux-retention:
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
     image: ghcr.io/ramfluxhq/ramflux-retention:${RAMFLUX_VERSION:-dev}
     stop_grace_period: 5s
     build:

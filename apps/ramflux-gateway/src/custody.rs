@@ -10,7 +10,7 @@ use ramflux_protocol::custody::{
     BindingMode, CUSTODY_RPC_PATH, CustodyClientFrame, CustodyMeshRequest, CustodyRefusal,
     CustodyServerFrame, CustodySession, MAX_CUSTODY_FRAME_BYTES, decode,
 };
-use ramflux_transport::{GatewayTcpTlsStream, read_custody_tcp_frame, write_custody_tcp_frame};
+use ramflux_transport::{GatewayTcpTlsStream, write_custody_tcp_frame};
 use std::{collections::BTreeSet, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use zeroize::Zeroizing;
@@ -68,6 +68,12 @@ fn take_test_rpc() -> Option<anyhow::Result<CustodyServerFrame>> {
 
 pub(crate) fn log_refusal(code: &CustodyRefusal) {
     tracing::warn!(reason = code.reason_code(), "custody connection refused");
+}
+
+// Labels describe the failed check without exposing channel or account material.
+fn binding_refused(stage: &'static str, reason: &'static str) -> CustodyRefusal {
+    tracing::warn!(stage, reason, "custody proxy binding refused");
+    CustodyRefusal::BindingRefused
 }
 
 fn classify_custody_close(error: &anyhow::Error) -> CustodyRefusal {
@@ -236,7 +242,7 @@ impl Proxy {
             return Err(CustodyRefusal::InvalidInput.into());
         };
         if mode == BindingMode::DirectExporter {
-            return Err(CustodyRefusal::BindingRefused.into());
+            return Err(binding_refused("open", "direct_exporter_at_proxy").into());
         }
         let node = rpc(context, &CustodyMeshRequest::NodeIdentity { record_hash: None })
             .await
@@ -255,11 +261,11 @@ impl Proxy {
         )
         .map_err(|_| CustodyRefusal::AuthorityUnavailable)?;
         if !node.envelope().body.channel_binding_modes.contains(&mode) {
-            return Err(CustodyRefusal::BindingRefused.into());
+            return Err(binding_refused("open", "mode_not_advertised").into());
         }
         if mode == BindingMode::NoChannelBinding {
             if !material.allow_unbound {
-                return Err(CustodyRefusal::BindingRefused.into());
+                return Err(binding_refused("open", "unbound_disabled").into());
             }
             crate::ingress_log::record(crate::ingress_log::Event::NoChannelBinding);
         }
@@ -283,7 +289,7 @@ impl Proxy {
                     && k.proxy_id == context.gateway_id
                     && k.audiences.contains(&audience)
             }) {
-                return Err(CustodyRefusal::BindingRefused.into());
+                return Err(binding_refused("open", "proxy_not_authorized").into());
             }
             Some(signer)
         } else {
@@ -341,6 +347,16 @@ impl Proxy {
         };
         let result = rpc(context, &request).await?;
         if matches!(
+            &result,
+            CustodyServerFrame::Refused { code: CustodyRefusal::BindingRefused, .. }
+        ) {
+            tracing::warn!(
+                stage = "node_rpc",
+                reason = "binding_refused",
+                "custody proxy received node refusal"
+            );
+        }
+        if matches!(
             result,
             CustodyServerFrame::Published { .. }
                 | CustodyServerFrame::Registered { .. }
@@ -383,11 +399,12 @@ impl Proxy {
             },
             CustodyClientFrame::Prove { action, proof } => {
                 if proof.body.binding_mode != self.mode {
-                    return Err(CustodyRefusal::BindingRefused.into());
+                    return Err(binding_refused("prove", "mode_changed").into());
                 }
-                let actual = observed.ok_or(CustodyRefusal::BindingRefused)?;
+                let actual =
+                    observed.ok_or_else(|| binding_refused("prove", "exporter_missing"))?;
                 if actual != proof.body.transport_binding {
-                    return Err(CustodyRefusal::BindingRefused.into());
+                    return Err(binding_refused("prove", "exporter_mismatch").into());
                 }
                 let receipt = if self.mode == BindingMode::HomeRelayReceipt {
                     Some(Box::new(sign_proxy_acceptance(
@@ -597,6 +614,7 @@ async fn tcp_drive(
     first: &[u8],
     capacity: &ramflux_node_core::CustodyIngressPermit,
 ) -> anyhow::Result<DriveEnd> {
+    let charge = context.ingress_charge();
     let (mut proxy, response) = tokio::time::timeout_at(
         tokio::time::Instant::from_std(capacity.auth_deadline()),
         Proxy::open(context, first),
@@ -608,18 +626,28 @@ async fn tcp_drive(
     write_deadline(proxy.deadline(), write_custody_tcp_frame(stream, &encoded)).await?;
     for _ in 0..MAX_CUSTODY_SESSION_FRAMES {
         let deadline = proxy.deadline();
-        let bytes = tokio::time::timeout_at(deadline, read_custody_tcp_frame(stream))
-            .await
-            .map_err(|_| custody_deadline_error(CustodyRefusal::AbortedRetrySafe))?
-            .map_err(|_| custody_deadline_error(CustodyRefusal::AbortedRetrySafe))?;
+        let bytes = tokio::time::timeout_at(
+            deadline,
+            ramflux_transport::read_ingress_stream_frame(stream, MAX_CUSTODY_FRAME_BYTES, &charge),
+        )
+        .await
+        .map_err(|_| custody_deadline_error(CustodyRefusal::AbortedRetrySafe))?
+        .map_err(|_| custody_deadline_error(CustodyRefusal::AbortedRetrySafe))?;
         let frame: CustodyClientFrame =
             decode(&bytes, MAX_CUSTODY_FRAME_BYTES).map_err(|_| CustodyRefusal::InvalidInput)?;
         if let CustodyClientFrame::GatewayHandoff { session_id } = &frame {
             let grant = proxy.handoff(session_id)?;
-            let first = tokio::time::timeout_at(deadline, read_custody_tcp_frame(stream))
-                .await
-                .map_err(|_| custody_deadline_error(CustodyRefusal::AbortedRetrySafe))?
-                .map_err(|_| custody_deadline_error(CustodyRefusal::AbortedRetrySafe))?;
+            let first = tokio::time::timeout_at(
+                deadline,
+                ramflux_transport::read_ingress_stream_frame(
+                    stream,
+                    MAX_CUSTODY_FRAME_BYTES,
+                    &charge,
+                ),
+            )
+            .await
+            .map_err(|_| custody_deadline_error(CustodyRefusal::AbortedRetrySafe))?
+            .map_err(|_| custody_deadline_error(CustodyRefusal::AbortedRetrySafe))?;
             let first =
                 ramflux_protocol::parse_i_json(&first).map_err(|_| CustodyRefusal::InvalidInput)?;
             proxy.retain_after_handoff();
@@ -631,7 +659,7 @@ async fn tcp_drive(
                     .map(|exporter| branch_exporter_hash(&exporter))
             })
             .transpose()
-            .map_err(|_| CustodyRefusal::BindingRefused)?;
+            .map_err(|_| binding_refused("tcp", "exporter_unavailable"))?;
         let response = tokio::time::timeout_at(
             deadline,
             proxy.frame(context, frame, observed.as_deref(), capacity),
@@ -660,6 +688,7 @@ async fn quic_drive(
     first: &[u8],
     capacity: &ramflux_node_core::CustodyIngressPermit,
 ) -> anyhow::Result<DriveEnd> {
+    let charge = context.ingress_charge();
     let (mut proxy, response) = tokio::time::timeout_at(
         tokio::time::Instant::from_std(capacity.auth_deadline()),
         Proxy::open(context, first),
@@ -671,18 +700,28 @@ async fn quic_drive(
     write_deadline(proxy.deadline(), write_custody_tcp_frame(send, &encoded)).await?;
     for _ in 0..MAX_CUSTODY_SESSION_FRAMES {
         let deadline = proxy.deadline();
-        let bytes = tokio::time::timeout_at(deadline, read_custody_tcp_frame(recv))
-            .await
-            .map_err(|_| custody_deadline_error(CustodyRefusal::AbortedRetrySafe))?
-            .map_err(|_| custody_deadline_error(CustodyRefusal::AbortedRetrySafe))?;
+        let bytes = tokio::time::timeout_at(
+            deadline,
+            ramflux_transport::read_ingress_stream_frame(recv, MAX_CUSTODY_FRAME_BYTES, &charge),
+        )
+        .await
+        .map_err(|_| custody_deadline_error(CustodyRefusal::AbortedRetrySafe))?
+        .map_err(|_| custody_deadline_error(CustodyRefusal::AbortedRetrySafe))?;
         let frame: CustodyClientFrame =
             decode(&bytes, MAX_CUSTODY_FRAME_BYTES).map_err(|_| CustodyRefusal::InvalidInput)?;
         if let CustodyClientFrame::GatewayHandoff { session_id } = &frame {
             let grant = proxy.handoff(session_id)?;
-            let first = tokio::time::timeout_at(deadline, read_custody_tcp_frame(recv))
-                .await
-                .map_err(|_| custody_deadline_error(CustodyRefusal::AbortedRetrySafe))?
-                .map_err(|_| custody_deadline_error(CustodyRefusal::AbortedRetrySafe))?;
+            let first = tokio::time::timeout_at(
+                deadline,
+                ramflux_transport::read_ingress_stream_frame(
+                    recv,
+                    MAX_CUSTODY_FRAME_BYTES,
+                    &charge,
+                ),
+            )
+            .await
+            .map_err(|_| custody_deadline_error(CustodyRefusal::AbortedRetrySafe))?
+            .map_err(|_| custody_deadline_error(CustodyRefusal::AbortedRetrySafe))?;
             let first =
                 ramflux_protocol::parse_i_json(&first).map_err(|_| CustodyRefusal::InvalidInput)?;
             proxy.retain_after_handoff();
@@ -694,7 +733,7 @@ async fn quic_drive(
                     .map(|exporter| branch_exporter_hash(&exporter))
             })
             .transpose()
-            .map_err(|_| CustodyRefusal::BindingRefused)?;
+            .map_err(|_| binding_refused("quic", "exporter_unavailable"))?;
         let response = tokio::time::timeout_at(
             deadline,
             proxy.frame(context, frame, observed.as_deref(), capacity),
@@ -752,6 +791,7 @@ pub(crate) async fn tcp(
         }
         Ok(DriveEnd::Handoff { grant, first }) => {
             let (recv, send) = tokio::io::split(stream);
+            let recv = ramflux_transport::IngressFrameSource::new(recv, context.ingress_charge());
             Box::pin(crate::session::handle_gateway_custody_session_transport(
                 Box::new(send),
                 Box::new(recv),
@@ -786,6 +826,7 @@ pub(crate) async fn quic(
             Ok(())
         }
         Ok(DriveEnd::Handoff { grant, first }) => {
+            let recv = ramflux_transport::IngressFrameSource::new(recv, context.ingress_charge());
             Box::pin(crate::session::handle_gateway_custody_session_transport(
                 Box::new(send),
                 Box::new(recv),

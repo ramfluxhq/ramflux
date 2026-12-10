@@ -146,6 +146,8 @@ impl RamfluxClient {
         targets: Vec<ramflux_crypto::RootQualifiedDeviceRef>,
     ) -> Result<g::MessageUpdate, SdkError> {
         let mut response = None;
+        let shared_id = ramflux_protocol::encode_base64url(ramflux_crypto::random_32()?);
+        let shared_at = crate::time::now_unix_timestamp();
         // An admitted clear that the gateway drops must stay retryable. Releasing the
         // live target first makes the next stop look like there was never a target.
         let mut clear_not_delivered = false;
@@ -163,7 +165,10 @@ impl RamfluxClient {
                 continue;
             }
             admitted = true;
-            let message = self.typing_outbound_message(&send.conversation_id, &target, active)?;
+            let mut message =
+                self.typing_outbound_message(&send.conversation_id, &target, active)?;
+            message.message_id.clone_from(&shared_id);
+            message.created_at = shared_at;
             let (envelope, update) =
                 self.prepare_typing_update_delivery(engine, &message, active)?;
             let storage_key = target.storage_key();
@@ -293,7 +298,18 @@ impl RamfluxClient {
                     "native peer authority unavailable",
                 )
             })?;
-        let local = self.owned_device_identity()?;
+        let own = self.own_account_anchor()?;
+        let scope = crate::mls::order::Scope::dm(&own, &peer)?;
+        let runtime = crate::mls::MlsRuntime::open_for(self, &[&peer])?;
+        let Some(state) =
+            crate::mls::order::ConvStore::new(runtime.mls().kv()).get(&scope.conversation_id)?
+        else {
+            return Ok(Vec::new());
+        };
+        if state.removed {
+            return Ok(Vec::new());
+        }
+        let members = runtime.mls().status(&state.group_id)?.members;
         let mut targets = Vec::new();
         for device in &authority.envelope().body.devices {
             let Ok(target) = ramflux_crypto::RootQualifiedDeviceRef::from_custody_record(
@@ -303,7 +319,10 @@ impl RamfluxClient {
                 continue;
             };
             if self.require_cached_root_authority(HeadUse::NewAuthorization, &target).is_ok()
-                && self.sendable_pair(&local, &target)?.is_some()
+                && members.iter().any(|member| {
+                    member.root_commitment.as_deref() == Some(target.root_commitment())
+                        && member.device_id.as_deref() == Some(target.device_id())
+                })
             {
                 targets.push(target);
             }

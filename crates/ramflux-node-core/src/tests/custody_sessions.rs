@@ -777,7 +777,7 @@ fn durable_view_publication() -> Result {
             &ramflux_protocol::envelope_sender_signed_bytes(&envelope)?,
             [12; 32],
         );
-        let action = CustodySessionAction::Submit { envelope: Box::new(envelope) };
+        let action = CustodySessionAction::Submit { envelope: Box::new(envelope), send_cost: None };
         let request = signed_request(
             &driver,
             &session,

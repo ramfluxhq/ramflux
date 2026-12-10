@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 pub use ramflux_protocol::attachment_wire::{
     ATTACHMENT_CALL_BODY_MAX, AttachmentAuthorityReply, AttachmentCall, AttachmentFrame,
-    AttachmentReplyFrame, WireBytes,
+    AttachmentReadOperation, AttachmentReaderProof, AttachmentReplyFrame, WireBytes,
 };
 
 use crate::RequesterWire;
@@ -19,7 +19,8 @@ pub const ATTACHMENT_MESH_PATH: &str = "/attachments/v1/call";
 /// Gateway to relay. `requester` comes from the authenticated session only.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttachmentMeshRequest {
-    pub requester: RequesterWire,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requester: Option<RequesterWire>,
     pub call: AttachmentCall,
 }
 

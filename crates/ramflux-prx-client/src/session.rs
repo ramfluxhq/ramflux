@@ -22,7 +22,6 @@ pub struct SessionCreated {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireSession {
     session_id: String,
     created: bool,

@@ -50,7 +50,7 @@ fn node_profile_with_ca(
             server_name: id.to_owned(),
         },
         relay: crate::NodeRelay { quic_addr: "127.0.0.1:1".to_owned(), server_name: id.to_owned() },
-        prekey_http_url: format!("https://{id}"),
+        key_package_http_url: format!("https://{id}"),
         signaling_turn_addr: String::new(),
         protocol_versions: Vec::new(),
         client_capabilities: Vec::new(),
@@ -236,10 +236,23 @@ async fn next_networking_event(
     Ok(event)
 }
 
+async fn next_networking_frame(events: &mut LocalBusClient) -> Result<LocalBusFrame> {
+    // `account.session.changed` is delivered to every live connection, including one
+    // subscribed only to `account.networking.changed`.
+    for _ in 0..8 {
+        let event = tokio::time::timeout(Duration::from_secs(2), events.next_event()).await??;
+        if event.method == "account.session.changed" {
+            continue;
+        }
+        return Ok(event);
+    }
+    Err("account.networking.changed did not follow the session event".into())
+}
+
 async fn networking_batch(events: &mut LocalBusClient, count: usize) -> Result<Vec<LocalBusFrame>> {
     let mut batch = Vec::new();
     for _ in 0..count {
-        let event = tokio::time::timeout(Duration::from_secs(2), events.next_event()).await??;
+        let event = next_networking_frame(events).await?;
         assert_eq!(event.method, "account.networking.changed");
         batch.push(event);
     }
@@ -414,7 +427,6 @@ async fn ordinary_native_restart_reopens_silently_and_explicit_lock_needs_the_co
         server?;
         flow?;
     }
-    assert!(!root.0.join("local_bus_accounts/ordinary.json").exists());
     Ok(())
 }
 

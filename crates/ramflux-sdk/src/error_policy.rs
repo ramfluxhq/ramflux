@@ -42,6 +42,7 @@ pub(crate) fn approval_retryable(error: &SdkError) -> bool {
     match error {
         SdkError::GatewayWriterBusy
         | SdkError::InboundPending(_)
+        | SdkError::ReceiveSnapshotChanged
         | SdkError::SenderManifestRequired { .. }
         | SdkError::FreshHeadRequired { .. }
         | SdkError::TaskDeliveryTimeout

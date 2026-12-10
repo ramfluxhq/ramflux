@@ -15,6 +15,10 @@ export interface RFTheme {
     readonly card_padding_wide: number;
     readonly chart_1: string;
     readonly chart_2: string;
+    readonly chart_3: string;
+    readonly chart_4: string;
+    readonly chart_5: string;
+    readonly chart_6: string;
     readonly column_max: number;
     readonly composer_min: number;
     readonly control: string;
@@ -120,6 +124,10 @@ export const light: RFTheme = Object.freeze({
     card_padding_wide: 20,
     chart_1: "#2A78D6",
     chart_2: "#EB6834",
+    chart_3: "#1E8A5A",
+    chart_4: "#8E44C9",
+    chart_5: "#C2185B",
+    chart_6: "#8A6D00",
     column_max: 880,
     composer_min: 48,
     control: "#8E8E8E",
@@ -225,6 +233,10 @@ export const dark: RFTheme = Object.freeze({
     card_padding_wide: 20,
     chart_1: "#3987E5",
     chart_2: "#D95926",
+    chart_3: "#3FB57A",
+    chart_4: "#A974E0",
+    chart_5: "#E5609A",
+    chart_6: "#C9A227",
     column_max: 880,
     composer_min: 48,
     control: "#7A7A7A",

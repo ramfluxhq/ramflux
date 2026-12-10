@@ -76,13 +76,6 @@ const RAMFLUX_LOCAL_TABLES: &[&str] = &[
     "conversation_projection",
     "message_projection",
     "friend_projection",
-    "group_projection",
-    "group_member_projection",
-    "group_member_device_key",
-    "group_control_event_seen",
-    "group_message_tombstone_projection",
-    "group_ban_projection",
-    "group_invite_projection",
     "receipt_projection",
     "conversation_tombstone",
     "device_inbox_cursor",
@@ -214,7 +207,7 @@ fn client_local_db_design_tables_are_present() -> Result<(), StorageError> {
         assert!(table_exists(&db.connection, table)?, "missing ramflux_local table {table}");
     }
     assert_eq!(ACCOUNT_INDEX_TABLES.len(), 4);
-    assert_eq!(RAMFLUX_LOCAL_TABLES.len(), 55);
+    assert_eq!(RAMFLUX_LOCAL_TABLES.len(), 48);
     Ok(())
 }
 
@@ -910,7 +903,7 @@ fn account_db_migrations_are_replayable() -> Result<(), StorageError> {
     let key = AccountDbKey::derive("acct", b"storage-test-secret");
     let reopened = AccountDb::open(&index, "acct", &key)?;
     assert_eq!(migration_versions(&reopened)?, before);
-    assert_eq!(before, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+    assert_eq!(before, vec![1, 2, 3, 4, 5, 6, 7, 8, 12, 13, 14]);
     Ok(())
 }
 
@@ -952,28 +945,6 @@ fn deterministic_event_replay_is_idempotent_but_rejects_changed_body() -> Result
         Err(StorageError::EventIdConflict(event_id)) if event_id == "event_fixed"
     ));
     assert_eq!(reopened.event_body("event_fixed")?, Some(b"snapshot-a".to_vec()));
-    Ok(())
-}
-
-#[test]
-fn group_sender_key_counter_seen_rejects_replay() -> Result<(), StorageError> {
-    let (_root, db) = test_db("sender-counter")?;
-    let actor = receipt_actor("alice")?;
-    let record = GroupSenderKeyCounterRecord {
-        group_id: "group_a".to_owned(),
-        group_key_epoch: 7,
-        sender_id: "alice".to_owned(),
-        session_id: "session".to_owned(),
-        counter: 42,
-        message_id: "msg_first".to_owned(),
-        seen_at: 1_760_000_000,
-    };
-
-    assert!(!db.group_sender_key_counter_seen("group_a", 7, &actor, "session", 42)?);
-    assert!(db.record_group_sender_key_counter(&record, &actor)?);
-    assert!(db.group_sender_key_counter_seen("group_a", 7, &actor, "session", 42)?);
-    let replay = GroupSenderKeyCounterRecord { message_id: "msg_replay".to_owned(), ..record };
-    assert!(!db.record_group_sender_key_counter(&replay, &actor)?);
     Ok(())
 }
 
@@ -1223,5 +1194,3 @@ fn optional_friend_lookup_distinguishes_absent_links_from_real_sql_failures()
     drop(db);
     Ok(())
 }
-#[path = "shared_group_state_tests.rs"]
-mod shared_group_state_tests;

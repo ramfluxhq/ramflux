@@ -167,6 +167,7 @@ pub(crate) fn apply(
         &ReachRecord { policy: policy.clone(), authority: *view.authority.clone() },
         &result.own_record.body.account_anchor,
     )?;
+    crate::reach_grants::observe(db, &policy.body.account_anchor, &view.grants)?;
     db.remove_actor_state(&sync_key(&policy.body.account_anchor))?;
     let body = serde_json::json!({"mode":policy.body.mode,"revision":policy.body.revision,"policy":policy});
     if view.conflict {

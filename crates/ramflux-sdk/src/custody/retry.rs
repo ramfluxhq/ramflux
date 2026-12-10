@@ -105,6 +105,8 @@ impl Budget {
             |hint| hint_delay(hint, u64::from_ne_bytes(bytes)),
         );
         self.backoff = (self.backoff * 2).min(MAX_BACKOFF);
+        tracing::debug!(retry_after_ms = delay.as_millis(), hint = ?self.last_busy_hint,
+            "custody admission retry scheduled");
         if Instant::now() + delay >= self.deadline {
             if self.last_busy_hint.is_none() {
                 tokio::time::sleep_until(self.deadline).await;
@@ -184,7 +186,10 @@ impl AdmissionRetry {
                 SdkError::NodeTimeout { .. } | SdkError::NodeUnreachable { .. }
             ) =>
             {
-                (RetryReason::Timeout, Duration::from_millis(crate::node::NODE_RETRY_AFTER_MS))
+                (
+                    RetryReason::Timeout,
+                    jitter(Duration::from_millis(crate::node::NODE_RETRY_AFTER_MS), random),
+                )
             }
             _ => return,
         };

@@ -70,7 +70,6 @@ pub(crate) async fn send_dm(bus: &mut LocalBusClient, send: DmSend) -> Result<()
         bus,
         account: &send.account,
         message: &send.message,
-        conversation: &send.conversation,
         caption: &send.body,
         files: &send.attach,
         kind: Kind::Dm { conversation: &send.conversation },
@@ -78,38 +77,42 @@ pub(crate) async fn send_dm(bus: &mut LocalBusClient, send: DmSend) -> Result<()
     .await
 }
 
-/// # Errors
-/// Returns a stable refusal code. A partial import file is removed.
-pub(crate) async fn send_group(bus: &mut LocalBusClient, send: GroupSend) -> Result<(), RfError> {
-    send_files(Outgoing {
-        bus,
-        account: &send.account,
-        message: &send.message,
-        conversation: &send.conversation,
-        caption: &send.body,
-        files: &send.attach,
-        kind: Kind::Group { group: &send.group },
-    })
-    .await
-}
-
 enum Kind<'a> {
     Dm { conversation: &'a str },
-    Group { group: &'a str },
+    Group { group: &'a str, reply_to: Option<&'a str>, mentions: &'a [String] },
+}
+
+pub(crate) async fn send_group(bus: &mut LocalBusClient, send: GroupSend) -> Result<(), RfError> {
+    let operation = send
+        .operation_id
+        .as_deref()
+        .ok_or_else(|| RfError::Message("operation_id_required".into()))?;
+    send_files(Outgoing {
+        bus,
+        account: &send.group.account,
+        message: operation,
+        caption: send.text.as_deref().unwrap_or(""),
+        files: &send.attach,
+        kind: Kind::Group {
+            group: &send.group.group_id,
+            reply_to: send.reply_to.as_deref(),
+            mentions: &send.mention,
+        },
+    })
+    .await
 }
 
 struct Outgoing<'a> {
     bus: &'a mut LocalBusClient,
     account: &'a str,
     message: &'a str,
-    conversation: &'a str,
     caption: &'a str,
     files: &'a [PathBuf],
     kind: Kind<'a>,
 }
 
 async fn send_files(outgoing: Outgoing<'_>) -> Result<(), RfError> {
-    let Outgoing { bus, account, message, conversation, caption, files, kind } = outgoing;
+    let Outgoing { bus, account, message, caption, files, kind } = outgoing;
     if files.is_empty() || files.len() > 16 {
         return Err(RfError::Message("layout_invalid".into()));
     }
@@ -119,19 +122,32 @@ async fn send_files(outgoing: Outgoing<'_>) -> Result<(), RfError> {
         let operation = format!("{message}:{index}");
         prepares.push(prepare_one(bus, account, &mut seq, &operation, path, &kind).await?);
     }
-    let response = ask(
-        bus,
-        account,
-        &mut seq,
-        Route { api: "conversation", method: "conversation.send", operation: message },
-        json!({
-            "conversation_id": conversation,
-            "group_id": match &kind { Kind::Group { group } => Some(*group), Kind::Dm { .. } => None },
-            "text": caption,
-            "prepares": prepares.iter().map(|id| json!({"prepare_id": id})).collect::<Vec<_>>(),
-        }),
-    )
-    .await?;
+    let prepares = prepares.iter().map(|id| json!({"prepare_id": id})).collect::<Vec<_>>();
+    let (api, method, body) = match &kind {
+        Kind::Dm { conversation } => (
+            "conversation",
+            "conversation.send",
+            json!({ "conversation_id": conversation, "text": caption, "prepares": prepares }),
+        ),
+        Kind::Group { group, reply_to, mentions } => (
+            "group",
+            "group.send",
+            json!({ "group_id": group, "text": caption, "prepares": prepares,
+                "reply_to": reply_to, "mentions": mentions }),
+        ),
+    };
+    let response =
+        ask(bus, account, &mut seq, Route { api, method, operation: message }, body).await?;
+    if matches!(kind, Kind::Group { .. }) {
+        print_json(&response)?;
+        return if response.get("state").and_then(Value::as_str) == Some("sent") {
+            Ok(())
+        } else {
+            Err(RfError::Message(
+                response.get("state").and_then(Value::as_str).unwrap_or("queued").to_owned(),
+            ))
+        };
+    }
     if response.get("delivery_state").and_then(Value::as_str) != Some("submitted") {
         return Err(RfError::Message(delivery_code(&response)));
     }
@@ -146,6 +162,9 @@ async fn prepare_one(
     path: &Path,
     kind: &Kind<'_>,
 ) -> Result<String, RfError> {
+    if std::fs::metadata(path)?.len() > 4_294_967_296 {
+        return Err(RfError::Message("attachment_too_large: max_bytes=4294967296".into()));
+    }
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -160,7 +179,7 @@ async fn prepare_one(
             body["kind"] = json!("dm");
             body["peer"] = json!(conversation);
         }
-        Kind::Group { group } => {
+        Kind::Group { group, .. } => {
             body["kind"] = json!("group");
             body["group_id"] = json!(group);
         }
@@ -342,14 +361,25 @@ pub(crate) async fn import(
     bus: &mut LocalBusClient,
     command: AttachmentImport,
 ) -> Result<(), RfError> {
-    let operation = format!("{}:import:{}", command.message, command.index);
+    let (operation, mut body) = match (&command.message, &command.group_id, &command.post_id) {
+        (Some(message), None, None) => (
+            format!("{message}:import:{}", command.index),
+            json!({"message_id": message, "index": command.index}),
+        ),
+        (None, Some(group), Some(post)) => (
+            format!("group:{group}:{post}:import:{}", command.index),
+            json!({"group_id": group, "post_id": post, "index": command.index}),
+        ),
+        _ => return Err(RfError::Message("layout_invalid".into())),
+    };
+    body["operation_id"] = json!(operation);
     let mut seq = 0_u64;
     let begun = ask(
         bus,
         &command.account,
         &mut seq,
         Route { api: "attachment", method: "attachment.import.begin", operation: &operation },
-        json!({"message_id": command.message, "index": command.index, "operation_id": operation}),
+        body,
     )
     .await?;
     let import_id = text(&begun, "import_id")?;
@@ -611,7 +641,7 @@ async fn send(call: &mut Call<'_>) -> Result<Value, RfError> {
     );
     // Only the send is journaled by operation id. Prepare and import calls are idempotent in
     // the daemon by their own ids, and a journaled retry would replay a stale answer.
-    if call.method == "conversation.send" {
+    if matches!(call.method, "conversation.send" | "group.send") {
         frame.operation_id = Some(call.operation.to_owned());
     }
     match call.bus.request_frame_structured(frame).await {

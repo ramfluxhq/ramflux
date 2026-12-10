@@ -28,7 +28,7 @@ pub(crate) enum PairingAction {
     Begin {
         #[arg(long)]
         display_name: String,
-        #[arg(long, value_delimiter = ',', default_value = "message,register,sync")]
+        #[arg(long, value_delimiter = ',', default_values = ramflux_protocol::custody::GENESIS_BRANCH_CAPABILITIES)]
         capabilities: Vec<String>,
         #[arg(long)]
         lease_not_before: u64,
@@ -36,13 +36,27 @@ pub(crate) enum PairingAction {
         lease_expires_at: u64,
         #[arg(long)]
         invitation_out: PathBuf,
+        /// OS model name of this device. Set together with `--platform`.
+        #[arg(long, requires = "platform", allow_hyphen_values = true)]
+        device_label: Option<String>,
+        #[arg(long, requires = "device_label", value_parser = ["ios", "android", "macos", "linux", "windows", "cli"])]
+        platform: Option<String>,
     },
     /// Join using a private invitation file; bearer tokens are never accepted in argv.
     Join {
+        /// Read one six-digit setup code from stdin (test-only); requires `RAMFLUX_ITEST_BUILD=1`.
+        #[cfg(feature = "itest-memory-vault")]
+        #[arg(long)]
+        itest_noninteractive: bool,
         #[arg(long)]
         display_name: String,
         #[arg(long)]
         invitation_file: PathBuf,
+        /// OS model name of this device. Set together with `--platform`.
+        #[arg(long, requires = "platform", allow_hyphen_values = true)]
+        device_label: Option<String>,
+        #[arg(long, requires = "device_label", value_parser = ["ios", "android", "macos", "linux", "windows", "cli"])]
+        platform: Option<String>,
     },
     Confirm {
         #[command(flatten)]

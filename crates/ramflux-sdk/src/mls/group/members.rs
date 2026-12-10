@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) 2026 Sylvode LLC
+
+//! Paged roster, group list, refresh and catch-up. The background loop is G7.
+
+use super::Parts;
+use super::commit::{self, require_member};
+use super::display::our_p;
+use super::host::{b64, b64_bytes, b64_fixed, fail};
+use super::store::{GroupRow, HistoryRow, RosterEntry};
+use crate::SdkError;
+
+pub(crate) fn page_limit(limit: Option<u32>) -> Result<usize, SdkError> {
+    let value = limit.unwrap_or(50);
+    if value == 0 || value > 200 {
+        return Err(fail("bad_request", "limit must be 1..=200"));
+    }
+    usize::try_from(value).map_err(|_| fail("bad_request", "limit"))
+}
+
+pub(crate) struct MemberPage {
+    pub rows: Vec<RosterEntry>,
+    pub cursor: Option<String>,
+}
+
+pub(crate) fn members(
+    parts: &Parts<'_>,
+    group_id: &[u8; 32],
+    cursor: Option<&str>,
+    limit: Option<u32>,
+) -> Result<MemberPage, SdkError> {
+    let group = commit::load_group(parts.store, group_id)?;
+    require_member(&group)?;
+    let limit = page_limit(limit)?;
+    let mut rows = parts.store.roster(group_id)?;
+    if rows.is_empty() && group.dissolved_seq.is_none() {
+        return Err(super::presentation::not_ready());
+    }
+    rows.sort_by(|left, right| left.anchor.cmp(&right.anchor).then(left.p.cmp(&right.p)));
+    let start = cursor_index(cursor, &rows)?;
+    let end = start.saturating_add(limit).min(rows.len());
+    let page = rows.get(start..end).map(ToOwned::to_owned).unwrap_or_default();
+    let next = if end < rows.len() { page.last().map(|row| b64(&row.p)) } else { None };
+    Ok(MemberPage { rows: page, cursor: next })
+}
+
+fn cursor_index(cursor: Option<&str>, rows: &[RosterEntry]) -> Result<usize, SdkError> {
+    let Some(cursor) = cursor.filter(|text| !text.is_empty()) else {
+        return Ok(0);
+    };
+    let p = b64_fixed::<32>(cursor)?;
+    Ok(rows.iter().position(|row| row.p == p).map_or(0, |index| index.saturating_add(1)))
+}
+
+pub(crate) struct ListedGroup {
+    pub row: GroupRow,
+    pub activity: u64,
+}
+
+pub(crate) fn list_groups(
+    parts: &Parts<'_>,
+    cursor: Option<&str>,
+    limit: Option<u32>,
+) -> Result<(Vec<ListedGroup>, Option<String>), SdkError> {
+    let limit = page_limit(limit)?;
+    let mut groups = Vec::new();
+    for id in parts.store.index_ids()? {
+        let Some(row) = parts.store.group(&id)? else { continue };
+        if !row.member || row.removed {
+            continue;
+        }
+        let activity = activity_of(parts, &row)?;
+        groups.push(ListedGroup { row, activity });
+    }
+    groups.sort_by(|left, right| {
+        right.activity.cmp(&left.activity).then(left.row.group_id.cmp(&right.row.group_id))
+    });
+    let start = list_cursor(cursor, &groups)?;
+    let end = start.saturating_add(limit).min(groups.len());
+    let next =
+        if end < groups.len() { groups.get(end.saturating_sub(1)).map(list_token) } else { None };
+    Ok((groups.drain(start..end).collect(), next))
+}
+
+fn activity_of(parts: &Parts<'_>, group: &GroupRow) -> Result<u64, SdkError> {
+    let hist = parts
+        .store
+        .visible_history(&group.group_id)?
+        .into_iter()
+        .filter_map(|row| row.appended_at)
+        .max()
+        .unwrap_or(0);
+    let service =
+        parts.store.services(&group.group_id)?.iter().map(|row| row.appended_at).max().unwrap_or(0);
+    Ok(group.last_commit_ms.max(group.created_at_ms).max(hist).max(service))
+}
+
+fn list_token(item: &ListedGroup) -> String {
+    let mut raw = item.activity.to_be_bytes().to_vec();
+    raw.extend_from_slice(&item.row.group_id);
+    b64(&raw)
+}
+
+fn list_cursor(cursor: Option<&str>, groups: &[ListedGroup]) -> Result<usize, SdkError> {
+    let Some(cursor) = cursor.filter(|text| !text.is_empty()) else {
+        return Ok(0);
+    };
+    let raw = b64_bytes(cursor)?;
+    let activity = raw.get(..8).ok_or_else(|| fail("bad_request", "cursor"))?;
+    let activity = u64::from_be_bytes(
+        <[u8; 8]>::try_from(activity).map_err(|_| fail("bad_request", "cursor"))?,
+    );
+    let id = raw.get(8..40).ok_or_else(|| fail("bad_request", "cursor"))?;
+    let id = <[u8; 32]>::try_from(id).map_err(|_| fail("bad_request", "cursor"))?;
+    Ok(groups
+        .iter()
+        .position(|item| {
+            item.activity < activity || (item.activity == activity && item.row.group_id > id)
+        })
+        .unwrap_or(groups.len()))
+}
+
+pub(crate) enum TimelineRow {
+    Post(Box<HistoryRow>),
+    Service(super::presentation::ServiceRow),
+}
+
+impl TimelineRow {
+    fn sequence(&self) -> Option<u64> {
+        match self {
+            Self::Post(row) => row.log_seq,
+            Self::Service(row) => Some(row.log_seq),
+        }
+    }
+}
+
+pub(crate) fn history_page(
+    parts: &Parts<'_>,
+    group_id: &[u8; 32],
+    after: Option<u64>,
+    before: Option<u64>,
+    limit: Option<u32>,
+) -> Result<(Vec<TimelineRow>, u64, u64, bool), SdkError> {
+    let group = commit::load_group(parts.store, group_id)?;
+    let departed = commit::departure_state(&group).is_some();
+    if !departed {
+        require_member(&group)?;
+    }
+    let limit = page_limit(limit)?;
+    if after.is_some() && before.is_some() {
+        return Err(fail("bad_request", "history direction"));
+    }
+    let mut rows = parts
+        .store
+        .visible_history(group_id)?
+        .into_iter()
+        .map(Box::new)
+        .map(TimelineRow::Post)
+        .collect::<Vec<_>>();
+    rows.extend(parts.store.services(group_id)?.into_iter().map(TimelineRow::Service));
+    let mut pending = Vec::new();
+    rows.retain(|row| {
+        let Some(seq) = row.sequence() else { return false };
+        commit::keep_history_seq(departed, seq, group.floor_seq, group.log_seq)
+            && after.is_none_or(|cursor| seq > cursor)
+            && before.is_none_or(|cursor| seq < cursor)
+    });
+    if before.is_none() && !departed {
+        pending = parts
+            .store
+            .visible_history(group_id)?
+            .into_iter()
+            .filter(|row| row.log_seq.is_none() && row.state == "pending")
+            .map(Box::new)
+            .map(TimelineRow::Post)
+            .collect();
+    }
+    rows.sort_by_key(TimelineRow::sequence);
+    let more = rows.len() > limit;
+    if after.is_some() {
+        rows.truncate(limit);
+    } else if more {
+        let skip = rows.len().saturating_sub(limit);
+        rows = rows.into_iter().skip(skip).collect();
+    }
+    if !more {
+        rows.extend(pending);
+    }
+    Ok((rows, group.floor_seq, group.log_seq, more))
+}
+
+pub(crate) fn my_role(group: &GroupRow) -> &'static str {
+    if our_p(&group.owner_seed) == group.owner_p {
+        "owner"
+    } else if group.admin {
+        "admin"
+    } else {
+        "member"
+    }
+}

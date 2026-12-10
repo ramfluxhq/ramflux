@@ -3,6 +3,7 @@
 
 //! Session capabilities shared by direct SDK engines and daemon-managed clients.
 
+use crate::gateway::protocol::GatewayDeviceClass;
 use crate::prelude::*;
 use std::{future::Future, pin::Pin};
 
@@ -62,7 +63,7 @@ impl ClassifiedSubmit for GatewaySessionEngine {
 // The sealed `ClassifiedSubmit` supertrait is crate-private by design: every implementor is
 // already classified, so callers that need it add no bound of their own.
 #[allow(private_bounds, private_interfaces)]
-pub trait GatewaySessionAccess: Send + sealed::ClassifiedSubmit {
+pub trait GatewaySessionAccess: Send + sealed::ClassifiedSubmit + MlsFrameAccess {
     /// Returns the caller's immutable connection coordinates and signing context.
     fn config(&self) -> &GatewaySessionConfig;
     /// Complete config for sealing. A live session already carries the device branch
@@ -94,6 +95,28 @@ pub trait GatewaySessionAccess: Send + sealed::ClassifiedSubmit {
         &mut self,
         envelope: ramflux_protocol::Envelope,
     ) -> GatewayCallFuture<'_, GatewayInboxEntry>;
+    /// Submits an envelope with optional sender work beside it.
+    /// # Errors
+    /// Returns an error if the session exchange is refused, cancelled, or expires.
+    fn submit_envelope_with_cost(
+        &mut self,
+        envelope: ramflux_protocol::Envelope,
+        send_cost: Option<ramflux_protocol::send_cost::SendCost>,
+        target_node: Option<String>,
+    ) -> GatewayCallFuture<'_, GatewayInboxEntry> {
+        if send_cost.is_some() || target_node.is_some() {
+            return Box::pin(async {
+                Err(SdkError::LocalBusRefused {
+                    code: "send_cost_transport_unsupported".into(),
+                    message: "session cannot carry addressed sender work".into(),
+                    body: Box::new(
+                        serde_json::json!({"reason_code":"send_cost_transport_unsupported"}),
+                    ),
+                })
+            });
+        }
+        self.submit_envelope(envelope)
+    }
     /// # Errors
     /// Returns an error if the session exchange is refused, cancelled, or expires.
     fn submit_ephemeral(
@@ -165,6 +188,11 @@ pub trait GatewaySessionAccess: Send + sealed::ClassifiedSubmit {
         &mut self,
         body: ramflux_protocol::VoiceLeaseRequest,
     ) -> GatewayCallFuture<'_, ramflux_protocol::VoiceLeaseResponse>;
+    /// Fetches reusable TURN REST credentials. The account comes from the live session.
+    ///
+    /// # Errors
+    /// Returns an error if the session exchange is refused, cancelled, or expires.
+    fn turn_credentials(&mut self) -> GatewayCallFuture<'_, ramflux_protocol::TurnCredentials>;
     /// # Errors
     /// Returns an error if the session exchange is refused, cancelled, or expires.
     fn set_push_route(
@@ -172,11 +200,85 @@ pub trait GatewaySessionAccess: Send + sealed::ClassifiedSubmit {
         route: Option<GatewayPushRouteRegistration>,
     ) -> GatewayCallFuture<'_, Option<u64>>;
     /// # Errors
+    /// Returns an error if the session exchange fails or the node refuses the test.
+    fn test_push_route(&mut self, route_tag: String) -> GatewayCallFuture<'_, ()>;
+    /// # Errors
+    /// Returns an error if the frame cannot be written.
+    fn send_device_policy(
+        &mut self,
+        device_class: GatewayDeviceClass,
+        muted: bool,
+    ) -> GatewayCallFuture<'_, ()>;
+    /// # Errors
+    /// Returns an error if the frame cannot be written.
+    fn send_activity(&mut self) -> GatewayCallFuture<'_, ()>;
+    /// # Errors
+    /// Returns an error if the frame cannot be written.
+    fn send_notifications_cleared(&mut self) -> GatewayCallFuture<'_, ()>;
+    /// # Errors
     /// Returns an error if the session exchange is refused, cancelled, or expires.
     fn register_push_route(&mut self) -> GatewayCallFuture<'_, Option<String>>;
     /// # Errors
     /// Returns an error if the session exchange is refused, cancelled, or expires.
     fn close<'a>(&'a mut self, reason: &'a str) -> GatewayCallFuture<'a, ()>;
+}
+
+/// Crate-private MLS DM frames (`KeyPackage` publication and fetch, `dm_order`). Kept off the
+/// public session trait: the daemon-managed session client gets them when a caller needs them.
+pub(crate) trait MlsFrameAccess {
+    /// # Errors
+    /// The exchange fails; an unwired node answers with the typed not-yet-available error.
+    fn publish_key_packages(
+        &mut self,
+        request: crate::mls::key_packages::KeyPackagePublishRequest,
+    ) -> GatewayCallFuture<'_, crate::mls::key_packages::KeyPackagePublishOutcome>;
+    /// # Errors
+    /// The exchange fails; an unwired node answers with the typed not-yet-available error.
+    fn key_package_status(
+        &mut self,
+    ) -> GatewayCallFuture<'_, crate::mls::key_packages::KeyPackageStatusResponse>;
+    /// # Errors
+    /// The exchange fails; an unwired node answers with the typed not-yet-available error.
+    fn fetch_key_packages<'a>(
+        &'a mut self,
+        anchor: &'a str,
+    ) -> GatewayCallFuture<'a, crate::mls::key_packages::KeyPackageFetchResponse>;
+    /// # Errors
+    /// The exchange fails; an unwired node answers with the typed not-yet-available error.
+    /// `orderer_node` is the home of the group's orderer anchor; `None` is the own node.
+    fn dm_order(
+        &mut self,
+        request: crate::mls::order::DmOrderOp,
+        orderer_node: Option<String>,
+    ) -> GatewayCallFuture<'_, crate::mls::order::DmOrderReply>;
+}
+
+#[allow(private_interfaces)]
+impl MlsFrameAccess for GatewaySessionEngine {
+    fn publish_key_packages(
+        &mut self,
+        request: crate::mls::key_packages::KeyPackagePublishRequest,
+    ) -> GatewayCallFuture<'_, crate::mls::key_packages::KeyPackagePublishOutcome> {
+        Box::pin(GatewaySessionEngine::publish_key_packages(self, request))
+    }
+    fn key_package_status(
+        &mut self,
+    ) -> GatewayCallFuture<'_, crate::mls::key_packages::KeyPackageStatusResponse> {
+        Box::pin(GatewaySessionEngine::key_package_status(self))
+    }
+    fn fetch_key_packages<'a>(
+        &'a mut self,
+        anchor: &'a str,
+    ) -> GatewayCallFuture<'a, crate::mls::key_packages::KeyPackageFetchResponse> {
+        Box::pin(GatewaySessionEngine::fetch_key_packages(self, anchor))
+    }
+    fn dm_order(
+        &mut self,
+        request: crate::mls::order::DmOrderOp,
+        orderer_node: Option<String>,
+    ) -> GatewayCallFuture<'_, crate::mls::order::DmOrderReply> {
+        Box::pin(GatewaySessionEngine::dm_order(self, request, orderer_node))
+    }
 }
 
 /// Crate-private Push catch-up: `resume_page` / `fetch_entry` stay off the public trait.
@@ -215,6 +317,22 @@ impl GatewaySessionAccess for GatewaySessionEngine {
         envelope: ramflux_protocol::Envelope,
     ) -> GatewayCallFuture<'_, GatewayInboxEntry> {
         Box::pin(GatewaySessionEngine::submit_envelope(self, envelope))
+    }
+    fn submit_envelope_with_cost(
+        &mut self,
+        envelope: ramflux_protocol::Envelope,
+        send_cost: Option<ramflux_protocol::send_cost::SendCost>,
+        target_node: Option<String>,
+    ) -> GatewayCallFuture<'_, GatewayInboxEntry> {
+        Box::pin(async move {
+            let mut extras = super::engine::CallSubmitExtras::from_intent(None);
+            extras.send_cost = send_cost;
+            extras.target_node = target_node;
+            match self.submit_envelope_classified_with_intent(envelope, extras).await? {
+                Ok(entry) => Ok(entry),
+                Err(refusal) => Err(SdkError::GatewaySessionRejected(refusal.reason().to_owned())),
+            }
+        })
     }
     fn submit_ephemeral(
         &mut self,
@@ -293,11 +411,30 @@ impl GatewaySessionAccess for GatewaySessionEngine {
     ) -> GatewayCallFuture<'_, ramflux_protocol::VoiceLeaseResponse> {
         Box::pin(GatewaySessionEngine::voice_lease(self, body))
     }
+    fn turn_credentials(&mut self) -> GatewayCallFuture<'_, ramflux_protocol::TurnCredentials> {
+        Box::pin(GatewaySessionEngine::turn_credentials(self))
+    }
     fn set_push_route(
         &mut self,
         route: Option<GatewayPushRouteRegistration>,
     ) -> GatewayCallFuture<'_, Option<u64>> {
         Box::pin(GatewaySessionEngine::set_push_route(self, route))
+    }
+    fn test_push_route(&mut self, route_tag: String) -> GatewayCallFuture<'_, ()> {
+        Box::pin(GatewaySessionEngine::test_push_route(self, route_tag))
+    }
+    fn send_device_policy(
+        &mut self,
+        device_class: GatewayDeviceClass,
+        muted: bool,
+    ) -> GatewayCallFuture<'_, ()> {
+        Box::pin(GatewaySessionEngine::send_device_policy(self, device_class, muted))
+    }
+    fn send_activity(&mut self) -> GatewayCallFuture<'_, ()> {
+        Box::pin(GatewaySessionEngine::send_activity(self))
+    }
+    fn send_notifications_cleared(&mut self) -> GatewayCallFuture<'_, ()> {
+        Box::pin(GatewaySessionEngine::send_notifications_cleared(self))
     }
     fn register_push_route(&mut self) -> GatewayCallFuture<'_, Option<String>> {
         Box::pin(GatewaySessionEngine::register_push_route(self))
@@ -377,6 +514,34 @@ impl ClassifiedSubmit for CountingGateway {
     ) -> GatewayCallFuture<'_, Result<GatewayInboxEntry, crate::gateway::session_push::SubmitRefusal>>
     {
         unused("submit_classified_to")
+    }
+}
+
+#[cfg(test)]
+impl MlsFrameAccess for CountingGateway {
+    fn publish_key_packages(
+        &mut self,
+        _: crate::mls::key_packages::KeyPackagePublishRequest,
+    ) -> GatewayCallFuture<'_, crate::mls::key_packages::KeyPackagePublishOutcome> {
+        unused("publish_key_packages")
+    }
+    fn key_package_status(
+        &mut self,
+    ) -> GatewayCallFuture<'_, crate::mls::key_packages::KeyPackageStatusResponse> {
+        unused("key_package_status")
+    }
+    fn fetch_key_packages<'a>(
+        &'a mut self,
+        _: &'a str,
+    ) -> GatewayCallFuture<'a, crate::mls::key_packages::KeyPackageFetchResponse> {
+        unused("fetch_key_packages")
+    }
+    fn dm_order(
+        &mut self,
+        _: crate::mls::order::DmOrderOp,
+        _: Option<String>,
+    ) -> GatewayCallFuture<'_, crate::mls::order::DmOrderReply> {
+        unused("dm_order")
     }
 }
 
@@ -479,11 +644,30 @@ impl GatewaySessionAccess for CountingGateway {
     ) -> GatewayCallFuture<'_, ramflux_protocol::VoiceLeaseResponse> {
         unused("voice_lease")
     }
+    fn turn_credentials(&mut self) -> GatewayCallFuture<'_, ramflux_protocol::TurnCredentials> {
+        unused("turn_credentials")
+    }
     fn set_push_route(
         &mut self,
         _route: Option<GatewayPushRouteRegistration>,
     ) -> GatewayCallFuture<'_, Option<u64>> {
         unused("set_push_route")
+    }
+    fn test_push_route(&mut self, _route_tag: String) -> GatewayCallFuture<'_, ()> {
+        unused("test_push_route")
+    }
+    fn send_device_policy(
+        &mut self,
+        _device_class: GatewayDeviceClass,
+        _muted: bool,
+    ) -> GatewayCallFuture<'_, ()> {
+        unused("send_device_policy")
+    }
+    fn send_activity(&mut self) -> GatewayCallFuture<'_, ()> {
+        unused("send_activity")
+    }
+    fn send_notifications_cleared(&mut self) -> GatewayCallFuture<'_, ()> {
+        unused("send_notifications_cleared")
     }
     fn register_push_route(&mut self) -> GatewayCallFuture<'_, Option<String>> {
         unused("register_push_route")

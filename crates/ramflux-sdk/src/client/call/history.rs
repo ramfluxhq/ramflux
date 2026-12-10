@@ -93,16 +93,16 @@ pub(crate) fn remember(client: &RamfluxClient, call: &LiveCall) -> Result<(), Sd
     Ok(())
 }
 
-fn outcome_code(reason: Option<&str>) -> i32 {
-    let outcome = match reason {
+fn outcome_code(reason: Option<&str>) -> g::CallSummaryOutcome {
+    match reason {
         Some("completed") => g::CallSummaryOutcome::Completed,
         Some("timeout" | "missed") => g::CallSummaryOutcome::Missed,
+        Some("identity_change_pending") => g::CallSummaryOutcome::IdentityChangePending,
         Some("declined" | "busy") => g::CallSummaryOutcome::Declined,
         Some("cancelled") => g::CallSummaryOutcome::Cancelled,
         Some("answered_elsewhere") => g::CallSummaryOutcome::AnsweredElsewhere,
         _ => g::CallSummaryOutcome::Failed,
-    };
-    outcome as i32
+    }
 }
 
 fn failure_code(reason: Option<VoiceCallFailureReason>) -> i32 {
@@ -135,8 +135,8 @@ fn summary_from(row: &CallRow, parties: &Parties) -> Result<g::CallSummary, SdkE
         return Err(refused("call id or conversation"));
     }
     let outcome = outcome_code(row.end_reason.as_deref());
-    let failed = outcome == g::CallSummaryOutcome::Failed as i32;
-    let completed = outcome == g::CallSummaryOutcome::Completed as i32;
+    let failed = outcome == g::CallSummaryOutcome::Failed;
+    let completed = outcome == g::CallSummaryOutcome::Completed;
     // Incoming rows disagree on who answered and when. The shared body keeps the end clock only.
     let incoming = row.direction == "incoming";
     let answered_at = if incoming { None } else { row.answered_at };
@@ -150,7 +150,7 @@ fn summary_from(row: &CallRow, parties: &Parties) -> Result<g::CallSummary, SdkE
         answered_device_id: (completed && !parties.answered_device_id.is_empty())
             .then(|| parties.answered_device_id.clone()),
         ringing_device_ids: Vec::new(),
-        outcome,
+        outcome: outcome as i32,
         failure: if failed { failure_code(row.failure_reason) } else { 0 },
         duration_seconds: duration_seconds(answered_at, row.ended_at),
         created_at: row.created_at,
@@ -351,12 +351,25 @@ fn summary_sequence(call_id: &str) -> Result<u64, SdkError> {
     Ok(u64::from_be_bytes(prefix) | (1_u64 << 63))
 }
 
+/// Order clock of a call summary, the same on every device of the call.
+///
+/// The invite time is the call row's `created_at` on the caller and every callee device, in
+/// whole seconds. The clock is the last instant of that second, encoded like any generated
+/// clock, so the summary orders after every message of an earlier or the same second and
+/// before every message of a later second. That is the order the conversation projection
+/// counts unread rows by.
+fn shared_hlc(created_at: i64) -> Result<u64, SdkError> {
+    let physical = u64::try_from(created_at)
+        .ok()
+        .and_then(|seconds| seconds.checked_mul(1000))
+        .and_then(|millis| millis.checked_add(999))
+        .ok_or_else(|| refused("call start time"))?;
+    crate::client::generated_identity::tick(physical, u64::from(u16::MAX))
+}
+
 /// One id for every device of this call. Epoch 1 is the shared reconstruction, not a signed author epoch.
-fn shared_identity(
-    conversation: &str,
-    call_id: &str,
-    parties: &Parties,
-) -> Result<g::EventIdentity, SdkError> {
+fn shared_identity(row: &CallRow, parties: &Parties) -> Result<g::EventIdentity, SdkError> {
+    let (conversation, call_id) = (row.conversation_id.as_str(), row.call_id.as_str());
     if parties.caller_account_anchor.is_empty() || parties.caller_device_id.is_empty() {
         return Err(refused("caller identity"));
     }
@@ -373,8 +386,7 @@ fn shared_identity(
         conversation_id: conversation.to_owned(),
         author: Some(author),
         device_sequence,
-        hlc: 0,
-        ..g::EventIdentity::default()
+        hlc: shared_hlc(row.created_at)?,
     })
 }
 
@@ -433,7 +445,7 @@ fn write_summary(
     let parties = load_parties(client, row)?;
     let identity = match load_identity(client, &row.call_id)? {
         Some(identity) => identity,
-        None => match shared_identity(&row.conversation_id, &row.call_id, &parties) {
+        None => match shared_identity(row, &parties) {
             Ok(identity) => identity,
             Err(error) => {
                 tracing::debug!(%error, "call summary uses a local identity");
@@ -517,6 +529,7 @@ fn outcome_name(outcome: i32) -> &'static str {
     match g::CallSummaryOutcome::try_from(outcome) {
         Ok(g::CallSummaryOutcome::Completed) => "completed",
         Ok(g::CallSummaryOutcome::Missed) => "missed",
+        Ok(g::CallSummaryOutcome::IdentityChangePending) => "identity_change_pending",
         Ok(g::CallSummaryOutcome::Declined) => "declined",
         Ok(g::CallSummaryOutcome::Cancelled) => "cancelled",
         Ok(g::CallSummaryOutcome::AnsweredElsewhere) => "answered_elsewhere",

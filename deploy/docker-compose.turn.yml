@@ -1,0 +1,30 @@
+# Coturn owns the real TURN sockets. Use with docker-compose.yml on a Linux node.
+services:
+  ramflux-gateway:
+    environment:
+      RAMFLUX_SIGNALING_TURN_CONTROL_ENDPOINT: ramflux-signaling:7443
+
+  ramflux-signaling:
+    group_add: ["${RAMFLUX_TURN_GID:?set the private TURN reader group}"]
+    environment:
+      RAMFLUX_TURN_SECRET_FILE: /run/ramflux-turn/secret
+      RAMFLUX_TURN_URLS: ${RAMFLUX_TURN_URLS:?set the three public TURN URLs}
+    volumes:
+      - ${RAMFLUX_TURN_CONFIG_DIR:?run deploy/turn/prepare.py first}/secret:/run/ramflux-turn/secret:ro
+
+  ramflux-turn:
+    image: coturn/coturn:4.19.2@sha256:ccdbc51e6f072130b0fc9eebda21f8d026d0a25581746c52557e887818011a3f
+    entrypoint: [turnserver]
+    command: [-c, /run/ramflux-turn/turnserver.conf]
+    network_mode: host
+    restart: unless-stopped
+    stop_grace_period: 5s
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    group_add: ["${RAMFLUX_TURN_GID:?set the private TURN reader group}"]
+    read_only: true
+    tmpfs: [/tmp, /var/lib/coturn]
+    volumes:
+      - ${RAMFLUX_TURN_CONFIG_DIR:?run deploy/turn/prepare.py first}:/run/ramflux-turn:ro
+      - ${RAMFLUX_TURN_CERT_DIR:?mount public TLS certificate and private key}:/run/ramflux-turn-tls:ro

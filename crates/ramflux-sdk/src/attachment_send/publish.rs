@@ -5,7 +5,7 @@
 
 use ed25519_dalek::SigningKey;
 use ramflux_protocol::large_attachment::{
-    OwnerAttachmentOperation, OwnerBind, OwnerReserve, QualifiedOwner,
+    MediaAudience, OwnerAttachmentOperation, OwnerBind, OwnerReserve, QualifiedOwner,
 };
 
 use super::codes::{
@@ -25,6 +25,7 @@ use super::targets::MediaDevice;
 const NETWORK_CHUNK: u32 = 524_288;
 
 pub(crate) struct PublishInput<'a> {
+    pub media_audience: MediaAudience,
     pub store: &'a Store,
     pub plane: &'a dyn Plane,
     pub owner: &'a QualifiedOwner,
@@ -57,6 +58,9 @@ pub(crate) fn upload_all(input: &PublishInput<'_>, rows: &[Row]) -> Result<Vec<R
 /// # Errors
 /// Returns a stable refusal when a grant, the Inner, or the group frame does not fit.
 pub(crate) fn wrap_all(input: &PublishInput<'_>, rows: &[Row]) -> Result<Vec<Wrapped>, Refusal> {
+    if input.media_audience != MediaAudience::Device {
+        return Err(Refusal::new(super::codes::CODE_LAYOUT_INVALID));
+    }
     check_roster(input, rows)?;
     let mut wrapped = Vec::with_capacity(rows.len());
     for row in rows {
@@ -75,6 +79,9 @@ pub(crate) fn publish_all(input: &PublishInput<'_>, rows: &[Row]) -> Result<Vec<
 }
 
 fn check_roster(input: &PublishInput<'_>, rows: &[Row]) -> Result<(), Refusal> {
+    if input.media_audience == MediaAudience::Group {
+        return check_group(input, rows);
+    }
     if input.targets.is_empty() {
         return Err(Refusal::new(CODE_RECIPIENT_EMPTY));
     }
@@ -105,9 +112,27 @@ fn check_roster(input: &PublishInput<'_>, rows: &[Row]) -> Result<(), Refusal> {
     )
 }
 
+fn check_group(input: &PublishInput<'_>, rows: &[Row]) -> Result<(), Refusal> {
+    use super::codes::CODE_LAYOUT_INVALID;
+    use super::meta::Recipient;
+    let Some(first) = rows.first() else {
+        return Err(Refusal::new(CODE_LAYOUT_INVALID));
+    };
+    let Recipient::Group { group_id } = &first.recipient else {
+        return Err(Refusal::new(CODE_LAYOUT_INVALID));
+    };
+    if !input.targets.is_empty() || rows.iter().any(|row| {
+        !matches!(&row.recipient, Recipient::Group { group_id: other } if other == group_id)
+    }) {
+        return Err(Refusal::new(CODE_LAYOUT_INVALID));
+    }
+    super::group_preflight::measure(rows, input.owner, input.source, input.caption)
+}
+
 /// # Errors
 /// Returns a stable refusal. A mismatched reservation is fenced and not sealed.
 pub(crate) fn upload_one(input: &PublishInput<'_>, prepare_id: &str) -> Result<Row, Refusal> {
+    input.journal.check_active()?;
     let mut row = input.store.load(prepare_id)?;
     if row.phase == Phase::Cleaning || row.phase == Phase::Fenced {
         return Err(Refusal::new(CODE_CANCELLED));
@@ -126,12 +151,15 @@ pub(crate) fn upload_one(input: &PublishInput<'_>, prepare_id: &str) -> Result<R
         row = input.store.draw(prepare_id, input.now)?;
     }
     if row.phase == Phase::Reserved {
+        input.journal.check_active()?;
         row = reserve_and_seal(input, row)?;
     }
     if row.phase == Phase::Bound {
+        input.journal.check_active()?;
         row = bind_remote(input, row)?;
     }
     if row.phase == Phase::Uploading {
+        input.journal.check_active()?;
         row = upload_remote(input, row)?;
     }
     if row.phase == Phase::Committed {
@@ -152,6 +180,9 @@ pub(crate) fn wrap_one(input: &PublishInput<'_>, prepare_id: &str) -> Result<Wra
 }
 
 fn bound_one(input: &PublishInput<'_>, row: &Row) -> Result<(), Refusal> {
+    if input.media_audience == MediaAudience::Group {
+        return check_group(input, std::slice::from_ref(row));
+    }
     preflight::measure(
         &[FileBound {
             mime: &row.mime,
@@ -216,7 +247,8 @@ fn reserve_and_seal(input: &PublishInput<'_>, row: Row) -> Result<Row, Refusal> 
     let mut row = row;
     input.store.verify_snapshot(&mut row)?;
     let row = input.store.mark(row, Phase::Sealing)?;
-    let sealed = seal_job::seal_persisted(input.store, &row, input.owner, input.owner_key)?;
+    let sealed =
+        seal_job::seal_persisted(input.store, &row, input.owner, input.owner_key, input.journal)?;
     if sealed.object_id != object {
         input.store.fence_secret(row)?;
         return Err(Refusal::new(CODE_SEAL_FAILED));
@@ -250,6 +282,7 @@ fn bind_remote(input: &PublishInput<'_>, row: Row) -> Result<Row, Refusal> {
 fn upload_remote(input: &PublishInput<'_>, mut row: Row) -> Result<Row, Refusal> {
     // A lost Commit reply is recovered from the relay without committing again.
     if !super::upload::put_segments(input, &mut row)? {
+        input.journal.check_active()?;
         let op = OwnerAttachmentOperation::commit(
             input.audience,
             row.object_id.ok_or(Refusal::new(CODE_SEAL_FAILED))?,
@@ -285,7 +318,11 @@ fn finish_grant(input: &PublishInput<'_>, row: Row) -> Result<Wrapped, Refusal> 
     Ok(wrapped)
 }
 
-fn retire(input: &PublishInput<'_>, upload: [u8; 32], object: [u8; 32]) -> Result<(), Refusal> {
+pub(super) fn retire(
+    input: &PublishInput<'_>,
+    upload: [u8; 32],
+    object: [u8; 32],
+) -> Result<(), Refusal> {
     let op = OwnerAttachmentOperation::retire(
         input.audience,
         object,

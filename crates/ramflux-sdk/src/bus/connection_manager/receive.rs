@@ -17,7 +17,7 @@ use crate::gateway::push_point::BatchReply;
 use crate::gateway::session_push::{AckOutcome, AckResult};
 use ramflux_storage::{ReceiveAckOutcome, ReceiveAckResult};
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::oneshot,
     time::{Instant, timeout},
 };
 
@@ -76,7 +76,7 @@ pub(crate) enum ReceiveTrigger {
 
 pub(super) async fn run(
     handle: ConnectionHandle,
-    work: mpsc::Sender<AccountWork>,
+    work: crate::bus::connection_manager::WorkSender,
     limits: RuntimeTimeouts,
 ) {
     let mut stop = handle.stop.subscribe();
@@ -148,7 +148,7 @@ pub(super) async fn run(
 /// Activated sessions (`session_push_advertise`) run this in place of [`run`].
 pub(crate) async fn run_anchored(
     handle: ConnectionHandle,
-    work: mpsc::Sender<AccountWork>,
+    work: crate::bus::connection_manager::WorkSender,
     limits: RuntimeTimeouts,
     setting: crate::bus::push_receiver::sweep::SweepSetting,
     mut mode: crate::bus::push_receiver::sweep::SweepMode,
@@ -283,6 +283,9 @@ async fn wait_engine_idle(
     handle: &ConnectionHandle,
     stop: &mut tokio::sync::watch::Receiver<bool>,
 ) -> bool {
+    let _work_span =
+        crate::client::call::signal_trace::Work::start("receive_wait_engine_idle", None);
+    let _timing = crate::client::call::signal_trace::Wait::new("receive_engine_idle");
     loop {
         let idle = handle.shared.receive_idle.notified();
         if handle.in_flight_calls() == 0 {
@@ -317,12 +320,14 @@ fn anchored_wait(
 
 async fn run_one_anchored(
     handle: &ConnectionHandle,
-    work: &mpsc::Sender<AccountWork>,
+    work: &crate::bus::connection_manager::WorkSender,
     limits: &RuntimeTimeouts,
     generation: u64,
     trigger: ReceiveTrigger,
     stop: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Option<(bool, bool)> {
+    let _work_span =
+        crate::client::call::signal_trace::Work::start("receive_run_one_anchored", None);
     handle.receive_observations().catch_up();
     tracing::trace!(?trigger, generation, "account receive pass");
     #[cfg(test)]
@@ -404,11 +409,12 @@ async fn run_one_anchored(
 
 async fn pass(
     handle: &ConnectionHandle,
-    work: &mpsc::Sender<AccountWork>,
+    work: &crate::bus::connection_manager::WorkSender,
     generation: u64,
     trigger: ReceiveTrigger,
     call_timeout: std::time::Duration,
 ) -> Result<bool, SdkError> {
+    let _work_span = crate::client::call::signal_trace::Work::start("receive_pass", None);
     let (active, _, backpressure) =
         Box::pin(catch_up(handle, work, generation, trigger, call_timeout, None)).await?;
     let (more, _) = rescan(handle, work, generation, call_timeout, backpressure).await?;
@@ -418,12 +424,13 @@ async fn pass(
 /// Candidate catch-up: same Resume pages and contact-floor rescan as live.
 async fn pass_anchored(
     handle: &ConnectionHandle,
-    work: &mpsc::Sender<AccountWork>,
+    work: &crate::bus::connection_manager::WorkSender,
     generation: u64,
     trigger: ReceiveTrigger,
     call_timeout: std::time::Duration,
     progress: Option<&progress::Progress>,
 ) -> Result<(bool, bool), SdkError> {
+    let _work_span = crate::client::call::signal_trace::Work::start("receive_pass_anchored", None);
     let (active, paused, backpressure) =
         Box::pin(catch_up(handle, work, generation, trigger, call_timeout, progress)).await?;
     let (more, _) = rescan(handle, work, generation, call_timeout, backpressure).await?;
@@ -442,12 +449,58 @@ async fn pass_anchored(
 
 async fn catch_up(
     handle: &ConnectionHandle,
-    work: &mpsc::Sender<AccountWork>,
+    work: &crate::bus::connection_manager::WorkSender,
     generation: u64,
     trigger: ReceiveTrigger,
     call_timeout: std::time::Duration,
     progress: Option<&progress::Progress>,
 ) -> Result<(bool, bool, Box<crate::bus::contact_backpressure::Backpressure>), SdkError> {
+    let _work_span = crate::client::call::signal_trace::Work::start("receive_catch_up", None);
+    let writer = crate::bus::couriers::writer::Writer::new(work.clone(), generation);
+    writer
+        .apply(move |account| {
+            account.client.begin_inbox_drain(generation);
+            Ok(())
+        })
+        .await?;
+    let result = catch_up_inner(handle, work, generation, trigger, call_timeout, progress).await;
+    let mut empty = false;
+    if result.as_ref().is_ok_and(|(_, paused, _)| !paused) {
+        let cursor = writer
+            .apply(|account| account.client.gateway_receive_cursor(&account.target_delivery_id))
+            .await?;
+        empty = handle
+            .call(
+                move |engine| {
+                    Box::pin(engine.resume_authoritative_after(cursor, RECEIVE_PAGE_LIMIT))
+                },
+                Instant::now() + call_timeout,
+            )
+            .await?
+            .is_empty();
+    }
+    let completed =
+        result.as_ref().is_ok_and(|(_, paused, backpressure)| !paused && backpressure.is_drained());
+    writer
+        .apply(move |account| {
+            let opened =
+                completed && account.client.durable_inbox_opened(&account.target_delivery_id)?;
+            account.client.finish_inbox_drain(generation, empty, opened);
+            Ok(())
+        })
+        .await?;
+    result
+}
+
+async fn catch_up_inner(
+    handle: &ConnectionHandle,
+    work: &crate::bus::connection_manager::WorkSender,
+    generation: u64,
+    trigger: ReceiveTrigger,
+    call_timeout: std::time::Duration,
+    progress: Option<&progress::Progress>,
+) -> Result<(bool, bool, Box<crate::bus::contact_backpressure::Backpressure>), SdkError> {
+    let _work_span = crate::client::call::signal_trace::Work::start("receive_catch_up_inner", None);
     let (reply, response) = oneshot::channel();
     work.send(AccountWork::PrepareReceive { generation, trigger, reply })
         .await
@@ -532,7 +585,7 @@ async fn catch_up(
 #[cfg(test)]
 pub(crate) async fn test_catch_up(
     handle: &ConnectionHandle,
-    work: &mpsc::Sender<AccountWork>,
+    work: &crate::bus::connection_manager::WorkSender,
     generation: u64,
     trigger: ReceiveTrigger,
     call_timeout: std::time::Duration,
@@ -546,7 +599,7 @@ pub(crate) async fn test_catch_up(
 #[cfg(test)]
 pub(crate) async fn test_pass(
     handle: &ConnectionHandle,
-    work: &mpsc::Sender<AccountWork>,
+    work: &crate::bus::connection_manager::WorkSender,
     generation: u64,
     trigger: ReceiveTrigger,
     call_timeout: std::time::Duration,
@@ -558,7 +611,7 @@ pub(crate) async fn test_pass(
 #[cfg(test)]
 pub(crate) async fn test_pass_anchored(
     handle: &ConnectionHandle,
-    work: &mpsc::Sender<AccountWork>,
+    work: &crate::bus::connection_manager::WorkSender,
     generation: u64,
     trigger: ReceiveTrigger,
     call_timeout: std::time::Duration,
@@ -570,11 +623,12 @@ pub(crate) async fn test_pass_anchored(
 /// bounded page with the same durable floor and per-pass root deduplication as normal receive.
 async fn rescan(
     handle: &ConnectionHandle,
-    work: &mpsc::Sender<AccountWork>,
+    work: &crate::bus::connection_manager::WorkSender,
     generation: u64,
     call_timeout: std::time::Duration,
     mut backpressure: Box<crate::bus::contact_backpressure::Backpressure>,
 ) -> Result<ReceiveAcked, SdkError> {
+    let _work_span = crate::client::call::signal_trace::Work::start("receive_rescan", None);
     let writer = crate::bus::couriers::writer::Writer::new(work.clone(), generation);
     let (scan, next) = writer
         .apply(move |account| {
@@ -631,12 +685,13 @@ pub(crate) fn entry_id(entry: &crate::GatewayInboxEntry) -> (String, u64, String
 
 pub(crate) async fn apply_entry(
     handle: &ConnectionHandle,
-    work: &mpsc::Sender<AccountWork>,
+    work: &crate::bus::connection_manager::WorkSender,
     generation: u64,
     entry: ReceiveEntry,
     call_timeout: std::time::Duration,
     backpressure: Box<crate::bus::contact_backpressure::Backpressure>,
 ) -> Result<ReceiveAcked, SdkError> {
+    let _work_span = crate::client::call::signal_trace::Work::start("receive_apply_entry", None);
     let writer = crate::bus::couriers::writer::Writer::new(work.clone(), generation);
     #[cfg(test)]
     let source_started = {
@@ -695,11 +750,12 @@ pub(crate) async fn apply_entry(
 /// Select a due WA batch (16 / 1s / `force`), send `ack_batch` on a Push session, apply.
 pub(crate) async fn flush_acks(
     handle: &ConnectionHandle,
-    work: &mpsc::Sender<AccountWork>,
+    work: &crate::bus::connection_manager::WorkSender,
     generation: u64,
     force: bool,
     call_timeout: std::time::Duration,
 ) -> Result<(), SdkError> {
+    let _work_span = crate::client::call::signal_trace::Work::start("receive_flush_acks", None);
     let now = crate::time::now_unix_timestamp();
     let (reply, response) = oneshot::channel();
     work.send(AccountWork::AckFlush {
@@ -737,13 +793,15 @@ pub(crate) async fn flush_acks(
 
 async fn flush_compat_acks(
     handle: &ConnectionHandle,
-    work: &mpsc::Sender<AccountWork>,
+    work: &crate::bus::connection_manager::WorkSender,
     generation: u64,
     incarnation: String,
     sequences: Vec<u64>,
     call_timeout: std::time::Duration,
 ) -> Result<(), SdkError> {
     use crate::bus::push_receiver::compat::{LOOKUP_LIMIT, OwnedLookup};
+    let _work_span =
+        crate::client::call::signal_trace::Work::start("receive_flush_compat_acks", None);
     let mut lookups = Vec::with_capacity(sequences.len());
     for &sequence in &sequences {
         let after = sequence.saturating_sub(1);
@@ -806,6 +864,8 @@ async fn send_legacy_ack(
     sequence: u64,
     call_timeout: std::time::Duration,
 ) -> Result<(), SdkError> {
+    let _work_span =
+        crate::client::call::signal_trace::Work::start("receive_send_legacy_ack", None);
     let receiver = handle
         .metadata()
         .and_then(|meta| meta.config.source_identity)
@@ -821,12 +881,14 @@ async fn send_legacy_ack(
 
 async fn apply_ack_results_flush(
     handle: &ConnectionHandle,
-    work: &mpsc::Sender<AccountWork>,
+    work: &crate::bus::connection_manager::WorkSender,
     generation: u64,
     incarnation: String,
     sequences: Vec<u64>,
     results: Vec<ramflux_storage::ReceiveAckResult>,
 ) -> Result<(), SdkError> {
+    let _work_span =
+        crate::client::call::signal_trace::Work::start("receive_apply_ack_results_flush", None);
     for result in &results {
         if matches!(result.outcome, ReceiveAckOutcome::Acked | ReceiveAckOutcome::AlreadySettled) {
             handle.receive_observations().acked(&incarnation, result.sequence);
@@ -886,7 +948,7 @@ fn map_ack_result(result: &AckResult) -> ReceiveAckResult {
 #[allow(clippy::too_many_arguments, reason = "mirrors the live apply_entry tail")]
 pub(crate) async fn ack_prepared(
     handle: &ConnectionHandle,
-    work: &mpsc::Sender<AccountWork>,
+    work: &crate::bus::connection_manager::WorkSender,
     generation: u64,
     turn: Option<ReceiveTurn>,
     ack: ramflux_protocol::Ack,
@@ -894,6 +956,7 @@ pub(crate) async fn ack_prepared(
     backpressure: Box<crate::bus::contact_backpressure::Backpressure>,
     call_timeout: std::time::Duration,
 ) -> Result<ReceiveAcked, SdkError> {
+    let _work_span = crate::client::call::signal_trace::Work::start("receive_ack_prepared", None);
     if let Some(turn) = &turn {
         let (reply, response) = oneshot::channel();
         work.send(AccountWork::AckPermit {
@@ -911,6 +974,8 @@ pub(crate) async fn ack_prepared(
     }
     #[cfg(test)]
     let started = std::time::Instant::now();
+    let trace_id = ack.envelope_id.clone();
+    crate::client::call::signal_trace::envelope("ack_queued", &trace_id);
     let cursor = handle
         .call(
             move |engine| Box::pin(async move { engine.ack(ack).await }),
@@ -919,6 +984,10 @@ pub(crate) async fn ack_prepared(
         .await;
     #[cfg(test)]
     handle.test_record_receive("ack-network", started.elapsed());
+    crate::client::call::signal_trace::envelope(
+        if cursor.is_ok() { "acked" } else { "ack_failed" },
+        &trace_id,
+    );
     let (reply, response) = oneshot::channel();
     work.send(AccountWork::AckResults {
         generation,
@@ -931,132 +1000,6 @@ pub(crate) async fn ack_prepared(
     .await
     .map_err(|_| handle.pending())?;
     response.await.map_err(|_| handle.pending())?
-}
-
-#[cfg(test)]
-pub(crate) async fn test_redrive(
-    account: &mut crate::bus::state::LocalBusAccountState,
-    conversation: &str,
-    expected: usize,
-) -> Result<(), SdkError> {
-    let handle = account.connection.clone().ok_or(SdkError::NetworkingPending)?;
-    let (writer, mut work) = mpsc::channel(8);
-    let limits = RuntimeTimeouts {
-        receive_min: std::time::Duration::from_secs(3600),
-        receive_max: std::time::Duration::from_secs(3600),
-        ..account.timeouts.clone()
-    };
-    let completion = handle.shared.receive_completed.clone();
-    let child = tokio::spawn(run(handle.clone(), writer, limits));
-    let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let message = tokio::select! {
-                message = work.recv() => message.ok_or(SdkError::NetworkingPending)?,
-                () = completion.notified() => {
-                    assert_eq!(account.client.direct_chat_messages(conversation)?.len(), expected,
-                        "receive pass must not drop or duplicate parked entries");
-                    break;
-                }
-            };
-            match message {
-                AccountWork::PrepareReceive { generation, reply, .. } => {
-                    let _ =
-                        reply.send(crate::bus::sync_driver::prepare_receive(account, generation));
-                }
-                AccountWork::Courier(step) => step.apply(account),
-                AccountWork::ApplyPage { generation, turn, entry, source, backpressure, reply } => {
-                    if let Some(key) = &entry.retry_key
-                        && crate::bus::couriers::head_refresh::inbound::eligible(account, key)
-                    {
-                        assert!(
-                            !account
-                                .client
-                                .account_db()?
-                                .inbox_retry_ready(key, crate::prelude::now_unix_timestamp(),)?,
-                            "refresh applies before the durable retry deadline"
-                        );
-                    }
-                    let _ = reply.send(
-                        redrive_apply_page(account, generation, turn, *entry, source, backpressure)
-                            .await,
-                    );
-                }
-                AccountWork::ReceiveObservation { .. } => {}
-                AccountWork::AckResults { state, cursor, mut backpressure, reply, .. } => {
-                    let result = crate::bus::sync_driver::finish_prepared_ack(
-                        account,
-                        &state,
-                        *cursor,
-                        &mut backpressure,
-                    );
-                    let _ = reply.send(result.map(|accepted| (accepted, backpressure)));
-                }
-                AccountWork::AckFlush { results, reply, .. } => {
-                    let _ = reply.send(Ok(match results {
-                        None => AckFlushReply::Inactive,
-                        Some(_) => AckFlushReply::Applied(
-                            ramflux_storage::ReceiveAckApplyResult::Applied {
-                                settled: 0,
-                                revalidate: false,
-                            },
-                        ),
-                    }));
-                }
-                AccountWork::StageIntake { reply, .. } => {
-                    let _ = reply.send(Ok(None));
-                }
-                _ => return Err(SdkError::NetworkingPending),
-            }
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|_| SdkError::NetworkingPending);
-    child.abort();
-    let _ = child.await;
-    result?
-}
-
-#[cfg(test)]
-async fn redrive_apply_page(
-    account: &mut crate::bus::state::LocalBusAccountState,
-    generation: u64,
-    turn: Option<Box<ReceiveTurn>>,
-    entry: ReceiveEntry,
-    source: crate::bus::sync_driver::source::PreparedSource,
-    backpressure: Box<crate::bus::contact_backpressure::Backpressure>,
-) -> Result<ReceiveApplied, SdkError> {
-    let target = account.target_delivery_id.clone();
-    let active =
-        crate::bus::push_receiver::apply_w1::is_active(account.client.account_db()?, &target)?;
-    if !active && turn.is_none() {
-        return crate::bus::sync_driver::apply_prepared_receive(
-            account,
-            entry,
-            source,
-            backpressure,
-        )
-        .await;
-    }
-    let turn = match turn {
-        Some(turn) => *turn,
-        None => crate::bus::push_receiver::apply_w1::capture_turn(
-            account.client.account_db()?,
-            generation,
-            &target,
-        )?,
-    };
-    let applied = Box::pin(crate::bus::push_receiver::apply_w1::apply_page(
-        account,
-        &turn,
-        &|| generation,
-        entry,
-        source,
-        backpressure,
-    ))
-    .await?;
-    crate::bus::push_receiver::apply_w1::replay_projected(account)?;
-    Ok(applied)
 }
 
 #[cfg(test)]

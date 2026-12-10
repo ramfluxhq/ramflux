@@ -40,8 +40,17 @@ pub(crate) struct AttachmentEnable {
 pub(crate) struct AttachmentImport {
     #[arg(allow_hyphen_values = true, long)]
     pub(crate) account: String,
-    #[arg(long, allow_hyphen_values = true)]
-    pub(crate) message: String,
+    #[arg(
+        long,
+        allow_hyphen_values = true,
+        required_unless_present = "group_id",
+        conflicts_with = "group_id"
+    )]
+    pub(crate) message: Option<String>,
+    #[arg(long, requires = "post_id", conflicts_with = "message")]
+    pub(crate) group_id: Option<String>,
+    #[arg(long, requires = "group_id", conflicts_with = "message")]
+    pub(crate) post_id: Option<String>,
     #[arg(long)]
     pub(crate) index: u64,
     #[arg(long)]

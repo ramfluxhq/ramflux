@@ -162,6 +162,7 @@ impl PrxClient {
                 current_revision: None,
                 revision: None,
                 current_incarnation: None,
+                detail: None,
             });
         }
         Ok(Transport::check_status(raw)?.body)
@@ -196,6 +197,7 @@ fn local_field() -> PrxError {
         current_revision: None,
         revision: None,
         current_incarnation: None,
+        detail: None,
     }
 }
 

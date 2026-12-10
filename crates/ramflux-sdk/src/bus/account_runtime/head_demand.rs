@@ -48,7 +48,7 @@ pub(super) fn demand_active() -> bool {
 
 fn is_head_refresh(work: &AccountWork) -> bool {
     matches!(
-        work,
+        work.peek(),
         AccountWork::Directory(work)
             if matches!(
                 work.as_ref(),

@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: BSD-3-Clause
 # path | enclosing fn | ordinal | class | admission provenance or exclusion reason
+apps/ramflux-federation/src/attachment_reader.rs | forward_checked | 1 | A | strict=parse_i_json; admission=bounded same-node router mTLS native reader request
+apps/ramflux-federation/src/attachment_reader.rs | forward_checked | 2 | A | strict=parse_i_json; admission=bounded admitted federation peer reply under pinned TLS authority
+apps/ramflux-federation/src/attachment_reader.rs | peer_checked | 1 | A | strict=parse_i_json; admission=bounded admitted federation peer mTLS native reader request
+apps/ramflux-federation/src/attachment_reader.rs | peer_checked | 2 | A | strict=parse_i_json; admission=bounded same-node router mTLS source reply
 apps/ramflux-federation/src/admin_http.rs | admin_response | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 apps/ramflux-federation/src/admin_http.rs | admin_response | 2 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 apps/ramflux-federation/src/admin_http.rs | handle_admin_mesh_observability_request | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
@@ -23,7 +27,27 @@ apps/ramflux-federation/src/mesh.rs | serve_attachment_peer | 1 | E | excluded=t
 apps/ramflux-federation/src/pairing_full.rs | full_body_without_permit | 1 | A | strict=parse_i_json_secret; admission=old-window full-kind refusal before any legacy route can accept an unauthenticated full request
 apps/ramflux-federation/src/peer_pin.rs | decode_record | 1 | E | excluded=signed discovery record outside Envelope/Ack/Nack containment closure
 apps/ramflux-federation/src/admin_http.rs | handle_admin_node_block | 1 | E | excluded=operator block DTO outside Envelope/Ack/Nack containment closure
+apps/ramflux-federation/src/admin_http.rs | handle_admin_ingress_limits | 1 | E | excluded=operator ingress limits DTO outside Envelope/Ack/Nack containment closure
 apps/ramflux-federation/src/mesh.rs | handle_home_submit_forward | 1 | A | strict=parse_i_json; admission=same-node router envelope ingress after verified identity
 apps/ramflux-federation/src/mesh.rs | serve_retention_sweep | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 apps/ramflux-federation/src/username_directory/wire.rs | decode | 1 | B | strict=parse_i_json; admission=bounded canonical documents on peer-UID or pinned-TLS channels before closed identity and account admission
 apps/ramflux-federation/src/node_report.rs | parse_reply | 1 | A | strict=parse_i_json; admission=A ingress boundary: central node-report reply frame (untrusted peer bytes)
+apps/ramflux-federation/src/admin_http.rs | handle_admin_directory_request | 1 | E | excluded=operator admin request body carrying only the admin token; target type is outside Envelope/Ack/Nack containment closure
+apps/ramflux-federation/src/node_directory.rs | parse_body | 1 | A | strict=parse_i_json; admission=centre-signed directory snapshot body, verified before use
+apps/ramflux-federation/src/node_directory.rs | parse_reply | 1 | A | strict=parse_i_json; admission=centre reply after length framing and REPLY_LIMIT bound
+apps/ramflux-federation/src/node_directory.rs | parse_reply | 2 | C | admission=apps/ramflux-federation/src/node_directory.rs#parse_reply#1
+apps/ramflux-federation/src/node_directory.rs | start | 1 | E | excluded=node-owned persisted directory state file, re-verified by verify_doc before use
+apps/ramflux-federation/src/node_push/frame.rs | decode_reply | 1 | A | strict=parse_i_json; admission=centre reply after length framing and bounded size
+apps/ramflux-federation/src/node_push/handoff.rs | read_request | 1 | A | strict=parse_i_json; admission=local push handoff socket, size-bounded frame
+apps/ramflux-federation/src/node_push/session.rs | map_wake_reply | 1 | C | admission=apps/ramflux-federation/src/node_push/frame.rs#decode_reply#1
+apps/ramflux-federation/src/node_push/state.rs | apply_ok | 1 | C | admission=apps/ramflux-federation/src/node_push/frame.rs#decode_reply#1
+apps/ramflux-federation/src/node_push/state.rs | apply_ok | 2 | C | admission=apps/ramflux-federation/src/node_push/frame.rs#decode_reply#1
+apps/ramflux-federation/src/node_push/state.rs | apply_ok | 3 | C | admission=apps/ramflux-federation/src/node_push/frame.rs#decode_reply#1
+apps/ramflux-federation/src/node_push/state.rs | apply_ok | 4 | C | admission=apps/ramflux-federation/src/node_push/frame.rs#decode_reply#1
+apps/ramflux-federation/src/node_push/state.rs | apply_ok | 5 | C | admission=apps/ramflux-federation/src/node_push/frame.rs#decode_reply#1
+apps/ramflux-federation/src/node_push/state.rs | apply_ok | 6 | C | admission=apps/ramflux-federation/src/node_push/frame.rs#decode_reply#1
+apps/ramflux-federation/src/node_push/state.rs | keyset_seq | 1 | C | admission=apps/ramflux-federation/src/node_push/frame.rs#decode_reply#1
+apps/ramflux-federation/src/username_directory/registered_nodes.rs | parse | 1 | A | strict=parse_i_json; admission=operator-provisioned registered-node list file bounded by MAX_BYTES, closed members, canonical keys
+apps/ramflux-federation/src/dm_order.rs | forward | 1 | A | strict=parse_i_json; admission=reply of a pinned peer to a node-signed dm_order call
+apps/ramflux-federation/src/mesh.rs | handle_dm_order_forward | 1 | A | strict=parse_i_json; admission=same-node router dm_order handoff
+apps/ramflux-federation/src/mesh.rs | handle_dm_order_peer | 1 | A | strict=parse_i_json; admission=mesh-authenticated federation peer, signature verified against the pin

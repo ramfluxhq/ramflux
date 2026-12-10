@@ -24,8 +24,20 @@ fn full_transcript() -> Result<TranscriptV3> {
 #[test]
 fn pairing_v3_real_sas_agrees_and_opens_only_after_both_confirmations() -> Result {
     let transcript = full_transcript()?;
-    let mut a = commit(PairingRole::Initiator, &transcript.initiator, &INIT_SECRET, &INIT_SALT)?;
-    let mut b = commit(PairingRole::Responder, &transcript.responder, &RESP_SECRET, &RESP_SALT)?;
+    let mut a = commit(
+        PairingRole::Initiator,
+        &transcript.initiator,
+        &INIT_SECRET,
+        &INIT_SALT,
+        test_kem(PairingRole::Initiator)?,
+    )?;
+    let mut b = commit(
+        PairingRole::Responder,
+        &transcript.responder,
+        &RESP_SECRET,
+        &RESP_SALT,
+        test_kem(PairingRole::Responder)?,
+    )?;
     a.store_peer_commitment(PairingRole::Responder, b.commitment())?;
     b.store_peer_commitment(PairingRole::Initiator, a.commitment())?;
     let mut a = a.establish_wire(&transcript.responder.to_wire_bytes()?, &RESP_SALT)?;
@@ -44,10 +56,22 @@ fn pairing_v3_real_sas_agrees_and_opens_only_after_both_confirmations() -> Resul
 #[test]
 fn pairing_v3_commit_refuses_v2_reply_without_downgrade() -> Result {
     let transcript = full_transcript()?;
-    let mut a = commit(PairingRole::Initiator, &transcript.initiator, &INIT_SECRET, &INIT_SALT)?;
+    let mut a = commit(
+        PairingRole::Initiator,
+        &transcript.initiator,
+        &INIT_SECRET,
+        &INIT_SALT,
+        test_kem(PairingRole::Initiator)?,
+    )?;
     let old = transfer_transcript()?;
     assert!(matches!(
-        commit(PairingRole::Responder, &old.responder, &RESP_SECRET, &RESP_SALT),
+        commit(
+            PairingRole::Responder,
+            &old.responder,
+            &RESP_SECRET,
+            &RESP_SALT,
+            test_kem(PairingRole::Responder)?
+        ),
         Err(CryptoError::Pairing("UpdateRequired"))
     ));
     let old_commit =
@@ -67,7 +91,13 @@ fn pairing_v3_commit_refuses_v2_reply_without_downgrade() -> Result {
 #[test]
 fn pairing_v3_sas_commitment_covers_transfer_profile_and_full_selection() -> Result {
     let transcript = full_transcript()?;
-    let b = commit(PairingRole::Responder, &transcript.responder, &RESP_SECRET, &RESP_SALT)?;
+    let b = commit(
+        PairingRole::Responder,
+        &transcript.responder,
+        &RESP_SECRET,
+        &RESP_SALT,
+        test_kem(PairingRole::Responder)?,
+    )?;
     let mut independently_framed = b"ramflux.identity.pairing.context_commitment.v3\0".to_vec();
     independently_framed.push(1);
     independently_framed.extend_from_slice(&RESP_SALT);
@@ -80,7 +110,13 @@ fn pairing_v3_sas_commitment_covers_transfer_profile_and_full_selection() -> Res
     altered.extend_from_slice(&RESP_SALT);
     altered.extend(canonical_json_bytes(&changed)?);
     assert_ne!(b.commitment(), <[u8; 32]>::from(Sha256::digest(&altered)));
-    let mut a = commit(PairingRole::Initiator, &transcript.initiator, &INIT_SECRET, &INIT_SALT)?;
+    let mut a = commit(
+        PairingRole::Initiator,
+        &transcript.initiator,
+        &INIT_SECRET,
+        &INIT_SALT,
+        test_kem(PairingRole::Initiator)?,
+    )?;
     a.store_peer_commitment(PairingRole::Responder, b.commitment())?;
     assert!(a.establish_wire(&canonical_json_bytes(&changed)?, &RESP_SALT).is_err());
     Ok(())
@@ -89,8 +125,20 @@ fn pairing_v3_sas_commitment_covers_transfer_profile_and_full_selection() -> Res
 #[test]
 fn pairing_v3_rejects_and_retires_channel_before_human_confirmation() -> Result {
     let transcript = full_transcript()?;
-    let mut a = commit(PairingRole::Initiator, &transcript.initiator, &INIT_SECRET, &INIT_SALT)?;
-    let b = commit(PairingRole::Responder, &transcript.responder, &RESP_SECRET, &RESP_SALT)?;
+    let mut a = commit(
+        PairingRole::Initiator,
+        &transcript.initiator,
+        &INIT_SECRET,
+        &INIT_SALT,
+        test_kem(PairingRole::Initiator)?,
+    )?;
+    let b = commit(
+        PairingRole::Responder,
+        &transcript.responder,
+        &RESP_SECRET,
+        &RESP_SALT,
+        test_kem(PairingRole::Responder)?,
+    )?;
     a.store_peer_commitment(PairingRole::Responder, b.commitment())?;
     let mut a = a.establish_wire(&transcript.responder.to_wire_bytes()?, &RESP_SALT)?;
     assert!(matches!(

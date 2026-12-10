@@ -74,7 +74,25 @@ fn erase_failure(error: &ramflux_prx_client::PrxError) -> String {
         PrxError::Unsupported { token, available_but_off } => {
             format!("unsupported {token} off={available_but_off}")
         }
+        // A parent still named by other agents is a typed refusal. The erase is not retried.
+        PrxError::AgentReferenced { referrers } => referenced_children(referrers),
     }
+}
+
+fn referenced_children(referrers: &[String]) -> String {
+    let mut children = Vec::new();
+    for name in referrers {
+        let Ok(parsed) = ramflux_prx_client::AgentName::parse(name) else {
+            continue;
+        };
+        let Some(anchor) = parsed.to_anchor() else {
+            continue;
+        };
+        children.push(ramflux_protocol::encode_base64url(anchor));
+    }
+    children.sort();
+    children.dedup();
+    format!("agent_referenced children={}", children.join(","))
 }
 
 pub(super) fn stable_key(prefix: &str, material: &str) -> String {

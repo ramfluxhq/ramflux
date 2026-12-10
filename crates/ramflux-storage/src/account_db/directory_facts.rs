@@ -128,7 +128,7 @@ impl AccountDb {
             "SELECT coalesce(sum(unread), 0) FROM (
                 SELECT (
                     SELECT count(*) FROM direct_message_projection m
-                     WHERE m.conversation_id = ids.id AND m.deleted = 0
+                     WHERE m.conversation_id = ids.id AND m.deleted = 0 AND m.is_own = 0
                        AND m.created_at > coalesce(
                             (SELECT cleared_at FROM conversation_list_state
                               WHERE conversation_id = ids.id), ?1)
@@ -212,7 +212,8 @@ impl AccountDb {
             .query_row(
                 "SELECT m.message_id
                    FROM direct_message_projection m
-                  WHERE m.conversation_id = ?1 AND m.deleted = 0 AND m.created_at > ?2
+                  WHERE m.conversation_id = ?1 AND m.deleted = 0 AND m.is_own = 0
+                    AND m.created_at > ?2
                     AND NOT EXISTS (
                          SELECT 1 FROM conversation_read_state r
                          JOIN direct_message_projection last

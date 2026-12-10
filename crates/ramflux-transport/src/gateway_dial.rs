@@ -3,7 +3,8 @@
 
 //! Executes a [`DialPlan`]: staggered carrier legs raced to the first completed handshake.
 //!
-//! Each leg starts at its plan offset. The first leg that completes its TLS handshake wins. Every other leg is aborted and
+//! Each leg starts at its plan offset, or earlier once every earlier leg has failed. The first
+//! leg that completes its TLS handshake wins. Every other leg is aborted and
 //! its socket is dropped before this function returns, so no second connection exists when
 //! the caller writes its first frame. A leg that fails does not end the dial while another
 //! leg is still running or yet to start.
@@ -195,9 +196,16 @@ async fn dial_leg(
     target: Arc<GatewayDialTarget>,
     carrier: CarrierKind,
     start_after: Duration,
+    index: usize,
+    mut failed: tokio::sync::watch::Receiver<usize>,
 ) -> (CarrierKind, Result<DialedGateway, TransportError>) {
     if !start_after.is_zero() {
-        tokio::time::sleep(start_after).await;
+        // Start at the plan offset, or as soon as every earlier leg has failed: nothing is
+        // left to wait for (RFC 8305 section 5).
+        tokio::select! {
+            () = tokio::time::sleep(start_after) => {}
+            _ = failed.wait_for(|failures| *failures >= index) => {}
+        }
     }
     let result = tokio::time::timeout(target.handshake_timeout, async {
         match carrier {
@@ -223,9 +231,18 @@ pub async fn dial_gateway(
     let target = Arc::new(target);
     // Dropping the set aborts its tasks, which covers cancellation of this future.
     let mut legs = tokio::task::JoinSet::new();
-    for leg in plan.legs() {
-        legs.spawn(dial_leg(Arc::clone(&target), leg.carrier, leg.start_after));
+    // Failed legs so far. Legs start in plan order, so `n` failures mean the first `n` failed.
+    let (failed_tx, failed_rx) = tokio::sync::watch::channel(0_usize);
+    for (index, leg) in plan.legs().iter().enumerate() {
+        legs.spawn(dial_leg(
+            Arc::clone(&target),
+            leg.carrier,
+            leg.start_after,
+            index,
+            failed_rx.clone(),
+        ));
     }
+    drop(failed_rx);
     let mut failures = Vec::new();
     while let Some(joined) = legs.join_next().await {
         match joined {
@@ -240,12 +257,14 @@ pub async fn dial_gateway(
             Ok((carrier, Err(error))) => {
                 tracing::debug!(carrier = carrier.label(), %error, "gateway dial leg failed");
                 failures.push((carrier, error));
+                failed_tx.send_modify(|failed| *failed = failed.saturating_add(1));
             }
             Err(join_error) => {
                 failures.push((
                     CarrierKind::TcpTls,
                     TransportError::Io(std::io::Error::other(join_error.to_string())),
                 ));
+                failed_tx.send_modify(|failed| *failed = failed.saturating_add(1));
             }
         }
     }

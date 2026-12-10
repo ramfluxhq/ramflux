@@ -11,7 +11,7 @@ pub struct Control {
     pub operation: i32,
     #[prost(
         oneof = "control::Payload",
-        tags = "16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 34"
+        tags = "16, 17, 18, 21, 22, 23, 24, 25, 26, 27, 28, 30, 31, 32, 33, 34, 35, 36, 37"
     )]
     pub payload: ::core::option::Option<control::Payload>,
 }
@@ -25,10 +25,6 @@ pub mod control {
         ResetAck(super::PairResetAck),
         #[prost(message, tag = "18")]
         ContactControl(super::ContactControl),
-        #[prost(message, tag = "19")]
-        GroupState(super::GroupStateControl),
-        #[prost(message, tag = "20")]
-        GroupKeyControl(super::GroupKeyControl),
         #[prost(message, tag = "21")]
         OwnContactSync(super::OwnContactSync),
         #[prost(message, tag = "22")]
@@ -45,17 +41,25 @@ pub mod control {
         ObjectRevoke(super::ObjectRevokeAccess),
         #[prost(message, tag = "28")]
         OwnContactTombstone(super::OwnContactTombstone),
-        #[prost(message, tag = "29")]
-        OwnGroupConsent(super::OwnGroupConsent),
         #[prost(message, tag = "30")]
         OwnMessageCopy(super::OwnMessageCopy),
         #[prost(message, tag = "31")]
         Friend(super::FriendControl),
         #[prost(message, tag = "32")]
         AgentSync(super::AgentHostPacket),
-        /// Tag 33 is reserved by a parked branch; own layer renewal takes the next free tag.
+        #[prost(message, tag = "33")]
+        BlockSync(super::BlockDecisionSync),
         #[prost(message, tag = "34")]
         OwnLayerRenewal(super::OwnLayerRenewal),
+        /// Private own-device label. Never a field of the public device set.
+        #[prost(message, tag = "35")]
+        OwnDeviceLabel(super::OwnDeviceLabel),
+        /// Signed personal avatar record. The image stays in the encrypted object.
+        #[prost(message, tag = "36")]
+        Avatar(super::AvatarAuthor),
+        /// Account-private commands addressed to the designated group-owner device.
+        #[prost(message, tag = "37")]
+        OwnGroup(super::OwnGroupControl),
     }
 }
 impl serde::Serialize for Control {
@@ -88,12 +92,6 @@ impl serde::Serialize for Control {
                 control::Payload::ContactControl(v) => {
                     struct_ser.serialize_field("contactControl", v)?;
                 }
-                control::Payload::GroupState(v) => {
-                    struct_ser.serialize_field("groupState", v)?;
-                }
-                control::Payload::GroupKeyControl(v) => {
-                    struct_ser.serialize_field("groupKeyControl", v)?;
-                }
                 control::Payload::OwnContactSync(v) => {
                     struct_ser.serialize_field("ownContactSync", v)?;
                 }
@@ -118,9 +116,6 @@ impl serde::Serialize for Control {
                 control::Payload::OwnContactTombstone(v) => {
                     struct_ser.serialize_field("ownContactTombstone", v)?;
                 }
-                control::Payload::OwnGroupConsent(v) => {
-                    struct_ser.serialize_field("ownGroupConsent", v)?;
-                }
                 control::Payload::OwnMessageCopy(v) => {
                     struct_ser.serialize_field("ownMessageCopy", v)?;
                 }
@@ -130,8 +125,20 @@ impl serde::Serialize for Control {
                 control::Payload::AgentSync(v) => {
                     struct_ser.serialize_field("agentSync", v)?;
                 }
+                control::Payload::BlockSync(v) => {
+                    struct_ser.serialize_field("blockSync", v)?;
+                }
                 control::Payload::OwnLayerRenewal(v) => {
                     struct_ser.serialize_field("ownLayerRenewal", v)?;
+                }
+                control::Payload::OwnDeviceLabel(v) => {
+                    struct_ser.serialize_field("ownDeviceLabel", v)?;
+                }
+                control::Payload::Avatar(v) => {
+                    struct_ser.serialize_field("avatar", v)?;
+                }
+                control::Payload::OwnGroup(v) => {
+                    struct_ser.serialize_field("ownGroup", v)?;
                 }
             }
         }
@@ -151,10 +158,6 @@ impl<'de> serde::Deserialize<'de> for Control {
             "resetAck",
             "contact_control",
             "contactControl",
-            "group_state",
-            "groupState",
-            "group_key_control",
-            "groupKeyControl",
             "own_contact_sync",
             "ownContactSync",
             "own_history",
@@ -170,15 +173,20 @@ impl<'de> serde::Deserialize<'de> for Control {
             "objectRevoke",
             "own_contact_tombstone",
             "ownContactTombstone",
-            "own_group_consent",
-            "ownGroupConsent",
             "own_message_copy",
             "ownMessageCopy",
             "friend",
             "agent_sync",
             "agentSync",
+            "block_sync",
+            "blockSync",
             "own_layer_renewal",
             "ownLayerRenewal",
+            "own_device_label",
+            "ownDeviceLabel",
+            "avatar",
+            "own_group",
+            "ownGroup",
         ];
         #[allow(clippy::enum_variant_names)]
         enum GeneratedField {
@@ -186,8 +194,6 @@ impl<'de> serde::Deserialize<'de> for Control {
             Reset,
             ResetAck,
             ContactControl,
-            GroupState,
-            GroupKeyControl,
             OwnContactSync,
             OwnHistory,
             HomeMigration,
@@ -196,11 +202,14 @@ impl<'de> serde::Deserialize<'de> for Control {
             A2i,
             ObjectRevoke,
             OwnContactTombstone,
-            OwnGroupConsent,
             OwnMessageCopy,
             Friend,
             AgentSync,
+            BlockSync,
             OwnLayerRenewal,
+            OwnDeviceLabel,
+            Avatar,
+            OwnGroup,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -228,10 +237,6 @@ impl<'de> serde::Deserialize<'de> for Control {
                             "contactControl" | "contact_control" => {
                                 Ok(GeneratedField::ContactControl)
                             }
-                            "groupState" | "group_state" => Ok(GeneratedField::GroupState),
-                            "groupKeyControl" | "group_key_control" => {
-                                Ok(GeneratedField::GroupKeyControl)
-                            }
                             "ownContactSync" | "own_contact_sync" => {
                                 Ok(GeneratedField::OwnContactSync)
                             }
@@ -246,17 +251,20 @@ impl<'de> serde::Deserialize<'de> for Control {
                             "ownContactTombstone" | "own_contact_tombstone" => {
                                 Ok(GeneratedField::OwnContactTombstone)
                             }
-                            "ownGroupConsent" | "own_group_consent" => {
-                                Ok(GeneratedField::OwnGroupConsent)
-                            }
                             "ownMessageCopy" | "own_message_copy" => {
                                 Ok(GeneratedField::OwnMessageCopy)
                             }
                             "friend" => Ok(GeneratedField::Friend),
                             "agentSync" | "agent_sync" => Ok(GeneratedField::AgentSync),
+                            "blockSync" | "block_sync" => Ok(GeneratedField::BlockSync),
                             "ownLayerRenewal" | "own_layer_renewal" => {
                                 Ok(GeneratedField::OwnLayerRenewal)
                             }
+                            "ownDeviceLabel" | "own_device_label" => {
+                                Ok(GeneratedField::OwnDeviceLabel)
+                            }
+                            "avatar" => Ok(GeneratedField::Avatar),
+                            "ownGroup" | "own_group" => Ok(GeneratedField::OwnGroup),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -317,22 +325,6 @@ impl<'de> serde::Deserialize<'de> for Control {
                             payload__ = map_
                                 .next_value::<::std::option::Option<_>>()?
                                 .map(control::Payload::ContactControl);
-                        }
-                        GeneratedField::GroupState => {
-                            if payload__.is_some() {
-                                return Err(serde::de::Error::duplicate_field("groupState"));
-                            }
-                            payload__ = map_
-                                .next_value::<::std::option::Option<_>>()?
-                                .map(control::Payload::GroupState);
-                        }
-                        GeneratedField::GroupKeyControl => {
-                            if payload__.is_some() {
-                                return Err(serde::de::Error::duplicate_field("groupKeyControl"));
-                            }
-                            payload__ = map_
-                                .next_value::<::std::option::Option<_>>()?
-                                .map(control::Payload::GroupKeyControl);
                         }
                         GeneratedField::OwnContactSync => {
                             if payload__.is_some() {
@@ -400,14 +392,6 @@ impl<'de> serde::Deserialize<'de> for Control {
                                 .next_value::<::std::option::Option<_>>()?
                                 .map(control::Payload::OwnContactTombstone);
                         }
-                        GeneratedField::OwnGroupConsent => {
-                            if payload__.is_some() {
-                                return Err(serde::de::Error::duplicate_field("ownGroupConsent"));
-                            }
-                            payload__ = map_
-                                .next_value::<::std::option::Option<_>>()?
-                                .map(control::Payload::OwnGroupConsent);
-                        }
                         GeneratedField::OwnMessageCopy => {
                             if payload__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("ownMessageCopy"));
@@ -432,6 +416,14 @@ impl<'de> serde::Deserialize<'de> for Control {
                                 .next_value::<::std::option::Option<_>>()?
                                 .map(control::Payload::AgentSync);
                         }
+                        GeneratedField::BlockSync => {
+                            if payload__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("blockSync"));
+                            }
+                            payload__ = map_
+                                .next_value::<::std::option::Option<_>>()?
+                                .map(control::Payload::BlockSync);
+                        }
                         GeneratedField::OwnLayerRenewal => {
                             if payload__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("ownLayerRenewal"));
@@ -439,6 +431,30 @@ impl<'de> serde::Deserialize<'de> for Control {
                             payload__ = map_
                                 .next_value::<::std::option::Option<_>>()?
                                 .map(control::Payload::OwnLayerRenewal);
+                        }
+                        GeneratedField::OwnDeviceLabel => {
+                            if payload__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("ownDeviceLabel"));
+                            }
+                            payload__ = map_
+                                .next_value::<::std::option::Option<_>>()?
+                                .map(control::Payload::OwnDeviceLabel);
+                        }
+                        GeneratedField::Avatar => {
+                            if payload__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("avatar"));
+                            }
+                            payload__ = map_
+                                .next_value::<::std::option::Option<_>>()?
+                                .map(control::Payload::Avatar);
+                        }
+                        GeneratedField::OwnGroup => {
+                            if payload__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("ownGroup"));
+                            }
+                            payload__ = map_
+                                .next_value::<::std::option::Option<_>>()?
+                                .map(control::Payload::OwnGroup);
                         }
                     }
                 }

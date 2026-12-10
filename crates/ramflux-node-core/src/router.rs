@@ -68,6 +68,8 @@ pub struct RouterCore {
     pub(crate) replay_guard_shards: Vec<Arc<Mutex<NodeReplayGuardState>>>,
     node_service_signer: Mutex<Option<NodeServiceSigningKey>>,
     local_home_node_id: Mutex<Option<String>>,
+    send_cost_params: Mutex<Option<ramflux_protocol::send_cost::SignedSendCostParameters>>,
+    open_account_enforcement: std::sync::atomic::AtomicBool,
     publication: std::sync::OnceLock<Arc<crate::router_store::publication::PublicationCore>>,
     pub(crate) ephemeral_capability: Mutex<crate::ephemeral::EphemeralCapabilityState>,
     pub(crate) ephemeral_replay: Mutex<crate::ephemeral::EphemeralReplaySet>,
@@ -404,8 +406,204 @@ impl RouterCore {
         *lock_unpoisoned(&self.local_home_node_id) = node_id;
     }
 
+    pub fn set_open_account_enforcement(&self, enabled: bool) {
+        self.open_account_enforcement.store(enabled, Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn open_account_enforcement_enabled(&self) -> bool {
+        self.open_account_enforcement.load(Ordering::Acquire)
+    }
+
     pub(crate) fn local_home_node_id(&self) -> Option<String> {
         lock_unpoisoned(&self.local_home_node_id).clone()
+    }
+
+    /// Current signed sender-work parameters. Absent when this process has no node signer.
+    #[must_use]
+    pub fn current_send_cost_parameters(
+        &self,
+        now: u64,
+    ) -> Option<ramflux_protocol::send_cost::SignedSendCostParameters> {
+        let node_id = self.local_home_node_id()?;
+        let signer = self.node_service_signer()?;
+        let mut cached = lock_unpoisoned(&self.send_cost_params);
+        if let Some(current) = cached.as_ref()
+            && now < current.body.valid_until
+            && current.body.node_id == node_id
+        {
+            return Some(current.clone());
+        }
+        let epoch = now / ramflux_protocol::send_cost::SEND_COST_LIFETIME_SECS;
+        let salt = ramflux_crypto::blake3_256_base64url(
+            ramflux_protocol::send_cost::SEND_COST_PARAMS,
+            &[node_id.as_bytes(), &epoch.to_be_bytes()].concat(),
+        );
+        let body = ramflux_protocol::send_cost::SendCostParametersBody {
+            node_id,
+            cost_epoch: epoch,
+            salt,
+            difficulty_bits: ramflux_protocol::send_cost::SEND_COST_BASE_BITS,
+            valid_until: epoch
+                .saturating_add(1)
+                .saturating_mul(ramflux_protocol::send_cost::SEND_COST_LIFETIME_SECS),
+        };
+        let signature = signer.sign_send_cost_parameters(&body).ok()?;
+        let published = ramflux_protocol::send_cost::SignedSendCostParameters { body, signature };
+        *cached = Some(published.clone());
+        Some(published)
+    }
+
+    /// Returns true when `target_delivery_id` resolves to a local custody-managed account.
+    ///
+    /// # Errors
+    /// Returns a storage or authority error while resolving custody state.
+    pub fn has_local_custody_target(
+        &self,
+        target_delivery_id: &str,
+        now: u64,
+    ) -> Result<bool, NodeCoreError> {
+        let control = lock_unpoisoned(&self.control);
+        let registry = &control.mvp1_identities;
+        let Some(device) = registry.resolve_device_selector(target_delivery_id) else {
+            return Ok(false);
+        };
+        Ok(registry.custody_authority(device.root_commitment(), now)?.is_some())
+    }
+
+    /// Refuse an unaccepted direct message before inbox allocation.
+    /// `None` means the existing delivery path continues.
+    ///
+    /// # Errors
+    /// Returns a storage error while reading the home projection.
+    pub fn open_account_refusal(
+        &self,
+        store: &crate::RouterRedbStore,
+        source: &ramflux_crypto::RootQualifiedDeviceRef,
+        envelope: &ramflux_protocol::Envelope,
+        send_cost: Option<&ramflux_protocol::send_cost::SendCost>,
+        now: u64,
+    ) -> Result<Option<&'static str>, NodeCoreError> {
+        let (recipient, custodian) = {
+            let control = lock_unpoisoned(&self.control);
+            let registry = &control.mvp1_identities;
+            let Some(device) = registry.resolve_device_selector(&envelope.target_delivery_id)
+            else {
+                return Ok(self
+                    .open_account_enforcement_enabled()
+                    .then_some("recipient_policy_unavailable"));
+            };
+            if !self.open_account_enforcement_enabled()
+                && store
+                    .open_account_policy(device.root_commitment())?
+                    .is_none_or(|policy| policy.revision == 0)
+            {
+                return Ok(None);
+            }
+            let Some((_, authority)) = registry.custody_authority(device.root_commitment(), now)?
+            else {
+                return Ok(Some("recipient_policy_unavailable"));
+            };
+            let certificate = authority
+                .envelope()
+                .body
+                .devices
+                .iter()
+                .find(|entry| entry.device_id == device.device_id());
+            let Some(certificate) = certificate else {
+                return Ok(Some("recipient_policy_unavailable"));
+            };
+            let reference = ramflux_protocol::custody::DeviceRef {
+                account_anchor: device.root_commitment().to_owned(),
+                device_id: device.device_id().to_owned(),
+                device_epoch: certificate.device_epoch,
+            };
+            if authority.authorize(&reference, "message", now).is_err() {
+                return Ok(Some("recipient_policy_unavailable"));
+            }
+            // A hosted agent cannot publish its own accepted set; its verified current
+            // custodian (the human primary's account) is admitted, after blocks.
+            let body = &authority.envelope().body;
+            let master = &body.master_certificate.body;
+            let custodian = (body.principal_kind == ramflux_protocol::PrincipalKind::HeadlessAi
+                && master.custody_kind == ramflux_protocol::custody::CustodyKind::ExternalHuman)
+                .then(|| master.primary_device_ref.account_anchor.clone());
+            (device.root_commitment().to_owned(), custodian)
+        };
+        if source.root_commitment() == recipient {
+            return Ok(None);
+        }
+        let Some(policy) = store.open_account_policy(&recipient)? else {
+            return Ok(Some("recipient_policy_unavailable"));
+        };
+        let work_ok =
+            send_cost.map(|cost| self.send_cost_accepts(envelope, cost, source, &recipient, now));
+        let ids = [source.root_commitment(), envelope.source_principal_id.as_str()];
+        Ok(
+            match crate::open_account::decide(
+                &policy,
+                &ids,
+                &recipient,
+                custodian.as_deref() == Some(source.root_commitment()),
+                work_ok,
+                ramflux_crypto::send_cost::sealed_envelope_preimage(envelope)
+                    .map_err(|error| NodeCoreError::InvalidConfiguration(error.to_string()))?
+                    .len(),
+            ) {
+                crate::open_account::OpenAdmit::Pass => None,
+                crate::open_account::OpenAdmit::Refuse(code) => Some(code),
+            },
+        )
+    }
+
+    fn send_cost_accepts(
+        &self,
+        envelope: &ramflux_protocol::Envelope,
+        cost: &ramflux_protocol::send_cost::SendCost,
+        source: &ramflux_crypto::RootQualifiedDeviceRef,
+        recipient_root: &str,
+        now: u64,
+    ) -> bool {
+        let Some(node_id) = self.local_home_node_id() else {
+            return false;
+        };
+        let Some(params) = self.current_send_cost_parameters(now) else {
+            return false;
+        };
+        if cost.cost_epoch != params.body.cost_epoch
+            || params.body.node_id != node_id
+            || now >= params.body.valid_until
+        {
+            return false;
+        }
+        let Ok(preimage) = ramflux_crypto::send_cost::sealed_envelope_preimage(envelope) else {
+            return false;
+        };
+        let Ok(bits) = ramflux_protocol::send_cost::difficulty_bits(
+            params.body.difficulty_bits,
+            preimage.len(),
+        ) else {
+            return false;
+        };
+        let envelope_hash = ramflux_protocol::encode_base64url(ramflux_crypto::blake3_256(
+            ramflux_protocol::send_cost::SEND_COST_ENVELOPE,
+            &preimage,
+        ));
+        let commitment = ramflux_protocol::send_cost::SendCostCommitment {
+            destination_node: node_id,
+            sender_root: source.root_commitment().to_owned(),
+            recipient_root: recipient_root.to_owned(),
+            target_device: envelope.target_delivery_id.clone(),
+            envelope_hash,
+            cost_epoch: params.body.cost_epoch,
+            salt: params.body.salt,
+            difficulty_bits: bits,
+            valid_until: params.body.valid_until,
+        };
+        let Ok(text) = ramflux_crypto::send_cost::commitment_text(&commitment) else {
+            return false;
+        };
+        ramflux_crypto::send_cost::work_meets(&text, cost.work_nonce, bits)
     }
 
     #[must_use]
@@ -1502,6 +1700,8 @@ impl RouterCore {
             replay_guard_shards,
             node_service_signer: Mutex::new(None),
             local_home_node_id: Mutex::new(None),
+            send_cost_params: Mutex::new(None),
+            open_account_enforcement: std::sync::atomic::AtomicBool::new(false),
             ephemeral_capability: Mutex::new(crate::ephemeral::EphemeralCapabilityState::default()),
             ephemeral_replay: Mutex::new(crate::ephemeral::EphemeralReplaySet::default()),
             router_boot_id: crate::ephemeral::new_router_boot_id(),

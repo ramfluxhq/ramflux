@@ -108,7 +108,10 @@ impl ContactWork {
         }
     }
 }
-pub(crate) async fn run(context: SessionContext, writer: mpsc::Sender<AccountWork>) {
+pub(crate) async fn run(
+    context: SessionContext,
+    writer: crate::bus::connection_manager::WorkSender,
+) {
     let mut cancel = context.cancel.clone();
     loop {
         let result =
@@ -125,7 +128,10 @@ pub(crate) async fn run(context: SessionContext, writer: mpsc::Sender<AccountWor
         tokio::select! {biased;_=cancel.changed()=>break,()=tokio::time::sleep(delay)=>{},()=context.courier_wake("contact-control"),if !failed=>{}}
     }
 }
-async fn send(writer: &mpsc::Sender<AccountWork>, work: ContactWork) -> Result<(), SdkError> {
+async fn send(
+    writer: &crate::bus::connection_manager::WorkSender,
+    work: ContactWork,
+) -> Result<(), SdkError> {
     writer.send(AccountWork::Contacts(Box::new(work))).await.map_err(|_| stopped())
 }
 fn stopped() -> SdkError {
@@ -133,7 +139,7 @@ fn stopped() -> SdkError {
 }
 async fn pass(
     context: &SessionContext,
-    writer: &mpsc::Sender<AccountWork>,
+    writer: &crate::bus::connection_manager::WorkSender,
 ) -> Result<bool, SdkError> {
     let (reply, response) = oneshot::channel();
     send(writer, ContactWork::Drive { generation: context.generation, reply }).await?;
@@ -142,7 +148,7 @@ async fn pass(
 #[cfg(test)]
 async fn deliver(
     context: &SessionContext,
-    writer: &mpsc::Sender<AccountWork>,
+    writer: &crate::bus::connection_manager::WorkSender,
     plan: &RecipientPlan,
     request: SendMaterialRequest,
 ) -> Result<Option<Plan>, SdkError> {
@@ -459,8 +465,13 @@ fn seal(
         material,
     )?;
     // Control carrier; no Direct report payload.
-    crate::dm::gateway_generated_envelope_from_sealed(&plan.plan.config, &mut message, sealed)
-        .map(Some)
+    crate::dm::gateway_generated_envelope_from_sealed(
+        &account.client,
+        &plan.plan.config,
+        &mut message,
+        sealed,
+    )
+    .map(Some)
 }
 fn complete(
     account: &LocalBusAccountState,

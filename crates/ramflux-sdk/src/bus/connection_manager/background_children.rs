@@ -36,8 +36,8 @@ pub(super) fn start(
                 Arc::clone(&task_requests),
             ))
         });
+        register_courier(handle, &work, "mls-lifecycle", crate::bus::couriers::mls_lifecycle::pass);
         register_courier(handle, &work, "surface-resync", crate::bus::couriers::surface::pass);
-        register_courier(handle, &work, "pair-reset", crate::bus::couriers::reset::pass);
         register_private_history_couriers(handle, &work);
         register_courier(
             handle,
@@ -45,25 +45,6 @@ pub(super) fn start(
             "call-signaling",
             crate::bus::dispatch::call::signaling_pass,
         );
-        register_courier(
-            handle,
-            &work,
-            "group-requests",
-            crate::bus::shared_group_sync::request_pass,
-        );
-        register_courier(
-            handle,
-            &work,
-            "group-delivery",
-            crate::bus::shared_group_sync::deliver_pass,
-        );
-        register_courier(handle, &work, "group-stage", |_, writer| async move {
-            writer
-                .apply(|account| {
-                    crate::bus::shared_group_sync::stage(account).map(|count| count > 0)
-                })
-                .await
-        });
         let contact_work = work.clone();
         let _ = handle.spawn_session_child("contact-control", move |context| {
             Box::pin(crate::client::contact_requests::run_background(context, contact_work.clone()))
@@ -117,7 +98,10 @@ pub(super) fn start(
     auxiliary
 }
 
-fn spawn_head_refresh(handle: &ConnectionHandle, work: &mpsc::Sender<AccountWork>) {
+fn spawn_head_refresh(
+    handle: &ConnectionHandle,
+    work: &crate::bus::connection_manager::WorkSender,
+) {
     let refresh_work = work.clone();
     // A missing dedicated sender keeps Apply on the shared pipe. Tests that
     // pass only `account_work` still read that pipe; the account writer installs one.
@@ -133,7 +117,7 @@ fn spawn_head_refresh(handle: &ConnectionHandle, work: &mpsc::Sender<AccountWork
 
 fn spawn_account_receive(
     handle: &ConnectionHandle,
-    work: mpsc::Sender<AccountWork>,
+    work: crate::bus::connection_manager::WorkSender,
     timeouts: &RuntimeTimeouts,
 ) -> Vec<JoinHandle<()>> {
     if !handle.shared.session_push_advertise {
@@ -161,7 +145,10 @@ fn spawn_receive(fut: impl std::future::Future<Output = ()> + Send + 'static) ->
     tokio::spawn(fut)
 }
 
-fn register_private_history_couriers(handle: &ConnectionHandle, work: &mpsc::Sender<AccountWork>) {
+fn register_private_history_couriers(
+    handle: &ConnectionHandle,
+    work: &crate::bus::connection_manager::WorkSender,
+) {
     register_courier(
         handle,
         work,
@@ -170,17 +157,11 @@ fn register_private_history_couriers(handle: &ConnectionHandle, work: &mpsc::Sen
     );
     register_courier(handle, work, "self-sync", crate::bus::couriers::self_sync::pass);
     register_courier(handle, work, "own-history", crate::bus::couriers::history::pass);
-    register_courier(
-        handle,
-        work,
-        "authored-history",
-        crate::bus::couriers::authored_history::pass,
-    );
 }
 
 fn register_courier<F, R>(
     handle: &ConnectionHandle,
-    work: &mpsc::Sender<AccountWork>,
+    work: &crate::bus::connection_manager::WorkSender,
     name: &'static str,
     pass: F,
 ) where

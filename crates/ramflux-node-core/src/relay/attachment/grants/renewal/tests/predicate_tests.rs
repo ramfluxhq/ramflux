@@ -26,7 +26,13 @@ fn consumed(e: &Env, byte: u8) -> bool {
 }
 fn nonce_used(e: &Env, n: u8) -> bool {
     let tx = e.f.registry.ledger.db.begin_write().unwrap();
-    replay::nonce_consumed(&tx, "node-a", &e.g().grantee, &[n; 32]).unwrap()
+    replay::nonce_consumed(
+        &tx,
+        "node-a",
+        e.g().audience.device().expect("test: device grant audience"),
+        &[n; 32],
+    )
+    .unwrap()
 }
 /// Admission with every time input explicit. Returns the result and clock used inside.
 #[derive(Clone, Copy)]
@@ -283,12 +289,12 @@ fn mint_home_and_verdict_operands_are_each_checked_in_isolation() {
     (req.home_node, req.peer_node) = ("node-x", "node-x");
     assert_eq!(refusal(go(&req)), RenewalRefusal::HomeMismatch);
     // Only the requester device epoch / key differ: the whole qualified identity is compared.
-    let mut stranger = e.g().grantee.clone();
+    let mut stranger = e.g().audience.device().expect("test: device grant audience").clone();
     stranger.device_epoch += 1;
     let mut req = e.mint_req(&op, &v, &e.cap);
     req.requester = &stranger;
     assert_eq!(refusal(go(&req)), RenewalRefusal::ChallengeMismatch);
-    let mut stranger = e.g().grantee.clone();
+    let mut stranger = e.g().audience.device().expect("test: device grant audience").clone();
     stranger.signing_public_key[0] ^= 1;
     let mut req = e.mint_req(&op, &v, &e.cap);
     req.requester = &stranger;

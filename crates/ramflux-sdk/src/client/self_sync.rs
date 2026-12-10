@@ -110,6 +110,15 @@ impl RamfluxClient {
         source: &RootQualifiedDeviceRef,
         conversation: &str,
     ) -> Result<(), SdkError> {
+        self.authorize_self_sync_value(source, conversation, None)
+    }
+
+    pub(crate) fn authorize_self_sync_value(
+        &self,
+        source: &RootQualifiedDeviceRef,
+        conversation: &str,
+        value: Option<&g::SelfSync>,
+    ) -> Result<(), SdkError> {
         let local = self.owned_device_identity()?;
         if source.root_commitment() != local.root_commitment() {
             return Err(refused("foreign root"));
@@ -118,7 +127,10 @@ impl RamfluxClient {
         self.require_native_operation(source, NativeOperation::Sync)?;
         if source != &local {
             self.note_self_sync_sibling_reachable(source)?;
-            Self::require_self_sync_floor_bootstrap()?;
+            match value {
+                Some(value) => Self::require_self_sync_live_read(value)?,
+                None => Self::require_self_sync_floor_bootstrap()?,
+            }
         }
         if conversation.is_empty() {
             return Err(refused("conversation is not authorized locally"));
@@ -196,7 +208,8 @@ impl RamfluxClient {
         value: &g::SelfSync,
         exact_body: &[u8],
     ) -> Result<bool, SdkError> {
-        self.authorize_self_sync(source, conversation)?;
+        self.authorize_self_sync_value(source, conversation, Some(value))?;
+        self.note_device_seen(source)?;
         // A register is applied only under a roster at or beyond the refresh barrier.
         self.enter_self_sync_refresh()?;
         let operation =
@@ -259,7 +272,9 @@ impl RamfluxClient {
                     )?;
                     db.persist_actor_state(&state_key, &state)?;
                 }
-                if (value.revision, tie_break) < (state.value.revision, state.tie_break) {
+                if operation != Operation::ReadThrough
+                    && (value.revision, tie_break) < (state.value.revision, state.tie_break)
+                {
                     self.queue_self_sync_repair(source, &state_key, &state)?;
                 }
                 return Ok(changed);
@@ -591,7 +606,16 @@ impl RamfluxClient {
                 return Ok(());
             }
         }
-        self.account_db()?.mark_read(conversation, &self.owned_device_identity()?, &id)?;
+        let reader = self.owned_device_identity()?;
+        if let Some(current) = self
+            .account_db()?
+            .conversation_read_position(conversation, Some(&reader))?
+            .read_through_message_id
+            && self.self_sync_read_order(&current)?.is_some_and(|current| current > order)
+        {
+            return Ok(());
+        }
+        self.account_db()?.mark_read(conversation, &reader, &id)?;
         *marker = Some(reference.clone());
         Ok(())
     }
@@ -628,6 +652,91 @@ impl RamfluxClient {
                 .map_err(|_| refused("read target identity incomplete"))?,
         ))
     }
+
+    /// Commit one `ReadThrough` when `message_id` is strictly ahead of the stored marker.
+    /// The same cursor again publishes nothing.
+    ///
+    /// # Errors
+    /// Returns storage and self-sync errors when the advancing commit fails.
+    pub(crate) fn commit_read_through(
+        &self,
+        conversation: &str,
+        message_id: &str,
+    ) -> Result<(), SdkError> {
+        let Some(reference) = self.read_through_reference(conversation, message_id)? else {
+            return Ok(());
+        };
+        let scope = g::SelfSync {
+            operation: Operation::ReadThrough as u32,
+            read_through: Some(reference),
+            revision: 1,
+            ..Default::default()
+        };
+        if let Some(state) = self.self_sync_state(conversation, &scope)? {
+            let current = scope.read_through.as_ref();
+            if state.read_marker.as_ref() == current || state.value.read_through.as_ref() == current
+            {
+                return Ok(());
+            }
+            if let Some(marker) = state.read_marker.as_ref() {
+                let marker_id = ramflux_protocol::encode_base64url(&marker.id);
+                let previous = self.self_sync_read_order(&marker_id)?;
+                let incoming = self.self_sync_read_order(message_id)?;
+                if previous.is_some_and(|previous| incoming.is_some_and(|next| previous >= next)) {
+                    return Ok(());
+                }
+            }
+        }
+        self.account_db()?.write_transaction(|| {
+            let value = self.change_self_sync(conversation, scope)?;
+            let inner = self.self_sync_publication_inner(conversation, &value)?;
+            let (identity, _) = Self::decode_generated_inner(&inner)?;
+            let id = ramflux_protocol::encode_base64url(&identity.id);
+            // The read register and its durable fanout commit together. This is live
+            // read propagation, not the unavailable floor/erase bootstrap protocol.
+            crate::bus::own_device_copy::stage(
+                self,
+                crate::client::own_device_copy::OwnMessageInput {
+                    payload_kind: crate::client::own_device_copy::OwnPayloadKind::RawInner,
+                    id: &id,
+                    created_at: crate::time::now_unix_timestamp(),
+                    conversation,
+                    body: &inner,
+                },
+                Some(("message", message_id)),
+            )
+        })
+    }
+
+    fn read_through_reference(
+        &self,
+        conversation: &str,
+        message_id: &str,
+    ) -> Result<Option<g::MessageRef>, SdkError> {
+        let Some(identity) = self.account_db()?.load_actor_state::<g::EventIdentity>(&format!(
+            "routed/generated-identity/{message_id}"
+        ))?
+        else {
+            return Ok(None);
+        };
+        if identity.conversation_id != conversation
+            || identity.id.len() != 32
+            || ramflux_protocol::encode_base64url(&identity.id) != message_id
+        {
+            return Ok(None);
+        }
+        let Some(author) = identity.author else {
+            return Ok(None);
+        };
+        if author.account_anchor.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(g::MessageRef {
+            id: identity.id,
+            conversation_id: conversation.to_owned(),
+            author_anchor: author.account_anchor,
+        }))
+    }
 }
 
 #[cfg(test)]
@@ -638,6 +747,22 @@ mod tests;
 mod publication;
 
 impl RamfluxClient {
+    /// Live read marks are monotonic references, not replaceable private registers.
+    /// All other operations still require the unavailable floor/erase bootstrap.
+    pub(crate) fn require_self_sync_live_read(value: &g::SelfSync) -> Result<(), SdkError> {
+        if self_sync::validate(value) == Ok(Operation::ReadThrough) {
+            return Ok(());
+        }
+        Self::require_self_sync_floor_bootstrap()
+    }
+
+    pub(crate) fn require_self_sync_live_read_body(body: &[u8]) -> Result<(), SdkError> {
+        match self_sync::decode_stored_body(body) {
+            Ok(value) => Self::require_self_sync_live_read(&value),
+            Err(_) => Self::require_self_sync_floor_bootstrap(),
+        }
+    }
+
     /// CLOSED v0: the current profile has no authenticated floor/erase carrier.
     /// A descriptor amendment and audited atomic bootstrap are required to open it.
     pub(crate) fn require_self_sync_floor_bootstrap() -> Result<(), SdkError> {

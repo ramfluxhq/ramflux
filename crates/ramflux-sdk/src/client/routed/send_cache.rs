@@ -1,39 +1,42 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Sylvode LLC
 
-//! Exact sealed retry packets commit atomically with the pair ratchet and retire with content.
-use super::{GatewayDirectMessage, RamfluxClient, SdkError, SealedRouted, invalid};
+//! Sealed-once retry cache (spec §3.3 S-6): the one `PrivateMessage` of a message and its one
+//! report opening, kept per `(group_id, epoch, BLAKE3(plaintext))`. A retry to any target
+//! re-derives its per-target fields from the same bytes and never ratchets again; the record
+//! retires with the content it belongs to.
+use super::{RamfluxClient, SdkError, invalid};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+/// What every target of one message shares.
+pub(super) struct SealedShared {
+    /// The `PrivateMessage` bytes.
+    pub message: Vec<u8>,
+    /// Epoch the message was sealed in.
+    pub epoch: u64,
+    /// The report opening inside the plaintext (`None` only when a test omits the report).
+    pub opening: Option<Zeroizing<[u8; 32]>>,
+}
 
 #[derive(Serialize, Deserialize)]
-struct CachedSeal {
-    digest: String,
-    recipient_epoch: u64,
-    /// Envelope time and TTL the cached packet was sealed with.
-    created_at: i64,
-    lifetime: u32,
-    packet: super::SdkDmEncryptedEnvelope,
-    committed_a0: Option<Vec<u8>>,
-    metadata_commitment: Option<String>,
+struct Stored {
+    group_id: Vec<u8>,
+    epoch: u64,
+    message: String,
+    opening: Option<String>,
 }
 
 pub(super) struct Binding {
-    recipient_epoch: u64,
     owner: String,
     key: String,
-    digest: String,
-    is_receipt: bool,
-    created_at: i64,
-    lifetime: u32,
+    origin: String,
+    group_id: Vec<u8>,
+    epoch: u64,
 }
+
 impl Binding {
-    pub(super) fn new(
-        message: &GatewayDirectMessage,
-        body: &[u8],
-        source: &ramflux_crypto::RootQualifiedDeviceRef,
-        recipient: &ramflux_crypto::RootQualifiedDeviceRef,
-        recipient_epoch: u64,
-    ) -> Result<Option<Self>, SdkError> {
+    pub(super) fn new(body: &[u8], group_id: &[u8], epoch: u64) -> Result<Option<Self>, SdkError> {
         // Receive adversaries deliberately reuse transport IDs or unsupported bodies.
         // This existing fixture hook never changes the production sender contract.
         #[cfg(test)]
@@ -41,7 +44,7 @@ impl Binding {
             return Ok(None);
         }
         let (identity, content) = RamfluxClient::decode_generated_inner(body)?;
-        // Delete contains no erased body. Its own event owns the retry packet so
+        // Delete contains no erased body. Its own event owns the retry record so
         // erasing the target cannot discard a peer tombstone awaiting delivery.
         let target = match content.value.as_ref() {
             Some(ramflux_protocol::message::content::Value::Edit(value)) => value.target.as_ref(),
@@ -55,95 +58,93 @@ impl Binding {
         };
         let owner =
             ramflux_protocol::encode_base64url(target.map_or(&identity.id, |target| &target.id));
+        let plaintext_hash = *blake3::hash(body).as_bytes();
         let key = format!(
             "routed/sealed-send/{}",
             ramflux_protocol::hash_base64url(
-                "ramflux.message.sealed-send.key.v1",
-                &ramflux_protocol::canonical_json_bytes(&(
-                    &message.envelope_id,
-                    source.storage_key(),
-                    recipient.storage_key(),
-                    &message.target_delivery_id
-                ))?,
+                "ramflux.message.sealed-send.key.v2",
+                &ramflux_protocol::canonical_json_bytes(&(group_id, epoch, plaintext_hash))?,
             )
         );
-        let digest = ramflux_protocol::hash_base64url(
-            "ramflux.message.sealed-send.binding.v1",
-            &ramflux_protocol::canonical_json_bytes(&(
-                &message.conversation_id,
-                &message.message_id,
-                &message.envelope_id,
-                &message.sender_id,
-                &message.source_principal_id,
-                &message.recipient_device_id,
-                &message.recipient_principal_commitment,
-                &message.target_delivery_id,
-                message.created_at,
-                message.ttl,
-                body,
-            ))?,
-        );
-        let is_receipt = matches!(
-            content.value.as_ref(),
-            Some(ramflux_protocol::message::content::Value::Receipt(_))
-        );
-        Ok(Some(Self {
-            recipient_epoch,
-            owner,
-            key,
-            digest,
-            is_receipt,
-            created_at: message.created_at,
-            lifetime: message.ttl,
-        }))
+        let origin =
+            format!("routed/sealed-origin/{}", ramflux_protocol::encode_base64url(plaintext_hash));
+        Ok(Some(Self { owner, key, origin, group_id: group_id.to_vec(), epoch }))
     }
-    pub(super) fn load(&self, client: &RamfluxClient) -> Result<Option<SealedRouted>, SdkError> {
+
+    pub(super) fn load(&self, client: &RamfluxClient) -> Result<Option<SealedShared>, SdkError> {
         let db = client.account_db()?;
         if db.message_is_deleted(&self.owner)? {
             return Err(invalid("cannot resend erased content"));
         }
-        let Some(cached) = db.load_actor_state::<CachedSeal>(&self.key)? else { return Ok(None) };
-        if cached.recipient_epoch != self.recipient_epoch {
-            return Err(SdkError::GeneratedRefused {
-                code: crate::GeneratedRefusalCode::Authority,
-                reason: "recipient incarnation changed; cached transport cannot be rebound".into(),
-            });
+        let Some(stored) = db.load_actor_state::<Stored>(&self.key)? else { return Ok(None) };
+        if stored.epoch != self.epoch || stored.group_id != self.group_id {
+            return Err(invalid("sealed retry record epoch mismatch"));
         }
-        if cached.digest != self.digest {
-            // A receipt keeps its logical identity but its transport envelope is re-sealed with a
-            // new `created_at` once the cached envelope is past its own TTL.
-            if self.is_receipt
-                && self.created_at > cached.created_at.saturating_add(i64::from(cached.lifetime))
-            {
-                return Ok(None);
-            }
-            return Err(SdkError::ReplayMismatch);
-        }
-        Ok(Some(SealedRouted {
-            packet: cached.packet,
-            committed_a0: cached.committed_a0,
-            metadata_commitment: cached.metadata_commitment,
-            suppress_wake: false,
-        }))
+        let message = ramflux_protocol::decode_base64url(&stored.message)
+            .map_err(|_| invalid("sealed retry record malformed"))?;
+        let opening = stored
+            .opening
+            .map(|encoded| {
+                ramflux_protocol::decode_base64url(&encoded)
+                    .ok()
+                    .and_then(|raw| <[u8; 32]>::try_from(raw).ok())
+                    .map(Zeroizing::new)
+                    .ok_or_else(|| invalid("sealed retry record malformed"))
+            })
+            .transpose()?;
+        Ok(Some(SealedShared { message, epoch: stored.epoch, opening }))
     }
+
+    /// Siblings reuse the original ciphertext even if a later epoch starts before
+    /// their courier runs. Missing/replaced origin is a typed refusal, never a reseal.
+    pub(super) fn load_origin(
+        &self,
+        client: &RamfluxClient,
+    ) -> Result<Option<SealedShared>, SdkError> {
+        let db = client.account_db()?;
+        if db.message_is_deleted(&self.owner)? {
+            return Err(invalid("cannot copy erased content"));
+        }
+        let Some(stored) = db.load_actor_state::<Stored>(&self.origin)? else {
+            return Ok(None);
+        };
+        if stored.group_id != self.group_id {
+            return Err(invalid("the original DM ciphertext belongs to a replaced group"));
+        }
+        let opening = stored
+            .opening
+            .map(|encoded| {
+                ramflux_protocol::decode_base64url(&encoded)
+                    .ok()
+                    .and_then(|raw| <[u8; 32]>::try_from(raw).ok())
+                    .map(Zeroizing::new)
+                    .ok_or_else(|| invalid("sealed origin opening malformed"))
+            })
+            .transpose()?;
+        let message = ramflux_protocol::decode_base64url(&stored.message)
+            .map_err(|_| invalid("sealed origin malformed"))?;
+        Ok(Some(SealedShared { message, epoch: stored.epoch, opening }))
+    }
+
     pub(super) fn persist(
         &self,
         client: &RamfluxClient,
-        sealed: &SealedRouted,
+        shared: &SealedShared,
     ) -> Result<(), SdkError> {
-        client.account_db()?.persist_message_actor_state(
-            &self.owner,
-            &self.key,
-            &CachedSeal {
-                digest: self.digest.clone(),
-                recipient_epoch: self.recipient_epoch,
-                created_at: self.created_at,
-                lifetime: self.lifetime,
-                packet: sealed.packet.clone(),
-                committed_a0: sealed.committed_a0.clone(),
-                metadata_commitment: sealed.metadata_commitment.clone(),
-            },
-        )?;
+        let stored = Stored {
+            group_id: self.group_id.clone(),
+            epoch: shared.epoch,
+            message: ramflux_protocol::encode_base64url(&shared.message),
+            opening: shared
+                .opening
+                .as_ref()
+                .map(|opening| ramflux_protocol::encode_base64url(opening.as_slice())),
+        };
+        let db = client.account_db()?;
+        db.persist_message_actor_state(&self.owner, &self.key, &stored)?;
+        if !db.actor_state_exists(&self.origin)? {
+            db.persist_message_actor_state(&self.owner, &self.origin, &stored)?;
+        }
         Ok(())
     }
 }

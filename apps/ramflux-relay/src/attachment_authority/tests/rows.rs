@@ -122,7 +122,8 @@ fn every_validation_operand_is_refused_in_isolation_and_nothing_is_consumed() {
         1,
         &Tweak { w: &|w| w.requester.account_anchor = "other".into(), ..Tweak::none() },
     );
-    r.home_verdict.account_anchor = e.g().grantee.account_anchor.clone();
+    r.home_verdict.account_anchor =
+        e.g().audience.device().expect("test: device grant audience").account_anchor.clone();
     add("anchor", r, RenewalRefusal::HomeMismatch);
     for (name, at) in [("verdict stale", now - 61), ("verdict future", now + 6)] {
         let mut r = good.clone();
@@ -236,7 +237,10 @@ fn every_validation_operand_is_refused_in_isolation_and_nothing_is_consumed() {
     let key = e.f.source_signer().verifying_key().to_bytes();
     let verified = AttachmentToken::decode_signed(&token, &key).unwrap();
     assert_eq!(verified.token().target_hash, t.hash().unwrap());
-    assert_eq!(verified.token().requester_digest, requester_digest(&g.grantee).unwrap());
+    assert_eq!(
+        verified.token().requester_digest,
+        requester_digest(g.audience.device().expect("test: device grant audience")).unwrap()
+    );
     assert_eq!((verified.token().issued_at, verified.token().expires_at), (now, now + 300));
 }
 

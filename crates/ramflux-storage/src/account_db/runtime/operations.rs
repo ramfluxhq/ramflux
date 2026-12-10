@@ -17,6 +17,45 @@ pub enum OperationLookup {
 }
 
 impl AccountDb {
+    pub(super) fn install_pending_operation_index(&self) -> Result<(), StorageError> {
+        self.connection.execute_batch(
+            "CREATE INDEX IF NOT EXISTS runtime_operation_pending_kind_due
+             ON runtime_operation(operation_kind,json_extract(response_json,'$.next_at'),operation_id)
+             WHERE json_valid(response_json) AND json_extract(response_json,'$.pending')=1",
+        )?;
+        Ok(())
+    }
+
+    /// Lists bounded internal operation progress responses that remain pending.
+    ///
+    /// Internal journal drivers store `pending` and `next_at` in their response and retain
+    /// the original fingerprint. Completed responses are excluded; earliest work comes first.
+    /// Each response is limited to 1 MiB before decoding, and a page to 16 records.
+    ///
+    /// # Errors
+    /// Returns storage or decoding errors, including an oversized progress response.
+    pub fn pending_operation_responses(
+        &self,
+        kind: &str,
+        limit: u32,
+    ) -> Result<Vec<(String, serde_json::Value)>, StorageError> {
+        let mut query = self.connection.prepare(
+            "SELECT operation_id,CASE WHEN length(CAST(response_json AS BLOB))<=1048576 THEN response_json END
+             FROM runtime_operation WHERE operation_kind=?1 AND json_valid(response_json)
+             AND json_extract(response_json,'$.pending')=1
+             ORDER BY json_extract(response_json,'$.next_at'),operation_id LIMIT ?2",
+        )?;
+        let records = query
+            .query_map(params![kind, limit.clamp(1, 16)], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        records
+            .into_iter()
+            .map(|(key, response)| Ok((key, serde_json::from_str(&response)?)))
+            .collect()
+    }
+
     /// Looks up a retry receipt without reserving a key or starting a write transaction.
     ///
     /// # Errors

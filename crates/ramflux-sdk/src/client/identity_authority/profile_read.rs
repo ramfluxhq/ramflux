@@ -2,9 +2,9 @@
 // Copyright (c) 2026 Sylvode LLC
 
 //! Request-scoped profile verification and warning-only public-name collision lookup.
-use super::{invalid, record_key};
+use super::invalid;
 use crate::{RamfluxClient, SdkError};
-use ramflux_protocol::{DeviceSetStatus, PrincipalKind, SignedDeviceSetRecord};
+use ramflux_protocol::PrincipalKind;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
@@ -113,46 +113,11 @@ impl RamfluxClient {
         let db = self.account_db()?;
         let Some(row) = db.client_record("identity", principal)? else { return Ok(None) };
         let Some(commitment) = row["contact_identity_commitment"].as_str() else { return Ok(None) };
-        if let Some(authority) =
-            self.current_custody_authority(commitment, crate::custody::network_now()?)?
-        {
-            return Ok(Some(Arc::new(native_profile_facts(&authority, principal, commitment)?)));
-        }
-
-        let Some(record) = db.load_actor_state::<SignedDeviceSetRecord>(&record_key(commitment))?
-        else {
+        let Some(roster) = self.custody_message_roster(commitment, principal)? else {
             return Ok(None);
         };
-        if record.principal_id != principal || record.principal_commitment != commitment {
-            return Err(invalid("profile cache ownership mismatch"));
-        }
-        let Some(profile) = record.profile.as_deref() else { return Ok(None) };
-        let public = if let Some(root) =
-            self.identity_root.as_ref().filter(|r| r.principal_id == principal)
-        {
-            root.signing_key.verifying_key()
-        } else {
-            let encoded = if let Some(manifest) = db
-                .load_actor_state::<crate::prekey::SdkDeviceManifestResponse>(&format!(
-                    "identity/manifest-root/{commitment}"
-                ))? {
-                manifest.root_public_key
-            } else if let Some(key) =
-                db.load_actor_state::<String>(&format!("identity/root_public/{commitment}"))?
-            {
-                key
-            } else {
-                return Ok(None);
-            };
-            ramflux_crypto::verifying_key_from_base64url(&encoded)?
-        };
-        // Include every encoded record byte and the actual verification key, not just an epoch
-        // or an untrusted cached digest. A same-epoch substitution must miss this cache.
-        let hash = ramflux_protocol::hash_base64url(
-            "ramflux.sdk.profile_read_record.v1",
-            &serde_json::to_vec(&record)?,
-        );
-        let key = (hash, public.to_bytes());
+        let hash = ramflux_protocol::custody::object_hash(roster.authority.envelope())?;
+        let key = (hash, [0; 32]);
         if let Some(cached) = self
             .profile_read_cache
             .borrow()
@@ -160,35 +125,17 @@ impl RamfluxClient {
             .and_then(|cache| cache.records.get(&key))
             .cloned()
         {
-            return cached.map(Some).ok_or_else(|| invalid("cached profile authentication failed"));
+            return Ok(cached);
         }
-        let result = ramflux_crypto::verify_signed_device_set(&public, &record)
-            .map(|()| {
-                Arc::new(VerifiedProfileFacts {
-                    profile: VerifiedIdentityProfile {
-                        principal_id: profile.principal_id.clone(),
-                        principal_commitment: profile.principal_commitment.clone(),
-                        kind: profile.kind,
-                        display_name: profile.display_name.clone(),
-                        epoch: profile.epoch,
-                    },
-                    active_devices: record
-                        .devices
-                        .iter()
-                        .filter(|d| d.status == DeviceSetStatus::Active)
-                        .map(|d| d.device_id.clone())
-                        .collect(),
-                })
-            })
-            .map_err(SdkError::from);
+        let facts = Arc::new(native_profile_facts(&roster.authority, principal, commitment)?);
         if let Some(cache) = self.profile_read_cache.borrow_mut().as_mut() {
             #[cfg(test)]
             {
                 cache.checks += 1;
             }
-            cache.records.insert(key, result.as_ref().ok().cloned());
+            cache.records.insert(key, Some(Arc::clone(&facts)));
         }
-        result.map(Some)
+        Ok(Some(facts))
     }
     pub(crate) fn read_profile_facts(&self, principal: &str) -> Option<Arc<VerifiedProfileFacts>> {
         match self.verified_profile_facts(principal) {

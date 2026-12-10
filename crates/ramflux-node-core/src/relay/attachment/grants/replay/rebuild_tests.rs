@@ -74,7 +74,7 @@ fn replay_rebuild_keeps_store_open_over_budget_and_prunes_expired_first() {
     consume(
         &tx,
         "node-a",
-        &grant.grant().grantee,
+        grant.grant().audience.device().expect("test: device grant audience"),
         &proof(now, 2),
         now,
         Limits { bytes: small_bytes, ..Limits::default() },
@@ -90,7 +90,14 @@ fn replay_rebuild_keeps_store_open_over_budget_and_prunes_expired_first() {
         let tx = registry.ledger.db.begin_write().unwrap();
         rebuild(&tx, now, limits).unwrap();
         assert!(matches!(
-            consume(&tx, "node-a", &grant.grant().grantee, &proof(now, 2), now, limits),
+            consume(
+                &tx,
+                "node-a",
+                grant.grant().audience.device().expect("test: device grant audience"),
+                &proof(now, 2),
+                now,
+                limits
+            ),
             Err(AttachmentReplayError::ReplayProtectionCapacity)
         ));
         assert_eq!(tx.open_table(NONCES).unwrap().len().unwrap(), 3);

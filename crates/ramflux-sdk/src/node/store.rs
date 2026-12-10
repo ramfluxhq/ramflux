@@ -18,6 +18,10 @@ pub(crate) struct NodeStore {
     pub default_node_id: Option<String>,
     #[serde(skip)]
     pub pending: BTreeMap<String, PendingNode>,
+    /// Factory profiles whose key differs from the stored pin. Process-local:
+    /// adoption waits until the node presents that key.
+    #[serde(skip)]
+    pub(crate) shipped_builtins: BTreeMap<String, NodeProfile>,
 }
 
 impl NodeStore {
@@ -36,12 +40,14 @@ impl NodeStore {
             {
                 return Err(node_error("built-in profiles require a factory public key pin"));
             }
-            if let Some(existing) = store.profiles.get(&profile.node_id) {
-                if existing.node_public_key != profile.node_public_key {
-                    return Err(node_error("built-in node key conflicts with stored pin"));
-                }
-            } else {
+            if !store.profiles.contains_key(&profile.node_id) {
                 store.profiles.insert(profile.node_id.clone(), profile.clone());
+            } else if store
+                .profiles
+                .get(&profile.node_id)
+                .is_some_and(|existing| existing.node_public_key != profile.node_public_key)
+            {
+                store.shipped_builtins.insert(profile.node_id.clone(), profile.clone());
             }
         }
         let mut changed = false;
@@ -58,6 +64,31 @@ impl NodeStore {
             tracing::warn!(%error, "node URL migration write-back failed; using normalized profiles in memory");
         }
         Ok(store)
+    }
+
+    /// The discovery origin (port included) this data root stores for `node_id`.
+    ///
+    /// Read-only: it neither adds built-in profiles nor writes the store back.
+    /// `None` when the node is not stored or its profile carries no discovery URL.
+    ///
+    /// # Errors
+    /// An unreadable or malformed node store, or a stored URL that is not an HTTP(S) origin.
+    pub(crate) fn stored_discovery_origin(
+        root: &Path,
+        node_id: &str,
+    ) -> Result<Option<String>, SdkError> {
+        let bytes = match std::fs::read(root.join("nodes.json")) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let store: Self = serde_json::from_slice(&bytes)?;
+        store
+            .profiles
+            .get(node_id)
+            .filter(|profile| !profile.discovery_url.is_empty())
+            .map(NodeProfile::discovery_origin)
+            .transpose()
     }
 
     pub(crate) fn save(&self, root: &Path) -> Result<(), SdkError> {
@@ -103,6 +134,66 @@ impl NodeStore {
             return true;
         }
         false
+    }
+
+    /// True when this process was given a built-in profile whose key is `presented`.
+    pub(crate) fn shipped_builtin_key_matches(&self, node_id: &str, presented: &str) -> bool {
+        self.shipped_builtins
+            .get(node_id)
+            .is_some_and(|shipped| shipped.node_public_key == presented)
+    }
+
+    /// Record a presented discovery key.
+    ///
+    /// A built-in `key_changed` warning clears only when the shipped factory key
+    /// matches `record`, or when `rotation` verifies under the stored pin.
+    /// Other profiles keep [`Self::observe`]. Presenting the stored key again
+    /// does not clear a warning.
+    pub(crate) fn apply_presented_key(
+        &mut self,
+        record: &WellKnownClientRecord,
+        rotation: Option<&ramflux_protocol::BuiltinNodeKeyRotation>,
+        now: u64,
+    ) -> bool {
+        let Some(profile) = self.profiles.get(&record.node_id) else {
+            return false;
+        };
+        let builtin = profile.builtin;
+        let pinned = profile.node_public_key.clone();
+        if builtin && pinned != record.node_public_key {
+            if self.shipped_builtin_key_matches(&record.node_id, &record.node_public_key) {
+                self.adopt_builtin_key(&record.node_id, &record.node_public_key);
+                return true;
+            }
+            if let Some(statement) = rotation {
+                match ramflux_protocol::verify_builtin_node_key_rotation(
+                    statement,
+                    &record.node_id,
+                    &pinned,
+                    &record.node_public_key,
+                    now,
+                ) {
+                    Ok(()) => {
+                        self.adopt_builtin_key(&record.node_id, &record.node_public_key);
+                        return true;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "built-in key rotation refused");
+                    }
+                }
+            }
+        }
+        self.observe(record)
+    }
+
+    fn adopt_builtin_key(&mut self, node_id: &str, new_key: &str) {
+        if self.shipped_builtin_key_matches(node_id, new_key) {
+            self.shipped_builtins.remove(node_id);
+        }
+        if let Some(profile) = self.profiles.get_mut(node_id) {
+            new_key.clone_into(&mut profile.node_public_key);
+            profile.safety_warnings.remove("key_changed");
+        }
     }
 
     pub(crate) fn confirm(

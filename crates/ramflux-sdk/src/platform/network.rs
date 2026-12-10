@@ -72,6 +72,8 @@ struct MonitorState {
     memory: Mutex<PathMemory>,
 }
 
+static ANONYMOUS_DIALS: Mutex<Option<NetworkMonitor>> = Mutex::new(None);
+
 /// Shared handle between the host's network callback and the gateway session owner.
 #[derive(Clone)]
 pub struct NetworkMonitor {
@@ -107,8 +109,12 @@ impl NetworkMonitor {
     /// advances the generation, so a subscriber probes again.
     pub fn on_network_changed(&self, kind: NetworkChangeKind) {
         self.state.reports.send_modify(|snapshot| {
+            let moved = kind.network().is_some_and(|next| snapshot.kind.network() != Some(next));
             snapshot.generation = snapshot.generation.saturating_add(1);
             snapshot.kind = kind;
+            if moved {
+                crate::mls::group::session::note_network_change();
+            }
         });
     }
 
@@ -155,6 +161,34 @@ impl NetworkMonitor {
                 memory.record_failure(network.digest(), carrier);
             }
         });
+    }
+
+    /// The current network and the gateway's remembered carrier on it, read by the relay pool
+    /// on each dial. The relay keeps its own memory and never writes this one.
+    pub(crate) fn relay_carrier_hint(&self, now: Instant) -> ramflux_transport::RelayCarrierHint {
+        let network = self.current_network();
+        let gateway_remembered =
+            self.with_memory(|memory| memory.remembered(network.digest(), now));
+        ramflux_transport::RelayCarrierHint { network: network.digest(), gateway_remembered }
+    }
+
+    /// Share this monitor's path memory with dials that carry no account configuration, such
+    /// as the anonymous group socket. One host runs per process; the latest one installed wins.
+    pub(crate) fn install_for_anonymous_dials(&self) {
+        let mut installed = ANONYMOUS_DIALS.lock().unwrap_or_else(PoisonError::into_inner);
+        if !installed.as_ref().is_some_and(|held| Arc::ptr_eq(&held.state, &self.state)) {
+            *installed = Some(self.clone());
+        }
+    }
+
+    /// The monitor installed for anonymous dials, or a process-wide one when no host installed
+    /// any, so those dials still remember their working carrier.
+    pub(crate) fn for_anonymous_dials() -> Self {
+        ANONYMOUS_DIALS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert_with(Self::new)
+            .clone()
     }
 
     /// The carrier remembered for the current network, for diagnostics and tests.

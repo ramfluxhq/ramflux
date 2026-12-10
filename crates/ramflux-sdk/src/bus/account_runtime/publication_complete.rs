@@ -2,6 +2,10 @@
 // Copyright (c) 2026 Sylvode LLC
 
 //! Command replies parked until their durable outbox prefix reaches the journal.
+//!
+//! Guarantee: a reply is sent only after every outbox row that was pending when its command
+//! finished is journaled and handed to the subscription router, so an event of the command's
+//! own writes is never behind its reply.
 
 use super::{AccountRuntime, stopped};
 use crate::bus::actor::{AccountCommand, ActorResponse};
@@ -41,6 +45,19 @@ impl AccountRuntime {
         };
         tracing::debug!(phase = "outbox_wait", event = "park", method = %request.method,
             "account command phase");
+        // An accepted send published its own rows in its commit. With nothing journaled since
+        // and no earlier reply waiting, its reply goes now, ahead of the next turn's work.
+        let published = self
+            .state
+            .accounts
+            .get_mut(&self.id)
+            .is_some_and(|account| std::mem::take(&mut account.send_flight.accepted.published));
+        if published && through.is_none() && self.publications.is_empty() {
+            tracing::debug!(phase = "outbox_wait", event = "complete", method = %request.method,
+                elapsed_ms = 0_u64, "account command phase");
+            let _ = reply.send(result);
+            return;
+        }
         self.publications.push_back(Completion {
             request: request.clone(),
             result,
@@ -106,7 +123,8 @@ impl AccountRuntime {
         None
     }
 
-    /// One durable row per actor turn. Commands always precede the next row.
+    /// One journal page per actor turn: the rows up to this completion's head in one
+    /// transaction. Commands always precede the next page.
     pub(super) fn advance_publications(&mut self) -> Result<(), SdkError> {
         let Some(pending) = self.publications.front() else { return Ok(()) };
         let Some(account) = self.state.accounts.get(&self.id) else {
@@ -115,19 +133,21 @@ impl AccountRuntime {
         };
         let db = account.client.account_db()?;
         let progressed = (|| {
-            let next = db.pending_outbox(1)?.first().map(|entry| entry.sequence);
-            if next.zip(pending.through).is_some_and(|(next, through)| next <= through) {
+            if let Some(through) = pending.through
+                && db.pending_outbox(1)?.first().is_some_and(|entry| entry.sequence <= through)
+            {
                 let expiry = self
                     .networking_expiry_pending
                     .map(|sequence| (sequence, self.networking_expiry_request()));
-                super::super::events::publish_slice(
+                // The last page acknowledges the decision and runs retention in its commit.
+                return super::super::events::publish_through(
                     &account.client,
                     &self.id,
                     &pending.request,
                     expiry.as_ref().map(|(sequence, frame)| (*sequence, frame)),
                     &self.events,
-                )?;
-                return Ok(false);
+                    through,
+                );
             }
             // A preceding drain may have journaled this command's entire prefix.
             // Sticky decision acknowledgement still belongs to this request.

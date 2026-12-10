@@ -35,12 +35,44 @@ impl From<Vec<u8>> for WireBytes {
     }
 }
 
+/// The existing native reader rights; upload and retirement are owner-only actions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentReadOperation {
+    Get,
+    Head,
+    Missing,
+    Renew,
+}
+
+impl AttachmentReadOperation {
+    #[must_use]
+    pub const fn right(self) -> u32 {
+        match self {
+            Self::Get => 1,
+            Self::Head => 2,
+            Self::Missing => 4,
+            Self::Renew => 8,
+        }
+    }
+}
+
+/// A native `RequesterPop` and its reader-key signature, never a device credential.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttachmentReaderProof {
+    pub proof: WireBytes,
+    pub signature: WireBytes,
+}
+
 /// One call to the home relay's attachment plane.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "call", rename_all = "snake_case")]
 pub enum AttachmentCall {
     /// The relay's source authority: source name, generation, public key, home node.
     Authority,
+    /// Resolve the independently authenticated source of an opaque grant.
+    ReaderAuthority { capability: WireBytes },
     /// Effective node policy and ciphertext accounting for the authenticated account.
     AccountStatus,
     /// Reconcile one segment's durable slice acknowledgements before upload resume.
@@ -58,12 +90,15 @@ pub enum AttachmentCall {
     Register { upload_id: WireBytes, manifest: WireBytes, grant: WireBytes },
     /// One ciphertext range for the grantee named by the capability.
     Read {
+        operation: AttachmentReadOperation,
         capability: WireBytes,
         object_id: WireBytes,
         manifest_hash: WireBytes,
         index: u64,
         offset: u64,
         length: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reader_proof: Option<AttachmentReaderProof>,
     },
     /// One signed `AttachmentRetirement` (RFR1 canonical bytes plus signature).
     Retire { retirement: WireBytes, signature: WireBytes },

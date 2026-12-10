@@ -117,8 +117,9 @@ impl Contributions {
             };
             let columns =
                 rule.cells.iter().map(|c| format!("\"{}\"", c.name)).collect::<Vec<_>>().join(",");
+            let filter = super::source_scalar::projection_filter(rule);
             let mut statement =
-                private.db.prepare(&format!("SELECT {columns} FROM \"{table}\""))?;
+                private.db.prepare(&format!("SELECT {columns} FROM \"{table}\"{filter}"))?;
             let mut rows = statement.query([])?;
             let mut count = 0_u64;
             while let Some(row) = rows.next()? {
@@ -182,8 +183,7 @@ impl Contributions {
         private: &BackupDatabase,
         stage: &impl super::receiver_read::ReceiverInput,
     ) -> Result<FullUnionEncoding, StorageError> {
-        // The only mutable fixed base owner is the declared erasure-generation maximum.
-        // Both contribution records must describe the actual normalized prepared value.
+        // Max-merged floors describe the actual normalized private value for both owners.
         let rule = compiled("sql/account_erasure_generation")?;
         let mut normalized = Zeroizing::new(Vec::new());
         private.db.query_row(
@@ -192,6 +192,7 @@ impl Contributions {
             |row| Ok(super::write_full_scalar_sql_row(rule, row, &mut *normalized)),
         )??;
         tx.execute("UPDATE full_union_record SET record=?1 WHERE generation_nonce=?2 AND family='sql/account_erasure_generation'",params![normalized.as_slice(),self.nonce.as_slice()])?;
+        self.normalize_signing_floors(tx, private, stage)?;
         let guard = stage.source_guard();
         let (records, total) = super::union_encoding::visit(
             tx,
@@ -215,5 +216,32 @@ impl Contributions {
             total_bytes: total,
             chunks_root: root,
         })
+    }
+
+    fn normalize_signing_floors(
+        &self,
+        tx: &Connection,
+        private: &BackupDatabase,
+        stage: &impl super::receiver_read::ReceiverInput,
+    ) -> Result<(), StorageError> {
+        let family = crate::account_db::pairing::issued_revision::FAMILY;
+        let rule = compiled(family)?;
+        let filter = super::source_scalar::projection_filter(rule);
+        let mut query = private
+            .db
+            .prepare(&format!("SELECT state_kind,state_json FROM runtime_actor_state{filter}"))?;
+        let mut rows = query.query([])?;
+        while let Some(row) = rows.next()? {
+            stage.require_io()?;
+            let mut normalized = Zeroizing::new(Vec::new());
+            super::write_full_scalar_sql_row(rule, row, &mut *normalized)?;
+            let header = Header(
+                read_record_header(&mut normalized.as_slice())
+                    .map_err(|_| invalid())?
+                    .ok_or_else(invalid)?,
+            );
+            tx.execute("UPDATE full_union_record SET record=?1 WHERE generation_nonce=?2 AND family=?3 AND key=?4",params![normalized.as_slice(),self.nonce.as_slice(),family,header.0.key])?;
+        }
+        Ok(())
     }
 }

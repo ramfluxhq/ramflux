@@ -5,12 +5,15 @@
 pub mod account_reach;
 pub mod agent_profile;
 pub mod attachment_wire;
+pub mod send_cost;
 
+pub mod builtin_key_rotation;
 mod canonical_json;
 pub mod client_discovery;
 pub mod custody;
 pub mod large_attachment;
 pub mod message;
+pub use builtin_key_rotation::*;
 pub use client_discovery::*;
 pub mod a2ui;
 mod core_types;
@@ -25,12 +28,7 @@ mod encoding;
 pub mod ephemeral;
 mod error;
 mod events;
-mod group_device_roots;
-pub use group_device_roots::{GROUP_DEVICE_ROOTS_EXTENSION, GroupDeviceRoots, group_event_member};
-pub mod group_state;
-pub use group_state::*;
 mod fixtures;
-pub mod group_permissions;
 mod header;
 pub mod home_migration;
 mod home_node_migration;
@@ -63,15 +61,15 @@ pub use canonical_json::{
 };
 pub use core_types::{
     Ack, BotEvent, BranchProof, ClientEvent, ConversationEvent, Cursor, DeliveryClass, DeviceProof,
-    Envelope, EventId, Ext, FriendLinkEvent, GroupEvent, HomeNodeMigrationProof, HttpMethod,
+    Envelope, EventId, Ext, FriendLinkEvent, HomeNodeMigrationProof, HttpMethod,
     IdentityDeletionProof, IdentityEvent, MessageEvent, Nack, NackReason, Priority, SignatureAlg,
     SignedFields, SignedRequest,
 };
 pub use encoding::{decode_base64url, encode_base64url};
 pub use error::ProtocolError;
 pub use events::{
-    ConversationEventBody, ForwardedFrom, FriendLinkEventBody, GroupEventBody, IdentityEventBody,
-    MessageEventBody, RecoveryApproval, RecoveryApprovalContext, RecoveryQuorumConfigured,
+    ConversationEventBody, ForwardedFrom, FriendLinkEventBody, IdentityEventBody, MessageEventBody,
+    RecoveryApproval, RecoveryApprovalContext, RecoveryQuorumConfigured,
     RecoveryQuorumMemberCommitment, RecoveryQuorumMemberKind, RecoveryQuorumProof, ReplyTo,
 };
 pub use fixtures::{
@@ -98,7 +96,7 @@ pub use replay::{
     REPLAY_WINDOW_SECONDS, ReplayGuard,
 };
 pub use signature::{verify_canonical_signature, verify_json_signature, verify_signed_fields};
-pub use state::{CursorState, EventOrderingState, EventSortKey, GroupEpochState, event_sort_key};
+pub use state::{CursorState, EventOrderingState, EventSortKey, event_sort_key};
 pub use surfaces::{
     A2iControlEvent, ActorType, BotEventBody, BotInstallGrant, BotManifest, ControlDomain,
     FederationHandshake, HostingModel, KeyCustodyClass, McpCapability, McpGrant,
@@ -143,19 +141,24 @@ pub use sender_transcript::{
 
 mod call;
 pub use call::*;
+mod turn_credentials;
+pub use turn_credentials::*;
 mod call_resolution;
 pub use call_resolution::*;
 
 mod wake_v2;
 pub use wake_v2::{
-    CALL_MAX_LIFETIME_SECONDS, CLOCK_UNCERTAINTY_SECONDS, CallIntentAction, CallIntentKind,
-    CallIntentV1, GATEWAY_CALL_INTENT_AUDIENCE, MAX_NOTIFICATION_ID_BYTES,
-    MESSAGE_MAX_LIFETIME_SECONDS, NOTIFY_WAKE_AUDIENCE, SignedCallIntentV1, SignedWakeV2,
-    WakeAction, WakeClass, WakeSignatureAlg, WakeV2, call_intent_digest, call_intent_signing_bytes,
-    effective_expiry, parse_signed_call_intent_v1, parse_signed_wake_v2, remaining_whole_seconds,
+    CALL_MAX_LIFETIME_SECONDS, CLEAR_MAX_LIFETIME_SECONDS, CLOCK_UNCERTAINTY_SECONDS,
+    CallIntentAction, CallIntentKind, CallIntentV1, GATEWAY_CALL_INTENT_AUDIENCE,
+    MAX_NOTIFICATION_ID_BYTES, MESSAGE_MAX_LIFETIME_SECONDS, NOTIFY_WAKE_AUDIENCE,
+    SignedCallIntentV1, SignedWakeV2, TEST_MAX_LIFETIME_SECONDS, WakeAction, WakeClass,
+    WakeSignatureAlg, WakeV2, call_intent_digest, call_intent_signing_bytes, effective_expiry,
+    parse_signed_call_intent_v1, parse_signed_wake_v2, remaining_whole_seconds,
     wake_request_digest, wake_signing_bytes,
 };
 
+pub mod avatar;
+pub mod device_label;
 mod identity_name;
 mod identity_profile;
 pub use identity_name::{

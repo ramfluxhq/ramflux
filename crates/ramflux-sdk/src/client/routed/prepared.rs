@@ -5,7 +5,7 @@
 
 use super::{
     GatewayDirectMessage, GatewaySessionConfig, RamfluxClient, Route, SdkDeviceManifestResponse,
-    SdkDmX3dhHeader, SdkError, SealPair, invalid,
+    SdkError, SealPair, invalid,
 };
 use crate::SealingConfig;
 use crate::client::identity_authority::HeadUse;
@@ -13,10 +13,12 @@ use crate::client::identity_authority::HeadUse;
 pub(crate) struct SendMaterialRequest {
     pub root: Option<String>,
     pub prekey: Option<String>,
+    pub dm: Option<(String, String)>,
 }
 #[derive(Clone)]
 pub(crate) struct SendMaterial {
     pub manifest: Option<(String, SdkDeviceManifestResponse)>,
+    #[allow(dead_code, reason = "MLS: allowance removed in D15")]
     pub bundle: Option<ramflux_crypto::PrekeyBundle>,
 }
 
@@ -32,33 +34,16 @@ impl RamfluxClient {
         let remote = self.device_identity(&recipient)?;
         let authority =
             self.require_cached_root_authority(HeadUse::NewAuthorization, &remote).is_ok();
-        let pair = self.active_pair(&local, &remote)?;
-        let reusable = if let Some((session, _)) = pair {
-            let inactive = self
-                .account_db()?
-                .actor_state_exists(&format!("backup/inactive-pair/{}", session.session_id))?;
-            let header = self.account_db()?.load_actor_state::<SdkDmX3dhHeader>(&format!(
-                "dm-pair/bootstrap/{}",
-                session.session_id
-            ))?;
-            !inactive
-                && header.is_none_or(|header| {
-                    header.bootstrap_ordering_version == Some(2)
-                        && header.bootstrap_sequence.is_some()
-                })
-        } else {
-            false
-        };
         Ok(SendMaterialRequest {
             root: (!authority).then(|| remote.root_commitment().to_owned()),
-            prekey: if authority && reusable {
-                None
-            } else {
-                Some(remote.storage_key().to_owned())
-            },
+            prekey: None,
+            // Existing scopes still need the pre-seal lifecycle: applying fresh public
+            // authority outside the seal transaction can schedule a newly enrolled leaf's Add.
+            dm: Some((remote.root_commitment().to_owned(), message.message_id.clone())),
         })
     }
 
+    #[allow(dead_code, reason = "MLS: allowance removed in D14")]
     pub(super) fn prepared_send_pair(
         &self,
         config: &GatewaySessionConfig,
@@ -85,6 +70,23 @@ impl RamfluxClient {
         Ok(pair)
     }
 
+    /// The gates of a prepared send that are not about a pair: the fetched manifest is accepted,
+    /// the target plan holds and the local device is active.
+    pub(super) fn prepared_send_gate(
+        &self,
+        config: &GatewaySessionConfig,
+        message: &GatewayDirectMessage,
+        material: SendMaterial,
+        kind: ramflux_protocol::message::KindId,
+    ) -> Result<(), SdkError> {
+        if let Some((root, manifest)) = material.manifest {
+            self.accept_fetched_device_manifest(manifest, &root, "background-outbox")?;
+        }
+        let _ = Self::candidate_target_plan(|| self.dm_selection_request(message, kind))?;
+        let local = self.local_device_identity(&config.device_id)?;
+        self.require_pair_device_active(&local)
+    }
+
     pub(crate) fn seal_routed_prepared(
         &self,
         config: &SealingConfig,
@@ -93,8 +95,8 @@ impl RamfluxClient {
         route: Route,
         material: SendMaterial,
     ) -> Result<super::SealedRouted, SdkError> {
-        let (mut session, header, bundle) = self.prepared_send_pair(
-            config,
+        self.prepared_send_gate(
+            config.config(),
             message,
             material,
             crate::client::target_selection::kind_id_for_route(&route.kind),
@@ -106,13 +108,7 @@ impl RamfluxClient {
             message,
             body,
             route,
-            SealPair {
-                local: &config.config().device_id,
-                remote: &recipient,
-                session: &mut session,
-                header,
-                bundle,
-            },
+            SealPair { local: &config.config().device_id, remote: &recipient },
         )
     }
 }
@@ -140,37 +136,27 @@ impl RamfluxClient {
         let parsed = super::generated_transport::generated_plaintext(body)?;
         if parsed.routing.kind != route.kind
             || parsed.routing.conversation_id != message.conversation_id
-            || parsed.routing.group_id != route.group_id
         {
             return Err(invalid("generated send route differs from exact Inner"));
         }
         let inner = g::Inner::decode(body).map_err(|_| invalid("generated Inner malformed"))?;
         if inner.kind == 12 {
-            Self::require_self_sync_floor_bootstrap()?;
+            Self::require_self_sync_live_read_body(&inner.body)?;
         }
         self.account_db()?.write_transaction(|| {
-            let (mut session, header, bundle) = self.prepared_send_pair(
-                config,
+            self.prepared_send_gate(
+                config.config(),
                 message,
                 material,
                 crate::client::target_selection::kind_id_for_route(&route.kind),
             )?;
-            if route.kind == super::Kind::Direct {
-                self.capture_own_authored_direct(message, body)?;
-            }
             let recipient = Self::qualified_recipient(message)?;
             self.bind_outgoing_delivery(&local, message, &route.kind)?;
             self.seal_routed_with_route_in(
                 message,
                 body,
                 route,
-                SealPair {
-                    local: &config.config().device_id,
-                    remote: &recipient,
-                    session: &mut session,
-                    header,
-                    bundle,
-                },
+                SealPair { local: &config.config().device_id, remote: &recipient },
                 Some((g::outer::CANDIDATE_ENVELOPE_SCHEMA, 2)),
             )
         })

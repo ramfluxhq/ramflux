@@ -106,6 +106,8 @@ struct Candidate {
     authority: Option<FederationAttachmentAuthority>,
     /// The record's own `node_capabilities` list the capability.
     advertised: bool,
+    reader_advertised: bool,
+    expires_at: u64,
 }
 
 #[cfg(test)]
@@ -149,10 +151,14 @@ impl AttachmentAuthorityBook {
         // withdraws the pin whatever an older negotiated set still says.
         let advertised =
             record.node_capabilities.iter().any(|c| c == ATTACHMENT_RENEWAL_CAPABILITY);
-        let negotiated = state
-            .negotiated_capabilities(&record.node_id)
-            .is_some_and(|caps| caps.contains(ATTACHMENT_RENEWAL_CAPABILITY));
-        let authority = record.attachment_authority.as_ref().filter(|_| advertised);
+        let reader_advertised =
+            record.node_capabilities.iter().any(|cap| cap == crate::ATTACHMENT_READER_CAPABILITY);
+        let negotiated = state.negotiated_capabilities(&record.node_id).is_some_and(|caps| {
+            (advertised && caps.contains(ATTACHMENT_RENEWAL_CAPABILITY))
+                || (reader_advertised && caps.contains(crate::ATTACHMENT_READER_CAPABILITY))
+        });
+        let authority =
+            record.attachment_authority.as_ref().filter(|_| advertised || reader_advertised);
         {
             let mut candidates = self
                 .candidates
@@ -163,7 +169,12 @@ impl AttachmentAuthorityBook {
             {
                 candidates.insert(
                     record.node_id.clone(),
-                    Candidate { authority: authority.cloned(), advertised },
+                    Candidate {
+                        authority: authority.cloned(),
+                        advertised,
+                        reader_advertised,
+                        expires_at: record.expires_at,
+                    },
                 );
             }
         }
@@ -213,25 +224,51 @@ impl AttachmentAuthorityBook {
         node_id: &str,
         now: u64,
     ) -> PinAnswer {
+        self.answer_for(store, state, node_id, now, ATTACHMENT_RENEWAL_CAPABILITY)
+    }
+
+    /// Native read availability uses its own matching advertisement and negotiation.
+    #[must_use]
+    pub fn reader_answer(
+        &self,
+        store: &FederationRedbStore,
+        state: &crate::FederationTrustState,
+        node_id: &str,
+        now: u64,
+    ) -> PinAnswer {
+        self.answer_for(store, state, node_id, now, crate::ATTACHMENT_READER_CAPABILITY)
+    }
+
+    fn answer_for(
+        &self,
+        store: &FederationRedbStore,
+        state: &crate::FederationTrustState,
+        node_id: &str,
+        now: u64,
+        capability: &str,
+    ) -> PinAnswer {
         if !state.can_deliver_to(node_id, now) {
             return PinAnswer::SourceUnknown;
         }
-        let negotiated = state
-            .negotiated_capabilities(node_id)
-            .is_some_and(|caps| caps.contains(ATTACHMENT_RENEWAL_CAPABILITY));
-        if !negotiated {
+        if !state.negotiated_capabilities(node_id).is_some_and(|caps| caps.contains(capability)) {
             return PinAnswer::Unavailable;
         }
-        if let Some(pin) = self.available.lock().ok().and_then(|a| a.get(node_id).copied()) {
+        let candidate = self.candidates.lock().ok().and_then(|rows| rows.get(node_id).cloned());
+        let pending = candidate.and_then(|candidate| {
+            let advertised = if capability == ATTACHMENT_RENEWAL_CAPABILITY {
+                candidate.advertised
+            } else {
+                candidate.reader_advertised
+            };
+            candidate.authority.filter(|_| advertised && now < candidate.expires_at)
+        });
+        if let Some(authority) = &pending
+            && let Some(pin) = self.available.lock().ok().and_then(|a| a.get(node_id).copied())
+            && authority.generation == pin.generation
+            && authority.validate().ok() == Some(pin.key)
+        {
             return PinAnswer::Available { pin };
         }
-        // Negotiation may have completed after the record was verified: publish now.
-        let pending = self
-            .candidates
-            .lock()
-            .ok()
-            .and_then(|c| c.get(node_id).cloned())
-            .and_then(|c| c.authority.filter(|_| c.advertised));
         if let Some(authority) = pending {
             match self.adopt(store, node_id, Some(&authority), true, now) {
                 Ok(AuthorityAdoption::Available(pin)) => return PinAnswer::Available { pin },

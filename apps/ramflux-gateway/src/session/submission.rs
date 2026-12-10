@@ -110,8 +110,12 @@ pub(crate) async fn handle_gateway_submit(
         return Ok(());
     }
     let mesh: serde_json::Value =
-        crate::submit_target::post(&context.router, decision, &envelope).await?;
+        crate::submit_target::post(&context.router, decision, &envelope, submit.send_cost.as_ref())
+            .await?;
     let response: ramflux_node_core::EnvelopeSubmitResponse = serde_json::from_value(mesh.clone())?;
+    if matches!(response.outcome.as_str(), "online" | "offline_queued") {
+        ramflux_node_core::call_signal_trace::event("gateway_routed", &envelope.envelope_id);
+    }
     let mut deferred = match admit_or_defer_call_intent(
         send,
         context,
@@ -186,6 +190,7 @@ async fn finish_accepted_submit(
     }
     // The router response confirms the durable submit. A recipient can ACK and remove its
     // pending entry before this task resumes, so the inbox is not a submit receipt store.
+    ramflux_node_core::call_signal_trace::event("gateway_accepted", &accepted.envelope.envelope_id);
     let entry = committed_submit_entry(accepted.response, accepted.envelope)?;
     let frame = ramflux_node_core::GatewayServerFrame::Deliver { entry };
     capture_itest_gateway_json(
@@ -236,7 +241,7 @@ pub(crate) async fn enforce_call_resolution(
         call_ref: submit.call_ref.as_deref(),
         now,
     };
-    let Some(call_context) = submit.call_context.as_ref() else {
+    let Some(call_context) = submit.call_context.as_deref() else {
         nack_call_resolution(send).await?;
         return Ok(false);
     };

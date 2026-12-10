@@ -130,16 +130,17 @@ async fn native_call_invite_and_replay_hold_media_with_real_master_and_anchor() 
         "native-call-thread".into(),
         local.clone(),
         vec![peer.clone()],
+        false,
         crate::time::now_unix_timestamp(),
     )?;
     outgoing.pin_peer(peer.clone(), bob.manifest.devices[0].branch_public_key.clone())?;
     let invite = outgoing.pending[0].clone();
     alice.client.voice_calls.insert(id.clone(), outgoing);
     let (entry, body) = signed_control(&alice, &bob, &invite)?;
-    assert!(bob.client.project_call_control(&entry, "native-call-thread", None, &body)?);
+    assert!(bob.client.project_call_control(&entry, "native-call-thread", &body)?);
     assert!(bob.client.refresh_call_control(&body)?);
     let before = bob.client.voice_calls[&id].row.clone();
-    assert!(bob.client.project_call_control(&entry, "native-call-thread", None, &body)?);
+    assert!(bob.client.project_call_control(&entry, "native-call-thread", &body)?);
     assert!(bob.client.refresh_call_control(&body)?);
     assert_eq!(bob.client.voice_calls[&id].row, before);
     let call = bob.client.voice_calls.get_mut(&id).ok_or("incoming")?;
@@ -153,7 +154,7 @@ async fn native_call_invite_and_replay_hold_media_with_real_master_and_anchor() 
     let mut forged = invite;
     forged.sender.root_public_key = peer.root_public_key;
     let (entry, body) = signed_control(&alice, &bob, &forged)?;
-    assert!(bob.client.project_call_control(&entry, "native-call-thread", None, &body).is_err());
+    assert!(bob.client.project_call_control(&entry, "native-call-thread", &body).is_err());
     assert!(alice.client.identity_root.is_none());
     assert!(bob.client.identity_root.is_none());
     Ok(())
@@ -192,6 +193,7 @@ async fn generated_call_cache_uses_exact_inner_transition_after_native_commit() 
         conversation.clone(),
         local,
         vec![peer.clone()],
+        false,
         crate::time::now_unix_timestamp(),
     )?;
     outgoing.pin_peer(peer, bob.manifest.devices[0].branch_public_key.clone())?;
@@ -220,7 +222,7 @@ async fn generated_call_cache_uses_exact_inner_transition_after_native_commit() 
     let converted = crate::client::generated_call::native::to_native(call)?;
     assert!(converted == signed, "generated carrier must retain signed Start authority");
     bob.client.account_db()?.write_transaction(|| {
-        bob.client.project_native_call_control(&entry, &conversation, None, &converted, &raw)
+        bob.client.project_native_call_control(&entry, &conversation, &converted, &raw)
     })?;
     assert!(bob.client.refresh_generated_control_cache(&raw)?);
     assert!(
@@ -249,7 +251,7 @@ async fn native_sibling_answers_require_their_own_start_permission() -> TestResu
         let local = alice.client.call_local_endpoint()?;
         let first = bob.client.call_local_endpoint()?;
         let second = secondary.client.call_local_endpoint()?;
-        let mut caller = LiveCall::outgoing(ramflux_protocol::encode_base64url([61;16]), conversation.clone(), local.clone(), vec![first.clone(),second.clone()], now)?;
+        let mut caller = LiveCall::outgoing(ramflux_protocol::encode_base64url([61;16]), conversation.clone(), local.clone(), vec![first.clone(),second.clone()], false, now)?;
         for peer in [&first,&second] {
             let identity = alice.client.call_device_identity(peer)?;
             let record = alice.client.trusted_device(HeadUse::NewAuthorization,&identity)?;
@@ -261,7 +263,7 @@ async fn native_sibling_answers_require_their_own_start_permission() -> TestResu
             let reference = if index == 0 { [62;16] } else { [63;16] };
             control.call_ref = Some(ramflux_protocol::encode_base64url(reference));
             let (entry, body) = signed_control(&alice,receiver,&control)?;
-            receiver.client.project_call_control(&entry,&conversation,None,&body)?;
+            receiver.client.project_call_control(&entry,&conversation,&body)?;
             receiver.client.refresh_call_control(&body)?;
             starts.push(decode(&body)?.and_then(|c|c.call_start).ok_or("test: Start")?);
         }
@@ -286,7 +288,7 @@ async fn native_sibling_answers_require_their_own_start_permission() -> TestResu
         let id = caller.row.call_id.clone();
         alice.client.persist_call_row(&caller.row)?;
         alice.client.voice_calls.insert(id.clone(),caller);
-        alice.client.project_call_control(&answer_entry,&conversation,None,&answer_body)?;
+        alice.client.project_call_control(&answer_entry,&conversation,&answer_body)?;
         alice.client.refresh_call_control(&answer_body)?;
         let selected = alice.client.voice_calls.get(&id).ok_or("test: selected call")?;
         assert!(selected.callee == second, "native secondary answer did not select its endpoint");
@@ -297,7 +299,7 @@ async fn native_sibling_answers_require_their_own_start_permission() -> TestResu
         let mut cross = answer;
         cross.call_ref = Some(first_start.body.call_ref.clone());
         let (cross_entry,cross_body) = signed_control(&secondary,&alice,&cross)?;
-        let refusal = alice.client.project_call_control(&cross_entry,&conversation,None,&cross_body).err().ok_or("test: cross-sibling reference admitted")?;
+        let refusal = alice.client.project_call_control(&cross_entry,&conversation,&cross_body).err().ok_or("test: cross-sibling reference admitted")?;
         assert!(refusal.to_string().contains("control Start reference differs"), "cross-sibling control failed at the wrong boundary: {refusal}");
         both_confirmed.apply_media_for(second.clone(),second_start,true,true)?;
         both_confirmed.hold_media_for(&second);
@@ -331,6 +333,7 @@ async fn native_call_invite_crosses_sealed_receive_and_replays_without_reringing
             conversation.clone(),
             local,
             vec![peer.clone()],
+            false,
             crate::time::now_unix_timestamp(),
         )?;
         outgoing.pin_peer(
@@ -344,13 +347,16 @@ async fn native_call_invite_crosses_sealed_receive_and_replays_without_reringing
         )?;
         let invite = outgoing.pending.first().ok_or("test: invite missing")?;
         let (entry, _) = signed_control(&alice, &bob, invite)?;
-        let opened = bob.client.open_routed(&entry, &bob.config.device_id)?;
+        let (routing, body) = bob
+            .client
+            .preview_inbound_route(&entry, &bob.config.device_id)?
+            .ok_or("test: typed Call receive preview missing")?;
         assert_eq!(
-            opened.routing.kind,
+            routing.kind,
             crate::client::routed::Kind::Control,
             "the generated Call must retain the producer's control route",
         );
-        assert!(is_call_body(&opened.body), "the decrypted Inner must carry the typed Call");
+        assert!(is_call_body(&body), "the decrypted Inner must carry the typed Call");
         bob.receive(entry.envelope.clone(), 1).await?;
         let received = bob.client.voice_calls.get(&id).ok_or("test: received call missing")?;
         assert_eq!(received.row.state, "incoming_ringing");
@@ -367,6 +373,267 @@ async fn native_call_invite_crosses_sealed_receive_and_replays_without_reringing
             bob.client.generated_message_view_page(&conversation, None, 10)?.messages.is_empty(),
             "Call control must not become an ordinary Message row",
         );
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_crossed_restart_delivered_twice_keeps_the_live_call() -> TestResult {
+    crate::client::native_test_support::watchdog::within(async {
+        let mut alice = Fixture::new("crossed-restart-alice").await?;
+        let mut bob = Fixture::new("crossed-restart-bob").await?;
+        alice.client.persist_observed_identity_directory_now(&bob.manifest)?;
+        bob.client.persist_observed_identity_directory_now(&alice.manifest)?;
+        let thread = "crossed-restart-thread";
+        for fixture in [&alice, &bob] {
+            fixture.client.establish_friend_link(
+                "crossed-restart-friend",
+                &alice.manifest.principal_commitment,
+                &bob.manifest.principal_commitment,
+            )?;
+            fixture.client.account_db()?.persist_client_record(
+                "conversation",
+                thread,
+                &json!({
+                    "kind":"direct", "group_id":null,
+                    "participants":[alice.manifest.principal_id,bob.manifest.principal_id],
+                }),
+            )?;
+        }
+        let peer = bob.client.call_local_endpoint()?;
+        let id = ramflux_protocol::encode_base64url([41; 16]);
+        let now = crate::time::now_unix_timestamp();
+        let mut outgoing = LiveCall::outgoing(
+            id.clone(),
+            thread.into(),
+            alice.client.call_local_endpoint()?,
+            vec![peer.clone()],
+            false,
+            now,
+        )?;
+        let peer_key =
+            bob.manifest.devices.first().ok_or("test: peer device")?.branch_public_key.clone();
+        outgoing.pin_peer(peer, peer_key)?;
+        let invite = outgoing.pending.first().ok_or("test: invite")?.clone();
+        let (entry, body) = signed_control(&alice, &bob, &invite)?;
+        assert!(bob.client.project_call_control(&entry, thread, &body)?);
+        assert!(bob.client.refresh_call_control(&body)?);
+        // Both sides lost the link together: the callee already started round 1 itself.
+        let call = bob.client.voice_calls.get_mut(&id).ok_or("test: incoming call")?;
+        call.pending.clear();
+        call.row.state = "active".into();
+        call.signaling_generation = 1;
+        let row = call.row.clone();
+        bob.client.persist_call_row(&row)?;
+        let mut restart = outgoing.control(CallAction::Restart { generation: 1 }, now)?;
+        restart.call_ref = Some(ramflux_protocol::encode_base64url([43; 16]));
+        alice.client.voice_calls.insert(id.clone(), outgoing);
+        // The caller's crossed Restart{1} arrives in two envelopes (a resubmitted batch).
+        for delivery in ["first", "second"] {
+            let (entry, body) = signed_control(&alice, &bob, &restart)?;
+            assert!(bob.client.project_call_control(&entry, thread, &body)?);
+            assert!(bob.client.refresh_call_control(&body)?);
+            let live = bob.client.voice_calls.get(&id);
+            assert!(
+                live.is_some_and(
+                    |call| call.row.state == "active" && call.signaling_generation == 1
+                ),
+                "the {delivery} delivery of a refused Restart changed the live call"
+            );
+        }
+        let stored = bob
+            .client
+            .account_db()?
+            .load_actor_state::<CallRow>(&format!("voice/public/{id}"))?
+            .ok_or("test: stored row")?;
+        assert_eq!(stored.state, "active", "a refused Restart retired the stored call");
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn retiring_a_live_call_closes_its_transport() -> TestResult {
+    crate::client::native_test_support::watchdog::within(async {
+        let alice = Fixture::new("retire-transport-alice").await?;
+        let id = ramflux_protocol::encode_base64url([42; 16]);
+        let peer = CallEndpoint {
+            principal_id: "peer".into(),
+            device_id: "peer-device".into(),
+            root_public_key: "peer-root".into(),
+        };
+        let mut call = LiveCall::outgoing(
+            id.clone(),
+            "retire-transport-thread".into(),
+            alice.client.call_local_endpoint()?,
+            vec![peer],
+            false,
+            crate::time::now_unix_timestamp(),
+        )?;
+        call.row.state = "active".into();
+        alice.client.persist_call_row(&call.row)?;
+        // The transport's socket is the observable: it is free again once the connection closes.
+        let port = std::net::UdpSocket::bind("127.0.0.1:0")?.local_addr()?.port();
+        let address = format!("127.0.0.1:{port}");
+        let mut config = ramflux_webrtc::TransportConfig::default();
+        config.bind = vec![address.clone()];
+        let material = ramflux_webrtc::CallMaterial {
+            epoch: 1,
+            own_leaf: 0,
+            base_key: zeroize::Zeroizing::new([7; 32]),
+            member_leaves: vec![0, 1],
+        };
+        let (transport, _) = ramflux_webrtc::VoiceTransport::offer(&material, &config).await?;
+        assert!(
+            std::net::UdpSocket::bind(&address).is_err(),
+            "test: the open transport must hold its socket"
+        );
+        alice.client.voice.install_test_transport(
+            &id,
+            &alice.client.account_db()?.mls_kv(),
+            alice.client.owned_device_identity()?,
+            transport,
+        );
+        alice.client.retire_call_without_keys(&id)?;
+        assert!(alice.client.voice.transport(&id).is_err(), "a retired call kept its session");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::net::UdpSocket::bind(&address).is_err() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "a retired call left its peer connection open"
+            );
+            // The spawned close runs on this runtime; yielding lets it reach the socket.
+            tokio::task::yield_now().await;
+        }
+        let stored = alice
+            .client
+            .account_db()?
+            .load_actor_state::<CallRow>(&format!("voice/public/{id}"))?
+            .ok_or("test: stored row")?;
+        assert_eq!(stored.state, "ended");
+        Ok(())
+    })
+    .await?
+}
+
+/// Bob holds an active incoming call from Alice at `generation`; Alice's side is returned.
+async fn active_callee(
+    tag: &str,
+    id_byte: u8,
+    generation: u64,
+) -> TestResult<(Fixture, Fixture, LiveCall, String, String)> {
+    let alice = Fixture::new(&format!("{tag}-alice")).await?;
+    let mut bob = Fixture::new(&format!("{tag}-bob")).await?;
+    alice.client.persist_observed_identity_directory_now(&bob.manifest)?;
+    bob.client.persist_observed_identity_directory_now(&alice.manifest)?;
+    let thread = format!("{tag}-thread");
+    for fixture in [&alice, &bob] {
+        fixture.client.establish_friend_link(
+            &format!("{tag}-friend"),
+            &alice.manifest.principal_commitment,
+            &bob.manifest.principal_commitment,
+        )?;
+        fixture.client.account_db()?.persist_client_record(
+            "conversation",
+            &thread,
+            &json!({
+                "kind":"direct", "group_id":null,
+                "participants":[alice.manifest.principal_id,bob.manifest.principal_id],
+            }),
+        )?;
+    }
+    let peer = bob.client.call_local_endpoint()?;
+    let id = ramflux_protocol::encode_base64url([id_byte; 16]);
+    let mut outgoing = LiveCall::outgoing(
+        id.clone(),
+        thread.clone(),
+        alice.client.call_local_endpoint()?,
+        vec![peer.clone()],
+        false,
+        crate::time::now_unix_timestamp(),
+    )?;
+    let peer_key =
+        bob.manifest.devices.first().ok_or("test: peer device")?.branch_public_key.clone();
+    outgoing.pin_peer(peer, peer_key)?;
+    let invite = outgoing.pending.first().ok_or("test: invite")?.clone();
+    let (entry, body) = signed_control(&alice, &bob, &invite)?;
+    assert!(bob.client.project_call_control(&entry, &thread, &body)?);
+    assert!(bob.client.refresh_call_control(&body)?);
+    let call = bob.client.voice_calls.get_mut(&id).ok_or("test: incoming call")?;
+    call.pending.clear();
+    call.row.state = "active".into();
+    call.row.answered_at = Some(crate::time::now_unix_timestamp());
+    call.signaling_generation = generation;
+    let row = call.row.clone();
+    bob.client.persist_call_row(&row)?;
+    outgoing.row.state = "active".into();
+    outgoing.signaling_generation = generation;
+    Ok((alice, bob, outgoing, id, thread))
+}
+
+/// The caller's controls carry the Start reference `signed_control` gave the invite.
+fn referenced(mut control: CallControl) -> CallControl {
+    control.call_ref = Some(ramflux_protocol::encode_base64url([43; 16]));
+    control
+}
+
+fn fill_receipts(bob: &Fixture, id: &str, rounds: &[u64]) -> TestResult {
+    let db = bob.client.account_db()?;
+    let mut index = 0_usize;
+    while db.actor_state_usage(&format!("voice/control/{id}/"))?.0 < 128 {
+        let round = rounds.get(index % rounds.len()).ok_or("test: rounds")?;
+        db.persist_actor_state(&format!("voice/control/{id}/{round:020}/filler{index:03}"), &"r")?;
+        index += 1;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_hangup_ends_the_call_when_the_receipt_cap_is_full() -> TestResult {
+    crate::client::native_test_support::watchdog::within(async {
+        let (alice, mut bob, mut outgoing, id, thread) = active_callee("cap-hangup", 44, 0).await?;
+        fill_receipts(&bob, &id, &[0])?;
+        let now = crate::time::now_unix_timestamp();
+        // Receipts of the current round are not pruned: other controls stay refused.
+        let ringing = referenced(outgoing.control(CallAction::Ringing, now)?);
+        let (entry, body) = signed_control(&alice, &bob, &ringing)?;
+        assert!(matches!(
+            bob.client.project_call_control(&entry, &thread, &body),
+            Err(SdkError::CallControlReceiptCapacity { limit: 128 })
+        ));
+        let hangup = referenced(outgoing.control(CallAction::Hangup, now)?);
+        let (entry, body) = signed_control(&alice, &bob, &hangup)?;
+        assert!(bob.client.project_call_control(&entry, &thread, &body)?);
+        assert!(bob.client.refresh_call_control(&body)?);
+        let stored = bob
+            .client
+            .account_db()?
+            .load_actor_state::<CallRow>(&format!("voice/public/{id}"))?
+            .ok_or("test: stored row")?;
+        assert_eq!(stored.state, "ended");
+        assert_eq!(stored.end_reason.as_deref(), Some("completed"));
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn restart_rounds_past_the_receipt_cap_drop_old_round_receipts() -> TestResult {
+    crate::client::native_test_support::watchdog::within(async {
+        let (alice, mut bob, mut outgoing, id, thread) = active_callee("cap-rounds", 45, 2).await?;
+        // Earlier rounds filled the cap; none of them can be admitted any more.
+        fill_receipts(&bob, &id, &[0, 1])?;
+        let now = crate::time::now_unix_timestamp();
+        let restart = referenced(outgoing.control(CallAction::Restart { generation: 3 }, now)?);
+        let (entry, body) = signed_control(&alice, &bob, &restart)?;
+        assert!(bob.client.project_call_control(&entry, &thread, &body)?);
+        assert!(bob.client.refresh_call_control(&body)?);
+        let live = bob.client.voice_calls.get(&id).ok_or("test: live call")?;
+        assert_eq!(live.row.state, "active");
+        assert_eq!(live.signaling_generation, 3);
+        let usage = bob.client.account_db()?.actor_state_usage(&format!("voice/control/{id}/"))?;
+        assert_eq!(usage.0, 1, "only the admitted round's receipt remains");
         Ok(())
     })
     .await?

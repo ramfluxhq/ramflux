@@ -39,15 +39,18 @@ impl PreparedEnrollment {
         if current != expected {
             if before.envelope().body.device_set_epoch
                 >= self.publication.record.body.device_set_epoch
-                || self.publication.record.body.previous_record_hash.as_deref()
-                    != Some(current.as_str())
             {
-                return Err(SdkError::PairingCode("HeadChanged"));
+                return Err(super::super::publication::head_changed("submit_epoch_not_newer"));
+            }
+            if self.publication.record.body.previous_record_hash.as_deref()
+                != Some(current.as_str())
+            {
+                return Err(super::super::publication::head_changed("submit_previous_record"));
             }
             if self.persist.persist_head(&self.publication, crate::custody::network_now()?)?
                 != expected
             {
-                return Err(SdkError::PairingCode("HeadChanged"));
+                return Err(super::super::publication::head_changed("submit_returned_record"));
             }
         }
         self.unlock.require_unlocked()?;
@@ -56,11 +59,12 @@ impl PreparedEnrollment {
             &authority,
             crate::custody::network_now()?,
         )?;
-        if object_hash(verified.envelope())? != expected
-            || canonical_json_bytes(&authority.publication)?
-                != canonical_json_bytes(&self.publication)?
+        if object_hash(verified.envelope())? != expected {
+            return Err(super::super::publication::head_changed("submit_observed_record"));
+        }
+        if canonical_json_bytes(&authority.publication)? != canonical_json_bytes(&self.publication)?
         {
-            return Err(SdkError::PairingCode("HeadChanged"));
+            return Err(super::super::publication::head_changed("submit_observed_publication"));
         }
         self.unlock.require_unlocked()?;
         Ok(ObservedEnrollment { work: self, authority })
@@ -105,8 +109,9 @@ impl LocalPairingParticipant {
         )?;
         let account = custody::load_account(&self.root, &self.account_id, custody::network_now()?)?;
         let common = &context.transcript.initiator.common;
+        crate::custody::record_trace::prepare(account.record(), &common.record_hash);
         if object_hash(account.record())? != common.record_hash {
-            return Err(SdkError::PairingCode("HeadChanged"));
+            return Err(super::super::publication::head_changed("prepare_transcript_record"));
         }
         let primary = account.group_primary(self.vault.as_ref())?;
         let certificate = primary.certify_branch(BranchCertificate {

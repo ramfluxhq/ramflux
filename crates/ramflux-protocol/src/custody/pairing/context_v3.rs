@@ -200,6 +200,8 @@ pub struct RoleContextV3 {
     pub display_name: String,
     #[serde(deserialize_with = "present_profile")]
     pub transfer_profile: Option<TransferProfile>,
+    /// Required hybrid ML-KEM-768 share, committed with the rest of this context.
+    pub kem: super::KemShare,
 }
 impl PairingWire for RoleContextV3 {
     const LIMIT: usize = super::MAX_ROLE_BYTES;
@@ -231,6 +233,7 @@ impl PairingWire for RoleContextV3 {
             sas_key: self.sas_key.clone(),
             hpke_key: self.hpke_key.clone(),
             display_name: self.display_name.clone(),
+            kem: self.kem.clone(),
         }
         .validate()?;
         budget(self, Self::LIMIT)

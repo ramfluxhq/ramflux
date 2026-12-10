@@ -132,7 +132,9 @@ impl Registry {
         }
         let path = self.path(operation)?;
         if std::fs::read_dir(&self.directory)?.take(LIMIT + 2).count() > LIMIT {
-            return Err(invalid());
+            return Err(RfError::PairingMessage(
+                "Pairing registry has reached its operation limit.",
+            ));
         }
         let mut sidecar_path = output.path.as_os_str().to_os_string();
         sidecar_path.push(".op");
@@ -192,12 +194,16 @@ impl Registry {
         }
         if let Some(entry) = self.load(operation)? {
             if entry.account != account || entry.role != role {
-                return Err(invalid());
+                return Err(RfError::PairingMessage(
+                    "Pairing registry records this operation for another account or role; use separate directories for daemon sockets.",
+                ));
             }
             return Ok(());
         }
         if std::fs::read_dir(&self.directory)?.take(LIMIT + 2).count() > LIMIT {
-            return Err(invalid());
+            return Err(RfError::PairingMessage(
+                "Pairing registry has reached its operation limit.",
+            ));
         }
         self.save(&Entry {
             operation: operation.into(),

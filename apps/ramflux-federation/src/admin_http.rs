@@ -18,6 +18,11 @@ struct FederationAdminMeshObservabilityRequest {
 }
 
 #[derive(serde::Deserialize)]
+struct FederationAdminDirectoryRequest {
+    admin_token: String,
+}
+
+#[derive(serde::Deserialize)]
 struct HomeNodeMigrationForwardLocalRequest {
     #[serde(default)]
     admin_token: String,
@@ -214,8 +219,14 @@ fn admin_response(
         ("POST", "/s8/federation/mesh-observability") => {
             handle_admin_mesh_observability_request(&request, context, admin_token)?
         }
+        ("POST", "/admin/federation/directory") => {
+            handle_admin_directory_request(&request, admin_token)?
+        }
         ("POST", "/admin/federation/node-block") => {
             handle_admin_node_block(&request.body, context)?
+        }
+        ("POST", "/admin/federation/ingress-limits") => {
+            handle_admin_ingress_limits(&request.body, context)?
         }
         ("POST", "/admin/federation/peer") => {
             let request: FederationAdminPeerRequest = serde_json::from_slice(&request.body)
@@ -242,6 +253,16 @@ fn admin_response(
         _ => HttpResponse::text("404 Not Found", "not found"),
     };
     Ok(Some(response))
+}
+
+fn handle_admin_directory_request(
+    request: &ramflux_node_core::NodeHttpRequest,
+    admin_token: Option<&str>,
+) -> Result<HttpResponse, ramflux_node_core::NodeCoreError> {
+    let request: FederationAdminDirectoryRequest = serde_json::from_slice(&request.body)
+        .map_err(|source| ramflux_node_core::NodeCoreError::ItestJson(source.to_string()))?;
+    require_admin_token(admin_token, &request.admin_token)?;
+    HttpResponse::json(&crate::node_directory::admin_view())
 }
 
 fn handle_admin_mesh_observability_request(
@@ -405,6 +426,10 @@ pub(crate) fn handle_admin_peer(
         rotation: None,
     };
     let discovered = handle_s12_discovery_resolve(discovery_request, state, store)?;
+    crate::node_directory::sanction::operator_pin(
+        &discovered.node_id,
+        &discovered.node_public_key,
+    )?;
     let node_public_key_hash = ramflux_crypto::blake3_256_base64url(
         ramflux_protocol::domain::FEDERATION_HANDSHAKE,
         discovered.node_public_key.as_bytes(),
@@ -492,6 +517,55 @@ fn handle_admin_node_block(
     })?;
     tracing::info!(%peer_node_id, blocked, "federation admin node block stored");
     HttpResponse::json(&FederationAdminNodeBlockResponse { peer_node_id, blocked })
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FederationAdminIngressLimitsRequest {
+    admin_token: String,
+    /// Absent: read only. Present: replaces the stored record; an absent or `null` field is unlimited.
+    #[serde(default)]
+    limits: Option<ramflux_node_core::FederationIngressLimits>,
+}
+
+#[derive(serde::Serialize)]
+struct FederationAdminIngressLimitsResponse {
+    /// False while no operator record exists and the service defaults are in force.
+    stored: bool,
+    /// Limits in force; `null` is unlimited.
+    limits: ramflux_node_core::FederationIngressLimits,
+}
+
+fn handle_admin_ingress_limits(
+    body: &[u8],
+    context: &FederationAdminHttpContext,
+) -> Result<HttpResponse, ramflux_node_core::NodeCoreError> {
+    let request: FederationAdminIngressLimitsRequest = match serde_json::from_slice(body) {
+        Ok(request) => request,
+        Err(source) => {
+            tracing::info!(%source, "federation admin ingress limits request rejected");
+            return Ok(HttpResponse::text(
+                "400 Bad Request",
+                "ingress limits: expected admin_token and optional limits with non-negative integer or null fields",
+            ));
+        }
+    };
+    require_admin_token(context.admin_token.as_deref(), &request.admin_token)?;
+    if let Some(limits) = request.limits {
+        if let Err(field) = crate::ingress_policy::validate(&limits) {
+            return Ok(HttpResponse::text(
+                "400 Bad Request",
+                &format!(
+                    "ingress limits: {field} must be positive or null (unlimited); use node-block to refuse a node"
+                ),
+            ));
+        }
+        crate::ingress_policy::store_and_apply(context.store.as_ref(), limits)?;
+        tracing::info!(?limits, "federation admin ingress limits stored");
+    }
+    let stored = context.store.load_ingress_limits()?.is_some();
+    let limits = crate::ingress_policy::effective()?;
+    HttpResponse::json(&FederationAdminIngressLimitsResponse { stored, limits })
 }
 
 pub(crate) fn require_admin_token(

@@ -14,6 +14,22 @@ pub fn normalize(raw: &str) -> Option<String> {
     valid.then(|| value[..SHA_LEN].to_owned())
 }
 
+/// Characters of a full commit id.
+pub const FULL_LEN: usize = 40;
+
+/// The full commit of the same source [`resolve`] picks (a non-blank override, else git), only
+/// when it is exactly 40 lowercase hexadecimal characters; `None` for a short or missing value.
+pub fn full_commit(override_value: Option<&str>, git_head: Option<&str>) -> Option<String> {
+    let source = match override_value.filter(|v| !v.trim().is_empty()) {
+        Some(value) => value,
+        None => git_head?,
+    };
+    let value = source.trim();
+    let full =
+        value.len() == FULL_LEN && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    full.then(|| value.to_owned())
+}
+
 /// Picks the build commit. An explicit override must be valid (the error never carries the
 /// rejected text); git metadata that is not a commit id falls back; no source gives `unknown`.
 pub fn resolve(

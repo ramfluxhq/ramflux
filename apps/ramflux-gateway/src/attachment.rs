@@ -12,6 +12,7 @@ use ramflux_node_core::{
     AttachmentMeshReply, AttachmentMeshRequest, AttachmentReplyFrame, GatewayServerFrame,
     RequesterWire, WireBytes,
 };
+use ramflux_protocol::large_attachment::{AttachmentAudience, AttachmentRegistrationReceipt};
 use tokio::sync::Semaphore;
 
 use crate::{GatewayQuicContext, GatewaySendHandle, GatewaySessionRuntime};
@@ -73,8 +74,13 @@ fn oversize(call: &AttachmentCall) -> bool {
         AttachmentCall::Register { manifest, grant, upload_id } => {
             manifest.0.len() > 1_048_576 || grant.0.len() > 16_384 || upload_id.0.len() != 32
         }
-        AttachmentCall::Read { capability, object_id, manifest_hash, .. } => {
-            capability.0.len() > 8192 || object_id.0.len() != 32 || manifest_hash.0.len() != 32
+        AttachmentCall::Read { capability, object_id, manifest_hash, reader_proof, .. } => {
+            capability.0.len() > 8192
+                || object_id.0.len() != 32
+                || manifest_hash.0.len() != 32
+                || reader_proof.as_ref().is_some_and(|proof| {
+                    proof.proof.0.len() != 152 || proof.signature.0.len() != 64
+                })
         }
         AttachmentCall::Retire { retirement, signature } => {
             retirement.0.len() > 512 || signature.0.len() != 64
@@ -83,6 +89,9 @@ fn oversize(call: &AttachmentCall) -> bool {
             upload_id.0.len() != 32 || object_id.0.len() != 32 || manifest_hash.0.len() != 32
         }
         AttachmentCall::Authority | AttachmentCall::AccountStatus => false,
+        AttachmentCall::ReaderAuthority { capability } => {
+            capability.0.is_empty() || capability.0.len() > 8192
+        }
     }
 }
 
@@ -95,13 +104,22 @@ async fn serve(
     if id.is_empty() || id.len() > 128 || oversize(&request.call) {
         return refused(id, CODE_LAYOUT);
     }
-    let Some(requester) = requester_of(runtime, &context.node_id) else {
-        return refused(id, CODE_UNAVAILABLE);
-    };
-    let Ok(endpoint) = ramflux_node_core::environment::var(ENDPOINT_ENV) else {
-        return refused(id, CODE_UNAVAILABLE);
+    let requester = match mesh_requester(runtime, &context.node_id, &request.call) {
+        Ok(requester) => requester,
+        Err(code) => return refused(id, code),
     };
     let Ok(_permit) = permits().try_acquire() else {
+        return refused(id, CODE_UNAVAILABLE);
+    };
+    if requester.is_none() {
+        let Ok(source) = ramflux_node_core::attachment_reader_source(&request.call) else {
+            return refused(id, CODE_LAYOUT);
+        };
+        if source != context.node_id {
+            return foreign_reader(context, request).await;
+        }
+    }
+    let Ok(endpoint) = ramflux_node_core::environment::var(ENDPOINT_ENV) else {
         return refused(id, CODE_UNAVAILABLE);
     };
     let tls = context.peers.tls().clone();
@@ -130,6 +148,67 @@ async fn serve(
             tracing::warn!(%error, "attachment relay call aborted");
             refused(id, CODE_UNAVAILABLE)
         }
+    }
+}
+
+fn mesh_requester(
+    runtime: &GatewaySessionRuntime,
+    node: &str,
+    call: &AttachmentCall,
+) -> Result<Option<RequesterWire>, &'static str> {
+    if matches!(call, AttachmentCall::ReaderAuthority { .. }) {
+        ramflux_node_core::attachment_reader_source(call).map_err(|_| CODE_LAYOUT)?;
+        return Ok(None);
+    }
+    if let AttachmentCall::Read { capability, reader_proof, .. } = call {
+        let grant =
+            AttachmentRegistrationReceipt::signed_grant(&capability.0).map_err(|_| CODE_LAYOUT)?;
+        if matches!(grant.grant().audience, AttachmentAudience::OpaqueKey(_)) {
+            if reader_proof.is_none() {
+                return Err(CODE_LAYOUT);
+            }
+            // The source verifies the registered key/PoP. Do not forward this session's
+            // account, device or home identity with an opaque-key read.
+            return Ok(None);
+        }
+    }
+    requester_of(runtime, node).map(Some).ok_or(CODE_UNAVAILABLE)
+}
+
+async fn foreign_reader(
+    context: &GatewayQuicContext,
+    request: &AttachmentFrame,
+) -> AttachmentReplyFrame {
+    let router = context.router.clone();
+    let call = request.call.clone();
+    let forwarded = tokio::task::spawn_blocking(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let body = serde_json::to_vec(&ramflux_node_core::AttachmentReaderEnvelope {
+            budget_ms: 10_000,
+            call,
+        })?;
+        if body.len() > ramflux_node_core::ATTACHMENT_READER_REQUEST_MAX {
+            anyhow::bail!("reader request budget");
+        }
+        let tls = ramflux_transport::BoundedHttpTls::new(&router.tls, &router.server_name, None)?;
+        let bytes = ramflux_transport::bounded_http_post(ramflux_transport::BoundedHttpPost {
+            endpoint: &router.endpoint,
+            path: ramflux_node_core::ATTACHMENT_READER_HOME_PATH,
+            body: &body,
+            tls: Some(&tls),
+            deadline,
+            max_bytes: ramflux_node_core::ATTACHMENT_READER_REPLY_MAX,
+        })?;
+        Ok::<AttachmentMeshReply, anyhow::Error>(ramflux_protocol::parse_i_json(&bytes)?)
+    })
+    .await;
+    match forwarded {
+        Ok(Ok(reply)) => AttachmentReplyFrame {
+            request_id: request.request_id.clone(),
+            code: reply.code,
+            body: reply.body,
+        },
+        _ => refused(&request.request_id, CODE_UNAVAILABLE),
     }
 }
 

@@ -23,7 +23,7 @@ impl Default for AttachmentPolicy {
     fn default() -> Self {
         Self {
             quota_bytes: 20 * 1024 * 1024 * 1024,
-            max_plaintext_bytes: 4 * 1024 * 1024 * 1024,
+            max_plaintext_bytes: ramflux_protocol::large_attachment::MAX_FILE_BYTES,
             retention_seconds: 7 * 24 * 60 * 60,
             pending_lease_seconds: 3600,
             pending_max_seconds: 86_400,

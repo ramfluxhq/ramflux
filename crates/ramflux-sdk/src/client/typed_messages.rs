@@ -202,12 +202,6 @@ impl RamfluxClient {
                 SdkError::InboundRejected("generated message content missing".into())
             })?;
             let (_, mut content) = Self::decode_generated_inner(&bytes)?;
-            if let Some(message) = db.load_actor_state::<g::Message>(&format!(
-                "routed/group-projection/{}",
-                message.message_id
-            ))? {
-                content.value = Some(g::content::Value::Message(message));
-            }
             if let Some(g::content::Value::Edit(edit)) = content.value.as_ref() {
                 content.value = edit.replacement.clone().map(g::content::Value::Message);
             }
@@ -251,7 +245,6 @@ impl RamfluxClient {
                 }],
                 scope: fence.scope,
                 tombstone_id: fence.tombstone_id,
-                ..Default::default()
             }
         } else {
             let recorded =
@@ -280,7 +273,6 @@ impl RamfluxClient {
                     .ok_or_else(|| {
                         SdkError::InboundRejected("generated tombstone id invalid".into())
                     })?,
-                ..Default::default()
             }
         };
         g::identity::verify(&identity)

@@ -19,8 +19,10 @@ pub(crate) async fn pass(context: SessionContext, writer: Writer) -> Result<bool
     let material = if plan.envelope.is_some() {
         SendMaterial { manifest: None, bundle: None }
     } else {
-        let request =
-            std::mem::replace(&mut plan.request, SendMaterialRequest { root: None, prekey: None });
+        let request = std::mem::replace(
+            &mut plan.request,
+            SendMaterialRequest { root: None, prekey: None, dm: None },
+        );
         super::pair_material::fetch(&context, &config, request, CallClass::Bulk).await?
     };
     // The page is durably retained by this checkpoint before any byte leaves the device.

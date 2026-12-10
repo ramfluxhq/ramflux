@@ -16,9 +16,9 @@ impl ControlDriver for RecordingDriver {
         // The real path retains its retry and reports zero submitted controls when offline.
         Ok(usize::from(!self.offline))
     }
-    fn release(&mut self, _: &str, _: i64) -> impl Future<Output = Result<(), SdkError>> {
+    fn release(&mut self, _: &str, _: i64) -> Result<(), SdkError> {
         self.events.push("lease released");
-        std::future::ready(Ok(()))
+        Ok(())
     }
 }
 

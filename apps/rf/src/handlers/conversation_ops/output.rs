@@ -29,8 +29,16 @@ pub(crate) fn outcome(method: &str, response: &LocalBusFrame) -> Value {
     })
 }
 
-/// Why a `conversation.send` outcome is not a delivered send: a refusal frame, or a reply whose
-/// delivery state is not `submitted` (every target failed or only some were reached).
+/// Whether a send was accepted and its outcome is not known yet.
+#[must_use]
+pub(crate) fn submitting(value: &Value) -> bool {
+    value.get("ok").and_then(Value::as_bool) == Some(true)
+        && value.pointer("/body/delivery_state").and_then(Value::as_str) == Some("pending")
+        && value.pointer("/body/reason").and_then(Value::as_str) == Some("submitting")
+}
+
+/// A refused or failed send fails the process. A send durably queued for a device Add is
+/// accepted without claiming delivery; its existing pending JSON stays visible to the caller.
 #[must_use]
 pub(crate) fn send_failure(value: &Value) -> Option<String> {
     if value.get("ok").and_then(Value::as_bool) != Some(true) {
@@ -39,7 +47,9 @@ pub(crate) fn send_failure(value: &Value) -> Option<String> {
         return Some(format!("{code}: {message}"));
     }
     let state = value.pointer("/body/delivery_state").and_then(Value::as_str).unwrap_or("unknown");
-    if state == "submitted" {
+    let awaiting_add = state == "pending"
+        && value.pointer("/body/reason").and_then(Value::as_str) == Some("awaiting_device_add");
+    if state == "submitted" || awaiting_add {
         return None;
     }
     let failed = value
@@ -128,7 +138,7 @@ fn surface_action_refusal(body: &Value) -> Option<(String, String)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{local_refusal, outcome, presented};
+    use super::{local_refusal, outcome, presented, send_failure};
     use ramflux_sdk::{LocalBusErrorBody, LocalBusFrame, LocalBusFrameKind};
     use serde_json::{Value, json};
 
@@ -147,6 +157,22 @@ mod tests {
         assert_eq!(value["ok"], true, "test: a response frame is ok");
         assert_eq!(value["body"]["message_id"], "m1", "test: the bus body is copied");
         assert!(value.get("error").is_none(), "test: success JSON has no error object");
+        frame.body = json!({"delivery_state":"pending","reason":"awaiting_device_add",
+            "deliveries":[{"target":"paired","state":"pending","error_code":"NetworkingPending"}]});
+        let pending = outcome("conversation.send", &frame);
+        assert!(
+            send_failure(&pending).is_none(),
+            "a durably queued Add wait must be accepted by the CLI"
+        );
+        assert_eq!(
+            pending["body"]["delivery_state"], "pending",
+            "acceptance must not claim submission"
+        );
+        frame.body["delivery_state"] = json!("failed");
+        assert!(
+            send_failure(&outcome("conversation.send", &frame)).is_some(),
+            "a failed delivery must still fail the CLI even with an Add reason"
+        );
     }
 
     #[test]

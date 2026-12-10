@@ -10,11 +10,16 @@ use super::spool_tests::{
 use crate::bus::{actor::AccountCommand, mutation_intent::MutationIntent};
 use crate::prelude::*;
 use serde_json::json;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_OPERATION: AtomicU64 = AtomicU64::new(0);
 
 fn command(method: &str, body: serde_json::Value) -> AccountCommand {
     let (outbound, _) = mpsc::channel(1);
     let mut request = LocalBusFrame::request(method, Some(ACCOUNT.into()), "object", method, body);
-    request.operation_id = Some(format!("generic-{method}"));
+    // LIVE is process-wide even though each fixture owns a separate database.
+    let operation = NEXT_OPERATION.fetch_add(1, Ordering::Relaxed);
+    request.operation_id = Some(format!("conditional-{method}-{operation}"));
     AccountCommand {
         admission: None,
         private: None,
@@ -130,6 +135,9 @@ async fn offline_cases() -> Result<(), Box<dyn std::error::Error>> {
 #[tokio::test]
 async fn conditional_object_delete_keeps_local_tombstones_offline_and_gates_relay_before_reserve()
 -> Result<(), Box<dyn std::error::Error>> {
+    tokio::time::timeout(Duration::from_secs(30), Box::pin(offline_delete_cases())).await?
+}
+async fn offline_delete_cases() -> Result<(), Box<dyn std::error::Error>> {
     for relay in [false, true] {
         let root = temp_data_root("conditional-delete");
         let mut state = make_state(&root);

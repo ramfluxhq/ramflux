@@ -165,7 +165,9 @@ pub struct GatewaySubmitFrame {
     /// `answer`, `reject`, or `end` from an authenticated participant.
     pub call_terminal: Option<String>,
     /// Correlation authenticated by the complete call submission body.
-    pub call_context: Option<ramflux_protocol::CallSubmitContext>,
+    pub call_context: Option<Box<ramflux_protocol::CallSubmitContext>>,
+    /// Sender work for an unaccepted direct message. Absent on authorized traffic.
+    pub send_cost: Option<ramflux_protocol::send_cost::SendCost>,
 }
 
 impl From<ramflux_protocol::CallSubmitCarrier> for GatewaySubmitFrame {
@@ -178,7 +180,8 @@ impl From<ramflux_protocol::CallSubmitCarrier> for GatewaySubmitFrame {
             wake_id: value.wake_id,
             call_ref: value.call_ref,
             call_terminal: value.call_terminal,
-            call_context: value.call_context,
+            call_context: value.call_context.map(Box::new),
+            send_cost: value.send_cost,
         }
     }
 }
@@ -193,7 +196,8 @@ impl serde::Serialize for GatewaySubmitFrame {
                 wake_id: self.wake_id.as_deref(),
                 call_ref: self.call_ref.as_deref(),
                 call_terminal: self.call_terminal.as_deref(),
-                call_context: self.call_context.as_ref(),
+                call_context: self.call_context.as_deref(),
+                send_cost: self.send_cost.as_ref(),
             },
             serializer,
         )
@@ -279,8 +283,15 @@ pub enum GatewayClientFrame {
     PushRouteDeregister {
         request: Box<crate::PushRouteDeregistrationFrame>,
     },
+    PushRouteTest {
+        request: Box<crate::PushRouteTestFrame>,
+    },
     VoiceLease {
         request: Box<ramflux_protocol::VoiceLeaseFrame>,
+    },
+    /// Signed empty relay-credential request. The account is the live session, not this body.
+    TurnCredential {
+        request: Box<ramflux_protocol::TurnCredentialFrame>,
     },
     Attachment {
         request: Box<crate::AttachmentFrame>,
@@ -309,6 +320,46 @@ pub enum GatewayClientFrame {
     PrincipalManifestFetch {
         principal_id: String,
     },
+    /// Publish this device's MLS key packages (one-time and last-resort).
+    KeyPackagePublish {
+        request: crate::KeyPackagePublishRequest,
+    },
+    /// What this device has stored; the answer says whether to top up.
+    KeyPackageStatus {},
+    /// One key package per device of `anchor` (the own home; peers use the public endpoint).
+    KeyPackageFetch {
+        anchor: String,
+    },
+    /// One `dm_order` operation (`submit`, `since`, `status`) for a DM or self group. The orderer
+    /// is the home of the smaller anchor of a DM (the client knows it from the contact); absent or
+    /// this node means this node orders.
+    DmOrder {
+        request: crate::DmOrderOp,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        orderer_node: Option<String>,
+    },
+    /// First frame of a group `member` session (MLS-SPEC r1.2 2.1): spends one `open` token bound
+    /// to `rf-lg-open-v1 || group_id || nonce`. Anonymous: no account, device or `Open`/`Auth`.
+    GroupOpen {
+        /// Base64url of the 32-byte group id.
+        group_id: String,
+        /// Base64url of the 68-byte `open`-bucket token.
+        open_token: String,
+        /// Base64url of the 32-byte session nonce the token is bound to.
+        nonce: String,
+    },
+    /// First frame of a group `ident` session: one signed or invite-authorised op.
+    GroupIdent {
+        /// Base64url of the 32-byte group id (all zero for `create.prepare` and `create`).
+        group_id: String,
+    },
+    /// One op of a group session; `body` is base64url, at most 768 KiB decoded.
+    Group {
+        request_id: String,
+        op: String,
+        #[serde(default)]
+        body: String,
+    },
     RelayTokenV3Issue {
         request: Box<GatewayRelayTokenV3IssueRequest>,
     },
@@ -332,6 +383,15 @@ pub enum GatewayClientFrame {
     },
     /// Ask the gateway to re-admit the live native custody grant. A heartbeat does not.
     GrantRenew,
+    /// Node-local push policy of this device (CENTRAL K9): class and mute. Never sent centre-ward.
+    DevicePolicy {
+        device_class: crate::DeviceClass,
+        muted: bool,
+    },
+    /// "User active now" (K10). The SDK sends at most one per 60 s while active.
+    Activity {},
+    /// Notification state is empty on this device (K12 read fan-out). Clears the account's peers.
+    NotificationsCleared {},
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -354,8 +414,21 @@ pub enum GatewayServerFrame {
         request_id: String,
         removed: u64,
     },
+    /// Answer of `device.push_route.test`; `queued` is accepted into the wake queue, not delivered.
+    PushRouteTested {
+        request_id: String,
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_after_ms: Option<u64>,
+    },
     VoiceLease {
         response: Box<ramflux_protocol::VoiceLeaseResponse>,
+    },
+    /// TURN REST credentials, or a typed refusal. The credential fields stay off logs.
+    TurnCredentials {
+        response: Box<ramflux_protocol::TurnCredentialResponse>,
     },
     Attachment {
         response: Box<crate::AttachmentReplyFrame>,
@@ -381,6 +454,31 @@ pub enum GatewayServerFrame {
     IdentityRegistrationRejected {
         reason_code: ramflux_protocol::IdentityDirectoryReason,
     },
+    KeyPackagePublished {
+        response: crate::KeyPackagePublishOutcome,
+    },
+    KeyPackageStatus {
+        response: crate::KeyPackageStatusResponse,
+    },
+    KeyPackages {
+        response: crate::KeyPackageFetchResponse,
+    },
+    DmOrder {
+        reply: crate::DmOrderReply,
+    },
+    /// Answer to `GroupOpen` / `GroupIdent`: `ok`, or the refusal code (the session then closes).
+    GroupOpened {
+        status: String,
+    },
+    /// Answer to one `Group` op.
+    GroupReply {
+        request_id: String,
+        reply: crate::GroupHostReply,
+    },
+    /// A subscribed member session: the group's log grew to `log_seq`; read to fetch it.
+    GroupLogGrew {
+        log_seq: u64,
+    },
     PrekeyPublished {
         response: PrekeyResponse,
     },
@@ -405,6 +503,8 @@ pub enum GatewayServerFrame {
     Heartbeat {
         now: u64,
     },
+    /// Another device of this account read its notifications (K12 in-band clear).
+    NotificationsCleared {},
     Drain {
         session_id: String,
         reason: String,

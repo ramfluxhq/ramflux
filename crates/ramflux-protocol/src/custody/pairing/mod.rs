@@ -15,10 +15,12 @@ pub const MAX_TRANSCRIPT_BYTES: usize = 2 * MAX_ROLE_BYTES + 512;
 pub mod channel;
 pub mod context_v3;
 pub mod full_transfer;
+pub mod kem;
 pub mod local_dto;
 pub mod native;
 pub mod relay;
 mod sas_context;
+pub use kem::KemShare;
 pub use sas_context::{SasContext, require_context_version};
 
 pub const PROFILE: &str = "device_pairing_v2";
@@ -297,6 +299,8 @@ pub struct RoleContext {
     #[serde(deserialize_with = "required_nullable")]
     pub hpke_key: Option<String>,
     pub display_name: String,
+    /// Required hybrid ML-KEM-768 share, committed with the rest of this context.
+    pub kem: KemShare,
 }
 impl PairingWire for RoleContext {
     const LIMIT: usize = MAX_ROLE_BYTES;
@@ -324,6 +328,7 @@ impl PairingWire for RoleContext {
             b32(v, "hpke_key")?;
             require(v != &self.sas_key, "independent_hpke_key")?;
         }
+        self.kem.validate_for_role(&self.role)?;
         require(
             self.display_name.len() <= 128
                 && crate::text_safety::free_text_is_safe(&self.display_name),
@@ -409,6 +414,8 @@ pub struct ContextOffer {
     pub schema: String,
     pub version: u32,
     pub common: Common,
+    /// The initiator's ML-KEM-768 key in clear; it must equal the key in its revealed context.
+    pub kem_encapsulation_key: String,
 }
 impl PairingWire for ContextOffer {
     const LIMIT: usize = 16_384;
@@ -418,6 +425,7 @@ impl PairingWire for ContextOffer {
     fn validate(&self) -> Result<()> {
         header(&self.schema, self.version, "ContextOffer")?;
         self.common.validate()?;
+        kem::encapsulation_key(&self.kem_encapsulation_key, "kem_encapsulation_key")?;
         budget(self, Self::LIMIT)
     }
 }

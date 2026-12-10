@@ -132,8 +132,9 @@ impl<I: super::receiver_read::ReceiverInput> Verification<'_, I> {
                 .map(|cell| format!("\"{}\"", cell.name))
                 .collect::<Vec<_>>()
                 .join(",");
+            let filter = super::source_scalar::projection_filter(rule);
             let mut statement =
-                self.private.db.prepare(&format!("SELECT {columns} FROM \"{table}\""))?;
+                self.private.db.prepare(&format!("SELECT {columns} FROM \"{table}\"{filter}"))?;
             let mut rows = statement.query([])?;
             let mut count = 0_u64;
             while let Some(row) = rows.next()? {

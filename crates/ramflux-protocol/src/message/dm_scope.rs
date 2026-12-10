@@ -15,8 +15,6 @@ pub enum DmScopeError {
     EqualRoots,
     #[error("reserved DM conversation belongs to another root pair")]
     WrongPair,
-    #[error("group conversation cannot use the reserved dm: namespace")]
-    ReservedGroup,
 }
 
 fn anchor(value: &str) -> Result<(), DmScopeError> {
@@ -58,11 +56,23 @@ pub fn derive(first: &str, second: &str) -> Result<String, DmScopeError> {
     ))
 }
 
-/// Reserve the entire prefix at every group creation, import, link and repair boundary.
-/// # Errors
-/// Refuses even malformed ids beginning with the reserved prefix.
-pub fn validate_group(conversation: &str) -> Result<(), DmScopeError> {
-    if conversation.starts_with(PREFIX) { Err(DmScopeError::ReservedGroup) } else { Ok(()) }
+/// Kind byte of a one-to-one DM group in [`mls_group_id`].
+pub const MLS_KIND_DM: u8 = 1;
+/// Kind byte of an own-device (self) group in [`mls_group_id`].
+pub const MLS_KIND_SELF: u8 = 2;
+
+/// The id of a DM or self MLS group: `BLAKE3(MLS_GROUP_ID_V1 || u8 kind || scope_id || nonce)`.
+///
+/// The creator draws the 16 byte nonce; the orderer recomputes the id from the request and
+/// refuses a mismatch, so one id belongs to exactly one kind, scope and nonce.
+#[must_use]
+pub fn mls_group_id(kind: u8, scope_id: &[u8], nonce: &[u8; 16]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(crate::domain::MLS_GROUP_ID_V1.as_bytes());
+    hasher.update(&[kind]);
+    hasher.update(scope_id);
+    hasher.update(nonce);
+    *hasher.finalize().as_bytes()
 }
 
 /// Check every reserved direct id, including an existing one; callers also check bound roots/kind.
@@ -130,10 +140,6 @@ mod tests {
         ] {
             assert_eq!(derive(A, bad), Err(DmScopeError::Anchor), "{bad}");
         }
-        for group in ["dm:", "dm:malformed", ID] {
-            assert_eq!(validate_group(group), Err(DmScopeError::ReservedGroup));
-        }
-        validate_group("group:ordinary")?;
         validate_direct(ID, A, B)?;
         assert_eq!(validate_direct("dm:wrong", A, B), Err(DmScopeError::WrongPair));
         let third = crate::encode_base64url([1; 32]);

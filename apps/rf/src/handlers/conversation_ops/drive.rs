@@ -37,22 +37,66 @@ fn typing_preflight(command: &ConversationCommand) -> Option<Value> {
     typing::preflight(typing_command)
 }
 
+/// How long `send` waits for a queued send's final state: the daemon's command deadline.
+const SEND_DEADLINE: std::time::Duration = std::time::Duration::from_secs(25);
+/// Wait between two reads of a queued send's state.
+const SEND_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
 async fn send_text(bus: &mut LocalBusClient, send: ConversationSend) -> Result<(), RfError> {
-    let value = call(
+    let started = std::time::Instant::now();
+    let body = json!({"conversation_id": send.conversation, "text": send.text});
+    let mut value = call(
         bus,
         &send.account,
         "conversation.send",
-        Some(send.operation_id),
-        json!({"conversation_id": send.conversation, "text": send.text}),
+        Some(send.operation_id.clone()),
+        body.clone(),
     )
     .await?;
+    // A queued send answers `pending`/`submitting`. The same operation replays its recorded
+    // state without sending again, so read it until the send's final state or the deadline.
+    // A refused read (the daemon busy with its authority, say) keeps the last state.
+    while output::submitting(&value) && started.elapsed() < SEND_DEADLINE {
+        tokio::time::sleep(SEND_POLL).await;
+        let read = call(
+            bus,
+            &send.account,
+            "conversation.send",
+            Some(send.operation_id.clone()),
+            body.clone(),
+        )
+        .await?;
+        if read.get("ok").and_then(Value::as_bool) == Some(true) {
+            value = read;
+        }
+    }
+    if output::submitting(&value) {
+        // The daemon keeps sending after this deadline. The same operation id reads its outcome
+        // (a replay never sends again); a new one would send the message a second time.
+        return Err(still_submitting(value, &send.operation_id));
+    }
     print_json(&value)?;
-    // A send that reached no recipient is not a success: the JSON stays on stdout and the
-    // process fails, so a script cannot mistake a refused or undelivered send for a sent one.
+    // Accepted Add waits retain pending JSON; refused and failed deliveries fail the process.
     if let Some(reason) = output::send_failure(&value) {
         return Err(RfError::Message(reason));
     }
     Ok(())
+}
+
+/// Prints a send still submitting at the CLI deadline with its operation id, and the refusal
+/// that tells the caller to rerun with that id.
+fn still_submitting(mut value: Value, operation_id: &str) -> RfError {
+    if let Some(object) = value.as_object_mut() {
+        object.insert("operation_id".to_owned(), json!(operation_id));
+    }
+    if let Err(error) = print_json(&value) {
+        return error;
+    }
+    RfError::Message(format!(
+        "send still submitting after {}s and continues in the daemon; rerun with \
+         --operation-id {operation_id} to read its outcome (a new operation id sends it again)",
+        SEND_DEADLINE.as_secs()
+    ))
 }
 
 async fn edit_text(bus: &mut LocalBusClient, edit: ConversationEdit) -> Result<(), RfError> {

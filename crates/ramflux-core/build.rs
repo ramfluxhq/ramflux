@@ -6,6 +6,9 @@
 //! `RAMFLUX_GIT_SHA` in the build environment wins (it must be lowercase hex, at least 12
 //! characters, else the build fails), so a source copy without `.git` (QA sync, release
 //! tarball) can still carry the real commit. Without either the value is `unknown`.
+//!
+//! `RAMFLUX_GIT_COMMIT` carries the full 40-character commit of the same source, or is empty
+//! when that source is not a full commit (a 12-character override, no git metadata).
 
 mod build_sha;
 
@@ -24,6 +27,8 @@ fn main() {
         }
     };
     println!("cargo:rustc-env=RAMFLUX_GIT_SHA={sha}");
+    let full = build_sha::full_commit(override_value.as_deref(), head.as_deref());
+    println!("cargo:rustc-env=RAMFLUX_GIT_COMMIT={}", full.unwrap_or_default());
     if let Some(git_dir) = git(&["rev-parse", "--absolute-git-dir"]) {
         println!("cargo:rerun-if-changed={git_dir}/HEAD");
         if let Some(head_ref) = git(&["symbolic-ref", "-q", "HEAD"])

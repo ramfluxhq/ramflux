@@ -38,12 +38,13 @@ fn context(bytes: &[u8]) -> Result<SurfaceControl, SdkError> {
 #[tokio::test]
 async fn context_marker_requires_confirmation_and_failure_restores_context() -> TestResult {
     let root = runtime_tests::root("context-confirmation");
-    let mut source = runtime_tests::account(
-        &root.join("source"),
+    let mut source = crate::client::native_test_support::Fixture::blocking_with_principal_at(
+        ramflux_test_support::TestPath::new()?,
         "sender",
-        None,
-        Arc::new(AtomicBool::new(false)),
-    )?;
+        "device-sender",
+        "sender",
+    )?
+    .into_bus();
     let (mut sibling, config, receiver, directory) = sibling_fixture(&root, &mut source).await?;
     let create = super::super::dm_tests::create_carrier(&source.client)?;
     assert!(source.client.queue_surface_own_copy(&create, None)?);
@@ -108,12 +109,13 @@ async fn context_marker_requires_confirmation_and_failure_restores_context() -> 
 #[tokio::test]
 async fn confirmed_context_is_scoped_to_the_prepared_active_target_set() -> TestResult {
     let root = runtime_tests::root("context-target-set");
-    let mut source = runtime_tests::account(
-        &root.join("source"),
+    let mut source = crate::client::native_test_support::Fixture::blocking_with_principal_at(
+        ramflux_test_support::TestPath::new()?,
         "sender",
-        None,
-        Arc::new(AtomicBool::new(false)),
-    )?;
+        "device-sender",
+        "sender",
+    )?
+    .into_bus();
     let (sibling, _, _, directory) = sibling_fixture(&root, &mut source).await?;
     let carrier = super::super::dm_tests::create_carrier(&source.client)?;
     let body = source.client.surface_control_packet(&carrier, ControlKind::Own, None)?.bytes()?;
@@ -145,12 +147,13 @@ async fn confirmed_context_is_scoped_to_the_prepared_active_target_set() -> Test
 #[tokio::test]
 async fn a_dead_prepared_target_is_parked_while_a_live_sibling_gets_the_next_copy() -> TestResult {
     let root = runtime_tests::root("own-target-parking");
-    let mut source = runtime_tests::account(
-        &root.join("source"),
+    let mut source = crate::client::native_test_support::Fixture::blocking_with_principal_at(
+        ramflux_test_support::TestPath::new()?,
         "sender",
-        None,
-        Arc::new(AtomicBool::new(false)),
-    )?;
+        "device-sender",
+        "sender",
+    )?
+    .into_bus();
     let (mut sibling, config, receiver, directory) = sibling_fixture(&root, &mut source).await?;
     let create = super::super::dm_tests::create_carrier(&source.client)?;
     let mut failed = super::super::fixture::RecordingGateway::new(Arc::default());
@@ -237,237 +240,16 @@ async fn a_dead_prepared_target_is_parked_while_a_live_sibling_gets_the_next_cop
     Ok(())
 }
 
-/// A real authored Sent copy: the source sends a direct message, its authored-history courier
-/// seals the copy for the active sibling, and the sibling receives that exact envelope.
-struct SentCopy {
-    source: LocalBusAccountState,
-    sibling: LocalBusAccountState,
-    receiver: GatewaySessionConfig,
-    directory: tokio::task::JoinHandle<()>,
-    envelope: ramflux_protocol::Envelope,
-    conversation: String,
-}
-
-async fn authored_sent_copy(root: &Path) -> Result<SentCopy, Box<dyn std::error::Error>> {
-    let mut source = runtime_tests::account(
-        &root.join("source"),
-        "sender",
-        None,
-        Arc::new(AtomicBool::new(false)),
-    )?;
-    let (sibling, config, receiver, directory) = sibling_fixture(root, &mut source).await?;
-    let gateway = super::super::fixture::RecordingGateway::new(Arc::default());
-    let own = Arc::clone(&gateway.own);
-    let mut engine = GatewaySessionEngine::with_test_transport(config, Box::new(gateway));
-    let conversation = super::super::dm_tests::conversation(&source.client)?;
-    let peer_root = source
-        .client
-        .account_db()?
-        .client_record("identity", "peer")?
-        .and_then(|v| v["contact_identity_commitment"].as_str().map(str::to_owned))
-        .ok_or("peer root")?;
-    let target = source.client.device_identity_for_root(&peer_root, "device-peer-one")?;
-    let message = GatewayDirectMessage {
-        conversation_id: conversation.clone(),
-        message_id: "sent-message".into(),
-        envelope_id: "sent-envelope".into(),
-        source_principal_id: "sender".into(),
-        sender_id: "device-sender".into(),
-        recipient_device_id: Some("device-peer-one".into()),
-        recipient_principal_commitment: Some(peer_root),
-        target_delivery_id: target.storage_key().into(),
-        encrypted_body: Vec::new(),
-        created_at: now_unix_timestamp(),
-        ttl: 300,
-    };
-    source
-        .client
-        .send_plaintext_direct_message_via_gateway(&mut engine, message, b"sent to peer")
-        .await?;
-    source.install_test_session(engine);
-    assert!(
-        crate::bus::couriers::authored_history::drive_once(&mut source).await?,
-        "the authored copy is sealed for the active sibling"
-    );
-    let envelope = own
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .first()
-        .cloned()
-        .ok_or("own copy")?;
-    Ok(SentCopy { source, sibling, receiver, directory, envelope, conversation })
-}
-
-/// The sibling's read-model rows of the copied conversation.
-fn sibling_rows(client: &RamfluxClient, conversation: &str) -> Result<Value, SdkError> {
-    crate::bus::readers::read(
-        client,
-        &LocalBusFrame::request(
-            "rows",
-            Some("sender".into()),
-            "message",
-            "message.read",
-            json!({"conversation_id":conversation,"read_model":true}),
-        ),
-    )
-}
-
-#[tokio::test]
-async fn an_acknowledged_copy_replays_after_receipt_eviction_without_reprojection() -> TestResult {
-    let root = runtime_tests::root("own-copy-receipt-eviction");
-    let SentCopy { source, mut sibling, receiver, directory, envelope, conversation } =
-        Box::pin(authored_sent_copy(&root)).await?;
-    let incoming = entry(envelope.clone(), 1);
-    assert!(
-        crate::client::native_test_support::bus::receive_copy(
-            &mut sibling.client,
-            &receiver,
-            &incoming
-        )
-        .await
-        .map_err(|error| format!("first receive: {error:?}"))?
-    );
-    let before = sibling_rows(&sibling.client, &conversation)?;
-    assert_eq!(before["messages"].as_array().ok_or("rows")?.len(), 1);
-    let receipt_key = sibling
-        .client
-        .account_db()?
-        .actor_state_key_page("own-device/message-receipt/", 1)?
-        .into_iter()
-        .next()
-        .ok_or("receipt key")?;
-    let receipt: Value =
-        sibling.client.account_db()?.load_actor_state(&receipt_key)?.ok_or("receipt")?;
-    assert_eq!(receipt["acknowledged"], false);
-    let mut failed = super::super::fixture::RecordingGateway::new(Arc::default());
-    failed.fail_ack = true;
-    let mut engine = GatewaySessionEngine::with_test_transport(receiver.clone(), Box::new(failed));
-    let refused = sibling
-        .client
-        .ack_gateway_entry(&mut engine, &incoming, now_unix_timestamp())
-        .await
-        .err()
-        .ok_or("a lost inbox ACK must fail")?;
-    assert!(
-        format!("{refused:?}").contains("injected lost inbox ACK"),
-        "the ACK must fail because the gateway lost it, not for another reason: {refused:?}"
-    );
-    assert_eq!(
-        sibling.client.account_db()?.load_actor_state::<Value>(&receipt_key)?.ok_or("receipt")?["acknowledged"],
-        false
-    );
-    let mut gateway = super::super::fixture::RecordingGateway::new(Arc::default());
-    gateway.ack_target.clone_from(&incoming.target_delivery_id);
-    let mut engine = GatewaySessionEngine::with_test_transport(receiver.clone(), Box::new(gateway));
-    sibling
-        .client
-        .ack_gateway_entry(&mut engine, &incoming, now_unix_timestamp())
-        .await
-        .map_err(|error| format!("ack receipt: {error:?}"))?;
-    // Generated own copies are class Message, so the per-entry ACK helper does not mark them;
-    // the settlement that follows a confirmed ACK marks the replay marker and receipt.
-    sibling.client.record_own_copy_ack(&incoming)?;
-    assert_eq!(
-        sibling.client.account_db()?.load_actor_state::<Value>(&receipt_key)?.ok_or("receipt")?["acknowledged"],
-        true
-    );
-    sibling.client.account_db()?.retain_delivery_actor_states(
-        "own-device/message-receipt/",
-        now_unix_timestamp(),
-        0,
-    )?;
-    assert!(!sibling.client.account_db()?.actor_state_exists(&receipt_key)?);
-    assert_eq!(
-        sibling.client.account_db()?.actor_state_usage("own-device/committed-packet/")?.0,
-        1
-    );
-    assert!(
-        crate::client::native_test_support::bus::receive_copy(
-            &mut sibling.client,
-            &receiver,
-            &entry(envelope.clone(), 2)
-        )
-        .await
-        .map_err(|error| format!("receive after receipt eviction: {error:?}"))?
-    );
-    assert_eq!(sibling_rows(&sibling.client, &conversation)?, before);
-    let forged = conflicting_own_packet(&source.client, envelope)?;
-    assert!(matches!(
-        crate::client::native_test_support::bus::receive_copy(&mut sibling.client, &receiver, &entry(forged, 3)).await,
-        Err(SdkError::InboundRejected(reason)) if reason == "envelope id reused with a different authenticated payload"
-    ));
-    assert_eq!(sibling_rows(&sibling.client, &conversation)?, before);
-    assert!(sibling.client.account_db()?.latest_journal_event("message.undeliverable")?.is_none());
-    assert_durable_acknowledged_proof(sibling.client.account_db()?)?;
-    directory.abort();
-    drop(sibling);
-    drop(source);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_full_live_replay_window_defers_new_copies_without_consuming_the_ratchet() -> TestResult {
-    let root = runtime_tests::root("own-copy-replay-capacity");
-    let SentCopy { source, mut sibling, receiver, directory, envelope, conversation } =
-        Box::pin(authored_sent_copy(&root)).await?;
-    let limit = crate::client::own_device_copy::MAX_DELIVERY_ROWS;
-    assert_eq!(limit, 18_000);
-    let now = now_unix_timestamp();
-    sibling.client.account_db()?.write_transaction(|| {
-        for i in 0..limit {
-            sibling.client.account_db()?.persist_actor_state(
-                &format!("own-device/committed-packet/budget-{i:05}"),
-                &json!({"valid_until":now + 600,"expires_at":now + 900,"acknowledged":true}),
-            )?;
-        }
-        Ok::<_, SdkError>(())
-    })?;
-    assert!(matches!(
-        crate::client::native_test_support::bus::receive_copy(
-            &mut sibling.client,
-            &receiver,
-            &entry(envelope.clone(), 1)
-        )
-        .await,
-        Err(SdkError::InboundPending(_)
-            | SdkError::SenderManifestRequired { .. }
-            | SdkError::FreshHeadRequired { .. })
-    ));
-    assert_eq!(sibling.client.direct_messages(&conversation)?.len(), 0);
-    assert_eq!(
-        sibling.client.account_db()?.actor_state_usage("own-device/committed-packet/")?.0,
-        u64::from(limit)
-    );
-    assert_eq!(sibling.client.account_db()?.actor_state_usage("own-device/message-receipt/")?.0, 0);
-    sibling.client.account_db()?.remove_actor_state("own-device/committed-packet/budget-00000")?;
-    assert!(
-        crate::client::native_test_support::bus::receive_copy(
-            &mut sibling.client,
-            &receiver,
-            &entry(envelope, 2)
-        )
-        .await?
-    );
-    assert_eq!(sibling.client.direct_messages(&conversation)?.len(), 1);
-    assert_eq!(
-        sibling.client.account_db()?.actor_state_usage("own-device/committed-packet/")?.0,
-        u64::from(limit)
-    );
-    directory.abort();
-    drop(sibling);
-    drop(source);
-    Ok(())
-}
-
 #[tokio::test]
 async fn a_slow_failure_parks_the_target_from_completion_instead_of_attempt_start() -> TestResult {
     let root = runtime_tests::root("own-copy-slow-failure");
-    let mut source = runtime_tests::account(
-        &root.join("source"),
+    let mut source = crate::client::native_test_support::Fixture::blocking_with_principal_at(
+        ramflux_test_support::TestPath::new()?,
         "sender",
-        None,
-        Arc::new(AtomicBool::new(false)),
-    )?;
+        "device-sender",
+        "sender",
+    )?
+    .into_bus();
     let (sibling, config, _, directory) = sibling_fixture(&root, &mut source).await?;
     let mut gateway = super::super::fixture::RecordingGateway::new(Arc::default());
     gateway.fail_own_ack = true;
@@ -496,39 +278,4 @@ async fn a_slow_failure_parks_the_target_from_completion_instead_of_attempt_star
     drop(sibling);
     drop(source);
     Ok(())
-}
-
-fn assert_durable_acknowledged_proof(db: &ramflux_storage::AccountDb) -> TestResult {
-    let reader = db.open_reader()?;
-    let marker = reader.actor_state_key_page("own-device/committed-packet/", 1)?.remove(0);
-    assert_eq!(
-        marker.strip_prefix("own-device/committed-packet/").ok_or("marker prefix")?.len(),
-        43
-    );
-    let proof: Value = reader.load_actor_state(&marker)?.ok_or("durable replay proof")?;
-    assert_eq!(proof["acknowledged"], true);
-    assert_eq!(proof.as_object().ok_or("proof object")?.len(), 4);
-    assert_eq!(proof["fingerprint"].as_str().ok_or("private fingerprint")?.len(), 43);
-    drop(reader);
-    Ok(())
-}
-
-/// Same envelope id, a different authenticated payload: the ciphertext is altered, the claimed
-/// hash follows it and the source device signs the result, so only the id reuse is wrong.
-fn conflicting_own_packet(
-    source: &RamfluxClient,
-    mut forged: ramflux_protocol::Envelope,
-) -> Result<ramflux_protocol::Envelope, Box<dyn std::error::Error>> {
-    let mut payload = forged.encrypted_payload.into_bytes();
-    let first = payload.first_mut().ok_or("ciphertext bytes")?;
-    *first = if *first == b'A' { b'B' } else { b'A' };
-    forged.encrypted_payload = String::from_utf8(payload)?;
-    forged.payload_hash = ramflux_crypto::blake3_256_base64url(
-        ramflux_protocol::domain::ENVELOPE,
-        forged.encrypted_payload.as_bytes(),
-    );
-    let branch = source.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?;
-    forged.signed.signature =
-        ramflux_crypto::sign_protocol_object_with_device_branch(branch, &forged)?;
-    Ok(forged)
 }

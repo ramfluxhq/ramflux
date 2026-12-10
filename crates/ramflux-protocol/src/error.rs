@@ -7,22 +7,18 @@ pub enum ProtocolError {
     PayloadHashMismatch,
     #[error("origin evidence must omit encrypted_payload")]
     EvidenceContainsCiphertext,
-    #[error("sender transcript requires envelope v2 schema, domain and version")]
-    SenderTranscriptProfile,
+    #[error("sender transcript field {0} is missing or invalid")]
+    SenderTranscriptProfile(&'static str),
     #[error("transport protocol error: {0}")]
     TransportProtocol(String),
     #[error("invalid identity record: {0}")]
     InvalidIdentityRecord(&'static str),
     #[error("device name contains a control or format character")]
     DeviceNameControlCharacter,
+    #[error("invalid device label")]
+    InvalidDeviceLabel,
     #[error("device name yields a delivery id of {actual} bytes; the limit is {limit}")]
     DeviceDeliveryIdTooLong { actual: usize, limit: usize },
-    #[error("group state capacity: {0}")]
-    GroupStateLimit(#[from] crate::group_state::GroupStateLimit),
-    #[error("group ownership transfer requires synchronization")]
-    GroupTransferRequiresSync,
-    #[error("invalid group state: {0}")]
-    InvalidGroupState(&'static str),
     #[error("core error: {0}")]
     Core(#[from] ramflux_core::CoreError),
     #[error("canonical serialization failed: {0}")]

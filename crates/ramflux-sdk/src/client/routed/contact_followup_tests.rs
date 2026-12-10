@@ -396,17 +396,18 @@ async fn declining_a_crossed_request_preserves_the_pending_outbound_acceptance_b
     let mut outbound = frames(&directory)?
         .into_iter()
         .map(|frame| {
-            let opened = receiver.open_routed(&frame, "alice")?;
+            let opened = receiver.open_routed_for_apply(&frame, "alice")?;
             let control = receiver.verify_contact_control(&frame, &opened.routing, &opened.body)?;
             Ok::<_, SdkError>((control.body.kind == contact_requests::Decision::Request, frame))
         })
         .collect::<Result<Vec<_>, _>>()?;
     // Order the authenticated typed controls, without a plaintext routing discriminator.
     outbound.sort_by_key(|(request, _)| *request);
+    // Sorting is inspection, not preparation for multiple future commits. Each
+    // actual receive must prepare against the snapshot left by its predecessor.
+    receiver.pending_routed_opens.borrow_mut().clear();
     for (_, frame) in outbound {
-        deliver(&mut state, "alice", &frame)
-            .await
-            .map_err(|e| invalid(&format!("crossed request at alice: {e}")))?;
+        deliver(&mut state, "alice", &frame).await?;
     }
     flush(&mut state, "alice").await?;
     let responses = frames(&directory)?;

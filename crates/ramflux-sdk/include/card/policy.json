@@ -1,7 +1,7 @@
 {
   "app_id": "ramflux.native",
-  "exact_descriptor_sha256": "0b50eae6d66a57455d21b3854e2de6d58da90740bd4303db60d7f427b984792d",
+  "exact_descriptor_sha256": "08d7a320300221428e029c1b170faee9b5c38c13007e9065da44d04d11530391",
   "minimum_epoch": 1,
-  "minimum_version": 3,
+  "minimum_version": 4,
   "package_id": "ramflux.card.library"
 }

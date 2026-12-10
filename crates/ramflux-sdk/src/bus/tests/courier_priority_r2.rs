@@ -62,7 +62,6 @@ async fn due_receipt_is_sent_by_actor_priority_before_stalled_task_submit() -> C
                 author: Some(author),
                 device_sequence: 1,
                 hlc: 1000,
-                ..Default::default()
             };
             let received = ramflux_protocol::encode_base64url(&identity.id);
             f.source.client.account_db()?.persist_message_actor_state(
@@ -146,6 +145,7 @@ fn outgoing_call(account: &mut LocalBusAccountState, peer: &RamfluxClient) -> Ca
         conversation,
         account.client.call_local_endpoint()?,
         vec![peer.call_local_endpoint()?],
+        false,
         now_unix_timestamp(),
     )?;
     account.client.persist_call_row(&call.row)?;
@@ -285,7 +285,10 @@ async fn background_backfill_skipped_after_busy_sync_runs_on_next_idle_cycle() -
             let (_, stop, running) = start_runtime(f.source, &f.root.join("source"))?;
             entered(&mut observed).await?;
             wait_until(|| {
-                Ok(gateway.lock().map_err(|_| "gateway")?.manifest_requests.len() > before)
+                let requested =
+                    gateway.lock().map_err(|_| "gateway")?.manifest_requests.len() > before;
+                Ok(requested
+                    && reader.load_actor_state::<i64>("own-contact/last-refresh")?.is_some())
             })
             .await?;
             assert!(reader.load_actor_state::<i64>("own-contact/last-refresh")?.is_some());

@@ -104,7 +104,6 @@ pub struct ContextRecorded {
 
 /// Every turn answer in one strict shape. Which fields are present is checked by `turn_answer`.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireTurn {
     run_id: String,
     job_id: String,
@@ -121,7 +120,6 @@ struct WireTurn {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireContext {
     message_id: String,
     status: String,
@@ -425,15 +423,14 @@ mod tests {
     }
 
     #[test]
-    fn turn_body_decodes_strictly() {
+    fn turn_body_requires_known_fields_and_ignores_unknown_fields() {
         let ok: WireTurn =
             decode_ok(br#"{"run_id":"r-1","job_id":"j-1"}"#).expect("test: documented 202 body");
         assert_eq!((ok.run_id.as_str(), ok.job_id.as_str()), ("r-1", "j-1"));
         assert!(decode_ok::<WireTurn>(br#"{"run_id":"r-1"}"#).is_err(), "missing job_id");
-        assert!(
-            decode_ok::<WireTurn>(br#"{"run_id":"r-1","job_id":"j-1","x":1}"#).is_err(),
-            "unknown field"
-        );
+        let extended = decode_ok::<WireTurn>(br#"{"run_id":"r-1","job_id":"j-1","x":1}"#)
+            .expect("test: unknown turn fields ignored");
+        assert_eq!(extended.job_id, ok.job_id, "unknown fields preserve the admitted job");
     }
 
     fn turn(text: &str) -> WireTurn {

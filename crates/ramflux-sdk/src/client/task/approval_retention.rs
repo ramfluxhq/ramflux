@@ -37,6 +37,10 @@ pub(crate) struct Receipt {
     pub approval_id: String,
     pub grant_id: String,
     pub approved: bool,
+    pub decider_principal_id: String,
+    pub decider_device_id: String,
+    pub arguments_hash: String,
+    pub decided_at: i64,
     pub fingerprint: String,
     pub expires_at: i64,
     pub updated_at: i64,
@@ -46,7 +50,7 @@ pub(crate) struct Receipt {
 }
 impl Receipt {
     pub(crate) fn row(&self, id: &str) -> Value {
-        json!({"approval_id":format!("task_approval_{id}"),"decision_id":self.approval_id,"grant_id":self.grant_id,"task_binding":self.binding,"status":if self.approved {"approved"}else{"denied"},"delivery_state":self.delivery_state,"reason_code":self.reason_code,"expires_at":self.expires_at})
+        json!({"approval_id":format!("task_approval_{id}"),"decision_id":self.approval_id,"grant_id":self.grant_id,"task_binding":self.binding,"status":if self.approved {"approved"}else{"denied"},"delivery_state":self.delivery_state,"reason_code":self.reason_code,"expires_at":self.expires_at,"arguments_hash":self.arguments_hash,"decided_at":self.decided_at,"decider":{"principal_id":self.decider_principal_id,"device_id":self.decider_device_id}})
     }
 }
 impl RamfluxClient {
@@ -132,7 +136,7 @@ impl RamfluxClient {
             "ramflux.task.approval.decision.v1",
             &ramflux_protocol::canonical_json_bytes(&packet.payload)?,
         );
-        let old = self.task_approval_receipt(&id)?;
+        let old = db.load_actor_state::<Receipt>(&key("approval_receipt", &id))?;
         if old.as_ref().is_some_and(|r| r.fingerprint != fingerprint) {
             return Err(crate::task_refusal::refused(
                 TaskRefusalCode::DecisionConsumed,
@@ -148,6 +152,19 @@ impl RamfluxClient {
             approval_id: packet.request().approval.approval_id.clone(),
             grant_id: packet.request().grant_body.grant_id.clone(),
             approved,
+            decider_principal_id: old
+                .as_ref()
+                .map_or_else(|| packet.principal.clone(), |row| row.decider_principal_id.clone()),
+            decider_device_id: old
+                .as_ref()
+                .map_or_else(|| packet.device.clone(), |row| row.decider_device_id.clone()),
+            arguments_hash: packet
+                .request()
+                .grant_body
+                .arguments_hash
+                .clone()
+                .ok_or_else(|| invalid("approval argument commitment missing"))?,
+            decided_at: old.as_ref().map_or(now.saturating_mul(1000), |row| row.decided_at),
             fingerprint,
             expires_at: old
                 .as_ref()
@@ -200,6 +217,9 @@ impl RamfluxClient {
             .filter(|(_, r)| r.expires_at > now)
             .map(|(_, r)| r.row(&r.request_id))
             .collect())
+    }
+    pub(crate) fn task_approval_decision_receipts(&self) -> Result<Vec<Receipt>, SdkError> {
+        Ok(self.approval_receipt_rows()?.into_iter().map(|(_, row)| row).collect())
     }
     fn approval_receipt_rows(&self) -> Result<Vec<(String, Receipt)>, SdkError> {
         let prefix = "task/approval_receipt/";

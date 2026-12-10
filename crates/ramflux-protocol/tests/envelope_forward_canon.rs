@@ -51,7 +51,7 @@ fn hop_marker_is_excluded_but_every_sender_canon_field_is_bound() -> TestResult 
         assert!(
             matches!(
                 envelope_sender_signed_bytes(&changed),
-                Err(ramflux_protocol::ProtocolError::SenderTranscriptProfile)
+                Err(ramflux_protocol::ProtocolError::SenderTranscriptProfile(rejected)) if field.trim_start_matches('/') == rejected
             ),
             "profile field {field} must be refused with SenderTranscriptProfile"
         );

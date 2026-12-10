@@ -7,6 +7,7 @@ mod components;
 #[cfg(any(test, feature = "compiler"))]
 mod engine_compiler;
 mod error;
+mod evaluation_clock;
 #[cfg(all(feature = "c-abi", not(target_arch = "wasm32")))]
 mod ffi;
 mod host_view;
@@ -32,6 +33,6 @@ pub use package::{
 pub use presentation::{Direction, Presentation};
 pub use runtime::CardRuntime;
 pub use session::{CardSession, EventResult, EventToken, HostEvent, HostEventKind};
-pub use slots::{HostSlot, HostSlotReply, ImageResult, SlotOutcome, SlotRequest};
+pub use slots::{HostSlot, HostSlotReply, SlotOutcome, SlotRequest};
 pub use spec::CardSpec;
 pub use tree::{Mutation, MutationBatch, Node, Tree};

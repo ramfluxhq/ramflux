@@ -38,7 +38,6 @@ impl OwnerId {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireOwner {
     owner_id: String,
 }

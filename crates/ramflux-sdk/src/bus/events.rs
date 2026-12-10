@@ -95,12 +95,14 @@ fn lagged(subscriber: &LocalBusSubscriber, event: &LocalBusFrame) {
         "dropped_frame_id": event.frame_id,
         "dropped_topic": event.method,
     });
-    let _ = subscriber.outbound.try_send(frame);
+    subscriber.outbound.signal_lag(frame);
 }
 
 enum PageEnd {
     Drained,
-    Page(i64, Option<oneshot::Receiver<()>>),
+    /// One page journaled; true when it was the last page the caller asked for, which then
+    /// also ran the decision acknowledgement and the retention pass in its transaction.
+    Page(bool, Option<oneshot::Receiver<()>>),
     Paused(Option<oneshot::Receiver<()>>),
 }
 
@@ -112,18 +114,14 @@ pub(super) async fn publish(
     sender: &mpsc::Sender<EventBatch>,
 ) -> Result<(), SdkError> {
     client.expire_surface_pending()?;
-    let db = client.account_db()?;
     loop {
-        match publish_one_page(client, account_id, request, networking_expiry, sender, 256)? {
+        match publish_one_page(client, account_id, request, networking_expiry, sender, None)? {
             PageEnd::Drained => return Ok(()),
             PageEnd::Paused(accepted) => {
                 confirm_handoff(accepted).await?;
                 return Err(SdkError::WriterPause);
             }
-            PageEnd::Page(sequence, accepted) => {
-                confirm_handoff(accepted).await?;
-                finish_published_page(db, request, sequence)?;
-            }
+            PageEnd::Page(_, accepted) => confirm_handoff(accepted).await?,
         }
     }
 }
@@ -137,12 +135,11 @@ pub(super) fn publish_queued(
     sender: &mpsc::Sender<EventBatch>,
 ) -> Result<(), SdkError> {
     client.expire_surface_pending()?;
-    let db = client.account_db()?;
     loop {
-        match publish_one_page(client, account_id, request, networking_expiry, sender, 256)? {
+        match publish_one_page(client, account_id, request, networking_expiry, sender, None)? {
             PageEnd::Drained => return Ok(()),
             PageEnd::Paused(_) => return Err(SdkError::WriterPause),
-            PageEnd::Page(sequence, _) => finish_published_page(db, request, sequence)?,
+            PageEnd::Page(..) => {}
         }
     }
 }
@@ -154,19 +151,33 @@ async fn confirm_handoff(accepted: Option<oneshot::Receiver<()>>) -> Result<(), 
     Ok(())
 }
 
-/// Journals at most one outbox entry; the actor polls its mailbox before the next entry.
-pub(super) fn publish_slice(
+/// Journals the pending outbox entries up to `through` (at most one page) in one transaction;
+/// the actor polls its mailbox before the next page. Returns true when no entry up to
+/// `through` is left: the last page ran the decision acknowledgement and the retention pass in
+/// its own transaction.
+pub(super) fn publish_through(
     client: &RamfluxClient,
     account_id: &str,
     request: &LocalBusFrame,
     networking_expiry: Option<(i64, &LocalBusFrame)>,
     sender: &mpsc::Sender<EventBatch>,
-) -> Result<(), SdkError> {
-    match publish_one_page(client, account_id, request, networking_expiry, sender, 1)? {
+    through: i64,
+) -> Result<bool, SdkError> {
+    match publish_one_page(client, account_id, request, networking_expiry, sender, Some(through))? {
         PageEnd::Paused(_) => Err(SdkError::WriterPause),
-        PageEnd::Drained | PageEnd::Page(_, _) => Ok(()),
+        PageEnd::Drained => {
+            let db = client.account_db()?;
+            acknowledge_decision(db, request)?;
+            super::journal::retention(db)?;
+            Ok(true)
+        }
+        PageEnd::Page(last, _) => Ok(last),
     }
 }
+
+/// Outbox entries journaled in one writer transaction. A page is one commit, so its length
+/// bounds how long a queued command can wait behind it.
+const JOURNAL_PAGE: u32 = 64;
 
 fn publish_one_page(
     client: &RamfluxClient,
@@ -174,17 +185,26 @@ fn publish_one_page(
     request: &LocalBusFrame,
     networking_expiry: Option<(i64, &LocalBusFrame)>,
     sender: &mpsc::Sender<EventBatch>,
-    limit: u32,
+    through: Option<i64>,
 ) -> Result<PageEnd, SdkError> {
     let db = client.account_db()?;
-    let entries = db.pending_outbox(limit)?;
+    let mut entries = db.pending_outbox(JOURNAL_PAGE)?;
+    let fetched = entries.len();
+    if let Some(through) = through {
+        entries.retain(|entry| entry.sequence <= through);
+    }
     let Some(last) = entries.last() else {
         return Ok(PageEnd::Drained);
     };
-    let last_sequence = last.sequence;
+    // A drain finishes every page; a command's prefix finishes with the page that reaches it.
+    let last_page = through.is_none_or(|through| {
+        last.sequence >= through
+            || entries.len() < fetched
+            || fetched < usize::try_from(JOURNAL_PAGE).unwrap_or(usize::MAX)
+    });
     let page_started = tokio::time::Instant::now();
-    let (events, paused) =
-        journal_entries(client, db, account_id, request, networking_expiry, &entries)?;
+    let page = OutboxPage { request, networking_expiry, entries: &entries, finish: last_page };
+    let (events, paused) = journal_entries(client, db, account_id, &page)?;
     let durable_ms = elapsed_ms(page_started);
     let (deferred, accepted) = if events.is_empty() {
         (false, None)
@@ -197,6 +217,7 @@ fn publish_one_page(
     tracing::debug!(
         phase = "outbox_publish",
         method = %request.method,
+        entries = entries.len(),
         durable_ms,
         handoff_ms = elapsed_ms(page_started).saturating_sub(durable_ms),
         deferred,
@@ -206,26 +227,50 @@ fn publish_one_page(
     if paused {
         return Ok(PageEnd::Paused(accepted));
     }
-    Ok(PageEnd::Page(last_sequence, accepted))
+    Ok(PageEnd::Page(last_page, accepted))
 }
 
+/// One outbox page and what its transaction also runs.
+struct OutboxPage<'a> {
+    request: &'a LocalBusFrame,
+    networking_expiry: Option<(i64, &'a LocalBusFrame)>,
+    entries: &'a [ramflux_storage::AccountOutboxEntry],
+    /// The page ends its caller's publication: the decision acknowledgement and the retention
+    /// pass run in the same transaction instead of committing on their own.
+    finish: bool,
+}
+
+/// Journals `entries` in one writer transaction. A pause before it begins journals nothing.
 fn journal_entries(
     client: &RamfluxClient,
     db: &ramflux_storage::AccountDb,
     account_id: &str,
-    request: &LocalBusFrame,
-    networking_expiry: Option<(i64, &LocalBusFrame)>,
-    entries: &[ramflux_storage::AccountOutboxEntry],
+    page: &OutboxPage<'_>,
 ) -> Result<(Vec<LocalBusFrame>, bool), SdkError> {
-    let mut events = Vec::with_capacity(entries.len());
-    for entry in entries {
-        match journal_entry(client, db, account_id, request, networking_expiry, entry) {
-            Ok(frame) => events.push(frame),
-            Err(SdkError::WriterPause) => return Ok((events, true)),
-            Err(error) => return Err(error),
+    let _pause = outbox_yield_enabled().then(ramflux_storage::writer_budget::PauseScope::enter);
+    let journaled = db.write_transaction(|| {
+        let mut events = Vec::with_capacity(page.entries.len());
+        for entry in page.entries {
+            events.push(journal_entry(
+                client,
+                db,
+                account_id,
+                page.request,
+                page.networking_expiry,
+                entry,
+            )?);
         }
+        if page.finish {
+            acknowledge_decision(db, page.request)?;
+            super::journal::retention(db)?;
+        }
+        Ok::<_, SdkError>(events)
+    });
+    match journaled {
+        Ok(events) => Ok((events, false)),
+        Err(SdkError::WriterPause) => Ok((Vec::new(), true)),
+        Err(error) => Err(error),
     }
-    Ok((events, false))
 }
 
 fn journal_entry(
@@ -236,14 +281,31 @@ fn journal_entry(
     networking_expiry: Option<(i64, &LocalBusFrame)>,
     entry: &ramflux_storage::AccountOutboxEntry,
 ) -> Result<LocalBusFrame, SdkError> {
-    let _pause = outbox_yield_enabled().then(ramflux_storage::writer_budget::PauseScope::enter);
     if entry.table_name == "direct_message_projection"
         && let (Some(conversation), Some(message)) =
             (entry.keys["conversation_id"].as_str(), entry.keys["message_id"].as_str())
     {
         client.project_deferred_surface(conversation, message)?;
     }
-    let projected = super::journal::project(client, entry)?;
+    let mut projected = super::journal::project(client, entry)?;
+    let mut live_mls: Option<(String, serde_json::Value)> = None;
+    if entry.table_name == "runtime_actor_state"
+        && let Some(kind) = entry.keys.get("state_kind").and_then(serde_json::Value::as_str)
+        && let Some((topic, _)) = super::dispatch::conversation_security::event_kind(kind)
+        && let Some(body) = super::dispatch::conversation_security::load_event(client, kind)?
+    {
+        projected.push((topic.to_owned(), body.clone(), None));
+        live_mls = Some((topic.to_owned(), body));
+    }
+    if entry.table_name == "runtime_actor_state"
+        && let Some(key) = entry.keys.get("state_kind").and_then(serde_json::Value::as_str)
+        && key.starts_with("mls-group-event/")
+        && let Some(event) = crate::mls::group::load_event(client, key)?
+    {
+        let body = event;
+        projected.push(("group.event".to_owned(), body.clone(), None));
+        live_mls = Some(("group.event".to_owned(), body));
+    }
     db.journal_outbox(entry.sequence, &projected, now_unix_timestamp())?;
     // Expiry retries keep runtime correlation without changing command acknowledgements.
     let attribution = if let Some((_, expiry)) =
@@ -253,6 +315,13 @@ fn journal_entry(
     } else {
         request
     };
+    if let Some((topic, body)) = &live_mls
+        && topic == "group.event"
+        && let Some(stored) = db.latest_journal_event(topic)?
+        && &stored.body == body
+    {
+        return Ok(super::journal::frame(attribution, account_id, stored));
+    }
     let mut frame = local_bus_event(
         attribution,
         account_id,
@@ -261,18 +330,55 @@ fn journal_entry(
         serde_json::to_value(entry)?,
     );
     frame.frame_id = format!("outbox_{}", entry.sequence);
+    if let Some((topic, body)) = live_mls {
+        frame.method = topic;
+        frame.body = body;
+    }
     Ok(frame)
 }
 
-fn finish_published_page(
-    db: &ramflux_storage::AccountDb,
+/// Journals one page of pending outbox entries inside the caller's writer transaction and runs
+/// the decision acknowledgement in it, so the caller's reply waits for that one commit; the
+/// caller runs the retention pass in the same transaction. Returns the page's events; the caller hands them to the subscription router
+/// with [`hand_off_committed`] once its transaction committed. Entries past the page stay
+/// pending for the reply's ordinary publication.
+///
+/// # Errors
+/// Storage errors; the caller's transaction then rolls back.
+pub(super) fn journal_page_in_transaction(
+    client: &RamfluxClient,
+    account_id: &str,
     request: &LocalBusFrame,
-    last_sequence: i64,
-) -> Result<(), SdkError> {
-    db.mark_outbox_published(last_sequence)?;
+) -> Result<Vec<LocalBusFrame>, SdkError> {
+    let db = client.account_db()?;
+    // A command runs after every networking-expiry entry was journaled (the runtime defers it
+    // until then), so these entries take the command's attribution.
+    let entries = db.pending_outbox(JOURNAL_PAGE)?;
+    let mut events = Vec::with_capacity(entries.len());
+    for entry in &entries {
+        events.push(journal_entry(client, db, account_id, request, None, entry)?);
+    }
     acknowledge_decision(db, request)?;
-    super::journal::retention(db)?;
-    Ok(())
+    Ok(events)
+}
+
+/// Queues the events of a committed journal page for the subscription router without waiting
+/// for it.
+///
+/// # Errors
+/// An app-lock fence that refuses the account, or a stopped router.
+pub(super) fn hand_off_committed(
+    client: &RamfluxClient,
+    account_id: &str,
+    sender: &mpsc::Sender<EventBatch>,
+    events: Vec<LocalBusFrame>,
+) -> Result<(), SdkError> {
+    if events.is_empty() {
+        return Ok(());
+    }
+    let fences = super::app_lock_fence::Fences::for_root(client.account_index()?.root())?;
+    let access = fences.token(Some(account_id))?;
+    handoff(sender, events, access).map(|_| ())
 }
 
 pub(super) fn acknowledge_decision(
@@ -330,6 +436,17 @@ fn handoff(
 
 fn elapsed_ms(started: tokio::time::Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Inserts `at` on a nested group event. The engine payload is not flattened.
+pub(crate) fn stamp_group_event(event: &impl serde::Serialize, at_ms: u64) -> serde_json::Value {
+    let Ok(mut body) = serde_json::to_value(event) else {
+        return serde_json::json!({ "at": at_ms });
+    };
+    if let Some(map) = body.as_object_mut() {
+        map.insert("at".to_owned(), serde_json::Value::from(at_ms));
+    }
+    body
 }
 
 #[cfg(test)]

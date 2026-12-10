@@ -80,13 +80,14 @@ pub(crate) struct LocalBusAccountState {
     pub(crate) native_setup: Option<LocalBusConfig>,
     pub(crate) activation_pending: bool,
     pub(crate) head_refresh: super::couriers::head_refresh::RefreshState,
+    pub(crate) branch_lease: super::account_runtime::branch_lease::State,
     pub(crate) layer_publish: super::couriers::layer_publish::LayerPublishState,
     pub(crate) client: RamfluxClient,
     pub(crate) engine: Option<GatewaySessionEngine>,
     pub(crate) connection: Option<ConnectionHandle>,
-    pub(crate) connection_work: Option<mpsc::Sender<super::connection_manager::AccountWork>>,
+    pub(crate) connection_work: Option<crate::bus::connection_manager::WorkSender>,
     /// Demanded head-refresh Apply. `None` until the account writer installs it.
-    pub(crate) head_completion: Option<mpsc::Sender<super::connection_manager::AccountWork>>,
+    pub(crate) head_completion: Option<crate::bus::connection_manager::WorkSender>,
     pub(crate) transfer_slots: Option<super::transfer_slots::TransferSlots>,
     #[cfg(test)]
     pub(crate) test_connector:
@@ -94,7 +95,7 @@ pub(crate) struct LocalBusAccountState {
     #[cfg(test)]
     pub(crate) test_pre_send_hold: Option<ramflux_storage::PreSendObjectHold>,
     #[cfg(test)]
-    pub(crate) test_task_deliveries_applied: Option<std::sync::Arc<tokio::sync::Semaphore>>,
+    pub(crate) test_task_deliveries_applied: Option<tokio::sync::mpsc::Sender<String>>,
     /// Per-account relay QUIC connection pool (T24-A2), shared via `Arc`. Lazily built on first
     /// relay transfer and then owned by the account for its whole lifetime; each relay request
     /// takes only an `Arc::clone` (never moving the instance out), so a cancelled or failing
@@ -108,6 +109,8 @@ pub(crate) struct LocalBusAccountState {
     /// (unlock, pairing, role refresh) and regains them only when a session is installed. Anything
     /// that seals or signs an envelope outside a live session uses [`Self::sealing_config`].
     pub(crate) gateway_config: GatewaySessionConfig,
+    /// Last `device.activity.report` send (ms); the SDK sends at most one per 60 s.
+    pub(crate) last_activity_ms: Option<u64>,
     pub(crate) principal_commitment: String,
     pub(crate) target_delivery_id: String,
     pub(crate) pending_deliveries: Vec<GatewayInboxEntry>,
@@ -125,6 +128,8 @@ pub(crate) struct LocalBusAccountState {
     pub(crate) task_approval_cursor: usize,
     pub(crate) task_ack_cursor: usize,
     pub(crate) task_forward_cursor: usize,
+    /// In-band `notifications_cleared` frames not yet published as `device.notifications.cleared`.
+    pub(crate) notifications_cleared_pending: u32,
     #[cfg(test)]
     pub(crate) task_forward_first: bool,
     pub(crate) task_courier_wake: Option<mpsc::Sender<()>>,
@@ -139,6 +144,11 @@ pub(crate) struct LocalBusAccountState {
     pub(crate) receive_active_cache: Option<(u64, String, bool)>,
     /// Prepared-send upload parked off the actor (`attachment_sends`).
     pub(crate) attachment_send: super::account_runtime::attachment_sends::Slot,
+    /// Sealed conversation sends staged for the account runtime to submit.
+    pub(crate) send_flight: super::dispatch::conversation_flight::Slot,
+    /// MLS runtime of this account, opened on first use by the debug.mls surface (MLS-0c, debug builds only).
+    #[cfg(feature = "itest-mls-debug")]
+    pub(crate) mls: Option<crate::mls::MlsRuntime>,
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -169,6 +179,7 @@ impl LocalBusAccountState {
             native_setup: None,
             activation_pending: false,
             head_refresh: super::couriers::head_refresh::RefreshState::default(),
+            branch_lease: super::account_runtime::branch_lease::State::default(),
             layer_publish: super::couriers::layer_publish::LayerPublishState::default(),
             client,
             engine: Some(engine),
@@ -183,6 +194,7 @@ impl LocalBusAccountState {
             #[cfg(test)]
             test_task_deliveries_applied: None,
             relay_quic_pool: None,
+            last_activity_ms: None,
             gateway_config,
             principal_commitment,
             target_delivery_id,
@@ -201,6 +213,7 @@ impl LocalBusAccountState {
             task_approval_cursor: 0,
             task_ack_cursor: 0,
             task_forward_cursor: 0,
+            notifications_cleared_pending: 0,
             #[cfg(test)]
             task_forward_first: false,
             task_courier_wake: None,
@@ -210,6 +223,9 @@ impl LocalBusAccountState {
             object_get_spools: BTreeMap::new(),
             receive_active_cache: None,
             attachment_send: super::account_runtime::attachment_sends::Slot::default(),
+            send_flight: super::dispatch::conversation_flight::Slot::default(),
+            #[cfg(feature = "itest-mls-debug")]
+            mls: None,
         }
     }
 
@@ -232,6 +248,7 @@ impl LocalBusAccountState {
             native_setup: None,
             activation_pending: false,
             head_refresh: super::couriers::head_refresh::RefreshState::default(),
+            branch_lease: super::account_runtime::branch_lease::State::default(),
             layer_publish: super::couriers::layer_publish::LayerPublishState::default(),
             client,
             engine: None,
@@ -246,6 +263,7 @@ impl LocalBusAccountState {
             #[cfg(test)]
             test_task_deliveries_applied: None,
             relay_quic_pool: None,
+            last_activity_ms: None,
             gateway_config,
             principal_commitment,
             target_delivery_id,
@@ -264,6 +282,7 @@ impl LocalBusAccountState {
             task_approval_cursor: 0,
             task_ack_cursor: 0,
             task_forward_cursor: 0,
+            notifications_cleared_pending: 0,
             #[cfg(test)]
             task_forward_first: false,
             task_courier_wake: None,
@@ -273,6 +292,9 @@ impl LocalBusAccountState {
             object_get_spools: BTreeMap::new(),
             receive_active_cache: None,
             attachment_send: super::account_runtime::attachment_sends::Slot::default(),
+            send_flight: super::dispatch::conversation_flight::Slot::default(),
+            #[cfg(feature = "itest-mls-debug")]
+            mls: None,
         }
     }
 
@@ -498,7 +520,15 @@ impl LocalBusAccountState {
 
     pub(crate) fn finish_restored_resume_checkpoint(&self, restored: bool) -> Result<(), SdkError> {
         if restored {
-            self.client.set_projection_checkpoint(Self::GATEWAY_RESUME_CHECKPOINT, "")?;
+            self.checkpoint_if_changed(Self::GATEWAY_RESUME_CHECKPOINT, "")?;
+        }
+        Ok(())
+    }
+
+    /// Repeated session housekeeping must not enqueue an unchanged checkpoint in the outbox.
+    fn checkpoint_if_changed(&self, name: &str, value: &str) -> Result<(), SdkError> {
+        if self.client.projection_checkpoint(name)?.as_deref() != Some(value) {
+            self.client.set_projection_checkpoint(name, value)?;
         }
         Ok(())
     }
@@ -544,6 +574,8 @@ impl LocalBusAccountState {
         self.gateway_config.resume_token = config.resume_token;
         self.gateway_config.last_seen_inbox_seq =
             self.gateway_config.last_seen_inbox_seq.max(config.last_seen_inbox_seq);
+        // The key set store is shared with the session; only a pending failed save is retried.
+        self.gateway_config.push.retry_save();
     }
 
     pub(crate) fn retire_session(&mut self, client: &SessionClient) -> Result<(), SdkError> {
@@ -581,7 +613,7 @@ impl LocalBusAccountState {
             resume_token: config.resume_token.clone(),
             last_seen_inbox_seq: config.last_seen_inbox_seq,
         };
-        self.client.set_projection_checkpoint(
+        self.checkpoint_if_changed(
             Self::GATEWAY_RESUME_CHECKPOINT,
             &serde_json::to_string(&persisted)?,
         )?;
@@ -643,10 +675,9 @@ impl LocalBusAccountState {
             return;
         }
         let checkpoint = crate::bus::dispatch::device::PUSH_ROUTE_CHECKPOINT;
-        match self.client.set_projection_checkpoint(
-            checkpoint,
-            crate::bus::dispatch::device::EMPTY_PUSH_ROUTE_BOOK,
-        ) {
+        match self
+            .checkpoint_if_changed(checkpoint, crate::bus::dispatch::device::EMPTY_PUSH_ROUTE_BOOK)
+        {
             Ok(()) => self.gateway_config.push_route_clear_pending = false,
             Err(error) => tracing::warn!(%error, "push route clear confirmation not persisted"),
         }
@@ -672,7 +703,13 @@ impl LocalBusAccountState {
                     "relay QUIC pool config: {error}"
                 )))
             })?;
-        let pool = std::sync::Arc::new(ramflux_transport::RelayQuicPool::new(config));
+        // The relay follows the gateway's network memory: the same network key, and a gateway
+        // that remembers TCP-TLS here makes the relay skip QUIC as well.
+        let monitor = self.gateway_config.network_monitor.clone();
+        let hint: ramflux_transport::RelayCarrierHintSource =
+            std::sync::Arc::new(move || monitor.relay_carrier_hint(std::time::Instant::now()));
+        let pool =
+            std::sync::Arc::new(ramflux_transport::RelayQuicPool::with_carrier_hint(config, hint));
         self.relay_quic_pool = Some(std::sync::Arc::clone(&pool));
         Ok(pool)
     }

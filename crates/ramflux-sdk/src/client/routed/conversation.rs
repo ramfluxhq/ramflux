@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Sylvode LLC
 
 //! Authored structural events use the generated carrier and existing native projection rules.
-use super::{Kind, RamfluxClient, Route, SealPair, invalid};
+use super::{RamfluxClient, Route, SealPair, invalid};
 use crate::prelude::*;
 use ramflux_protocol::message as g;
 
@@ -25,10 +25,24 @@ struct AuthoredProjection<'a> {
 }
 
 impl RamfluxClient {
+    #[cfg(test)]
     pub(crate) async fn submit_conversation_event(
         &self,
         engine: &mut impl GatewaySessionAccess,
         event: ConversationEvent<'_>,
+    ) -> Result<GatewayInboxEntry, SdkError> {
+        self.submit_conversation_event_with_siblings(engine, event, Vec::new()).await
+    }
+
+    /// Like `submit_conversation_event`; `siblings` are messages addressed to the sender's other
+    /// DM-group member devices. Once the peer target accepted the event, each sibling gets the
+    /// identical sealed bytes BEFORE the local projection: an accepted Edit retires the payload
+    /// copies (including the original seal) that are owned by its target message.
+    pub(crate) async fn submit_conversation_event_with_siblings(
+        &self,
+        engine: &mut impl GatewaySessionAccess,
+        event: ConversationEvent<'_>,
+        siblings: Vec<GatewayDirectMessage>,
     ) -> Result<GatewayInboxEntry, SdkError> {
         let ConversationEvent { mut message, exact, wire, reconcile, recipients } = event;
         let (identity, content) = Self::decode_generated_inner(exact)?;
@@ -55,27 +69,18 @@ impl RamfluxClient {
         {
             return Err(invalid("conversation event differs from authenticated author or wire"));
         }
-        let route = identity.group_id.as_deref().map_or_else(Route::direct, Route::group_message);
+        let route = Route::direct();
         self.current_custody_authority(local.root_commitment(), crate::custody::network_now()?)?
             .ok_or(SdkError::NetworkingPending)?;
-        if route.kind == Kind::Direct {
-            let root = message
-                .recipient_principal_commitment
-                .as_deref()
-                .ok_or_else(|| invalid("conversation peer root absent"))?;
-            if !self.friend_link_peer_is_accepted(root)? {
-                return Err(SdkError::LocalBusPermissionDenied);
-            }
-        } else if let Some(group) = identity.group_id.as_deref() {
-            self.require_generated_group_epoch(
-                group,
-                &local,
-                identity.group_epoch.ok_or_else(|| invalid("group epoch absent"))?,
-                false,
-            )?;
+        let root = message
+            .recipient_principal_commitment
+            .as_deref()
+            .ok_or_else(|| invalid("conversation peer root absent"))?;
+        if !self.friend_link_peer_is_accepted(root)? {
+            return Err(SdkError::LocalBusPermissionDenied);
         }
         message.message_id = ramflux_protocol::encode_base64url(&identity.id);
-        let (mut session, header, bundle) = self.send_pair_session(engine, &message).await?;
+        self.send_authority_gate(engine, &message, true).await?;
         let recipient = Self::qualified_recipient(&message)?;
         let envelope = self.account_db()?.write_transaction(|| {
             self.bind_outgoing_delivery(&local, &message, &route.kind)?;
@@ -83,16 +88,11 @@ impl RamfluxClient {
                 &message,
                 wire,
                 route,
-                SealPair {
-                    local: &engine.config().device_id,
-                    remote: &recipient,
-                    session: &mut session,
-                    header,
-                    bundle,
-                },
+                SealPair { local: &engine.config().device_id, remote: &recipient },
                 Some((g::outer::CANDIDATE_ENVELOPE_SCHEMA, 2)),
             )?;
             crate::dm::gateway_generated_envelope_from_sealed(
+                self,
                 &engine.sealing_config()?,
                 &mut message,
                 sealed,
@@ -103,8 +103,16 @@ impl RamfluxClient {
             engine,
             envelope,
             message.recipient_principal_commitment.as_deref(),
+            None,
         )
         .await?;
+        for sibling in siblings {
+            let target = sibling.recipient_device_id.clone().unwrap_or_default();
+            match self.submit_conversation_event_to_group_sibling(engine, sibling, wire).await {
+                Ok(_) => tracing::debug!(%target, "event handed to group sibling"),
+                Err(error) => tracing::warn!(%error, %target, "event sibling handoff deferred"),
+            }
+        }
         self.account_db()?.write_transaction(|| {
             self.project_authored_conversation_event(AuthoredProjection {
                 message: &message,
@@ -114,14 +122,8 @@ impl RamfluxClient {
                 exact,
                 wire,
             })?;
-            // Edit retirement erases old payload graphs. Capture/queue the accepted revision after it.
-            if let Some(group) = identity.group_id.as_deref() {
-                self.capture_own_authored_group(group, &message.sender_id, exact)?;
-            } else {
-                self.capture_own_authored_direct(&message, exact)?;
-            }
             if matches!(content.value, Some(g::content::Value::Reaction(_))) {
-                self.stage_authored_conversation_reaction(&message, &identity, exact, recipients)?;
+                self.stage_authored_conversation_reaction(&message, exact, recipients)?;
             }
             reconcile.map_or(Ok(()), |commit| commit())?;
             Ok::<_, SdkError>(())
@@ -129,21 +131,68 @@ impl RamfluxClient {
         Ok(accepted)
     }
 
+    /// Transport-only handoff of an already authored event to another member device of the same
+    /// DM group: the original seal bytes are reused (`own_copy` channel, never a reseal) and no
+    /// projection, authority gate or self-group step runs because nothing new is authored.
+    async fn submit_conversation_event_to_group_sibling(
+        &self,
+        engine: &mut impl GatewaySessionAccess,
+        mut message: GatewayDirectMessage,
+        wire: &[u8],
+    ) -> Result<GatewayInboxEntry, SdkError> {
+        self.require_native_pair_device_not_revoked()?;
+        let (identity, _) = Self::decode_generated_inner(wire)?;
+        let local = self.owned_device_identity()?;
+        if identity.conversation_id != message.conversation_id
+            || identity.author.as_ref().is_none_or(|author| {
+                author.account_anchor != local.root_commitment()
+                    || author.device_id != local.device_id()
+            })
+        {
+            return Err(invalid("sibling handoff differs from authenticated author"));
+        }
+        message.message_id = ramflux_protocol::encode_base64url(&identity.id);
+        let recipient = Self::qualified_recipient(&message)?;
+        let envelope = self.account_db()?.write_transaction(|| {
+            let mut sealed = self.seal_routed_with_route_in(
+                &message,
+                wire,
+                Route::direct(),
+                SealPair { local: &engine.config().device_id, remote: &recipient },
+                Some((g::outer::CANDIDATE_ENVELOPE_SCHEMA, 2)),
+            )?;
+            // The original seal owns the sender evidence; a handoff never replaces it.
+            sealed.authored_inner = None;
+            crate::dm::gateway_generated_envelope_from_sealed(
+                self,
+                &engine.sealing_config()?,
+                &mut message,
+                sealed,
+            )
+        })?;
+        crate::client::recipient_home::submit_addressed(
+            self,
+            engine,
+            envelope,
+            message.recipient_principal_commitment.as_deref(),
+            None,
+        )
+        .await
+    }
+
     fn stage_authored_conversation_reaction(
         &self,
         message: &GatewayDirectMessage,
-        identity: &g::EventIdentity,
         exact: &[u8],
         recipients: &[String],
     ) -> Result<(), SdkError> {
-        let peer = identity.group_id.is_none().then(|| self.own_sent_peer(message)).transpose()?;
+        let peer = Some(self.own_sent_peer(message)?);
         self.stage_authored_mutation_copy(crate::client::own_sent_message::OwnSentInput {
             envelope: &format!("conversation-mutation-copy-{}", message.message_id),
             conversation: &message.conversation_id,
             message: &message.message_id,
             sender: &message.sender_id,
             original_recipients: recipients,
-            group: identity.group_id.as_deref(),
             peer: peer.as_deref(),
             body: exact,
             ciphertext: &[],
@@ -180,7 +229,7 @@ impl RamfluxClient {
             Some(g::content::Value::Reaction(reaction)) => {
                 self.apply_generated_reaction_authorized(&local, identity, conversation, reaction)?;
             }
-            Some(g::content::Value::Message(body)) => {
+            Some(g::content::Value::Message(_)) => {
                 let id = ramflux_protocol::encode_base64url(&identity.id);
                 self.account_db()?.write_transaction(|| {
                     if self.direct_message_by_id(&id)?.is_none() {
@@ -197,19 +246,6 @@ impl RamfluxClient {
                             &format!("routed/generated-identity/{id}"),
                             identity,
                         )?;
-                        if identity.group_id.is_some() {
-                            use prost::Message as _;
-                            self.account_db()?.persist_message_actor_state(
-                                &id,
-                                &format!("routed/group-projection/{id}"),
-                                body,
-                            )?;
-                            self.account_db()?.persist_message_actor_state(
-                                &id,
-                                &format!("routed/group-content/{id}"),
-                                &body.encode_to_vec(),
-                            )?;
-                        }
                         self.account_db()?.mark_generated_message_owned(&id, &local)?;
                     }
                     Ok::<_, SdkError>(())
@@ -251,27 +287,5 @@ impl RamfluxClient {
             identity,
         )?;
         Ok(())
-    }
-
-    pub(crate) fn wrap_conversation_group_reply(
-        &self,
-        identity: &g::EventIdentity,
-        exact: &[u8],
-    ) -> Result<Vec<u8>, SdkError> {
-        let (source, content) = Self::decode_generated_inner(exact)?;
-        if source != *identity {
-            return Err(invalid("group reply identity mismatch"));
-        }
-        let group = identity.group_id.as_deref().ok_or_else(|| invalid("group absent"))?;
-        let author = identity.author.clone().ok_or_else(|| invalid("author absent"))?;
-        let Some(g::content::Value::Message(message)) = content.value else {
-            return Err(invalid("reply Message absent"));
-        };
-        self.capture_own_authored_group(group, &author.device_id, exact)?;
-        let wrapper = self.encrypt_generated_group_message(group, &author.device_id, &message)?;
-        Self::encode_generated_inner(
-            identity.clone(),
-            &g::Content { value: Some(g::content::Value::Message(wrapper)) },
-        )
     }
 }

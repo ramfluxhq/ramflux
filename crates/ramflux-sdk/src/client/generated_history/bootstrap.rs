@@ -48,6 +48,7 @@ impl RamfluxClient {
             created_at: verified.outer.created_at,
         })?;
         db.persist_message_actor_state(&id, &format!("routed/generated-identity/{id}"), original)?;
+        self.mark_projection_owned_by_own_author(&id, &verified.author.device)?;
         db.persist_message_actor_state(
             &id,
             &crate::client::delivery_receipts::origin_key(&original.conversation_id, &id)?,

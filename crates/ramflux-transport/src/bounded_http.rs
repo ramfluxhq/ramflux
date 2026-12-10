@@ -10,7 +10,9 @@ use std::{
     time::{Duration, Instant},
 };
 const HEADER_LIMIT: usize = 16 * 1024;
-/// Prevalidated mutual-TLS identity and independent server trust roots.
+/// Prevalidated TLS client configuration: a mutual-TLS identity for mesh calls, or no client
+/// certificate for anonymous first-use calls (`dm-order`, authenticated by the body signature),
+/// with independent server trust roots either way.
 #[derive(Clone)]
 pub struct BoundedHttpTls {
     config: Arc<rustls::ClientConfig>,
@@ -30,6 +32,21 @@ impl BoundedHttpTls {
             Some(pems) => crate::tls_config::mesh_client_config_with_pem_roots(tls, pems)?,
             None => crate::tls_config::mesh_client_config(tls)?,
         };
+        let server_name = rustls::pki_types::ServerName::try_from(server_name.to_owned())
+            .map_err(|e| TransportError::InvalidDnsName(e.to_string()))?;
+        Ok(Self { config: Arc::new(config), server_name })
+    }
+}
+impl BoundedHttpTls {
+    /// Pinned peer roots and no client certificate, for a first-use call whose caller is
+    /// authenticated by a signature in the body (the peer may not have pinned our CA yet).
+    /// # Errors
+    /// Rejects an empty root set or an invalid server name.
+    pub fn anonymous(server_name: &str, peer_ca_pems: &[String]) -> Result<Self, TransportError> {
+        if peer_ca_pems.is_empty() {
+            return Err(error("empty pinned HTTP peer roots"));
+        }
+        let config = crate::tls_config::signed_mesh_client_config(peer_ca_pems)?;
         let server_name = rustls::pki_types::ServerName::try_from(server_name.to_owned())
             .map_err(|e| TransportError::InvalidDnsName(e.to_string()))?;
         Ok(Self { config: Arc::new(config), server_name })

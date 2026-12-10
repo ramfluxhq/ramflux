@@ -6,9 +6,9 @@ use super::{
     BindingMode, BranchProofV3, CUSTODY_REQUEST_PATH, CustodyMeshRequest, CustodyPeer,
     CustodyProofAction, CustodyPublication, CustodyRefusal, CustodyServerFrame, CustodyService,
     CustodySession, CustodySessionAction, Envelope, Origin, ProofChannel, Publication,
-    RelayAcceptance, RootQualifiedDeviceRef, Scope, VerifiedRecord, custody_action_hash,
-    custody_session_action_hash, holder, invalid, object_hash, persistence, target,
-    validate_bundle, verify_branch_proof_v3, verify_node_identity_record,
+    RelayAcceptance, RootQualifiedDeviceRef, Scope, VerifiedRecord, binding_refused,
+    custody_action_hash, custody_session_action_hash, holder, invalid, object_hash, persistence,
+    target, validate_bundle, verify_branch_proof_v3_detailed, verify_node_identity_record,
 };
 use ramflux_protocol::custody::DeviceRef;
 use ramflux_protocol::custody::pairing::PairingWire;
@@ -64,15 +64,23 @@ impl CustodyService {
         {
             return Err(CustodyRefusal::Unsupported);
         }
-        if !self.node.envelope().body.channel_binding_modes.contains(&binding_mode)
-            || (binding_mode == BindingMode::NoChannelBinding && !self.allow_unbound)
-        {
-            return Err(CustodyRefusal::BindingRefused);
+        if !self.node.envelope().body.channel_binding_modes.contains(&binding_mode) {
+            return Err(binding_refused("challenge_mode_advertisement"));
+        }
+        if binding_mode == BindingMode::NoChannelBinding && !self.allow_unbound {
+            return Err(binding_refused("challenge_unbound_disabled"));
         }
         if binding_mode == BindingMode::DirectExporter && matches!(origin, Origin::Proxy) {
-            return Err(CustodyRefusal::BindingRefused);
+            return Err(binding_refused("challenge_direct_at_proxy"));
         } // Mesh is never the client-facing hop.
         let holder = holder(peer, &connection_id)?;
+        let device_tag = object_hash(&device_ref).map_err(invalid)?;
+        let action_name = match &action {
+            CustodyProofAction::Publish { .. } => "publish",
+            CustodyProofAction::Register { .. } => "register",
+            CustodyProofAction::OpenSession => "open_session",
+            _ => "other",
+        };
         let challenge = match self.leases().issue(
             crate::custody_sessions::ChallengeIntent {
                 device: device_ref,
@@ -88,6 +96,7 @@ impl CustodyService {
             Ok(challenge) => challenge,
             Err(refusal) => return Ok(refusal.into_frame()),
         };
+        tracing::info!(device_tag, action = action_name, "custody challenge issued");
         Ok(CustodyServerFrame::Challenge { challenge })
     }
     pub(super) fn prove(
@@ -95,16 +104,17 @@ impl CustodyService {
         scope: Scope<'_>,
         attempt: ProofAttempt,
     ) -> Result<CustodyServerFrame, CustodyRefusal> {
+        let action = if matches!(&attempt.action, CustodyProofAction::PairingIssue { .. }) {
+            "pairing_issue"
+        } else {
+            "other"
+        };
+        let _span = tracing::info_span!("custody_prove", action).entered();
         let ProofAttempt { ref proof, ref receipt, ref connection_id, .. } = attempt;
         let Scope { router, store, peer, now, tick, origin, .. } = scope;
         let holder = holder(peer, connection_id)?;
         let challenge = self.leases().challenge(&proof.body.challenge_nonce, tick)?;
-        if challenge.device != proof.body.device_ref
-            || challenge.action_hash != custody_action_hash(&attempt.action).map_err(invalid)?
-            || challenge.holder != holder
-        {
-            return Err(CustodyRefusal::BindingRefused);
-        }
+        require_proof_challenge(&challenge, &attempt, &holder)?;
         let publication = match &attempt.action {
             CustodyProofAction::Publish { publication }
             | CustodyProofAction::AgentPublish { publication, .. }
@@ -140,24 +150,13 @@ impl CustodyService {
                 .map_err(invalid)
             })
             .transpose()?;
-        let channel = match proof.body.binding_mode {
-            BindingMode::HomeRelayReceipt => ProofChannel::HomeRelayReceipt {
-                receipt: receipt.as_deref().ok_or(CustodyRefusal::BindingRefused)?,
-                historical_node: historical.as_ref().ok_or(CustodyRefusal::BindingRefused)?,
-                current_node: &self.node,
-            },
-            BindingMode::NoChannelBinding => ProofChannel::NoChannelBinding {
-                operator_opt_in: self.allow_unbound,
-                receiving_node: &self.node,
-            },
-            BindingMode::DirectExporter => {
-                let Origin::ClientTls(Some(actual)) = origin else {
-                    return Err(CustodyRefusal::BindingRefused);
-                };
-                ProofChannel::DirectExporter { observed_hash: actual, receiving_node: &self.node }
-            }
-        };
-        verify_branch_proof_v3(
+        let channel = self.proof_channel(
+            proof.body.binding_mode,
+            receipt.as_deref(),
+            historical.as_ref(),
+            origin,
+        )?;
+        verify_branch_proof_v3_detailed(
             &authority,
             proof,
             &challenge.challenge,
@@ -165,7 +164,7 @@ impl CustodyService {
             channel,
             now,
         )
-        .map_err(|_| CustodyRefusal::BindingRefused)?;
+        .map_err(|error| binding_refused(error.reason()))?;
         let source = challenge.source.parse().map_err(invalid)?;
         if matches!(
             attempt.action,
@@ -190,6 +189,32 @@ impl CustodyService {
             attempt,
             Possession { publication: &publication, authority: &authority, holder, source },
         )
+    }
+    fn proof_channel<'a>(
+        &'a self,
+        mode: BindingMode,
+        receipt: Option<&'a Envelope<RelayAcceptance>>,
+        historical: Option<&'a ramflux_crypto::custody::VerifiedNodeRecord>,
+        origin: &'a Origin,
+    ) -> Result<ProofChannel<'a>, CustodyRefusal> {
+        Ok(match mode {
+            BindingMode::HomeRelayReceipt => ProofChannel::HomeRelayReceipt {
+                receipt: receipt.ok_or_else(|| binding_refused("receipt_missing"))?,
+                historical_node: historical
+                    .ok_or_else(|| binding_refused("receipt_history_missing"))?,
+                current_node: &self.node,
+            },
+            BindingMode::NoChannelBinding => ProofChannel::NoChannelBinding {
+                operator_opt_in: self.allow_unbound,
+                receiving_node: &self.node,
+            },
+            BindingMode::DirectExporter => {
+                let Origin::ClientTls(Some(actual)) = origin else {
+                    return Err(binding_refused("direct_origin_exporter_missing"));
+                };
+                ProofChannel::DirectExporter { observed_hash: actual, receiving_node: &self.node }
+            }
+        })
     }
     fn possession_authority(
         &self,
@@ -327,6 +352,7 @@ impl CustodyService {
                 Ok(CustodyServerFrame::SessionEstablished { session })
             }
             CustodyProofAction::Publish { .. } => {
+                require_renewal_publisher(router, publication, &proof.body.device_ref, now)?;
                 self.finish_human_publish(router, store, publication, source, now)
             }
             CustodyProofAction::AgentRetire { agent_anchor } => {
@@ -343,15 +369,21 @@ impl CustodyService {
             }
             CustodyProofAction::Register { prekey_bundle } => {
                 super::agent_session::guard_headless(&fence, publication)?;
-                validate_bundle(
-                    authority,
-                    &proof.body.device_ref,
-                    &prekey_bundle,
-                    "register",
-                    now,
-                )?;
+                authority.authorize(&proof.body.device_ref, "register", now).map_err(invalid)?;
                 let delivery = target(&proof.body.device_ref)?;
-                store.record_custody_prekey(&delivery, &prekey_bundle).map_err(persistence)?;
+                // The evidence is `custody_registered_v1`. A bundle is still recorded when one is
+                // sent: the peer lookup answers with it until the prekey frames are deleted (D15).
+                if !prekey_bundle.is_null() {
+                    validate_bundle(
+                        authority,
+                        &proof.body.device_ref,
+                        &prekey_bundle,
+                        "register",
+                        now,
+                    )?;
+                    store.record_custody_prekey(&delivery, &prekey_bundle).map_err(persistence)?;
+                }
+                store.record_custody_registered(&delivery, now).map_err(persistence)?;
                 Ok(CustodyServerFrame::Registered {
                     device_ref: proof.body.device_ref,
                     target_delivery_id: delivery,
@@ -390,11 +422,10 @@ impl CustodyService {
         (now, tick): (u64, std::time::Instant),
     ) -> Result<CustodyServerFrame, super::ProofFailure> {
         let delivery = target(&proof.body.device_ref)?;
-        let bundle = store
-            .custody_prekey(&delivery)
-            .map_err(persistence)?
-            .ok_or(CustodyRefusal::AuthorityUnavailable)?;
-        validate_bundle(authority, &proof.body.device_ref, &bundle, "message", now)?;
+        if !store.custody_registered(&delivery).map_err(persistence)? {
+            return Err(CustodyRefusal::AuthorityUnavailable.into());
+        }
+        authority.authorize(&proof.body.device_ref, "message", now).map_err(invalid)?;
         let session = CustodySession {
             session_id: String::new(),
             target_delivery_id: delivery,
@@ -638,13 +669,16 @@ impl CustodyService {
                     }),
                 })
             }
-            CustodySessionAction::Submit { envelope } => crate::custody_delivery::submit(
-                router,
-                store,
-                crate::custody_delivery::DeliveryAuthority { authority, session, source },
-                *envelope,
-                now,
-            ),
+            CustodySessionAction::Submit { envelope, send_cost } => {
+                crate::custody_delivery::submit(
+                    router,
+                    store,
+                    crate::custody_delivery::DeliveryAuthority { authority, session, source },
+                    *envelope,
+                    send_cost.as_ref(),
+                    now,
+                )
+            }
             CustodySessionAction::Inbox { after_seq, limit } => {
                 if limit == 0 || limit > 100 {
                     return Err(CustodyRefusal::InvalidInput);
@@ -732,14 +766,35 @@ fn agent_publish_frame(
     Ok(CustodyServerFrame::AgentPublished { receipt: Box::new(receipt) })
 }
 
+fn require_proof_challenge(
+    challenge: &crate::custody_sessions::ChallengeLease,
+    attempt: &ProofAttempt,
+    holder: &str,
+) -> Result<(), CustodyRefusal> {
+    let proof = &attempt.proof;
+    if challenge.device != proof.body.device_ref {
+        return Err(binding_refused("challenge_device"));
+    }
+    if challenge.action_hash != custody_action_hash(&attempt.action).map_err(invalid)? {
+        return Err(binding_refused("challenge_action"));
+    }
+    if challenge.holder != holder {
+        return Err(binding_refused("challenge_holder"));
+    }
+    Ok(())
+}
+
 fn require_current_primary(
     device_ref: &DeviceRef,
     authority: &VerifiedRecord,
     spec_primary: &DeviceRef,
 ) -> Result<(), CustodyRefusal> {
     let current = &authority.envelope().body.master_certificate.body.primary_device_ref;
-    if device_ref != current || spec_primary != current {
-        return Err(CustodyRefusal::BindingRefused);
+    if device_ref != current {
+        return Err(binding_refused("proved_device_not_primary"));
+    }
+    if spec_primary != current {
+        return Err(binding_refused("issue_spec_not_primary"));
     }
     Ok(())
 }
@@ -770,6 +825,29 @@ fn pairing_failure(error: crate::pairing_relay::PairingRelayError) -> CustodySer
             },
         },
     ))
+}
+
+fn require_renewal_publisher(
+    router: &crate::RouterCore,
+    publication: &crate::custody_authority::CustodyPublication,
+    device: &ramflux_protocol::custody::DeviceRef,
+    now: u64,
+) -> Result<(), super::ProofFailure> {
+    if let Some(current) = router
+        .custody_record(&publication.record.body.account_anchor, now)
+        .map_err(super::publication_failure)?
+        && current.record.body.master_certificate == publication.record.body.master_certificate
+        && ramflux_crypto::custody::verify_branch_extensions(&current.record, &publication.record)
+            .map_err(invalid)?
+    {
+        let primary = &current.record.body.master_certificate.body.primary_device_ref;
+        if device != primary
+            || primary != &publication.record.body.master_certificate.body.primary_device_ref
+        {
+            return Err(CustodyRefusal::BindingRefused.into());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

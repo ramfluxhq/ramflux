@@ -112,6 +112,10 @@ impl Plane for GatewayPlane {
         self.call(AttachmentCall::Authority)
     }
 
+    fn reader_authority(&self, capability: &[u8]) -> Result<Vec<u8>, Refusal> {
+        self.call(AttachmentCall::ReaderAuthority { capability: WireBytes(capability.to_vec()) })
+    }
+
     fn owner(&self, call: &OwnerCall<'_>) -> Result<Vec<u8>, Refusal> {
         self.call(AttachmentCall::Owner {
             operation: WireBytes(call.operation.to_vec()),
@@ -130,7 +134,41 @@ impl Plane for GatewayPlane {
     }
 
     fn read(&self, call: &ReadCall<'_>) -> Result<Vec<u8>, Refusal> {
+        let reader_proof = call
+            .reader
+            .as_ref()
+            .map(|reader| {
+                let operation = ramflux_protocol::large_attachment::ReaderOperation {
+                    capability: call.capability,
+                    object_id: call.object_id,
+                    manifest_hash: call.manifest_hash,
+                    right: call.operation.right(),
+                    index: call.index,
+                    offset: call.offset,
+                    length: call.length,
+                };
+                let now = crate::attachment_send::unix_now()
+                    .map_err(|_| Refusal::new(crate::attachment_send::CODE_LAYOUT_INVALID))?;
+                let signed = crate::attachment_renewal::sign_opaque_reader(
+                    reader.key,
+                    &operation,
+                    reader.expires_at,
+                    now,
+                )
+                .map_err(|_| Refusal::new(crate::attachment_send::CODE_LAYOUT_INVALID))?;
+                Ok::<_, Refusal>(ramflux_protocol::attachment_wire::AttachmentReaderProof {
+                    proof: signed
+                        .proof
+                        .canonical_bytes()
+                        .map_err(|_| Refusal::new(crate::attachment_send::CODE_LAYOUT_INVALID))?
+                        .into(),
+                    signature: signed.signature.to_vec().into(),
+                })
+            })
+            .transpose()?;
         self.call(AttachmentCall::Read {
+            operation: call.operation,
+            reader_proof,
             capability: WireBytes(call.capability.to_vec()),
             object_id: WireBytes(call.object_id.to_vec()),
             manifest_hash: WireBytes(call.manifest_hash.to_vec()),

@@ -198,7 +198,8 @@ pub fn cancel_credential(root: &Path, account_id: &str) {
 /// Acquire a twice-entered setup passphrase bound to the persisted reservation.
 ///
 /// # Errors
-/// `VaultUnavailable` on refusal/cancel; field errors on mismatch/binding.
+/// `credential_input_refused` on provider refusal; `VaultUnavailable` on a cancelled callback;
+/// field errors on mismatch/binding.
 pub fn acquire_setup(
     root: &Path,
     expected: &CredentialRequest,
@@ -211,7 +212,8 @@ pub fn acquire_setup(
 /// Acquire a re-entry unlock passphrase bound to the persisted reservation.
 ///
 /// # Errors
-/// `VaultUnavailable` on refusal/cancel; field errors on binding.
+/// `credential_input_refused` on provider refusal; `VaultUnavailable` on a cancelled callback;
+/// field errors on binding.
 pub fn acquire_unlock(
     root: &Path,
     expected: &CredentialRequest,
@@ -250,7 +252,7 @@ fn take_bound(
         CredentialOutcome::Refused => {
             finish_request(root, stored, request_generation, None)?;
             record_cleanup(Owner::Refusal, [0_u8; 224]);
-            Err(SdkError::PairingCode("VaultUnavailable"))
+            Err(SdkError::PairingCode("credential_input_refused"))
         }
         CredentialOutcome::Provided { passphrase, confirmation } => {
             let mut hold = CredentialHold { passphrase, confirmation };

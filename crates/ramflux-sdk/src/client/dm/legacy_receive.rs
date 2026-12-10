@@ -37,18 +37,6 @@ impl RamfluxClient {
         self.receive_legacy_entry_mode(engine, pool, entry, options, true).await
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "compatibility registration entrypoint"))]
-    pub(in crate::client) fn prepare_legacy_attachment_imports(
-        &self,
-        refs: &[SdkDmAttachmentRef],
-        sender: &str,
-        conversation: &str,
-        message: &str,
-    ) -> Result<(), SdkError> {
-        self.prepare_legacy_attachment_imports_mode(refs, sender, conversation, message, false)
-            .map(|_| ())
-    }
-
     async fn receive_legacy_entry_mode(
         &mut self,
         engine: &mut impl GatewaySessionAccess,

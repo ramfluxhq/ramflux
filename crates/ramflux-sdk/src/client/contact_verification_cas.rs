@@ -289,9 +289,12 @@ pub(crate) fn retain_compared_manifest(
         )?;
     }
     // A fetched candidate is display material. It does not adopt the principal pin.
+    let mut stored = manifest.clone();
+    stored.send_cost = None;
+    stored.reach = None;
     db.persist_actor_state(
         &format!("identity/manifest-root/{}", manifest.principal_commitment),
-        manifest,
+        &stored,
     )?;
     if db.client_record("commitment", &manifest.principal_commitment)?.is_none() {
         db.persist_client_record(
@@ -376,8 +379,6 @@ fn confirmation_is_current(
         return false;
     };
     decoded.identity.as_ref() == Some(origin)
-        && decoded.identity.as_ref().is_some_and(|identity| identity.group_id.is_none())
-        && decoded.identity.as_ref().is_some_and(|identity| identity.group_epoch.is_none())
 }
 
 enum Decision {
@@ -797,10 +798,7 @@ fn commit_compared(
         super::generated_identity::now_ms(),
         true,
     )?;
-    if origin.group_id.is_some()
-        || origin.group_epoch.is_some()
-        || identity::verify(&origin).is_err()
-    {
+    if identity::verify(&origin).is_err() {
         return Err(required(ContactReason::ExpectedSafetyRequired));
     }
     let confirmation = g::ContactSafetyConfirmation {

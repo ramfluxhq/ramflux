@@ -119,6 +119,7 @@ pub enum DirectoryCode {
     ClockUnsafe,
     MigrationRequired,
     AccountDeleted,
+    ReachGrantFull,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

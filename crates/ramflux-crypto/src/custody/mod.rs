@@ -3,10 +3,14 @@
 
 //! Born-v3 account authority. Legacy v1/v2 signing functions remain separate.
 mod agent_master;
+mod branch_renewal;
 mod cooperative_transfer;
 mod genesis;
 mod keys;
 mod management;
+pub use branch_renewal::{
+    branch_renewal_due, verify_branch_extensions, verify_branch_renewal_only,
+};
 mod recovery;
 pub use cooperative_transfer::{
     CooperativeTransferInput, cooperative_transfer_preserving_devices,
@@ -22,8 +26,13 @@ pub use pins::{
     AuthorityPins, CustodyConflictAlert, CustodyConflictEvidence, CustodyConflictKind, PinOutcome,
 };
 mod anchor;
+mod device_chain;
 mod validate;
 pub use anchor::validate_native_account_anchor;
+pub use device_chain::{
+    DeviceChain, DeviceChainCapability, MAX_DEVICE_CHAIN_BYTES, VerifiedDeviceChain,
+    device_chain_principal_kind, encode_device_chain, verify_device_chain,
+};
 mod verify;
 pub use agent_master::{
     AgentMasterItem, AgentMasterPurpose, AgentMasterRequest, certify_agent_master, master_anchor,
@@ -32,7 +41,6 @@ pub use agent_master::{
 pub use keys::{MasterKey, SelfSigningKey};
 pub use management::{sign_enrollment_layer, verify_enrollment_layer};
 pub use phrase::RecoveryPhrase;
-pub(crate) use verify::verify_group_native_authority;
 pub use verify::{
     CapacityLimit, CapacityPressure, VerifiedRecord, verify_publication, verify_record,
 };
@@ -50,8 +58,9 @@ fn random_secret() -> Result<zeroize::Zeroizing<[u8; 32]>, crate::CryptoError> {
 mod branch_proof;
 mod node_identity;
 pub use branch_proof::{
-    MAX_BRANCH_PROOF_BYTES, ProofChannel, branch_exporter_hash, sign_branch_proof_v3,
-    sign_proxy_acceptance, verify_branch_proof_v3,
+    BranchProofError, MAX_BRANCH_PROOF_BYTES, ProofChannel, branch_exporter_hash,
+    sign_branch_proof_v3, sign_proxy_acceptance, verify_branch_proof_v3,
+    verify_branch_proof_v3_detailed,
 };
 pub use node_identity::{
     NodeKeyBinding, VerifiedNodeRecord, sign_node_identity_record, verify_node_identity_record,

@@ -238,7 +238,7 @@ mod tests {
         let started = tokio::time::Instant::now();
         let envelope = Delivery { envelope, federation: Some(destination) };
         let (result, account) = LocalSet::new()
-            .run_until(async move {
+            .run_until(Box::pin(async move {
                 let mut task = tokio::task::spawn_local(async move {
                     let result = submit_until(
                         &mut account,
@@ -255,7 +255,7 @@ mod tests {
                 assert_eq!(started.elapsed(), Duration::ZERO);
                 tokio::time::advance(Duration::from_secs(1)).await;
                 Ok::<_, Box<dyn std::error::Error>>(task.await?)
-            })
+            }))
             .await?;
         assert!(matches!(result, Err(SdkError::TaskDeliveryTimeout)), "{result:?}");
         assert_eq!(started.elapsed(), Duration::from_secs(1));

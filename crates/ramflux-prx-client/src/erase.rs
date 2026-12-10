@@ -90,7 +90,6 @@ fn history_path(session_id: &str, agent: &Target) -> Result<String, PrxError> {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireScope {
     session: String,
     agent: String,
@@ -98,14 +97,12 @@ struct WireScope {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireForgotten {
     created: u64,
     touched: u64,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireReceipt {
     status: String,
     scope: WireScope,

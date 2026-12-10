@@ -8,6 +8,8 @@ use crate::{
 };
 use std::path::PathBuf;
 
+pub(super) use super::terminal_provider::TerminalProvider;
+
 pub(crate) async fn handle(_: PathBuf, _: PairingCommand) -> Result<(), RfError> {
     Err(RfError::UnsupportedPlatform { command: "Pairing" })
 }

@@ -122,7 +122,7 @@ fn pki(name: &str) -> Pki {
 }
 
 fn wire(e: &Env) -> ChallengeMintRequest {
-    let r = &e.g().grantee;
+    let r = e.g().audience.device().expect("test: device grant audience");
     ChallengeMintRequest {
         capability: e.cap.clone(),
         target_operation: e.target().canonical_bytes().unwrap(),

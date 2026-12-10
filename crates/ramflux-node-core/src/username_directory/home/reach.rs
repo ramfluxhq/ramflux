@@ -13,42 +13,6 @@ use redb::{ReadableDatabase, ReadableTable};
 pub use ramflux_protocol::account_reach::ReachRecord as ReachCommit;
 
 impl HomeDirectory {
-    /// Commit one authenticated owner's conversation permission before its reply is queued.
-    /// # Errors
-    /// Refuses invalid roots, operation substitution and unavailable durable storage.
-    pub fn authorize_reply(
-        &self,
-        owner: &str,
-        peer: &str,
-        conversation: &str,
-        operation: &str,
-    ) -> Result<ramflux_protocol::account_reach::ReplyPermission> {
-        super::super::fixed(owner)?;
-        super::super::fixed(peer)?;
-        let _guard = self.publication_guard()?;
-        let tx = self.db.begin_write().map_err(storage)?;
-        let mut table = tx.open_table(super::META).map_err(storage)?;
-        let key = format!(
-            "reply-permission:{owner}:{}",
-            super::super::transport::digest(&(peer, conversation))?
-        );
-        let permission = ramflux_protocol::account_reach::ReplyPermission {
-            owner_root: owner.into(),
-            peer_root: peer.into(),
-            conversation_id: conversation.into(),
-            operation_id: operation.into(),
-            revision: 1,
-        };
-        if let Some(old) = table.get(key.as_str()).map_err(storage)? {
-            let old = serde_json::from_slice(old.value())?;
-            return Ok(old);
-        }
-        table.insert(key.as_str(), canonical(&permission)?.as_slice()).map_err(storage)?;
-        drop(table);
-        tx.commit().map_err(storage)?;
-        Ok(permission)
-    }
-
     /// # Errors
     /// Refuses unavailable storage and malformed retained policy bytes.
     pub fn reach_commit(&self, root: &str) -> Result<Option<ReachCommit>> {
@@ -110,6 +74,7 @@ impl HomeDirectory {
         let commit = ReachCommit { policy, authority: authority.clone() };
         table.insert(key.as_str(), canonical(&commit)?.as_slice()).map_err(storage)?;
         table.insert(op_key.as_str(), hash.as_bytes()).map_err(storage)?;
+        super::open_account_projection::queue(&mut table, &commit.policy.body.account_anchor)?;
         drop(table);
         tx.commit().map_err(storage)?;
         Ok(state(Some(commit), authority, history, false))
@@ -129,6 +94,7 @@ pub(super) fn state(
         authority: Box::new(authority),
         history: Box::new(history.clone()),
         conflict,
+        grants: ramflux_protocol::account_reach::ReachGrants::default(),
     }
 }
 

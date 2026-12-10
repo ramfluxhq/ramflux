@@ -54,6 +54,8 @@ pub fn write_full_scalar_sql_row(
         let width = match codec {
             CodecRule::SqlMacSubkeys => 192,
             CodecRule::SqlDeviceRef => 512,
+            CodecRule::SqlCustodyRevisionKey => super::super::pairing::issued_revision::KEY_BYTES,
+            CodecRule::SqlCustodyRevision => super::super::pairing::issued_revision::VALUE_BYTES,
             CodecRule::SqlI64 { .. } => 8,
             CodecRule::SqlBase64 { decoded_bytes: U64(32), .. } => 43,
             CodecRule::SqlBytes { length, .. } => {
@@ -76,9 +78,14 @@ pub fn write_full_scalar_sql_row(
                 target[..bytes.len()].copy_from_slice(bytes);
                 (CellType::Utf8, bytes.len())
             }
-            ValueRef::Blob(bytes) if cell.cell_type == CellType::Bytes && bytes.len() == width => {
-                target.copy_from_slice(bytes);
-                (CellType::Bytes, width)
+            ValueRef::Blob(bytes)
+                if cell.cell_type == CellType::Bytes
+                    && (bytes.len() == width
+                        || (matches!(codec, CodecRule::SqlCustodyRevision)
+                            && bytes.len() <= width)) =>
+            {
+                target[..bytes.len()].copy_from_slice(bytes);
+                (CellType::Bytes, bytes.len())
             }
             ValueRef::Null => (CellType::Null, 0),
             _ => return Err(unsupported()),

@@ -26,6 +26,7 @@ async fn roundtrip_body(text: &[u8], probe_wrapper: bool) -> TestResult {
     let mut target = Fixture::with_principal("json-target", "bob", "bob").await?;
     source.accept_peer(&target)?;
     target.accept_peer(&source)?;
+    crate::client::native_test_support::mls::ensure_dm(&source.client, &target.client, 0)?;
     let friends = serde_json::to_value(target.client.friend_links()?)?;
     let conversation = g::dm_scope::derive(
         &source.client.own_account_anchor()?,
@@ -45,7 +46,7 @@ async fn roundtrip_body(text: &[u8], probe_wrapper: bool) -> TestResult {
         ttl: 300,
     };
     let content = g::Message { text: std::str::from_utf8(text)?.into(), ..Default::default() };
-    let prepared = source.client.prepare_authored_message(&mut message, None, &content)?;
+    let prepared = source.client.prepare_authored_message(&mut message, &content)?;
     let material = source.material_for(&target)?;
     let envelope = source.client.account_db()?.write_transaction(|| {
         let sealed = source.client.seal_generated_routed_prepared(
@@ -56,6 +57,7 @@ async fn roundtrip_body(text: &[u8], probe_wrapper: bool) -> TestResult {
             material,
         )?;
         crate::dm::gateway_generated_envelope_from_sealed(
+            &source.client,
             &crate::bus::connection_manager::SessionMetadata::sealing_config_for(&source.config)?,
             &mut message,
             sealed,
@@ -67,14 +69,17 @@ async fn roundtrip_body(text: &[u8], probe_wrapper: bool) -> TestResult {
         inbox_seq: 1,
         target_delivery_id: target.config.target_delivery_id.clone(),
     };
-    let opened = target.client.open_routed(&entry, &target.config.device_id)?;
+    let (route, opened_body) = target
+        .client
+        .preview_inbound_route(&entry, &target.config.device_id)?
+        .ok_or("test: opened Message")?;
     assert_eq!(
-        opened.routing.kind,
+        route.kind,
         crate::client::routed::Kind::Direct,
         "Message text cannot select a native control or attachment route"
     );
     assert_eq!(
-        opened.body.as_slice(),
+        opened_body.as_slice(),
         prepared.exact,
         "real decryption must retain the exact generated Inner"
     );
@@ -91,7 +96,6 @@ async fn roundtrip_body(text: &[u8], probe_wrapper: bool) -> TestResult {
         friends,
         "text must not create, accept, or modify another contact"
     );
-    assert!(target.client.groups()?.is_empty(), "text must not create a group");
     if probe_wrapper {
         assert_wrapper_refused(&source, &target, &message, text)?;
     }

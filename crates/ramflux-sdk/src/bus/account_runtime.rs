@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as RoutingMutex};
 
 mod background;
+pub(crate) mod branch_lease;
 mod command_phase;
 mod commands;
 mod initial_receive;
@@ -23,9 +24,11 @@ mod agent_calls;
 mod agent_contacts;
 pub(crate) mod attachment_sends;
 mod connection;
+mod open_cost_calls;
 mod pairing_calls;
 mod pairing_data;
 mod pairing_own_sync;
+mod send_flights;
 mod username_calls;
 #[cfg(test)]
 pub(crate) use connection::apply_ack_flush;
@@ -54,6 +57,10 @@ const CONNECTION_WORK_QUEUE: usize = 2;
 
 /// One demanded head Apply. The fetch pass awaits that Apply before the next root.
 const HEAD_COMPLETION_QUEUE: usize = 1;
+
+/// Welcome outbox flush on a graceful stop. The daemon stop gives all actors 1.5 s together;
+/// this leaves 0.5 s of it for the rest of the actor teardown.
+const STOP_WELCOME_FLUSH: std::time::Duration = std::time::Duration::from_millis(1000);
 
 // Two five-second directory attempts plus local backfill staging.
 
@@ -86,12 +93,13 @@ struct AccountRuntime {
     events: mpsc::Sender<EventBatch>,
     shutdown: watch::Receiver<bool>,
     courier: Option<super::task_courier::TaskCourier>,
+    groups: Option<crate::mls::group::Background>,
     networking_expiry_pending: Option<i64>,
     networking_expiry_warned: bool,
     networking_observation_warned: bool,
     transfers: uploads::Transfers,
-    connection_sender: mpsc::Sender<super::connection_manager::AccountWork>,
-    head_completion_sender: mpsc::Sender<super::connection_manager::AccountWork>,
+    connection_sender: crate::bus::connection_manager::WorkSender,
+    head_completion_sender: crate::bus::connection_manager::WorkSender,
     connection_work: mpsc::Receiver<super::connection_manager::AccountWork>,
     /// Demanded head-refresh Apply. The runtime retains the sender.
     head_rx: mpsc::Receiver<super::connection_manager::AccountWork>,
@@ -105,8 +113,10 @@ struct AccountRuntime {
     resume_receive_until: Option<tokio::time::Instant>,
     transient: TransientHost,
     attachment_sends: attachment_sends::AttachmentSends,
+    send_flights: send_flights::Flights,
     pairing: pairing_calls::Calls,
     username: username_calls::Calls,
+    open_cost: open_cost_calls::Calls,
     #[cfg(test)]
     receive_gate_hook: Option<ReceiveGateHook>,
     #[cfg(test)]
@@ -144,6 +154,8 @@ pub(super) async fn run_async(bootstrap: Bootstrap) -> Result<(), SdkError> {
         shutdown,
         ready,
     } = bootstrap;
+    // Anonymous group sockets dial with this host's per-network path memory.
+    config.network_monitor.install_for_anonymous_dials();
     #[cfg(test)]
     let timeouts = {
         let mut timeouts = timeouts;
@@ -168,8 +180,10 @@ pub(super) async fn run_async(bootstrap: Bootstrap) -> Result<(), SdkError> {
         attended_accounts: BTreeSet::new(),
         subscribers: BTreeMap::new(),
     };
-    let (connection_sender, connection_work) = mpsc::channel(CONNECTION_WORK_QUEUE);
-    let (head_completion_sender, head_rx) = mpsc::channel(HEAD_COMPLETION_QUEUE);
+    let (connection_sender, connection_work) =
+        crate::bus::connection_manager::WorkSender::channel(CONNECTION_WORK_QUEUE);
+    let (head_completion_sender, head_rx) =
+        crate::bus::connection_manager::WorkSender::channel(HEAD_COMPLETION_QUEUE);
     let mut account = AccountRuntime {
         timeouts,
         id: account_id,
@@ -182,6 +196,7 @@ pub(super) async fn run_async(bootstrap: Bootstrap) -> Result<(), SdkError> {
         events,
         shutdown,
         courier: None,
+        groups: None,
         networking_expiry_pending: None,
         networking_expiry_warned: false,
         networking_observation_warned: false,
@@ -197,8 +212,10 @@ pub(super) async fn run_async(bootstrap: Bootstrap) -> Result<(), SdkError> {
         resume_receive_until: None,
         transient: TransientHost::default(),
         attachment_sends: attachment_sends::AttachmentSends::default(),
+        send_flights: send_flights::Flights::default(),
         pairing: pairing_calls::Calls::default(),
         username: username_calls::Calls::default(),
+        open_cost: open_cost_calls::Calls::default(),
         #[cfg(test)]
         receive_gate_hook: None,
         #[cfg(test)]
@@ -215,15 +232,23 @@ type WriterBudget = ();
 
 impl AccountRuntime {
     async fn close_actor(&mut self) -> Result<(), SdkError> {
+        crate::client::surface::card_session::drop_account(&self.id, "actor_stop");
         if let Some(state) = self.state.accounts.get(&self.id) {
-            state.client.stop_in_process_media(ramflux_media::authorization::GateReason::Terminal);
+            state
+                .client
+                .stop_in_process_media(crate::client::call::media_gate::GateReason::Terminal);
         }
+        self.flush_welcomes_before_stop().await;
         self.username.stop().await;
+        self.open_cost.stop().await;
         self.pairing.stop().await;
         self.ledger = None;
         self.transfers.stop().await;
         if let Some(state) = self.state.accounts.get(&self.id) {
             let _ = state.client.recover_received_attachment_fetches();
+        }
+        if let Some(groups) = self.groups.take() {
+            groups.stop().await;
         }
         self.stop_courier().await;
         self.stop_connection().await;
@@ -240,6 +265,23 @@ impl AccountRuntime {
             crate::custody::pairing::remove_actor_and_drain(&self.state.config.data_root, &self.id)
                 .await;
         flushed.and(pairing)
+    }
+
+    /// A DM group committed at the orderer whose Welcome is still queued sends that Welcome
+    /// before the session transport drains, so the peer does not wait for this device's next
+    /// start. Bounded inside the daemon stop's actor budget; whatever is not sent stays queued.
+    async fn flush_welcomes_before_stop(&mut self) {
+        let Some(account) = self.state.accounts.get_mut(&self.id) else { return };
+        let flush = crate::bus::dispatch::conversation_security::flush_welcomes_on_stop(account);
+        match tokio::time::timeout(STOP_WELCOME_FLUSH, flush).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::debug!(account_id = %self.id,
+                error_code = local_bus_error_code(&error),
+                "MLS Welcome stop flush deferred; outbox kept for restart"),
+            Err(_) => tracing::debug!(account_id = %self.id,
+                budget_ms = STOP_WELCOME_FLUSH.as_millis(),
+                "MLS Welcome stop flush timed out; outbox kept for restart"),
+        }
     }
 
     fn networking_expiry_request(&self) -> LocalBusFrame {
@@ -512,14 +554,33 @@ impl AccountRuntime {
     async fn prepare_receive_turn(
         &mut self,
     ) -> Result<(Option<tokio::time::Instant>, Option<tokio::time::Instant>), SdkError> {
+        let _work = crate::client::call::signal_trace::Work::start("prepare_receive_turn", None);
         if let Some(account) = self.state.accounts.get(&self.id) {
+            let _work =
+                crate::client::call::signal_trace::Work::start("prepare_media_reconcile", None);
             super::media::reconcile(account);
         }
-        self.refresh_transient_host().await;
+        {
+            let _work =
+                crate::client::call::signal_trace::Work::start("prepare_transient_host", None);
+            self.refresh_transient_host().await;
+        }
         self.publish_transient_updates();
+        self.publish_cleared_updates();
         let transient = self.transient_deadline();
-        let username = self.username.deadline();
-        Box::pin(self.refresh_pairing_reader_generation()).await?;
+        // Username delivery belongs to an open account. The node actor and a not yet unlocked
+        // actor have none, so they keep no timer; the first open turn starts delivery.
+        let username = if self.state.accounts.contains_key(&self.id) {
+            self.wake_username_for_relationship();
+            self.username.deadline()
+        } else {
+            None
+        };
+        {
+            let _work =
+                crate::client::call::signal_trace::Work::start("prepare_pairing_readers", None);
+            Box::pin(self.refresh_pairing_reader_generation()).await?;
+        }
         Ok((transient, username))
     }
 
@@ -561,6 +622,7 @@ impl AccountRuntime {
         loop {
             let prepared = Box::pin(self.prepare_until_command()).await?;
             let Some((transient_deadline, username_deadline)) = prepared else { break };
+            self.adopt_send_flights();
             if let Some(command) = self.queued_command(&mut checkpoints) {
                 if Box::pin(self.apply(command)).await? {
                     break;
@@ -581,10 +643,25 @@ impl AccountRuntime {
         }
         let account = self.state.accounts.get(&self.id);
         self.attachment_sends
-            .drain(&self.id, account, None, attachment_sends::shutdown_draining)
-            .await;
+            .drain(
+                &self.id,
+                account,
+                attachment_sends::DrainScope::Join,
+                attachment_sends::shutdown_draining,
+            )
+            .await?;
+        self.attachment_sends.abandon(attachment_sends::shutdown_draining);
         command_park::cancel(&self.id, || SdkError::NetworkingPending)?;
         Ok(())
+    }
+
+    async fn prepare_poll(&mut self, next: &mut tokio::time::Instant) -> Result<bool, SdkError> {
+        self.reap_transfer_jobs();
+        if self.release_ready_holds().await? {
+            return Ok(true);
+        }
+        self.bound_native_receive_deadline(next);
+        Ok(false)
     }
 
     async fn poll_turn(
@@ -595,8 +672,12 @@ impl AccountRuntime {
         transient_deadline: Option<tokio::time::Instant>,
         username_deadline: Option<tokio::time::Instant>,
     ) -> Result<bool, SdkError> {
-        self.reap_transfer_jobs();
+        if self.prepare_poll(next).await? {
+            return Ok(true);
+        }
         let pairing = crate::custody::pairing::work_signal(&self.state.config.data_root, &self.id);
+        let open_cost_deadline = self.open_cost.deadline();
+        let intent_at = self.intent_wake().filter(|_| self.publications.is_empty());
         let command = tokio::select! {
             biased;
             _ = self.shutdown.changed() => return Ok(true),
@@ -605,9 +686,20 @@ impl AccountRuntime {
             event = self.attachment_sends.next(), if self.attachment_sends.active() => {
                 return Box::pin(self.service_attachment_send(event)).await;
             },
+            // Pairing and authority work go before send work, which never starves them.
+            completion = self.pairing.receive() => {
+                if let Some(completion) = completion
+                    && self.finish_pairing_begin(completion)? { return Ok(true); }
+                return Ok(false);
+            },
+            () = wait_pairing_signal(pairing) => {
+                Box::pin(self.service_pairing_data()).await;
+                return Ok(false);
+            },
+            landed = self.send_flights.next(), if self.send_flights.waiting() => { Box::pin(self.land_send_flight(landed)).await; return Ok(false); },
             () = std::future::ready(()), if head_demand::demand_active() && !self.head_rx.is_empty() => {
                 if let Ok(work) = self.head_rx.try_recv() {
-                    *checkpoints += 1;
+                    *checkpoints = checkpoints.saturating_add(1);
                     return Box::pin(self.drive_connection_work(work, checkpoints)).await;
                 }
                 return Ok(false);
@@ -618,14 +710,11 @@ impl AccountRuntime {
                     None => return Ok(false),
                 }
             },
-            () = std::future::ready(()), if !self.publications.is_empty() => {
-                self.advance_publications()?;
-                tokio::task::yield_now().await;
-                return Ok(false);
-            },
-            checkpoint=self.transfers.receive.recv()=>{*checkpoints += 1;if let Some(checkpoint)=checkpoint {self.apply_transfer_checkpoint(checkpoint);}return Ok(false);},
+            () = std::future::ready(()), if !self.publications.is_empty() => { self.advance_publications()?; tokio::task::yield_now().await; return Ok(false); },
+            () = send_flights::wait_until(intent_at), if intent_at.is_some() => return Box::pin(self.seal_next_intent()).await,
+            checkpoint=self.transfers.receive.recv()=>{*checkpoints = checkpoints.saturating_add(1);if let Some(checkpoint)=checkpoint {self.apply_transfer_checkpoint(checkpoint);}return Ok(false);},
             work = recv(&mut self.deferred, &mut self.head_rx, &mut self.connection_work) => {
-                *checkpoints += 1;
+                *checkpoints = checkpoints.saturating_add(1);
                 if let Some(work)=work {
                     return Box::pin(self.drive_connection_work(work, checkpoints)).await;
                 }
@@ -635,31 +724,17 @@ impl AccountRuntime {
                 self.apply_transient_frame(frame);
                 return Ok(false);
             },
-            () = async {
-                match transient_deadline {
-                    Some(deadline) => tokio::time::sleep_until(deadline).await,
-                    None => std::future::pending().await,
-                }
-            } => { self.publish_transient_updates(); return Ok(false); },
+            () = send_flights::wait_until(transient_deadline) => { self.publish_transient_updates(); return Ok(false); },
+            completion = self.open_cost.receive() => {
+                if let Some(completion) = completion { Box::pin(self.finish_open_cost(completion)).await; }
+                return Ok(false);
+            },
+            () = send_flights::wait_until(open_cost_deadline) => { Box::pin(self.start_open_cost()).await; return Ok(false); },
             completion = self.username.receive() => {
                 if let Some(completion) = completion && Box::pin(self.finish_username(completion)).await? { return Ok(true); }
                 return Ok(false);
             },
-            () = async {
-                match username_deadline {
-                    Some(deadline) => tokio::time::sleep_until(deadline).await,
-                    None => std::future::pending().await,
-                }
-            } => { self.start_username_delivery(); return Ok(false); },
-            completion = self.pairing.receive() => {
-                if let Some(completion) = completion
-                    && self.finish_pairing_begin(completion)? { return Ok(true); }
-                return Ok(false);
-            },
-            () = wait_pairing_signal(pairing) => {
-                Box::pin(self.service_pairing_data()).await;
-                return Ok(false);
-            },
+            () = send_flights::wait_until(username_deadline) => { self.start_username_delivery(); return Ok(false); },
             outcome = async {
                 match self.courier.as_mut() {
                     Some(courier) => courier.recv().await,
@@ -723,25 +798,62 @@ impl AccountRuntime {
     }
 
     async fn sync(&mut self) -> Result<bool, SdkError> {
+        let prx_activity = {
+            let _work =
+                crate::client::call::signal_trace::Work::start("maintenance_prx_erase", None);
+            match self.state.accounts.get(&self.id) {
+                Some(account) => crate::prx_owner::resume_history_erases(
+                    self.state.config.prx_client().as_deref(),
+                    &account.client,
+                    &self.state.config.data_root,
+                )
+                .await
+                .unwrap_or(false),
+                None => false,
+            }
+        };
+        let lease_activity = {
+            let _work =
+                crate::client::call::signal_trace::Work::start("maintenance_branch_lease", None);
+            Box::pin(self.maintain_branch_lease()).await?
+        };
         let deadline = tokio::time::Instant::now() + self.timeouts.sync;
         tokio::time::timeout_at(deadline, self.sync_pass())
             .await
             .map_err(|_| SdkError::LocalBus("background sync deadline exceeded".into()))?
+            .map(|active| active || lease_activity || prx_activity)
     }
 
     async fn sync_pass(&mut self) -> Result<bool, SdkError> {
+        let _work = crate::client::call::signal_trace::Work::start("sync_pass", None);
         self.refresh_networking_expiry().await;
         self.service_waiting_commands().await?;
-        self.maintain_pairing_own_sync().await;
+        {
+            let _work = crate::client::call::signal_trace::Work::start("maintenance_pairing", None);
+            self.maintain_pairing_own_sync().await;
+        }
         self.service_waiting_commands().await?;
         self.maintain_agent_record_broadcast();
-        self.maintain_agent_owner_contact().await;
+        {
+            let _work =
+                crate::client::call::signal_trace::Work::start("maintenance_agent_contact", None);
+            self.maintain_agent_owner_contact().await;
+        }
         self.service_waiting_commands().await?;
-        let activity = self.record_local_maintenance().await?;
+        let activity = {
+            let _work = crate::client::call::signal_trace::Work::start("maintenance_local", None);
+            self.record_local_maintenance().await?
+        };
         if let Some(account) = self.state.accounts.get(&self.id)
             && let Ok(pin) = crate::attachment_send::authority(&account.client)
         {
-            crate::attachment_send::hooks::sweep(account, &pin).await;
+            {
+                let _work = crate::client::call::signal_trace::Work::start(
+                    "maintenance_attachment_sweep",
+                    None,
+                );
+                crate::attachment_send::hooks::sweep(account, &pin).await;
+            }
         }
         // The local pass may have adopted the new primary. A rebind staged before that
         // adoption stays unqueued; this tick sends it, and later ticks retry until it is.

@@ -299,6 +299,17 @@ pub struct TcpTlsGatewayBidiStream {
     timeout: Duration,
 }
 
+// The provider logs the group of each key exchange; this line names the link it belonged to.
+fn log_quic_link(peer_addr: SocketAddr, server_name: &str) {
+    tracing::debug!(
+        target: crate::TLS_KX_LOG_TARGET,
+        link = "quic",
+        %peer_addr,
+        server_name,
+        "QUIC handshake complete"
+    );
+}
+
 // Add only connection metadata; never include TLS configuration, key material or request bodies.
 fn handshake_error(
     error: &quinn::ConnectionError,
@@ -338,6 +349,7 @@ impl QuicGatewayClient {
                 )));
             }
         };
+        log_quic_link(peer_addr, server_name);
         Ok(Self { connection, endpoint, timeout })
     }
 
@@ -372,7 +384,10 @@ impl QuicGatewayClient {
                 TransportError::Tls(message) => Err(QuicConnectPhase::HandshakeSecurity(message)),
                 other => Err(QuicConnectPhase::HandshakeFailed(other.to_string())),
             },
-            Ok(Ok(connection)) => Ok(Self { connection, endpoint, timeout: request_timeout }),
+            Ok(Ok(connection)) => {
+                log_quic_link(peer_addr, server_name);
+                Ok(Self { connection, endpoint, timeout: request_timeout })
+            }
         }
     }
 
@@ -632,6 +647,9 @@ pub(crate) async fn connect_gateway_tcp(
     let tcp = tokio::time::timeout(timeout, socket.connect(peer_addr))
         .await
         .map_err(|error| TransportError::Io(io::Error::new(io::ErrorKind::TimedOut, error)))??;
+    // A frame leaves as a length record and a body record; with Nagle the body waits one round
+    // trip for the acknowledgement of the length.
+    tcp.set_nodelay(true)?;
     Ok(tcp)
 }
 
@@ -669,6 +687,16 @@ impl TcpTlsGatewayClient {
             .await
             .map_err(|error| TransportError::Io(io::Error::new(io::ErrorKind::TimedOut, error)))?
             .map_err(TransportError::Io)?;
+        tracing::debug!(
+            target: crate::TLS_KX_LOG_TARGET,
+            link = "gateway-tcp-tls",
+            group = ?stream
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(rustls::crypto::SupportedKxGroup::name),
+            "TLS link established"
+        );
         Ok((
             Self,
             TcpTlsGatewayBidiStream {
@@ -710,6 +738,18 @@ impl QuicGatewayBidiStream {
 }
 
 impl TcpTlsGatewayBidiStream {
+    /// Frame an accepted server-side TLS stream with the same reader and deadlines as a client.
+    pub(crate) fn from_server(
+        stream: tokio_rustls::server::TlsStream<TcpStream>,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            frame_reader: crate::gateway_frame_reader::GatewayFrameReader::default(),
+            stream: tokio_rustls::TlsStream::Server(stream),
+            timeout,
+        }
+    }
+
     /// Read-only progress for a deterministic partial-frame integration barrier.
     #[cfg(feature = "itest-fingerprint")]
     #[doc(hidden)]
@@ -887,6 +927,38 @@ impl GatewaySessionFrameSink for quinn::SendStream {
 impl GatewaySessionFrameSource for quinn::RecvStream {
     fn recv_frame(&mut self) -> GatewaySessionFrameFuture<'_, Vec<u8>> {
         Box::pin(async move { read_quic_raw_frame(self).await })
+    }
+}
+
+/// A public client's receive half whose frame reads are charged to the gateway's inbound frame
+/// budget under the client's source key.
+pub struct IngressFrameSource<S> {
+    inner: S,
+    charge: crate::IngressCharge,
+}
+
+impl<S> IngressFrameSource<S> {
+    #[must_use]
+    pub fn new(inner: S, charge: crate::IngressCharge) -> Self {
+        Self { inner, charge }
+    }
+}
+
+impl GatewaySessionFrameSource for IngressFrameSource<quinn::RecvStream> {
+    fn recv_frame(&mut self) -> GatewaySessionFrameFuture<'_, Vec<u8>> {
+        Box::pin(async move {
+            crate::read_ingress_quic_frame(&mut self.inner, MAX_QUIC_FRAME_BYTES, &self.charge)
+                .await
+        })
+    }
+}
+
+impl GatewaySessionFrameSource for IngressFrameSource<ReadHalf<GatewayTcpTlsStream>> {
+    fn recv_frame(&mut self) -> GatewaySessionFrameFuture<'_, Vec<u8>> {
+        Box::pin(async move {
+            crate::read_ingress_stream_frame(&mut self.inner, MAX_QUIC_FRAME_BYTES, &self.charge)
+                .await
+        })
     }
 }
 

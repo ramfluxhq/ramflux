@@ -32,11 +32,9 @@ impl Fixture {
         let inner = g::Inner::decode(exact)?;
         let kind = inner.kind;
         let identity = inner.identity.ok_or("identity")?;
-        let route = match (kind, identity.group_id.as_deref()) {
-            (8, Some(group)) => Route::group_control(group),
-            (8 | 11 | 12, None) => Route::control(),
-            (6, _) => Route::receipt(),
-            (_, Some(group)) => Route::group_message(group),
+        let route = match kind {
+            8 | 11 | 12 => Route::control(),
+            6 => Route::receipt(),
             _ => Route::direct(),
         };
         let mut message = GatewayDirectMessage {
@@ -52,6 +50,12 @@ impl Fixture {
             created_at: crate::time::now_unix_timestamp(),
             ttl: 300,
         };
+        self.client.persist_observed_identity_directory_now(&target.manifest)?;
+        target.client.stage_candidate_pins(
+            self.manifest.custody.as_ref().ok_or("native custody")?,
+            &self.manifest.principal_commitment,
+        )?;
+        super::mls::ensure_dm(&self.client, &target.client, 0)?;
         let material = self.material_for(target)?;
         Ok(self.client.account_db()?.write_transaction(|| {
             let sealed = self.client.seal_generated_routed_prepared(
@@ -62,6 +66,7 @@ impl Fixture {
                 material,
             )?;
             crate::dm::gateway_generated_envelope_from_sealed(
+                &self.client,
                 &crate::bus::connection_manager::SessionMetadata::sealing_config_for(&self.config)?,
                 &mut message,
                 sealed,
@@ -91,6 +96,7 @@ async fn native_sibling_history_preserves_first_hand_origin_resends_and_revokes_
     let peer = Fixture::new("native-history-original-peer").await?;
     let (original, retained, conversation) =
         Box::pin(receive_first_hand(&mut source, &peer)).await?;
+    super::mls::ensure_dm(&source.client, &sibling.client, 0)?;
     source.client.start_generated_history_transfer(&sibling.config.device_id)?;
     let prepared =
         source.client.prepare_generated_history_delivery(&source.config)?.ok_or("history plan")?;
@@ -183,6 +189,7 @@ async fn history_preserves_created_at() -> TestResult {
     let (original, _, conversation) = Box::pin(receive_first_hand(&mut source, &peer)).await?;
     let id = ramflux_protocol::encode_base64url(&original.id);
     let authored_at = source.client.direct_message_by_id(&id)?.ok_or("source row")?.created_at;
+    super::mls::ensure_dm(&source.client, &sibling.client, 0)?;
     source.client.start_generated_history_transfer(&sibling.config.device_id)?;
     let prepared =
         source.client.prepare_generated_history_delivery(&source.config)?.ok_or("history plan")?;
@@ -232,7 +239,6 @@ pub(crate) async fn author_first_hand(
     };
     let prepared = source.client.prepare_authored_message(
         &mut message,
-        None,
         &g::Message { text: text.into(), ..Default::default() },
     )?;
     let envelope = source.seal_inner_to_with_id(peer, &prepared.wire, &message.envelope_id)?;

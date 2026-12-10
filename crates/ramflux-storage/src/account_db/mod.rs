@@ -38,8 +38,9 @@ mod backup_selector_admission;
 mod backup_self_sync;
 #[cfg(test)]
 mod backup_self_sync_tests;
-mod backup_shared_groups;
+pub mod block_sync;
 pub mod bot;
+pub(crate) mod checkpoint_writer;
 mod contact_consent;
 mod contact_request_retention;
 mod contact_requests;
@@ -53,13 +54,8 @@ mod event_counter;
 mod files;
 pub mod friend;
 pub(crate) mod full_transfer;
-mod group_device_address;
-mod group_key_safety;
-pub mod group_pending;
-mod group_retention;
-mod group_snapshot;
-pub mod groups;
 pub mod history;
+pub mod mls_kv;
 #[cfg(any(test, feature = "test-instrumentation"))]
 mod test_busy;
 pub use attachment_retirement::{NativeGrantAssociation, PendingAttachmentRetirement};
@@ -94,17 +90,11 @@ pub(crate) mod username_directory;
 pub use residue::{
     ResidueHit, ResidueScan, ResidueScanStatus, ResidueTable, ResidueTableStatus, residue_needles,
 };
+mod call_settings;
 pub mod restore_floor;
 pub mod runtime;
 pub(crate) mod safety_verification;
 mod self_sync_retirement;
-mod shared_group_delivery;
-pub(crate) mod shared_group_denials;
-mod shared_group_floor_index;
-mod shared_group_heads;
-mod shared_group_members;
-mod shared_group_removals;
-mod shared_group_state;
 pub mod surface;
 mod task;
 #[cfg(test)]
@@ -145,6 +135,20 @@ impl AccountDb {
         local_account_id: &str,
         key: &AccountDbKey,
     ) -> Result<Self, StorageError> {
+        Self::open_with_statement_cache(index, local_account_id, key, StatementCache::default())
+    }
+
+    /// Opens the account like [`Self::open`], with the writer's compiled-statement cache
+    /// sized by `statement_cache` (kept across park and reopen).
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::open`].
+    pub fn open_with_statement_cache(
+        index: &AccountIndex,
+        local_account_id: &str,
+        key: &AccountDbKey,
+        statement_cache: StatementCache,
+    ) -> Result<Self, StorageError> {
         // Preserve AccountNotFound, then select the generation under ownership.
         crate::account_erase::refuse_removed(&index.account(local_account_id)?)?;
         #[cfg(test)]
@@ -155,7 +159,7 @@ impl AccountDb {
         crate::account_erase::refuse_removed(&account)?;
         let path = index.root().join(&account.db_relative_path);
         crate::schema_generation::creation::initialize_if_absent(&path, Some(key))?;
-        let connection = Connection::open_account_writer(&path, writer)?;
+        let connection = Connection::open_account_writer(&path, writer, statement_cache)?;
         // If G2 raced between selecting the path and capturing this worker's epoch,
         // refuse before its first SQL (including migrations) can touch the old file.
         if index.account(local_account_id)? != account {
@@ -199,7 +203,6 @@ impl AccountDb {
             volatile_presence: RefCell::new(BTreeMap::new()),
         };
         crate::schema_contact_requests::upgrade(&db.connection)?;
-        crate::schema_shared_group::upgrade(&db.connection)?;
         db.enable_runtime()?;
         db.complete_footprint_migration()?;
         mac_subkeys::initialize_managed(&db.connection, key, fresh)?;
@@ -207,8 +210,6 @@ impl AccountDb {
         crate::schema_device_namespace::upgrade(&db.connection)?;
         crate::schema_identity_keys::upgrade(&db.connection)?;
         crate::schema_receipt_identity::upgrade(&db.connection)?;
-        crate::schema_group_sender_identity::upgrade(&db.connection)?;
-        crate::schema_group_control_identity::upgrade(&db.connection)?;
         db.maintain_object_retention()?;
         Ok(db)
     }
@@ -354,6 +355,9 @@ mod backup_contact_tests;
 
 #[cfg(test)]
 mod backup_consent_tests;
+
+#[cfg(test)]
+mod contact_consent_tests;
 
 #[cfg(test)]
 mod backup_missing_tests;

@@ -29,7 +29,6 @@ pub struct Catalog {
 
 /// One chat-capable model row. `credentials_ready: None` means unknown, which is treated as not ready.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CatalogModel {
     pub provider: String,
     pub model: String,
@@ -39,20 +38,17 @@ pub struct CatalogModel {
 
 /// One tool on Main's published surface.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CatalogTool {
     pub name: String,
     pub read_only: bool,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireDefaults {
     autonomy: Autonomy,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireCatalog {
     prx_version: String,
     revision: CatalogRevision,
@@ -122,9 +118,11 @@ mod tests {
     }
 
     #[test]
-    fn unknown_top_level_field_fails_closed() {
-        let bad = body(r#","limits":{}"#, "full", HEX);
-        assert!(matches!(Catalog::from_body(bad.as_bytes()), Err(PrxError::Protocol { .. })));
+    fn unknown_top_level_field_is_ignored() {
+        let extended = body(r#","limits":{}"#, "full", HEX);
+        let catalog =
+            Catalog::from_body(extended.as_bytes()).expect("test: unknown catalog fields ignored");
+        assert_eq!(catalog.revision.as_str(), HEX, "unknown fields preserve catalog revision");
     }
 
     #[test]

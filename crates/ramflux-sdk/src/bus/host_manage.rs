@@ -46,6 +46,7 @@ struct Body {
 pub(super) async fn respond(
     incoming: &mut Incoming,
     channel: Arc<PrivateCredentialChannel>,
+    supervisor: &super::supervisor::Supervisor,
 ) -> Result<Zeroizing<Vec<u8>>, SdkError> {
     let request = incoming.frame()?;
     if request.kind != LocalBusFrameKind::Request {
@@ -60,10 +61,22 @@ pub(super) async fn respond(
     let mut raw = std::mem::take(&mut request.body);
     let parsed = decode(&mut raw);
     match parsed {
-        Ok(body) => match apply(body, &channel).await {
-            Ok(status) => super::custody_response::success(request, status),
-            Err(error) => super::custody_response::error(request, &error),
-        },
+        Ok(body) => {
+            let action = body.action.clone();
+            match apply(body, &channel).await {
+                Ok(status) => {
+                    if let Err(error) = supervisor.configure_agent_hosts(&status, &action).await {
+                        return super::custody_response::error(request, &error);
+                    }
+                    let mut result = serde_json::to_value(status)?;
+                    if let Some(result) = result.as_object_mut() {
+                        result.insert("agent_hosts".into(), supervisor.agent_host_status());
+                    }
+                    super::custody_response::success(request, result)
+                }
+                Err(error) => super::custody_response::error(request, &error),
+            }
+        }
         Err(error) => super::custody_response::error(request, &error),
     }
 }

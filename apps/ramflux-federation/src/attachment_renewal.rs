@@ -236,17 +236,7 @@ impl Forwarder for LocalRouter<'_> {
         body: Vec<u8>,
         deadline: Instant,
     ) -> Result<Vec<u8>, RenewalRefusal> {
-        let tls = ramflux_transport::BoundedHttpTls::new(&self.0.tls, &self.0.server_name, None)
-            .map_err(transport)?;
-        ramflux_transport::bounded_http_post(ramflux_transport::BoundedHttpPost {
-            endpoint: &self.0.endpoint,
-            path,
-            body: &body,
-            tls: Some(&tls),
-            deadline,
-            max_bytes: MAX_BODY,
-        })
-        .map_err(transport)
+        router_post(self.0, path, &body, deadline, MAX_BODY)
     }
 }
 
@@ -263,24 +253,89 @@ impl Forwarder for AdmittedPeer<'_> {
         body: Vec<u8>,
         deadline: Instant,
     ) -> Result<Vec<u8>, RenewalRefusal> {
-        let state = self.state.snapshot().map_err(transport)?;
-        let route = state.route(node).ok_or(RenewalRefusal::SourceUnknown)?;
-        let endpoint =
-            crate::peer_pin::checked_forward_endpoint_until(node, &route.endpoint, deadline)
-                .map_err(transport)?;
-        let ca = state.pinned_peer_ca_cert_pem(node).ok_or(RenewalRefusal::SourceUnknown)?;
-        let tls = ramflux_transport::BoundedHttpTls::new(self.tls, FEDERATION_SERVICE, Some(&[ca]))
-            .map_err(transport)?;
-        ramflux_transport::bounded_http_post(ramflux_transport::BoundedHttpPost {
-            endpoint: &endpoint,
-            path,
-            body: &body,
-            tls: Some(&tls),
-            deadline,
-            max_bytes: MAX_BODY,
-        })
-        .map_err(transport)
+        peer_post(
+            self.state,
+            self.tls,
+            ForwardRequest {
+                node,
+                path,
+                body,
+                deadline,
+                limits: ForwardLimits {
+                    reply_bytes: MAX_BODY,
+                    capability: ramflux_node_core::ATTACHMENT_RENEWAL_CAPABILITY,
+                },
+            },
+        )
     }
+}
+
+pub(super) struct ForwardLimits {
+    pub reply_bytes: usize,
+    pub capability: &'static str,
+}
+
+pub(super) struct ForwardRequest<'a> {
+    pub node: &'a str,
+    pub path: &'a str,
+    pub body: Vec<u8>,
+    pub deadline: Instant,
+    pub limits: ForwardLimits,
+}
+
+pub(super) fn peer_post(
+    state: &crate::SharedFederationTrustState,
+    tls: &ramflux_transport::MeshTlsConfig,
+    request: ForwardRequest<'_>,
+) -> Result<Vec<u8>, RenewalRefusal> {
+    let ForwardRequest { node, path, body, deadline, limits } = request;
+    let state = state.snapshot().map_err(transport)?;
+    if !state.can_deliver_to(node, crate::now_unix_seconds().map_err(transport)?)
+        || !state.negotiated_capabilities(node).is_some_and(|caps| caps.contains(limits.capability))
+    {
+        return Err(RenewalRefusal::SourceUnknown);
+    }
+    let route = state.route(node).ok_or(RenewalRefusal::SourceUnknown)?;
+    crate::node_directory::sanction::check_peer(
+        node,
+        state.pinned_node_public_key(node).as_deref(),
+        "renewal",
+    )
+    .map_err(|_| RenewalRefusal::SourceUnknown)?;
+    let endpoint = crate::peer_pin::checked_forward_endpoint_until(node, &route.endpoint, deadline)
+        .map_err(transport)?;
+    let ca = state.pinned_peer_ca_cert_pem(node).ok_or(RenewalRefusal::SourceUnknown)?;
+    let tls = ramflux_transport::BoundedHttpTls::new(tls, FEDERATION_SERVICE, Some(&[ca]))
+        .map_err(transport)?;
+    ramflux_transport::bounded_http_post(ramflux_transport::BoundedHttpPost {
+        endpoint: &endpoint,
+        path,
+        body: &body,
+        tls: Some(&tls),
+        deadline,
+        max_bytes: limits.reply_bytes,
+    })
+    .map_err(transport)
+}
+
+pub(super) fn router_post(
+    router: &crate::RouterMeshClient,
+    path: &str,
+    body: &[u8],
+    deadline: Instant,
+    reply_max: usize,
+) -> Result<Vec<u8>, RenewalRefusal> {
+    let tls = ramflux_transport::BoundedHttpTls::new(&router.tls, &router.server_name, None)
+        .map_err(transport)?;
+    ramflux_transport::bounded_http_post(ramflux_transport::BoundedHttpPost {
+        endpoint: &router.endpoint,
+        path,
+        body,
+        tls: Some(&tls),
+        deadline,
+        max_bytes: reply_max,
+    })
+    .map_err(transport)
 }
 
 fn view_of(
@@ -292,7 +347,13 @@ fn view_of(
     let Ok(snapshot) = state.snapshot() else {
         return PeerView { advertised, admitted: false, negotiated: false };
     };
-    let admitted = crate::now_unix_seconds().is_ok_and(|now| snapshot.can_deliver_to(node, now));
+    let admitted = crate::now_unix_seconds().is_ok_and(|now| snapshot.can_deliver_to(node, now))
+        && crate::node_directory::sanction::check_peer(
+            node,
+            snapshot.pinned_node_public_key(node).as_deref(),
+            "renewal",
+        )
+        .is_ok();
     let negotiated = snapshot
         .negotiated_capabilities(node)
         .is_some_and(|caps| caps.contains(ramflux_node_core::ATTACHMENT_RENEWAL_CAPABILITY));
@@ -323,6 +384,16 @@ fn pin_answer_for(
         return Ok(ramflux_node_core::PinAnswer::Unavailable);
     }
     let snapshot = state.snapshot()?;
+    // A sanctioned peer gets no pin from this node (section 3a point 4; refuse mode only).
+    if crate::node_directory::sanction::check_peer(
+        node_id,
+        snapshot.pinned_node_public_key(node_id).as_deref(),
+        "renewal_pin",
+    )
+    .is_err()
+    {
+        return Ok(ramflux_node_core::PinAnswer::SourceUnknown);
+    }
     Ok(state.attachment_authority().answer(store, &snapshot, node_id, crate::now_unix_seconds()?))
 }
 

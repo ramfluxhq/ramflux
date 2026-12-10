@@ -19,6 +19,7 @@ impl HomeService {
     ) -> Result<w::NativeUsernameReply> {
         match action {
             w::NativeUsernameAction::ReplyAuthorize {
+                accepted,
                 peer_root,
                 conversation_id,
                 operation_id,
@@ -28,45 +29,106 @@ impl HomeService {
                     &peer_root,
                     &conversation_id,
                     &operation_id,
+                    accepted,
                 )?;
+                self.publish_open_account(root)?;
                 Ok(w::NativeUsernameReply::ReplyAuthorized { permission })
             }
+            w::NativeUsernameAction::ReplyDelete { peer_root } => {
+                self.directory.delete_reach_grant(root, &peer_root)?;
+                self.publish_open_account(root)?;
+                Ok(w::NativeUsernameReply::ReplyDeleted { peer_root })
+            }
             w::NativeUsernameAction::ReachGet => {
-                self.report_reach(root)?;
+                self.publish_open_account(root)?;
                 Ok(w::NativeUsernameReply::Reach {
                     state: Box::new(self.reach_state(root, authority, history)?),
                 })
             }
             w::NativeUsernameAction::ReachSet { policy } => {
-                self.report_reach(root)?;
-                let state = self.directory.commit_reach(
+                let mut state = self.directory.commit_reach(
                     *policy,
                     authority,
                     history,
                     crate::now_unix_seconds()?,
                 )?;
-                self.report_reach(root)?;
+                // Resolve responses carry the centre's retained reach record. Publish this
+                // owner's new floor before acknowledging it, so profile fetches see the same
+                // revision at the centre and at this home. Replays also repair a lost exchange.
+                let _ = self.client.revalidate(&self.directory, root, None)?;
+                self.publish_open_account(root)?;
+                state.grants = self.directory.reach_grants(root)?;
                 Ok(w::NativeUsernameReply::Reach { state: Box::new(state) })
+            }
+            w::NativeUsernameAction::RelationshipReport {
+                expected_revision,
+                accepted,
+                blocked,
+                decisions,
+            } => {
+                let committed = self.directory.commit_relationship(
+                    root,
+                    expected_revision,
+                    &accepted,
+                    &blocked,
+                    &decisions,
+                )?;
+                let (row, conflict) = match committed {
+                    directory::RelationshipCommit::Stored(row) => (row, false),
+                    directory::RelationshipCommit::Conflict(row) => (row, true),
+                };
+                if !conflict {
+                    self.publish_open_account(root)?;
+                }
+                Ok(w::NativeUsernameReply::Relationship {
+                    revision: row.revision,
+                    conflict,
+                    decisions: row.decisions,
+                })
             }
             _ => refuse("unsupported reach action"),
         }
     }
 
-    fn report_reach(&self, root: &str) -> Result<()> {
-        match self
-            .client
-            .exchange_blocking(root, &directory::DirectoryRequest::Status { operation_id: None })?
-        {
-            directory::AuthorityResponse::Receipt { .. } => Ok(()),
-            directory::AuthorityResponse::Refused { failure }
-                if failure.code == w::DirectoryCode::NotFound =>
-            {
-                Ok(())
+    pub(super) fn publish_open_account(&self, root: &str) -> Result<()> {
+        let Some(body) = self.directory.open_account_projection(root)? else {
+            return Ok(());
+        };
+        let _: serde_json::Value =
+            crate::router_post_json(&self.client.router, "/internal/open-account/policy", &body)?;
+        Ok(())
+    }
+
+    pub(super) async fn reconcile_open_accounts(
+        self: std::sync::Arc<Self>,
+        shutdown: tokio_util::sync::CancellationToken,
+    ) {
+        let mut cursor: Option<String> = None;
+        loop {
+            if shutdown.is_cancelled() {
+                return;
             }
-            directory::AuthorityResponse::Refused { failure } => {
-                Err(directory::CheckpointError::Directory(failure.code).into())
+            match self.directory.open_account_projection_roots(cursor.as_deref(), 128) {
+                Ok(roots) => {
+                    cursor = roots.last().cloned();
+                    for root in roots {
+                        let owner = self.clone();
+                        let job =
+                            tokio::task::spawn_blocking(move || owner.publish_open_account(&root));
+                        tokio::select! {
+                            () = shutdown.cancelled() => return,
+                            outcome = job => if !matches!(outcome, Ok(Ok(()))) {
+                                tracing::warn!("open account projection remains queued");
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "open account projection scan deferred");
+                    cursor = None;
+                }
             }
-            _ => refuse("reach reporting response mismatch"),
+            tokio::select! { () = shutdown.cancelled() => return, () = tokio::time::sleep(std::time::Duration::from_secs(2)) => {} }
         }
     }
 
@@ -84,6 +146,7 @@ impl HomeService {
             authority: Box::new(authority),
             history: Box::new(history.clone()),
             conflict: false,
+            grants: self.directory.reach_grants(root)?,
         })
     }
 }

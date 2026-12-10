@@ -71,6 +71,9 @@ fn claimed_scope(
         created_at: crate::time::now_unix_timestamp(),
         ttl: source.client.content_ttl()?,
     };
+    source.client.persist_observed_identity_directory_now(&target.manifest)?;
+    target.client.persist_observed_identity_directory_now(&source.manifest)?;
+    crate::client::native_test_support::mls::ensure_dm(&source.client, &target.client, 0)?;
     let material: SendMaterial = source.material_for(target)?;
     let route = if matches!(content.value, Some(g::content::Value::Receipt(_))) {
         Route::receipt()
@@ -80,7 +83,7 @@ fn claimed_scope(
     // The ordinary producer correctly refuses this claimed foreign scope. An
     // adversary can still seal and sign it with its own real pair credentials.
     let sealed = source.client.account_db()?.write_transaction(|| {
-        let (mut session, header, bundle) = source.client.prepared_send_pair(
+        let (_session, _header, _bundle) = source.client.prepared_send_pair(
             &source.config,
             &message,
             material,
@@ -93,13 +96,11 @@ fn claimed_scope(
             SealPair {
                 local: &source.config.device_id,
                 remote: target.client.owned_device_identity()?.storage_key(),
-                session: &mut session,
-                header,
-                bundle,
             },
         )
     })?;
     let envelope = crate::dm::gateway_generated_envelope_from_sealed(
+        &source.client,
         &crate::bus::connection_manager::SessionMetadata::sealing_config_for(&source.config)?,
         &mut message,
         sealed,

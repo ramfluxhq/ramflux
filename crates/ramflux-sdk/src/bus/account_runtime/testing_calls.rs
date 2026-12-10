@@ -207,6 +207,7 @@ impl NativeCallAccount {
         custodian: Option<&Self>,
         names: &Names,
     ) -> Result<Self, SdkError> {
+        crate::mls::init_process_crypto()?;
         std::fs::create_dir_all(root)?;
         let vault = Arc::new(Vault::default());
         let (id, device, passphrase, record) = match custodian {
@@ -389,7 +390,7 @@ impl NativeCallAccount {
         .with_collapse_key_from_x3dh_sk(&[17; 32], &[4; 32])?;
         self.client.persist_pair(&own, &remote, &[4; 32], &send)?;
         peer.client.persist_pair(&remote, &own, &[4; 32], &recv)?;
-        Ok(())
+        crate::client::mls_test_fixture::install_dm(&self.client, &peer.client)
     }
 
     /// Install explicit friend consent for a native call peer before receiving ciphertext.

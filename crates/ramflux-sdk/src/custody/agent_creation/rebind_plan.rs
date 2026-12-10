@@ -157,6 +157,7 @@ fn rebind_plan(
             object_hash(certificate).map_err(|_| SdkError::CustodySetupInvalid)?,
         ),
         next_range,
+        parent: None,
     })
 }
 

@@ -18,4 +18,7 @@ sealed key, records the abandoned reservation for retirement, and advances the
 prepare generation. The retry draws a fresh key, object ID and upload ID before
 sealing again. It never encrypts new plaintext under the abandoned key.
 
-This behavior adds no bus method, C ABI symbol or progress API.
+`conversation.send.pending` lists those unfinished prepare sends. It does not
+resume them. Closing the app connection stops the upload worker and leaves the
+send parked; the client replays `conversation.send` with the same operation and
+intent.

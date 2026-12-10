@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Sylvode LLC
 
-//! One Auth-HPKE confirmation plus RFC9180 Export; bulk data never uses repeated HPKE Seal.
+//! One `AuthPSK` HPKE confirmation plus RFC 9180 Export; bulk data never uses repeated HPKE Seal.
+//! The PSK is the 32-byte hybrid (ML-KEM ‖ X25519) transfer secret of the confirmed SAS, so the
+//! exported data keys depend on ML-KEM even though the HPKE KEM itself is X25519 Auth.
 use super::{
     CryptoError, Deserializable, HpkeSecrets, KemEnc, OpModeS, SeededCsPrng, SuiteAead, SuiteKdf,
-    SuiteKem, auth_receiver_mode, enc_bytes, local_and_peer, setup_receiver, setup_sender_with_rng,
+    SuiteKem, TRANSFER_PSK_ID, enc_bytes, local_and_peer, require_transfer_psk, setup_receiver,
+    setup_sender_with_rng,
 };
+use ::hpke::{OpModeR, PskBundle};
 use ramflux_protocol::{
     custody::pairing::{PairingWire, full_transfer::DataBinding},
     decode_base64url,
@@ -17,6 +21,14 @@ pub struct FullDataKeys {
     pub(crate) initiator: Zeroizing<[u8; 32]>,
     pub(crate) responder: Zeroizing<[u8; 32]>,
     pub(crate) packet_context: Zeroizing<Vec<u8>>,
+}
+/// Locally pinned scope of one full-transfer HPKE setup: transcript hash, data binding and the
+/// 32-byte hybrid transfer PSK of the confirmed SAS (`AuthPSK`).
+#[derive(Clone, Copy)]
+pub struct FullHpkeScope<'a> {
+    pub th: &'a [u8; 32],
+    pub binding: &'a DataBinding,
+    pub psk: &'a [u8; 32],
 }
 pub struct FullSenderSetup {
     pub enc: [u8; 32],
@@ -86,23 +98,27 @@ fn export_keys(
     Ok(keys)
 }
 /// Fresh SAS-committed Auth key and recipient key; never use ordinary branch secrets as HPKE input.
+/// `AuthPSK` with the confirmed SAS's 32-byte hybrid transfer PSK; an all-zero PSK is refused.
 /// The coordinator waits for authenticated Ready before transmitting the encrypted manifest.
 /// # Errors
 /// Refuses malformed bindings, noncontributory/reflected keys, missing entropy or HPKE failure.
 pub fn setup_full_sender(
     mut sender: HpkeSecrets,
     recipient: &[u8; 32],
-    th: &[u8; 32],
-    binding: &DataBinding,
+    scope: FullHpkeScope<'_>,
 ) -> Result<FullSenderSetup, CryptoError> {
+    let FullHpkeScope { th, binding, psk } = scope;
     let result = (|| {
+        require_transfer_psk(psk)?;
+        let bundle = PskBundle::new(psk, TRANSFER_PSK_ID)
+            .map_err(|_| CryptoError::Pairing("transfer_psk"))?;
         let keys = local_and_peer(sender.as_bytes(), recipient)?;
         let mut seed = Zeroizing::new([0; 32]);
         getrandom::fill(seed.as_mut()).map_err(|_| CryptoError::Pairing("entropy"))?;
         let mut rng = SeededCsPrng::from_seed(&seed);
         seed.zeroize();
         let (enc, mut context) = setup_sender_with_rng::<SuiteAead, SuiteKdf, SuiteKem>(
-            &OpModeS::Auth((keys.local_sk, keys.local_pk)),
+            &OpModeS::AuthPsk((keys.local_sk, keys.local_pk), bundle),
             &keys.peer_pk,
             &info(th, binding)?,
             &mut rng,
@@ -125,6 +141,7 @@ pub fn setup_full_sender(
     result
 }
 /// Verify the single bounded confirmation, then export direction-separated packet keys.
+/// The 32-byte hybrid transfer PSK must be the sender's; an all-zero PSK is refused.
 /// # Errors
 /// Refuses another sender/transcript/epoch/context or an altered/noncanonical confirmation.
 pub fn open_full_receiver(
@@ -132,17 +149,20 @@ pub fn open_full_receiver(
     sender: &[u8; 32],
     enc: &[u8; 32],
     confirmation: &[u8],
-    th: &[u8; 32],
-    binding: &DataBinding,
+    scope: FullHpkeScope<'_>,
 ) -> Result<FullDataKeys, CryptoError> {
+    let FullHpkeScope { th, binding, psk } = scope;
     let result = (|| {
         if confirmation.len() > DataBinding::LIMIT + 16 {
             return Err(CryptoError::Pairing("payload_size"));
         }
+        require_transfer_psk(psk)?;
+        let bundle = PskBundle::new(psk, TRANSFER_PSK_ID)
+            .map_err(|_| CryptoError::Pairing("transfer_psk"))?;
         let keys = local_and_peer(recipient.as_bytes(), sender)?;
         let enc = KemEnc::from_bytes(enc).map_err(|_| CryptoError::Pairing("enc"))?;
         let mut context = setup_receiver::<SuiteAead, SuiteKdf, SuiteKem>(
-            &auth_receiver_mode(keys.peer_pk),
+            &OpModeR::AuthPsk(keys.peer_pk, bundle),
             &keys.local_sk,
             &enc,
             &info(th, binding)?,

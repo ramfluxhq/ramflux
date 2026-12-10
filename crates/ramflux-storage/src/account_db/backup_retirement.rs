@@ -7,7 +7,7 @@ use crate::StorageError;
 use rusqlite::params;
 pub(super) fn archive_outbound_state(db: &rusqlite::Connection) -> rusqlite::Result<()> {
     super::message_footprint::ensure_archive_actor_table(db)?;
-    db.execute_batch("CREATE TABLE IF NOT EXISTS backup_archived_actor_state(source TEXT NOT NULL,state_kind TEXT NOT NULL,state_json BLOB NOT NULL,PRIMARY KEY(source,state_kind)); INSERT OR IGNORE INTO backup_archived_actor_state SELECT 'restore',state_kind,state_json FROM runtime_actor_state WHERE state_kind LIKE 'dm-pair/%'; INSERT OR IGNORE INTO runtime_actor_state SELECT 'backup/inactive-pair/'||substr(state_kind,17),CAST(strftime('%s','now') AS BLOB) FROM runtime_actor_state WHERE state_kind LIKE 'dm-pair/session/%'; DELETE FROM runtime_actor_state WHERE state_kind LIKE 'dm-pair/active/%' OR state_kind LIKE 'dm-pair/reset-work/%' OR state_kind LIKE 'dm-pair/bootstrap/%'; DELETE FROM projection_checkpoint WHERE last_event_id IN (SELECT event_id FROM local_event_log WHERE event_type='group.sender_key.state' AND CASE WHEN json_valid(CAST(event_body AS TEXT)) THEN json_extract(CAST(event_body AS TEXT),'$.session_snapshot.is_initiator_side') END=1); INSERT OR IGNORE INTO backup_archived_actor_state SELECT 'restore',state_kind,state_json FROM runtime_actor_state WHERE state_kind LIKE 'own-device/send/%' OR state_kind LIKE 'own-copy/prepared/%' OR state_kind LIKE 'own-device/history-container/%'; DELETE FROM runtime_actor_state WHERE state_kind LIKE 'own-device/send/%' OR state_kind LIKE 'own-copy/prepared/%' OR state_kind LIKE 'own-device/history-container/%'; DELETE FROM outbox_queue;")?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS backup_archived_actor_state(source TEXT NOT NULL,state_kind TEXT NOT NULL,state_json BLOB NOT NULL,PRIMARY KEY(source,state_kind)); INSERT OR IGNORE INTO backup_archived_actor_state SELECT 'restore',state_kind,state_json FROM runtime_actor_state WHERE state_kind LIKE 'dm-pair/%'; INSERT OR IGNORE INTO runtime_actor_state SELECT 'backup/inactive-pair/'||substr(state_kind,17),CAST(strftime('%s','now') AS BLOB) FROM runtime_actor_state WHERE state_kind LIKE 'dm-pair/session/%'; DELETE FROM runtime_actor_state WHERE state_kind LIKE 'dm-pair/active/%' OR state_kind LIKE 'dm-pair/reset-work/%' OR state_kind LIKE 'dm-pair/bootstrap/%'; INSERT OR IGNORE INTO backup_archived_actor_state SELECT 'restore',state_kind,state_json FROM runtime_actor_state WHERE state_kind LIKE 'own-device/send/%' OR state_kind LIKE 'own-copy/prepared/%' OR state_kind LIKE 'own-device/history-container/%'; DELETE FROM runtime_actor_state WHERE state_kind LIKE 'own-device/send/%' OR state_kind LIKE 'own-copy/prepared/%' OR state_kind LIKE 'own-device/history-container/%'; DELETE FROM outbox_queue;")?;
     Ok(())
 }
 
@@ -70,10 +70,10 @@ impl AccountDb {
     /// Returns SQL errors. Legacy boolean markers acquire one durable migration deadline.
     pub fn expire_backup_pairs(&self, at: i64) -> Result<(), StorageError> {
         self.write_transaction(||->Result<(),StorageError>{
-            self.connection.execute("UPDATE runtime_actor_state SET state_json=CAST(?1 AS BLOB) WHERE state_kind LIKE 'backup/inactive-pair/%' AND CAST(state_json AS TEXT) IN ('true','false')",params![at.to_string()])?;
+            self.connection.execute("UPDATE runtime_actor_state SET state_json=CAST(?1 AS BLOB) WHERE state_kind>='backup/inactive-pair/' AND state_kind<'backup/inactive-pair0' AND CAST(state_json AS TEXT) IN ('true','false')",params![at.to_string()])?;
             let mut after=String::new();
             loop {
-                let mut q=self.connection.prepare("SELECT substr(state_kind,length('backup/inactive-pair/')+1) FROM runtime_actor_state WHERE state_kind LIKE 'backup/inactive-pair/%' AND CAST(state_json AS INTEGER)<=?1 AND state_kind>?2 ORDER BY state_kind LIMIT 64")?;
+                let mut q=self.connection.prepare("SELECT substr(state_kind,length('backup/inactive-pair/')+1) FROM runtime_actor_state WHERE state_kind>='backup/inactive-pair/' AND state_kind<'backup/inactive-pair0' AND CAST(state_json AS INTEGER)<=?1 AND state_kind>?2 ORDER BY state_kind LIMIT 64")?;
                 let ids=q.query_map(params![at.saturating_sub(86400),after],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
                 if ids.is_empty(){break;}
                 for id in ids {

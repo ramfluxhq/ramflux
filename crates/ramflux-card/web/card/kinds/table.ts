@@ -4,15 +4,21 @@ import { el, button, number } from '../parts/primitives';
 import { icon } from './icon';
 export function table(columns: {
     label: string;
+    align?: string;
 }[], rows: unknown[][], ctx: Context, limit = 8): HTMLElement { const wrap = el('div', 'rf-table'), t = el('table'), thead = el('thead'), head = el('tr'); for (const col of columns) {
     const th = el('th', '', col.label);
     th.scope = 'col';
+    if (col.align)
+        th.dataset.align = col.align;
     head.append(th);
 } thead.append(head); t.append(thead); const body = el('tbody'); for (const row of rows.slice(0, limit)) {
     const tr = el('tr');
-    for (const value of row) {
+    for (const [index, value] of row.entries()) {
         const cell = el('td');
         cell.dataset.type = typeof value;
+        const align = columns[index]?.align;
+        if (align)
+            cell.dataset.align = align;
         if (typeof value === 'boolean') {
             const spoken = el('span', 'rf-sr-only', value ? 'Yes' : 'No');
             cell.append(spoken, value ? icon('check') : el('span', 'rf-secondary', '—'));

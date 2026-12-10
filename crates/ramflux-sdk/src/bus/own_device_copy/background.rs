@@ -15,7 +15,7 @@ use crate::client::{
 use crate::prelude::{LocalBusAccountState, now_unix_timestamp};
 use crate::{SdkDeviceManifestResponse, SdkError};
 use ramflux_protocol::Envelope;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 use zeroize::Zeroize;
 
 pub(crate) struct Plan {
@@ -24,6 +24,7 @@ pub(crate) struct Plan {
     fingerprint: serde_json::Value,
     config: crate::SealingConfig,
     root: String,
+    owner_trace: Option<(String, String)>,
     manifest: Option<SdkDeviceManifestResponse>,
     cached_manifest: bool,
 }
@@ -74,7 +75,10 @@ impl OwnCopyWork {
         }
     }
 }
-pub(crate) async fn run(context: SessionContext, writer: mpsc::Sender<AccountWork>) {
+pub(crate) async fn run(
+    context: SessionContext,
+    writer: crate::bus::connection_manager::WorkSender,
+) {
     let mut cancel = context.cancel.clone();
     loop {
         let result = tokio::select! {biased; _=cancel.changed()=>break, result=pass(&context,&writer)=>result};
@@ -93,7 +97,7 @@ pub(crate) async fn run(context: SessionContext, writer: mpsc::Sender<AccountWor
 }
 async fn pass(
     context: &SessionContext,
-    writer: &mpsc::Sender<AccountWork>,
+    writer: &crate::bus::connection_manager::WorkSender,
 ) -> Result<bool, SdkError> {
     let generation = context.generation;
     let (reply, response) = oneshot::channel();
@@ -103,7 +107,7 @@ async fn pass(
 }
 async fn deliver_plan(
     context: &SessionContext,
-    writer: &mpsc::Sender<AccountWork>,
+    writer: &crate::bus::connection_manager::WorkSender,
     mut plan: Plan,
 ) -> Result<bool, SdkError> {
     let generation = context.generation;
@@ -175,14 +179,22 @@ async fn deliver_plan(
             plan
         }
     };
+    trace_owner_plan(&plan.plan, "submit");
     let outcome = fanout(context, &plan).await;
+    trace_owner_plan(
+        &plan.plan,
+        if outcome.is_ok() { "submit_accepted" } else { "submit_deferred" },
+    );
     let (reply, response) = oneshot::channel();
     send(writer, OwnCopyWork::Complete { generation, plan: Box::new(plan), outcome, reply })
         .await?;
     response.await.map_err(|_| stopped())??;
     Ok(true)
 }
-async fn send(writer: &mpsc::Sender<AccountWork>, work: OwnCopyWork) -> Result<(), SdkError> {
+async fn send(
+    writer: &crate::bus::connection_manager::WorkSender,
+    work: OwnCopyWork,
+) -> Result<(), SdkError> {
     writer.send(AccountWork::OwnCopy(Box::new(work))).await.map_err(|_| stopped())
 }
 fn stopped() -> SdkError {
@@ -226,6 +238,7 @@ fn finish(
     })
 }
 fn prepare(account: &LocalBusAccountState) -> Result<Option<Plan>, SdkError> {
+    account.client.ensure_fanout()?;
     let now = now_unix_timestamp();
     for (key, mut work) in pending_ordered(&account.client, now)? {
         if work.intent.expiry() <= now
@@ -285,11 +298,13 @@ fn prepare(account: &LocalBusAccountState) -> Result<Option<Plan>, SdkError> {
         } else {
             None
         };
+        let owner_trace = owner_trace(&work);
         return Ok(Some(Plan {
             fingerprint: serde_json::to_value(&work)?,
             work,
             key,
             root: account.client.surface_local_root_commitment()?,
+            owner_trace,
             config: account.sealing_config()?,
             cached_manifest: manifest.is_some(),
             manifest,
@@ -313,6 +328,9 @@ fn draft(
     if !current(account, &plan)? {
         return Ok(None);
     }
+    let Some(plan) = refresh_planned_block_broadcast(account, plan)? else {
+        return Ok(None);
+    };
     if let Some(generated) = plan.work.generated.clone() {
         return resume_generated(account, plan, generated)
             .map(|plan| plan.map(|plan| Prepared::Send(Box::new(plan))));
@@ -342,7 +360,6 @@ fn draft(
             id: &intent.id,
             created_at: intent.created_at,
             conversation: &intent.conversation,
-            group: intent.group.as_deref(),
             body: &body,
         },
         manifest,
@@ -372,6 +389,21 @@ fn draft(
     }
     let requests = account.client.own_copy_material_requests(&plan.config, &draft)?;
     Ok(Some(Prepared::Draft(Box::new(DraftPlan { plan, draft, requests }))))
+}
+fn refresh_planned_block_broadcast(
+    account: &LocalBusAccountState,
+    plan: Plan,
+) -> Result<Option<Plan>, SdkError> {
+    if plan.work.generated.is_some() || plan.work.audience.is_some() {
+        return Ok(Some(plan));
+    }
+    let refreshed = account
+        .client
+        .refresh_block_broadcast_for_seal(&plan.work.intent.conversation, now_unix_timestamp())?;
+    if refreshed && !current(account, &plan)? {
+        return Ok(None);
+    }
+    Ok(Some(plan))
 }
 fn seal(
     account: &LocalBusAccountState,
@@ -403,6 +435,7 @@ fn seal_generated(
         }
         result => result?,
     };
+    trace_owner_plan(&plan, "seal");
     plan.work.context_delivery = context_delivery;
     plan.work.targets = generated
         .iter()
@@ -484,6 +517,37 @@ fn persist_generated(
     })
 }
 
+fn owner_trace(work: &Work) -> Option<(String, String)> {
+    use prost::Message as _;
+    use ramflux_protocol::message as g;
+    if std::env::var_os("RAMFLUX_OWNER_CONTROL_TRACE").as_deref() != Some(std::ffi::OsStr::new("1"))
+    {
+        return None;
+    }
+    if work.intent.conversation != "own-group-control" {
+        return None;
+    }
+    let bytes =
+        zeroize::Zeroizing::new(ramflux_protocol::decode_base64url(&work.intent.body).ok()?);
+    let control = g::Control::decode(bytes.as_slice()).ok()?;
+    let Some(g::control::Payload::OwnGroup(control)) = control.payload else { return None };
+    let request = match control.packet? {
+        g::own_group_control::Packet::Request(request) => request,
+        g::own_group_control::Packet::Reply(reply) => reply.request?,
+        _ => return None,
+    };
+    Some((
+        blake3::hash(request.operation_id.as_bytes()).to_hex().chars().take(12).collect(),
+        blake3::hash(&request.group_id).to_hex().chars().take(12).collect(),
+    ))
+}
+
+fn trace_owner_plan(plan: &Plan, stage: &'static str) {
+    if let Some((operation, group)) = &plan.owner_trace {
+        tracing::debug!(target: "ramflux_sdk::owner_control", operation, group, stage, "owner control transport");
+    }
+}
+
 fn complete(
     account: &LocalBusAccountState,
     plan: &SendPlan,
@@ -510,16 +574,22 @@ pub(crate) async fn drive_once(account: &mut LocalBusAccountState) -> Result<boo
     };
     let client = account.session_client().await?;
     account.apply_session_metadata(client);
-    let context =
-        account.connection.as_ref().ok_or(SdkError::GatewaySessionNotEstablished)?.test_context();
-    let (writer, mut work) = mpsc::channel(2);
+    let (writer, mut work) = crate::bus::connection_manager::WorkSender::channel(2);
+    let context = account
+        .connection
+        .as_ref()
+        .ok_or(SdkError::GatewaySessionNotEstablished)?
+        .test_context_with_work(writer.clone());
     let pass = deliver_plan(&context, &writer, plan);
     tokio::pin!(pass);
     loop {
         tokio::select! {
             result=&mut pass=>return result,
-            work=work.recv()=>{let Some(AccountWork::OwnCopy(work))=work else {return Err(stopped())};
-                if work.generation()==context.generation {apply(account,*work)}
+            work=work.recv()=>{match work {
+                Some(AccountWork::OwnCopy(work)) if work.generation()==context.generation=>apply(account,*work),
+                Some(work)=>crate::bus::connection_manager::test_work::apply(account,work).await?,
+                None=>return Err(stopped()),
+            }
             }
         }
     }
@@ -587,7 +657,6 @@ mod budget_tests {
                 id: "copy",
                 created_at: now_unix_timestamp(),
                 conversation: "thread",
-                group: None,
                 body: b"body",
             },
             None,

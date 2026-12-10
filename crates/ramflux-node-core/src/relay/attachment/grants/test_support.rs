@@ -39,7 +39,7 @@ pub(super) fn fixtures_case(case: usize) -> (VerifiedContentManifest, VerifiedSc
     signed.extend(64_u32.to_be_bytes());
     signed.extend(bytes(c["content_signature_hex"].as_str().unwrap()));
     let g = bytes(c["grant_unsigned_hex"].as_str().unwrap());
-    let mut grant = b"RFC1".to_vec();
+    let mut grant = b"RFC2".to_vec();
     grant.extend(u32::try_from(g.len()).unwrap().to_be_bytes());
     grant.extend(g);
     grant.extend(64_u32.to_be_bytes());

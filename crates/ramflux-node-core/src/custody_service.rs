@@ -6,7 +6,7 @@ use crate::{CustodyPublication, RouterCore, RouterRedbStore, custody_sessions::C
 use ramflux_crypto::{
     RootQualifiedDeviceRef,
     custody::{
-        ProofChannel, VerifiedNodeRecord, VerifiedRecord, verify_branch_proof_v3,
+        ProofChannel, VerifiedNodeRecord, VerifiedRecord, verify_branch_proof_v3_detailed,
         verify_node_identity_record,
     },
 };
@@ -94,6 +94,7 @@ pub(crate) fn publication_failure(error: crate::NodeCoreError) -> ProofFailure {
         }
         crate::NodeCoreError::Capacity { .. } => CustodyRefusal::Capacity.into(),
         crate::NodeCoreError::PrincipalIdTaken => CustodyRefusal::PrincipalIdTaken.into(),
+        crate::NodeCoreError::CustodyHeadChanged => CustodyRefusal::UpdateRequired.into(),
         crate::NodeCoreError::AgentAuthorizationRequired => {
             CustodyRefusal::AgentAuthorizationRequired.into()
         }
@@ -103,6 +104,10 @@ pub(crate) fn publication_failure(error: crate::NodeCoreError) -> ProofFailure {
 }
 fn invalid(_: impl std::fmt::Display) -> CustodyRefusal {
     CustodyRefusal::InvalidInput
+}
+fn binding_refused(reason: &'static str) -> CustodyRefusal {
+    tracing::warn!(stage = "node_prove", reason, "custody node binding refused");
+    CustodyRefusal::BindingRefused
 }
 fn persistence(_: impl std::fmt::Display) -> CustodyRefusal {
     CustodyRefusal::PersistenceUnavailable
@@ -333,7 +338,7 @@ impl CustodyService {
     ) -> CustodyServerFrame {
         if peer != "ramflux-gateway" {
             return CustodyServerFrame::Refused {
-                code: CustodyRefusal::BindingRefused,
+                code: binding_refused("mesh_peer"),
                 capacity: None,
                 retry: None,
             };
@@ -441,8 +446,11 @@ impl CustodyService {
 
 fn holder(peer: &str, connection: &str) -> Result<String, CustodyRefusal> {
     let bytes = ramflux_protocol::decode_base64url(connection).map_err(invalid)?;
-    if bytes.len() != 32 || ramflux_protocol::encode_base64url(bytes) != connection {
-        return Err(CustodyRefusal::BindingRefused);
+    if bytes.len() != 32 {
+        return Err(binding_refused("connection_length"));
+    }
+    if ramflux_protocol::encode_base64url(bytes) != connection {
+        return Err(binding_refused("connection_encoding"));
     }
     Ok(format!("{peer}/{connection}"))
 }
@@ -472,6 +480,19 @@ pub(crate) fn validate_bundle(
 }
 
 impl CustodyService {
+    fn require_tls_context(&self, context: &CustodyTlsContext<'_>) -> Result<(), CustodyRefusal> {
+        if context.mode == BindingMode::HomeRelayReceipt {
+            return Err(binding_refused("tls_receipt_mode"));
+        }
+        if !self.node.envelope().body.channel_binding_modes.contains(&context.mode) {
+            return Err(binding_refused("tls_mode_advertisement"));
+        }
+        if context.mode == BindingMode::NoChannelBinding && !self.allow_unbound {
+            return Err(binding_refused("tls_unbound_disabled"));
+        }
+        Ok(())
+    }
+
     /// Client-facing TLS ingress. The listener obtains exporter material on the actual stream.
     /// No mesh caller can supply this evidence; no weaker binding fallback is attempted.
     #[must_use]
@@ -497,12 +518,7 @@ impl CustodyService {
     ) -> CustodyServerFrame {
         let (now, permit) = grant;
         let result = (|| {
-            if context.mode == BindingMode::HomeRelayReceipt
-                || !self.node.envelope().body.channel_binding_modes.contains(&context.mode)
-                || (context.mode == BindingMode::NoChannelBinding && !self.allow_unbound)
-            {
-                return Err(CustodyRefusal::BindingRefused);
-            }
+            self.require_tls_context(&context)?;
             let observed =
                 context.exporter.as_ref().map(ramflux_crypto::custody::branch_exporter_hash);
             let request = match frame {
@@ -511,7 +527,7 @@ impl CustodyService {
                 }
                 CustodyClientFrame::CustodyOpen { binding_mode } => {
                     if binding_mode != context.mode {
-                        return Err(CustodyRefusal::BindingRefused);
+                        return Err(binding_refused("tls_open_mode"));
                     }
                     if binding_mode == BindingMode::NoChannelBinding {
                         tracing::warn!(
@@ -539,8 +555,11 @@ impl CustodyService {
                     }
                 }
                 CustodyClientFrame::Prove { action, proof } => {
-                    if proof.body.binding_mode != context.mode || observed.is_none() {
-                        return Err(CustodyRefusal::BindingRefused);
+                    if proof.body.binding_mode != context.mode {
+                        return Err(binding_refused("tls_proof_mode"));
+                    }
+                    if observed.is_none() {
+                        return Err(binding_refused("tls_exporter_missing"));
                     }
                     CustodyMeshRequest::Prove {
                         action,

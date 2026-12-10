@@ -41,20 +41,31 @@ async fn inbound_contact_request_lands_once_admission_succeeds_without_a_client_
             let own = manifest(&client).map_err(|error| error as Box<dyn std::error::Error>)?;
             let peer = Box::pin(crate::client::native_test_support::Fixture::new("contact-source"))
                 .await?;
-            let entry =
-                Box::pin(crate::client::contact_requests::native_tests::request_entry(&peer, &own))
-                    .await?;
+            let manifests = std::collections::BTreeMap::from([
+                (own.principal_commitment.clone(), own.clone()),
+                (peer.manifest.principal_commitment.clone(), peer.manifest.clone()),
+            ]);
+            // The fixture gateway serves both manifests while the cold establishment runs.
             fixture.script.lock().map_err(|_| "script lock")?.ordinary =
                 Some(ordinary::SessionScript {
-                    inbox: vec![entry],
-                    manifests: std::collections::BTreeMap::from([
-                        (own.principal_commitment.clone(), own),
-                        (peer.manifest.principal_commitment.clone(), peer.manifest.clone()),
-                    ]),
-                    resumes: 0,
-                    acknowledgements: 0,
-                    held_ack: None,
+                    manifests,
+                    live_head: Some((
+                        fixture.config.account_root.clone(),
+                        fixture.config.account_id.clone(),
+                    )),
+                    ..ordinary::SessionScript::default()
                 });
+            let inbox = Box::pin(fixture.mls.contact_entries(&peer, &client, &config, &own))
+                .await
+                .map_err(|error| error as Box<dyn std::error::Error>)?;
+            fixture
+                .script
+                .lock()
+                .map_err(|_| "script lock")?
+                .ordinary
+                .as_mut()
+                .ok_or("scripted session")?
+                .inbox = inbox;
             let reader = client.account_db()?.open_reader()?;
             let actor = Box::pin(NativeActor::start(
                 client,
@@ -73,10 +84,10 @@ async fn inbound_contact_request_lands_once_admission_succeeds_without_a_client_
                     }
                     let acked = {
                         let script = fixture.script.lock().map_err(|_| "script lock")?;
-                        script
-                            .ordinary
-                            .as_ref()
-                            .is_some_and(|session| session.acknowledgements == 1)
+                        script.ordinary.as_ref().is_some_and(|session| {
+                            session.acked_sequences
+                                == std::collections::BTreeMap::from([(1, 1), (2, 1)])
+                        })
                     };
                     if reader
                         .contact_request(&peer.manifest.principal_commitment, "inbound")?
@@ -97,7 +108,14 @@ async fn inbound_contact_request_lands_once_admission_succeeds_without_a_client_
                 let script = fixture.script.lock().map_err(|_| "script lock")?;
                 assert_eq!(script.busy_at, vec![Point::Open, Point::Open]);
                 let session = script.ordinary.as_ref().ok_or("session")?;
-                assert_eq!(session.acknowledgements, 1);
+                assert_eq!(
+                    session.acked_sequences,
+                    std::collections::BTreeMap::from([(1, 1), (2, 1)])
+                );
+                assert!(
+                    (1..=2).contains(&session.acknowledgements),
+                    "only the Welcome and contact may be acknowledged"
+                );
                 assert_ne!(session.resumes, 0);
             }
             assert_eq!(reader.pending_contact_requests()?.len(), 1);

@@ -32,9 +32,7 @@ message EventIdentity {
   QualifiedDevice author = 3;
   uint64 device_sequence = 4;
   uint64 hlc = 5;
-  optional string group_id = 6;
-  optional uint64 group_epoch = 7;
-  reserved 8, 9;
+  reserved 6 to 9;
 }
 message Inner {
   uint32 layer = 1;
@@ -156,34 +154,9 @@ message Message {
   MessageRef reply_to = 3;
   Forward forward = 4;
   repeated MediaRef media = 5;
-  reserved 6 to 15;
-  GroupSealedContent sealed_group = 16;
+  reserved 6 to 16;
   // Private entropy for erased-revision digests; never part of a public update/header.
   bytes erasure_nonce = 17;
-}
-message GroupSealedContent {
-  string group_id = 1;
-  QualifiedDevice author = 2;
-  uint64 key_epoch = 3;
-  bytes group_state_hash = 4;
-  bytes session_id = 5;
-  uint64 counter = 6;
-  bytes nonce = 7;
-  bytes ciphertext = 8;
-  bytes ratchet_public_key = 9;
-  uint64 previous_chain_length = 10;
-  bytes canonical_crypto_header = 11;
-  bytes key_commitment = 12;
-  bytes content_commitment = 13;
-  bytes ciphertext_hash = 14;
-  bytes native_authority_proof = 15;
-  bytes sender_device_hash = 16;
-  bytes recipient_device_hash = 17;
-  uint64 device_epoch = 18;
-  bytes event_id = 19;
-  bytes header_hash = 20;
-  bytes franking_commitment = 21;
-  bytes commitment = 22;
 }
 enum ServiceAction {
   SERVICE_UNSPECIFIED = 0;
@@ -218,7 +191,7 @@ message Delete {
   repeated MessageRef targets = 1;
   DeleteScope scope = 2;
   bytes tombstone_id = 3;
-  bytes native_group_authorization = 4;
+  reserved 4;
 }
 message Reaction {
   MessageRef target = 1;
@@ -246,8 +219,7 @@ enum ControlOperation {
   CONTROL_PAIR_RESET = 1;
   CONTROL_PAIR_RESET_ACK = 2;
   CONTROL_CONTACT = 3;
-  CONTROL_GROUP_STATE = 4;
-  CONTROL_GROUP_KEY = 5;
+  reserved 4, 5, 14;
   CONTROL_OWN_CONTACT = 6;
   CONTROL_OWN_HISTORY = 7;
   CONTROL_HOME_MIGRATION = 8;
@@ -256,23 +228,25 @@ enum ControlOperation {
   CONTROL_A2I = 11;
   CONTROL_OBJECT_REVOKE = 12;
   CONTROL_OWN_CONTACT_TOMBSTONE = 13;
-  CONTROL_OWN_GROUP_CONSENT = 14;
   CONTROL_OWN_MESSAGE_COPY = 15;
   CONTROL_FRIEND = 16;
   CONTROL_AGENT_SYNC = 17;
+  CONTROL_BLOCK_SYNC = 19;
   CONTROL_OWN_LAYER_RENEWAL = 18;
+  CONTROL_OWN_DEVICE_LABEL = 20;
+  CONTROL_AVATAR = 21;
+  CONTROL_OWN_GROUP = 22;
 }
 message Control {
   ControlOperation operation = 1;
   reserved 2 to 15;
+  reserved 19, 20, 29;
   reserved "target", "correlation_id", "native_signed_document", "history", "epoch",
            "subjects", "contact", "group_key", "pair_recovery", "recovery", "own_contact";
   oneof payload {
     PairReset reset = 16;
     PairResetAck reset_ack = 17;
     ContactControl contact_control = 18;
-    GroupStateControl group_state = 19;
-    GroupKeyControl group_key_control = 20;
     OwnContactSync own_contact_sync = 21;
     HistoryPage own_history = 22;
     HomeMigrationControl home_migration = 23;
@@ -281,13 +255,92 @@ message Control {
     A2iControlEvent a2i = 26;
     ObjectRevokeAccess object_revoke = 27;
     OwnContactTombstone own_contact_tombstone = 28;
-    OwnGroupConsent own_group_consent = 29;
     OwnMessageCopy own_message_copy = 30;
     FriendControl friend = 31;
     AgentHostPacket agent_sync = 32;
-    // Tag 33 is reserved by a parked branch; own layer renewal takes the next free tag.
+    BlockDecisionSync block_sync = 33;
     OwnLayerRenewal own_layer_renewal = 34;
+    // Private own-device label. Never a field of the public device set.
+    OwnDeviceLabel own_device_label = 35;
+    // Signed personal avatar record. The image stays in the encrypted object.
+    AvatarAuthor avatar = 36;
+    // Account-private commands addressed to the designated group-owner device.
+    OwnGroupControl own_group = 37;
   }
+}
+// Canonical signed AuthorRecord JSON, at most 8192 bytes. No image bytes.
+message AvatarAuthor {
+  bytes signed_record_json = 1;
+}
+// Signed own-device label carried only between the account's own devices.
+// signed_record_json is the canonical signed record, at most 1024 bytes.
+message OwnDeviceLabel {
+  bytes signed_record_json = 1;
+}
+// Account-private commands addressed to the designated group-owner device.
+message OwnGroupControl {
+  bytes delivery_nonce = 3;
+  oneof packet {
+    OwnGroupRequest request = 1;
+    OwnGroupReply reply = 2;
+    // Private per-group KeyPackage exchange between current devices of one account.
+    OwnGroupDeviceExchange device_exchange = 4;
+    OwnGroupReadThrough read_through = 5;
+  }
+}
+message OwnGroupReadThrough {
+  bytes group_id = 1;
+  uint64 log_seq = 2;
+}
+enum OwnGroupDevicePhase {
+  OWN_GROUP_DEVICE_PHASE_UNSPECIFIED = 0;
+  OWN_GROUP_DEVICE_PHASE_OFFER = 1;
+  OWN_GROUP_DEVICE_PHASE_PREPARED = 2;
+  OWN_GROUP_DEVICE_PHASE_PROOF = 3;
+  OWN_GROUP_DEVICE_PHASE_SIGNED = 4;
+}
+message OwnGroupDeviceExchange {
+  bytes exchange_id = 1;
+  bytes group_id = 2;
+  string host_node = 3;
+  bytes join_pk = 4;
+  QualifiedDevice source = 5;
+  QualifiedDevice target = 6;
+  uint64 expires_at_ms = 7;
+  OwnGroupDevicePhase phase = 8;
+  bytes key_package = 9;
+  bytes roster = 10;
+  bytes join_request = 11;
+}
+message OwnGroupRequest {
+  bytes group_id = 1;
+  string method = 2;
+  string to_anchor = 3;
+  string operation_id = 4;
+  uint64 deadline_ms = 5;
+  QualifiedDevice initiating_device = 6;
+  QualifiedDevice owner_device = 7;
+  bytes input_fingerprint = 8;
+  string target_anchor = 9;
+  string role = 10;
+}
+message OwnGroupReply {
+  OwnGroupRequest request = 1;
+  string state = 2;
+  uint64 log_seq = 3;
+  uint64 epoch = 4;
+  OwnGroupOwner owner = 5;
+  OwnGroupOwner previous_owner = 6;
+  string error_code = 7;
+  string error_detail = 8;
+  // Native ReadReply authority proof; the recipient independently projects the accepted entry.
+  bytes accepted_read_proof = 9;
+  uint64 appended_at = 10;
+  bytes operation_nonce = 11;
+}
+message OwnGroupOwner {
+  string anchor = 1;
+  string device_id = 2;
 }
 // Secondary-device request for a fresh primary-endorsed message-layer declaration (SECONDARY-LAYER-01).
 // signed_declaration_json is the canonical native SignedLayerDeclaration, at most 4096 bytes.
@@ -358,6 +411,8 @@ message AgentCreate {
   optional bool confirmed = 4;
   AgentAccessPolicy access = 5;
   string role = 6;
+  // Rf agent id of an existing top-level agent of the same owner. Absent or empty is top-level.
+  optional string parent = 7;
 }
 message AgentCreationDecide {
   string request_id = 1;
@@ -414,6 +469,9 @@ message AgentRecord {
   AgentAccessPolicy access = 10;
   string role = 11;
   EventIdentity base = 12;
+  // Rf agent id of the parent. Absent is top-level. `children` is filled on read, never stored.
+  optional string parent = 13;
+  repeated string children = 14;
 }
 
 // The owner metadata broadcast (contract 4): RF-owned persona, access and identity, ordered by the
@@ -427,6 +485,8 @@ message AgentMetadata {
   EventIdentity identity = 6;
   AgentAccessPolicy access = 7;
   string role = 8;
+  // Rf agent id of the parent. Absent is top-level. Children are derived on each device.
+  optional string parent = 9;
 }
 
 // Bus bodies of the remaining agent methods (contract 2; AGENT-IDENTITY-01 E1). ProtoJSON, closed.
@@ -516,23 +576,15 @@ message HistoryItem {
 message HistoryOriginalMetadataEvidence {
   bytes canonical_sender_envelope = 1;
   NativeCustodyManifest source_authority = 2;
-  optional NativeGroupSnapshot group_membership = 3;
-  optional OriginalGroupBinding group_binding = 4;
+  reserved 3, 4;
   uint32 layer = 5; // Original Message layer preimage; never inferred from the Edit.
-}
-message OriginalGroupBinding {
-  string group_id = 1;
-  QualifiedDevice author = 2;
-  uint64 key_epoch = 3;
-  bytes group_state_hash = 4;
 }
 message HistoryOriginEvidence {
   bytes canonical_sender_envelope = 1;
   NativeCustodyManifest source_authority = 2;
-  optional NativeGroupSnapshot group_membership = 3;
+  reserved 3;
   bytes report_opening = 4;
-  bytes group_plaintext = 5;
-  bytes group_opening = 6;
+  reserved 5, 6;
 }
 message HistoryPage {
   bytes transfer_id = 1;
@@ -559,13 +611,7 @@ message NativeCustodyManifest { bytes canonical = 1; }
 message NativeSignedDeviceSet { bytes canonical = 1; }
 message NativePrekeyBundle { bytes canonical = 1; }
 message NativeBranchProof { bytes canonical = 1; }
-message NativeGroupActor { bytes canonical = 1; }
-message NativeGroupSnapshot { bytes canonical = 1; }
-message NativeGroupChangeRequest { bytes canonical = 1; }
-message NativeGroupChangeResult { bytes canonical = 1; }
-message NativeGroupTransferAcceptance { bytes canonical = 1; }
 message NativeContactConsent { bytes canonical = 1; }
-message NativeGroupEvent { bytes canonical = 1; }
 message NativeHomeAuthorization { bytes canonical = 1; }
 message CallEndpoint {
   string principal_id = 1;
@@ -573,19 +619,17 @@ message CallEndpoint {
   string device_id = 3;
 }
 message CallActionInvite {
-  string base_key = 1;
+  reserved 1;
+  // Layer 6 (video calls): absent on voice-only invites. Call media keys are not on the wire.
+  CallVideoOffer video_offer = 2;
 }
 message CallActionRinging {
 
 }
 message CallActionAnswer {
-  string base_key = 1;
-}
-message CallActionAck {
-  VoicePeerAllocation allocation = 1;
-}
-message CallActionReady {
-  VoiceLeaseConsent consent = 1;
+  reserved 1;
+  // Layer 6 (video calls): an explicit decline is a selection with accepted = false.
+  CallVideoSelection video_selection = 2;
 }
 message CallActionReject {
 
@@ -605,29 +649,65 @@ message CallActionFailed {
 message CallActionAnsweredElsewhere {
 
 }
-message CallActionRekey {
+message CallActionSdp {
   uint64 generation = 1;
-  string base_key = 2;
+  string sdp_type = 2;
+  string sdp = 3;
+  string fingerprint = 4;
 }
-message CallActionRekeyAck {
+message CallActionIce {
   uint64 generation = 1;
-  string base_key = 2;
+  string mid = 2;
+  uint32 mline_index = 3;
+  string candidate = 4;
+}
+message CallActionRestart {
+  uint64 generation = 1;
+}
+// Video offer carried in the caller's Invite; no key material (video calls).
+message CallVideoOffer {
+  uint32 version = 1;
+  string codec = 2;
+  string profile = 3;
+  uint32 max_rung = 4;
+  uint32 packet_format = 5;
+  bool receive_enabled = 6;
+}
+// Callee's answer to a video offer; accepted = false means audio-only consent.
+message CallVideoSelection {
+  uint32 version = 1;
+  bool accepted = 2;
+  string codec = 3;
+  string profile = 4;
+  uint32 max_rung = 5;
+  uint32 packet_format = 6;
+  bool receive_enabled = 7;
+}
+// Video track state. Media keys are derived from the DM exporter, never carried here.
+message CallActionVideoTrack {
+  uint64 revision = 1;
+  bool enabled = 2;
+  uint32 max_rung = 3;
+  reserved 4;
 }
 message CallAction {
+  // 4 and 5 were relay allocation ack and consent. 12 and 13 were per-call rekey.
+  reserved 4, 5, 12, 13;
   oneof value {
     CallActionInvite invite = 1;
     CallActionRinging ringing = 2;
     CallActionAnswer answer = 3;
-    CallActionAck ack = 4;
-    CallActionReady ready = 5;
     CallActionReject reject = 6;
     CallActionBusy busy = 7;
     CallActionHangup hangup = 8;
     CallActionTimeout timeout = 9;
     CallActionFailed failed = 10;
     CallActionAnsweredElsewhere answered_elsewhere = 11;
-    CallActionRekey rekey = 12;
-    CallActionRekeyAck rekey_ack = 13;
+    // Layer 6 (video calls).
+    CallActionVideoTrack video_track = 14;
+    CallActionSdp sdp = 15;
+    CallActionIce ice = 16;
+    CallActionRestart restart = 17;
   }
 }
 message CallControl {
@@ -945,7 +1025,7 @@ message SurfaceControlKind {
 message OwnContext {
   string conversation_id = 1;
   repeated string participants = 2;
-  optional SdkOwnDeviceGroupSnapshot group = 3;
+  reserved 3;
   optional FriendLinkRecord friend = 4;
 }
 message TaskCarrier {
@@ -1055,7 +1135,7 @@ message TaskOwnPacket {
   OwnContext context = 1;
   TaskHistory history = 2;
   repeated NativeDeviceManifest manifests = 3;
-  repeated SdkOwnDeviceGroupMemberPin pins = 4;
+  reserved 4;
   uint64 base = 5;
   string prefix_hash = 6;
 }
@@ -1103,81 +1183,6 @@ message LocalMcpApprovalRecord {
   string status = 9;
   JsonValue details = 10;
 }
-message GroupStateControl {
-  string schema = 1;
-  GroupControlBody body = 2;
-}
-message GroupControlBodyRequest {
-  NativeGroupChangeRequest request = 1;
-  optional LocalBusFederationRoute federation = 2;
-}
-message GroupControlBodyResult {
-  NativeGroupChangeResult result = 1;
-}
-message GroupControlBodyDeviceSet {
-  string group_id = 1;
-  NativeGroupActor actor = 2;
-  uint64 device_set_epoch = 3;
-}
-message GroupControlBodyTransfer {
-  TransferControl control = 1;
-}
-message GroupControlBodySnapshot {
-  NativeGroupSnapshot snapshot = 1;
-  optional GroupKeyDistribution distribution = 2;
-}
-message GroupControlBody {
-  oneof value {
-    GroupControlBodyRequest request = 1;
-    GroupControlBodyResult result = 2;
-    GroupControlBodyDeviceSet device_set = 3;
-    GroupControlBodyTransfer transfer = 4;
-    GroupControlBodySnapshot snapshot = 5;
-  }
-}
-message TransferDevice {
-  string root = 1;
-  string device = 2;
-}
-message TransferProbe {
-  string id = 1;
-  NativeGroupActor actor = 2;
-  NativeGroupActor creator = 3;
-  NativeGroupSnapshot base = 4;
-  repeated TransferDevice required = 5;
-  int64 issued_at = 6;
-  int64 expires_at = 7;
-}
-message TransferHead {
-  string proposal = 1;
-  NativeGroupActor actor = 2;
-  string requested_hash = 3;
-  NativeGroupSnapshot head = 4;
-  optional NativeGroupTransferAcceptance acceptance = 5;
-  bool requires_sync = 6;
-  TransferDevice target = 7;
-  repeated TransferDevice additional_targets = 8;
-  bool cancelled = 9;
-  bool cancel_ack = 10;
-  int64 issued_at = 11;
-  int64 expires_at = 12;
-}
-message TransferBodyProbe {
-  TransferProbe probe = 1;
-}
-message TransferBodyHead {
-  TransferHead reply = 1;
-}
-message TransferBody {
-  oneof value {
-    TransferBodyProbe probe = 1;
-    TransferBodyHead head = 2;
-  }
-}
-message TransferControl {
-  TransferBody body = 1;
-  string signature = 2;
-}
 message OwnContactSync {
   NativeDeviceManifest manifest = 1;
   FriendLinkRecord link = 2;
@@ -1186,15 +1191,6 @@ message OwnContactSync {
 message OwnContactTombstone {
   FriendLinkRecord link = 1;
   optional int64 decided_at = 2;
-}
-message OwnGroupConsent {
-  string schema = 1;
-  NativeGroupActor actor = 2;
-  NativeGroupSnapshot snapshot = 3;
-  bool accepted = 4;
-  int64 issued_at = 5;
-  int64 expires_at = 6;
-  string signature = 7;
 }
 message SurfaceCheckpoint {
   reserved 1, 2, 6;
@@ -1259,54 +1255,6 @@ message GuardianAccept {
   string recovery_quorum_id = 10;
   int64 accepted_at = 11;
   SignedFields signed = 12;
-}
-message SdkOwnDeviceGroupSnapshot {
-  optional NativeGroupSnapshot shared_state = 1;
-  string group_id = 2;
-  uint64 group_epoch = 3;
-  uint32 max_members = 4;
-  string new_member_history = 5;
-  string local_role = 6;
-  uint64 local_joined_epoch = 7;
-  repeated SdkOwnDeviceGroupMemberSnapshot members = 8;
-  repeated LocalBusGroupMemberRoute routes = 9;
-}
-message SdkOwnDeviceGroupMemberPin {
-  string group_id = 1;
-  string device_id = 2;
-  string signing_public_key = 3;
-  optional string principal_id = 4;
-  optional string principal_commitment = 5;
-}
-message SdkOwnDeviceGroupMemberSnapshot {
-  string member_id = 1;
-  string role = 2;
-  uint64 joined_epoch = 3;
-}
-message LocalBusGroupMemberRoute {
-  string member_id = 1;
-  optional string member_principal_commitment = 2;
-  optional string device_signing_public_key = 3;
-  optional string target_delivery_id = 4;
-  optional LocalBusFederationRoute federation = 5;
-}
-message GroupKeyDistribution {
-  string schema = 1;
-  uint32 version = 2;
-  string group_id = 3;
-  string sender_id = 4;
-  uint64 group_key_epoch = 5;
-  optional string group_state_hash = 6;
-  bytes sender_key_seed = 7;
-  optional string sender_key_signature = 8;
-  optional string sender_device_signing_public_key = 9;
-}
-message GroupKeyControl {
-  string schema = 1;
-  uint32 version = 2;
-  NativeGroupEvent membership_event = 3;
-  optional string actor_manifest_url = 4;
-  GroupKeyDistribution distribution = 5;
 }
 message SurfaceExportMetadata {
   bool truncated = 1;
@@ -1499,6 +1447,8 @@ enum CallSummaryOutcome {
   CALL_SUMMARY_OUTCOME_CANCELLED = 4;
   CALL_SUMMARY_OUTCOME_ANSWERED_ELSEWHERE = 5;
   CALL_SUMMARY_OUTCOME_FAILED = 6;
+  // A missed incoming call whose pending identity change was never admitted.
+  CALL_SUMMARY_OUTCOME_IDENTITY_CHANGE_PENDING = 7;
 }
 enum CallSummaryFailure {
   CALL_SUMMARY_FAILURE_UNSPECIFIED = 0;
@@ -1538,6 +1488,8 @@ message SelfSync {
   MessageRef pin = 4;
   bool mute = 5;
   uint64 revision = 6;
+  // One bounded avatar-forward chunk. Empty for every other operation.
+  bytes avatar_forward = 7;
 }
 message RatchetHeader {
   bytes session_id = 1;
@@ -1646,4 +1598,21 @@ message ContactSafetyVerifyResult {
   ContactSafetyConfirmation safety_confirmation = 1;
   string verification_state = 2;
   optional bool sibling_delivery_pending = 3;
+}
+// Block decisions replicated between the account's own devices (block-decision sync).
+// Each decision is ordered by (counter, device_id): counter is a per-account Lamport value
+// advanced to the maximum seen on apply; decided_at is informational only.
+message BlockDecisionSync {
+  string owner_anchor = 1;
+  QualifiedDevice source = 2;
+  repeated BlockDecision decisions = 3;
+}
+message BlockDecision {
+  string root = 1;
+  string state = 2;
+  uint64 counter = 3;
+  string device_id = 4;
+  int64 decided_at = 5;
+  // "contact_request" (root = contact identity commitment) or "friend_link" (root = link id).
+  string kind = 6;
 }

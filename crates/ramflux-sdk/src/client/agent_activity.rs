@@ -11,6 +11,8 @@ use prost::Message as _;
 use ramflux_protocol::message as g;
 use serde_json::{Value, json};
 
+pub(crate) mod approval;
+
 const MARKER_KIND: &str = "ramflux.agent_activity";
 const MARKER_VERSION: u64 = 1;
 const DOMAIN: &str = "ramflux.sdk.agent_activity.v1";
@@ -65,29 +67,31 @@ pub(crate) fn commit(
         return Err(invalid("agent activity record is invalid"));
     }
     let db = client.account_db()?;
-    if state_kind.starts_with("agent-approval/") && !accept_approval(db, state_kind, &record)? {
-        return Ok(None);
-    }
-    trim(db, state_kind)?;
-    let source = source_key(state_kind, &record);
-    record["source_key"] = json!(source);
-    db.persist_actor_state(state_kind, &record)?;
-    let topic = if state_kind.starts_with("agent-approval/") {
-        "agent.approval"
-    } else if state_kind.starts_with("agent-job-session/") {
-        "agent.job"
-    } else {
-        "agent.progress"
-    };
-    let subject = text(&record, "approval_id").or_else(|| text(&record, "run_id"));
-    db.append_journal(
-        &source,
-        topic,
-        &record,
-        crate::time::now_unix_timestamp(),
-        subject.as_deref(),
-    )?;
-    Ok(Some(record))
+    db.write_transaction(|| {
+        if state_kind.starts_with("agent-approval/") && !accept_approval(db, state_kind, &record)? {
+            return Ok(None);
+        }
+        trim(db, state_kind)?;
+        let source = source_key(state_kind, &record);
+        record["source_key"] = json!(source);
+        db.persist_actor_state(state_kind, &record)?;
+        let topic = if state_kind.starts_with("agent-approval/") {
+            "agent.approval"
+        } else if state_kind.starts_with("agent-job-session/") {
+            "agent.job"
+        } else {
+            "agent.progress"
+        };
+        let subject = text(&record, "approval_id").or_else(|| text(&record, "run_id"));
+        db.append_journal(
+            &source,
+            topic,
+            &record,
+            crate::time::now_unix_timestamp(),
+            subject.as_deref(),
+        )?;
+        Ok(Some(record))
+    })
 }
 
 /// Stores one owner copy with the same journal fence as `commit`, then stages siblings.
@@ -166,7 +170,6 @@ pub(crate) fn fan_out(
             id: &id,
             created_at: crate::time::now_unix_timestamp(),
             conversation: &conversation,
-            group: None,
             body: &body,
         },
         None,
@@ -188,6 +191,34 @@ fn accept_approval(
     let Some(existing) = db.load_actor_state::<Value>(key)? else {
         return Ok(true);
     };
+    if let Some(binding) = existing.get("bridge_binding") {
+        if incoming.get("bridge_binding") != Some(binding) {
+            return Err(invalid("bridge card binding changed"));
+        }
+        if existing.get("outcome").is_some() {
+            let mut stored = existing.clone();
+            let mut candidate = incoming.clone();
+            stored
+                .as_object_mut()
+                .ok_or_else(|| invalid("bridge record missing"))?
+                .remove("source_key");
+            candidate
+                .as_object_mut()
+                .ok_or_else(|| invalid("bridge record missing"))?
+                .remove("source_key");
+            return Ok(stored == candidate);
+        }
+        if incoming.get("outcome").is_some() {
+            return Ok(true);
+        }
+        if let Some(choice) = existing.get("decision") {
+            return Ok(incoming.get("decision") == Some(choice));
+        }
+        return Ok(true);
+    }
+    if incoming.get("bridge_binding").is_some() {
+        return Err(invalid("approval identifier belongs to another source"));
+    }
     if existing.get("status").and_then(Value::as_str) != Some("decided") {
         return Ok(true);
     }
@@ -241,6 +272,10 @@ fn source_key(state_kind: &str, record: &Value) -> String {
         let status = text(record, "status").unwrap_or_default();
         let decision = text(record, "decision").unwrap_or_default();
         let source = text(record, "source").unwrap_or_default();
+        if record.get("bridge_binding").is_some() {
+            let outcome = text(record, "outcome").unwrap_or_default();
+            return format!("agent-approval:{id}:{status}:{decision}:{source}:{outcome}");
+        }
         return format!("agent-approval:{id}:{status}:{decision}:{source}");
     }
     let run = text(record, "run_id").unwrap_or_default();

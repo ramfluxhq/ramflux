@@ -65,7 +65,6 @@ fn typed_bytes(
         "context": {
             "conversation_id": conversation,
             "participants": [principal, "peer"],
-            "group": null,
             "friend": null
         },
         "authored_at": authored_at,
@@ -88,7 +87,7 @@ fn receive_generated(
     // This fixture exercises the retiring legacy projection, not native generated admission.
     // Activated generated receive has independent native-authority tests.
     let packet = SentMessage::from_generated(sent)?;
-    client.apply_own_sent_packet(source, &packet.envelope_id, conversation, None, at, &packet)
+    client.apply_own_sent_packet(source, &packet.envelope_id, conversation, at, &packet)
 }
 
 fn alias_for(
@@ -159,7 +158,6 @@ async fn own_sent_fields_body() -> TestResult {
     let context = sent.context.as_ref().ok_or(SdkError::IdentityRootMissing)?;
     assert_eq!(context.conversation_id, "direct");
     assert_eq!(context.participants, [own.principal.as_str(), "peer"]);
-    assert!(context.group.is_none());
     assert!(context.friend.is_none());
     assert_ne!(sent.sender_id, own.source.device_id());
 
@@ -300,40 +298,15 @@ fn retired_prefix_bytes(body: &serde_json::Value) -> Result<Vec<u8>, SdkError> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn group_copy_envelopes_are_opaque_stable_on_retry_and_distinct_per_message() -> TestResult {
-    let fixture = Box::pin(Fixture::with_device("opaque-envelope", "source_device_sync")).await?;
-    let client = &fixture.client;
-    let first = client.own_group_copy_envelope("group", "conversation", "message", None)?;
-    assert_ne!(first, "message");
-    assert_eq!(client.own_group_copy_envelope("group", "conversation", "message", None)?, first);
-    assert_ne!(
-        client.own_group_copy_envelope("group", "conversation", "other-message", None)?,
-        first
-    );
-    assert_eq!(
-        client.own_group_copy_envelope("group", "conversation", "message", Some("explicit"))?,
-        "explicit"
-    );
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn retired_own_sent_prefix_cannot_claim_original_dm_or_group_rows() -> TestResult {
+async fn retired_own_sent_prefix_cannot_claim_original_dm_rows() -> TestResult {
     use crate::client::own_device_copy::{OwnMessageInput, OwnPayloadKind};
     let own = Box::pin(Own::new("original-recipient")).await?;
     let client = &own.target.client;
-    for (conversation, group, context) in [
-        (
+    {
+        let (conversation, context) = (
             "direct-original",
-            None,
-            json!({"conversation_id":"direct-original","participants":[own.principal,own.principal],"group":null,"friend":null}),
-        ),
-        (
-            "group-original",
-            Some("own-group"),
-            json!({"conversation_id":"group-original","participants":[],"group":{"group_id":"own-group"},"friend":null}),
-        ),
-    ] {
+            json!({"conversation_id":"direct-original","participants":[own.principal,own.principal],"friend":null}),
+        );
         let bytes = retired_prefix_bytes(&json!({
             "envelope_id":"original-envelope","message_id":"original-message","sender_id":"source_device_sync",
             "original_recipients":["target_device_sync"],"context":context,
@@ -343,7 +316,6 @@ async fn retired_own_sent_prefix_cannot_claim_original_dm_or_group_rows() -> Tes
             payload_kind: OwnPayloadKind::Sent,
             id: "original-envelope",
             conversation,
-            group,
             created_at: 1,
             body: &bytes,
         };
@@ -373,7 +345,7 @@ async fn retired_own_sent_prefix_cannot_alias_equal_sender_labels_ids_and_text()
     let bytes = retired_prefix_bytes(&json!({
         "envelope_id":"different-envelope","message_id":"shared-id","sender_id":"same-label",
         "ciphertext_hash":own_sent_ciphertext_hash(&[1,2,3]),
-        "context":{"conversation_id":"direct","participants":[own.principal,"peer"],"group":null,"friend":null},
+        "context":{"conversation_id":"direct","participants":[own.principal,"peer"],"friend":null},
         "body_base64":ramflux_protocol::encode_base64url(b"same text")
     }))?;
     client.receive_own_sent_message(
@@ -382,7 +354,6 @@ async fn retired_own_sent_prefix_cannot_alias_equal_sender_labels_ids_and_text()
             payload_kind: OwnPayloadKind::RawInner,
             id: "different-envelope",
             conversation: "direct",
-            group: None,
             created_at: 1,
             body: &bytes,
         },

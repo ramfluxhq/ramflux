@@ -114,7 +114,12 @@ pub struct BackupAttachmentChecks {
 #[serde(rename_all = "snake_case")]
 pub enum BackupFailureCode {
     AppLocked,
+    AccountLocked,
     AccountBusy,
+    CustodyUnavailable,
+    UnknownJob,
+    InvalidJobPhase,
+    InvalidRequest,
     ObjectErased,
     ObjectIdentityConflict,
     ObjectOwnershipUnverified,
@@ -137,9 +142,23 @@ pub enum BackupFailureCode {
     RootConflict,
 }
 
+/// Secret-free provider refusal shared by synchronous and background backup failures.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupVaultReason {
+    Missing,
+    Corrupt,
+    Permission,
+    Locked,
+    Busy,
+    PrimaryUnavailable,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct BackupFailure {
     pub code: BackupFailureCode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_reason: Option<BackupVaultReason>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retryable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -160,6 +179,7 @@ impl BackupFailure {
     pub const fn new(code: BackupFailureCode) -> Self {
         Self {
             code,
+            vault_reason: None,
             retryable: false,
             message: None,
             needed_bytes: None,

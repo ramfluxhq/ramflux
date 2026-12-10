@@ -31,6 +31,7 @@ an old combined endpoint to work.
 | Public | GET `/.well-known/ramflux/client` | SDK node discovery, demo status and node fingerprint verification |
 | Public | GET `/.well-known/ramflux/server` | Peer signed node discovery, `rf admin federation peer` well-known URLs |
 | Public | GET `/mvp1/prekey/{selector}` | SDK/CLI prekey consumers using `RAMFLUX_CLIENT_PREKEY_HTTP_URL` or recipient prekey URL; proxies authenticated router mesh |
+| Public | GET `/v1/key-packages/{anchor}` | A peer's client fetching one MLS key package per device of the anchor from its pinned home (`key_package_http_url`); per source address limit in memory only; proxies router mesh |
 | Public | GET `/mvp1/device-manifest/{selector}` | SDK device authority consumers on the same client HTTP origin; proxies router mesh |
 | Admin | GET `/healthz` | Private operator / production peering fixture readiness |
 | Admin | POST `/admin/federation/peer` | `rf admin federation peer`, private operator tooling; token required |
@@ -38,6 +39,7 @@ an old combined endpoint to work.
 | Admin | POST `/internal/home-node-migration/forward` | Router local home-node migration forwarding; token required |
 | Admin | POST `/s8/federation/mesh-observability` | Private operator / production peering fixture transport diagnostics; token required |
 | Admin | POST `/admin/federation/node-block` | Operator node block (local bad-node advisory); token required |
+| Admin | POST `/admin/federation/ingress-limits` | Operator ingress limits for peer-node traffic (read, or replace the stored record); token required |
 | Admin | POST `/internal/username-directory` | Local username-directory RPC from the node's own services (Unix builds only); no admin token, the payload carries its own authority |
 | Admin | POST `/internal/home-migration/peer` | Local home-migration peer RPC from the node's own services; no admin token, payload-authenticated |
 | Admin | POST `/internal/attachment-renewal/peer` | Local attachment-renewal peer RPC from the node's own services; no admin token, payload-authenticated |
@@ -261,6 +263,48 @@ the next `up` to remove access.
 The router-to-federation admin hop carries its token in the JSON body over plain
 HTTP on the trusted Compose network. It is not mTLS-protected. Restrict network
 membership; mTLS for this hop is a separate hardening card.
+
+## Peer-node ingress limits
+
+Messages that peer nodes deliver to local recipients are counted on the receiving
+federation service, per clock hour (per clock minute for the attempt rate), in memory
+of that process. The limits are one operator record in the federation store. It is
+read at start and applied at once when changed; no restart is needed.
+
+| Field | Counts | Initial value (no record) |
+| --- | --- | --- |
+| `peer_recipient_per_hour` | messages from one peer node to one local recipient | unlimited |
+| `peer_recipient_bytes_per_hour` | envelope bytes from one peer node to one local recipient | unlimited |
+| `recipient_per_hour` | messages from all peer nodes to one local recipient | 500 |
+| `recipient_bytes_per_hour` | envelope bytes from all peer nodes to one local recipient | 8388608 (8 MiB) |
+| `peer_per_minute` | delivery attempts from one peer node | 600 |
+| `peer_bytes_per_hour` | envelope bytes from one peer node | 67108864 (64 MiB) |
+
+Read the limits in force (through the admin tunnel described below):
+
+```sh
+curl -s http://127.0.0.1:59487/admin/federation/ingress-limits \
+  -H 'content-type: application/json' -d '{"admin_token":"<token>"}'
+# {"stored":false,"limits":{"peer_recipient_per_hour":null,...,"peer_per_minute":600,...}}
+```
+
+Replace the record by sending `limits`. The record is replaced whole: every field that
+is absent or `null` becomes unlimited, so send every limit you want to keep. Zero is
+refused with 400 (refusing a node is `node-block`'s job); negative numbers, unknown
+field names and non-integers are refused with 400.
+
+```sh
+curl -s http://127.0.0.1:59487/admin/federation/ingress-limits \
+  -H 'content-type: application/json' -d '{"admin_token":"<token>","limits":{
+    "peer_recipient_per_hour":60,"recipient_per_hour":500,
+    "recipient_bytes_per_hour":8388608,"peer_per_minute":600,
+    "peer_bytes_per_hour":67108864}}'
+```
+
+A delivery over a set limit is refused with the permanent outcome `rejected_limit`,
+which the sender's node does not retry. An unlimited field skips its check and keeps no
+counter, so a limit switched on during an hour counts from that moment. Counters start
+empty when the federation service restarts; the record itself persists.
 
 ## Request resource limits
 

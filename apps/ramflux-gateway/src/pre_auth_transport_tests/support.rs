@@ -101,10 +101,16 @@ impl Fixture {
             tokio::spawn(crate::serve::serve_gateway_tcp_listener(
                 listener,
                 ramflux_transport::tcp_gateway_server_config(&tls)?,
+                crate::connection_admission::ConnectionAdmission::tcp_tls(
+                    ramflux_node_core::GatewayTcpTlsLimits::default(),
+                )?,
                 listener_context.clone(),
             )),
             tokio::spawn(crate::serve::serve_gateway_quic_endpoint(
                 endpoint,
+                crate::connection_admission::ConnectionAdmission::quic(
+                    ramflux_node_core::GatewayQuicLimits::default(),
+                )?,
                 listener_context.clone(),
             )),
         ];
@@ -171,6 +177,7 @@ pub(crate) fn listener_context(
         state: c.state.clone(),
         store: c.store.clone(),
         hub: c.hub.clone(),
+        frame_budget: c.frame_budget.clone(),
     }
 }
 #[derive(Clone, Copy, Debug)]

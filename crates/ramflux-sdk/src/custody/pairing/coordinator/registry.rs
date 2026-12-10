@@ -197,6 +197,24 @@ fn remove_entry(root: &Path, account_id: &str) -> Result<Option<Arc<Entry>>, Sdk
     Ok(entry)
 }
 
+/// Re-base an idle source actor on the current verified authority head before a new ceremony.
+/// The actor outlives a finished ceremony and keeps the head it last published; a later own
+/// removal moves the durable head past it, so an invitation built from the retained values
+/// would be refused as `HeadChanged` at approval. A live ceremony keeps its own base (its
+/// approval still checks the head it was bound to).
+///
+/// # Errors
+/// `NotFound` when no actor is installed for the account.
+pub(crate) async fn rebase_idle_actor(
+    root: &Path,
+    account_id: &str,
+    base_record_hash: String,
+    base_epoch: u64,
+) -> Result<(), SdkError> {
+    let entry = find(root, account_id)?;
+    entry.actor.lock().await.rebase_idle(base_record_hash, base_epoch);
+    Ok(())
+}
 pub(crate) fn work_signal(root: &Path, account: &str) -> Option<Arc<tokio::sync::Notify>> {
     find(root, account).ok().map(|entry| entry.work.clone())
 }

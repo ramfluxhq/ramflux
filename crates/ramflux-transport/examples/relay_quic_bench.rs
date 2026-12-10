@@ -61,7 +61,7 @@ async fn read_frame(recv: &mut quinn::RecvStream) -> BenchResult<Vec<u8>> {
 }
 
 fn install_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    ramflux_transport::ensure_tls_crypto_provider_installed();
 }
 
 fn payload_fingerprint(body: &serde_json::Value) -> BenchResult<(String, usize)> {
