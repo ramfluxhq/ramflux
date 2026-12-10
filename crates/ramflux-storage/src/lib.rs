@@ -34,7 +34,7 @@ mod clock;
 mod constants;
 mod conversation_helpers;
 mod database;
-pub use database::MlsCommitOutcome;
+pub use database::{MlsCommitOutcome, StatementCache};
 #[cfg(feature = "itest-work-budget")]
 mod database_work;
 pub mod writer_budget;
