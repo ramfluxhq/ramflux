@@ -1318,7 +1318,9 @@ inputs) with the same fragment. Until then `up` and `upgrade` refuse with
 ends on epoch N+1. `recover` (or `rollback`) also ends a pending rotation: it
 cancels one that has installed nothing yet and brings any other to the same end as a
 rerun. A run killed before it published its marker changed nothing; `recover` then only
-removes the copied credentials it left. All
+removes the copied credentials it left. A run killed while Compose replaced the containers can leave a router or
+gateway container that was created and never started, on Docker named `<12 hex digits>_<project>-ramflux-router-1`. The
+next run removes such a container of this project first; it never removes one that has run. All
 other commands refuse with exit 3 meanwhile. `$DEMO_DATA_DIR/custody-rotation/` holds the staged
 credentials during the operation; never edit it.
 
@@ -1333,8 +1335,11 @@ podman ps -a --filter label=com.docker.compose.project=<project> --format '{{.Na
 
 Start every one **except** the router, the gateway and retention with `podman start <name>...`:
 notify, federation, relay and signaling, plus TURN and the username directory if the node runs
-them. Then run the same `rotate-custody` command again. With Docker, use `docker` in place of
-`podman`.
+them. Then run the same `rotate-custody` command again.
+
+With Docker, use `docker` in place of `podman`; container names have hyphens
+(`<project>-ramflux-router-1`). Docker starts the containers again by itself after a reboot, so
+`docker start` is needed only for those that were stopped by hand.
 
 **Refused by the router.** Only when the router's own log shows that it refuses the new
 record, the tool puts the previous record and seed back, verifies the node, and exits 1
