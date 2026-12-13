@@ -16,7 +16,7 @@ impl Drop for Cleanup {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn transfer_slots_are_bounded_and_cancellable_including_unpolled_jobs()
 -> Result<(), Box<dyn std::error::Error>> {
     tokio::time::timeout(Duration::from_secs(30), Box::pin(case())).await?

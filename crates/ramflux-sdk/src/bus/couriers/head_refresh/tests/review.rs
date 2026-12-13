@@ -93,11 +93,11 @@ async fn repeated_demand_cannot_starve_timer_and_failed_roots_back_off() -> Test
     let wake = account.head_refresh.wake.clone();
     wake.notified().await; // consume the fixture's initial demand permit
     assert!(account.head_refresh.enqueue(root.clone()));
+    tokio::time::pause();
     assert!(
         tokio::time::timeout(Duration::from_millis(1), wake.notified()).await.is_err(),
         "duplicate demand while active must not wake the child"
     );
-    tokio::time::pause();
     assert!(
         apply(
             &mut account,

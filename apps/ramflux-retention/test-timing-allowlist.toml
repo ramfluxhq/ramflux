@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 # Existing test timing sites; review renewals individually.
 site = [
-  { path = "apps/ramflux-retention/src/main.rs", call = "method::recv_timeout", duration = "std::time::Duration::from_secs ( 1 )", count = 1, owner = "apps/ramflux-retention", reason = "Existing test watchdog or real-component wait; migrate or justify before expiry", expires = "2026-12-19" },
-  { path = "apps/ramflux-retention/src/main.rs", call = "method::recv_timeout", duration = "std::time::Duration::from_secs ( 5 )", count = 6, owner = "apps/ramflux-retention", reason = "Existing test watchdog or real-component wait; migrate or justify before expiry", expires = "2026-12-19" },
-  { path = "apps/ramflux-retention/src/main.rs", call = "std::thread::sleep", duration = "std::time::Duration::from_millis ( 1 )", count = 1, owner = "apps/ramflux-retention", reason = "Existing test watchdog or real-component wait; migrate or justify before expiry", expires = "2026-12-19" },
-  { path = "apps/ramflux-retention/src/main.rs", call = "std::thread::sleep", duration = "std::time::Duration::from_millis ( 25 )", count = 1, owner = "apps/ramflux-retention", reason = "Existing test watchdog or real-component wait; migrate or justify before expiry", expires = "2026-12-19" },
+  { path = "apps/ramflux-retention/src/main.rs", call = "method::recv_timeout", duration = "std::time::Duration::from_secs ( 1 )", count = 1, owner = "apps/ramflux-retention", reason = "1 s cap on the first GC target starting before shutdown is cancelled; the sweep runs on a scoped OS thread and its channel message is the event", expires = "2027-01-23" },
+  { path = "apps/ramflux-retention/src/main.rs", call = "method::recv_timeout", duration = "std::time::Duration::from_secs ( 5 )", count = 6, owner = "apps/ramflux-retention", reason = "5 s caps on the router or federation stub receiving the sweep request over QUIC or blocking mesh TLS; the stub's channel message is the event", expires = "2027-01-23" },
+  { path = "apps/ramflux-retention/src/main.rs", call = "std::thread::sleep", duration = "std::time::Duration::from_millis ( 1 )", count = 1, owner = "apps/ramflux-retention", reason = "The GC callback polls the cancellation token every 1 ms because it is synchronous and cannot await the token; it ends as soon as the test cancels", expires = "2027-01-23" },
 ]
