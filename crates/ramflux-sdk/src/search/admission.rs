@@ -90,7 +90,7 @@ impl Drop for Admission {
 mod tests {
     use super::*;
     use std::{future::Future as _, task::Poll};
-    #[tokio::test(flavor = "current_thread")]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn local_search_admission_caps_and_out_of_queue_cancellation()
     -> Result<(), Box<dyn std::error::Error>> {
         tokio::time::timeout(std::time::Duration::from_secs(10), async {

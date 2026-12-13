@@ -67,7 +67,7 @@ async fn scripted_busy_then_success_retries_but_binding_refusals_never_retry()
     assert_eq!(fatal, 1);
     Ok(())
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn account_single_flight_is_shared_across_handles_and_released_on_cancellation()
 -> Result<(), SdkError> {
     let root = tempfile::tempdir()?;

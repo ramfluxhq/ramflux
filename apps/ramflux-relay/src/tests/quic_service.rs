@@ -145,8 +145,8 @@ fn relay_client_quic_health_round_trips_over_real_framing() -> Result<(), Box<dy
                 },
             )
             .await?;
-            // Keep the endpoint alive long enough for the client to consume the final frame.
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            // Keep the endpoint alive until the client has consumed the final frame and closed.
+            connection.closed().await;
             Ok::<(), anyhow::Error>(())
         });
         let client = ramflux_transport::QuicGatewayClient::connect(
@@ -158,6 +158,7 @@ fn relay_client_quic_health_round_trips_over_real_framing() -> Result<(), Box<dy
         )
         .await?;
         let response = client.request(&client_quic_request("GET", "/healthz")).await;
+        client.close();
         let server_result = server.await?;
         server_result?;
         let response = response?;

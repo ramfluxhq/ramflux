@@ -64,7 +64,7 @@ async fn r3_a_slow_install_survives_repeated_periodic_cleanup_ticks() -> TestRes
             for _ in 0..6 {
                 supervisor.backup_jobs.force_periodic_cleanup();
                 intact &= generation.join("account.db").exists();
-                tokio::time::sleep(Duration::from_millis(15)).await;
+                tokio::task::yield_now().await;
             }
             release.store(true, Ordering::Release);
             finished(&supervisor, &id, BackupJobState::Done).await?;
@@ -156,7 +156,7 @@ async fn r3_precommit_crash_child() -> TestResult {
             .await?;
             for _ in 0..6 {
                 supervisor.backup_jobs.force_periodic_cleanup();
-                tokio::time::sleep(Duration::from_millis(15)).await;
+                tokio::task::yield_now().await;
             }
             std::fs::write(root.join("allow-commit"), b"commit")?;
             std::future::pending::<TestResult>().await

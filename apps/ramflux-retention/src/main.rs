@@ -844,7 +844,6 @@ mod tests {
                     while !shutdown.is_cancelled() {
                         std::thread::sleep(Duration::from_millis(1));
                     }
-                    std::thread::sleep(Duration::from_millis(25));
                     Ok(())
                 });
                 assert!(result.is_ok());
