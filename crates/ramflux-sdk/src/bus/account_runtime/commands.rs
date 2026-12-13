@@ -630,9 +630,24 @@ impl AccountRuntime {
             )
         } else {
             let final_attempt = super::command_park::is_final();
+            let session =
+                self.state.accounts.get(&self.id).and_then(|account| account.connection.clone());
+            let dispatch_fut = async {
+                #[cfg(test)]
+                wait_receive_gate(receive_gate_hook).await;
+                dispatch(&mut self.state, &self.id, command, command_timeout, final_attempt).await
+            };
+            tokio::pin!(dispatch_fut);
             tokio::select! {
                 biased;
                 _ = self.shutdown.changed() => {
+                    // Hold the running command without driving it until any in-flight session
+                    // exchange finishes (or the stop budget elapses). Dropping it immediately
+                    // would cancel an orderer commit or Welcome already on the wire and retire
+                    // the session before `flush_welcomes_before_stop` runs.
+                    if let Some(session) = &session {
+                        super::connection::wait_exchange_on_stop(session).await;
+                    }
                     stopping = true;
                     Dispatch::Done(Err(stopped()))
                 },
@@ -645,11 +660,7 @@ impl AccountRuntime {
                     cancelled = true;
                     Dispatch::Done(Err(stopped()))
                 },
-                result = async {
-                    #[cfg(test)]
-                    wait_receive_gate(receive_gate_hook).await;
-                    dispatch(&mut self.state, &self.id, command, command_timeout, final_attempt).await
-                } => result,
+                result = &mut dispatch_fut => result,
             }
         };
         (dispatched, stopping, cancelled, preempted)

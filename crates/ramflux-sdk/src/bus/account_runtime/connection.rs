@@ -26,6 +26,15 @@ pub(super) fn take_stop_wait() -> Duration {
     STOP_WAIT.with(|spent| spent.replace(Duration::ZERO))
 }
 
+/// Waits up to [`STOP_EXCHANGE_WAIT`] for any in-flight exchange on `session` to finish and
+/// deducts that time from the stop Welcome-flush budget.
+pub(super) async fn wait_exchange_on_stop(
+    session: &crate::bus::connection_manager::ConnectionHandle,
+) {
+    let spent = wait_exchange_end(session).await;
+    STOP_WAIT.with(|wait| wait.set(wait.get().saturating_add(spent)));
+}
+
 enum WorkRace {
     Stop,
     Preempt,
@@ -138,8 +147,7 @@ impl AccountRuntime {
                         // The session host answers without this future; an answer left unread is
                         // recovered by the flush, or by the next start.
                         if let Some(session) = &session {
-                            let spent = wait_exchange_end(session).await;
-                            STOP_WAIT.with(|wait| wait.set(spent));
+                            wait_exchange_on_stop(session).await;
                         }
                         break WorkRace::Stop;
                     },
