@@ -153,14 +153,15 @@ pub(crate) async fn handle_gateway_submit(
     Ok(())
 }
 
-struct AcceptedSubmit<'a> {
-    submit: &'a ramflux_node_core::GatewaySubmitFrame,
-    response: &'a ramflux_node_core::EnvelopeSubmitResponse,
-    envelope: ramflux_protocol::Envelope,
-    metadata: Option<&'a (String, i64)>,
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) struct AcceptedSubmit<'a> {
+    pub(crate) submit: &'a ramflux_node_core::GatewaySubmitFrame,
+    pub(crate) response: &'a ramflux_node_core::EnvelopeSubmitResponse,
+    pub(crate) envelope: ramflux_protocol::Envelope,
+    pub(crate) metadata: Option<&'a (String, i64)>,
 }
 
-async fn finish_accepted_submit(
+pub(crate) async fn finish_accepted_submit(
     send: &GatewaySendHandle,
     context: &GatewayQuicContext,
     runtime: &GatewaySessionRuntime,
@@ -177,17 +178,14 @@ async fn finish_accepted_submit(
     if reply_if_home_migrated(send, runtime, accepted.response, &accepted.envelope).await? {
         return Ok(false);
     }
-    if !commit_owner_resolution(
+    let resolved = commit_owner_resolution(
         send,
         context,
         runtime,
         accepted.submit,
         accepted.response.outcome.as_str(),
     )
-    .await?
-    {
-        return Ok(true);
-    }
+    .await?;
     // The router response confirms the durable submit. A recipient can ACK and remove its
     // pending entry before this task resumes, so the inbox is not a submit receipt store.
     ramflux_node_core::call_signal_trace::event("gateway_accepted", &accepted.envelope.envelope_id);
@@ -209,7 +207,7 @@ async fn finish_accepted_submit(
         accepted.metadata,
     )
     .await?;
-    Ok(false)
+    Ok(!resolved)
 }
 
 enum CheckedSubmitIntent {
@@ -296,8 +294,11 @@ pub(crate) async fn commit_owner_resolution(
     let completion = match completion {
         Ok(completion) => completion,
         Err(error) => {
-            tracing::warn!(%error,"call resolution remains held");
-            nack_call_resolution(send).await?;
+            tracing::warn!(
+                %error,
+                outcome,
+                "post-accept call resolution failed; keeping accepted submit"
+            );
             return Ok(false);
         }
     };

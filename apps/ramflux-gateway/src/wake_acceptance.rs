@@ -674,3 +674,66 @@ async fn answer_is_stored_only_after_the_router_accepts() -> Result<(), Box<dyn 
     )
     .await?
 }
+
+#[tokio::test]
+async fn post_accept_resolution_failure_does_not_nack_and_still_delivers()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::TempDir::new()?;
+    let now = ramflux_node_core::now_unix_seconds();
+    let (native, caller, start) = native_owner_call(temp.path(), now)?;
+    let digest = call_intent_digest(&start)?;
+    let mut context =
+        crate::session::tests::test_gateway_context_at(&temp.path().join("context.redb"))?;
+    context.store = std::sync::Arc::clone(&native.gateway);
+    // Intentionally omit admitting `start` so `complete_resolution` returns Err after router accept.
+    let (runtime, mut submit) = owner_answer_submit(&caller, &start, &digest, now)?;
+    submit.envelope.target_delivery_id.clone_from(&runtime.target_delivery_id);
+    let frames = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let send =
+        std::sync::Arc::new(tokio::sync::Mutex::new(Box::new(ResolutionSink(frames.clone()))
+            as Box<dyn ramflux_transport::GatewaySessionFrameSink + Send>));
+    let response = ramflux_node_core::EnvelopeSubmitResponse {
+        migration_refusal: None,
+        outcome: "online".to_owned(),
+        target_delivery_id: submit.envelope.target_delivery_id.clone(),
+        inbox_seq: Some(7),
+        cursor: None,
+        nack: None,
+    };
+    let owed = crate::session::finish_accepted_submit(
+        &send,
+        &context,
+        &runtime,
+        crate::session::AcceptedSubmit {
+            submit: &submit,
+            response: &response,
+            envelope: submit.envelope.clone(),
+            metadata: None,
+        },
+    )
+    .await?;
+    assert!(owed, "unresolved post-accept call state should keep delayed wake owed");
+    let frames = frames.lock().map_err(|_| "frame mutex")?;
+    assert!(
+        !frames
+            .iter()
+            .any(|frame| matches!(frame, ramflux_node_core::GatewayServerFrame::Nack { .. })),
+        "post-accept resolution failure must not send Nack after router acceptance"
+    );
+    assert!(
+        !frames.iter().any(|frame| matches!(
+            frame,
+            ramflux_node_core::GatewayServerFrame::CallResolved { .. }
+        )),
+        "failed post-accept resolution must not emit CallResolved"
+    );
+    assert!(
+        matches!(
+            frames.as_slice(),
+            [ramflux_node_core::GatewayServerFrame::Deliver { entry }]
+                if entry.inbox_seq == 7 && entry.envelope.envelope_id == submit.envelope.envelope_id
+        ),
+        "accepted submit must still be delivered and acknowledged to the client"
+    );
+    Ok(())
+}

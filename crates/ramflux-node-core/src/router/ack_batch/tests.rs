@@ -321,3 +321,42 @@ fn atomic_child(root: std::ffi::OsString) -> Result {
     std::thread::park();
     Err("child remained serving".into())
 }
+
+#[test]
+fn envelope_target_index_evicts_acked_entries_beyond_ack_window() -> Result {
+    let total = u64::try_from(crate::ROUTER_ACK_WINDOW + 32)?;
+    let dir = tempfile::TempDir::new()?;
+    let store = test_store(dir.path(), 0, 0)?;
+    drop(seed(&store, total, 0, false)?);
+    let router = store.load_router()?.ok_or("test: seeded router missing")?;
+    router.prepare_publication_target(&store, "target")?;
+    assert_eq!(
+        router.envelope_target_index_len(),
+        usize::try_from(total)?,
+        "seeded pending deliveries must be indexed before ACK eviction"
+    );
+    for start in (1..=total).step_by(64) {
+        let end = (start + 63).min(total);
+        let batch: Vec<_> = (start..=end).map(ack).collect();
+        let outcomes = router.apply_ack_batch(&store, "target", &batch)?;
+        assert!(
+            outcomes.iter().all(std::result::Result::is_ok),
+            "every seeded envelope ACK must succeed"
+        );
+    }
+    assert_eq!(
+        router.envelope_target_index_len(),
+        crate::ROUTER_ACK_WINDOW,
+        "envelope target index must evict acknowledged ids past ROUTER_ACK_WINDOW"
+    );
+    assert!(
+        router.target_for_envelope_id("entry-1").is_none(),
+        "oldest evicted envelope id must be removed from the target index"
+    );
+    assert_eq!(
+        router.target_for_envelope_id(&format!("entry-{total}")).as_deref(),
+        Some("target"),
+        "most recent acknowledged envelope id must remain indexed"
+    );
+    Ok(())
+}

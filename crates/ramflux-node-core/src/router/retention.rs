@@ -34,7 +34,12 @@ impl RouterCore {
     pub fn sweep_delivery_retention(&self, now: i64) -> usize {
         let mut removed = 0;
         for shard in &self.target_shards {
-            let expired = lock_unpoisoned(shard).inbox.expire_entries(now);
+            let (expired, evicted) = {
+                let mut guard = lock_unpoisoned(shard);
+                let expired = guard.inbox.expire_entries(now);
+                let evicted = guard.inbox.take_evicted_envelope_ids();
+                (expired, evicted)
+            };
             removed += expired.len();
             for entry in expired {
                 let mut index = lock_unpoisoned(
@@ -45,6 +50,7 @@ impl RouterCore {
                     index.remove(&entry.envelope.envelope_id);
                 }
             }
+            self.unindex_evicted_envelopes(evicted);
         }
         for shard in &self.replay_guard_shards {
             lock_unpoisoned(shard).prune(now);
