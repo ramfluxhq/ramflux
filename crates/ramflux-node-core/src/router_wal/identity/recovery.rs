@@ -330,12 +330,9 @@ pub(super) fn prepare_forced(
     let old = load_metadata(&db)?;
     let inventory = inventory(root)?;
     let mut rotate = inspect(root, old.as_ref(), &inventory)? || force;
-    let anchors = old
-        .as_ref()
-        .map(|metadata| {
-            metadata.chains.iter().map(|(key, chain)| (key.clone(), chain.anchor)).collect()
-        })
-        .unwrap_or_default();
+    let anchors = old.as_ref().map_or_default(|metadata| {
+        metadata.chains.iter().map(|(key, chain)| (key.clone(), chain.anchor)).collect()
+    });
     let mut recovered = recover_router_wal_at(root, &anchors)?;
     let (mut ids, mut issued) = cursors(&db)?;
     let had_metadata = old.is_some() || !ids.is_empty() || !recovered.state.incarnations.is_empty();

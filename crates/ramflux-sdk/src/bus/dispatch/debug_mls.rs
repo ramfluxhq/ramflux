@@ -852,13 +852,9 @@ mod enabled {
                 "self" => DmGroupKind::SelfGroup,
                 _ => return Err(sdk_mls(&bad("kind must be dm or self"))),
             };
-            let anchors = body
-                .get("anchors")
-                .and_then(Value::as_array)
-                .map(|rows| {
-                    rows.iter().filter_map(Value::as_str).map(str::to_owned).take(8).collect()
-                })
-                .unwrap_or_default();
+            let anchors = body.get("anchors").and_then(Value::as_array).map_or_default(|rows| {
+                rows.iter().filter_map(Value::as_str).map(str::to_owned).take(8).collect()
+            });
             let commit = private_commit(&gid, 0, 3).map_err(|error| sdk_mls(&error))?;
             let request = DmSubmit {
                 group_id: gid,
@@ -996,8 +992,7 @@ mod enabled {
                     .client
                     .account_db()?
                     .load_actor_state::<DeliverOrder>(&key)?
-                    .map(|row| row.ids)
-                    .unwrap_or_default()
+                    .map_or_default(|row| row.ids)
             };
             if ids.len() > DELIVER_CAP {
                 ids.truncate(DELIVER_CAP);

@@ -392,21 +392,18 @@ impl OpaqueDeviceInbox {
         after_inbox_seq: u64,
         limit: usize,
     ) -> Vec<InboxEntry> {
-        self.pending
-            .get(target_delivery_id)
-            .map(|entries| {
-                entries
-                    .range((
-                        std::ops::Bound::Excluded(crate::inbox_page::SequenceKey(after_inbox_seq)),
-                        std::ops::Bound::Unbounded,
-                    ))
-                    .map(|(_, entry)| entry)
-                    .take_while(|entry| entry.inbox_seq <= self.published_limit(target_delivery_id))
-                    .take(limit)
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.pending.get(target_delivery_id).map_or_default(|entries| {
+            entries
+                .range((
+                    std::ops::Bound::Excluded(crate::inbox_page::SequenceKey(after_inbox_seq)),
+                    std::ops::Bound::Unbounded,
+                ))
+                .map(|(_, entry)| entry)
+                .take_while(|entry| entry.inbox_seq <= self.published_limit(target_delivery_id))
+                .take(limit)
+                .cloned()
+                .collect()
+        })
     }
 
     /// Reads only deliveries still inside their retention deadline, without mutating the shard.

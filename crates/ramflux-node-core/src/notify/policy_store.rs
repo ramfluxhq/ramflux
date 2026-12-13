@@ -301,7 +301,7 @@ impl NotifyRedbStore {
             Some(record) => self.peer_active(device, &record.account_group, now, policy.n_s)?,
             None => false,
         };
-        let group = record.as_ref().map(|record| record.account_group.clone()).unwrap_or_default();
+        let group = record.as_ref().map_or_default(|record| record.account_group.clone());
         let decision = decide_wake(record.as_ref(), is_call, peer_active, policy, now);
         let row = |state, not_before_ms| PolicyHoldRow {
             device_delivery_id: device.to_owned(),

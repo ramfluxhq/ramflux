@@ -906,16 +906,12 @@ fn relay_target_v4_allowed(ip: Ipv4Addr) -> bool {
 
 fn relay_target_v6_allowed(ip: Ipv6Addr) -> bool {
     let segments = ip.segments();
-    if ip.is_loopback()
+    !(ip.is_loopback()
         || ip.is_unspecified()
         || ip.is_multicast()
         || (segments[0] & 0xffc0) == 0xfe80
         || (segments[0] & 0xfe00) == 0xfc00
-        || (segments[0] == 0x2001 && segments[1] == 0x0db8)
-    {
-        return false;
-    }
-    true
+        || (segments[0] == 0x2001 && segments[1] == 0x0db8))
 }
 
 fn normalize_ipv4_mapped(addr: IpAddr) -> IpAddr {

@@ -56,10 +56,10 @@ pub(crate) fn serve_gateway_quic(
     let tcp_server_config = ramflux_transport::tcp_gateway_server_config(&tls)?;
     let gateway = config.gateway.as_ref();
     let tcp_admission = crate::connection_admission::ConnectionAdmission::tcp_tls(
-        gateway.map(|gateway| gateway.tcp_tls).unwrap_or_default(),
+        gateway.map_or_default(|gateway| gateway.tcp_tls),
     )?;
     let quic_admission = crate::connection_admission::ConnectionAdmission::quic(
-        gateway.map(|gateway| gateway.quic).unwrap_or_default(),
+        gateway.map_or_default(|gateway| gateway.quic),
     )?;
     let (budget, per_source) = gateway.map_or(
         (

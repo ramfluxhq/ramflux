@@ -208,8 +208,9 @@ impl IdentityRegistry {
             delivery_root_bindings: self
                 .delivery_root_bindings
                 .get(&request.target_delivery_id)
-                .map(|value| BTreeMap::from([(request.target_delivery_id.clone(), value.clone())]))
-                .unwrap_or_default(),
+                .map_or_default(|value| {
+                    BTreeMap::from([(request.target_delivery_id.clone(), value.clone())])
+                }),
             registration_trust_tiers: select(&self.registration_trust_tiers, &principals),
             root_seen_proofs: self.root_seen_proofs.clone(),
             ..Self::default()

@@ -305,10 +305,7 @@ async fn send_controls(
         ),
         sent: result.as_ref().is_ok_and(|(sent, _, _)| *sent),
         acknowledged: result.as_ref().ok().and_then(|(_, call_ref, _)| call_ref.clone()),
-        resolutions: result
-            .as_ref()
-            .map(|(_, _, resolutions)| resolutions.clone())
-            .unwrap_or_default(),
+        resolutions: result.as_ref().map_or_default(|(_, _, resolutions)| resolutions.clone()),
     };
     writer.apply(move |account| note_control_result(account, &plan, &outcome)).await?;
     result.map(|(sent, _, _)| sent)

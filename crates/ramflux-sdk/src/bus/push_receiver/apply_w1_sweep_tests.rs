@@ -358,8 +358,7 @@ fn pending_rows(store: &RouterRedbStore, target: &str) -> Result<Vec<InboxEntry>
     Ok(store
         .load_router()
         .map_err(|error| router_err(&error))?
-        .map(|router| router.pending_entries_for_target(target))
-        .unwrap_or_default())
+        .map_or_default(|router| router.pending_entries_for_target(target)))
 }
 
 fn seed_router_row(

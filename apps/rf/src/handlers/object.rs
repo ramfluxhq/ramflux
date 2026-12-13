@@ -425,7 +425,7 @@ fn object_get_open_temp(path: &std::path::Path) -> std::io::Result<std::fs::File
 /// endpoint (no secret). Deterministic so a restart of the same GET carries the SAME id — a re-begin
 /// then discards the prior daemon spool and re-decrypts into a clean one.
 fn logical_object_get_operation_id(object_id: &str, relay_endpoint: Option<&str>) -> String {
-    let relay = relay_endpoint.map(|value| value.trim().to_ascii_lowercase()).unwrap_or_default();
+    let relay = relay_endpoint.map_or_default(|value| value.trim().to_ascii_lowercase());
     let descriptor = serde_json::json!({
         "schema": "ramflux.object_get.operation_id.v1",
         "object_id": object_id,
@@ -774,7 +774,7 @@ fn logical_object_put_operation_id_from_hash(
     chunk_size: usize,
     relay_endpoint: Option<&str>,
 ) -> String {
-    let relay = relay_endpoint.map(|value| value.trim().to_ascii_lowercase()).unwrap_or_default();
+    let relay = relay_endpoint.map_or_default(|value| value.trim().to_ascii_lowercase());
     let descriptor = serde_json::json!({
         "schema": "ramflux.object_put.operation_id.v1",
         "object_id": object_id,

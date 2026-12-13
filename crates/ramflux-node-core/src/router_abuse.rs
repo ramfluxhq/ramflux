@@ -90,9 +90,9 @@ impl RouterCore {
             control.mvp1_identities.target_delivery_id_for_principal(principal_id);
         let session_bound = target_delivery_id
             .is_some_and(|target| self.target_shard(target).registry.contains_target(target));
-        let pending_inbox_count = target_delivery_id
-            .map(|target| self.target_shard(target).inbox.pull_after(target, 0, usize::MAX).len())
-            .unwrap_or_default();
+        let pending_inbox_count = target_delivery_id.map_or_default(|target| {
+            self.target_shard(target).inbox.pull_after(target, 0, usize::MAX).len()
+        });
         let lifecycle = control.lifecycle_by_principal.get(principal_id);
         control.mvp1_identities.metadata_summary(
             principal_id,

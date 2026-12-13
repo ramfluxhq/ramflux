@@ -245,17 +245,13 @@ impl BackupJobs {
     }
     pub(crate) fn expire(&self) {
         if let Ok(mut diagnostics) = self.diagnostics.lock() {
-            let retained = self
-                .state
-                .lock()
-                .map(|s| {
-                    s.registry
-                        .jobs()
-                        .into_iter()
-                        .map(|r| r.job_id)
-                        .collect::<std::collections::BTreeSet<_>>()
-                })
-                .unwrap_or_default();
+            let retained = self.state.lock().map_or_default(|s| {
+                s.registry
+                    .jobs()
+                    .into_iter()
+                    .map(|r| r.job_id)
+                    .collect::<std::collections::BTreeSet<_>>()
+            });
             diagnostics.retain(|id, stage| retained.contains(id) && !stage.expired(now()));
         }
         if let Ok(mut next) = self.next_cleanup.try_lock()
@@ -364,8 +360,7 @@ impl BackupJobs {
         if let Ok(state) = self.state.lock() {
             state.registry.shutdown();
         }
-        let tasks =
-            self.tasks.lock().map(|mut tasks| std::mem::take(&mut *tasks)).unwrap_or_default();
+        let tasks = self.tasks.lock().map_or_default(|mut tasks| std::mem::take(&mut *tasks));
         let deadline = tokio::time::Instant::now() + budget;
         let mut aborted = false;
         for mut task in tasks {

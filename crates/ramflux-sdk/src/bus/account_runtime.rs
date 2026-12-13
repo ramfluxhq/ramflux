@@ -173,9 +173,7 @@ pub(super) async fn run_async(bootstrap: Bootstrap) -> Result<(), SdkError> {
         account_index: Some(index),
         config,
         nodes,
-        accounts: initial
-            .map(|account| BTreeMap::from([(account_id.clone(), account)]))
-            .unwrap_or_default(),
+        accounts: initial.map_or_default(|account| BTreeMap::from([(account_id.clone(), account)])),
         active_account_id: None,
         attended_accounts: BTreeSet::new(),
         subscribers: BTreeMap::new(),

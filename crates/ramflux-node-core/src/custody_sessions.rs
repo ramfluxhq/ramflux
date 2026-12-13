@@ -451,11 +451,8 @@ impl CustodyLeases {
         }
     }
     pub fn disconnect(&mut self, holder: &str) {
-        let nonces: Vec<_> = self
-            .by_holder
-            .get(holder)
-            .map(|entries| entries.iter().cloned().collect())
-            .unwrap_or_default();
+        let nonces: Vec<_> =
+            self.by_holder.get(holder).map_or_default(|entries| entries.iter().cloned().collect());
         for nonce in nonces {
             self.untrack(&nonce);
             self.challenges.remove(&nonce);

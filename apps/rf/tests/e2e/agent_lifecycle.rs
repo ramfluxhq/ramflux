@@ -164,14 +164,13 @@ fn agent_files(root: &std::path::Path) -> String {
                 let note = std::fs::read_to_string(&path)
                     .ok()
                     .and_then(|body| serde_json::from_str::<serde_json::Value>(&body).ok())
-                    .map(|value| {
+                    .map_or_default(|value| {
                         format!(
                             " state={} intent={}",
                             value["state"],
                             value["intent_b64"].is_string()
                         )
-                    })
-                    .unwrap_or_default();
+                    });
                 out.push(format!("{text}{note}"));
             }
         }

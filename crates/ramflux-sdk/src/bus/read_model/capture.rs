@@ -195,7 +195,7 @@ fn capture_direct_route(db: &AccountDb, body: &Value) -> Result<(), SdkError> {
     record["direct_route"] = json!({
         "recipient_principal_commitment": body.get("recipient_principal_commitment"),
         "recipient_device_ids": body.get("recipient_device_id")
-            .map(|id| vec![id.clone()]).unwrap_or_default(),
+            .map_or_default(|id| vec![id.clone()]),
         "target_delivery_id": body.get("target_delivery_id"),
         "federation": body.get("federation"),
     });

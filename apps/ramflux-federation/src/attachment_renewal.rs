@@ -414,8 +414,7 @@ pub(crate) fn serve_peer(
 ) -> Reply {
     let tls_node = peer_spiffe_uri
         .and_then(|uri| parse_mesh_spiffe_uri(uri).ok())
-        .map(|identity| identity.node_id)
-        .unwrap_or_default();
+        .map_or_default(|identity| identity.node_id);
     let view = view_of(server.state, server.discovery, &tls_node);
     inbound_peer(peer_spiffe_uri, body, &view, &LocalRouter(server.router), received, bound)
 }

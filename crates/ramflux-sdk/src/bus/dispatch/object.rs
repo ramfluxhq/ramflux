@@ -1613,7 +1613,7 @@ pub(in crate::bus) fn object_put_request_hash(
 }
 
 fn normalize_relay_endpoint(endpoint: Option<&str>) -> String {
-    endpoint.map(|value| value.trim().to_ascii_lowercase()).unwrap_or_default()
+    endpoint.map_or_default(|value| value.trim().to_ascii_lowercase())
 }
 
 fn with_reconciled(mut terminal: serde_json::Value, reconciled: bool) -> serde_json::Value {

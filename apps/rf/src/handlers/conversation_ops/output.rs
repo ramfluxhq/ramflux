@@ -52,17 +52,14 @@ pub(crate) fn send_failure(value: &Value) -> Option<String> {
     if state == "submitted" || awaiting_add {
         return None;
     }
-    let failed = value
-        .pointer("/body/deliveries")
-        .and_then(Value::as_array)
-        .map(|rows| {
+    let failed =
+        value.pointer("/body/deliveries").and_then(Value::as_array).map_or_default(|rows| {
             rows.iter()
                 .filter(|row| row.get("state").and_then(Value::as_str) != Some("submitted"))
                 .filter_map(|row| row.get("error_code").and_then(Value::as_str))
                 .collect::<Vec<_>>()
                 .join(",")
-        })
-        .unwrap_or_default();
+        });
     Some(format!("delivery {state}: {failed}"))
 }
 

@@ -1250,7 +1250,7 @@ fn store_received(
     let author = roster.iter().find(|row| row.leaf == Some(sender_leaf));
     let mine = display::our_p(&group.owner_seed);
     let is_me = author.is_some_and(|row| row.p == mine);
-    let author_p = author.map(|row| b64(&row.p)).unwrap_or_default();
+    let author_p = author.map_or_default(|row| b64(&row.p));
     let (body, attachments) = if frame.kind == "attachment" {
         (String::new(), {
             if !frame.refs.is_empty() {
@@ -1276,7 +1276,7 @@ fn store_received(
         kind: frame.kind.to_owned(),
         body: body.clone(),
         author_p,
-        author_anchor: author.map(|row| row.anchor.clone()).unwrap_or_default(),
+        author_anchor: author.map_or_default(|row| row.anchor.clone()),
         is_me,
         state: "sent".to_owned(),
         send: Some(json!({ "state": "sent" })),

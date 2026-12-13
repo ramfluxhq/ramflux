@@ -94,7 +94,7 @@ pub(crate) fn arm(account: &mut LocalBusAccountState, key: &str) {
             .heads
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        watches.get(key).map(|watch| watch.roots.clone()).unwrap_or_default()
+        watches.get(key).map_or_default(|watch| watch.roots.clone())
     };
     for root in roots {
         let _ = account.head_refresh.enqueue(root);

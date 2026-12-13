@@ -465,8 +465,7 @@ pub(crate) fn handle_mvp8_capabilities(
     let state = state.snapshot()?;
     let mut capabilities: Vec<String> = state
         .negotiated_capabilities(node_id)
-        .map(|capabilities| capabilities.iter().cloned().collect())
-        .unwrap_or_default();
+        .map_or_default(|capabilities| capabilities.iter().cloned().collect());
     capabilities.sort();
     Ok(capabilities)
 }

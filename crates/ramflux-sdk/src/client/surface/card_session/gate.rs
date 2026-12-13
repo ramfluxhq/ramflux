@@ -16,7 +16,7 @@ pub(super) fn admit(client: &RamfluxClient, surface_ref: &str) -> Result<Admissi
     let Some((stored, state)) = client.surface_state_ref(surface_ref)? else {
         return Ok(Admission::Missing);
     };
-    let fallback = state.content().map(|content| content.fallback_text.clone()).unwrap_or_default();
+    let fallback = state.content().map_or_default(|content| content.fallback_text.clone());
     // A closed snapshot with content stays renderable. Version 0 and a missing
     // hash or body still have nothing to show.
     if state.version() == 0 || state.hash().is_none() || state.content().is_none() {

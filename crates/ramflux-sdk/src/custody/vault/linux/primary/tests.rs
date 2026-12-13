@@ -166,10 +166,10 @@ fn provider_in(
         class: "test",
         role: LinuxVaultRole::AttendedPrimary,
     };
-    for i in 0..3 {
+    for (i, realm) in provider.realms.iter_mut().enumerate() {
         let mut key = Secret::new("p06-owned-kek");
         key.bytes_mut().fill(9);
-        provider.realms[i] = Some(Realm {
+        *realm = Some(Realm {
             store: files::Store::open(root, "account", u8::try_from(i + 1)?, [1; 16], [2; 16])?,
             key,
         });
@@ -272,10 +272,10 @@ fn owned_buffers_body() -> TestResult {
         role: LinuxVaultRole::AttendedPrimary,
     };
     let _session = observer::begin(&["p06-primary-seed", "p06-branch-seed", "p06-owned-kek"]);
-    for i in 0..3 {
+    for (i, realm) in provider.realms.iter_mut().enumerate() {
         let mut key = Secret::new("p06-owned-kek");
         key.bytes_mut().fill(9);
-        provider.realms[i] = Some(Realm {
+        *realm = Some(Realm {
             store: files::Store::open(
                 root.path(),
                 "account",

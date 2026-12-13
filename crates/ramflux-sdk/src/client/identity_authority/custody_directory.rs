@@ -585,37 +585,35 @@ fn retained_routes(
     expected: &str,
     now: u64,
 ) -> Vec<serde_json::Value> {
-    old.and_then(|row| row["devices"].as_array())
-        .map(|devices| {
-            devices
-                .iter()
-                .filter(|device| {
-                    let Some(id) = device["device_id"].as_str() else {
-                        return false;
-                    };
-                    let Some(epoch) = device["device_epoch"].as_u64() else {
-                        return false;
-                    };
-                    verified
-                        .authorize(
-                            &DeviceRef {
-                                account_anchor: expected.into(),
-                                device_id: id.into(),
-                                device_epoch: epoch,
-                            },
-                            "message",
-                            now,
-                        )
-                        .is_ok_and(|cert| {
-                            device["signing_public_key"] == cert.branch_signing_public_key
-                                && ramflux_protocol::qualified_device_id(expected, id)
-                                    .is_ok_and(|target| device["target_delivery_id"] == target)
-                        })
-                })
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default()
+    old.and_then(|row| row["devices"].as_array()).map_or_default(|devices| {
+        devices
+            .iter()
+            .filter(|device| {
+                let Some(id) = device["device_id"].as_str() else {
+                    return false;
+                };
+                let Some(epoch) = device["device_epoch"].as_u64() else {
+                    return false;
+                };
+                verified
+                    .authorize(
+                        &DeviceRef {
+                            account_anchor: expected.into(),
+                            device_id: id.into(),
+                            device_epoch: epoch,
+                        },
+                        "message",
+                        now,
+                    )
+                    .is_ok_and(|cert| {
+                        device["signing_public_key"] == cert.branch_signing_public_key
+                            && ramflux_protocol::qualified_device_id(expected, id)
+                                .is_ok_and(|target| device["target_delivery_id"] == target)
+                    })
+            })
+            .cloned()
+            .collect()
+    })
 }
 
 pub(crate) fn verify_native_authority(

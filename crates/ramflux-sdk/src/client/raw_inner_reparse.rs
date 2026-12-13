@@ -344,17 +344,14 @@ impl RamfluxClient {
             return Ok(false);
         }
         let roots = thread["participant_roots"].as_array();
-        if roots.is_none_or(|roots| {
-            roots.len() != 2
-                || roots
+        Ok(roots.is_some_and(|roots| {
+            roots.len() == 2
+                && roots
                     .iter()
                     .filter_map(serde_json::Value::as_str)
                     .collect::<std::collections::BTreeSet<_>>()
-                    != std::collections::BTreeSet::from([own.as_str(), source.root_commitment()])
-        }) {
-            return Ok(false);
-        }
-        Ok(true)
+                    == std::collections::BTreeSet::from([own.as_str(), source.root_commitment()])
+        }))
     }
     pub(crate) fn maintain_raw_inner_reparse(&mut self) -> Result<usize, SdkError> {
         self.review_parked_generated_edits_after_restore()?;

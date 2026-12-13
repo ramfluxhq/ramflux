@@ -39,7 +39,7 @@ pub(crate) fn members(
     rows.sort_by(|left, right| left.anchor.cmp(&right.anchor).then(left.p.cmp(&right.p)));
     let start = cursor_index(cursor, &rows)?;
     let end = start.saturating_add(limit).min(rows.len());
-    let page = rows.get(start..end).map(ToOwned::to_owned).unwrap_or_default();
+    let page = rows.get(start..end).map_or_default(ToOwned::to_owned);
     let next = if end < rows.len() { page.last().map(|row| b64(&row.p)) } else { None };
     Ok(MemberPage { rows: page, cursor: next })
 }

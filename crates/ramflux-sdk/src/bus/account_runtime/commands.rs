@@ -677,19 +677,15 @@ impl AccountRuntime {
     }
 
     fn prepare_ids(command: &AccountCommand) -> Vec<String> {
-        command
-            .request
-            .body
-            .get("prepares")
-            .and_then(serde_json::Value::as_array)
-            .map(|rows| {
+        command.request.body.get("prepares").and_then(serde_json::Value::as_array).map_or_default(
+            |rows| {
                 rows.iter()
                     .filter_map(|row| {
                         row.get("prepare_id").and_then(serde_json::Value::as_str).map(str::to_owned)
                     })
                     .collect()
-            })
-            .unwrap_or_default()
+            },
+        )
     }
 
     fn admit_attachment_send(&mut self, command: &AccountCommand) -> Option<SdkError> {

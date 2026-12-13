@@ -117,19 +117,13 @@ fn intent_view(body: &str) -> Option<IntentView> {
     let value: Value = serde_json::from_str(body).ok()?;
     let conversation_id = value.get("conversation_id")?.as_str()?.to_owned();
     let text = value.get("text").and_then(Value::as_str).unwrap_or_default().to_owned();
-    let prepares = value
-        .get("prepares")
-        .and_then(Value::as_array)
-        .map(|rows| {
-            rows.iter()
-                .filter_map(|row| {
-                    row.get("prepare_id")
-                        .and_then(Value::as_str)
-                        .map(|id| json!({"prepare_id": id}))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let prepares = value.get("prepares").and_then(Value::as_array).map_or_default(|rows| {
+        rows.iter()
+            .filter_map(|row| {
+                row.get("prepare_id").and_then(Value::as_str).map(|id| json!({"prepare_id": id}))
+            })
+            .collect()
+    });
     let group_id = value.get("group_id").and_then(Value::as_str).map(str::to_owned);
     Some(IntentView { conversation_id, text, prepares, group_id })
 }

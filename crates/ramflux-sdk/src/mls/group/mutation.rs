@@ -274,8 +274,7 @@ pub(super) fn member_anchor(
         .roster(&group.group_id)?
         .iter()
         .find(|row| b64(&row.p) == pseudonym)
-        .map(|row| row.anchor.clone())
-        .unwrap_or_default())
+        .map_or_default(|row| row.anchor.clone()))
 }
 
 fn is_author(
