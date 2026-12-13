@@ -78,10 +78,19 @@ impl RouterCore {
                 .ok_or(NodeCoreError::InvalidAckBatch("candidate lacks cursor"))?;
             cursor.retired_inbox_seqs = retired.iter().copied().collect();
             store.record_leased_ack_batch(&cursor, &acknowledged, lease)?;
-            let mut shard = self.target_shard(target);
-            let boundary = shard.inbox.settlement_boundary(target);
-            let _publication = crate::fatal_durability::publication()?;
-            shard.inbox.publish_ack_cursor(cursor, &acknowledged, &previous_dead_letters, boundary);
+            let evicted = {
+                let mut shard = self.target_shard(target);
+                let boundary = shard.inbox.settlement_boundary(target);
+                let _publication = crate::fatal_durability::publication()?;
+                shard.inbox.publish_ack_cursor(
+                    cursor,
+                    &acknowledged,
+                    &previous_dead_letters,
+                    boundary,
+                );
+                shard.inbox.take_evicted_envelope_ids()
+            };
+            self.unindex_evicted_envelopes(evicted);
         }
         Ok(results)
     }

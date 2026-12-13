@@ -17,14 +17,15 @@ use crate::{
 mod submission;
 use submission::elapsed_us;
 #[cfg(test)]
+pub(crate) use submission::{
+    AcceptedSubmit, commit_owner_resolution, dispatch_offline_wake, enforce_call_resolution,
+    finish_accepted_submit,
+};
+#[cfg(test)]
 use submission::{
     attach_franking_node_tag, committed_fanout_entry, committed_submit_entry,
     deliver_own_device_fanout_entry, deliver_submitted_to_peer,
     own_device_fanout_session_rejection, reply_and_deliver_submitted,
-};
-#[cfg(test)]
-pub(crate) use submission::{
-    commit_owner_resolution, dispatch_offline_wake, enforce_call_resolution,
 };
 pub(crate) use submission::{handle_gateway_own_device_fanout, handle_gateway_submit};
 

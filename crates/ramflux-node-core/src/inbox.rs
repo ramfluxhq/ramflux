@@ -108,7 +108,8 @@ pub fn inbox_retain_until(envelope: &ramflux_protocol::Envelope, accepted_at: i6
 }
 
 impl CursorAckState {
-    fn bound_receipts(&mut self) {
+    fn bound_receipts(&mut self) -> Vec<String> {
+        let mut evicted = Vec::new();
         while self.dead_letters.len() > ROUTER_DEAD_LETTER_LIMIT {
             self.dead_letters.pop_front();
         }
@@ -117,12 +118,22 @@ impl CursorAckState {
                 .extend(self.acked_envelope_ids.iter().rev().take(ROUTER_ACK_WINDOW).cloned());
         }
         while self.recent_ack_ids.len() > ROUTER_ACK_WINDOW {
-            self.recent_ack_ids.pop_front();
+            if let Some(old) = self.recent_ack_ids.pop_front() {
+                evicted.push(old);
+            }
         }
-        self.acked_envelope_ids = self.recent_ack_ids.iter().cloned().collect();
+        let retained: BTreeSet<String> = self.recent_ack_ids.iter().cloned().collect();
+        for old in std::mem::replace(&mut self.acked_envelope_ids, retained) {
+            if !self.acked_envelope_ids.contains(&old) {
+                evicted.push(old);
+            }
+        }
         while self.nacked_envelope_ids.len() > ROUTER_ACK_WINDOW {
-            self.nacked_envelope_ids.pop_first();
+            if let Some((old, _)) = self.nacked_envelope_ids.pop_first() {
+                evicted.push(old);
+            }
         }
+        evicted
     }
 }
 
@@ -207,6 +218,9 @@ pub struct OpaqueDeviceInbox {
     expiry: InboxExpiryIndex,
     #[serde(skip)]
     checkpoint_due: BTreeSet<String>,
+    /// Envelope ids evicted from pending/receipt windows, waiting for shard-external unindexing.
+    #[serde(skip)]
+    evicted_envelope_ids: Vec<(String, String)>,
 }
 
 /// Deadline-ordered index so expiry touches only due deliveries.
@@ -519,9 +533,11 @@ impl OpaqueDeviceInbox {
         if cursor.acked_envelope_ids.insert(ack.envelope_id.clone()) {
             cursor.recent_ack_ids.push_back(ack.envelope_id.clone());
         }
+        let mut evicted = Vec::new();
         while cursor.recent_ack_ids.len() > ROUTER_ACK_WINDOW {
             if let Some(old) = cursor.recent_ack_ids.pop_front() {
                 cursor.acked_envelope_ids.remove(&old);
+                evicted.push(old);
             }
         }
         cursor.acked_inbox_seqs.insert(entry_seq);
@@ -529,6 +545,9 @@ impl OpaqueDeviceInbox {
         let result = cursor.clone();
         self.retire_pending(target, entry_seq);
         self.advance_settled(target);
+        for old in evicted {
+            self.record_evicted_envelope_id(target, old);
+        }
         Ok(self.cursors.get(target).cloned().unwrap_or(result))
     }
 
@@ -597,6 +616,7 @@ impl OpaqueDeviceInbox {
             cursor.acked_inbox_seqs.insert(seq);
         }
         cursor.retired_inbox_seqs.push(seq);
+        let dead_envelope_id = entry.envelope.envelope_id.clone();
         cursor.dead_letters.push_back(DeadLetterRecord {
             inbox_seq: seq,
             envelope_id: entry.envelope.envelope_id,
@@ -608,6 +628,7 @@ impl OpaqueDeviceInbox {
         }
         self.rebuild_dead_letter_index(target);
         self.checkpoint_due.insert(target.to_owned());
+        self.record_evicted_envelope_id(target, dead_envelope_id);
     }
 
     /// # Errors
@@ -669,8 +690,11 @@ impl OpaqueDeviceInbox {
         });
         cursor.retired_inbox_seqs.clear();
         cursor.nacked_envelope_ids.insert(nack.envelope_id.clone(), nack.reason.clone());
+        let mut evicted = Vec::new();
         while cursor.nacked_envelope_ids.len() > ROUTER_ACK_WINDOW {
-            cursor.nacked_envelope_ids.pop_first();
+            if let Some((old, _)) = cursor.nacked_envelope_ids.pop_first() {
+                evicted.push(old);
+            }
         }
         if let Some(seq) = seq {
             let attempts = cursor.nack_attempts.entry(seq).or_default();
@@ -679,6 +703,9 @@ impl OpaqueDeviceInbox {
                 self.dead_letter(target, seq, DeadLetterReason::Nacked(nack.reason.clone()));
                 self.advance_settled(target);
             }
+        }
+        for old in evicted {
+            self.record_evicted_envelope_id(target, old);
         }
         self.cursors
             .get(target)
@@ -708,6 +735,7 @@ impl OpaqueDeviceInbox {
             .get(target)
             .and_then(BTreeMap::first_key_value)
             .map_or(boundary, |(&first, _)| boundary.min(first.0.saturating_sub(1)));
+        let mut evicted = Vec::new();
         if let Some(cursor) = self.cursors.get_mut(target) {
             cursor.issued_inbox_seq = cursor.issued_inbox_seq.max(issued);
             cursor.settled_inbox_seq = cursor.settled_inbox_seq.max(settled);
@@ -717,11 +745,18 @@ impl OpaqueDeviceInbox {
                 .nack_attempts
                 .retain(|seq, _| pending.is_some_and(|entries| entries.contains_key(seq)));
             while cursor.acked_envelope_ids.len() > ROUTER_ACK_WINDOW {
-                cursor.acked_envelope_ids.pop_first();
+                if let Some(old) = cursor.acked_envelope_ids.pop_first() {
+                    evicted.push(old);
+                }
             }
             while cursor.nacked_envelope_ids.len() > ROUTER_ACK_WINDOW {
-                cursor.nacked_envelope_ids.pop_first();
+                if let Some((old, _)) = cursor.nacked_envelope_ids.pop_first() {
+                    evicted.push(old);
+                }
             }
+        }
+        for old in evicted {
+            self.record_evicted_envelope_id(target, old);
         }
     }
 
@@ -892,7 +927,7 @@ impl OpaqueDeviceInbox {
     }
 
     pub(crate) fn restore_cursor_state(&mut self, mut cursor: CursorAckState) {
-        cursor.bound_receipts();
+        let evicted = cursor.bound_receipts();
         cursor.retired_inbox_seqs.clear();
         let next_seq = self.next_seq.entry(cursor.target_delivery_id.clone()).or_insert(1);
         *next_seq =
@@ -900,16 +935,44 @@ impl OpaqueDeviceInbox {
         let target = cursor.target_delivery_id.clone();
         self.cursors.insert(target.clone(), cursor);
         self.rebuild_dead_letter_index(&target);
+        for old in evicted {
+            self.record_evicted_envelope_id(&target, old);
+        }
     }
 
     pub(crate) fn bound_retained_receipts(&mut self) {
-        for cursor in self.cursors.values_mut() {
-            cursor.bound_receipts();
+        let mut evicted = Vec::new();
+        for (target, cursor) in &mut self.cursors {
+            for old in cursor.bound_receipts() {
+                evicted.push((target.clone(), old));
+            }
         }
         let targets: Vec<_> = self.cursors.keys().cloned().collect();
         for target in targets {
             self.rebuild_dead_letter_index(&target);
         }
+        for (target, old) in evicted {
+            self.record_evicted_envelope_id(&target, old);
+        }
+    }
+
+    fn retains_envelope_id(&self, target: &str, envelope_id: &str) -> bool {
+        self.cursors.get(target).is_some_and(|cursor| {
+            cursor.acked_envelope_ids.contains(envelope_id)
+                || cursor.nacked_envelope_ids.contains_key(envelope_id)
+        }) || self.pending.get(target).is_some_and(|entries| {
+            entries.values().any(|entry| entry.envelope.envelope_id == envelope_id)
+        })
+    }
+
+    pub(crate) fn record_evicted_envelope_id(&mut self, target: &str, envelope_id: String) {
+        if !self.retains_envelope_id(target, &envelope_id) {
+            self.evicted_envelope_ids.push((target.to_owned(), envelope_id));
+        }
+    }
+
+    pub(crate) fn take_evicted_envelope_ids(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.evicted_envelope_ids)
     }
 
     pub(crate) fn merge_from(&mut self, other: &Self) {
@@ -933,6 +996,7 @@ impl OpaqueDeviceInbox {
             self.expiry = InboxExpiryIndex::default();
         }
         self.checkpoint_due.remove(target_delivery_id);
+        self.evicted_envelope_ids.retain(|(target, _)| target != target_delivery_id);
         let cursor_count = usize::from(self.cursors.remove(target_delivery_id).is_some());
         let seq_count = usize::from(self.next_seq.remove(target_delivery_id).is_some());
         pending_count.saturating_add(cursor_count).saturating_add(seq_count)

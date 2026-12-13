@@ -24,6 +24,7 @@ impl OpaqueDeviceInbox {
             // publication removes real expiry keys with each retired live row.
             expiry: InboxExpiryIndex::default(),
             checkpoint_due: BTreeSet::new(),
+            evicted_envelope_ids: Vec::new(),
         }
     }
     pub(crate) fn publish_ack_cursor(
@@ -73,13 +74,22 @@ impl OpaqueDeviceInbox {
         while cursor.dead_letters.len() > super::ROUTER_DEAD_LETTER_LIMIT {
             cursor.dead_letters.pop_front();
         }
-        for seq in acknowledged.iter().chain(&cursor.retired_inbox_seqs) {
+        let mut retired_ids = Vec::new();
+        for seq in acknowledged {
             self.retire_pending(&target, *seq);
+        }
+        for seq in &cursor.retired_inbox_seqs {
+            if let Some(entry) = self.retire_pending(&target, *seq) {
+                retired_ids.push(entry.envelope.envelope_id);
+            }
         }
         self.restore_cursor_state(cursor);
         // The caller captured P before entering the fatal gate: no registry lock
         // is acquired under that gate. This is advance_settled's shared sparse walk.
         self.advance_settled_through(&target, boundary);
+        for id in retired_ids {
+            self.record_evicted_envelope_id(&target, id);
+        }
         if self.cursor_state(&target).is_some_and(|c| c.settled_inbox_seq > persisted_settled) {
             self.checkpoint_due.insert(target);
         }
