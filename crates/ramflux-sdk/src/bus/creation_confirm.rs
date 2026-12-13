@@ -62,9 +62,10 @@ async fn confirm(
             super::custody_setup::now()?,
             passphrase.as_bytes(),
         )?;
-        Ok::<_, SdkError>((account.local_account_id().to_owned(), passphrase, home_node_id))
+        drop(passphrase);
+        Ok::<_, SdkError>((account.local_account_id().to_owned(), home_node_id))
     });
-    let (id, passphrase, home_node_id) = tokio::select! {
+    let (id, home_node_id) = tokio::select! {
         biased;
         _ = disconnected.changed() => return Err(SdkError::CustodySetupInvalid),
         result = worker => result.map_err(|_| SdkError::CustodySetupInvalid)??,
@@ -75,7 +76,7 @@ async fn confirm(
     tokio::select! {
         biased;
         _ = disconnected.changed() => Err(SdkError::CustodySetupInvalid),
-        result = supervisor.activate_native(&id, passphrase, home_node_id) => result,
+        result = supervisor.activate_created(&id, home_node_id) => result,
     }
 }
 
