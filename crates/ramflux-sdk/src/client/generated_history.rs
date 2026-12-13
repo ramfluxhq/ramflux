@@ -28,6 +28,31 @@ fn named(error: EvidenceError, check: &'static str) -> EvidenceError {
     error
 }
 
+/// The instant the authority evidence of an envelope is checked at: its `created_at`, or the
+/// issue time of the record when that is later than the clock skew allows.
+///
+/// The evidence is the record the recipient holds on receipt. The account re-issues its record
+/// (lease renewal, pairing, layer declaration) while the envelope waits, and a record does not
+/// verify before its own issue time. The envelope's wire expiry bounds the later instant; all
+/// values are covered by the signatures the caller checks before it returns an author.
+fn evidence_instant(
+    outer: &Value,
+    manifest: &ramflux_protocol::custody::CustodyManifest,
+) -> Option<u64> {
+    let created = outer["created_at"].as_u64()?;
+    let record = manifest.publication.record.body.issued_at;
+    let custodian =
+        manifest.custodian_publication.as_ref().map_or(0, |held| held.record.body.issued_at);
+    let issued = record.max(custodian);
+    if issued <= created.saturating_add(ramflux_protocol::custody::CLOCK_SKEW_SECONDS) {
+        return Some(created);
+    }
+    let ttl = outer["ttl"].as_u64()?.min(u64::from(ramflux_protocol::MAX_ENVELOPE_TTL_SECONDS_U32));
+    (issued <= created.checked_add(ttl)?).then_some(issued)
+}
+
+/// Proves who signed an envelope at that time. It says nothing about the sender's current
+/// authority, which live receive checks on its own.
 pub(crate) fn authority(
     outer: &Value,
     manifest: &g::NativeCustodyManifest,
@@ -37,11 +62,12 @@ pub(crate) fn authority(
     let manifest: ramflux_protocol::custody::CustodyManifest =
         ramflux_protocol::custody::decode(&manifest.canonical, 5 * 1024 * 1024)
             .map_err(|_| named(bad, "authority_manifest_decode"))?;
-    let issued = outer["created_at"].as_u64().ok_or(bad)?;
+    let at = evidence_instant(outer, &manifest)
+        .ok_or_else(|| named(bad, "authority_evidence_instant"))?;
     let verified = crate::custody::verify_public_authority(
         &manifest.publication,
         manifest.custodian_publication.as_ref(),
-        issued,
+        at,
     )
     .map_err(|_| named(bad, "authority_publication"))?;
     let root = &verified.envelope().body.account_anchor;
@@ -60,7 +86,7 @@ pub(crate) fn authority(
         device_epoch: author.device_epoch,
     };
     let certified = verified
-        .authorize(&device, "message", issued)
+        .authorize(&device, "message", at)
         .map_err(|_| named(bad, "authority_device_not_authorized"))?;
     ramflux_protocol::verify_sender_signature(
         outer,
