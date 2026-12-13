@@ -223,15 +223,18 @@ fn stalled_quic_stream_times_out_and_subsequent_request_succeeds()
         )
         .await?;
         let _ = send.finish();
-        let response: ramflux_transport::GatewayQuicResponse = tokio::time::timeout(
-            Duration::from_secs(3),
-            ramflux_transport::read_quic_json_frame(&mut recv),
-        )
-        .await??;
+        let started = std::time::Instant::now();
+        let response: ramflux_transport::GatewayQuicResponse =
+            ramflux_transport::read_quic_json_frame(&mut recv).await?;
         assert_eq!(response.status, 200);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "stalled QUIC stream did not time out promptly: {:?}",
+            started.elapsed()
+        );
         connection.close(0_u32.into(), b"done");
         client_endpoint.wait_idle().await;
-        tokio::time::timeout(Duration::from_secs(3), server).await???;
+        server.await??;
         Ok::<(), anyhow::Error>(())
     })?;
     Ok(())
