@@ -11,6 +11,7 @@ mod ack_batch_tests;
 pub(crate) mod apply;
 pub(crate) mod authority;
 pub(crate) mod executor;
+pub(crate) mod expiry_hold;
 #[cfg(test)]
 mod fence_tests;
 pub(crate) mod hooks;

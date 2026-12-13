@@ -899,10 +899,15 @@ fn wake_due_inbox_retries(account: &LocalBusAccountState) -> Result<(), SdkError
         return Ok(());
     }
     redrive_if_state_changed(&account.client)?;
-    let due = account.client.account_db()?.due_inbox_retry_keys(now_unix_timestamp())?;
+    let now = now_unix_timestamp();
+    let due = account.client.account_db()?.due_inbox_retry_keys(now)?;
     // The bounded durable page owns the backoff, lifetime and attempt budget. A parked head
-    // waits for its refresh; no maintenance tick grants it another receive attempt.
-    if due.iter().any(|key| !head_inbound::head_waiting(account, key)) {
+    // waits for its refresh, and an entry held to its wire expiry for its interval; no
+    // maintenance tick grants either another receive attempt.
+    if due.iter().any(|key| {
+        !head_inbound::head_waiting(account, key)
+            && !super::push_receiver::expiry_hold::resting(key, now)
+    }) {
         connection.redrive_receive();
     }
     Ok(())

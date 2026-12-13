@@ -36,6 +36,37 @@ pub(crate) fn lookup_error(error: SdkError, context: &str) -> SdkError {
     }
 }
 
+/// Failure code of an entry that waits for its sender's primary to renew an expired lease.
+pub(crate) const SENDER_LEASE_EXPIRED: &str = "sender_lease_expired";
+
+/// An entry waits for a lease renewal only while its account root has fewer waiting entries
+/// than this, over all its devices and whatever they wait for. One device may hold 8 retry rows
+/// and the store 64, so a per-device bound alone would let a contact with eight expired devices
+/// take every row until the wire expiry.
+const LEASE_HOLDS_PER_ROOT: usize = 8;
+
+const SENDER_LEASE_EXPIRED_REASON: &str = "identity authority: sender device lease expired";
+
+pub(crate) fn sender_lease_expired() -> SdkError {
+    SdkError::InboundRejected(SENDER_LEASE_EXPIRED_REASON.to_owned())
+}
+
+pub(crate) fn is_sender_lease_expired(error: &SdkError) -> bool {
+    matches!(error, SdkError::InboundRejected(reason) if reason == SENDER_LEASE_EXPIRED_REASON)
+}
+
+const SENDER_WITHDRAWN_REASON: &str = "sender device is revoked or re-keyed by its signed record";
+
+/// The final refusal of a device that a verified signed record revokes or re-keys. Unlike a
+/// sender that is only absent from a manifest, this also ends an entry that already waits.
+pub(crate) fn sender_withdrawn() -> SdkError {
+    SdkError::InboundRejected(SENDER_WITHDRAWN_REASON.to_owned())
+}
+
+pub(crate) fn is_sender_withdrawn(error: &SdkError) -> bool {
+    matches!(error, SdkError::InboundRejected(reason) if reason == SENDER_WITHDRAWN_REASON)
+}
+
 pub(crate) fn deterministic(error: &SdkError) -> Option<&'static str> {
     match error {
         SdkError::DirectoryAuthorityUnavailable { source, .. } => deterministic(source),
@@ -242,6 +273,47 @@ pub(crate) fn verified_failure_policy(
         subject,
         at,
     })
+}
+
+/// The hold policy of an entry refused with [`sender_lease_expired`]. The sender is named from
+/// the cached signed record and its branch key, for the retry budget only: the entry is never
+/// opened here and stays unauthorized. `None` when the evidence does not hold or the root
+/// already fills its share; the refusal is then final.
+pub(crate) fn expired_lease_policy(
+    client: &RamfluxClient,
+    entry: &GatewayInboxEntry,
+    at: i64,
+) -> Result<Option<VerifiedInboxFailure>, SdkError> {
+    let sender = match client.expired_lease_sender(entry) {
+        Ok(Some(sender)) => sender,
+        Err(error @ SdkError::Storage(_)) => return Err(error),
+        Ok(None) | Err(_) => return Ok(None),
+    };
+    let root = sender.identity.root_commitment();
+    let held = client
+        .account_db()?
+        .due_inbox_retry_rows(i64::MAX)?
+        .iter()
+        .filter_map(|(_, bytes)| serde_json::from_slice::<GatewayInboxEntry>(bytes).ok())
+        .filter(|row| {
+            (row.inbox_seq, &row.envelope.envelope_id)
+                != (entry.inbox_seq, &entry.envelope.envelope_id)
+        })
+        .filter_map(|row| client.inbound_device_reference(&row).ok())
+        .filter_map(|reference| ramflux_protocol::parse_qualified_device_id(&reference).ok()?)
+        .filter(|(other, _)| other == root)
+        .count();
+    if held >= LEASE_HOLDS_PER_ROOT {
+        return Ok(None);
+    }
+    let subject = sender.identity.storage_key().to_owned();
+    Ok(Some(VerifiedInboxFailure {
+        verified_source: Some(sender.identity),
+        trusted: true,
+        class: "manifest",
+        subject,
+        at,
+    }))
 }
 
 fn missing_generated_target(

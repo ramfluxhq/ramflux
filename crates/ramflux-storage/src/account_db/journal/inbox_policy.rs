@@ -182,6 +182,20 @@ impl AccountDb {
         }
         Ok(None)
     }
+    /// First-seen time and expiry of the hold kept under `key`. Hold expiry compares this same
+    /// expiry value.
+    /// # Errors
+    /// Returns SQLite errors.
+    pub fn inbox_hold_window(&self, key: &str) -> Result<Option<(i64, i64)>, StorageError> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT first_seen,expires_at FROM runtime_inbox_policy WHERE envelope_key=?1",
+                params![key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
     /// Raises a trusted (authenticated, related) source's hold to the envelope's own wire
     /// expiry. Used only for a typed not-ready prerequisite; the caller's age check is the
     /// bound that settles the page visibly, so the policy never expires it silently first.
