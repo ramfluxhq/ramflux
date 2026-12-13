@@ -58,8 +58,9 @@ const CONNECTION_WORK_QUEUE: usize = 2;
 /// One demanded head Apply. The fetch pass awaits that Apply before the next root.
 const HEAD_COMPLETION_QUEUE: usize = 1;
 
-/// Welcome outbox flush on a graceful stop. The daemon stop gives all actors 1.5 s together;
-/// this leaves 0.5 s of it for the rest of the actor teardown.
+/// Welcome outbox flush on a graceful stop, including the wait for an exchange that was in flight
+/// at the stop. The daemon stop gives all actors 1.5 s together; this leaves 0.5 s of it for the
+/// rest of the actor teardown.
 const STOP_WELCOME_FLUSH: std::time::Duration = std::time::Duration::from_millis(1000);
 
 // Two five-second directory attempts plus local backfill staging.
@@ -273,13 +274,14 @@ impl AccountRuntime {
     async fn flush_welcomes_before_stop(&mut self) {
         let Some(account) = self.state.accounts.get_mut(&self.id) else { return };
         let flush = crate::bus::dispatch::conversation_security::flush_welcomes_on_stop(account);
-        match tokio::time::timeout(STOP_WELCOME_FLUSH, flush).await {
+        let budget = STOP_WELCOME_FLUSH.saturating_sub(connection::take_stop_wait());
+        match tokio::time::timeout(budget, flush).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => tracing::debug!(account_id = %self.id,
                 error_code = local_bus_error_code(&error),
                 "MLS Welcome stop flush deferred; outbox kept for restart"),
             Err(_) => tracing::debug!(account_id = %self.id,
-                budget_ms = STOP_WELCOME_FLUSH.as_millis(),
+                budget_ms = budget.as_millis(),
                 "MLS Welcome stop flush timed out; outbox kept for restart"),
         }
     }
