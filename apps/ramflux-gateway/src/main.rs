@@ -102,6 +102,8 @@ fn run_service(service: &'static str) -> anyhow::Result<()> {
     let shutdown = ramflux_node_core::ServiceShutdown::install(service)?;
     tracing_subscriber::fmt().with_target(false).init();
     group_gate::configure(group_gate_config::Config::configured()?)?;
+    // Validate custody ingress settings and RLIMIT_NOFILE before waiting on any crash reservation.
+    let _ = custody::initialize()?;
     if let Some(config) =
         ramflux_node_core::load_config_from_args_reporting(std::env::args().skip(1), service)?
     {
