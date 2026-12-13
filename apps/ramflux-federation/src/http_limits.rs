@@ -16,7 +16,7 @@ pub(crate) fn defaults(public: bool) -> HttpRequestLimits {
             1024 * 1024
         },
         read_timeout: Duration::from_secs(if public { 2 } else { 5 }),
-        header_timeout: if public { Some(Duration::from_secs(2)) } else { None },
+        header_timeout: if public { Some(Duration::from_secs(7)) } else { None },
         request_timeout: Duration::from_secs(if public || migration_enabled() { 10 } else { 30 }),
     }
 }

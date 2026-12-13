@@ -22,6 +22,7 @@ const MIN_SCOPE_SWEEP_SECONDS: u64 = 15;
 const MAX_SCOPE_SWEEP_SECONDS: u64 = 60;
 const SCOPE_SWEEP_SECONDS_PER_SCOPE: u64 = 3;
 const DEVICE_ADD_BASE_BACKOFF_SECONDS: u64 = 5;
+const SELF_GROUP_PENDING_BACKOFF_SECONDS: u64 = 2;
 const DEVICE_ADD_MAX_BACKOFF_SECONDS: u64 = 60;
 const DEVICE_ADD_BACKOFF_CAP: usize = 256;
 
@@ -63,7 +64,13 @@ impl TickThrottle {
             .is_none_or(|&(_, not_before)| now >= not_before)
     }
 
-    fn note_device_add_deferred(&mut self, key: &str, conversation_id: &[u8], now: u64) {
+    fn note_device_add_deferred(
+        &mut self,
+        key: &str,
+        conversation_id: &[u8],
+        now: u64,
+        base_seconds: u64,
+    ) {
         let entry_key = (key.to_owned(), conversation_id.to_vec());
         if !self.device_add_backoff.contains_key(&entry_key)
             && self.device_add_backoff.len() >= DEVICE_ADD_BACKOFF_CAP
@@ -72,9 +79,7 @@ impl TickThrottle {
         }
         let entry = self.device_add_backoff.entry(entry_key).or_insert((0, 0));
         let shift = entry.0.min(4);
-        let wait = DEVICE_ADD_BASE_BACKOFF_SECONDS
-            .saturating_mul(1u64 << shift)
-            .min(DEVICE_ADD_MAX_BACKOFF_SECONDS);
+        let wait = base_seconds.saturating_mul(1u64 << shift).min(DEVICE_ADD_MAX_BACKOFF_SECONDS);
         entry.0 = entry.0.saturating_add(1);
         entry.1 = now.saturating_add(wait);
     }
@@ -110,7 +115,7 @@ pub(super) async fn tick_scopes(
             || context.custody_head_changed
             || any_lost
             || account.mls_tick.scope_sweep_due(now, rows.len());
-        if sweep_due {
+        if sweep_due && !rows.is_empty() {
             account.mls_tick.note_scope_sweep(now);
             for row in &rows {
                 let Some(scope) = scope_of_row(&account.client, row) else { continue };
@@ -259,12 +264,29 @@ fn add_role(add: &DeviceAdd) -> Result<DeviceAdder, SdkError> {
     }
 }
 
-/// A self-group sibling keeps the short jittered fallback; only the primary is immediate.
-fn self_group_adder(role: DeviceAdder) -> DeviceAdder {
+/// A self-group sibling keeps the short jittered fallback when other members are already
+/// present; if this device is the sole member of the self-group, no other device can race it.
+fn self_group_adder(role: DeviceAdder, sole_member: bool) -> DeviceAdder {
     match role {
+        DeviceAdder::OwnSibling if sole_member => DeviceAdder::PairingPrimary,
         DeviceAdder::OwnSibling => DeviceAdder::OwnGroupSibling,
         other => other,
     }
+}
+
+fn self_group_sole_member(client: &RamfluxClient, scope: &Scope) -> bool {
+    if scope.kind != order::DmGroupKind::SelfGroup {
+        return false;
+    }
+    let peers: Vec<&str> = scope.anchors.iter().map(String::as_str).collect();
+    let Ok(runtime) = crate::mls::MlsRuntime::open_for(client, &peers) else {
+        return false;
+    };
+    let store = ConvStore::new(runtime.mls().kv());
+    let Ok(Some(state)) = store.get(&scope.conversation_id) else {
+        return false;
+    };
+    runtime.mls().status(&state.group_id).is_ok_and(|status| status.members.len() <= 1)
 }
 
 async fn drain_device_adds(
@@ -272,6 +294,12 @@ async fn drain_device_adds(
     engine: &mut impl crate::gateway::access::GatewaySessionAccess,
 ) -> Result<(), SdkError> {
     let now = now_u64();
+    let mut scope_rows = scopes(&account.client)?;
+    scope_rows.sort_by_key(|row| !lifecycle::add_eagerly(row.last_used, now));
+    let sole_self_group = scope_rows.iter().any(|row| {
+        scope_of_row(&account.client, row)
+            .is_some_and(|scope| self_group_sole_member(&account.client, &scope))
+    });
     let db = account.client.account_db()?;
     let mut due = Vec::new();
     for key in db.actor_state_keys(DEVICE_ADD_PREFIX)? {
@@ -282,14 +310,17 @@ async fn drain_device_adds(
             // Otherwise a device that created the group before its siblings connected, or that
             // joined it after approving a sibling, leaves that sibling out for the whole delay.
             if lifecycle::add_due(role, row.missing_since, now, row.jitter)
-                || lifecycle::add_due(self_group_adder(role), row.missing_since, now, row.jitter)
+                || lifecycle::add_due(
+                    self_group_adder(role, sole_self_group),
+                    row.missing_since,
+                    now,
+                    row.jitter,
+                )
             {
                 due.push((key, row));
             }
         }
     }
-    let mut scope_rows = scopes(&account.client)?;
-    scope_rows.sort_by_key(|row| !lifecycle::add_eagerly(row.last_used, now));
     for (key, add) in due {
         let mut complete = true;
         for row in &scope_rows {
@@ -299,7 +330,7 @@ async fn drain_device_adds(
             }
             let role = add_role(&add)?;
             let adder = if scope.kind == order::DmGroupKind::SelfGroup {
-                self_group_adder(role)
+                self_group_adder(role, self_group_sole_member(&account.client, &scope))
             } else {
                 role
             };
@@ -321,12 +352,27 @@ async fn drain_device_adds(
                     account.mls_tick.clear_device_add(&key, &scope.conversation_id);
                 }
                 Ok(false) => {
-                    account.mls_tick.note_device_add_deferred(&key, &scope.conversation_id, now);
+                    let base = if scope.kind == order::DmGroupKind::SelfGroup {
+                        SELF_GROUP_PENDING_BACKOFF_SECONDS
+                    } else {
+                        DEVICE_ADD_BASE_BACKOFF_SECONDS
+                    };
+                    account.mls_tick.note_device_add_deferred(
+                        &key,
+                        &scope.conversation_id,
+                        now,
+                        base,
+                    );
                     complete = false;
                 }
                 Err(error) => {
                     tracing::warn!(%error, kind = ?scope.kind, "MLS device Add deferred");
-                    account.mls_tick.note_device_add_deferred(&key, &scope.conversation_id, now);
+                    account.mls_tick.note_device_add_deferred(
+                        &key,
+                        &scope.conversation_id,
+                        now,
+                        DEVICE_ADD_BASE_BACKOFF_SECONDS,
+                    );
                     complete = false;
                 }
             }

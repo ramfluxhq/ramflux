@@ -136,6 +136,42 @@ impl RamfluxClient {
         Ok(None)
     }
 
+    /// Whether any unfinished own-history transfer is currently due to send.
+    /// # Errors
+    /// Returns storage errors.
+    pub(crate) fn has_due_generated_history_transfer(&self) -> Result<bool, SdkError> {
+        let db = self.account_db()?;
+        let now = crate::time::now_unix_timestamp();
+        for key in db.actor_state_keys(TRANSFER)? {
+            if let Some(row) = db.load_actor_state::<Outgoing>(&key)?
+                && !row.done
+                && row.next_at <= now
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Clear retry backoff on unfinished own-history transfers after the self-group becomes ready
+    /// (for example after joining a Welcome), keeping durable cursors and in-flight pages intact.
+    /// # Errors
+    /// Returns storage errors.
+    pub(crate) fn release_generated_history_backoff(&self) -> Result<(), SdkError> {
+        let db = self.account_db()?;
+        for key in db.actor_state_keys(TRANSFER)? {
+            if let Some(mut row) = db.load_actor_state::<Outgoing>(&key)?
+                && !row.done
+                && (row.next_at > 0 || row.attempts > 0)
+            {
+                row.next_at = 0;
+                row.attempts = 0;
+                db.persist_actor_state(&key, &row)?;
+            }
+        }
+        Ok(())
+    }
+
     fn retire_generated_history_transfer(&self, key: &str, target: &str) -> Result<(), SdkError> {
         let db = self.account_db()?;
         db.write_transaction(|| {
