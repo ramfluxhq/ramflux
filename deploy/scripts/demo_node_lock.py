@@ -15,19 +15,42 @@ import subprocess
 import sys
 
 
+NO_BOOT_ID = "no-boot-id"
+
+
 def process_identity(pid):
     """A value that no later process with the same pid can share, or None when it is gone."""
     if Path("/proc/self/stat").exists():
         try:
             fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-        except OSError:
+            start_time = fields[19]
+        except (OSError, IndexError):
             return None
-        return Path("/proc/sys/kernel/random/boot_id").read_text().strip() + ":" + fields[19]
+        try:
+            boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        except OSError:
+            boot_id = ""
+        return f"{boot_id or NO_BOOT_ID}:{start_time}"
     try:
         result = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, check=False)
     except OSError:
         return None
     return result.stdout.strip() or None
+
+
+def same_process_identity(recorded, current):
+    """True when recorded and current can still refer to the same live process."""
+    if not current:
+        return False
+    if current == recorded:
+        return True
+    if ":" not in recorded or ":" not in current:
+        return False
+    recorded_boot, recorded_start = recorded.split(":", 1)
+    current_boot, current_start = current.split(":", 1)
+    if (recorded_boot == NO_BOOT_ID or current_boot == NO_BOOT_ID) and recorded_start.isdigit():
+        return recorded_start == current_start
+    return False
 
 
 def processes():
@@ -68,7 +91,12 @@ def reclaim(lock, state):
             if not os.path.samestat(os.fstat(source.fileno()), os.stat(owner)):
                 return False
             recorded = json.load(source)
-            if not recorded["identity"] or process_identity(int(recorded["pid"])) == recorded["identity"]:
+            identity = recorded["identity"]
+            if (
+                not isinstance(identity, str)
+                or not identity
+                or same_process_identity(identity, process_identity(int(recorded["pid"])))
+            ):
                 return False
             remaining = survivors(str(state))
             if remaining:
