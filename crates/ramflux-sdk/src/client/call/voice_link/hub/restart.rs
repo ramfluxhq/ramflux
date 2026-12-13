@@ -16,8 +16,8 @@ const ATTEMPTS: u32 = 3;
 const FIRST_WAIT: Duration = Duration::from_secs(6);
 
 /// Restart rounds of the current outage. Reset when the ICE link is connected again.
-#[derive(Default)]
-pub(super) struct Track {
+#[derive(Clone, Default)]
+pub(in super::super) struct Track {
     attempts: u32,
     last: Option<Instant>,
 }
@@ -100,24 +100,39 @@ impl VoiceHub {
         Ok(session.restarts.decide(&health, Instant::now()))
     }
 
-    /// Record a restart round this device started for `generation`.
-    ///
-    /// # Errors
-    /// The session is absent, not active, or replacing its group.
+    /// Snapshot of a session's restart state before a local restart was admitted, so a failed
+    /// durable write can roll the hub back to its prior round and attempt count.
     pub(in super::super) fn note_local_restart(
         &self,
         call_id: &str,
         generation: u64,
-    ) -> Result<(), SdkError> {
+    ) -> Result<(u64, Track), SdkError> {
         let mut guard = self.lock();
         let session =
             guard.sessions.get_mut(call_id).ok_or_else(|| invalid("voice session absent"))?;
         if !matches!(&session.state, State::Active(_)) || session.recovering {
             return Err(invalid("voice restart needs an active transport"));
         }
+        let previous = (session.round, session.restarts.clone());
         session.round = generation;
         session.restarts.local_round();
-        Ok(())
+        Ok(previous)
+    }
+
+    /// Restore a session's restart round and attempt tracker after a failed durable save.
+    pub(in super::super) fn rollback_local_restart(
+        &self,
+        call_id: &str,
+        expected_generation: u64,
+        previous: (u64, Track),
+    ) {
+        let mut guard = self.lock();
+        if let Some(session) = guard.sessions.get_mut(call_id)
+            && session.round == expected_generation
+        {
+            session.round = previous.0;
+            session.restarts = previous.1;
+        }
     }
 }
 

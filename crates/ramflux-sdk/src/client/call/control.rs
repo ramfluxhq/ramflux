@@ -488,7 +488,9 @@ impl RamfluxClient {
         }
         db.join_write(|| {
             self.persist_live_call(&next)?;
-            if next.row.state != "ended" && !full {
+            // Never file a receipt for a refused future-round control: it would stay unpruned
+            // until the call reached that fabricated generation.
+            if next.row.state != "ended" && !full && control_round(c) <= next.signaling_generation {
                 db.persist_actor_state(&receipt, &hash)?;
             }
             Ok::<(), SdkError>(())
@@ -605,15 +607,19 @@ fn receipt_round_prefix(call_id: &str, round: u64) -> String {
     format!("voice/control/{call_id}/{round:020}/")
 }
 
-/// Durable receipt of one signed (sender, sequence) projected for a call that was not ended.
-/// Media controls are filed under the round they name; every other control under round 0.
-fn control_receipt(c: &CallControl) -> Result<String, SdkError> {
-    let round = match &c.body {
+fn control_round(c: &CallControl) -> u64 {
+    match &c.body {
         ramflux_protocol::CallAction::Sdp { generation, .. }
         | ramflux_protocol::CallAction::Ice { generation, .. }
         | ramflux_protocol::CallAction::Restart { generation } => *generation,
         _ => 0,
-    };
+    }
+}
+
+/// Durable receipt of one signed (sender, sequence) projected for a call that was not ended.
+/// Media controls are filed under the round they name; every other control under round 0.
+fn control_receipt(c: &CallControl) -> Result<String, SdkError> {
+    let round = control_round(c);
     Ok(format!(
         "{}{}",
         receipt_round_prefix(&c.call_id, round),
