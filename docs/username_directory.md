@@ -61,6 +61,7 @@ query, fragment or path; IPv4 endpoints require a separately provisioned DNS TLS
 | `WITNESS_SOCKET` | Centre/witness | Witness-owned Unix socket path. |
 | `REGISTERED_NODES_FILE` | Witness | Absolute path of the centre-provisioned registered-node list (see below); required, any other role refuses it. |
 | `AUTH_NODE_RATE_PER_MIN` | Witness | Optional positive integer, default 1200: admissions per 60 s per node key. 0 or non-numeric refuses to start. |
+| `STATUS_FILE` | Centre/witness | Optional absolute path of the status file (see below), in a directory that holds none of the other paths; the home role refuses it. |
 | `CENTER_UID` | Centre/witness | Pinned nonroot centre UID. |
 | `WITNESS_UID` | Centre/witness | Pinned nonroot witness UID, different from centre UID. |
 
@@ -148,6 +149,31 @@ current value before use).
   `registered_nodes valid`.
 - **Quota.** After the global limit, each node key is limited to `AUTH_NODE_RATE_PER_MIN`
   (default 1200 per 60 s, 10x the per-prefix lookup limit) for lookups and mutations alike.
+
+## Status file
+
+A centre or witness with `STATUS_FILE` set writes aggregate totals for an operator page that
+cannot reach the service. Without it no file is written. The file is one JSON object of at most
+4 KiB, mode 0644, replaced every 15 s by rename from `<name>.tmp` in the same directory. It holds
+no username, account, node, address or key. A field whose value is not known is absent.
+
+| Field | Role | Meaning |
+|---|---|---|
+| `schema` | Both | `ramflux.username_status.v1`. |
+| `role` | Both | `center` or `witness`. |
+| `observed_at`, `started_at` | Both | Unix seconds of this write and of the process start. |
+| `healthy` | Both | Centre: the witness confirmed the centre's head within 30 s. Witness: the centre was connected and in sync within 30 s. |
+| `log_generation`, `log_lsn` | Both | Position of the checkpoint log. The generation is fixed at provisioning; the LSN grows with every change. |
+| `counts.names` | Centre | Names in use. |
+| `counts.held_names` | Centre | Released names still on hold. |
+| `counts.directory_accounts` | Centre | Accounts that ever registered a name or profile; never decreases. |
+| `quota_refusals.lookup`, `quota_refusals.mutate` | Witness | `rate_limited` refusals since `started_at`. Status, resolve and revalidate requests are lookups. |
+| `quota_refusals.capacity` | Witness | `capacity` refusals since `started_at`. |
+| `quota_refusals.connections` | Witness | Connections closed by an admission limit before a request was read, since `started_at`. |
+
+A reader must check `observed_at`: a stopped process leaves its last file behind. A write that
+fails leaves the previous file, logs one WARN per change of the reason and does not affect the
+service. The writer does not create the directory.
 
 ## Error contract
 

@@ -18,6 +18,7 @@ Tmpfs=/tmp
 Network=none
 Volume=nn-central-username-center.volume:/var/lib/ramflux/username/center
 Volume=nn-central-username-socket.volume:/var/lib/ramflux/username/socket
+Volume=nn-central-username-center-status.volume:/var/lib/ramflux/username/center-status
 [Service]
 Restart=on-failure
 [Install]
