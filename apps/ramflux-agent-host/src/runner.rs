@@ -32,6 +32,13 @@ struct IntentDelivery<'a> {
     intents: Vec<Intent>,
     seq: u64,
 }
+struct TextReply<'a> {
+    conversation_id: &'a str,
+    message_id: &'a str,
+    text: &'a str,
+    group: bool,
+    unsolicited: bool,
+}
 impl<E: EngineProvider> AgentHost<E> {
     /// # Errors
     /// Rejects invalid configuration, corrupt state or exhausted persisted bounds.
@@ -731,6 +738,40 @@ impl<E: EngineProvider> AgentHost<E> {
         self.save_state()
     }
 
+    async fn text_outputs(
+        &mut self,
+        bus: &mut impl AgentBus,
+        reply: TextReply<'_>,
+        conversation: &serde_json::Value,
+        message: &serde_json::Value,
+    ) -> Result<Vec<crate::checkpoint::Output>> {
+        let TextReply { conversation_id, message_id, text, group, unsolicited } = reply;
+        let index = self.engine.reply_index(conversation_id, message_id)?;
+        if !group && !unsolicited {
+            return participant::reply_outputs(
+                bus,
+                &self.state,
+                conversation,
+                message,
+                text,
+                index,
+            )
+            .await;
+        }
+        let mentions = if group {
+            self.group_reply_mentions(bus, conversation_id, message_id).await?
+        } else {
+            Vec::new()
+        };
+        let (state, mentions) = (&self.state, mentions.as_slice());
+        if unsolicited {
+            let group = group.then_some(mentions);
+            participant::unsolicited_outputs(state, conversation_id, message_id, text, index, group)
+        } else {
+            participant::group_outputs(state, conversation_id, message_id, text, index, mentions)
+        }
+    }
+
     async fn emit_intents(
         &mut self,
         bus: &mut impl AgentBus,
@@ -781,22 +822,8 @@ impl<E: EngineProvider> AgentHost<E> {
             if text.is_empty() || text.len() > crate::config::MAX_TEXT_BYTES {
                 return Err(Error::Limit);
             }
-            let index = self.engine.reply_index(conversation_id, message_id)?;
-            if unsolicited {
-                participant::unsolicited_outputs(
-                    &self.state,
-                    conversation_id,
-                    message_id,
-                    text,
-                    index,
-                    group,
-                )?
-            } else if group {
-                participant::group_outputs(&self.state, conversation_id, message_id, text, index)?
-            } else {
-                participant::reply_outputs(bus, &self.state, &conversation, &message, text, index)
-                    .await?
-            }
+            let reply = TextReply { conversation_id, message_id, text, group, unsolicited };
+            self.text_outputs(bus, reply, &conversation, &message).await?
         } else {
             if !matches!(intents.first(), Some(Intent::CreateSurface(_))) {
                 return Err(Error::State);
