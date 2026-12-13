@@ -75,6 +75,13 @@ impl Drop for ObjectGetSpoolSession {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum CommandReplay {
+    #[default]
+    Fresh,
+    Replayed,
+}
+
 pub(crate) struct LocalBusAccountState {
     pub(crate) timeouts: super::runtime_limits::RuntimeTimeouts,
     pub(crate) native_setup: Option<LocalBusConfig>,
@@ -82,6 +89,8 @@ pub(crate) struct LocalBusAccountState {
     pub(crate) head_refresh: super::couriers::head_refresh::RefreshState,
     pub(crate) branch_lease: super::account_runtime::branch_lease::State,
     pub(crate) layer_publish: super::couriers::layer_publish::LayerPublishState,
+    pub(crate) mls_tick: super::dispatch::conversation_security::TickThrottle,
+    pub(crate) last_command_replay: CommandReplay,
     pub(crate) client: RamfluxClient,
     pub(crate) engine: Option<GatewaySessionEngine>,
     pub(crate) connection: Option<ConnectionHandle>,
@@ -181,6 +190,8 @@ impl LocalBusAccountState {
             head_refresh: super::couriers::head_refresh::RefreshState::default(),
             branch_lease: super::account_runtime::branch_lease::State::default(),
             layer_publish: super::couriers::layer_publish::LayerPublishState::default(),
+            mls_tick: super::dispatch::conversation_security::TickThrottle::default(),
+            last_command_replay: CommandReplay::Fresh,
             client,
             engine: Some(engine),
             connection: None,
@@ -250,6 +261,8 @@ impl LocalBusAccountState {
             head_refresh: super::couriers::head_refresh::RefreshState::default(),
             branch_lease: super::account_runtime::branch_lease::State::default(),
             layer_publish: super::couriers::layer_publish::LayerPublishState::default(),
+            mls_tick: super::dispatch::conversation_security::TickThrottle::default(),
+            last_command_replay: CommandReplay::Fresh,
             client,
             engine: None,
             connection: None,

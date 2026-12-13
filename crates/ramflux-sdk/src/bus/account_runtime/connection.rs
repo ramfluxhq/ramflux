@@ -117,12 +117,17 @@ impl AccountRuntime {
         let ready = self.ready_commands.sender();
         let mut shutdown = self.shutdown.clone();
         let mut preempt = self.preempt.clone();
+        let command_service = self.ready_commands.service_gate();
+        let mut preempt_deferred = false;
         let session =
             self.state.accounts.get(&self.id).and_then(|account| account.connection.clone());
         let outcome = {
             let work_fut = Box::pin(self.finish_connection_work(work));
             tokio::pin!(work_fut);
             loop {
+                if preempt_deferred && !command_service.is_active() {
+                    break WorkRace::Preempt;
+                }
                 tokio::select! {
                     biased;
                     _ = shutdown.changed() => {
@@ -145,7 +150,17 @@ impl AccountRuntime {
                         },
                         None => break WorkRace::Stop,
                     },
-                    _ = preempt.changed() => break WorkRace::Preempt,
+                    () = command_service.notified(), if preempt_deferred => {
+                        if !command_service.is_active() {
+                            break WorkRace::Preempt;
+                        }
+                    }
+                    _ = preempt.changed(), if !preempt_deferred => {
+                        if !command_service.is_active() {
+                            break WorkRace::Preempt;
+                        }
+                        preempt_deferred = true;
+                    }
                     result = &mut work_fut => break WorkRace::Done(result),
                 }
             }

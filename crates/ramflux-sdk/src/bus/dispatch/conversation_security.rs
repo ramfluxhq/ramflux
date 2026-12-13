@@ -25,6 +25,7 @@ use parked::{
     AWAITING_PRIMARY_CONSENT, WELCOME_DROPPED_KEY, emit_welcome_state, note_stranger_overflow,
     parked_for_peer, parked_rows, peer_of,
 };
+pub(crate) use tick::TickThrottle;
 use tick::tick_scopes;
 #[path = "conversation_security_recovery.rs"]
 mod recovery;
