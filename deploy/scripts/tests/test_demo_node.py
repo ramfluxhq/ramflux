@@ -355,8 +355,9 @@ class DemoNodeTests(unittest.TestCase):
         services = override["services"]
         federation = services["ramflux-federation"]
         # Rootful docker (the base fixture) publishes through the bridge, so the trusted peer is the
-        # gateway; rootless podman (PodmanComposeDemoNodeTests) keeps the container's own address.
-        trusted = "10.89.1.1" if self.PROVIDER == "docker" else "10.89.1.110"
+        # gateway, which Docker takes from the start of the dynamic range; rootless podman
+        # (PodmanComposeDemoNodeTests) keeps the container's own address.
+        trusted = "10.89.1.128" if self.PROVIDER == "docker" else "10.89.1.110"
         self.assertEqual(federation["environment"]["RAMFLUX_FEDERATION_TRUSTED_PROXIES"], trusted)
         self.assertEqual(federation["networks"], {"default": {"ipv4_address": "10.89.1.110"}})
         self.assertEqual(override["networks"]["default"]["ipam"], {"config": [{"subnet": "10.89.1.0/24", "ip_range": "10.89.1.128/25"}]})

@@ -62,6 +62,7 @@ def federation_bind():
 # The compose network is the /24 around the federation address. Its upper half is the only range
 # the runtime may allocate dynamically, so addresses .2-.127 can never be taken by another container.
 STATIC_RANGE_END = 128
+TRUSTED_PROXIES = "RAMFLUX_FEDERATION_TRUSTED_PROXIES"
 
 
 def reject_obsolete_inputs():
@@ -104,6 +105,7 @@ def verify_existing_network():
         found = []
     if (subnet, dynamic) in [(a, b) for a, b in found if isinstance(b, str)] or \
             (subnet, (str(first), str(last))) in [(a, b) for a, b in found if isinstance(b, tuple)]:
+        trusted_proxy(pairing_federation_ip())  # refuse an unusable gateway before anything is written
         return
     sys.exit(f"DEMO_NETWORK_IPAM_MISMATCH: the existing compose network does not have subnet {subnet} "
              f"with dynamic range {dynamic}, so the pinned federation address is not reserved. It is "
@@ -115,14 +117,71 @@ def trusted_proxy(static_ip):
     """The address the federation sees connections from on the published HTTP port.
 
     Rootful podman/docker publishes ports through the bridge: the peer is the network gateway,
-    the first address of the compose /24, not the federation container. The shell passes the
-    publishing mode it detected in DEMO_SOURCE_ADDRESS_MODE; rootless (and any other mode) keeps
-    the container's own address.
+    not the federation container. Podman gives the bridge the first address of the compose /24;
+    Docker chooses another one (docker_gateway). The shell passes the publishing mode and the
+    engine it detected in DEMO_SOURCE_ADDRESS_MODE and DEMO_NETWORK_ENGINE; rootless (and any
+    other mode) keeps the container's own address. The result is always exactly one address.
     """
-    if os.environ.get("DEMO_SOURCE_ADDRESS_MODE", "") == "rootful-linux":
-        subnet = ipaddress.ip_network(f"{static_ip}/24", strict=False)
-        return str(subnet.network_address + 1)
-    return static_ip
+    if os.environ.get("DEMO_SOURCE_ADDRESS_MODE", "") != "rootful-linux":
+        return static_ip
+    engine = os.environ.get("DEMO_NETWORK_ENGINE", "")
+    if engine == "docker":
+        return docker_gateway(static_ip)
+    if engine != "podman":
+        sys.exit("DEMO_PAIRING_PROXY_UNKNOWN: the container engine is not known, so the address that "
+                 "the federation sees behind the reverse proxy is not known either")
+    subnet = ipaddress.ip_network(f"{static_ip}/24", strict=False)
+    return str(subnet.network_address + 1)
+
+
+def docker_gateway(static_ip):
+    """The one address Docker gives the bridge of the compose network.
+
+    The generated network names a dynamic range and no gateway, and Docker then takes the first
+    address of that range. That is used only while there is no network yet; check_trusted_proxy
+    compares it with the engine after compose created the network. For an existing network only
+    the gateway that the engine reports counts: exactly one, inside the node's own /24.
+    """
+    subnet, dynamic = map(ipaddress.ip_network, pairing_network_ipam(static_ip))
+    raw = os.environ.get("DEMO_EXISTING_NETWORK_INSPECT", "")
+    if not raw:
+        return str(dynamic.network_address)
+    try:
+        (network,) = json.loads(raw)
+        (gateway,) = [item["Gateway"] for item in network["IPAM"]["Config"] if item.get("Gateway")]
+        address = ipaddress.IPv4Address(gateway)
+        if address not in subnet or address in (subnet.network_address, subnet.broadcast_address):
+            raise ValueError("outside the node's own subnet")
+    except (ValueError, KeyError, AttributeError, TypeError):
+        sys.exit("DEMO_PAIRING_PROXY_GATEWAY: the engine does not report exactly one IPv4 gateway inside "
+                 f"{subnet} for the existing compose network, so no proxy address can be trusted. Stop the "
+                 "node, remove the compose network, and run the command again to recreate it")
+    return str(address)
+
+
+def with_current_proxy(path):
+    """A saved override with the trusted proxy of the current network, or None when it already has it.
+
+    A snapshot may hold the address of an older tool or a hand-edited list; rollback and recover
+    must trust the same single address as up.
+    """
+    override = json.loads(path.read_text())
+    federation = override["services"]["ramflux-federation"]
+    saved = (federation.get("environment") or {}).get(TRUSTED_PROXIES)
+    if saved is None:
+        return None
+    current = trusted_proxy(federation["networks"]["default"]["ipv4_address"])
+    if saved == current:
+        return None
+    federation["environment"][TRUSTED_PROXIES] = current
+    return override
+
+
+def check_trusted_proxy(state):
+    """After compose up: refuse when the engine gave the bridge another address than the trusted one."""
+    if with_current_proxy(state / "demo-override.json") is not None:
+        sys.exit("DEMO_PAIRING_PROXY_MISMATCH: the compose network that now exists has another gateway "
+                 "than the trusted proxy address the federation was started with")
 
 
 def pairing_federation_ip():
@@ -694,8 +753,8 @@ def render_files(repo, state, owner):
             environment = override["services"][f"ramflux-{service}"].setdefault("environment", {})
             environment["RAMFLUX_DEVICE_PAIRING_ENABLED"] = "1"
         # Pairing HTTP is accepted only as TLS: the public reverse proxy terminates it and asserts
-        # X-Forwarded-Proto, which the federation trusts only from the one pinned address it has
-        # on the compose network (never a prefix, never a wildcard).
+        # X-Forwarded-Proto, which the federation trusts only from the one address that the
+        # published port gives it as peer (never a prefix, never a wildcard).
         origin = public_origin()
         if not origin.startswith("https://"):
             sys.exit("DEMO_PAIRING_REQUIRES_HTTPS_ORIGIN: DEMO_PUBLIC_ORIGIN must be an https origin")
@@ -707,7 +766,7 @@ def render_files(repo, state, owner):
             override["services"][f"ramflux-{service}"]["environment"][
                 "RAMFLUX_FEDERATION_PUBLIC_ORIGIN"] = origin
         federation = override["services"]["ramflux-federation"]
-        federation["environment"]["RAMFLUX_FEDERATION_TRUSTED_PROXIES"] = trusted_proxy(static_ip)
+        federation["environment"][TRUSTED_PROXIES] = trusted_proxy(static_ip)
         federation["networks"] = {"default": {"ipv4_address": static_ip}}
         subnet, dynamic = pairing_network_ipam(static_ip)
         override["networks"]["default"]["ipam"] = {"config": [{"subnet": subnet, "ip_range": dynamic}]}
@@ -877,6 +936,9 @@ def prepare(repo, state, command, validate_only=False):
     verify_existing_network()
     if validate_only:
         return owner
+    if command == "rollback":
+        snapshot_override = safe_snapshot_path(state, target_snapshot) / "demo-override.json"
+        current_override = with_current_proxy(snapshot_override)
     service_state = demo_node_state.checkpoint(sys.modules[__name__], state, command, owner)
     if service_state:
         previous_snapshot = service_state["backup_snapshot"]
@@ -900,6 +962,8 @@ def prepare(repo, state, command, validate_only=False):
     if command == "rollback":
         custody = demo_node_custody.superseding(state, safe_snapshot_path(state, target_snapshot))
         restore_snapshot(state, target_snapshot)
+        if current_override:
+            atomic_json(state / "demo-override.json", current_override)
         if custody:
             demo_node_custody.keep(sys.modules[__name__], state, custody)
             print("rollback keeps the installed custody record and proxy seed: the router refuses an older epoch")
@@ -1018,7 +1082,10 @@ def recover(state):
     turn_values(snapshot_runtime_values(state, previous))
     if snapshot_runtime_values(state, previous).get("RAMFLUX_DEMO_TURN_ENABLED", "0") == "1" and not (source / "compose.turn.yml").is_file():
         raise SnapshotError("TURN overlay missing from snapshot")
+    current_override = with_current_proxy(source / "demo-override.json")
     restore_snapshot(state, previous)
+    if current_override:
+        atomic_json(state / "demo-override.json", current_override)
     durable_unlink(state / "owner.json.pending")
     owner = json.loads((state / "owner.json").read_text())
     effective = {**os.environ, **demo_node_centre_edge.settings()}
@@ -1294,6 +1361,8 @@ def main():
             prune_snapshots(state, json.loads((state / "owner.json").read_text()))
             durable_unlink(state / "owner.json.pending")
             durable_unlink(state / "transaction.pending")
+        elif action == "check-trusted-proxy":
+            check_trusted_proxy(state)
         elif action == "set-node-id":
             set_node_id(state, sys.argv[4])
         elif action == "append-custody-runtime":

@@ -41,6 +41,9 @@ set +a
 # Reset is an explicit per-upgrade CLI decision, never a retained operator default.
 DEMO_RESET_SERVICE=$reset_cli
 export DEMO_RESET_SERVICE
+# Only this script's own inspection of the engine may name a network or its gateway.
+DEMO_EXISTING_NETWORK_INSPECT=
+export DEMO_EXISTING_NETWORK_INSPECT
 script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 repo=$(CDPATH='' cd -- "$script_dir/../.." && pwd)
 : "${DEMO_DATA_DIR:?absolute private data directory required}"
@@ -472,9 +475,12 @@ case "$source_address_mode" in
     detected_source_limits=off
     ;;
 esac
-# The generator trusts the bridge gateway as pairing proxy only for rootful publishing.
+# The generator trusts the bridge gateway as pairing proxy only for rootful publishing. Which address
+# that is depends on the engine; a `docker` command may be Podman's.
 DEMO_SOURCE_ADDRESS_MODE=$source_address_mode
-export DEMO_SOURCE_ADDRESS_MODE
+DEMO_NETWORK_ENGINE=$container_engine
+case "$docker_version" in *[Pp]odman*) DEMO_NETWORK_ENGINE=podman ;; esac
+export DEMO_SOURCE_ADDRESS_MODE DEMO_NETWORK_ENGINE
 if [ "$source_limits_operator_set" -eq 0 ]; then
   RAMFLUX_FEDERATION_PER_SOURCE_LIMITS=$detected_source_limits
   if [ "$detected_source_limits" = off ]; then
@@ -551,6 +557,22 @@ compose_up() {
     no-build) compose up-no-build ;;
     *) fail 'internal error: invalid compose build mode' ;;
   esac
+}
+
+# Compose may have created or recreated the network, and then the engine chose the gateway. Compare it
+# with the address the federation trusts; a federation that trusts another address must not keep running.
+check_trusted_proxy() {
+  [ "$DEMO_NETWORK_ENGINE:$DEMO_SOURCE_ADDRESS_MODE" = docker:rootful-linux ] || return 0
+  grep -q '"RAMFLUX_FEDERATION_TRUSTED_PROXIES"' "$state/demo-override.json" || return 0
+  if DEMO_EXISTING_NETWORK_INSPECT=$(runtime network inspect "${DEMO_PROJECT}_default") &&
+    [ -n "$DEMO_EXISTING_NETWORK_INSPECT" ] &&
+    python3 "$script_dir/demo-node-config.py" "$repo" "$state" check-trusted-proxy
+  then
+    return 0
+  fi
+  proxy_federation=$(runtime ps -aq --filter "label=com.docker.compose.project=$DEMO_PROJECT" --filter 'label=com.docker.compose.service=ramflux-federation')
+  for proxy_container in $proxy_federation; do runtime stop "$proxy_container" >/dev/null; done
+  fail 'DEMO_PAIRING_PROXY_UNVERIFIED: the trusted proxy address is not the gateway of the compose network; ramflux-federation is stopped: run recover, which reads the address from the network that exists now'
 }
 
 # Do not use compose ps -q SERVICE: podman-compose 1.3.0 does not filter it by service.
@@ -982,6 +1004,7 @@ PY
       sh "$script_dir/build-prod-images.sh"
       compose_up build
     fi
+    check_trusted_proxy
     if [ "$command" != rollback ] && [ "$command" != recover ] && [ -z "$image_product_env" ]; then
       image_product_env=$(clean_env python3 "$script_dir/demo-node-config.py" "$repo" "$state" image-product-identity "$container_engine" "$DEMO_VERSION") || exit 1
       python3 "$script_dir/demo-node-config.py" "$repo" "$state" merge-runtime "$image_product_env" || exit 1
