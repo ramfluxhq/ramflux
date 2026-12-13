@@ -114,14 +114,14 @@ pub(super) async fn controls(actor: &AccountActor) -> Case {
 }
 
 pub(super) async fn start(fixture: Fixture) -> Case<Started> {
-    start_from(fixture, true).await
+    Box::pin(start_from(fixture, true)).await
 }
 
 /// Starts the actor without a seeded session, so it connects by itself as an installed client
 /// does. That connection activates the receive ledger; a seeded session skips the step and leaves
 /// the account on the inactive receive path.
 pub(super) async fn start_connecting(fixture: Fixture) -> Case<Started> {
-    start_from(fixture, false).await
+    Box::pin(start_from(fixture, false)).await
 }
 
 async fn start_from(fixture: Fixture, seeded: bool) -> Case<Started> {
