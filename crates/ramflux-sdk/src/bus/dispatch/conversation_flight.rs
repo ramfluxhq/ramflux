@@ -27,8 +27,14 @@ const PREFIX: &str = "conversation-intent/outbox/";
 const QUEUED: &str = "conversation-intent/queued/";
 /// Bound of one stored send body.
 const MAX_BODY: usize = 1 << 20;
-/// Bound of one copy's submit. A copy still open at this point is recorded failed.
+/// Base bound of one copy's submit. Scaled with payload size up to [`MAX_SUBMIT_LIMIT`].
 const SUBMIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Upper bound of one copy's submit on a slow uplink.
+const MAX_SUBMIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+/// Floor throughput assumed when extending a copy's submit deadline for large payloads.
+const SUBMIT_FLOOR_BYTES_PER_SEC: usize = 4_096;
+/// Pause before one bounded automatic retry of a timed-out direct submit.
+const SUBMIT_TIMEOUT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
 /// Seconds a flight's landing may take after its last submit, on top of the submits.
 const LANDING_MARGIN: u64 = 30;
 /// Keys read per page by a resume pass; the pass reads every page.
@@ -232,11 +238,33 @@ pub(crate) fn fail_queued(
     let db = client.account_db()?;
     db.write_transaction(|| {
         db.remove_actor_state(&queued_key(&queued.operation))?;
-        if db.actor_state_exists(&send_journal::key(&queued.operation))? {
-            send_reconcile::complete(client, &queued.operation, &body)?;
-        }
+        complete_or_drop_corrupt_receipt(client, db, &queued.operation, &body)?;
         publish(db, &queued.operation, body)
     })
+}
+
+fn complete_or_drop_corrupt_receipt(
+    client: &RamfluxClient,
+    db: &ramflux_storage::AccountDb,
+    operation: &str,
+    body: &Value,
+) -> Result<(), SdkError> {
+    let receipt_key = send_journal::key(operation);
+    if !db.actor_state_exists(&receipt_key)? {
+        return Ok(());
+    }
+    match send_reconcile::complete(client, operation, body) {
+        Ok(()) => Ok(()),
+        Err(SdkError::Storage(ramflux_storage::StorageError::Serde(_))) => {
+            tracing::warn!(
+                key = %receipt_key,
+                "stored send receipt does not decode; treating as gone during settle"
+            );
+            db.remove_actor_state(&receipt_key)?;
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// `body` turned into a failed completion with `code`.
@@ -297,9 +325,7 @@ fn settle(client: &RamfluxClient, key: &str, code: &str) -> Result<(), SdkError>
                 other => other,
             };
             let body = failed(response, code);
-            if db.actor_state_exists(&send_journal::key(&operation))? {
-                send_reconcile::complete(client, &operation, &body)?;
-            }
+            complete_or_drop_corrupt_receipt(client, db, &operation, &body)?;
             publish(db, &operation, body)?;
         }
         db.remove_actor_state(key)?;
@@ -475,9 +501,20 @@ pub(crate) fn submittable(client: &RamfluxClient, outbox: &mut Outbox) -> Result
         let kept = db.write_transaction(|| {
             db.persist_actor_state(&key(&row.operation), row)?;
             let receipt = send_journal::key(&row.operation);
-            if let Some(mut record) = db.load_actor_state::<send_journal::SendRecord>(&receipt)? {
-                record.expires_at = record.expires_at.max(landing);
-                db.persist_actor_state(&receipt, &record)?;
+            match db.load_actor_state::<send_journal::SendRecord>(&receipt) {
+                Ok(Some(mut record)) => {
+                    record.expires_at = record.expires_at.max(landing);
+                    db.persist_actor_state(&receipt, &record)?;
+                }
+                Ok(None) => {}
+                Err(ramflux_storage::StorageError::Serde(_)) => {
+                    tracing::warn!(
+                        key = %receipt,
+                        "stored send receipt does not decode; settling send failed"
+                    );
+                    db.remove_actor_state(&receipt)?;
+                }
+                Err(error) => return Err(error.into()),
             }
             Ok::<_, SdkError>(())
         });
@@ -499,11 +536,23 @@ pub(crate) fn fail_landing(client: &RamfluxClient, outbox: &Outbox) -> Result<()
     settle(client, &key(&outbox.operation), LANDING_FAILED)
 }
 
+fn submit_limit(envelope: &ramflux_protocol::Envelope) -> std::time::Duration {
+    let extra =
+        u64::try_from(envelope.encrypted_payload.len() / SUBMIT_FLOOR_BYTES_PER_SEC).unwrap_or(0);
+    SUBMIT_LIMIT.saturating_add(std::time::Duration::from_secs(extra)).min(MAX_SUBMIT_LIMIT)
+}
+
 /// Seconds one flight of `outbox` may take until it lands: its peer copies at once, then each
-/// own-device copy in turn, each bounded by [`SUBMIT_LIMIT`], plus [`LANDING_MARGIN`].
+/// own-device copy in turn, each bounded by [`submit_limit`], plus [`LANDING_MARGIN`].
 fn flight_span(outbox: &Outbox) -> i64 {
-    let rounds = u64::try_from(outbox.siblings.len()).unwrap_or(u64::MAX).saturating_add(1);
-    let span = SUBMIT_LIMIT.as_secs().saturating_mul(rounds).saturating_add(LANDING_MARGIN);
+    let peer_max =
+        outbox.copies.iter().map(|copy| submit_limit(&copy.envelope).as_secs()).max().unwrap_or(0);
+    let own_sum = outbox
+        .siblings
+        .iter()
+        .map(|copy| submit_limit(&copy.envelope).as_secs())
+        .fold(0u64, u64::saturating_add);
+    let span = peer_max.saturating_add(own_sum).saturating_mul(2).saturating_add(LANDING_MARGIN);
     i64::try_from(span).unwrap_or(i64::MAX)
 }
 
@@ -565,12 +614,25 @@ pub(crate) fn stored(client: &RamfluxClient) -> Result<Vec<Outbox>, SdkError> {
 pub(crate) fn settle_resumed(client: &RamfluxClient, outbox: &mut Outbox) -> Result<(), SdkError> {
     let mut open = Vec::with_capacity(outbox.copies.len());
     for copy in std::mem::take(&mut outbox.copies) {
-        let state = send_reconcile::target_state(
+        let state = match send_reconcile::target_state(
             client,
             &outbox.operation,
             Some(&copy.root),
             &copy.target,
-        )?;
+        ) {
+            Ok(state) => state,
+            Err(SdkError::Storage(ramflux_storage::StorageError::Serde(_))) => {
+                tracing::warn!(
+                    operation = %outbox.operation,
+                    "resumed send receipt does not decode; settling send failed"
+                );
+                settle(client, &key(&outbox.operation), UNREADABLE)?;
+                outbox.copies.clear();
+                outbox.siblings.clear();
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
         if state.as_deref() == Some("submitted") {
             if let Some(row) = outbox.rows.get_mut(copy.index) {
                 *row =
@@ -589,6 +651,7 @@ pub(crate) fn settle_resumed(client: &RamfluxClient, outbox: &mut Outbox) -> Res
 /// peer copy followed by one per own copy.
 pub(crate) async fn submit(outbox: Outbox, mut engines: Vec<SessionClient>) -> Landed {
     let expired = now_unix_timestamp() >= outbox.expires_at;
+    let expires_at = outbox.expires_at;
     let own = engines.split_off(outbox.copies.len().min(engines.len()));
     let submits = outbox
         .copies
@@ -598,7 +661,7 @@ pub(crate) async fn submit(outbox: Outbox, mut engines: Vec<SessionClient>) -> L
             let outcome = if expired {
                 Err(SdkError::NetworkingPending)
             } else {
-                submit_one(&mut engine, copy.envelope.clone(), copy.node.clone()).await
+                submit_one(&mut engine, copy.envelope.clone(), copy.node.clone(), expires_at).await
             };
             (outcome, engine)
         })
@@ -608,7 +671,9 @@ pub(crate) async fn submit(outbox: Outbox, mut engines: Vec<SessionClient>) -> L
     let every = peers.len() == outbox.copies.len() && peers.iter().all(Result::is_ok);
     for (copy, mut engine) in outbox.siblings.iter().zip(own) {
         if every && !expired {
-            match submit_one(&mut engine, copy.envelope.clone(), copy.node.clone()).await {
+            match submit_one(&mut engine, copy.envelope.clone(), copy.node.clone(), expires_at)
+                .await
+            {
                 Ok(()) => tracing::debug!(target = %copy.target, "DM handed to group sibling"),
                 Err(error) => {
                     tracing::warn!(%error, target = %copy.target, "DM sibling handoff deferred");
@@ -624,13 +689,41 @@ async fn submit_one(
     engine: &mut SessionClient,
     envelope: ramflux_protocol::Envelope,
     node: Option<String>,
+    expires_at: i64,
 ) -> Result<(), SdkError> {
-    match tokio::time::timeout(SUBMIT_LIMIT, engine.submit_envelope_with_cost(envelope, None, node))
+    let limit = submit_limit(&envelope);
+    for attempt in 0..2 {
+        let (outcome, timed_out) = match tokio::time::timeout(
+            limit,
+            engine.submit_envelope_with_cost(envelope.clone(), None, node.clone()),
+        )
         .await
-    {
-        Ok(Ok(_)) => Ok(()),
-        Ok(Err(error)) => Err(error),
-        Err(_) => Err(SdkError::NetworkingPending),
+        {
+            Ok(Ok(_)) => return Ok(()),
+            Ok(Err(error)) => {
+                let is_timeout = is_submit_timeout(&error);
+                (Err(error), is_timeout)
+            }
+            Err(_) => (Err(SdkError::NetworkingPending), true),
+        };
+        if attempt == 0 && timed_out && now_unix_timestamp() < expires_at {
+            tokio::time::sleep(SUBMIT_TIMEOUT_RETRY_DELAY).await;
+            continue;
+        }
+        return outcome;
+    }
+    Err(SdkError::NetworkingPending)
+}
+
+fn is_submit_timeout(error: &SdkError) -> bool {
+    match error {
+        SdkError::Transport(ramflux_transport::TransportError::Io(io)) => {
+            io.kind() == std::io::ErrorKind::TimedOut
+        }
+        SdkError::Transport(ramflux_transport::TransportError::Quic(reason)) => {
+            reason.contains("deadline") || reason.contains("timed out")
+        }
+        _ => false,
     }
 }
 
