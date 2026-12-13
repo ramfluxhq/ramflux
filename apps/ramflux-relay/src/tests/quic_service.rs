@@ -167,3 +167,72 @@ fn relay_client_quic_health_round_trips_over_real_framing() -> Result<(), Box<dy
     })?;
     Ok(())
 }
+
+#[test]
+fn stalled_quic_stream_times_out_and_subsequent_request_succeeds()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = temp_cert_root("relay_client_quic_read_timeout")?;
+    let certs = issue_test_ca_and_service_cert(&root, "node-relay-a", "ramflux-relay")?;
+    let config = test_config(&certs.tls, "unused-retention:0");
+    let server_config = validate_relay_client_quic_tls(&config)?;
+    let (_fixture_dir, store) = v3_temp_store()?;
+    let cache = v3_pinned_cache()?;
+    let state = v3_state_with(&store, v3_stored_chunk(v3_pk(V3_OWNER_SEED), false))?;
+    let context = crate::quic_service::RelayClientQuicContext {
+        metrics: RelayClientQuicMetrics::default(),
+        trust_snapshot_cache: std::sync::Arc::new(std::sync::Mutex::new(cache)),
+        node_id: std::sync::Arc::from(V3_AUDIENCE_NODE),
+        store,
+        state,
+        config: std::sync::Arc::new(config),
+        dispatch_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    runtime.block_on(async move {
+        let endpoint =
+            quinn::Endpoint::server(server_config, "127.0.0.1:0".parse::<std::net::SocketAddr>()?)?;
+        let addr = endpoint.local_addr()?;
+        let server = tokio::spawn(async move {
+            let connecting = endpoint
+                .accept()
+                .await
+                .ok_or_else(|| anyhow::anyhow!("QUIC server did not receive a connection"))?;
+            let connection = connecting.await?;
+            crate::quic_service::handle_relay_client_quic_connection_with_timeout(
+                connection,
+                context,
+                Duration::from_millis(120),
+            )
+            .await;
+            Ok::<(), anyhow::Error>(())
+        });
+        let client_config =
+            ramflux_transport::quic_gateway_client_config(Path::new(&certs.tls.ca_cert))?;
+        let mut client_endpoint =
+            quinn::Endpoint::client("127.0.0.1:0".parse::<std::net::SocketAddr>()?)?;
+        client_endpoint.set_default_client_config(client_config);
+        let connection = client_endpoint.connect(addr, "ramflux-relay")?.await?;
+        // Stream 1: send only 2 bytes of a 4-byte length prefix and stall without finishing.
+        let (mut stalled_send, _stalled_recv) = connection.open_bi().await?;
+        stalled_send.write_all(&[0_u8, 1_u8]).await?;
+        // Stream 2: once the stalled stream times out on the server, a valid request succeeds.
+        let (mut send, mut recv) = connection.open_bi().await?;
+        ramflux_transport::write_quic_json_frame(
+            &mut send,
+            &client_quic_request("GET", "/healthz"),
+        )
+        .await?;
+        let _ = send.finish();
+        let response: ramflux_transport::GatewayQuicResponse = tokio::time::timeout(
+            Duration::from_secs(3),
+            ramflux_transport::read_quic_json_frame(&mut recv),
+        )
+        .await??;
+        assert_eq!(response.status, 200);
+        connection.close(0_u32.into(), b"done");
+        client_endpoint.wait_idle().await;
+        tokio::time::timeout(Duration::from_secs(3), server).await???;
+        Ok::<(), anyhow::Error>(())
+    })?;
+    Ok(())
+}

@@ -13,6 +13,11 @@ use crate::config::{
 use crate::itest_quic_fault;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Deadline for reading one client QUIC request frame or writing its response frame.
+/// Matches `RELAY_TCP_FRAME_TIMEOUT` in `tcp_service.rs`.
+const RELAY_QUIC_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Ingress metrics for the client-facing object relay QUIC surface, shared (via `Arc`) across all
 /// connections handled by one listener.
@@ -233,17 +238,39 @@ pub(crate) async fn handle_relay_client_quic_connection(
     connection: quinn::Connection,
     context: RelayClientQuicContext,
 ) {
+    handle_relay_client_quic_connection_with_timeout(connection, context, RELAY_QUIC_FRAME_TIMEOUT)
+        .await;
+}
+
+pub(crate) async fn handle_relay_client_quic_connection_with_timeout(
+    connection: quinn::Connection,
+    context: RelayClientQuicContext,
+    frame_timeout: Duration,
+) {
     loop {
         match connection.accept_bi().await {
             Ok((mut send, mut recv)) => {
-                let request: ramflux_transport::GatewayQuicRequest =
-                    match ramflux_transport::read_quic_json_frame(&mut recv).await {
-                        Ok(request) => request,
-                        Err(error) => {
-                            tracing::debug!(%error, "relay client QUIC request read failed");
-                            continue;
-                        }
-                    };
+                let request: ramflux_transport::GatewayQuicRequest = match tokio::time::timeout(
+                    frame_timeout,
+                    ramflux_transport::read_quic_json_frame(&mut recv),
+                )
+                .await
+                {
+                    Ok(Ok(request)) => request,
+                    Ok(Err(error)) => {
+                        tracing::debug!(%error, "relay client QUIC request read failed");
+                        continue;
+                    }
+                    Err(_elapsed) => {
+                        tracing::debug!(
+                            timeout_ms = frame_timeout.as_millis(),
+                            "relay client QUIC request read timed out"
+                        );
+                        let _ = recv.stop(quinn::VarInt::from_u32(0));
+                        let _ = send.reset(quinn::VarInt::from_u32(0));
+                        continue;
+                    }
+                };
                 let Some(in_flight) = ramflux_node_core::begin_service_request() else {
                     return;
                 };
@@ -291,11 +318,25 @@ pub(crate) async fn handle_relay_client_quic_connection(
                         return;
                     }
                 }
-                if let Err(error) =
-                    ramflux_transport::write_quic_json_frame(&mut send, &response).await
+                match tokio::time::timeout(
+                    frame_timeout,
+                    ramflux_transport::write_quic_json_frame(&mut send, &response),
+                )
+                .await
                 {
-                    tracing::debug!(%error, "relay client QUIC response write failed");
-                    continue;
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        tracing::debug!(%error, "relay client QUIC response write failed");
+                        continue;
+                    }
+                    Err(_elapsed) => {
+                        tracing::debug!(
+                            timeout_ms = frame_timeout.as_millis(),
+                            "relay client QUIC response write timed out"
+                        );
+                        let _ = send.reset(quinn::VarInt::from_u32(0));
+                        continue;
+                    }
                 }
                 let _ = send.finish();
             }
