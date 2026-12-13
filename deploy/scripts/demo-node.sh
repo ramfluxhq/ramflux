@@ -41,6 +41,9 @@ set +a
 # Reset is an explicit per-upgrade CLI decision, never a retained operator default.
 DEMO_RESET_SERVICE=$reset_cli
 export DEMO_RESET_SERVICE
+# Only this script's own inspection of the engine may name a network or its gateway.
+DEMO_EXISTING_NETWORK_INSPECT=
+export DEMO_EXISTING_NETWORK_INSPECT
 script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 repo=$(CDPATH='' cd -- "$script_dir/../.." && pwd)
 : "${DEMO_DATA_DIR:?absolute private data directory required}"
@@ -472,9 +475,12 @@ case "$source_address_mode" in
     detected_source_limits=off
     ;;
 esac
-# The generator trusts the bridge gateway as pairing proxy only for rootful publishing.
+# The generator trusts the bridge gateway as pairing proxy only for rootful publishing. Which address
+# that is depends on the engine; a `docker` command may be Podman's.
 DEMO_SOURCE_ADDRESS_MODE=$source_address_mode
-export DEMO_SOURCE_ADDRESS_MODE
+DEMO_NETWORK_ENGINE=$container_engine
+case "$docker_version" in *[Pp]odman*) DEMO_NETWORK_ENGINE=podman ;; esac
+export DEMO_SOURCE_ADDRESS_MODE DEMO_NETWORK_ENGINE
 if [ "$source_limits_operator_set" -eq 0 ]; then
   RAMFLUX_FEDERATION_PER_SOURCE_LIMITS=$detected_source_limits
   if [ "$detected_source_limits" = off ]; then
@@ -551,6 +557,22 @@ compose_up() {
     no-build) compose up-no-build ;;
     *) fail 'internal error: invalid compose build mode' ;;
   esac
+}
+
+# Compose may have created or recreated the network, and then the engine chose the gateway. Compare it
+# with the address the federation trusts; a federation that trusts another address must not keep running.
+check_trusted_proxy() {
+  [ "$DEMO_NETWORK_ENGINE:$DEMO_SOURCE_ADDRESS_MODE" = docker:rootful-linux ] || return 0
+  grep -q '"RAMFLUX_FEDERATION_TRUSTED_PROXIES"' "$state/demo-override.json" || return 0
+  if DEMO_EXISTING_NETWORK_INSPECT=$(runtime network inspect "${DEMO_PROJECT}_default") &&
+    [ -n "$DEMO_EXISTING_NETWORK_INSPECT" ] &&
+    python3 "$script_dir/demo-node-config.py" "$repo" "$state" check-trusted-proxy
+  then
+    return 0
+  fi
+  proxy_federation=$(runtime ps -aq --filter "label=com.docker.compose.project=$DEMO_PROJECT" --filter 'label=com.docker.compose.service=ramflux-federation')
+  for proxy_container in $proxy_federation; do runtime stop "$proxy_container" >/dev/null; done
+  fail 'DEMO_PAIRING_PROXY_UNVERIFIED: the trusted proxy address is not the gateway of the compose network; ramflux-federation is stopped: run recover, which reads the address from the network that exists now'
 }
 
 # Do not use compose ps -q SERVICE: podman-compose 1.3.0 does not filter it by service.
@@ -684,6 +706,28 @@ wait_for_router_record() {
     sleep 1
   done
 }
+# A run killed inside Compose can leave a replacement container that was created and never started.
+# The next recreate or up would adopt or drop it without starting the service. Remove only those:
+# this project, the named services, state `created` and no start time. Without -f the engine
+# refuses a container that runs. The gateway goes first, because Podman keeps a container that
+# another one depends on.
+remove_unstarted_replacements() {
+  for leftover_service in "$@"; do
+    leftover_ids=$(runtime ps -aq --filter "label=com.docker.compose.project=$DEMO_PROJECT" \
+      --filter "label=com.docker.compose.service=ramflux-$leftover_service" --filter status=created)
+    for leftover_id in $leftover_ids; do
+      leftover_state=$(runtime inspect --format '{{.State.Status}} {{json .State.StartedAt}}' "$leftover_id")
+      case "$leftover_state" in 'created "0001-01-01T00:00:00Z"') ;; *) continue ;; esac
+      printf 'removing a ramflux-%s container that an interrupted run created and never started\n' "$leftover_service"
+      if ! runtime rm "$leftover_id" >/dev/null; then
+        if [ "$command" = rotate-custody ]; then
+          fail "DEMO_CUSTODY_LEFTOVER_CONTAINER: cannot remove the never started container $leftover_id; the rotation stays pending: remove it, then rerun rotate-custody or recover"
+        fi
+        fail "DEMO_RECOVER_LEFTOVER_CONTAINER: cannot remove the never started container $leftover_id; recovery stays pending: remove it, then rerun recover"
+      fi
+    done
+  done
+}
 rotation_step() {
   rotation_action=$1
   shift
@@ -715,6 +759,7 @@ EOF
   # the new one, so the only way on is forward again; the previous record is tried once per run.
   previous_refused=0
   while :; do
+    remove_unstarted_replacements gateway router
     routers_before=$(router_containers)
     routers_before=$(printf '%s' "$routers_before" | tr '\n' ' ')
     if [ "$rotation" = forward ]; then
@@ -968,6 +1013,9 @@ finally:
 PY
       python3 "$script_dir/compose-env.py" "$state/runtime.env"
     fi
+    if [ "$command" = recover ]; then
+      remove_unstarted_replacements gateway router notify federation relay signaling retention username-center username-witness turn
+    fi
     if [ "$command" = rollback ] || [ "$command" = recover ] || [ "$DEMO_PREBUILT_IMAGES" = 1 ]; then
       compose_up no-build
     else
@@ -982,6 +1030,7 @@ PY
       sh "$script_dir/build-prod-images.sh"
       compose_up build
     fi
+    check_trusted_proxy
     if [ "$command" != rollback ] && [ "$command" != recover ] && [ -z "$image_product_env" ]; then
       image_product_env=$(clean_env python3 "$script_dir/demo-node-config.py" "$repo" "$state" image-product-identity "$container_engine" "$DEMO_VERSION") || exit 1
       python3 "$script_dir/demo-node-config.py" "$repo" "$state" merge-runtime "$image_product_env" || exit 1

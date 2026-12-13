@@ -1045,17 +1045,35 @@ group `RAMFLUX_SECRET_GID`). The router refuses to start when the key is missing
 the node identity key; there is no service-seed fallback and the key never enters env or logs.
 Pairing HTTP is accepted only as TLS asserted by the public reverse proxy, so the opt-in also
 requires an `https://` `DEMO_PUBLIC_ORIGIN` and `DEMO_FEDERATION_STATIC_IP`: one private IPv4 address
-inside the compose network (for example `10.89.1.110`). Rootless port publishing makes every connection
-to the federation HTTP port arrive from the federation container's own address, and an unpinned address
-changes on every recreate, so the generator pins the federation to that address (a compose
-`ipv4_address`, plus the /24 subnet of the project network whose dynamic `ip_range` is its upper half
-`.128/25`, so the address must be host `.2` to `.127` and no dynamically allocated container can take it; an
-occupant explicitly pinned to it by other means is not detected) and sets it as the federation's only trusted
-proxy (`RAMFLUX_FEDERATION_TRUSTED_PROXIES` is derived and refused whenever it is set, pairing on or off). The origin goes to the
-federation and the router. An existing `<project>_default` network keeps the IPAM it was created with, so `up` refuses it
+inside the compose network (for example `10.89.1.110`). The generator pins the federation to that
+address (a compose `ipv4_address`, plus the /24 subnet of the project network whose dynamic `ip_range` is its
+upper half `.128/25`, so the address must be host `.2` to `.127` and no dynamically allocated container can
+take it; an occupant explicitly pinned to it by other means is not detected). The federation trusts exactly one
+proxy address, the one from which connections to the published HTTP port arrive
+(`RAMFLUX_FEDERATION_TRUSTED_PROXIES` is derived and refused whenever it is set, pairing on or off):
+
+| Engine and port publishing | Trusted address |
+|---|---|
+| Docker, rootful | the one gateway that the engine reports for `<project>_default`; `.128`, the start of the dynamic range, while there is no network yet |
+| Podman, rootful | `.1`, the gateway Podman gives the network |
+| rootless, or a virtual machine | the pinned address of the federation itself |
+
+`up`, `upgrade`, `rollback` and `recover` all derive it again, so an address edited by hand or saved by an
+older tool does not survive them (`rotate-custody` does not touch the federation). On Docker the tool refuses a network that reports no gateway, more than one,
+or one outside the node's /24 (`DEMO_PAIRING_PROXY_GATEWAY`; nothing is changed). After Compose has run it compares the
+gateway again. If it is not the trusted address, `ramflux-federation` is stopped and the command fails with
+`DEMO_PAIRING_PROXY_UNVERIFIED`; run `recover`, which reads the address from the network that exists now.
+
+**Docker node with a hand-edited `demo-override.json`.** Earlier versions of this tool trusted `.1` on Docker, and
+pairing answered `400 tls required` until the gateway address was added by hand. Keep the network and the edit, switch to
+this deploy tree, and run `up` once with the unchanged operator env. If nothing else differs it recreates only
+`ramflux-federation`; it replaces the edited list with the one gateway address. Do not add a `gateway` to the generated network: Compose
+would then recreate the existing network under the running node.
+
+The origin goes to the federation and the router. An existing `<project>_default` network keeps the IPAM it was created with, so `up` refuses it
 (`DEMO_NETWORK_IPAM_MISMATCH`, before any managed state is written) unless its subnet and dynamic range
 are exactly the generated /24 and `.128/25`; it is never modified or adopted. Stop the node, remove that
-network (`podman network rm <project>_default`) and run `up` again to recreate it. A wrong address fails closed with `400 tls required`.
+network (`podman network rm <project>_default`, or the same with `docker`) and run `up` again to recreate it. A wrong address fails closed with `400 tls required`.
 Because rootless port publishing makes every connection to the published federation HTTP port arrive
 from that same peer address, a configured `DEMO_PUBLIC_ORIGIN` (a reverse proxy on this host in front
 of the node) always publishes the federation HTTP port on `127.0.0.1` only; the generator refuses a
@@ -1300,7 +1318,9 @@ inputs) with the same fragment. Until then `up` and `upgrade` refuse with
 ends on epoch N+1. `recover` (or `rollback`) also ends a pending rotation: it
 cancels one that has installed nothing yet and brings any other to the same end as a
 rerun. A run killed before it published its marker changed nothing; `recover` then only
-removes the copied credentials it left. All
+removes the copied credentials it left. A run killed while Compose replaced the containers can leave a router or
+gateway container that was created and never started, on Docker named `<12 hex digits>_<project>-ramflux-router-1`. The
+next run removes such a container of this project first; it never removes one that has run. All
 other commands refuse with exit 3 meanwhile. `$DEMO_DATA_DIR/custody-rotation/` holds the staged
 credentials during the operation; never edit it.
 
@@ -1315,8 +1335,11 @@ podman ps -a --filter label=com.docker.compose.project=<project> --format '{{.Na
 
 Start every one **except** the router, the gateway and retention with `podman start <name>...`:
 notify, federation, relay and signaling, plus TURN and the username directory if the node runs
-them. Then run the same `rotate-custody` command again. With Docker, use `docker` in place of
-`podman`.
+them. Then run the same `rotate-custody` command again.
+
+With Docker, use `docker` in place of `podman`; container names have hyphens
+(`<project>-ramflux-router-1`). Docker starts the containers again by itself after a reboot, so
+`docker start` is needed only for those that were stopped by hand.
 
 **Refused by the router.** Only when the router's own log shows that it refuses the new
 record, the tool puts the previous record and seed back, verifies the node, and exits 1
