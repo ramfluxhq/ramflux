@@ -26,6 +26,7 @@ pub fn pairing_http_limits() -> crate::HttpRequestLimits {
         max_header_bytes: PAIRING_MAX_HEADER_BYTES,
         max_body_bytes: PAIRING_MAX_BODY_BYTES,
         read_timeout: PAIRING_REQUEST_TIMEOUT,
+        header_timeout: None,
         request_timeout: PAIRING_REQUEST_TIMEOUT,
     }
 }

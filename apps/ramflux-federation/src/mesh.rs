@@ -832,18 +832,70 @@ async fn handle_mesh_quic_connection(
             deadline,
             permit,
         )?;
-        let response = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), receiver)
-            .await
-            .map_err(|_| crate::inbound_trust::refused())?
-            .map_err(|_| crate::inbound_trust::refused())??;
-        tokio::time::timeout_at(
+        let request_path = accepted.request.path.clone();
+        let response =
+            match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), receiver).await
+            {
+                Ok(Ok(Ok(response))) => response,
+                Ok(Ok(Err(error))) => return Err(error),
+                Ok(Err(_)) => {
+                    reply_mesh_stream_failure(
+                        accepted,
+                        remote_address,
+                        &request_path,
+                        503,
+                        "federation_request_unavailable",
+                        "federation mesh request worker dropped",
+                    )
+                    .await;
+                    continue;
+                }
+                Err(_) => {
+                    reply_mesh_stream_failure(
+                        accepted,
+                        remote_address,
+                        &request_path,
+                        504,
+                        "federation_request_deadline",
+                        "federation mesh request deadline exceeded",
+                    )
+                    .await;
+                    continue;
+                }
+            };
+        match tokio::time::timeout_at(
             tokio::time::Instant::from_std(deadline),
             accepted.write_json_response(response.status, &response.body),
         )
         .await
-        .map_err(|_| crate::inbound_trust::refused())?
-        .map_err(|error| mesh_transport_error(&error))?;
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => return Err(mesh_transport_error(&error)),
+            Err(_) => {
+                tracing::warn!(
+                    %remote_address,
+                    path = %request_path,
+                    "federation mesh response write deadline exceeded"
+                );
+            }
+        }
     }
+}
+
+async fn reply_mesh_stream_failure(
+    accepted: ramflux_transport::MeshQuicAcceptedRequest,
+    remote_address: std::net::SocketAddr,
+    path: &str,
+    status: u16,
+    code: &str,
+    message: &str,
+) {
+    tracing::warn!(%remote_address, path, "{message}");
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        accepted.write_json_response(status, &serde_json::json!({"error": code})),
+    )
+    .await;
 }
 
 #[cfg(all(target_os = "linux", feature = "compio-mesh"))]
@@ -891,21 +943,74 @@ async fn handle_mesh_compio_quic_connection(
             deadline,
             permit,
         )?;
-        let response = compio::time::timeout(
+        let request_path = accepted.request.path.clone();
+        let response = match compio::time::timeout(
             deadline.saturating_duration_since(std::time::Instant::now()),
             receiver,
         )
         .await
-        .map_err(|_| crate::inbound_trust::refused())?
-        .map_err(|_| crate::inbound_trust::refused())??;
-        compio::time::timeout(
+        {
+            Ok(Ok(Ok(response))) => response,
+            Ok(Ok(Err(error))) => return Err(error),
+            Ok(Err(_)) => {
+                reply_compio_mesh_stream_failure(
+                    accepted,
+                    ip,
+                    &request_path,
+                    503,
+                    "federation_request_unavailable",
+                    "federation mesh request worker dropped",
+                )
+                .await;
+                continue;
+            }
+            Err(_) => {
+                reply_compio_mesh_stream_failure(
+                    accepted,
+                    ip,
+                    &request_path,
+                    504,
+                    "federation_request_deadline",
+                    "federation mesh request deadline exceeded",
+                )
+                .await;
+                continue;
+            }
+        };
+        match compio::time::timeout(
             deadline.saturating_duration_since(std::time::Instant::now()),
             accepted.write_json_response(response.status, &response.body),
         )
         .await
-        .map_err(|_| crate::inbound_trust::refused())?
-        .map_err(|error| mesh_transport_error(&error))?;
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => return Err(mesh_transport_error(&error)),
+            Err(_) => {
+                tracing::warn!(
+                    %ip,
+                    path = %request_path,
+                    "federation mesh response write deadline exceeded"
+                );
+            }
+        }
     }
+}
+
+#[cfg(all(target_os = "linux", feature = "compio-mesh"))]
+async fn reply_compio_mesh_stream_failure(
+    accepted: ramflux_transport::CompioMeshQuicAcceptedRequest,
+    ip: std::net::IpAddr,
+    path: &str,
+    status: u16,
+    code: &str,
+    message: &str,
+) {
+    tracing::warn!(%ip, path, "{message}");
+    let _ = compio::time::timeout(
+        std::time::Duration::from_secs(1),
+        accepted.write_json_response(status, &serde_json::json!({"error": code})),
+    )
+    .await;
 }
 
 fn dispatch_mesh_request(

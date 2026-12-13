@@ -557,6 +557,15 @@ def custody_inputs(state):
     for key in (keys[0], keys[2]):
         if values[key] and not re.fullmatch(r"[A-Za-z0-9_-]+", values[key]):
             sys.exit("DEMO_CUSTODY_INPUT_INVALID: " + key)
+    handshake_pool = values["RAMFLUX_CUSTODY_HANDSHAKE_POOL"]
+    if handshake_pool:
+        try:
+            parsed_pool = int(handshake_pool)
+        except ValueError:
+            sys.exit("DEMO_CUSTODY_INPUT_INVALID: RAMFLUX_CUSTODY_HANDSHAKE_POOL")
+        # Shipped compose fixes nofile at 65536 and gateway budgets 2 * pool + 512 descriptors.
+        if parsed_pool < 1 or parsed_pool * 2 + 512 > 65536:
+            sys.exit("DEMO_CUSTODY_INPUT_INVALID: RAMFLUX_CUSTODY_HANDSHAKE_POOL")
     pool_key = "RAMFLUX_CUSTODY_AUTHENTICATED_POOL"
     if pool_key not in os.environ and previous.get(pool_key):
         print("WARN: retained finite RAMFLUX_CUSTODY_AUTHENTICATED_POOL=" + values[pool_key] +

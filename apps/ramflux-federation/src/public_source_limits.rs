@@ -31,9 +31,22 @@ pub(crate) struct PublicSourceLimitConfig {
     request_burst: u32,
     table_capacity: usize,
     idle_expiry: Duration,
+    global_connection_limit: usize,
 }
 
 impl PublicSourceLimitConfig {
+    fn headroom(self) -> usize {
+        (self.global_connection_limit / 4).min(16)
+    }
+
+    fn aggregate_limit_reached(self, aggregate_connections: usize, total_active: usize) -> bool {
+        let headroom = self.headroom();
+        aggregate_connections >= self.aggregate_max_connections
+            || (headroom > 0
+                && aggregate_connections > 0
+                && total_active >= self.global_connection_limit.saturating_sub(headroom))
+    }
+
     pub(crate) fn configured(global_connection_limit: usize) -> Result<Self, NodeCoreError> {
         let config = Self {
             enabled: on_off_setting("RAMFLUX_FEDERATION_PER_SOURCE_LIMITS", true)?,
@@ -77,6 +90,7 @@ impl PublicSourceLimitConfig {
                 DEFAULT_IDLE_SECONDS,
                 86_400,
             )?),
+            global_connection_limit,
         };
         config.validate(global_connection_limit)
     }
@@ -106,6 +120,7 @@ impl PublicSourceLimitConfig {
             request_burst: 1_000,
             table_capacity,
             idle_expiry: Duration::from_secs(30),
+            global_connection_limit: 0,
         }
     }
 
@@ -263,6 +278,7 @@ struct IdleList {
 struct TrackerState {
     sources: HashMap<SourceKey, SourceState>,
     aggregates: HashMap<AggregateKey, AggregateState>,
+    total_active_connections: usize,
     refilled_idle: IdleList,
     limited_idle: IdleList,
 }
@@ -482,7 +498,10 @@ impl PublicSourceLimits {
         if source_connections >= self.config.max_connections {
             return Err(ConnectionRefusal::SourceLimit);
         }
-        if aggregate_connections >= self.config.aggregate_max_connections {
+        if self
+            .config
+            .aggregate_limit_reached(aggregate_connections, state.total_active_connections)
+        {
             if source_connections == 0 {
                 state.push_idle(key, IdleClass::Limited);
             }
@@ -499,6 +518,7 @@ impl PublicSourceLimits {
         let aggregate_state =
             state.aggregates.get_mut(&aggregate).ok_or(ConnectionRefusal::TrackingCapacity)?;
         aggregate_state.active_connections += 1;
+        state.total_active_connections = state.total_active_connections.saturating_add(1);
         Ok(SourceConnectionPermit { limits: Arc::clone(self), key: Some(key) })
     }
 
@@ -522,6 +542,7 @@ impl PublicSourceLimits {
 
     fn release_connection(&self, key: SourceKey, now: Instant) {
         let mut state = self.lock_state();
+        state.total_active_connections = state.total_active_connections.saturating_sub(1);
         let aggregate = key.aggregate();
         if let Some(aggregate_state) = state.aggregates.get_mut(&aggregate) {
             aggregate_state.active_connections =

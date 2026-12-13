@@ -15,8 +15,9 @@ pub(crate) fn defaults(public: bool) -> HttpRequestLimits {
         } else {
             1024 * 1024
         },
+        read_timeout: Duration::from_secs(if public { 2 } else { 5 }),
+        header_timeout: if public { Some(Duration::from_secs(2)) } else { None },
         request_timeout: Duration::from_secs(if public || migration_enabled() { 10 } else { 30 }),
-        ..HttpRequestLimits::default()
     }
 }
 pub(crate) fn configured(public: bool) -> Result<HttpRequestLimits, NodeCoreError> {
