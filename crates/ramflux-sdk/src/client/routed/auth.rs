@@ -22,6 +22,16 @@ pub(crate) struct PreparedInbound {
     pub candidate: Option<crate::prekey::SdkDeviceManifestResponse>,
 }
 
+const ABSENT_SENDER: &str = "sender absent from active root manifest";
+
+/// A known device of an accepted contact whose lease ran out (see
+/// [`RamfluxClient::expired_lease_sender`]).
+pub(crate) struct ExpiredLeaseSender {
+    pub identity: ramflux_crypto::RootQualifiedDeviceRef,
+    reference: ramflux_protocol::custody::DeviceRef,
+    signing_public_key: String,
+}
+
 #[derive(Clone, Copy)]
 enum Observation {
     Preview,
@@ -171,11 +181,10 @@ impl RamfluxClient {
             let manifest = manifest
                 .filter(|manifest| manifest.principal_commitment == commitment)
                 .ok_or_else(|| SdkError::SenderManifestRequired { root: commitment.clone() })?;
-            let device = manifest
-                .devices
-                .iter()
-                .find(|device| device.device_id == *remote)
-                .ok_or_else(|| invalid("sender absent from active root manifest"))?;
+            let Some(device) = manifest.devices.iter().find(|device| device.device_id == *remote)
+            else {
+                return Err(self.absent_sender_refusal(entry, manifest, &commitment)?);
+            };
             let record = serde_json::json!({"principal_id":manifest.principal_id,"signing_public_key":device.branch_public_key,"x25519_identity_public":device.prekey_bundle.identity_key});
             verify_sender_record(entry, &record)?;
             if let Ok(packet) = decode(&entry.envelope)
@@ -203,6 +212,96 @@ impl RamfluxClient {
         #[cfg(not(test))]
         let _ = (observation, commitment);
         Ok(())
+    }
+
+    /// The refusal for a sender the freshly fetched manifest does not list. The node leaves out
+    /// a device whose lease ran out, and the primary can still renew it, so an authentic entry
+    /// of such a device waits. Every other absent sender keeps the final refusal. Neither
+    /// result authorizes the entry.
+    fn absent_sender_refusal(
+        &self,
+        entry: &GatewayInboxEntry,
+        manifest: &crate::prekey::SdkDeviceManifestResponse,
+        commitment: &str,
+    ) -> Result<SdkError, SdkError> {
+        let known = match self.expired_lease_sender(entry) {
+            Ok(Some(known)) => known,
+            Err(error @ SdkError::Storage(_)) => return Err(error),
+            Ok(None) | Err(_) => return Ok(invalid(ABSENT_SENDER)),
+        };
+        // The fetched head can be newer than the cached one: a device it revokes, removes or
+        // re-keys is final at once.
+        let listed = manifest
+            .custody
+            .as_deref()
+            .and_then(|native| Self::authenticate_custody_manifest(native, commitment).ok())
+            .is_some_and(|fetched| {
+                active_message_branch(&fetched, &known.reference).is_some_and(|branch| {
+                    branch.branch_signing_public_key == known.signing_public_key
+                })
+            });
+        Ok(if listed {
+            crate::client::inbox_failure::sender_lease_expired()
+        } else {
+            invalid(ABSENT_SENDER)
+        })
+    }
+
+    /// Names the sender when the last verified signed record of an accepted contact lists the
+    /// device as active, its lease has expired, and the envelope verifies against that branch
+    /// key. This is evidence for waiting only: it never authorizes the entry.
+    ///
+    /// # Errors
+    /// Returns storage errors, and the typed refusal of an envelope that does not verify.
+    pub(crate) fn expired_lease_sender(
+        &self,
+        entry: &GatewayInboxEntry,
+    ) -> Result<Option<ExpiredLeaseSender>, SdkError> {
+        let identity = self.device_identity(&self.inbound_device_reference(entry)?)?;
+        let commitment = identity.root_commitment();
+        if identity.device_id() != entry.envelope.source_device_id
+            || !self.friend_link_peer_is_accepted(commitment)?
+            || self
+                .account_db()?
+                .load_actor_state::<bool>(&Self::device_revocation_key(&identity))?
+                .unwrap_or(false)
+        {
+            return Ok(None);
+        }
+        let now = crate::custody::network_now()?;
+        let Some(authority) = self.current_custody_authority(commitment, now)? else {
+            return Ok(None);
+        };
+        let body = &authority.envelope().body;
+        let Some(device) =
+            body.devices.iter().find(|device| device.device_id == identity.device_id())
+        else {
+            return Ok(None);
+        };
+        let reference = ramflux_protocol::custody::DeviceRef {
+            account_anchor: commitment.to_owned(),
+            device_id: device.device_id.clone(),
+            device_epoch: device.device_epoch,
+        };
+        // No clock-skew allowance: the node may already leave the device out while this clock
+        // still grants the allowance.
+        let Some(branch) =
+            active_message_branch(&authority, &reference).filter(|branch| now > branch.expires_at)
+        else {
+            return Ok(None);
+        };
+        verify_sender_record(
+            entry,
+            &serde_json::json!({
+                "principal_id": body.principal_id,
+                "signing_public_key": branch.branch_signing_public_key,
+            }),
+        )?;
+        Ok(Some(ExpiredLeaseSender {
+            identity,
+            reference,
+            signing_public_key: branch.branch_signing_public_key.clone(),
+        }))
     }
 
     pub(crate) fn trusted_device(
@@ -288,6 +387,25 @@ impl RamfluxClient {
         }
         Ok(())
     }
+}
+
+/// The message branch of a device the signed record lists as active and does not revoke,
+/// whatever its lease dates.
+fn active_message_branch<'a>(
+    authority: &'a ramflux_crypto::custody::VerifiedRecord,
+    reference: &ramflux_protocol::custody::DeviceRef,
+) -> Option<&'a ramflux_protocol::custody::BranchCertificate> {
+    if authority.revoked_ids().contains(&reference.device_id) {
+        return None;
+    }
+    let device = authority.envelope().body.devices.iter().find(|device| {
+        device.device_id == reference.device_id && device.device_epoch == reference.device_epoch
+    })?;
+    if device.status != ramflux_protocol::DeviceSetStatus::Active {
+        return None;
+    }
+    let branch = &device.branch_certificate.as_ref()?.body;
+    branch.capabilities.iter().any(|scope| scope == "message").then_some(branch)
 }
 
 pub(crate) fn verify_sender_record(
