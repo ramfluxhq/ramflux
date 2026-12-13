@@ -1373,6 +1373,73 @@ have seen in the same way. Therefore:
 Do not bypass the tool by editing `runtime.env`, copying a prepared record over the
 installed one, deleting state, or resetting the node identity.
 
+### Automatic start after host reboot (Podman)
+
+Node containers use `restart: unless-stopped`. Docker restarts `unless-stopped`
+containers automatically when the Docker daemon starts. On Podman (before Podman
+5.8.0), the distribution `podman-restart.service` starts only containers with
+`restart-policy=always`, so a Podman node's `unless-stopped` containers stay
+stopped after a host reboot even when `podman-restart.service` is enabled.
+
+Install a dedicated, project-scoped systemd unit instead of modifying
+`podman-restart.service` or converting the Compose stack to Quadlet:
+
+- A dedicated unit never touches containers belonging to other projects or
+  services on a shared host (unlike `podman-restart.service`, which acts on every
+  `always` container globally).
+- It requires no container recreation, no restart-policy change, and keeps
+  `demo-node.sh` (`up`, `upgrade`, `rotate-custody`, `rollback`, `recover`)
+  unchanged.
+- `ConditionPathExists=!<DEMO_DATA_DIR>/transaction.pending` prevents automatic
+  startup if the host rebooted mid-transaction (for example during
+  `rotate-custody`), leaving the node ready for the recovery steps in
+  [After a host reboot during a rotation](#apply-a-renewed-custody-credential).
+
+Replace `<project>` with the Compose project name (for example from
+`podman ps --format '{{.Names}}'`, or `com.docker.compose.project` label) and
+`<DEMO_DATA_DIR>` with the absolute node data directory path.
+
+**Rootful Podman** (`/etc/systemd/system/ramflux-node-<project>.service`):
+
+```ini
+[Unit]
+Description=Ramflux node (<project>)
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=!<DEMO_DATA_DIR>/transaction.pending
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/podman start --all --filter restart-policy=unless-stopped --filter label=com.docker.compose.project=<project>
+ExecStop=/usr/bin/podman stop --all --filter restart-policy=unless-stopped --filter label=com.docker.compose.project=<project>
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Enable for future reboots without disrupting a running node:
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable ramflux-node-<project>.service
+```
+
+**Rootless Podman** (`~/.config/systemd/user/ramflux-node-<project>.service`):
+use the same unit file with `WantedBy=default.target` in `[Install]`, enable
+lingering so user units start at boot, and enable the user unit:
+
+```sh
+sudo loginctl enable-linger "$USER"
+systemctl --user daemon-reload
+systemctl --user enable ramflux-node-<project>.service
+```
+
+When `demo-node.sh down` has removed the project's containers, `ExecStart`
+matches zero containers and exits `0`. Do not start `podman-restart.service`
+without a project filter on a shared host if unrelated containers must remain
+untouched.
+
 ### Daily new-principal quotas and operator inspection
 
 Publication admission is durable. Its UTC-day counters reset at 00:00 UTC;
