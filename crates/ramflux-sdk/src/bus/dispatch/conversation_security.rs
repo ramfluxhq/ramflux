@@ -797,6 +797,9 @@ fn join_welcome(
             now_u64(),
             before_consent.then_some(&joined.group_id),
         )?;
+        if scope.kind == order::DmGroupKind::SelfGroup {
+            client.release_generated_history_backoff()?;
+        }
         if let Ok(conversation) = String::from_utf8(scope.conversation_id.clone()) {
             release_awaiting_welcome(client, &conversation)?;
         }
@@ -1448,6 +1451,14 @@ fn establish_result(
     let prepared = match outcome {
         EstablishOutcome::Established { welcome, forgotten, .. } => {
             remember_scope(client, scope, now)?;
+            if scope.kind == order::DmGroupKind::SelfGroup
+                && let Ok(own) = client.own_account_anchor()
+                && let Ok(Some(authority)) = client.current_custody_authority(&own, now)
+            {
+                // A newly enrolled device may create the self-group before siblings publish
+                // KeyPackages; queue missing own devices at once rather than waiting on refresh.
+                schedule_observed_devices(client, &authority, false)?;
+            }
             for root in &scope.anchors {
                 client.account_db()?.remove_actor_state(&format!("mls-foreign-kp/{root}"))?;
             }
