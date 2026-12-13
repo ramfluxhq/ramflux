@@ -7,6 +7,8 @@
 //! too, so a hold costs one manifest fetch per interval. Process memory only: a restart allows
 //! one early attempt. Also the rules that end a held entry early or raise its hold.
 
+use crate::bus::connection_manager::{ReceiveEntry, ReceiveTurn};
+use crate::bus::state::LocalBusAccountState;
 use crate::client::reply_outbox::ReplyOutbox;
 use crate::{GatewayInboxEntry, RamfluxClient, SdkError};
 use ramflux_storage::{
@@ -38,6 +40,29 @@ pub(super) fn rest(key: &str, at: i64) {
 /// True while the entry admitted under `key` waits out its interval.
 pub(crate) fn resting(key: &str, at: i64) -> bool {
     NEXT.lock().ok().and_then(|next| next.get(key).copied()).is_some_and(|until| at < until)
+}
+
+/// The key of the retry row an already covered entry waits under, if it has one: the key the row
+/// was read with, else the key of the retained work. A freshly computed key is not used, because
+/// it changes with the sender's authority while the row keeps the key of its admission.
+pub(super) fn row_key(
+    account: &LocalBusAccountState,
+    turn: &ReceiveTurn,
+    generation: u64,
+    prepared: &ReceiveEntry,
+) -> Result<Option<String>, SdkError> {
+    let db = account.client.account_db()?;
+    if let Some(key) = &prepared.retry_key
+        && db.has_inbox_retry(key)?
+    {
+        return Ok(Some(key.clone()));
+    }
+    Ok(db.receive_transaction(turn.expected(), generation, |tx| {
+        match tx.work_admission_key(prepared.entry.inbox_seq)? {
+            Some(key) => Ok(tx.account().has_inbox_retry(&key)?.then_some(key)),
+            None => Ok(None),
+        }
+    })?)
 }
 
 /// Raises the hold of a trusted entry to its wire expiry, at most [`HOLD_MAX_SECS`] after the

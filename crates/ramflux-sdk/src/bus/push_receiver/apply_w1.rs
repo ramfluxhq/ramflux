@@ -263,7 +263,8 @@ async fn apply_once(
             return Ok(None);
         }
         // A trusted entry held to its wire expiry is retried at most once per interval.
-        if expiry_hold::resting(&key, now_unix_timestamp()) {
+        let row = expiry_hold::row_key(account, turn, handle_generation(), prepared)?;
+        if row.is_some_and(|key| expiry_hold::resting(&key, now_unix_timestamp())) {
             return Ok(None);
         }
     }
@@ -770,7 +771,7 @@ fn open_already_covered(
     backpressure: &mut Backpressure,
 ) -> Result<bool, SdkError> {
     let entry = &prepared.entry;
-    if held_retry_open(account, turn, handle_generation(), entry.inbox_seq, prepared)? {
+    if expiry_hold::row_key(account, turn, handle_generation(), prepared)?.is_some() {
         return Ok(true);
     }
     if account.client.generated_capacity_held(entry)? {
@@ -785,27 +786,6 @@ fn open_already_covered(
         return Ok(false);
     }
     Ok(true)
-}
-
-fn held_retry_open(
-    account: &LocalBusAccountState,
-    turn: &ReceiveTurn,
-    generation: u64,
-    sequence: u64,
-    prepared: &ReceiveEntry,
-) -> Result<bool, SdkError> {
-    let db = account.client.account_db()?;
-    if let Some(key) = &prepared.retry_key
-        && db.has_inbox_retry(key)?
-    {
-        return Ok(true);
-    }
-    Ok(db.receive_transaction(turn.expected(), generation, |tx| {
-        match tx.work_admission_key(sequence)? {
-            Some(key) => tx.account().has_inbox_retry(&key),
-            None => Ok(false),
-        }
-    })?)
 }
 
 #[allow(
