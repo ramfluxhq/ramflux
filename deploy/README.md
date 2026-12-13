@@ -919,16 +919,16 @@ and proxy seed. When its bytes change, the wrapper prints
 `custody record changed; restarting ramflux-router` and restarts only that service
 before health and public probes. Unchanged record bytes do not trigger this restart.
 If the restart or probes fail, the pending marker remains for explicit recovery.
-Proxy-seed rotation still requires a separately supported transaction; ordinary
-`up` and `upgrade` keep refusing a changed seed.
+A changed proxy seed is applied only by [`rotate-custody`](#apply-a-renewed-custody-credential);
+ordinary `up` and `upgrade` keep refusing it.
 
 Rollback restores record and configuration files, but does not restore the
 router custody state in `router-redb`. A previously applied record epoch or pin
-cannot be undone by restoring older files. A rollback across record versions may
-therefore fail router validation; it retains the pending marker, and `recover`
-restores the last-good snapshot and reruns health and public probes before
-clearing it. Recovery preserves the router's monotonic custody checks and never
-resets its volume or bypasses record validation.
+cannot be undone by restoring older files. When the installed record is newer than
+the one in the rollback snapshot (same node id and pin), `rollback` therefore keeps
+the installed record and proxy seed, says so, and commits a new snapshot of the
+result. Every other file comes from the snapshot. `recover` returns to the last
+committed state and never resets the router volume or bypasses record validation.
 
 When transferring prebuilt images, use one image per archive, especially with Podman.
 On the source host, set the selected engine and exact version, then save each image:
@@ -1010,8 +1010,10 @@ marker or edit a snapshot to force progress. If the named snapshot is missing or
 partial, recovery refuses with the manual path: restore the complete demo data
 directory from the operator backup, verify `owner.json`, and only then remove
 `transaction.pending`. The adjacent `.lock` is always released on ordinary failures.
-After SIGKILL, first verify that no demo operation remains and remove only that stale
-adjacent lock.
+After SIGKILL or a host crash the next command reclaims that lock itself, but only when the
+recorded process is gone and no other process names the data directory in its arguments.
+Otherwise it refuses and lists the processes; a lock without an `owner` file is never
+reclaimed. In those cases verify that no demo operation remains, then remove only that lock.
 
 A failed first `up` has no previous version to restore. Its exit-3 diagnostic instead
 says ``initial setup failed: run `demo-node.sh recover` to undo it``. Keep the original
@@ -1101,7 +1103,10 @@ create the demo state and discovery identity with the normal `up` procedure abov
 without custody it prints the warning above and leaves accounts pending. Then
 provision custody and run `up` again with the same operator settings.
 `rf node custody-init` and `rf node custody-renew` are local operator
-commands: they do not connect to a daemon or a remote node.
+commands: they do not connect to a daemon or a remote node. On Linux `rf` still refuses
+with `socket_path_required` when it has neither `--socket` nor an absolute
+`XDG_RUNTIME_DIR`, as in a root shell. Both examples below therefore name a socket
+path; these two commands never open or create it.
 
 Custody records use the **existing pinned discovery identity**, not a separate
 custody root. Its signing seed is already online because federation signs live
@@ -1122,7 +1127,7 @@ set -a
 . "$DEMO_DATA_DIR/identity.env"
 set +a
 DEMO_NODE_ID=${DEMO_NODE_ID:-demo.invalid}
-rf node custody-init \
+rf --socket "$DEMO_DATA_DIR/custody.sock" node custody-init \
   --node-id "$DEMO_NODE_ID" \
   --node-signing-seed "$DEMO_DATA_DIR/certs/node-identity/node-signing.key" \
   --expected-public-key "$DEMO_EXPECTED_NODE_PUBLIC_KEY" \
@@ -1179,10 +1184,10 @@ pin or trust channel is introduced.
 Prepare renewal **before the deployed proxy's printed signing deadline**. Every
 renewal requires the signed record **currently installed on the node**, not a
 record from a previous preparation. On the server, use the demo wrapper's managed
-copy:
+copy. Use the `rf` binary that created the node's first record, or a newer one:
 
 ```sh
-rf node custody-renew \
+rf --socket "$DEMO_DATA_DIR/custody.sock" node custody-renew \
   --node-id "$DEMO_NODE_ID" \
   --node-signing-seed "$DEMO_DATA_DIR/certs/node-identity/node-signing.key" \
   --expected-public-key "$DEMO_EXPECTED_NODE_PUBLIC_KEY" \
@@ -1246,15 +1251,104 @@ seed with a same-version `up`; it restarts the router as described above. This
 tool's `custody-renew` also generates a new proxy seed, so that record-only path
 does not apply its output.
 
-**Applying a changed proxy seed through the demo wrapper is pending the dedicated
-DEMO-UPGRADE-FU-02 coordinated rotation operation.** Preparing renewal does not
-deploy it or extend the deployed credential's deadline. Keep deployed `custody.active.env` unchanged
-until that operation is available; ordinary `up`/`upgrade` deliberately refuse
-proxy-seed replacement. Do not bypass this by editing `runtime.env`, copying a
-prepared record over the installed record to simulate deployment, deleting state,
-or resetting the node identity. Arrange supported rotation before the deployed
-credential expires. Router custody epochs and key pins persist in the data
-volume; restoring an older record file does not roll those pins back.
+### Apply a renewed custody credential
+
+`custody-renew` only prepares; `rotate-custody` installs. Until then the deployed
+deadline does not move. Run it before `sign_until` of the installed proxy key: after
+that time the gateway cannot sign for any device, and no device can connect.
+
+Preconditions: the node is healthy (`status` exits 0), no operation is pending, the
+operator env still carries the applied settings, overlays and `DEMO_VERSION` (and the same
+`--voice-udp-port`, if you pass it on the command line), OpenSSL 3 is
+installed, and the fragment was prepared from the record installed on this node. The
+fragment must be a regular file with mode 0600, and the record must not be writable by others;
+both must be owned by the user running the tool. Keep the record in its `records/` directory: the
+retained predecessor beside it proves the link to the installed record.
+
+```sh
+deploy/scripts/demo-node.sh rotate-custody /absolute/path/demo.env \
+  --fragment "$DEMO_DATA_DIR/custody-provisioning/custody-epoch-<N+1>.env"
+```
+
+The fragment path must be absolute. The operation never prints a seed and does not
+change the images. It checks everything first and refuses with the node untouched:
+
+| Refusal | Meaning |
+|---|---|
+| `DEMO_CUSTODY_FRAGMENT_INVALID` | path, owner, mode or content of the fragment |
+| `DEMO_CUSTODY_RECORD_INVALID` | malformed record, bad node signature, or a record from the future |
+| `DEMO_CUSTODY_PIN_MISMATCH` | the record belongs to another node id or node key |
+| `DEMO_CUSTODY_NOT_SUCCESSOR` | not epoch N+1 of the installed record, predecessor missing, or overlap shortened |
+| `DEMO_CUSTODY_SEED_MISMATCH`, `DEMO_CUSTODY_KEY_EXPIRED` | the seed is not the record's active key (a retiring key would not move the deadline), or that key cannot sign now |
+| `DEMO_CUSTODY_DEADLINE_NOT_LATER` | the prepared key does not sign longer than the installed one; often an old or test fragment |
+| `DEMO_CUSTODY_SPACE` | less than 512 MiB free on the router volume or the data directory, or the router is not running |
+| `demo overlay selection changed` | an overlay applied on the node is missing from the env or command line, or the reverse |
+| `DEMO_CUSTODY_NOT_INSTALLED` | the node runs without custody; use `up` |
+| exit 3, or `demo operation already running` | another operation is pending or running |
+
+It prints both epochs and both signing deadlines, installs the record, then the seed, and recreates the router and the gateway
+(`podman-compose` also recreates retention). The new record still authorizes the old
+proxy key until that key's own `sign_until`, so either seed matches the new record at
+every moment. The reverse, a new seed with the old record, never exists. Clients keep
+their accounts, pairings and sessions and reconnect by themselves.
+
+Afterwards replace `custody.active.env` (or whatever supplies the three identity
+inputs) with the same fragment. Until then `up` and `upgrade` refuse with
+`DEMO_CUSTODY_INPUT_CHANGED`.
+
+**Interrupted.** Run the same command again. It resumes from `transaction.pending` and
+ends on epoch N+1. `recover` (or `rollback`) also ends a pending rotation: it
+cancels one that has installed nothing yet and brings any other to the same end as a
+rerun. A run killed before it published its marker changed nothing; `recover` then only
+removes the copied credentials it left. All
+other commands refuse with exit 3 meanwhile. `$DEMO_DATA_DIR/custody-rotation/` holds the staged
+credentials during the operation; never edit it.
+
+**After a host reboot during a rotation.** The node's containers may all be stopped. A rerun
+and `recover` recreate only the router, the gateway and retention, then wait until every
+service is healthy, so they fail with `demo health wait failed` while the others are stopped.
+List the project's containers:
+
+```sh
+podman ps -a --filter label=com.docker.compose.project=<project> --format '{{.Names}} {{.Status}}'
+```
+
+Start every one **except** the router, the gateway and retention with `podman start <name>...`:
+notify, federation, relay and signaling, plus TURN and the username directory if the node runs
+them. Then run the same `rotate-custody` command again. With Docker, use `docker` in place of
+`podman`.
+
+**Refused by the router.** Only when the router's own log shows that it refuses the new
+record, the tool puts the previous record and seed back, verifies the node, and exits 1
+with `DEMO_CUSTODY_ROTATION_REFUSED`. If the router then refuses the previous record, it
+has already stored the new one, and the tool goes forward to N+1 again.
+
+**The router does not start.** A router that stops for any other reason may already have
+stored N+1, so nothing is undone and the rotation stays pending. Read the router log, repair
+the cause, then rerun the same command or `recover`; both end on N+1.
+
+| Pending with | Cause |
+|---|---|
+| `DEMO_CUSTODY_ROUTER_NOT_READY` | the router did not start within `DEMO_HEALTH_TIMEOUT_SECONDS` and did not refuse the record |
+| `DEMO_CUSTODY_ROTATION_STUCK` | it refused both records, so it probably cannot write its store (full disk) |
+| `DEMO_CUSTODY_ROUTER_NOT_REPLACED` | the engine could not remove the old router container; remove it first |
+
+**There is no way back after acceptance.** The router stores the accepted record in
+`router-redb` at startup and refuses any older epoch; clients pin the newest record they
+have seen in the same way. Therefore:
+
+- **Use only this deploy tree or a newer one on the node after its first rotation.**
+  `rollback` of a tree without `rotate-custody` reinstalls record N; the router refuses it
+  and no device can connect.
+- Epoch N cannot be restored, not by `rollback`, not from a file backup. Never restore an
+  older `router-redb` volume for this purpose: clients that saw N+1 would refuse the node.
+- The only older part that stays valid is the old proxy seed, under the N+1 record and
+  until its own `sign_until`. The tool does not reinstall it.
+- A wrong or exposed N+1 credential is replaced by going forward: `custody-renew` from
+  the installed record, then `rotate-custody` to N+2.
+
+Do not bypass the tool by editing `runtime.env`, copying a prepared record over the
+installed one, deleting state, or resetting the node identity.
 
 ### Daily new-principal quotas and operator inspection
 
