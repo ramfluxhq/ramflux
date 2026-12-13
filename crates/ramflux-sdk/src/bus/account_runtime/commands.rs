@@ -847,13 +847,17 @@ impl AccountRuntime {
             groups.request_read();
         }
         self.start_courier();
-        // A read has no new outbox work. Waking every courier here turns status
-        // polling into maintenance queued ahead of the call's next writer step.
+        // A read or idempotent replay has no new outbox work. Waking every courier here turns
+        // status polling into maintenance queued ahead of the call's next writer step.
         let read_only =
             super::super::method_table::classify(&command.request.method).is_some_and(|method| {
                 method.class == super::super::method_table::MethodClass::LocalRead
             });
-        if !read_only {
+        let replayed = self.state.accounts.get_mut(&self.id).is_some_and(|account| {
+            std::mem::take(&mut account.last_command_replay)
+                == super::super::state::CommandReplay::Replayed
+        });
+        if !read_only && !replayed {
             if let Some(courier) = &self.courier {
                 courier.signal();
             }

@@ -16,6 +16,78 @@ use super::{
     scope_of_row, scopes, store_event, store_fork,
 };
 
+use std::collections::BTreeMap;
+
+const MIN_SCOPE_SWEEP_SECONDS: u64 = 15;
+const MAX_SCOPE_SWEEP_SECONDS: u64 = 60;
+const SCOPE_SWEEP_SECONDS_PER_SCOPE: u64 = 3;
+const DEVICE_ADD_BASE_BACKOFF_SECONDS: u64 = 5;
+const DEVICE_ADD_MAX_BACKOFF_SECONDS: u64 = 60;
+const DEVICE_ADD_BACKOFF_CAP: usize = 256;
+
+/// In-memory pacing and rate-limit backoff for periodic MLS scope ticks and device-Add retries.
+#[derive(Default)]
+pub(crate) struct TickThrottle {
+    status_not_before: u64,
+    last_scope_sweep: u64,
+    device_add_backoff: BTreeMap<(String, Vec<u8>), (u32, u64)>,
+}
+
+impl TickThrottle {
+    fn status_allowed(&self, now: u64) -> bool {
+        now >= self.status_not_before
+    }
+
+    fn note_status_rate_limited(&mut self, now: u64, retry_after: u64) {
+        let wait = retry_after.clamp(1, 300);
+        self.status_not_before = self.status_not_before.max(now.saturating_add(wait));
+    }
+
+    fn scope_sweep_due(&self, now: u64, scope_count: usize) -> bool {
+        if self.last_scope_sweep == 0 || now < self.last_scope_sweep {
+            return true;
+        }
+        let interval = (scope_count as u64)
+            .saturating_mul(SCOPE_SWEEP_SECONDS_PER_SCOPE)
+            .clamp(MIN_SCOPE_SWEEP_SECONDS, MAX_SCOPE_SWEEP_SECONDS);
+        now.saturating_sub(self.last_scope_sweep) >= interval
+    }
+
+    fn note_scope_sweep(&mut self, now: u64) {
+        self.last_scope_sweep = now;
+    }
+
+    fn device_add_due(&self, key: &str, conversation_id: &[u8], now: u64) -> bool {
+        self.device_add_backoff
+            .get(&(key.to_owned(), conversation_id.to_vec()))
+            .is_none_or(|&(_, not_before)| now >= not_before)
+    }
+
+    fn note_device_add_deferred(&mut self, key: &str, conversation_id: &[u8], now: u64) {
+        let entry_key = (key.to_owned(), conversation_id.to_vec());
+        if !self.device_add_backoff.contains_key(&entry_key)
+            && self.device_add_backoff.len() >= DEVICE_ADD_BACKOFF_CAP
+        {
+            self.device_add_backoff.clear();
+        }
+        let entry = self.device_add_backoff.entry(entry_key).or_insert((0, 0));
+        let shift = entry.0.min(4);
+        let wait = DEVICE_ADD_BASE_BACKOFF_SECONDS
+            .saturating_mul(1u64 << shift)
+            .min(DEVICE_ADD_MAX_BACKOFF_SECONDS);
+        entry.0 = entry.0.saturating_add(1);
+        entry.1 = now.saturating_add(wait);
+    }
+
+    fn clear_device_add(&mut self, key: &str, conversation_id: &[u8]) {
+        self.device_add_backoff.remove(&(key.to_owned(), conversation_id.to_vec()));
+    }
+
+    fn clear_device_add_key(&mut self, key: &str) {
+        self.device_add_backoff.retain(|(entry_key, _), _| entry_key != key);
+    }
+}
+
 pub(super) async fn tick_scopes(
     account: &mut LocalBusAccountState,
     engine: &mut impl crate::gateway::access::GatewaySessionAccess,
@@ -29,19 +101,41 @@ pub(super) async fn tick_scopes(
     };
     let rows = scopes(&account.client)?;
     let mut skipped = false;
-    for row in &rows {
-        let Some(scope) = scope_of_row(&account.client, row) else { continue };
-        let quiet = quiet::is_quiet(&account.client, row)?;
-        // One scope's refusal (rate limit, orderer error, fork) never stops the others.
-        let step = ScopeTick { scope: &scope, quiet, daily, now, context };
-        if let Err(error) = tick_scope(account, engine, &step).await {
-            skipped = true;
-            if order::is_not_yet_available(&error) {
-                tracing::debug!("MLS scope tick skipped one scope: orderer not yet available");
-            } else {
-                tracing::warn!(%error, quiet, "MLS scope tick skipped one scope");
+    if account.mls_tick.status_allowed(now) {
+        let any_lost = rows.iter().any(|row| {
+            scope_of_row(&account.client, row)
+                .is_some_and(|scope| local_scope_lost(&account.client, &scope).unwrap_or(false))
+        });
+        let sweep_due = daily
+            || context.custody_head_changed
+            || any_lost
+            || account.mls_tick.scope_sweep_due(now, rows.len());
+        if sweep_due {
+            account.mls_tick.note_scope_sweep(now);
+            for row in &rows {
+                let Some(scope) = scope_of_row(&account.client, row) else { continue };
+                let quiet = quiet::is_quiet(&account.client, row)?;
+                // One scope's refusal (orderer error, fork) never stops the others,
+                // except an anchor-wide status rate limit which stops the remaining scopes.
+                let step = ScopeTick { scope: &scope, quiet, daily, now, context };
+                if let Err(error) = tick_scope(account, engine, &step).await {
+                    skipped = true;
+                    if let Some(secs) = order::status_retry_after(&error) {
+                        account.mls_tick.note_status_rate_limited(now, secs);
+                        tracing::warn!(%error, retry_after = secs, quiet, "MLS scope tick backed off after status rate limit");
+                        break;
+                    } else if order::is_not_yet_available(&error) {
+                        tracing::debug!(
+                            "MLS scope tick skipped one scope: orderer not yet available"
+                        );
+                    } else {
+                        tracing::warn!(%error, quiet, "MLS scope tick skipped one scope");
+                    }
+                }
             }
         }
+    } else {
+        skipped = true;
     }
     drain_device_adds(account, engine).await?;
     clear_custody(&account.client)?;
@@ -218,15 +312,27 @@ async fn drain_device_adds(
                 complete = false;
                 continue;
             }
+            if !account.mls_tick.device_add_due(&key, &scope.conversation_id, now) {
+                complete = false;
+                continue;
+            }
             match add_device_to_scope(&account.client, engine, &scope, &add, now).await {
-                Ok(done) => complete &= done,
+                Ok(true) => {
+                    account.mls_tick.clear_device_add(&key, &scope.conversation_id);
+                }
+                Ok(false) => {
+                    account.mls_tick.note_device_add_deferred(&key, &scope.conversation_id, now);
+                    complete = false;
+                }
                 Err(error) => {
                     tracing::warn!(%error, kind = ?scope.kind, "MLS device Add deferred");
+                    account.mls_tick.note_device_add_deferred(&key, &scope.conversation_id, now);
                     complete = false;
                 }
             }
         }
         if complete {
+            account.mls_tick.clear_device_add_key(&key);
             account.client.account_db()?.remove_actor_state(&key)?;
         }
     }

@@ -11,18 +11,23 @@ const READY_CAPACITY: usize = 64;
 pub(super) struct Queue {
     sender: mpsc::Sender<AccountCommand>,
     receiver: mpsc::Receiver<AccountCommand>,
+    service_gate: std::sync::Arc<super::writer_slice::CommandServiceGate>,
 }
 
 impl Default for Queue {
     fn default() -> Self {
         let (sender, receiver) = mpsc::channel(READY_CAPACITY);
-        Self { sender, receiver }
+        Self { sender, receiver, service_gate: std::sync::Arc::default() }
     }
 }
 
 impl Queue {
     pub(super) fn sender(&self) -> mpsc::Sender<AccountCommand> {
         self.sender.clone()
+    }
+
+    pub(super) fn service_gate(&self) -> std::sync::Arc<super::writer_slice::CommandServiceGate> {
+        std::sync::Arc::clone(&self.service_gate)
     }
 
     pub(super) fn take(&mut self) -> Option<AccountCommand> {
