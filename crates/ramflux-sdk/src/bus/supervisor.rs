@@ -995,6 +995,23 @@ impl Supervisor {
         })))
     }
 
+    pub(super) async fn activate_created(
+        &self,
+        id: &str,
+        home_node_id: Option<String>,
+    ) -> Result<crate::LocalBusCreatedAccount, SdkError> {
+        // Account creation already sealed the DB under the Argon2id code wrap and wrote the
+        // device wrap in `seal_new_account_data`; opening through the device wrap avoids running
+        // the 256 MiB KDF a second time and drops the passphrase right after persistence.
+        self.activate_with_secret(
+            id,
+            super::native_account::NativeUnlockSecret::Device,
+            home_node_id,
+            super::session_event::SessionReason::Created,
+        )
+        .await
+    }
+
     pub(super) async fn activate_native(
         &self,
         id: &str,
@@ -1017,17 +1034,28 @@ impl Supervisor {
         home_node_id: Option<String>,
         reason: super::session_event::SessionReason,
     ) -> Result<crate::LocalBusCreatedAccount, SdkError> {
+        self.activate_with_secret(
+            id,
+            super::native_account::NativeUnlockSecret::Code(passphrase),
+            home_node_id,
+            reason,
+        )
+        .await
+    }
+
+    async fn activate_with_secret(
+        &self,
+        id: &str,
+        secret: super::native_account::NativeUnlockSecret,
+        home_node_id: Option<String>,
+        reason: super::session_event::SessionReason,
+    ) -> Result<crate::LocalBusCreatedAccount, SdkError> {
         // Stage E0 (decision r20): an agent whose rebind is pending or committed is never
         // activated or unlocked; the rebind publication owns its connection.
         self.refuse_unusable_agent(id)?;
         self.start_event_router();
         let (actor, started) = self.actor_for_unlock(id)?;
-        let result = actor
-            .unlock_native(
-                super::native_account::NativeUnlockSecret::Code(passphrase),
-                home_node_id,
-            )
-            .await;
+        let result = actor.unlock_native(secret, home_node_id).await;
         let result = self.discard_on_failure(id, &actor, started, result).await?;
         self.set_active(id).await?;
         self.set_unlocked(id, true).await?;
