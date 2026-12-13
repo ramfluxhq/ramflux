@@ -4,7 +4,7 @@
 //! A receipt's owned network phase can hang or fail while real receive and sibling copy advance.
 
 use super::fixture::{Case, Fixture, GatewayHold};
-use super::receive_ack::{Started, command, controls, start};
+use super::receive_ack::{Started, command, controls, start_connecting};
 use crate::bus::delivery_receipts::test_hooks::{Hook, Registration, register};
 use crate::prelude::*;
 use serde_json::{Value, json};
@@ -89,7 +89,7 @@ async fn rig(timing: &StageTiming) -> Case<Rig> {
     let reader = fixture.source.client.account_db()?.open_reader()?;
     let gateway = Arc::clone(&fixture.gateway);
     timing.enter("actor-start");
-    let started = Box::pin(start(fixture)).await?;
+    let started = Box::pin(start_connecting(fixture)).await?;
     Ok(Rig {
         started,
         reader,
@@ -210,23 +210,20 @@ async fn case(erase: bool, timing: &StageTiming) -> Case {
         )
     })?;
     let (key, before) = receipt(&rig.reader, &rig.wire)?.ok_or("prepared receipt")?;
-    // Finish the initial range's control preparation before timing new work. Its final ACK
-    // stays held so the receive run cannot finish before the new range is injected.
-    let initial_control = Arc::new(GatewayHold::default());
-    rig.gateway.lock().map_err(|_| "gateway")?.ack_hold = Some(Arc::clone(&initial_control));
-    rig.receive_hold.release.notify_one();
-    timing.enter("initial-control-ack-enter");
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !initial_control.seen.load(std::sync::atomic::Ordering::SeqCst) {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .map_err(|_| "initial-range ACK did not enter hold")?;
+    // Receive and send share one MLS group here, so a seal can land between an entry's preview and
+    // its apply. The activated ledger reopens such an entry at once; the inactive path waits for a
+    // maintenance tick, which this case holds for its whole run.
+    assert_eq!(
+        rig.reader.receive_activation()?,
+        ramflux_storage::ReceiveActivation::Activated,
+        "the case must run on the receive path a connected client uses; {}",
+        timing.context()
+    );
+    // The held ACK batch keeps the receive run open until the new range is injected.
     assert_eq!(
         rig.gateway.lock().map_err(|_| "gateway")?.acked.len(),
-        1,
-        "initial-range ACK count changed; {}",
+        0,
+        "initial-range ACK left its hold; {}",
         timing.context()
     );
     // The new inbox range and outbound command arrive only after the receipt is held.
@@ -234,7 +231,7 @@ async fn case(erase: bool, timing: &StageTiming) -> Case {
     if let Some(handle) = rig.started.actor.connection_for_test() {
         handle.redrive_receive();
     }
-    initial_control.release.notify_one();
+    rig.receive_hold.release.notify_one();
     timing.enter("controls");
     controls(&rig.started.actor).await?;
     let baseline = rig.gateway.lock().map_err(|_| "gateway")?.sent.len();

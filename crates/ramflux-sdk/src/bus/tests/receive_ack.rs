@@ -114,6 +114,17 @@ pub(super) async fn controls(actor: &AccountActor) -> Case {
 }
 
 pub(super) async fn start(fixture: Fixture) -> Case<Started> {
+    start_from(fixture, true).await
+}
+
+/// Starts the actor without a seeded session, so it connects by itself as an installed client
+/// does. That connection activates the receive ledger; a seeded session skips the step and leaves
+/// the account on the inactive receive path.
+pub(super) async fn start_connecting(fixture: Fixture) -> Case<Started> {
+    start_from(fixture, false).await
+}
+
+async fn start_from(fixture: Fixture, seeded: bool) -> Case<Started> {
     let Fixture { root, mut source, .. } = fixture;
     let conversation = super::fixture::direct_conversation(&source.client)?;
     let mut engine = source.engine.take().ok_or("fixture engine")?;
@@ -123,7 +134,7 @@ pub(super) async fn start(fixture: Fixture) -> Case<Started> {
     let relay_options = source.client.node_relay_options.clone();
     drop(source);
     let resume = ResumeConfig { config, commitment, relay_options };
-    let (actor, router) = launch(&root, &resume, Some(engine)).await?;
+    let (actor, router) = launch(&root, &resume, seeded.then_some(engine)).await?;
     Ok(Started { actor, router, root, conversation })
 }
 #[derive(Clone)]
@@ -158,9 +169,8 @@ async fn launch(
             initial: Some(Box::new(move |_| {
                 let mut account = super::fixture::open_source(&loaded_root, &config)?;
                 account.principal_commitment = commitment;
-                account.gateway_config = config;
+                super::lifecycle_fence::bind_config(&mut account, &config)?;
                 account.client.node_relay_options = relay_options;
-                account.target_delivery_id = account.gateway_config.target_delivery_id.clone();
                 account.engine = None;
                 crate::bus::dispatch::object::hydrate_local_object_state(&mut account)?;
                 if let Some(engine) = engine {
