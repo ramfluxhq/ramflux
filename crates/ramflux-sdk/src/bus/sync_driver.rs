@@ -274,9 +274,7 @@ pub(crate) async fn receive(
         empty = engine.resume_after(cursor, 1).await?.is_empty();
     }
     let pending = super::contact_backpressure::Backpressure::load(&account.client, now)?;
-    let opened = result.is_ok()
-        && pending.is_drained()
-        && account.client.durable_inbox_opened(&account.target_delivery_id)?;
+    let opened = result.is_ok() && pending.is_drained();
     account.client.finish_inbox_drain(generation, empty, opened);
     result
 }
