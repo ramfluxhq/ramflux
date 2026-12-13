@@ -2,9 +2,17 @@
 // Copyright (c) 2026 Sylvode LLC
 
 //! Real bridge cards become `surface.send` intents. Stream and final mirrors do not.
+
+mod blocks;
+#[cfg(test)]
+mod tests;
+
 use super::wire;
 use crate::Intent;
-use ramflux_protocol::{AppendText, CATALOG_ID, DeleteSurface, SurfaceAction, SurfaceSnapshot};
+use ramflux_protocol::{
+    AppendText, DeleteSurface, DisplayLocale, SurfaceAction, SurfaceDrafts, SurfaceSnapshot,
+    SurfaceState,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -138,37 +146,32 @@ pub(super) fn prx_surface_id(snapshot: &SurfaceSnapshot, fallback: &str) -> Stri
 
 fn snapshot(raw_id: &str, safe: &str, params: &Value) -> Option<SurfaceSnapshot> {
     let fallback = fallback_text(params)?;
-    let mut children = vec![json!("reply")];
-    let mut components = vec![
-        json!({"id":"root","component":"Column","children":[]}),
-        json!({"id":"reply","component":"Text","text":{"@path":"/reply"}}),
-    ];
-    if let Some(actions) = params.get("actions").and_then(Value::as_array) {
-        for (index, action) in actions.iter().take(MAX_ACTIONS).enumerate() {
-            let Some(name) = action.get("id").and_then(Value::as_str) else { continue };
-            if ramflux_protocol::validate_identifier(name).is_err() {
-                continue;
-            }
-            let button = format!("choice{index}");
-            let label = format!("label{index}");
-            children.push(json!(button));
-            components.push(json!({"id":button,"component":"Button","child":label,"action":{"event":{"name":name,"context":{"decision":name}}}}));
-            components.push(json!({"id":label,"component":"Text","text":name}));
-        }
+    let raw_blocks = params.get("blocks").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+    let raw_actions =
+        params.get("actions").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+    let candidate = if raw_blocks.is_empty() {
+        blocks::build_compact_snapshot(raw_id, safe, fallback.clone(), raw_actions)
+    } else {
+        blocks::build_rich_snapshot(raw_id, safe, fallback.clone(), raw_blocks, raw_actions)
+    };
+    if is_valid_snapshot(&candidate) {
+        return Some(candidate);
     }
-    let root = components.first_mut()?.as_object_mut()?;
-    root.insert("children".into(), json!(children));
-    let data_model = json!({"reply": &fallback, "prx_surface_id": raw_id});
-    Some(SurfaceSnapshot {
-        surface_id: safe.to_owned(),
-        catalog_id: CATALOG_ID.into(),
-        fallback_text: fallback,
-        metadata: None,
-        components,
-        data_model,
-        final_: Vec::new(),
-        closed: false,
-    })
+    // Degrade gracefully when rich blocks exceed protocol state/model byte budgets.
+    let compact = blocks::build_compact_snapshot(raw_id, safe, fallback.clone(), raw_actions);
+    if is_valid_snapshot(&compact) {
+        return Some(compact);
+    }
+    let minimal_fallback = blocks::sanitize_text(&fallback, 1024);
+    let minimal_text =
+        if minimal_fallback.trim().is_empty() { "Card".to_owned() } else { minimal_fallback };
+    let minimal = blocks::build_compact_snapshot(raw_id, safe, minimal_text, &[]);
+    is_valid_snapshot(&minimal).then_some(minimal)
+}
+
+fn is_valid_snapshot(snapshot: &SurfaceSnapshot) -> bool {
+    SurfaceState::from_authorized_snapshot("c", 1, snapshot.clone()).is_ok()
+        && snapshot.resolve_for_locale(&SurfaceDrafts::new(), DisplayLocale::parse("en")).is_ok()
 }
 
 fn fallback_text(params: &Value) -> Option<String> {
@@ -192,10 +195,7 @@ fn block_text(params: &Value) -> Option<String> {
     if blocks.len() > MAX_BLOCKS {
         return None;
     }
-    let text = blocks
-        .iter()
-        .find_map(|block| block.pointer("/data/text").and_then(Value::as_str).map(str::to_owned))?;
-    ramflux_protocol::text_safety::free_text_is_safe(&text).then_some(text)
+    blocks::extract_block_fallback(blocks)
 }
 
 fn over_limit(params: &Value) -> bool {
