@@ -1184,7 +1184,7 @@ pin or trust channel is introduced.
 Prepare renewal **before the deployed proxy's printed signing deadline**. Every
 renewal requires the signed record **currently installed on the node**, not a
 record from a previous preparation. On the server, use the demo wrapper's managed
-copy:
+copy. Use the `rf` binary that created the node's first record, or a newer one:
 
 ```sh
 rf --socket "$DEMO_DATA_DIR/custody.sock" node custody-renew \
@@ -1303,6 +1303,20 @@ rerun. A run killed before it published its marker changed nothing; `recover` th
 removes the copied credentials it left. All
 other commands refuse with exit 3 meanwhile. `$DEMO_DATA_DIR/custody-rotation/` holds the staged
 credentials during the operation; never edit it.
+
+**After a host reboot during a rotation.** The node's containers may all be stopped. A rerun
+and `recover` recreate only the router, the gateway and retention, then wait until every
+service is healthy, so they fail with `demo health wait failed` while the others are stopped.
+List the project's containers:
+
+```sh
+podman ps -a --filter label=com.docker.compose.project=<project> --format '{{.Names}} {{.Status}}'
+```
+
+Start every one **except** the router, the gateway and retention with `podman start <name>...`:
+notify, federation, relay and signaling, plus TURN and the username directory if the node runs
+them. Then run the same `rotate-custody` command again. With Docker, use `docker` in place of
+`podman`.
 
 **Refused by the router.** Only when the router's own log shows that it refuses the new
 record, the tool puts the previous record and seed back, verifies the node, and exits 1
