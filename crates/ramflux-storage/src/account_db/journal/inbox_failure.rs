@@ -245,7 +245,9 @@ impl AccountDb {
              FROM (SELECT envelope_key AS key \
              FROM runtime_inbox_retry UNION ALL SELECT envelope_id FROM runtime_unrouted) \
              LEFT JOIN runtime_inbox_policy p ON p.envelope_key=key";
-        const STAGED: &str = "SELECT NULL FROM gateway_receive_work w \
+        const STAGED: &str = "SELECT NULL FROM gateway_receive_epoch e \
+             CROSS JOIN gateway_receive_work w \
+             USING(target_delivery_id,incarnation_id) \
              CROSS JOIN gateway_receive_receipt r \
              USING(target_delivery_id,incarnation_id,inbox_seq) \
              WHERE r.disposition='staged' LIMIT 1";
