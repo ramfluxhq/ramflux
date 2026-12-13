@@ -111,6 +111,11 @@ impl CenterClient {
                 )?)
             }
             directory::AuthorityResponse::Refused { failure } => {
+                tracing::warn!(
+                    code = failure.code.as_str(),
+                    center_url = %self.pin.url,
+                    "username centre revalidation refused"
+                );
                 Err(directory::CheckpointError::Directory(failure.code).into())
             }
             _ => Err(error("username revalidation response mismatch")),
@@ -141,8 +146,20 @@ impl directory::UsernameCenterClient for CenterClient {
                         ramflux_protocol::username_directory::DirectoryCode::DirectoryUnavailable,
                     )
                 })?;
-                if mutation && let directory::AuthorityResponse::Refused { failure } = &result {
-                    tracing::info!(code = failure.code.as_str(), "username mutation refused");
+                if let directory::AuthorityResponse::Refused { failure } = &result {
+                    if mutation {
+                        tracing::info!(
+                            code = failure.code.as_str(),
+                            center_url = %owner.pin.url,
+                            "username mutation refused"
+                        );
+                    } else {
+                        tracing::warn!(
+                            code = failure.code.as_str(),
+                            center_url = %owner.pin.url,
+                            "username centre query refused"
+                        );
+                    }
                 }
                 Ok(result)
             })

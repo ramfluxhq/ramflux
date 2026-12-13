@@ -672,20 +672,31 @@ impl MeshQuicServer {
     ) -> Result<MeshQuicAcceptedBiStream, TransportError> {
         let remote_address = connection.remote_address();
         let stream_accept_started = std::time::Instant::now();
-        let (send, recv) = connection
-            .connection
-            .accept_bi()
-            .await
-            .map_err(|error| {
-                tracing::error!(%remote_address, %error, "mesh QUIC bidirectional stream accept failed");
-                TransportError::Quic(format!(
-                    "mesh QUIC bidirectional stream accept failed from {remote_address}: {error}"
-                ))
-            })?;
+        let (send, recv) = connection.connection.accept_bi().await.map_err(|error| {
+            log_mesh_bi_accept_failure(remote_address, &error);
+            TransportError::Quic(format!(
+                "mesh QUIC bidirectional stream accept failed from {remote_address}: {error}"
+            ))
+        })?;
         record_mesh_server_quic_stream_accepted(stream_accept_started.elapsed());
         Ok(MeshQuicAcceptedBiStream { send, recv, remote_address })
     }
+}
 
+fn log_mesh_bi_accept_failure(remote_address: SocketAddr, error: &quinn::ConnectionError) {
+    if matches!(
+        error,
+        quinn::ConnectionError::TimedOut
+            | quinn::ConnectionError::ApplicationClosed(_)
+            | quinn::ConnectionError::LocallyClosed
+    ) {
+        tracing::debug!(%remote_address, %error, "mesh QUIC bidirectional stream accept ended");
+    } else {
+        tracing::error!(%remote_address, %error, "mesh QUIC bidirectional stream accept failed");
+    }
+}
+
+impl MeshQuicServer {
     /// # Errors
     /// Returns an error when request framing or decoding fails.
     pub async fn read_wire_request_from_bi(
@@ -807,16 +818,12 @@ impl MeshQuicServer {
     ) -> Result<MeshQuicAcceptedRequest, TransportError> {
         let remote_address = connection.remote_address();
         let stream_accept_started = std::time::Instant::now();
-        let (send, mut recv) = connection
-            .connection
-            .accept_bi()
-            .await
-            .map_err(|error| {
-                tracing::error!(%remote_address, %error, "mesh QUIC bidirectional stream accept failed");
-                TransportError::Quic(format!(
-                    "mesh QUIC bidirectional stream accept failed from {remote_address}: {error}"
-                ))
-            })?;
+        let (send, mut recv) = connection.connection.accept_bi().await.map_err(|error| {
+            log_mesh_bi_accept_failure(remote_address, &error);
+            TransportError::Quic(format!(
+                "mesh QUIC bidirectional stream accept failed from {remote_address}: {error}"
+            ))
+        })?;
         record_mesh_server_quic_stream_accepted(stream_accept_started.elapsed());
         let request_read_started = std::time::Instant::now();
         let frame = read_quic_raw_frame(&mut recv).await?;
