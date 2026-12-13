@@ -190,7 +190,13 @@ async fn case(erase: bool, timing: &StageTiming) -> Case {
     timing.enter("receipt-network-enter");
     tokio::time::timeout(Duration::from_secs(10), async {
         while !rig.hook.has_entered() {
-            tokio::time::sleep(Duration::from_millis(2)).await;
+            let notified = rig.hook.entered.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if rig.hook.has_entered() {
+                break;
+            }
+            notified.await;
         }
     })
     .await
@@ -198,7 +204,13 @@ async fn case(erase: bool, timing: &StageTiming) -> Case {
     timing.enter("inbox-ack-enter");
     tokio::time::timeout(Duration::from_secs(10), async {
         while !rig.receive_hold.seen.load(std::sync::atomic::Ordering::SeqCst) {
-            tokio::time::sleep(Duration::from_millis(2)).await;
+            let notified = rig.receive_hold.entered.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if rig.receive_hold.seen.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            notified.await;
         }
     })
     .await
@@ -269,7 +281,13 @@ async fn finish_case(
     rig.hook.release.notify_one();
     tokio::time::timeout(Duration::from_secs(5), async {
         while !rig.hook.has_applied() {
-            tokio::time::sleep(Duration::from_millis(2)).await;
+            let notified = rig.hook.applied_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if rig.hook.has_applied() {
+                break;
+            }
+            notified.await;
         }
     })
     .await?;

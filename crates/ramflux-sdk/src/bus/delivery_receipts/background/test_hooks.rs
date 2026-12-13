@@ -18,6 +18,7 @@ use tokio::sync::Notify;
 pub(crate) struct Hook {
     pub entered: Notify,
     pub release: Notify,
+    pub applied_notify: Notify,
     used: AtomicBool,
     applied: AtomicBool,
 }
@@ -65,6 +66,7 @@ pub(super) async fn network(id: Option<&str>) -> Option<Result<SendMaterial, Sdk
 pub(super) fn applied(id: Option<&str>) {
     if let Some(hook) = lookup(id) {
         hook.applied.store(true, Ordering::Release);
+        hook.applied_notify.notify_waiters();
     }
 }
 impl Hook {
