@@ -920,8 +920,9 @@ jobs:
           NEXTEST=$(command -v cargo-nextest)
           sudo --preserve-env=PATH,TMPDIR,TMP,TEMP,RF_TEST_TMPDIR "$NEXTEST" nextest list --archive-file rest.tar.zst --workspace-remap . --extract-to . --extract-overwrite > /dev/null
           sudo --preserve-env=PATH,TMPDIR,TMP,TEMP,RF_TEST_TMPDIR "$NEXTEST" nextest list --archive-file sdk.tar.zst --workspace-remap . --extract-to . --extract-overwrite > /dev/null
-          mapfile -t sdk < <(find target/debug/deps -maxdepth 1 -type f -name 'ramflux_sdk-*' -executable)
-          mapfile -t platform < <(find target/debug/deps -maxdepth 1 -type f -name 'linux_vault_platform-*' -executable)
+          # Cargo 1.100 places test binaries under target/debug/build/<package>/<hash>/out.
+          mapfile -t sdk < <(find target/debug/build -mindepth 4 -maxdepth 4 -type f -path '*/out/ramflux_sdk-*' -executable)
+          mapfile -t platform < <(find target/debug/build -mindepth 4 -maxdepth 4 -type f -path '*/out/linux_vault_platform-*' -executable)
           test "${#sdk[@]}" -eq 1
           test "${#platform[@]}" -eq 1
           sudo --preserve-env=PATH,TMPDIR,TMP,TEMP,RF_TEST_TMPDIR python3 -B scripts/ci/run-libtest.py --junit target/nextest/ci/junit-vault-secret-service.xml -- bash scripts/linux-vault-secret-service-ci.sh "${sdk[0]}" "${platform[0]}" target/debug/rf
