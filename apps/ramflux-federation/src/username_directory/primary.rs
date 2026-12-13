@@ -2,7 +2,9 @@
 // Copyright (c) 2026 Sylvode LLC
 
 //! Private primary process: reconciles/fsyncs, then acknowledges exact heads to the witness.
-use super::{Result, directory, error, flag, ipc, primary_peer::Peer, refuse, wire};
+use super::{
+    Result, directory, error, flag, ipc, primary_peer::Peer, refuse, status::Status, wire,
+};
 use std::time::Duration;
 
 pub fn run(config: &directory::DirectoryConfig) -> Result<()> {
@@ -16,6 +18,7 @@ pub fn run(config: &directory::DirectoryConfig) -> Result<()> {
         0o700,
         true,
     )?;
+    let status = Status::start(config);
     let (peer, welcome) = Peer::connect(witness)?;
     let wire::Response::Welcome { writer, head, recovery } = welcome else {
         return refuse("witness welcome");
@@ -76,9 +79,13 @@ pub fn run(config: &directory::DirectoryConfig) -> Result<()> {
             projection.apply_records(&group.records, group.batch.as_ref())?;
             continue;
         }
+        let position = (head.generation, head.lsn);
         let wire::Response::Ready = peer.request(wire::Request::Applied { head })? else {
             return refuse("witness applied response");
         };
+        if let Some(status) = &status {
+            status.center_ready(position, &projection);
+        }
         if !ramflux_node_core::service_shutdown_sleep(Duration::from_millis(100)) {
             return Ok(());
         }

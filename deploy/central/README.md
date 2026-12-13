@@ -40,7 +40,7 @@ Container, after init (owned by the role UID, mode 0600 inside `<role>/etc`):
   The witness refuses to start without the file.
 
 ## (d) Init command
-`username-start.sh prepare` (root, no network, one shot). It prepares the three volumes, sets
+`username-start.sh prepare` (root, no network, one shot). It prepares the volumes, sets
 first-start markers and copies the role secrets into `<role>/etc`. Then `witness` and `center`
 start. A marker (`<role>/.initialize`) passes `--username-initialize` (witness) or
 `--username-rebuild` (centre) only while the role's store (`WITNESS_DB` / `PRIMARY_DB`) does not
@@ -54,6 +54,26 @@ The centre's rebuild also needs the witness to be in recovery (started with the 
 Witness and centre run in separate containers, so each sees the other's SO_PEERCRED pid as 0
 (different PID namespaces). Only the peer UID is checked; it is mapped identically because both
 containers run in the same rootless user namespace.
+
+## Status files (optional)
+With `RAMFLUX_USERNAME_STATUS_FILE` set, each role writes one small JSON file every 15 s. Schema and
+field meanings: `docs/username_directory.md` "Status file". `publish-username-pin.py --status-files`
+sets the variable in both env files; without it nothing is written.
+
+| Role | Volume | File in the volume |
+|---|---|---|
+| centre | `nn-central-username-center-status` | `username-status.v1.json` |
+| witness | `nn-central-username-witness-status` | `username-status.v1.json` |
+
+- The reader mounts each volume as a DIRECTORY and read only, for example
+  `Volume=nn-central-username-center-status.volume:/run/username-status/center:ro`. The file is
+  replaced by rename, which a single-file mount does not follow.
+- `prepare` gives the directory mode 0755 and the role's UID; the file is mode 0644. The status
+  directory must hold no database, socket, CA file or node list: the service refuses to start then.
+- An existing installation adds the two volumes to the init, centre and witness units, runs init
+  once and restarts both roles. `prepare` skips a status volume that is not mounted.
+- Treat a file whose `observed_at` is older than 60 s as unknown, whatever `healthy` says: a
+  stopped role leaves its last file behind.
 
 ## Provisioning and the pin
     python3 deploy/central/publish-username-pin.py --dir ~/rf-username \

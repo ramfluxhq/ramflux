@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Status file of the witness role. The admin service mounts this volume read only.
+[Volume]
+VolumeName=nn-central-username-witness-status

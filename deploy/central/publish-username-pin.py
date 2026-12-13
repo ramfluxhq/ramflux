@@ -3,7 +3,7 @@
 """Provision the username centre secrets once and emit its pin (K7).
 
   publish-username-pin.py --dir DIR --centre-id HOST --public-url https://HOST:PORT
-                          [--ca-cert CA.pem --ca-key CA.key] [--generation N]
+                          [--ca-cert CA.pem --ca-key CA.key] [--generation N] [--status-files]
 
 Creates on first run (refused if they exist; rotation is deliberate):
   DIR/witness/{node.key,ca.pem,service.pem,service.key,federation.toml}
@@ -112,6 +112,8 @@ def main() -> None:
     ap.add_argument("--ca-cert", type=Path)
     ap.add_argument("--ca-key", type=Path)
     ap.add_argument("--generation", type=int, default=1)
+    ap.add_argument("--status-files", action="store_true",
+                    help="set RAMFLUX_USERNAME_STATUS_FILE for both roles (needs the status volumes)")
     a = ap.parse_args()
     if not a.public_url.startswith("https://") or not a.public_url.rsplit(":", 1)[-1].isdigit():
         sys.exit("publish-username-pin: --public-url must be https://HOST:PORT")
@@ -147,6 +149,9 @@ def main() -> None:
     center = dict(common, RAMFLUX_USERNAME_ROLE="center",
                   RAMFLUX_USERNAME_CENTER_CA_FILE=f"{ROOT}/center/etc/ca.pem",
                   RAMFLUX_USERNAME_PRIMARY_DB=f"{ROOT}/center/primary.redb")
+    if a.status_files:
+        for role, values in (("witness", witness), ("center", center)):
+            values["RAMFLUX_USERNAME_STATUS_FILE"] = f"{ROOT}/{role}-status/username-status.v1.json"
     for name, values in (("witness.env", witness), ("center.env", center)):
         (a.dir / name).write_text("".join(f"{k}={v}\n" for k, v in values.items()))
     # A home takes only the pin (CENTER_UID is a centre-host key the home role refuses). Its CA file
