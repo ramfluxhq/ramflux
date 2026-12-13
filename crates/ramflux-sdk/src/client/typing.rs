@@ -414,11 +414,32 @@ impl RamfluxClient {
         self.inbox_drain.set(gate);
     }
 
-    pub(crate) fn durable_inbox_opened(&self, target: &str) -> Result<bool, SdkError> {
-        let db = self.account_db()?;
-        Ok(db.due_inbox_retry_rows(i64::MAX)?.is_empty()
-            && db.unrouted_count()? == 0
-            && db.receive_status_counters(target)?.held_entries == 0)
+    /// Refuses transient content from `root` while a durable entry that concerns it waits.
+    ///
+    /// A transient item must not overtake a durable one that could change its sender's authority
+    /// (revocation, block, contact removal) or that needs the same MLS ratchet, which forgets a
+    /// skipped message after a few later ones. Transient content exists only in direct
+    /// conversations, so such an entry comes from the sender's own root or from this account. An
+    /// entry of this account, or one without a trusted source, can concern anyone and refuses
+    /// every sender. Only the authenticated source of a related sender narrows the refusal, so a
+    /// forged root cannot. The store is read at each open, in the transaction that opens the item, because
+    /// live delivery can stage or park an entry between two receive passes.
+    ///
+    /// # Errors
+    /// Returns the refusal, or a storage error; neither opens anything.
+    pub(crate) fn require_sender_settled(&self, root: &str) -> Result<(), SdkError> {
+        let own = self.own_account_anchor()?;
+        let waits = self.account_db()?.any_waiting_entry(|source| {
+            let from = source
+                .and_then(|source| ramflux_protocol::parse_qualified_device_id(source).ok()?);
+            from.is_none_or(|(from, _)| from == own || from == root)
+        })?;
+        if waits {
+            return Err(SdkError::InboundRejected(
+                "a durable entry that concerns this sender still waits".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn inbox_allows_ephemeral(&self) -> bool {

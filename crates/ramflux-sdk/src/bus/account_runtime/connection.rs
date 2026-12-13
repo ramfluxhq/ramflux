@@ -9,7 +9,31 @@ use crate::bus::state::LocalBusAccountState;
 #[cfg(test)]
 use crate::bus::{actor::AccountCommand, mutation_intent::MutationIntent};
 use crate::prelude::SdkError;
+use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
+
+/// Longest wait on a stop for the session exchange that is already on the wire.
+const STOP_EXCHANGE_WAIT: Duration = Duration::from_millis(400);
+/// How often that wait looks at the session.
+const STOP_EXCHANGE_POLL: Duration = Duration::from_millis(2);
+
+thread_local! {
+    /// Time this actor spent in that wait. The Welcome flush that follows gets that much less.
+    static STOP_WAIT: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+}
+
+pub(super) fn take_stop_wait() -> Duration {
+    STOP_WAIT.with(|spent| spent.replace(Duration::ZERO))
+}
+
+/// Waits up to [`STOP_EXCHANGE_WAIT`] for any in-flight exchange on `session` to finish and
+/// deducts that time from the stop Welcome-flush budget.
+pub(super) async fn wait_exchange_on_stop(
+    session: &crate::bus::connection_manager::ConnectionHandle,
+) {
+    let spent = wait_exchange_end(session).await;
+    STOP_WAIT.with(|wait| wait.set(wait.get().saturating_add(spent)));
+}
 
 enum WorkRace {
     Stop,
@@ -102,13 +126,31 @@ impl AccountRuntime {
         let ready = self.ready_commands.sender();
         let mut shutdown = self.shutdown.clone();
         let mut preempt = self.preempt.clone();
+        let command_service = self.ready_commands.service_gate();
+        let mut preempt_deferred = false;
+        let session =
+            self.state.accounts.get(&self.id).and_then(|account| account.connection.clone());
         let outcome = {
             let work_fut = Box::pin(self.finish_connection_work(work));
             tokio::pin!(work_fut);
             loop {
+                if preempt_deferred && !command_service.is_active() {
+                    break WorkRace::Preempt;
+                }
                 tokio::select! {
                     biased;
-                    _ = shutdown.changed() => break WorkRace::Stop,
+                    _ = shutdown.changed() => {
+                        // The work is held, not driven. Dropping it now would cancel the exchange
+                        // it has on the wire, and that retires the session the Welcome flush
+                        // needs. Driving it would let it start another exchange, contact or
+                        // command after the stop, which the bound could then cut the same way.
+                        // The session host answers without this future; an answer left unread is
+                        // recovered by the flush, or by the next start.
+                        if let Some(session) = &session {
+                            wait_exchange_on_stop(session).await;
+                        }
+                        break WorkRace::Stop;
+                    },
                     command = super::ready_commands::receive(&ready, &mut mailbox) => match command {
                         Some((permit, command)) => {
                             *checkpoints = 0;
@@ -116,7 +158,17 @@ impl AccountRuntime {
                         },
                         None => break WorkRace::Stop,
                     },
-                    _ = preempt.changed() => break WorkRace::Preempt,
+                    () = command_service.notified(), if preempt_deferred => {
+                        if !command_service.is_active() {
+                            break WorkRace::Preempt;
+                        }
+                    }
+                    _ = preempt.changed(), if !preempt_deferred => {
+                        if !command_service.is_active() {
+                            break WorkRace::Preempt;
+                        }
+                        preempt_deferred = true;
+                    }
                     result = &mut work_fut => break WorkRace::Done(result),
                 }
             }
@@ -948,6 +1000,19 @@ impl AccountRuntime {
         self.start_courier();
         Ok(())
     }
+}
+
+/// Waits until `session` has no exchange in flight or is no longer live, at most
+/// [`STOP_EXCHANGE_WAIT`]. Returns the time spent.
+async fn wait_exchange_end(session: &crate::bus::connection_manager::ConnectionHandle) -> Duration {
+    let started = Instant::now();
+    while session.in_flight_calls() > 0
+        && session.snapshot().state == crate::bus::connection_manager::NetworkingState::Live
+        && started.elapsed() < STOP_EXCHANGE_WAIT
+    {
+        tokio::time::sleep(STOP_EXCHANGE_POLL).await;
+    }
+    started.elapsed()
 }
 
 fn ledger_is_active(

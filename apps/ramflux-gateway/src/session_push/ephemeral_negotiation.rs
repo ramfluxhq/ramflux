@@ -634,7 +634,7 @@ async fn identity_403_latches_refused_boot_without_retry_loop() -> TestResult {
         req = fixture.requests.recv() => {
             anyhow::bail!(
                 "identity 403 retried re-assertion: {}",
-                req.map(|row| row.path).unwrap_or_default()
+                req.map_or_default(|row| row.path)
             );
         }
         join = &mut task => {

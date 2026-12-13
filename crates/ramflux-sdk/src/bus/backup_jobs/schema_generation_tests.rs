@@ -59,8 +59,7 @@ fn schema_generation_refuses_mismatched_database_and_archive() -> TestResult {
             account_id: "acct".into(),
             created_at: 1,
             totals: generation
-                .map(|value| BTreeMap::from([(ARCHIVE_GENERATION_KEY.into(), value)]))
-                .unwrap_or_default(),
+                .map_or_default(|value| BTreeMap::from([(ARCHIVE_GENERATION_KEY.into(), value)])),
         };
         assert_eq!(
             super::workers::require_archive_generation(&context).is_ok(),

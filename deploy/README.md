@@ -919,16 +919,16 @@ and proxy seed. When its bytes change, the wrapper prints
 `custody record changed; restarting ramflux-router` and restarts only that service
 before health and public probes. Unchanged record bytes do not trigger this restart.
 If the restart or probes fail, the pending marker remains for explicit recovery.
-Proxy-seed rotation still requires a separately supported transaction; ordinary
-`up` and `upgrade` keep refusing a changed seed.
+A changed proxy seed is applied only by [`rotate-custody`](#apply-a-renewed-custody-credential);
+ordinary `up` and `upgrade` keep refusing it.
 
 Rollback restores record and configuration files, but does not restore the
 router custody state in `router-redb`. A previously applied record epoch or pin
-cannot be undone by restoring older files. A rollback across record versions may
-therefore fail router validation; it retains the pending marker, and `recover`
-restores the last-good snapshot and reruns health and public probes before
-clearing it. Recovery preserves the router's monotonic custody checks and never
-resets its volume or bypasses record validation.
+cannot be undone by restoring older files. When the installed record is newer than
+the one in the rollback snapshot (same node id and pin), `rollback` therefore keeps
+the installed record and proxy seed, says so, and commits a new snapshot of the
+result. Every other file comes from the snapshot. `recover` returns to the last
+committed state and never resets the router volume or bypasses record validation.
 
 When transferring prebuilt images, use one image per archive, especially with Podman.
 On the source host, set the selected engine and exact version, then save each image:
@@ -1010,8 +1010,10 @@ marker or edit a snapshot to force progress. If the named snapshot is missing or
 partial, recovery refuses with the manual path: restore the complete demo data
 directory from the operator backup, verify `owner.json`, and only then remove
 `transaction.pending`. The adjacent `.lock` is always released on ordinary failures.
-After SIGKILL, first verify that no demo operation remains and remove only that stale
-adjacent lock.
+After SIGKILL or a host crash the next command reclaims that lock itself, but only when the
+recorded process is gone and no other process names the data directory in its arguments.
+Otherwise it refuses and lists the processes; a lock without an `owner` file is never
+reclaimed. In those cases verify that no demo operation remains, then remove only that lock.
 
 A failed first `up` has no previous version to restore. Its exit-3 diagnostic instead
 says ``initial setup failed: run `demo-node.sh recover` to undo it``. Keep the original
@@ -1043,17 +1045,35 @@ group `RAMFLUX_SECRET_GID`). The router refuses to start when the key is missing
 the node identity key; there is no service-seed fallback and the key never enters env or logs.
 Pairing HTTP is accepted only as TLS asserted by the public reverse proxy, so the opt-in also
 requires an `https://` `DEMO_PUBLIC_ORIGIN` and `DEMO_FEDERATION_STATIC_IP`: one private IPv4 address
-inside the compose network (for example `10.89.1.110`). Rootless port publishing makes every connection
-to the federation HTTP port arrive from the federation container's own address, and an unpinned address
-changes on every recreate, so the generator pins the federation to that address (a compose
-`ipv4_address`, plus the /24 subnet of the project network whose dynamic `ip_range` is its upper half
-`.128/25`, so the address must be host `.2` to `.127` and no dynamically allocated container can take it; an
-occupant explicitly pinned to it by other means is not detected) and sets it as the federation's only trusted
-proxy (`RAMFLUX_FEDERATION_TRUSTED_PROXIES` is derived and refused whenever it is set, pairing on or off). The origin goes to the
-federation and the router. An existing `<project>_default` network keeps the IPAM it was created with, so `up` refuses it
+inside the compose network (for example `10.89.1.110`). The generator pins the federation to that
+address (a compose `ipv4_address`, plus the /24 subnet of the project network whose dynamic `ip_range` is its
+upper half `.128/25`, so the address must be host `.2` to `.127` and no dynamically allocated container can
+take it; an occupant explicitly pinned to it by other means is not detected). The federation trusts exactly one
+proxy address, the one from which connections to the published HTTP port arrive
+(`RAMFLUX_FEDERATION_TRUSTED_PROXIES` is derived and refused whenever it is set, pairing on or off):
+
+| Engine and port publishing | Trusted address |
+|---|---|
+| Docker, rootful | the one gateway that the engine reports for `<project>_default`; `.128`, the start of the dynamic range, while there is no network yet |
+| Podman, rootful | `.1`, the gateway Podman gives the network |
+| rootless, or a virtual machine | the pinned address of the federation itself |
+
+`up`, `upgrade`, `rollback` and `recover` all derive it again, so an address edited by hand or saved by an
+older tool does not survive them (`rotate-custody` does not touch the federation). On Docker the tool refuses a network that reports no gateway, more than one,
+or one outside the node's /24 (`DEMO_PAIRING_PROXY_GATEWAY`; nothing is changed). After Compose has run it compares the
+gateway again. If it is not the trusted address, `ramflux-federation` is stopped and the command fails with
+`DEMO_PAIRING_PROXY_UNVERIFIED`; run `recover`, which reads the address from the network that exists now.
+
+**Docker node with a hand-edited `demo-override.json`.** Earlier versions of this tool trusted `.1` on Docker, and
+pairing answered `400 tls required` until the gateway address was added by hand. Keep the network and the edit, switch to
+this deploy tree, and run `up` once with the unchanged operator env. If nothing else differs it recreates only
+`ramflux-federation`; it replaces the edited list with the one gateway address. Do not add a `gateway` to the generated network: Compose
+would then recreate the existing network under the running node.
+
+The origin goes to the federation and the router. An existing `<project>_default` network keeps the IPAM it was created with, so `up` refuses it
 (`DEMO_NETWORK_IPAM_MISMATCH`, before any managed state is written) unless its subnet and dynamic range
 are exactly the generated /24 and `.128/25`; it is never modified or adopted. Stop the node, remove that
-network (`podman network rm <project>_default`) and run `up` again to recreate it. A wrong address fails closed with `400 tls required`.
+network (`podman network rm <project>_default`, or the same with `docker`) and run `up` again to recreate it. A wrong address fails closed with `400 tls required`.
 Because rootless port publishing makes every connection to the published federation HTTP port arrive
 from that same peer address, a configured `DEMO_PUBLIC_ORIGIN` (a reverse proxy on this host in front
 of the node) always publishes the federation HTTP port on `127.0.0.1` only; the generator refuses a
@@ -1101,7 +1121,10 @@ create the demo state and discovery identity with the normal `up` procedure abov
 without custody it prints the warning above and leaves accounts pending. Then
 provision custody and run `up` again with the same operator settings.
 `rf node custody-init` and `rf node custody-renew` are local operator
-commands: they do not connect to a daemon or a remote node.
+commands: they do not connect to a daemon or a remote node. On Linux `rf` still refuses
+with `socket_path_required` when it has neither `--socket` nor an absolute
+`XDG_RUNTIME_DIR`, as in a root shell. Both examples below therefore name a socket
+path; these two commands never open or create it.
 
 Custody records use the **existing pinned discovery identity**, not a separate
 custody root. Its signing seed is already online because federation signs live
@@ -1122,7 +1145,7 @@ set -a
 . "$DEMO_DATA_DIR/identity.env"
 set +a
 DEMO_NODE_ID=${DEMO_NODE_ID:-demo.invalid}
-rf node custody-init \
+rf --socket "$DEMO_DATA_DIR/custody.sock" node custody-init \
   --node-id "$DEMO_NODE_ID" \
   --node-signing-seed "$DEMO_DATA_DIR/certs/node-identity/node-signing.key" \
   --expected-public-key "$DEMO_EXPECTED_NODE_PUBLIC_KEY" \
@@ -1179,10 +1202,10 @@ pin or trust channel is introduced.
 Prepare renewal **before the deployed proxy's printed signing deadline**. Every
 renewal requires the signed record **currently installed on the node**, not a
 record from a previous preparation. On the server, use the demo wrapper's managed
-copy:
+copy. Use the `rf` binary that created the node's first record, or a newer one:
 
 ```sh
-rf node custody-renew \
+rf --socket "$DEMO_DATA_DIR/custody.sock" node custody-renew \
   --node-id "$DEMO_NODE_ID" \
   --node-signing-seed "$DEMO_DATA_DIR/certs/node-identity/node-signing.key" \
   --expected-public-key "$DEMO_EXPECTED_NODE_PUBLIC_KEY" \
@@ -1246,15 +1269,176 @@ seed with a same-version `up`; it restarts the router as described above. This
 tool's `custody-renew` also generates a new proxy seed, so that record-only path
 does not apply its output.
 
-**Applying a changed proxy seed through the demo wrapper is pending the dedicated
-DEMO-UPGRADE-FU-02 coordinated rotation operation.** Preparing renewal does not
-deploy it or extend the deployed credential's deadline. Keep deployed `custody.active.env` unchanged
-until that operation is available; ordinary `up`/`upgrade` deliberately refuse
-proxy-seed replacement. Do not bypass this by editing `runtime.env`, copying a
-prepared record over the installed record to simulate deployment, deleting state,
-or resetting the node identity. Arrange supported rotation before the deployed
-credential expires. Router custody epochs and key pins persist in the data
-volume; restoring an older record file does not roll those pins back.
+### Apply a renewed custody credential
+
+`custody-renew` only prepares; `rotate-custody` installs. Until then the deployed
+deadline does not move. Run it before `sign_until` of the installed proxy key: after
+that time the gateway cannot sign for any device, and no device can connect.
+
+Preconditions: the node is healthy (`status` exits 0), no operation is pending, the
+operator env still carries the applied settings, overlays and `DEMO_VERSION` (and the same
+`--voice-udp-port`, if you pass it on the command line), OpenSSL 3 is
+installed, and the fragment was prepared from the record installed on this node. The
+fragment must be a regular file with mode 0600, and the record must not be writable by others;
+both must be owned by the user running the tool. Keep the record in its `records/` directory: the
+retained predecessor beside it proves the link to the installed record.
+
+```sh
+deploy/scripts/demo-node.sh rotate-custody /absolute/path/demo.env \
+  --fragment "$DEMO_DATA_DIR/custody-provisioning/custody-epoch-<N+1>.env"
+```
+
+The fragment path must be absolute. The operation never prints a seed and does not
+change the images. It checks everything first and refuses with the node untouched:
+
+| Refusal | Meaning |
+|---|---|
+| `DEMO_CUSTODY_FRAGMENT_INVALID` | path, owner, mode or content of the fragment |
+| `DEMO_CUSTODY_RECORD_INVALID` | malformed record, bad node signature, or a record from the future |
+| `DEMO_CUSTODY_PIN_MISMATCH` | the record belongs to another node id or node key |
+| `DEMO_CUSTODY_NOT_SUCCESSOR` | not epoch N+1 of the installed record, predecessor missing, or overlap shortened |
+| `DEMO_CUSTODY_SEED_MISMATCH`, `DEMO_CUSTODY_KEY_EXPIRED` | the seed is not the record's active key (a retiring key would not move the deadline), or that key cannot sign now |
+| `DEMO_CUSTODY_DEADLINE_NOT_LATER` | the prepared key does not sign longer than the installed one; often an old or test fragment |
+| `DEMO_CUSTODY_SPACE` | less than 512 MiB free on the router volume or the data directory, or the router is not running |
+| `demo overlay selection changed` | an overlay applied on the node is missing from the env or command line, or the reverse |
+| `DEMO_CUSTODY_NOT_INSTALLED` | the node runs without custody; use `up` |
+| exit 3, or `demo operation already running` | another operation is pending or running |
+
+It prints both epochs and both signing deadlines, installs the record, then the seed, and recreates the router and the gateway
+(`podman-compose` also recreates retention). The new record still authorizes the old
+proxy key until that key's own `sign_until`, so either seed matches the new record at
+every moment. The reverse, a new seed with the old record, never exists. Clients keep
+their accounts, pairings and sessions and reconnect by themselves.
+
+Afterwards replace `custody.active.env` (or whatever supplies the three identity
+inputs) with the same fragment. Until then `up` and `upgrade` refuse with
+`DEMO_CUSTODY_INPUT_CHANGED`.
+
+**Interrupted.** Run the same command again. It resumes from `transaction.pending` and
+ends on epoch N+1. `recover` (or `rollback`) also ends a pending rotation: it
+cancels one that has installed nothing yet and brings any other to the same end as a
+rerun. A run killed before it published its marker changed nothing; `recover` then only
+removes the copied credentials it left. A run killed while Compose replaced the containers can leave a router or
+gateway container that was created and never started, on Docker named `<12 hex digits>_<project>-ramflux-router-1`. The
+next run removes such a container of this project first; it never removes one that has run. All
+other commands refuse with exit 3 meanwhile. `$DEMO_DATA_DIR/custody-rotation/` holds the staged
+credentials during the operation; never edit it.
+
+**After a host reboot during a rotation.** The node's containers may all be stopped. A rerun
+and `recover` recreate only the router, the gateway and retention, then wait until every
+service is healthy, so they fail with `demo health wait failed` while the others are stopped.
+List the project's containers:
+
+```sh
+podman ps -a --filter label=com.docker.compose.project=<project> --format '{{.Names}} {{.Status}}'
+```
+
+Start every one **except** the router, the gateway and retention with `podman start <name>...`:
+notify, federation, relay and signaling, plus TURN and the username directory if the node runs
+them. Then run the same `rotate-custody` command again.
+
+With Docker, use `docker` in place of `podman`; container names have hyphens
+(`<project>-ramflux-router-1`). Docker starts the containers again by itself after a reboot, so
+`docker start` is needed only for those that were stopped by hand.
+
+**Refused by the router.** Only when the router's own log shows that it refuses the new
+record, the tool puts the previous record and seed back, verifies the node, and exits 1
+with `DEMO_CUSTODY_ROTATION_REFUSED`. If the router then refuses the previous record, it
+has already stored the new one, and the tool goes forward to N+1 again.
+
+**The router does not start.** A router that stops for any other reason may already have
+stored N+1, so nothing is undone and the rotation stays pending. Read the router log, repair
+the cause, then rerun the same command or `recover`; both end on N+1.
+
+| Pending with | Cause |
+|---|---|
+| `DEMO_CUSTODY_ROUTER_NOT_READY` | the router did not start within `DEMO_HEALTH_TIMEOUT_SECONDS` and did not refuse the record |
+| `DEMO_CUSTODY_ROTATION_STUCK` | it refused both records, so it probably cannot write its store (full disk) |
+| `DEMO_CUSTODY_ROUTER_NOT_REPLACED` | the engine could not remove the old router container; remove it first |
+
+**There is no way back after acceptance.** The router stores the accepted record in
+`router-redb` at startup and refuses any older epoch; clients pin the newest record they
+have seen in the same way. Therefore:
+
+- **Use only this deploy tree or a newer one on the node after its first rotation.**
+  `rollback` of a tree without `rotate-custody` reinstalls record N; the router refuses it
+  and no device can connect.
+- Epoch N cannot be restored, not by `rollback`, not from a file backup. Never restore an
+  older `router-redb` volume for this purpose: clients that saw N+1 would refuse the node.
+- The only older part that stays valid is the old proxy seed, under the N+1 record and
+  until its own `sign_until`. The tool does not reinstall it.
+- A wrong or exposed N+1 credential is replaced by going forward: `custody-renew` from
+  the installed record, then `rotate-custody` to N+2.
+
+Do not bypass the tool by editing `runtime.env`, copying a prepared record over the
+installed one, deleting state, or resetting the node identity.
+
+### Automatic start after host reboot (Podman)
+
+Node containers use `restart: unless-stopped`. Docker restarts `unless-stopped`
+containers automatically when the Docker daemon starts. On Podman (before Podman
+5.8.0), the distribution `podman-restart.service` starts only containers with
+`restart-policy=always`, so a Podman node's `unless-stopped` containers stay
+stopped after a host reboot even when `podman-restart.service` is enabled.
+
+Install a dedicated, project-scoped systemd unit instead of modifying
+`podman-restart.service` or converting the Compose stack to Quadlet:
+
+- A dedicated unit never touches containers belonging to other projects or
+  services on a shared host (unlike `podman-restart.service`, which acts on every
+  `always` container globally).
+- It requires no container recreation, no restart-policy change, and keeps
+  `demo-node.sh` (`up`, `upgrade`, `rotate-custody`, `rollback`, `recover`)
+  unchanged.
+- `ConditionPathExists=!<DEMO_DATA_DIR>/transaction.pending` prevents automatic
+  startup if the host rebooted mid-transaction (for example during
+  `rotate-custody`), leaving the node ready for the recovery steps in
+  [After a host reboot during a rotation](#apply-a-renewed-custody-credential).
+
+Replace `<project>` with the Compose project name (for example from
+`podman ps --format '{{.Names}}'`, or `com.docker.compose.project` label) and
+`<DEMO_DATA_DIR>` with the absolute node data directory path.
+
+**Rootful Podman** (`/etc/systemd/system/ramflux-node-<project>.service`):
+
+```ini
+[Unit]
+Description=Ramflux node (<project>)
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=!<DEMO_DATA_DIR>/transaction.pending
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/podman start --all --filter restart-policy=unless-stopped --filter label=com.docker.compose.project=<project>
+ExecStop=/usr/bin/podman stop --all --filter restart-policy=unless-stopped --filter label=com.docker.compose.project=<project>
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Enable for future reboots without disrupting a running node:
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable ramflux-node-<project>.service
+```
+
+**Rootless Podman** (`~/.config/systemd/user/ramflux-node-<project>.service`):
+use the same unit file with `WantedBy=default.target` in `[Install]`, enable
+lingering so user units start at boot, and enable the user unit:
+
+```sh
+sudo loginctl enable-linger "$USER"
+systemctl --user daemon-reload
+systemctl --user enable ramflux-node-<project>.service
+```
+
+When `demo-node.sh down` has removed the project's containers, `ExecStart`
+matches zero containers and exits `0`. Do not start `podman-restart.service`
+without a project filter on a shared host if unrelated containers must remain
+untouched.
 
 ### Daily new-principal quotas and operator inspection
 

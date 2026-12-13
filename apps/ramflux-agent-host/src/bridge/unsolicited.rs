@@ -65,10 +65,11 @@ async fn admit_inner(journal: &Journal, params: &Value, reason: &mut &'static st
     *reason = "identity";
     participant::identity(&mut bus, &mut identity, &state.account).await?;
     *reason = "other";
-    if participant::conversation(&mut bus, &identity, conversation).await?.is_none() {
+    let Some(row) = participant::conversation(&mut bus, &identity, conversation).await? else {
         *reason = "conversation_absent";
         return Err(Error::Unauthorized);
-    }
+    };
+    let kind = if row["group_id"].is_string() { "group" } else { "dm" };
     let message = format!("prx-{}", wire::digest(&json!([state.account, conversation, turn]))?);
     let files = attach::admit_unsolicited(&mut bus, identity, conversation, turn, &message).await?;
     let mut inserted = false;
@@ -80,10 +81,10 @@ async fn admit_inner(journal: &Journal, params: &Value, reason: &mut &'static st
             id: turn.into(), ordinal: state.next_input, conversation: conversation.into(),
             message: message.clone(),
             group_post: None,
-            request: json!({"conversation_id":conversation,"turn_id":turn,"message_id":message,"_host_unsolicited":true}),
+            request: json!({"conversation_id":conversation,"turn_id":turn,"message_id":message,"chat":{"kind":kind},"_host_unsolicited":true}),
             accepted: true,
             forwarded: true, text: String::new(), outputs: VecDeque::new(), next_output: 0,
-            phase: TurnPhase::Running, saw_final: false,
+            phase: TurnPhase::Running, saw_final: false, mentions: Vec::new(),
         });
         inserted = true;
         Ok(())

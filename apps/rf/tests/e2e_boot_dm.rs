@@ -499,11 +499,8 @@ fn bob_object_facts(
         ))
         .map(|found| {
             found.map(|identity| {
-                let anchor = identity
-                    .author
-                    .as_ref()
-                    .map(|author| author.account_anchor.clone())
-                    .unwrap_or_default();
+                let anchor =
+                    identity.author.as_ref().map_or_default(|author| author.account_anchor.clone());
                 let verified = ramflux_protocol::message::identity::verify(&identity).is_ok();
                 format!("anchor={anchor} verified={verified}")
             })

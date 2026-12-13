@@ -274,9 +274,7 @@ pub(crate) async fn receive(
         empty = engine.resume_after(cursor, 1).await?.is_empty();
     }
     let pending = super::contact_backpressure::Backpressure::load(&account.client, now)?;
-    let opened = result.is_ok()
-        && pending.is_drained()
-        && account.client.durable_inbox_opened(&account.target_delivery_id)?;
+    let opened = result.is_ok() && pending.is_drained();
     account.client.finish_inbox_drain(generation, empty, opened);
     result
 }
@@ -899,10 +897,15 @@ fn wake_due_inbox_retries(account: &LocalBusAccountState) -> Result<(), SdkError
         return Ok(());
     }
     redrive_if_state_changed(&account.client)?;
-    let due = account.client.account_db()?.due_inbox_retry_keys(now_unix_timestamp())?;
+    let now = now_unix_timestamp();
+    let due = account.client.account_db()?.due_inbox_retry_keys(now)?;
     // The bounded durable page owns the backoff, lifetime and attempt budget. A parked head
-    // waits for its refresh; no maintenance tick grants it another receive attempt.
-    if due.iter().any(|key| !head_inbound::head_waiting(account, key)) {
+    // waits for its refresh, and an entry held to its wire expiry for its interval; no
+    // maintenance tick grants either another receive attempt.
+    if due.iter().any(|key| {
+        !head_inbound::head_waiting(account, key)
+            && !super::push_receiver::expiry_hold::resting(key, now)
+    }) {
         connection.redrive_receive();
     }
     Ok(())

@@ -178,12 +178,7 @@ async fn serve_cause(
         }
         GatewayCause::Refused(code) | GatewayCause::Admission(code, _) => code,
         GatewayCause::DailyQuota(_) => CustodyRefusal::Capacity,
-        GatewayCause::ShortExpiry => {
-            let valid_until = tokio::time::Instant::now() + Duration::from_millis(1);
-            tokio::time::sleep_until(valid_until).await;
-            debug_assert!(tokio::time::Instant::now() >= valid_until);
-            CustodyRefusal::SessionExpired
-        }
+        GatewayCause::ShortExpiry => CustodyRefusal::SessionExpired,
     };
     ramflux_transport::write_custody_tcp_frame(
         &mut stream,

@@ -335,10 +335,9 @@ impl super::super::ScopedGrantRegistry {
             holders.retain(|holder| holder.strong_count() > 0);
             !holders.is_empty()
         });
-        let live: Vec<Arc<AtomicBool>> = map
-            .get(&key)
-            .map(|holders| holders.iter().filter_map(std::sync::Weak::upgrade).collect())
-            .unwrap_or_default();
+        let live: Vec<Arc<AtomicBool>> = map.get(&key).map_or_default(|holders| {
+            holders.iter().filter_map(std::sync::Weak::upgrade).collect()
+        });
         if exclusive {
             if !live.is_empty() {
                 return Err(AttachmentLedgerError::State.into());

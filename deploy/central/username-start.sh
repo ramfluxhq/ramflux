@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 # Username centre container entrypoint (witness and centre roles only). Role-only copy of the
 # witness and centre arms of deploy/scripts/demo-username-start.sh, plus `prepare`, which
-# provisions the three volumes once (copy of demo-username-init.sh for these roles).
+# provisions the volumes once (copy of demo-username-init.sh for these roles).
 # A marker authorizes store creation only until the store exists. It is consumed on the first start
 # that finds the store already written (the previous start created it), so a start that fails
 # before creating the store (bad config, witness unreachable) keeps the marker and retries.
@@ -30,6 +30,9 @@ case "${1:-}" in
     prepare center 10001 10003 700
     prepare witness 10002 10003 700
     prepare socket 10002 10003 750
+    # Optional status volumes: readable by other users, because the admin service mounts them.
+    if [ -d "$root/center-status" ]; then prepare center-status 10001 10003 755; fi
+    if [ -d "$root/witness-status" ]; then prepare witness-status 10002 10003 755; fi
     # Secrets are copied from the read-only source mount on every prepare run, owned by the role
     # UID and mode 0600 (the source files are owned by the host user, not by the role UIDs).
     stage() {

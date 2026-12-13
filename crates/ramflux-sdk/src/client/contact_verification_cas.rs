@@ -391,8 +391,7 @@ fn link_id_for(client: &RamfluxClient, anchor: &str, commitment: &str) -> Result
         .friend_links()?
         .into_iter()
         .find(|link| link.state == "accepted" && contact_peer(link, anchor) == Some(commitment))
-        .map(|link| link.link_id)
-        .unwrap_or_default())
+        .map_or_default(|link| link.link_id))
 }
 
 fn restricted(client: &RamfluxClient, anchor: &str, commitment: &str) -> Result<bool, SdkError> {
@@ -547,8 +546,7 @@ fn persist_grant(
     })?;
     db.persist_actor_state(&format!("identity/safety_verified_set/{commitment}"), &snapshot.stamp)?;
     interrupt(3)?;
-    let origin =
-        confirmation.origin.as_ref().map(|identity| identity.id.as_slice()).unwrap_or_default();
+    let origin = confirmation.origin.as_ref().map_or_default(|identity| identity.id.as_slice());
     db.append_journal(
         &format!(
             "contact-safety-cas:{}:{}",

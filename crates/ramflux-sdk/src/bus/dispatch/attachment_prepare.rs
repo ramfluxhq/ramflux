@@ -358,19 +358,16 @@ fn retained(
 }
 
 fn entry_keys(media: &[ramflux_protocol::message::MediaRef]) -> Vec<(String, String, u64)> {
-    let mut keys: Vec<_> = media
-        .first()
-        .map(|reference| {
-            reference
-                .key_slots
-                .iter()
-                .filter_map(|slot| slot.recipient.as_ref())
-                .map(|device| {
-                    (device.account_anchor.clone(), device.device_id.clone(), device.device_epoch)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut keys: Vec<_> = media.first().map_or_default(|reference| {
+        reference
+            .key_slots
+            .iter()
+            .filter_map(|slot| slot.recipient.as_ref())
+            .map(|device| {
+                (device.account_anchor.clone(), device.device_id.clone(), device.device_epoch)
+            })
+            .collect()
+    });
     keys.sort();
     keys
 }

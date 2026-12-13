@@ -18,8 +18,7 @@ pub(super) fn keep(client: &RamfluxClient, account: &str, session: u64) -> Resul
         store::with_session(account, session, |held| Ok(held.surface_ref().to_owned()))?;
     match admit(client, &surface_ref)? {
         Admission::Ready { stored, state } => {
-            let fallback =
-                state.content().map(|content| content.fallback_text.clone()).unwrap_or_default();
+            let fallback = state.content().map_or_default(|content| content.fallback_text.clone());
             store::with_session(account, session, |held| {
                 held.set_fallback(&fallback);
                 Ok(())

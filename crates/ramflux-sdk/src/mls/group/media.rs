@@ -140,10 +140,7 @@ pub(super) fn caption(
     group: &[u8; 32],
     post: &[u8; 16],
 ) -> Result<String, SdkError> {
-    Ok(load(store, group, post)?
-        .and_then(|row| row.bundle)
-        .map(|bundle| bundle.caption)
-        .unwrap_or_default())
+    Ok(load(store, group, post)?.and_then(|row| row.bundle).map_or_default(|bundle| bundle.caption))
 }
 
 pub(super) fn pending(store: &Store, group: &[u8; 32]) -> Result<Vec<PendingMedia>, SdkError> {

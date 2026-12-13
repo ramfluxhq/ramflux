@@ -286,8 +286,7 @@ async fn fan_submitted_name(state: &mut LocalBusDaemonState, id: &str) {
         .client
         .born_v3_account
         .as_ref()
-        .map(|native| native.record().body.profile.display_name.clone())
-        .unwrap_or_default();
+        .map_or_default(|native| native.record().body.profile.display_name.clone());
     let mut runtime_slot = None;
     let Ok(runtime) = account.client.mls_runtime(&mut runtime_slot) else {
         return;

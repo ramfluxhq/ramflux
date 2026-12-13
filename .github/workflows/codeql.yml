@@ -30,6 +30,7 @@ jobs:
         uses: github/codeql-action/init@a16f4a497336b68eeff8ef72868ea4bab1c672bb
         with:
           languages: rust
+          config-file: ./.github/codeql/codeql-config.yml
 
       - name: Build
         run: cargo build --workspace

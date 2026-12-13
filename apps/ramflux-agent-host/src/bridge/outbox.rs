@@ -26,6 +26,9 @@ pub(super) struct ReplyOutput {
     pub failure: Option<EngineFailure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub card: Option<StagedCard>,
+    /// Requested anchors, filtered against the current roster only when the reply is sent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<String>,
 }
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -52,10 +55,16 @@ pub(super) struct Turn {
     pub next_output: usize,
     pub phase: TurnPhase,
     pub saw_final: bool,
+    /// Joined like `text`: nonfinal segments contribute to the next final message.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<String>,
 }
 impl Turn {
-    pub(super) fn context_input(&self) -> bool {
+    pub(super) fn group(&self) -> bool {
         self.request.pointer("/chat/kind").and_then(Value::as_str) == Some("group")
+    }
+    pub(super) fn context_input(&self) -> bool {
+        self.group()
             && self.request.pointer("/chat/mentioned").and_then(Value::as_bool) == Some(false)
     }
     pub(super) fn unsolicited(&self) -> bool {
@@ -71,11 +80,13 @@ impl Turn {
             text: String::new(),
             failure: Some(reason),
             card: None,
+            mentions: Vec::new(),
         });
         self.outputs.make_contiguous().sort_by_key(|output| output.index);
     }
     pub(super) fn reject_attachment(&mut self, reason: Option<EngineFailure>) -> Result<()> {
         self.text.clear();
+        self.mentions.clear();
         if let Some(reason) = reason {
             self.output(String::new(), Some(reason))?;
         }
@@ -88,7 +99,18 @@ impl Turn {
     fn output(&mut self, text: String, failure: Option<EngineFailure>) -> Result<()> {
         let index = self.next_output;
         self.next_output = index.checked_add(1).ok_or(Error::Limit)?;
-        self.outputs.push_back(ReplyOutput { index, text, failure, card: None });
+        self.outputs.push_back(ReplyOutput {
+            index,
+            text,
+            failure,
+            card: None,
+            mentions: Vec::new(),
+        });
+        Ok(())
+    }
+    fn output_reply(&mut self, text: String, mentions: Vec<String>) -> Result<()> {
+        self.output(text, None)?;
+        self.outputs.back_mut().ok_or(Error::State)?.mentions = mentions;
         Ok(())
     }
     fn output_card(&mut self, card: StagedCard) -> Result<()> {
@@ -99,6 +121,7 @@ impl Turn {
             text: String::new(),
             failure: None,
             card: Some(card),
+            mentions: Vec::new(),
         });
         Ok(())
     }
@@ -115,6 +138,7 @@ impl Turn {
             .unwrap_or(reason);
         self.outputs.retain(|output| output.index < boundary);
         self.text.clear();
+        self.mentions.clear();
         self.output(String::new(), Some(reason))
     }
     pub(super) fn finish(&mut self, code: &str) -> Result<()> {
@@ -268,8 +292,10 @@ impl State {
                         .as_deref()
                         .is_none_or(|post| post.is_empty() || post.len() > 1024))
                 || turn.ordinal > state.next_input
+                || turn.mentions.len() > super::mentions::MAX_MENTIONS
                 || turn.outputs.iter().any(|reply| {
                     reply.text.len() > crate::config::MAX_TEXT_BYTES
+                        || reply.mentions.len() > super::mentions::MAX_MENTIONS
                         || reply.index >= turn.next_output
                 })
             {
@@ -451,7 +477,7 @@ impl State {
         }
         Ok(())
     }
-    fn duplicate(&self, params: &Value) -> Result<bool> {
+    pub(super) fn duplicate(&self, params: &Value) -> Result<bool> {
         let key = wire::field(params, "idempotency_key")?;
         if self.files.values().any(|files| files.reply_hash(key).is_some()) {
             return Err(Error::EngineRejected);
@@ -483,6 +509,7 @@ impl State {
         self.scope(params)?;
         let key = Self::key(&reply.conversation_id, &reply.turn_id);
         let turn = self.turns.get_mut(&key).ok_or(Error::Unauthorized)?;
+        let mentions = super::mentions::joined(turn, reply.mentions.as_ref())?;
         if turn.is_terminal()
             || turn.conversation != reply.conversation_id
             || reply.idempotency_key.len() > 256
@@ -500,12 +527,14 @@ impl State {
             return Err(Error::Limit);
         }
         turn.text.push_str(&text);
+        turn.mentions = mentions;
         turn.phase = TurnPhase::Running;
         if reply.final_ {
             turn.saw_final = true;
             let text = std::mem::take(&mut turn.text);
+            let mentions = std::mem::take(&mut turn.mentions);
             if !text.is_empty() {
-                turn.output(text, None)?;
+                turn.output_reply(text, mentions)?;
             }
         }
         self.remember(params)
@@ -684,6 +713,7 @@ struct TextSegment {
     final_: bool,
     reply_to: Option<String>,
     idempotency_key: String,
+    mentions: Option<Value>,
 }
 
 pub(super) struct Journal {
@@ -841,6 +871,15 @@ impl Journal {
             .find(|turn| turn.conversation == conversation && turn.message == message)
             .and_then(|turn| turn.outputs.front())
             .map_or(0, |reply| reply.index))
+    }
+    pub(super) fn reply_mentions(&self, conversation: &str, message: &str) -> Result<Vec<String>> {
+        Ok(self
+            .snapshot()?
+            .turns
+            .values()
+            .find(|turn| turn.conversation == conversation && turn.message == message)
+            .and_then(|turn| turn.outputs.front())
+            .map_or_else(Vec::new, |reply| reply.mentions.clone()))
     }
     pub(super) fn enqueue_lifecycle(
         &self,

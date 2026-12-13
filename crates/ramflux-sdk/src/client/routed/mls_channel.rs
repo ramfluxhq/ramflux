@@ -372,6 +372,7 @@ impl RamfluxClient {
         if !self.inbox_allows_ephemeral() {
             return Err(invalid("durable inbox has not drained"));
         }
+        self.require_sender_settled(remote.root_commitment())?;
         self.open_shared(remote, message)
     }
 

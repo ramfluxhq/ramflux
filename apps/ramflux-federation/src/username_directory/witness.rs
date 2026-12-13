@@ -4,7 +4,7 @@
 //! Single protected authority actor. No positive bytes leave via the private primary daemon.
 use super::{
     Result, directory, error, flag, ipc, quic, refuse, registered_nodes::RegisteredNodes,
-    source::Sources, tcp, tls, warn_drop, wire,
+    source::Sources, status::Status, tcp, tls, warn_drop, wire,
 };
 use std::{
     io::Write,
@@ -68,6 +68,7 @@ pub fn run(
         return refuse("witness signing pin mismatch");
     }
     let authority = directory::DirectoryAuthority::new(witness)?;
+    let status = Status::start(config);
     let (sender, receiver) = mpsc::sync_channel(64);
     let slots = Arc::new(tokio::sync::Semaphore::new(16));
     let sources = Arc::new(Sources::new());
@@ -77,7 +78,11 @@ pub fn run(
         node.node_id.clone(),
         secret.with_bytes(|seed| *seed),
         sender.clone(),
-        quic::Admission { slots: Arc::clone(&slots), sources: Arc::clone(&sources) },
+        quic::Admission {
+            slots: Arc::clone(&slots),
+            sources: Arc::clone(&sources),
+            status: status.clone(),
+        },
     )?;
     let mut state = WitnessState {
         authority,
@@ -102,6 +107,7 @@ pub fn run(
         pins,
         recovery,
         node_rate_per_min: *node_rate_per_min,
+        status,
     };
     while !ramflux_node_core::service_shutdown_token().is_cancelled() {
         state.workers.retain(|worker| !worker.is_finished());
@@ -109,6 +115,11 @@ pub fn run(
         state.poll_primary(&io)?;
         state.accept_public(&io)?;
         state.serve_pending(&io)?;
+        if let Some(status) = &io.status {
+            let head = state.authority.head();
+            let ready = state.peer.as_ref().is_some_and(|peer| peer.ready);
+            status.witness_observed((head.generation, head.lsn), ready);
+        }
         if !ramflux_node_core::service_shutdown_sleep(Duration::from_millis(5)) {
             break;
         }
@@ -145,6 +156,7 @@ struct WitnessIo<'a> {
     pins: &'a directory::WitnessPeer,
     recovery: bool,
     node_rate_per_min: u64,
+    status: Option<Arc<Status>>,
 }
 impl WitnessState {
     fn poll_primary(&mut self, io: &WitnessIo<'_>) -> Result<()> {
@@ -234,6 +246,12 @@ impl WitnessState {
                         )?,
                     );
                 } else {
+                    // Without a connected primary nothing is served; that is no admission limit.
+                    if let Some(status) = &io.status
+                        && self.peer.is_some()
+                    {
+                        status.connection_dropped();
+                    }
                     warn_drop(
                         "witness_public",
                         address.ip(),
@@ -263,6 +281,11 @@ impl WitnessState {
                     &config.center,
                 ) {
                     Ok(call) => {
+                        if let Some(status) = &io.status
+                            && let Some(code) = call.0.refusal
+                        {
+                            status.refused(&call.0.incoming.path, code);
+                        }
                         current.ready = self.authority.head() == call.1;
                         if !current.ready {
                             self.pending.clear();

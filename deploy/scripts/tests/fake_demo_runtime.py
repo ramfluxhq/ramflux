@@ -246,7 +246,10 @@ if args[:2] == ["network", "inspect"] and "--format" not in args:
     if network is None or args[-1] != "demo-test_default":
         sys.exit("no such network")
     if provider == "docker":
-        config = [{"Subnet": ipam["subnet"], "Gateway": ipam["subnet"].split("/")[0][:-1] + "1",
+        # Without a configured gateway Docker takes the first address of the range, else of the subnet.
+        gateway = (ipam["ip_range"].split("/")[0] if ipam.get("ip_range")
+                   else ipam["subnet"].split("/")[0][:-1] + "1") if ipam else None
+        config = [{"Subnet": ipam["subnet"], "Gateway": gateway,
                    **({"IPRange": ipam["ip_range"]} if ipam.get("ip_range") else {})}] if ipam else []
         print(json.dumps([{"Name": "demo-test_default", "IPAM": {"Config": config}}]))
     else:

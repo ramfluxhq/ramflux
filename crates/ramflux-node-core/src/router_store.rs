@@ -1664,7 +1664,7 @@ impl RouterRedbStore {
         let incremental_cursors = self.load_incremental_cursor_states()?;
         let mut incremental_replay_tuples = self.load_incremental_replay_tuples(now)?;
         let issued_watermarks =
-            self.submission_wal.as_ref().map(RouterWalStore::issued_watermarks).unwrap_or_default();
+            self.submission_wal.as_ref().map_or_default(RouterWalStore::issued_watermarks);
         self.merge_wal_submissions(
             now,
             &incremental_cursors,

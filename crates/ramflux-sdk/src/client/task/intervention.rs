@@ -11,7 +11,7 @@ impl TaskHistory {
         step: &str,
         target: &NeedsMe,
     ) -> Result<(String, u64), SdkError> {
-        let mut state = self.checkpoint.as_ref().map(|c| c.state.clone()).unwrap_or_default();
+        let mut state = self.checkpoint.as_ref().map_or_default(|c| c.state.clone());
         let mut opening = self
             .checkpoint
             .as_ref()

@@ -77,5 +77,5 @@ pub(crate) fn inspect(label: &'static str, bytes: &[u8]) {
     inspect_capacity(label, bytes.len(), bytes);
 }
 pub(crate) fn take() -> Vec<Observation> {
-    state().as_mut().map(|state| std::mem::take(&mut state.items)).unwrap_or_default()
+    state().as_mut().map_or_default(|state| std::mem::take(&mut state.items))
 }

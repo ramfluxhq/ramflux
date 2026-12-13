@@ -287,6 +287,7 @@ pub struct QuicGatewayBidiStream {
     send: quinn::SendStream,
     recv: quinn::RecvStream,
     timeout: Duration,
+    pending_reply_timeout: Option<Duration>,
 }
 
 pub type GatewayTcpTlsStream = tokio_rustls::TlsStream<TcpStream>;
@@ -297,6 +298,19 @@ pub struct TcpTlsGatewayBidiStream {
     frame_reader: crate::gateway_frame_reader::GatewayFrameReader,
     stream: GatewayTcpTlsStream,
     timeout: Duration,
+    pending_reply_timeout: Option<Duration>,
+}
+
+/// Scales the per-frame write/reply timeout for large frames on slow uplinks (4 KiB/s floor,
+/// 120 s ceiling). Sub-second test timeouts stay unchanged.
+fn frame_io_timeout(base: Duration, len: usize) -> Duration {
+    const FLOOR_BYTES_PER_SEC: usize = 4_096;
+    const MAX_SCALED_TIMEOUT: Duration = Duration::from_secs(120);
+    if base < Duration::from_secs(1) {
+        return base;
+    }
+    let extra_secs = u64::try_from(len / FLOOR_BYTES_PER_SEC).unwrap_or(u64::MAX);
+    base.saturating_add(Duration::from_secs(extra_secs)).min(base.max(MAX_SCALED_TIMEOUT))
 }
 
 // The provider logs the group of each key exchange; this line names the link it belonged to.
@@ -519,6 +533,7 @@ impl QuicGatewayClient {
             send,
             recv,
             timeout: self.timeout,
+            pending_reply_timeout: None,
         })
     }
 
@@ -703,6 +718,7 @@ impl TcpTlsGatewayClient {
                 frame_reader: crate::gateway_frame_reader::GatewayFrameReader::default(),
                 stream: tokio_rustls::TlsStream::Client(stream),
                 timeout,
+                pending_reply_timeout: None,
             },
         ))
     }
@@ -747,6 +763,7 @@ impl TcpTlsGatewayBidiStream {
             frame_reader: crate::gateway_frame_reader::GatewayFrameReader::default(),
             stream: tokio_rustls::TlsStream::Server(stream),
             timeout,
+            pending_reply_timeout: None,
         }
     }
 
@@ -775,7 +792,9 @@ impl GatewaySessionFrameSink for QuicGatewayBidiStream {
     }
     fn send_frame<'a>(&'a mut self, frame: &'a [u8]) -> GatewaySessionFrameFuture<'a, ()> {
         Box::pin(async move {
-            tokio::time::timeout(self.timeout, write_quic_raw_frame(&mut self.send, frame))
+            let timeout = frame_io_timeout(self.timeout, frame.len());
+            self.pending_reply_timeout = (timeout > self.timeout).then_some(timeout);
+            tokio::time::timeout(timeout, write_quic_raw_frame(&mut self.send, frame))
                 .await
                 .map_err(|error| TransportError::Quic(format!("{error}; detail={error:?}")))?
         })
@@ -823,10 +842,9 @@ impl GatewaySessionFrameSource for QuicGatewayBidiStream {
     }
     fn recv_frame(&mut self) -> GatewaySessionFrameFuture<'_, Vec<u8>> {
         Box::pin(async move {
-            self.frame_reader
-                .timed(&mut self.recv, MAX_QUIC_FRAME_BYTES, self.timeout)
-                .await
-                .map_err(|error| {
+            let timeout = self.pending_reply_timeout.take().unwrap_or(self.timeout);
+            self.frame_reader.timed(&mut self.recv, MAX_QUIC_FRAME_BYTES, timeout).await.map_err(
+                |error| {
                     if let TransportError::Io(io) = &error
                         && let Some(read) = io
                             .get_ref()
@@ -835,7 +853,8 @@ impl GatewaySessionFrameSource for QuicGatewayBidiStream {
                         return crate::quic_errors::read(read);
                     }
                     error
-                })
+                },
+            )
         })
     }
     fn recv_idle_frame(&mut self) -> GatewaySessionFrameFuture<'_, Vec<u8>> {
@@ -866,9 +885,13 @@ impl GatewaySessionFrameSink for TcpTlsGatewayBidiStream {
     }
     fn send_frame<'a>(&'a mut self, frame: &'a [u8]) -> GatewaySessionFrameFuture<'a, ()> {
         Box::pin(async move {
-            tokio::time::timeout(self.timeout, write_tcp_raw_frame(&mut self.stream, frame))
+            let timeout = frame_io_timeout(self.timeout, frame.len());
+            self.pending_reply_timeout = (timeout > self.timeout).then_some(timeout);
+            tokio::time::timeout(timeout, write_tcp_raw_frame(&mut self.stream, frame))
                 .await
-                .map_err(|error| TransportError::Io(io::Error::new(io::ErrorKind::TimedOut, error)))?
+                .map_err(|error| {
+                    TransportError::Io(io::Error::new(io::ErrorKind::TimedOut, error))
+                })?
         })
     }
 
@@ -903,7 +926,8 @@ impl GatewaySessionFrameSource for TcpTlsGatewayBidiStream {
     }
     fn recv_frame(&mut self) -> GatewaySessionFrameFuture<'_, Vec<u8>> {
         Box::pin(async move {
-            self.frame_reader.timed(&mut self.stream, MAX_QUIC_FRAME_BYTES, self.timeout).await
+            let timeout = self.pending_reply_timeout.take().unwrap_or(self.timeout);
+            self.frame_reader.timed(&mut self.stream, MAX_QUIC_FRAME_BYTES, timeout).await
         })
     }
     fn recv_idle_frame(&mut self) -> GatewaySessionFrameFuture<'_, Vec<u8>> {

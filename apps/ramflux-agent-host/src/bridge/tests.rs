@@ -63,6 +63,7 @@ fn turn() -> Turn {
         next_output: 0,
         phase: TurnPhase::Queued,
         saw_final: false,
+        mentions: Vec::new(),
     }
 }
 fn reply(key: &str, text: &str, final_: bool) -> Value {

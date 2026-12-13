@@ -170,10 +170,9 @@ impl AttachmentSends {
 
     /// Prepares named by a held send, in body order.
     pub(super) fn held_prepares(&self, operation: &str) -> Vec<String> {
-        self.held
-            .get(operation)
-            .map(|held| prepares_of(&held.command).into_iter().map(str::to_owned).collect())
-            .unwrap_or_default()
+        self.held.get(operation).map_or_default(|held| {
+            prepares_of(&held.command).into_iter().map(str::to_owned).collect()
+        })
     }
 
     pub(super) fn keep(&mut self, operation: String, command: AccountCommand, reply: Reply) {
@@ -785,17 +784,13 @@ impl super::AccountRuntime {
 }
 
 fn prepares_of(command: &AccountCommand) -> Vec<&str> {
-    command
-        .request
-        .body
-        .get("prepares")
-        .and_then(serde_json::Value::as_array)
-        .map(|rows| {
+    command.request.body.get("prepares").and_then(serde_json::Value::as_array).map_or_default(
+        |rows| {
             rows.iter()
                 .filter_map(|row| row.get("prepare_id").and_then(serde_json::Value::as_str))
                 .collect()
-        })
-        .unwrap_or_default()
+        },
+    )
 }
 
 #[cfg(test)]

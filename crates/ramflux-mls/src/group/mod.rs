@@ -1183,8 +1183,7 @@ impl<K: MlsKv> Mls<K> {
             own_sig_pk: loaded
                 .group
                 .own_leaf_node()
-                .map(|leaf| leaf.signature_key().as_slice().to_vec())
-                .unwrap_or_default(),
+                .map_or_default(|leaf| leaf.signature_key().as_slice().to_vec()),
             leaves: gate::leaf_count(&loaded.group),
             members: Self::summarize(&op, loaded.kind, &loaded.group)?,
             rows: self.kv.row_stats()?,

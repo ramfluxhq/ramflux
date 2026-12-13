@@ -25,8 +25,7 @@ pub(super) fn open(
         Admission::Missing => Ok(refused("card_session_refused", "")),
         Admission::Closed { fallback } => Ok(refused("card_session_inactive", &fallback)),
         Admission::Ready { stored, state } => {
-            let fallback =
-                state.content().map(|content| content.fallback_text.clone()).unwrap_or_default();
+            let fallback = state.content().map_or_default(|content| content.fallback_text.clone());
             let spec = spec_build::authorized(&stored, &state, locale, dark)?;
             let spec = super::host_view::stamp(client, spec, &state)?;
             // A reopen of the same card replaces the held session: free its VM slot first.

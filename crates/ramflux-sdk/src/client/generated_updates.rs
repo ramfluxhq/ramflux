@@ -20,17 +20,15 @@ impl RamfluxClient {
                 .and_then(|edit| edit.target)
                 .into_iter()
                 .collect(),
-            4 => g::Delete::decode(inner.body.as_slice())
-                .map(|delete| delete.targets)
-                .unwrap_or_default(),
+            4 => g::Delete::decode(inner.body.as_slice()).map_or_default(|delete| delete.targets),
             5 => g::Reaction::decode(inner.body.as_slice())
                 .ok()
                 .and_then(|reaction| reaction.target)
                 .into_iter()
                 .collect(),
-            6 => g::Receipt::decode(inner.body.as_slice())
-                .map(|receipt| receipt.targets)
-                .unwrap_or_default(),
+            6 => {
+                g::Receipt::decode(inner.body.as_slice()).map_or_default(|receipt| receipt.targets)
+            }
             _ => Vec::new(),
         };
         targets.extend(

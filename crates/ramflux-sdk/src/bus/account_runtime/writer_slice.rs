@@ -44,6 +44,37 @@ pub(crate) fn is_writer_pause(error: &SdkError) -> bool {
     matches!(error, SdkError::WriterPause)
 }
 
+#[derive(Default)]
+pub(super) struct CommandServiceGate {
+    active: std::sync::atomic::AtomicUsize,
+    done: tokio::sync::Notify,
+}
+
+impl CommandServiceGate {
+    pub(super) fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire) > 0
+    }
+
+    pub(super) fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.done.notified()
+    }
+
+    pub(super) fn enter(self: &std::sync::Arc<Self>) -> CommandServiceGuard {
+        self.active.fetch_add(1, Ordering::AcqRel);
+        CommandServiceGuard(std::sync::Arc::clone(self))
+    }
+}
+
+pub(super) struct CommandServiceGuard(std::sync::Arc<CommandServiceGate>);
+
+impl Drop for CommandServiceGuard {
+    fn drop(&mut self) {
+        if self.0.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.done.notify_waiters();
+        }
+    }
+}
+
 impl AccountRuntime {
     pub(super) fn note_command_taken(&self) {
         let _ = self
@@ -52,15 +83,12 @@ impl AccountRuntime {
     }
 
     pub(super) fn take_waiting_command(&mut self) -> Option<AccountCommand> {
-        let command = self
-            .lifecycle
-            .try_recv()
-            .inspect(|_| {
-                self.preempt.borrow_and_update();
-            })
-            .ok()
-            .or_else(|| self.ready_commands.take())
-            .or_else(|| self.receiver.try_recv().ok());
+        // Never dequeue lifecycle commands from inside a preempt-cancellable select!:
+        // leave them for the top-level serve() loop so an outer preempt cannot drop their reply.
+        if !self.lifecycle.is_empty() || self.preempt.has_changed().unwrap_or(false) {
+            return None;
+        }
+        let command = self.ready_commands.take().or_else(|| self.receiver.try_recv().ok());
         if command.is_some() {
             self.note_command_taken();
         }
@@ -77,6 +105,7 @@ impl AccountRuntime {
         let Some(command) = self.take_waiting_command() else {
             return Ok(());
         };
+        let _servicing = self.ready_commands.service_gate().enter();
         // Boxed so a page or directory attempt can service this command without
         // an infinitely sized future.
         super::command_park::set_final(false);

@@ -16,6 +16,8 @@ ReadOnly=true
 Volume=nn-central-username-center.volume:/var/lib/ramflux/username/center
 Volume=nn-central-username-witness.volume:/var/lib/ramflux/username/witness
 Volume=nn-central-username-socket.volume:/var/lib/ramflux/username/socket
+Volume=nn-central-username-center-status.volume:/var/lib/ramflux/username/center-status
+Volume=nn-central-username-witness-status.volume:/var/lib/ramflux/username/witness-status
 Volume=/etc/ramflux-username/witness:/run/username-secrets/witness:ro
 Volume=/etc/ramflux-username/center:/run/username-secrets/center:ro
 [Service]

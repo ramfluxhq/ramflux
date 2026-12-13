@@ -242,7 +242,7 @@ impl RamfluxClient {
                 .unwrap_or_else(|| "surface/pending/".into());
             let rows = db.surface_record_page::<Pending>("surface/pending/", &cursor, 65)?;
             let next = if rows.len() == 65 {
-                rows.last().map(|(key, _)| key.clone()).unwrap_or_default()
+                rows.last().map_or_default(|(key, _)| key.clone())
             } else {
                 "surface/pending/".into()
             };

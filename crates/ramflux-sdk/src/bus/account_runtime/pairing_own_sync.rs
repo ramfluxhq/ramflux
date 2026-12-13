@@ -47,6 +47,11 @@ impl AccountRuntime {
         ) {
             // The history courier continues the durable transfer; check again on a later pass.
             account.client.account_db()?.requeue_pairing_own_sync(&job)?;
+            if account.client.has_due_generated_history_transfer().unwrap_or(false)
+                && let Some(connection) = &account.connection
+            {
+                connection.wake_courier("own-history");
+            }
             return Ok(true);
         }
         let error = result.as_ref().err().map(local_bus_error_code);

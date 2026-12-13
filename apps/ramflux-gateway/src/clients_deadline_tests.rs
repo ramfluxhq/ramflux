@@ -124,7 +124,7 @@ fn record(recorded: &Recorded, deadline: Instant) {
 }
 
 fn recorded(recorded: &Recorded) -> Vec<Instant> {
-    recorded.lock().map(|seen| seen.clone()).unwrap_or_default()
+    recorded.lock().map_or_default(|seen| seen.clone())
 }
 
 fn quic_failure() -> ramflux_transport::TransportError {

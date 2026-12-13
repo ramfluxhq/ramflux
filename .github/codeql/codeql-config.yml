@@ -1,0 +1,13 @@
+name: "Ramflux CodeQL Config"
+
+paths-ignore:
+  - "**/tests/**"
+  - "**/*_tests.rs"
+  - "**/*_test.rs"
+  - "**/tests.rs"
+  - "**/testing.rs"
+  - "**/testing_*.rs"
+  - "**/test_support/**"
+  - "**/test_support.rs"
+  - "**/examples/**"
+  - "vendor/**"

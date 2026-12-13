@@ -483,9 +483,7 @@ async fn catch_up(
         result.as_ref().is_ok_and(|(_, paused, backpressure)| !paused && backpressure.is_drained());
     writer
         .apply(move |account| {
-            let opened =
-                completed && account.client.durable_inbox_opened(&account.target_delivery_id)?;
-            account.client.finish_inbox_drain(generation, empty, opened);
+            account.client.finish_inbox_drain(generation, empty, completed);
             Ok(())
         })
         .await?;

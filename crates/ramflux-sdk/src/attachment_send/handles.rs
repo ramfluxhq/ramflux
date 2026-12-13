@@ -1543,7 +1543,7 @@ pub(crate) fn test_register_job(import_id: &str, account: &str, message_id: &str
         generation: 1,
         length: 0,
         expires_at: u64::MAX,
-        dir: path.parent().map(Path::to_path_buf).unwrap_or_default(),
+        dir: path.parent().map_or_default(Path::to_path_buf),
         path,
         reserved: AtomicU64::new(0),
         ready: AtomicBool::new(true),

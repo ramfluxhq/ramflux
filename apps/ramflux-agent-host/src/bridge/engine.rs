@@ -216,6 +216,7 @@ impl BridgeEngine {
                     next_output: 0,
                     phase: TurnPhase::Queued,
                     saw_final: false,
+                    mentions: Vec::new(),
                 },
             );
             Ok(())
@@ -533,6 +534,9 @@ impl EngineProvider for BridgeEngine {
     }
     fn reply_index(&self, conversation: &str, message: &str) -> Result<usize> {
         self.journal()?.reply_index(conversation, message)
+    }
+    fn reply_mentions(&self, conversation: &str, message: &str) -> Result<Vec<String>> {
+        self.journal()?.reply_mentions(conversation, message)
     }
     fn prepare_output(
         &mut self,

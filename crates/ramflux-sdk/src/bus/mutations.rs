@@ -11,6 +11,9 @@ pub(super) async fn execute(
     account_id: &str,
     command: &AccountCommand,
 ) -> Result<ActorResponse, SdkError> {
+    if let Some(account) = state.accounts.get_mut(account_id) {
+        account.last_command_replay = super::state::CommandReplay::Fresh;
+    }
     if let Some(response) = super::generated_typing::execute(state, account_id, command).await? {
         return Ok(response);
     }
@@ -34,9 +37,10 @@ pub(super) async fn execute(
     let intent = super::mutation_intent::MutationIntent::new(&command.request)?;
     let key = intent.key;
     let _live = intent.enter(account_id)?;
-    if let Some(account) = state.accounts.get(account_id)
+    if let Some(account) = state.accounts.get_mut(account_id)
         && let Some(body) = intent.lookup(account.client.account_db()?)?
     {
+        account.last_command_replay = super::state::CommandReplay::Replayed;
         return Ok(ActorResponse { body, events: Vec::new(), nodes: None, owner_copy: None });
     }
     // Fetch owns a durable retryable failure receipt, including admission failures.
@@ -54,9 +58,10 @@ pub(super) async fn execute(
     if let Some(response) = accept_send(state, account_id, command, &intent)? {
         return Ok(response);
     }
-    if let Some(account) = state.accounts.get(account_id)
+    if let Some(account) = state.accounts.get_mut(account_id)
         && let Some(body) = intent.reserve(account.client.account_db()?)?
     {
+        account.last_command_replay = super::state::CommandReplay::Replayed;
         return Ok(ActorResponse { body, events: Vec::new(), nodes: None, owner_copy: None });
     }
     note_command_scope(state, account_id, command);
@@ -198,6 +203,9 @@ fn accept_send(
     clock.mark("commit");
     let (response, row, events) = match accepted {
         Accepted::Replayed(body) => {
+            if let Some(account) = state.accounts.get_mut(account_id) {
+                account.last_command_replay = super::state::CommandReplay::Replayed;
+            }
             return Ok(Some(ActorResponse {
                 body,
                 events: Vec::new(),

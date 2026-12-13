@@ -630,9 +630,24 @@ impl AccountRuntime {
             )
         } else {
             let final_attempt = super::command_park::is_final();
+            let session =
+                self.state.accounts.get(&self.id).and_then(|account| account.connection.clone());
+            let dispatch_fut = async {
+                #[cfg(test)]
+                wait_receive_gate(receive_gate_hook).await;
+                dispatch(&mut self.state, &self.id, command, command_timeout, final_attempt).await
+            };
+            tokio::pin!(dispatch_fut);
             tokio::select! {
                 biased;
                 _ = self.shutdown.changed() => {
+                    // Hold the running command without driving it until any in-flight session
+                    // exchange finishes (or the stop budget elapses). Dropping it immediately
+                    // would cancel an orderer commit or Welcome already on the wire and retire
+                    // the session before `flush_welcomes_before_stop` runs.
+                    if let Some(session) = &session {
+                        super::connection::wait_exchange_on_stop(session).await;
+                    }
                     stopping = true;
                     Dispatch::Done(Err(stopped()))
                 },
@@ -645,11 +660,7 @@ impl AccountRuntime {
                     cancelled = true;
                     Dispatch::Done(Err(stopped()))
                 },
-                result = async {
-                    #[cfg(test)]
-                    wait_receive_gate(receive_gate_hook).await;
-                    dispatch(&mut self.state, &self.id, command, command_timeout, final_attempt).await
-                } => result,
+                result = &mut dispatch_fut => result,
             }
         };
         (dispatched, stopping, cancelled, preempted)
@@ -677,19 +688,15 @@ impl AccountRuntime {
     }
 
     fn prepare_ids(command: &AccountCommand) -> Vec<String> {
-        command
-            .request
-            .body
-            .get("prepares")
-            .and_then(serde_json::Value::as_array)
-            .map(|rows| {
+        command.request.body.get("prepares").and_then(serde_json::Value::as_array).map_or_default(
+            |rows| {
                 rows.iter()
                     .filter_map(|row| {
                         row.get("prepare_id").and_then(serde_json::Value::as_str).map(str::to_owned)
                     })
                     .collect()
-            })
-            .unwrap_or_default()
+            },
+        )
     }
 
     fn admit_attachment_send(&mut self, command: &AccountCommand) -> Option<SdkError> {
@@ -851,13 +858,17 @@ impl AccountRuntime {
             groups.request_read();
         }
         self.start_courier();
-        // A read has no new outbox work. Waking every courier here turns status
-        // polling into maintenance queued ahead of the call's next writer step.
+        // A read or idempotent replay has no new outbox work. Waking every courier here turns
+        // status polling into maintenance queued ahead of the call's next writer step.
         let read_only =
             super::super::method_table::classify(&command.request.method).is_some_and(|method| {
                 method.class == super::super::method_table::MethodClass::LocalRead
             });
-        if !read_only {
+        let replayed = self.state.accounts.get_mut(&self.id).is_some_and(|account| {
+            std::mem::take(&mut account.last_command_replay)
+                == super::super::state::CommandReplay::Replayed
+        });
+        if !read_only && !replayed {
             if let Some(courier) = &self.courier {
                 courier.signal();
             }

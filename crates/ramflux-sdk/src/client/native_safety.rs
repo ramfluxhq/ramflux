@@ -88,9 +88,8 @@ fn anchor_only_safety(
         contact_device_count: 0,
         contact_device_set_hash: stored
             .as_ref()
-            .map(|row| row.verified_device_set_hash.clone())
-            .unwrap_or_default(),
-        contact_lineage_head: stored.map(|row| row.verified_lineage_head).unwrap_or_default(),
+            .map_or_default(|row| row.verified_device_set_hash.clone()),
+        contact_lineage_head: stored.map_or_default(|row| row.verified_lineage_head),
         verification_state,
     })
 }

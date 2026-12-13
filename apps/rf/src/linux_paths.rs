@@ -42,8 +42,7 @@ pub(crate) fn default_socket() -> PathBuf {
     absolute_env("XDG_RUNTIME_DIR")
         .ok()
         .flatten()
-        .map(|dir| dir.join("ramflux").join("rfd.sock"))
-        .unwrap_or_default()
+        .map_or_default(|dir| dir.join("ramflux").join("rfd.sock"))
 }
 
 pub(crate) fn resolve_socket(explicit: Option<PathBuf>) -> Result<PathBuf, RfError> {
@@ -56,8 +55,7 @@ pub(crate) fn resolve_socket(explicit: Option<PathBuf>) -> Result<PathBuf, RfErr
 
 pub(crate) fn default_data_root() -> PathBuf {
     base("XDG_DATA_HOME", |home| home.join(".local").join("share"))
-        .map(|dir| dir.join("ramflux"))
-        .unwrap_or_default()
+        .map_or_default(|dir| dir.join("ramflux"))
 }
 
 pub(crate) fn state_dir() -> Result<PathBuf, RfError> {

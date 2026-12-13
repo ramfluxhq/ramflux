@@ -39,6 +39,8 @@ async fn session_host_real_heartbeat_completes_without_publishing_a_heartbeat() 
         send(&io, &GatewayServerFrame::Heartbeat { now: 42 })?;
         call.await??;
         assert!(started.elapsed() < Duration::from_secs(1));
+        // Paused time moves only when every task is idle, so nothing can still be in flight.
+        tokio::time::pause();
         assert!(
             tokio::time::timeout(Duration::from_millis(10), subscription.recv()).await.is_err()
         );
@@ -72,6 +74,8 @@ async fn session_host_submit_matches_only_its_pending_envelope_and_routes_other_
     send(&io, &GatewayServerFrame::Deliver { entry: entry("unmatched", 8)? })?;
     send(&io, &GatewayServerFrame::Deliver { entry: entry("submitted", 7)? })?;
     assert_eq!(submitted.await??.envelope.envelope_id, "submitted");
+    // Paused time moves only when every task is idle, so nothing can still be in flight.
+    tokio::time::pause();
     for subscription in [&mut first, &mut second] {
         match subscription.recv().await.ok_or("missing push")? {
             SessionEvent::Frame { frame, generation } => {

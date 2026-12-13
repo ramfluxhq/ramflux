@@ -5,6 +5,7 @@
 #![allow(dead_code)]
 
 use super::apply::{self, ApplyOutcome, ApplyPoint, cover_held_in, cover_terminal_in};
+use super::expiry_hold;
 use crate::bus::account_runtime::lifecycle_fence;
 use crate::bus::connection_manager::{ReceiveApplied, ReceiveEntry, ReceiveTurn};
 use crate::bus::contact_backpressure::Backpressure;
@@ -13,7 +14,8 @@ use crate::bus::sync_driver::source::PreparedSource;
 use crate::bus::sync_driver::source::failure::SourceFailure;
 use crate::client::application_outbox::{Admit, AdmitRequest, ApplicationOutbox};
 use crate::client::inbox_failure::{
-    MlsDisposition, deterministic, verified_failure_policy, wire_signature_error,
+    MlsDisposition, SENDER_LEASE_EXPIRED, deterministic, expired_lease_policy,
+    is_sender_lease_expired, is_sender_withdrawn, verified_failure_policy, wire_signature_error,
 };
 use crate::client::reply_outbox::{MARKER, ReplyOutbox};
 use crate::prelude::*;
@@ -261,7 +263,8 @@ async fn apply_once(
             return Ok(None);
         }
         // A trusted entry held to its wire expiry is retried at most once per interval.
-        if long_hold::resting(&key, now_unix_timestamp()) {
+        let row = expiry_hold::row_key(account, turn, handle_generation(), prepared)?;
+        if row.is_some_and(|key| expiry_hold::resting(&key, now_unix_timestamp())) {
             return Ok(None);
         }
     }
@@ -768,7 +771,7 @@ fn open_already_covered(
     backpressure: &mut Backpressure,
 ) -> Result<bool, SdkError> {
     let entry = &prepared.entry;
-    if held_retry_open(account, turn, handle_generation(), entry.inbox_seq, prepared)? {
+    if expiry_hold::row_key(account, turn, handle_generation(), prepared)?.is_some() {
         return Ok(true);
     }
     if account.client.generated_capacity_held(entry)? {
@@ -783,27 +786,6 @@ fn open_already_covered(
         return Ok(false);
     }
     Ok(true)
-}
-
-fn held_retry_open(
-    account: &LocalBusAccountState,
-    turn: &ReceiveTurn,
-    generation: u64,
-    sequence: u64,
-    prepared: &ReceiveEntry,
-) -> Result<bool, SdkError> {
-    let db = account.client.account_db()?;
-    if let Some(key) = &prepared.retry_key
-        && db.has_inbox_retry(key)?
-    {
-        return Ok(true);
-    }
-    Ok(db.receive_transaction(turn.expected(), generation, |tx| {
-        match tx.work_admission_key(sequence)? {
-            Some(key) => tx.account().has_inbox_retry(&key),
-            None => Ok(false),
-        }
-    })?)
 }
 
 #[allow(
@@ -821,9 +803,20 @@ fn admit_failure(
 ) -> Result<(), SdkError> {
     let json = serde_json::to_vec(entry)?;
     let at = now_unix_timestamp();
-    // The verified sender policy, exactly as live retry admission builds it.
-    let policy =
-        verified_failure_policy(&account.client, &account.gateway_config.device_id, entry, at)?;
+    // The verified sender policy, exactly as live retry admission builds it. A sender whose
+    // lease ran out cannot be verified for use; its own policy names it for the budget only.
+    let lease_hold = if error_code == SENDER_LEASE_EXPIRED {
+        expired_lease_policy(&account.client, entry, at)?
+    } else {
+        None
+    };
+    let upgrade = lease_hold.is_some();
+    let policy = match lease_hold {
+        Some(policy) => policy,
+        None => {
+            verified_failure_policy(&account.client, &account.gateway_config.device_id, entry, at)?
+        }
+    };
     // A trusted source's parked entry waits up to the envelope's own expiry, as a history page
     // does; an untrusted source keeps the generic bound.
     let to_expiry = matches!(kind, ReceiveFailureKind::Retryable)
@@ -833,19 +826,30 @@ fn admit_failure(
     let resting =
         run_fenced(account.client.account_db()?, handle_generation(), turn, |tx, expected| {
             let _ = expected;
-            let key = match tx.work_admission_key(sequence)? {
-                Some(existing) => existing,
-                None => computed.to_owned(),
-            };
+            let work = tx.work_admission_key(sequence)?;
+            let retained = work.is_some();
+            let key = work.unwrap_or_else(|| computed.to_owned());
             // Leftover persist-without-cover re-opens held W1; a still-retryable
             // outcome must keep the original backoff. Re-deferring from wall-clock
             // `now` would make the row due immediately on the next group.receive.
-            if !tx.account().has_inbox_retry(&key)? {
+            let waiting = tx.account().has_inbox_retry(&key)?;
+            let client = &account.client;
+            let ended = waiting
+                && retained
+                && (matches!(hold, Hold::Ended)
+                    || expiry_hold::sender_ended(tx, client, entry, &key, kind)?);
+            if ended || !waiting {
                 account.client.commit_generated_refusal_pair(
                     entry,
                     &account.gateway_config.device_id,
                     error_code,
                 )?;
+            }
+            if ended {
+                expiry_hold::settle_ended(tx, sequence, &key, at)?;
+                return Ok(None);
+            }
+            if !waiting {
                 match SourceFailure::admit_in(
                     tx,
                     ReceiveFailure {
@@ -868,15 +872,20 @@ fn admit_failure(
             // Idempotent and repeated on every failed attempt, in the admission transaction, so a
             // crash cannot leave the generic 600 s hold behind.
             if to_expiry {
-                tx.account().extend_trusted_inbox_hold(&key, wire_expiry)?;
+                // An earlier unrelated failure can have parked this entry as unverified.
+                if upgrade {
+                    tx.account().set_verified_inbox_failure_policy(&key, &json, policy.policy())?;
+                }
+                expiry_hold::raise(tx, &key, wire_expiry, at)?;
                 if tx.account().has_inbox_retry(&key)? {
                     return Ok(Some(key));
                 }
             }
-            Ok(None)
+            let rest = waiting && expiry_hold::rests(tx, client, entry, &key, kind, at)?;
+            Ok(rest.then_some(key))
         })?;
     if let Some(key) = resting {
-        long_hold::rest(&key, at);
+        expiry_hold::rest(&key, at);
     }
     Ok(())
 }
@@ -980,6 +989,8 @@ enum Hold {
     /// Up to the envelope's wire expiry when the source is trusted (accepted contact, own
     /// device); an untrusted source keeps the generic bound.
     ToExpiry,
+    /// No longer: a verified signed record ended the sender's device.
+    Ended,
 }
 
 type Failure = (ReceiveFailureKind, &'static str, Hold);
@@ -988,7 +999,8 @@ type Failure = (ReceiveFailureKind, &'static str, Hold);
 /// pass. Only a local condition holds it (session, storage, lock, writer, network
 /// registration; a dummy signature must not rewrite `GatewaySessionNotEstablished`).
 /// Shares live `quarantine_failure`'s wire-signature, `deterministic()` and oversized-retry
-/// mapping. A sender authority the directory cannot establish (`identity authority:`) and
+/// mapping. A known sender device whose lease ran out waits for its renewal. A sender
+/// authority the directory cannot establish (`identity authority:`) and
 /// an unclassified error park, held to the wire expiry for a trusted source. Other
 /// `InboundRejected` admits as `routing_rejected`; `InboundPending` and parking MLS codes
 /// stay retryable under the generic bound; MLS codes that can never open settle.
@@ -1008,6 +1020,26 @@ fn failure_of(
     }
     if matches!(error, SdkError::IdentityRootMissing) || local_refusal(error) {
         return Ok(None);
+    }
+    // The sender's primary can still renew the lease: wait for a manifest that authorizes the
+    // device again, at most to the wire expiry. Outside the root's share the refusal is final.
+    if is_sender_lease_expired(error) {
+        if expired_lease_policy(&account.client, entry, now_unix_timestamp())?.is_none() {
+            return Ok(Some((
+                ReceiveFailureKind::Deterministic,
+                "routing_rejected",
+                Hold::Bounded,
+            )));
+        }
+        tracing::info!(
+            reason_code = SENDER_LEASE_EXPIRED,
+            inbox_seq = entry.inbox_seq,
+            "entry waits for its sender's lease renewal"
+        );
+        return Ok(parked(entry, Hold::ToExpiry)?.map(|(kind, code, hold)| match kind {
+            ReceiveFailureKind::Retryable => (kind, SENDER_LEASE_EXPIRED, hold),
+            _ => (kind, code, hold),
+        }));
     }
     // A sender authority the directory cannot establish stays typed (never dead-lettered as a
     // wire-signature fault) but no longer holds the pass: it waits under the retry policy.
@@ -1030,7 +1062,8 @@ fn failure_of(
         return Ok(Some((ReceiveFailureKind::Retryable, "head_changed", Hold::Bounded)));
     }
     if let Some(code) = deterministic(error) {
-        return Ok(Some((ReceiveFailureKind::Deterministic, code, Hold::Bounded)));
+        let hold = if is_sender_withdrawn(error) { Hold::Ended } else { Hold::Bounded };
+        return Ok(Some((ReceiveFailureKind::Deterministic, code, hold)));
     }
     if crate::bus::sync_driver::inbound_failure_kind(error) == "InboundPending" {
         return parked(entry, Hold::Bounded);
@@ -1155,33 +1188,6 @@ fn local_condition(error: &SdkError) -> bool {
                 | SdkError::TaskDeliveryTimeout
                 | SdkError::TaskForwardWorkerCapacity
         ),
-    }
-}
-
-/// Retry cadence for a trusted entry held to its wire expiry. The durable backoff stops
-/// moving once a held row is re-attempted, so without this a long hold would be retried on
-/// every receive pass. Process memory only: a restart allows one early attempt.
-mod long_hold {
-    use std::collections::BTreeMap;
-    use std::sync::Mutex;
-
-    /// Seconds between attempts; the longest durable backoff step.
-    const INTERVAL: i64 = 64;
-    /// Rows tracked at once (the store keeps at most 64 live retry rows).
-    const TRACKED: usize = 256;
-
-    static NEXT: Mutex<BTreeMap<String, i64>> = Mutex::new(BTreeMap::new());
-
-    pub(super) fn rest(key: &str, at: i64) {
-        let Ok(mut next) = NEXT.lock() else { return };
-        next.retain(|_, until| *until > at);
-        if next.len() < TRACKED || next.contains_key(key) {
-            next.insert(key.to_owned(), at.saturating_add(INTERVAL));
-        }
-    }
-
-    pub(super) fn resting(key: &str, at: i64) -> bool {
-        NEXT.lock().ok().and_then(|next| next.get(key).copied()).is_some_and(|until| at < until)
     }
 }
 

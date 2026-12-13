@@ -15,6 +15,7 @@ mod quic;
 mod registered_nodes;
 mod rpc;
 mod source;
+mod status;
 mod tcp;
 mod tls;
 mod wire;

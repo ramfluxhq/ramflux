@@ -192,7 +192,7 @@ impl GatewaySessionAccess for SessionClient {
         send_cost: Option<ramflux_protocol::send_cost::SendCost>,
         target_node: Option<String>,
     ) -> GatewayCallFuture<'_, GatewayInboxEntry> {
-        Box::pin(self.handle.call_generation(
+        Box::pin(self.call_generation(
             move |engine| {
                 Box::pin(async move {
                     let mut extras = crate::gateway::engine::CallSubmitExtras::from_intent(None);

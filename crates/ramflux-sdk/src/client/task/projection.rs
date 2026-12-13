@@ -39,7 +39,7 @@ impl TaskHistory {
                 "task event history limit reached",
             ));
         }
-        let mut state = self.checkpoint.as_ref().map(|c| c.state.clone()).unwrap_or_default();
+        let mut state = self.checkpoint.as_ref().map_or_default(|c| c.state.clone());
         let mut regular = 0;
         let mut controls = 0;
         for accepted in &self.events {

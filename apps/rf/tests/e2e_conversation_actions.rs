@@ -541,8 +541,7 @@ fn expect_kind(view: &Value, kind: &str) -> e2e::Result<()> {
 fn reaction_tokens(view: &Value) -> Vec<&str> {
     view["reactions"]
         .as_array()
-        .map(|rows| rows.iter().filter_map(|row| row["token"].as_str()).collect())
-        .unwrap_or_default()
+        .map_or_default(|rows| rows.iter().filter_map(|row| row["token"].as_str()).collect())
 }
 
 fn message_ids(world: &World<'_>, author: bool) -> e2e::Result<Vec<String>> {
@@ -606,7 +605,7 @@ fn reject_typing_document(value: &Value, operation_ids: &[String]) -> e2e::Resul
 }
 
 fn value_rows<'a>(value: &'a Value, key: &str) -> Vec<&'a Value> {
-    value.get(key).and_then(Value::as_array).map(|rows| rows.iter().collect()).unwrap_or_default()
+    value.get(key).and_then(Value::as_array).map_or_default(|rows| rows.iter().collect())
 }
 
 /// Earlier sends still publish delivery-receipt outbox rows. The baseline is ready only after
@@ -809,8 +808,8 @@ fn nested_diff(label: &str, before: &AccountTables, after: &AccountTables) -> Ve
     for name in names {
         let left = before.get(name);
         let right = after.get(name);
-        let mut tables = left.map(|rows| rows.keys().collect::<Vec<_>>()).unwrap_or_default();
-        tables.extend(right.map(|rows| rows.keys().collect::<Vec<_>>()).unwrap_or_default());
+        let mut tables = left.map_or_default(|rows| rows.keys().collect::<Vec<_>>());
+        tables.extend(right.map_or_default(|rows| rows.keys().collect::<Vec<_>>()));
         tables.sort();
         tables.dedup();
         for table in tables {

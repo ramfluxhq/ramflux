@@ -215,7 +215,7 @@ impl CredentialPolicy {
     #[cfg(feature = "itest-mls-debug")]
     #[must_use]
     pub fn pinned_keys(&self) -> Vec<Vec<u8>> {
-        self.pinned.lock().map(|keys| keys.iter().cloned().collect()).unwrap_or_default()
+        self.pinned.lock().map_or_default(|keys| keys.iter().cloned().collect())
     }
 
     /// True when the key was pinned.

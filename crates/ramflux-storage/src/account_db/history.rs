@@ -105,14 +105,11 @@ impl AccountDb {
                 created_at: row.get(6)?,
                 event_body: row.get(7)?,
                 signature,
-                source_device_public_key: self
-                    .device_signer()
-                    .map(|device| {
-                        ramflux_protocol::encode_base64url(
-                            device.signing_key.verifying_key().to_bytes(),
-                        )
-                    })
-                    .unwrap_or_default(),
+                source_device_public_key: self.device_signer().map_or_default(|device| {
+                    ramflux_protocol::encode_base64url(
+                        device.signing_key.verifying_key().to_bytes(),
+                    )
+                }),
             })
         })?;
         let mut events = Vec::new();

@@ -45,6 +45,7 @@ pub struct HttpRequestLimits {
     pub max_header_bytes: usize,
     pub max_body_bytes: usize,
     pub read_timeout: Duration,
+    pub header_timeout: Option<Duration>,
     pub request_timeout: Duration,
 }
 impl Default for HttpRequestLimits {
@@ -53,6 +54,7 @@ impl Default for HttpRequestLimits {
             max_header_bytes: 64 * 1024,
             max_body_bytes: 1024 * 1024,
             read_timeout: Duration::from_secs(5),
+            header_timeout: None,
             request_timeout: Duration::from_secs(30),
         }
     }
@@ -125,9 +127,11 @@ fn classify_request_line(
     is_pairing: impl Fn(&str, &str) -> bool,
     accepted_at: std::time::Instant,
 ) -> Result<Option<(RequestLine, HttpRequestLimits)>, NodeCoreError> {
-    let line_deadline = accepted_at
-        .checked_add(ordinary.request_timeout)
-        .ok_or_else(|| rejected("400 Bad Request"))?;
+    let header_budget = ordinary
+        .header_timeout
+        .map_or(ordinary.request_timeout, |timeout| timeout.min(ordinary.request_timeout));
+    let line_deadline =
+        accepted_at.checked_add(header_budget).ok_or_else(|| rejected("400 Bad Request"))?;
     let Some((raw, _)) = read_until_marker(
         stream,
         Vec::new(),
@@ -167,9 +171,11 @@ fn read_classified_headers(
     accepted_at: std::time::Instant,
     mut line: RequestLine,
 ) -> Result<Option<ClassifiedHttp>, NodeCoreError> {
-    let deadline = accepted_at
-        .checked_add(limits.request_timeout)
-        .ok_or_else(|| rejected("400 Bad Request"))?;
+    let header_budget = limits
+        .header_timeout
+        .map_or(limits.request_timeout, |timeout| timeout.min(limits.request_timeout));
+    let deadline =
+        accepted_at.checked_add(header_budget).ok_or_else(|| rejected("400 Bad Request"))?;
     let Some((raw, header_end)) = read_http_headers_capped(
         stream,
         std::mem::take(&mut *line.raw),

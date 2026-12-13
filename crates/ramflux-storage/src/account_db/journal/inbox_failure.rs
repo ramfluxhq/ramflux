@@ -226,6 +226,48 @@ impl AccountDb {
             .query_map(params![at], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?)
     }
+    /// Asks `concerns` about each received entry that is not settled yet, until it answers true.
+    /// It is given the storage key of the sender device that the policy of the entry trusts, and
+    /// `None` for an entry that is staged but not applied or has no trusted policy. The source of
+    /// an untrusted policy can be a label or a claim copied from the envelope, so it is not given.
+    /// Stored keys only: no entry is parsed or returned, and the row caps of the retry, quarantine
+    /// and hold tables bound the work.
+    /// # Errors
+    /// Returns SQLite errors.
+    pub fn any_waiting_entry(
+        &self,
+        concerns: impl Fn(Option<&str>) -> bool,
+    ) -> Result<bool, StorageError> {
+        // The smallest reads come first. The work table leads the ledger joins: it holds only
+        // unsettled entries, while settled receipts stay for a while. The last query reads a key
+        // stored behind the entry body, so it runs only when nothing else answered.
+        const ROWS: &str = "SELECT CASE WHEN p.trusted!=0 THEN p.source END \
+             FROM (SELECT envelope_key AS key \
+             FROM runtime_inbox_retry UNION ALL SELECT envelope_id FROM runtime_unrouted) \
+             LEFT JOIN runtime_inbox_policy p ON p.envelope_key=key";
+        const STAGED: &str = "SELECT NULL FROM gateway_receive_epoch e \
+             CROSS JOIN gateway_receive_work w \
+             USING(target_delivery_id,incarnation_id) \
+             CROSS JOIN gateway_receive_receipt r \
+             USING(target_delivery_id,incarnation_id,inbox_seq) \
+             WHERE r.disposition='staged' LIMIT 1";
+        const HELD: &str = "SELECT CASE WHEN p.trusted!=0 THEN p.source END \
+             FROM gateway_receive_work w \
+             CROSS JOIN gateway_receive_receipt r \
+             USING(target_delivery_id,incarnation_id,inbox_seq) \
+             LEFT JOIN runtime_inbox_policy p ON p.envelope_key=w.admission_key \
+             WHERE r.disposition IN ('held','quarantined')";
+        let ledger: &[&str] = if self.receive_ledger_present()? { &[STAGED, HELD] } else { &[] };
+        for sql in std::iter::once(&ROWS).chain(ledger) {
+            let mut query = self.connection.prepare(sql)?;
+            for source in query.query_map([], |row| row.get::<_, Option<String>>(0))? {
+                if concerns(source?.as_deref()) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
     /// Clears successful retry work and its admission state.
     /// # Errors
     /// Returns SQLite errors.

@@ -1116,7 +1116,6 @@ impl RamfluxClient {
     }
 
     #[allow(clippy::too_many_lines)]
-    #[allow(clippy::too_many_lines)]
     pub(crate) async fn download_object_from_relay_via_gateway(
         &mut self,
         engine: &mut impl GatewaySessionAccess,
